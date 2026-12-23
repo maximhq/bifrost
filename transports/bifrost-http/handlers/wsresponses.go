@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
+	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -92,10 +94,11 @@ func (h *WSResponsesHandler) RegisterRoutes(r *router.Router, middlewares ...sch
 // endSession tears down a client's session when its connection ends, normally or after a
 // recovered panic. The upstream a session pins between turns was borrowed from the pool, so it goes
 // back through the pool exactly once before the session is removed; otherwise it stays counted in
-// flight and a pool at its limit refuses every later borrow. The session owns the release:
-// endSession takes the pin under the session lock, and Close (a handler shutdown through
-// SessionManager.CloseAll, which may run first and empties the manager) gives it back through the
-// releaser handleUpgrade sets, so exactly one of them releases it.
+// flight and a pool at its limit refuses every later borrow. A pin is either a pooled connection
+// or the session's private fresh-only connection; both hold a pool slot. The session itself owns
+// the release: endSession takes the pin under the session lock, and Close (a handler shutdown
+// through SessionManager.CloseAll, which may run first and empties the manager) gives it back
+// through the releaser handleUpgrade sets, so exactly one of them releases it.
 func (h *WSResponsesHandler) endSession(conn *ws.Conn, session *bfws.Session) {
 	if upstream := session.TakeUpstream(); upstream != nil && h.pool != nil {
 		h.pool.Discard(upstream)
@@ -350,67 +353,36 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	}
 
 	wsURL := wsProvider.WebSocketResponsesURL(key)
-	upstream := session.Upstream()
-	upstreamFromPool := true
+	var upstream *bfws.UpstreamConn
 
 	var proxyConfig *schemas.ProxyConfig
 	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(req.Provider); cfgErr == nil && providerCfg != nil {
 		proxyConfig = providerCfg.ProxyConfig
 	}
 
-	// Validate the pinned upstream matches the current request's provider, key and endpoint: a
-	// connection dialed before a base URL change still points at the old host. A provider with a
-	// forward_headers list dials a fresh-only upstream every turn, like request-scoped headers. The
-	// pooling decision comes from the pinned matcher alone; its selection is made after admission,
-	// immediately before the handshake headers are built, so nothing a pre-hook writes to the
-	// context changes what the pinned provider's handshake carries. The selection lives on a
-	// delivery scope made at that point; the turn context itself never holds one, so a pooled or
-	// x-bf-eh-* dial never carries forwarded headers.
-	providerForwards := forwardMatcher != nil
-	hasForwardedHeaders := hasWebSocketForwardedHeaders(ctx) || providerForwards
+	// sessionUsesPrivateUpstream decides, once, after the pre-hooks admit the turn, from the final
+	// handshake inputs. A session that would use the pool on its inputs so far and holds no private
+	// pin checks its pooled upstream out first, as v2.10.0 does: a failed checkout falls back to the
+	// HTTP bridge before any hook runs, so the turn pays for one pre-hook pass, the bridge's. The
+	// checkout decides nothing: if a pre-hook then adds a header, it is discarded unused.
+	// A session holding a private pin checks nothing out before admission, so a refused or locally
+	// answered turn keeps its pin.
 	poolKey := bfws.PoolKey{Provider: req.Provider, KeyID: key.ID, Endpoint: wsURL}
-	if upstream != nil && !upstream.IsClosed() &&
-		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || upstream.Endpoint() != wsURL || hasForwardedHeaders) {
-		h.pool.Discard(upstream)
-		session.SetUpstream(nil)
-		upstream = nil
-	}
-
-	// A provider with a forward_headers list dials only after the pre-hooks admit the turn (below),
-	// so a refused or locally answered turn never sends the client's headers upstream.
-	// Request-scoped x-bf-eh-* headers alone keep the dial here, before the pre-hooks: pooling
-	// those dials either leaks metadata across clients or explodes pool key cardinality.
-	var releaseFresh func()
-	if providerForwards {
-		upstream = nil
-		upstreamFromPool = false
-	} else if hasForwardedHeaders {
-		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
-		upstream, err = bfws.DialUpstream(wsURL, headers, req.Provider, key.ID, proxyConfig)
-		if err != nil {
-			logger.Warn("failed to dial upstream WS connection for %s with forwarded headers: %v, falling back to HTTP bridge", req.Provider, err)
-			return false
-		}
-		upstreamFromPool = false
-		defer upstream.Close()
-	} else if upstream == nil || upstream.IsClosed() {
-		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
-
-		upstream, err = h.pool.Get(poolKey, headers, proxyConfig)
+	checkedOut := false // upstream was checked out of the pool for this turn, before the pre-hooks
+	if pinned := session.Upstream(); !sessionUsesPrivateUpstream(ctx, forwardMatcher) && (pinned == nil || !pinned.FreshOnly()) {
+		upstream, err = h.pooledSessionUpstream(session, ctx, wsProvider, key, poolKey, proxyConfig)
 		if err != nil {
 			logger.Warn("failed to get upstream WS connection for %s: %v, falling back to HTTP bridge", req.Provider, err)
 			return false
 		}
-		session.SetUpstream(upstream)
+		checkedOut = upstream != pinned
 	}
 
+	// closeUpstream releases the turn's upstream through the pool, once, and unpins it. Every exit
+	// that ends the turn on a broken or refused upstream calls it; a completed turn keeps the pin.
 	closeUpstream := func() {
-		if releaseFresh != nil {
-			releaseFresh()
-		} else if upstreamFromPool {
+		if upstream != nil {
 			h.pool.Discard(upstream)
-		} else if upstream != nil {
-			upstream.Close()
 		}
 		session.SetUpstream(nil)
 	}
@@ -436,8 +408,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		return true
 	}
 
-	// abandonNativeAttempt closes the admitted native attempt when the fresh-only dial of a
-	// forwarding provider fails after admission, the one fallback exit this path adds: every
+	// abandonNativeAttempt closes the admitted native attempt when the private dial of a session
+	// that carries client headers fails after admission, the one fallback exit this path adds: every
 	// pre-hook that ran gets its post-hook with the failure, the way core closes a failed attempt
 	// before a fallback, and the bridge gets its own attempt id so its log row does not overwrite
 	// this attempt's. The final-chunk marker stays unset so the turn's trace is not flushed under
@@ -450,21 +422,35 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
 	}
 
-	// Admitted: dial the forwarding provider's upstream through the pool's fresh-only checkout,
-	// which counts against pool capacity and is never shared. Its slot is released exactly once,
-	// on whichever path ends the turn. A failed dial already released its reservation.
-	if providerForwards {
-		// The rest of the turn (handshake, span export, post-hooks) runs on this delivery scope.
-		ctx = selectSessionForwardHeaders(ctx, forwardMatcher)
-		freshUpstream, dialErr := h.pool.GetFresh(poolKey, mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key)), proxyConfig)
-		if dialErr != nil {
-			logger.Warn("failed to dial upstream WS connection for %s with forwarded headers: %v, falling back to HTTP bridge", req.Provider, dialErr)
+	if sessionUsesPrivateUpstream(ctx, forwardMatcher) {
+		if checkedOut && session.TakeUpstream() == upstream {
+			// A pre-hook made the turn private. The unused checkout is discarded, never idled: its
+			// handshake carries this caller's credential (every direct key shares one key ID, so an
+			// idle socket would match another caller), and Discard frees its slot for the private dial.
+			h.pool.Discard(upstream)
+		}
+		// Reuse the session's private upstream, or dial one through the pool's fresh-only checkout,
+		// which counts against pool capacity and is never shared. The rest of the turn (handshake,
+		// span export, post-hooks) runs on the delivery scope that holds the selection.
+		if forwardMatcher != nil {
+			ctx = selectSessionForwardHeaders(ctx, forwardMatcher)
+		}
+		upstream, err = h.privateSessionUpstream(session, ctx, wsProvider, provider, key, poolKey, proxyConfig)
+		if err != nil {
+			logger.Warn("failed to dial upstream WS connection for %s with forwarded headers: %v, falling back to HTTP bridge", req.Provider, err)
 			abandonNativeAttempt(newBifrostError(502, "upstream_connection_error", "failed to dial upstream websocket"))
 			return false
 		}
-		upstream = freshUpstream
-		releaseFresh = sync.OnceFunc(func() { h.pool.Discard(freshUpstream) })
-		defer releaseFresh()
+	} else if upstream == nil {
+		// The session held a private pin it no longer needs: replace it with a pooled checkout, now
+		// that the turn is admitted. A failed checkout closes the admitted attempt the way a failed
+		// private dial does.
+		upstream, err = h.pooledSessionUpstream(session, ctx, wsProvider, key, poolKey, proxyConfig)
+		if err != nil {
+			logger.Warn("failed to get upstream WS connection for %s: %v, falling back to HTTP bridge", req.Provider, err)
+			abandonNativeAttempt(newBifrostError(502, "upstream_connection_error", "failed to get upstream websocket"))
+			return false
+		}
 	}
 
 	// Retrieve tracer and traceID up front: they drive both chunk accumulation and
@@ -642,6 +628,104 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			return true
 		}
 	}
+}
+
+// sessionUsesPrivateUpstream is the one place a Responses WebSocket turn decides between a private
+// upstream pinned to its session and the shared pool. It runs after the pre-hooks have admitted the
+// turn, on the final handshake inputs: the serving generation's forward_headers matcher and the
+// context extra headers as the pre-hooks left them (request-scoped x-bf-eh-* headers and any a
+// plugin wrote). Any of them makes the handshake carry client headers, so the turn goes private
+// and a shared-pool handshake never carries one. With none, the turn uses the pool. The matcher
+// decides on the provider config alone: a provider with a list goes private even for a session
+// that sent none of the listed headers, so the decision never depends on what one client sent.
+// tryNativeWSUpstream also asks it before the pre-hooks, only to choose whether to check a pooled
+// upstream out early; the answer after admission is the one that counts. O(E) for the E extra
+// header names; no allocation.
+func sessionUsesPrivateUpstream(ctx *schemas.BifrostContext, forwardMatcher *schemas.ForwardHeaderMatcher) bool {
+	return forwardMatcher != nil || hasWebSocketForwardedHeaders(ctx)
+}
+
+// sessionPin records what a session's private upstream was dialed with beyond its provider, key
+// and endpoint: the provider instance (rebuilt on every provider reload, so a key, proxy or dial
+// settings change redials) and the exact client headers the handshake carried (the forwarded
+// client headers and the context extra headers). The provider's own headers, its credential
+// included, are left out, so a refreshed OAuth token keeps the socket and its response chain.
+type sessionPin struct {
+	provider      schemas.Provider
+	clientHeaders http.Header
+}
+
+// privateSessionUpstream returns the private upstream for an admitted turn of a session whose
+// handshake carries client headers. ctx is the turn's delivery scope, already holding the
+// provider's forwarded headers. It reuses the session's pinned connection only when that is a
+// private connection that is still open, for the same provider instance, key ID and endpoint,
+// dialed with exactly the client headers this turn would send (names and ordered values; no hash
+// decides). Invariant: a reused connection's handshake carried exactly this turn's client headers,
+// so a changed denylist, MCP allowlist or pre-hook value redials, while a refreshed provider
+// credential (the provider's own headers are not compared) keeps the socket, as a pooled pin
+// does. Otherwise the pin (pooled or private) goes back through the pool once and a fresh-only
+// connection is dialed with the provider's headers added, pinned and returned. A reused turn
+// builds one http.Header of client headers and compares it: O(V) for the V header values; it
+// dials nothing.
+func (h *WSResponsesHandler) privateSessionUpstream(session *bfws.Session, ctx *schemas.BifrostContext, wsProvider schemas.WebSocketCapableProvider,
+	provider schemas.Provider, key schemas.Key, poolKey bfws.PoolKey, proxyConfig *schemas.ProxyConfig) (*bfws.UpstreamConn, error) {
+	clientHeaders := clientHandshakeHeaders(ctx) // one snapshot: the handshake, the pin and the compare
+	if pinned := session.Upstream(); pinned != nil {
+		if pin, ok := pinned.PinIdentity().(*sessionPin); ok && !pinned.IsClosed() && pinned.FreshOnly() &&
+			pinned.Provider() == poolKey.Provider && pinned.KeyID() == poolKey.KeyID && pinned.Endpoint() == poolKey.Endpoint &&
+			pin.provider == provider && sameHandshakeHeaders(pin.clientHeaders, clientHeaders) {
+			return pinned, nil
+		}
+		h.pool.Discard(pinned)
+		session.SetUpstream(nil)
+	}
+	fresh, err := h.pool.GetFresh(poolKey, handshakeHeaders(wsProvider.WebSocketHeaders(key), clientHeaders), proxyConfig)
+	if err != nil {
+		return nil, err
+	}
+	fresh.SetPinIdentity(&sessionPin{provider: provider, clientHeaders: clientHeaders})
+	session.SetUpstream(fresh)
+	return fresh, nil
+}
+
+// pooledSessionUpstream returns the shared-pool upstream for an admitted turn of a session whose
+// handshake carries no client headers. It keeps the session's pin when that is an open pooled
+// connection for the same provider, key and endpoint (a connection dialed before a base URL change
+// still points at the old host). Otherwise the pin, including a private connection left from a turn
+// that carried client headers, goes back through the pool once, and a pooled connection is checked
+// out, pinned and returned. A failed checkout leaves the session unpinned. A kept pin costs the
+// field comparisons and allocates nothing.
+func (h *WSResponsesHandler) pooledSessionUpstream(session *bfws.Session, ctx *schemas.BifrostContext, wsProvider schemas.WebSocketCapableProvider,
+	key schemas.Key, poolKey bfws.PoolKey, proxyConfig *schemas.ProxyConfig) (*bfws.UpstreamConn, error) {
+	if pinned := session.Upstream(); pinned != nil {
+		if !pinned.IsClosed() && !pinned.FreshOnly() &&
+			pinned.Provider() == poolKey.Provider && pinned.KeyID() == poolKey.KeyID && pinned.Endpoint() == poolKey.Endpoint {
+			return pinned, nil
+		}
+		h.pool.Discard(pinned)
+		session.SetUpstream(nil)
+	}
+	upstream, err := h.pool.Get(poolKey, mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key)), proxyConfig)
+	if err != nil {
+		return nil, err
+	}
+	session.SetUpstream(upstream)
+	return upstream, nil
+}
+
+// sameHandshakeHeaders reports whether a and b hold the same header names with the same values in
+// the same order. O(V) for the V values; no allocation.
+func sameHandshakeHeaders(a, b http.Header) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, values := range a {
+		other, ok := b[name]
+		if !ok || !slices.Equal(values, other) {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveWSStreamIdleTimeout(config *lib.Config, provider schemas.ModelProvider) time.Duration {
@@ -1145,23 +1229,67 @@ func isSecurityDeniedExtraHeader(name string) bool {
 }
 
 func mergeWebSocketHeaders(ctx *schemas.BifrostContext, providerHeaders map[string]string) http.Header {
-	merged := http.Header{}
+	return handshakeHeaders(providerHeaders, clientHandshakeHeaders(ctx))
+}
+
+// handshakeHeaders returns a session's upstream setup headers: the provider's own headers with the
+// client headers (clientHandshakeHeaders) written over them, so a client header replaces the
+// provider's static value of the same name. client is shared, not copied; neither is changed.
+// One map, sized for both; O(P+C).
+func handshakeHeaders(providerHeaders map[string]string, client http.Header) http.Header {
+	merged := make(http.Header, len(providerHeaders)+len(client))
 	for key, value := range providerHeaders {
 		merged.Set(key, value)
 	}
-	addForwardedSessionHeaders(ctx, merged)
-	if extraHeaders, ok := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
-		for key, values := range extraHeaders {
-			if len(values) == 0 || isSecurityDeniedExtraHeader(key) {
-				continue
-			}
-			merged.Del(key)
-			for _, value := range values {
-				merged.Add(key, value)
-			}
-		}
+	for name, values := range client {
+		merged[name] = values
 	}
 	return merged
+}
+
+// clientHandshakeHeaders builds the one snapshot of the client headers a session handshake carries,
+// keyed by canonical name: the selected forwarded headers (addForwardedSessionHeaders) with the
+// context extra headers as the pre-hooks left them written over them. Rule for extra header names
+// that differ only in letter case: the spelling that sorts first in byte order wins, both for the
+// value written and for the override of a forwarded value; the others are ignored. The result is
+// therefore the same for the same context, so the handshake a private upstream is dialed with and
+// the pin it is remembered by can be this one value. Values are copied, so a later change to the
+// context leaves the snapshot alone. Nil, with no allocation, when there is nothing to send.
+// O(E log E + F) for E extra header names and F forwarded names.
+func clientHandshakeHeaders(ctx *schemas.BifrostContext) http.Header {
+	extra := resolvedExtraHeaders(ctx)
+	var out http.Header
+	forwardedClientHeaders(ctx, extra, &out)
+	for name, values := range extra {
+		if len(values) == 0 || isSecurityDeniedExtraHeader(name) {
+			continue
+		}
+		if out == nil {
+			out = make(http.Header, len(extra))
+		}
+		out[name] = slices.Clone(values)
+	}
+	return out
+}
+
+// resolvedExtraHeaders returns the context extra headers keyed by canonical name, applying
+// clientHandshakeHeaders' rule for names that differ only in letter case (the spelling that sorts
+// first in byte order wins). A name present with no values is kept, since presence suppresses a
+// forwarded value. Nil when the context has none.
+func resolvedExtraHeaders(ctx *schemas.BifrostContext) map[string][]string {
+	extraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if len(extraHeaders) == 0 {
+		return nil
+	}
+	names := slices.Sorted(maps.Keys(extraHeaders))
+	resolved := make(map[string][]string, len(names))
+	for _, name := range names {
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		if _, taken := resolved[canonical]; !taken {
+			resolved[canonical] = extraHeaders[name]
+		}
+	}
+	return resolved
 }
 
 // sessionProviderGeneration returns the provider instance that serves a session turn and the
@@ -1182,52 +1310,50 @@ func selectSessionForwardHeaders(ctx *schemas.BifrostContext, matcher *schemas.F
 	return delivery
 }
 
-// addForwardedSessionHeaders writes the selected provider-forwarded client headers into a session's
-// upstream setup headers with the precedence resolved once: static extra headers < forwarded <
-// context extra headers. A listed name replaces the provider's static value, and when the context
-// extra headers also hold it (any letter case) their values are written instead, so the winner
-// reaches the handshake or setup request exactly once even on routes that apply no other extra
-// header. Presence decides, as on the HTTP setters: a name the context extra headers hold with no
-// values suppresses the forwarded value. A name forwarding refuses (schemas.IsForwardRefusedHeader:
-// credentials, framing, sec-websocket-*, Origin) or the x-bf-eh-* denylist names is left alone.
+// addForwardedSessionHeaders writes the selected provider-forwarded client headers into a
+// session's upstream setup headers, which already hold the provider's own, with the precedence
+// forwardedClientHeaders resolves. For setup paths that build their headers in place (realtime);
+// the Responses WebSocket handshake uses clientHandshakeHeaders. No allocation when nothing was
+// selected.
 func addForwardedSessionHeaders(ctx *schemas.BifrostContext, headers http.Header) {
+	if ctx.ForwardedHeaders() == nil {
+		return
+	}
+	forwardedClientHeaders(ctx, resolvedExtraHeaders(ctx), &headers)
+}
+
+// forwardedClientHeaders writes the selected provider-forwarded client headers into *out (made on
+// first use when nil) with the precedence resolved once: static extra headers < forwarded <
+// context extra headers. extra is the context extra headers keyed by canonical name
+// (resolvedExtraHeaders, which settles names that differ only in letter case), so a listed name
+// the context extra headers also hold takes their values, and the winner reaches the handshake or
+// setup request exactly once even on routes that apply no other extra header. Presence decides,
+// as on the HTTP setters: a name the context extra headers hold with no values suppresses the
+// forwarded value and leaves the provider's static value. A name forwarding refuses
+// (schemas.IsForwardRefusedHeader: credentials, framing, sec-websocket-*, Origin) or the x-bf-eh-*
+// denylist names is left alone. Values are copied.
+func forwardedClientHeaders(ctx *schemas.BifrostContext, extra map[string][]string, out *http.Header) {
 	forwarded := ctx.ForwardedHeaders()
 	if forwarded == nil {
 		return
 	}
-	extraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
 	for _, name := range forwarded.Names() {
 		if schemas.IsForwardRefusedHeader(name) || isSecurityDeniedExtraHeader(name) {
 			continue
 		}
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
 		values := forwarded.Values(name)
-		if override, ok := headerValuesFold(extraHeaders, name); ok {
-			// Membership decides, as on the HTTP setters: an empty override suppresses the
-			// forwarded value and leaves the provider's static value alone.
+		if override, ok := extra[canonical]; ok {
 			if len(override) == 0 {
 				continue
 			}
 			values = override
 		}
-		headers.Del(name)
-		for _, v := range values {
-			headers.Add(name, v)
+		if *out == nil {
+			*out = make(http.Header)
 		}
+		(*out)[canonical] = slices.Clone(values)
 	}
-}
-
-// headerValuesFold returns the values headers holds for name under any letter case. A direct
-// lookup first, then O(H) EqualFold comparisons; no allocation.
-func headerValuesFold(headers map[string][]string, name string) ([]string, bool) {
-	if v, ok := headers[name]; ok {
-		return v, true
-	}
-	for k, v := range headers {
-		if strings.EqualFold(k, name) {
-			return v, true
-		}
-	}
-	return nil, false
 }
 
 func hasWebSocketForwardedHeaders(ctx *schemas.BifrostContext) bool {

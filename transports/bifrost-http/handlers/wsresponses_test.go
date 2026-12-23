@@ -1052,11 +1052,107 @@ func (wsAdmissionPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.Bi
 	return resp, bifrostErr, nil
 }
 
+// TestSessionClientHeadersAreOneDeterministicSnapshot pins the rule for context extra headers whose
+// names differ only in letter case: the spelling that sorts first in byte order wins, for the
+// headers written and for the override of a forwarded value. The handshake a private upstream is
+// dialed with and the pin it is remembered by come from that one snapshot, so 200 turns of one
+// session dial once and every handshake carries the winning values.
+func TestSessionClientHeadersAreOneDeterministicSnapshot(t *testing.T) {
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.OpenAI)
+	require.NoError(t, err)
+	newCtx := func() (*schemas.BifrostContext, context.CancelFunc) {
+		ctx, cancel := createBifrostContextFromHeaders(forwardWSHandlerStore{}, &sessionHeaders{headers: map[string][]string{"x-team-id": {"client"}}})
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+			"x-team-id": {"lower"}, "X-Team-Id": {"upper"}, "x-trace": {"t"}, "X-Trace": {"T"}, "X-TRACE": {"TT"},
+		})
+		delivery := ctx.ForDelivery()
+		delivery.SelectForwardedHeaders(matcher)
+		return delivery, cancel
+	}
+	for range 200 {
+		ctx, cancel := newCtx()
+		merged := mergeWebSocketHeaders(ctx, nil)
+		cancel()
+		require.Equal(t, []string{"upper"}, merged.Values("X-Team-Id"), "the spelling that sorts first overrides the forwarded value")
+		require.Equal(t, []string{"TT"}, merged.Values("X-Trace"), "the spelling that sorts first is written")
+	}
+
+	var mu sync.Mutex
+	var handshakes []http.Header
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		handshakes = append(handshakes, r.Header.Clone())
+		mu.Unlock()
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstreamSrv.Close()
+	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer clientSrv.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: upstreamSrv.URL}, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	pool := bfws.NewPool(&schemas.WSPoolConfig{MaxTotalConnections: 2})
+	defer pool.Close()
+	h := &WSResponsesHandler{client: client, pool: pool, sessions: bfws.NewSessionManager(10)}
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+	require.NoError(t, err)
+	session, err := h.sessions.Create(clientConn)
+	require.NoError(t, err)
+	defer h.endSession(clientConn, session)
+	provider, _ := client.GetProviderForSession(schemas.OpenAI)
+	wsProvider := provider.(schemas.WebSocketCapableProvider)
+	key := schemas.Key{ID: "test-key-1", Value: *schemas.NewSecretVar("sk-test")}
+	poolKey := bfws.PoolKey{Provider: schemas.OpenAI, KeyID: key.ID, Endpoint: wsProvider.WebSocketResponsesURL(key)}
+	var first *bfws.UpstreamConn
+	for turn := range 200 {
+		ctx, cancel := newCtx()
+		conn, err := h.privateSessionUpstream(session, ctx, wsProvider, provider, key, poolKey, nil)
+		cancel()
+		require.NoError(t, err)
+		if turn == 0 {
+			first = conn
+		}
+		require.Same(t, first, conn, "turn %d redialed although its client headers did not change", turn)
+	}
+	mu.Lock()
+	got := slices.Clone(handshakes)
+	mu.Unlock()
+	require.Len(t, got, 1)
+	require.Equal(t, []string{"upper"}, got[0].Values("X-Team-Id"))
+	require.Equal(t, []string{"TT"}, got[0].Values("X-Trace"))
+}
+
 // TestNativeWSForwardingProviderAdmitsBeforeDialing drives the native Responses WebSocket turn of a
 // provider with a forward_headers list through the real handler. A refused and a short-circuited
 // turn reach no upstream handshake; an admitted turn dials once through the pool's fresh-only
 // checkout with the listed client header replacing the static one, the unlisted header absent and
-// auth intact; and pool capacity is held only while the turn runs.
+// auth intact; and pool capacity is held while the session holds the pin and restored when it ends.
 func TestNativeWSForwardingProviderAdmitsBeforeDialing(t *testing.T) {
 	var mu sync.Mutex
 	var handshakes []http.Header
@@ -1110,8 +1206,10 @@ func TestNativeWSForwardingProviderAdmitsBeforeDialing(t *testing.T) {
 		h := &WSResponsesHandler{client: client, config: config, handlerStore: store, pool: pool, sessions: bfws.NewSessionManager(10)}
 		clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
 		require.NoError(t, err)
-		session := bfws.NewSession(clientConn)
-		defer session.Close()
+		session, err := h.sessions.Create(clientConn)
+		require.NoError(t, err)
+		// The session's private upstream stays pinned after the turn; ending the session releases it.
+		defer h.endSession(clientConn, session)
 		ctx, cancel := createBifrostContextFromHeaders(store, &sessionHeaders{headers: map[string][]string{
 			"x-team-id": {"client"}, "x-unlisted": {"u"},
 		}})
@@ -1155,7 +1253,7 @@ func TestNativeWSForwardingProviderAdmitsBeforeDialing(t *testing.T) {
 		require.Equal(t, "s", got.Get("X-Static-Only"))
 		require.Empty(t, got.Get("X-Unlisted"))
 		require.Equal(t, "Bearer sk-test", got.Get("Authorization"))
-		// The turn released its fresh-only slot: the single-slot pool can dial again.
+		// The ended session released its fresh-only slot: the single-slot pool can dial again.
 		conn, err := pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: "test-key-1", Endpoint: "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"}, nil, nil)
 		require.NoError(t, err, "capacity must be restored after teardown")
 		pool.Discard(conn)
@@ -1465,12 +1563,12 @@ type pinUpstream struct {
 	messages   int
 	http       []http.Header
 	conns      atomic.Int32
-	mode       atomic.Value // "" accepts; "close_after_read", "encrypted_refusal", "refuse_upgrade", "stall"
+	mode       atomic.Value // "" accepts; "close_after_read", "close_after_reply", "encrypted_refusal", "refuse_upgrade", "stall"
 	srv        *httptest.Server
 }
 
 // newPinUpstream starts a pinUpstream.
-func newPinUpstream(t *testing.T) *pinUpstream {
+func newPinUpstream(t testing.TB) *pinUpstream {
 	t.Helper()
 	u := &pinUpstream{}
 	u.mode.Store("")
@@ -1535,6 +1633,9 @@ func (u *pinUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("resp_c%d_%d", conn, n)
 		served[id] = true
 		_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","sequence_number":1,"response":{"id":"`+id+`","object":"response","model":"gpt-realtime","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`))
+		if mode == "close_after_reply" {
+			return // the upstream closes first, so the TIME_WAIT lands on its side
+		}
 	}
 }
 
@@ -1551,19 +1652,28 @@ type pinTestAccount struct {
 	mu      sync.Mutex
 	baseURL string
 	keyID   string
+	secret  string // "" serves "sk-"+keyID; otherwise the key's value, under the same key ID
 	forward []string
 }
 
+// GetConfiguredProviders returns OpenAI only.
 func (a *pinTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
 }
 
+// GetKeysForProvider returns the one key, read at every key selection, so a secret change takes
+// effect on the next turn with no provider reload (as a refreshed credential does).
 func (a *pinTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return []schemas.Key{{ID: a.keyID, Value: *schemas.NewSecretVar("sk-" + a.keyID), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
+	value := a.secret
+	if value == "" {
+		value = "sk-" + a.keyID
+	}
+	return []schemas.Key{{ID: a.keyID, Value: *schemas.NewSecretVar(value), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
 }
 
+// GetConfigForProvider returns the provider config built from baseURL and forward.
 func (a *pinTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1580,19 +1690,46 @@ func (a *pinTestAccount) set(f func(a *pinTestAccount)) {
 	f(a)
 }
 
-// pinTurnPlugin refuses a turn while refuse is set and, when extra holds a value, writes it as a
-// context extra header in its pre-hook, the way a custom plugin may.
+// pinTurnPlugin refuses a turn while refuse is set; when extra holds a value it writes it as a
+// context extra header in its pre-hook, and when forward holds one it replaces the turn's forward
+// candidates with x-team-id set to it, the ways a custom plugin may change what a turn sends. Its
+// post-hook records the message of every error it is handed.
 type pinTurnPlugin struct {
-	refuse atomic.Bool
-	extra  atomic.Value // string; "" writes nothing
+	refuse   atomic.Bool
+	extra    atomic.Value // string; "" writes nothing
+	forward  atomic.Value // string; "" leaves the candidates alone
+	preCalls atomic.Int32 // PreLLMHook runs
+	mu       sync.Mutex
+	postErrs []string
 }
 
+// postErrors returns the error messages the post-hook has been handed so far.
+func (p *pinTurnPlugin) postErrors() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.postErrs)
+}
+
+// GetName returns the plugin name.
 func (*pinTurnPlugin) GetName() string { return "pin-turn" }
-func (*pinTurnPlugin) Cleanup() error  { return nil }
+
+// Cleanup does nothing.
+func (*pinTurnPlugin) Cleanup() error { return nil }
+
+// PreRequestHook does nothing.
 func (*pinTurnPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
 	return nil
 }
+
+// PreLLMHook writes the configured extra header and forward candidate, then refuses the turn when
+// refuse is set.
 func (p *pinTurnPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.preCalls.Add(1)
+	if v, _ := p.forward.Load().(string); v != "" {
+		candidates := schemas.NewForwardCandidates(1)
+		candidates.Add("x-team-id", v)
+		ctx.SetForwardCandidates(candidates)
+	}
 	if v, _ := p.extra.Load().(string); v != "" {
 		extra, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
 		merged := map[string][]string{"x-plugin": {v}}
@@ -1606,43 +1743,72 @@ func (p *pinTurnPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bif
 	}
 	return req, nil, nil
 }
-func (*pinTurnPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+
+// PostLLMHook records the error it is handed, if any, and passes the result through.
+func (p *pinTurnPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if bifrostErr != nil && bifrostErr.Error != nil {
+		p.mu.Lock()
+		p.postErrs = append(p.postErrs, bifrostErr.Error.Message)
+		p.mu.Unlock()
+	}
 	return resp, bifrostErr, nil
+}
+
+// pinHandlerStore is the harness handler store: the capture union of forwardWSHandlerStore, plus
+// a global denylist and an MCP header allowlist that a test may change between turns.
+type pinHandlerStore struct {
+	forwardWSHandlerStore
+	deny atomic.Pointer[lib.HeaderMatcher]
+	mcp  atomic.Pointer[schemas.WhiteList]
+}
+
+// GetHeaderMatcher returns the current global header filter, or nil.
+func (s *pinHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher { return s.deny.Load() }
+
+// GetMCPHeaderCombinedAllowlist returns the current MCP header allowlist, or nil.
+func (s *pinHandlerStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
+	if l := s.mcp.Load(); l != nil {
+		return *l
+	}
+	return nil
 }
 
 // pinHarness serves /v1/responses through the real route, handler, pool and client.
 type pinHarness struct {
-	t       *testing.T
+	t       testing.TB
 	account *pinTestAccount
 	client  *bifrost.Bifrost
 	pool    *bfws.Pool
 	plugin  *pinTurnPlugin
+	store   *pinHandlerStore
 	addr    string
 	handler *WSResponsesHandler
 }
 
 // newPinHarness starts a gateway whose OpenAI provider points at baseURL with the given list. The
-// capture matcher always covers x-team-id, x-org-id and the x-bf-eh header, so capture never
+// capture matcher always covers x-team-*, x-org-id and the x-bf-eh header, so capture never
 // depends on the provider list under test. maxConns bounds the upstream pool.
-func newPinHarness(t *testing.T, baseURL string, forward []string, maxConns int) *pinHarness {
+func newPinHarness(t testing.TB, baseURL string, forward []string, maxConns int) *pinHarness {
 	t.Helper()
 	account := &pinTestAccount{baseURL: baseURL, keyID: "k1", forward: forward}
 	plugin := &pinTurnPlugin{}
 	plugin.extra.Store("")
+	plugin.forward.Store("")
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: account, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError), LLMPlugins: []schemas.LLMPlugin{plugin},
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
 	config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id", "x-org-id", "sec-*", "orig*"}, StreamIdleTimeoutInSeconds: 1}},
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-*", "x-org-id", "sec-*", "orig*"}, StreamIdleTimeoutInSeconds: 1}},
 	}}
 	config.RebuildProviderForwardMatcher()
 	pool := bfws.NewPool(&schemas.WSPoolConfig{MaxTotalConnections: maxConns})
 	t.Cleanup(pool.Close)
+	store := &pinHandlerStore{forwardWSHandlerStore: forwardWSHandlerStore{forward: config.GetProviderForwardMatcher()}}
 	h := &WSResponsesHandler{
 		client: client, config: config, pool: pool, sessions: bfws.NewSessionManager(10),
-		handlerStore: forwardWSHandlerStore{forward: config.GetProviderForwardMatcher()},
+		handlerStore: store,
 		upgrader:     websocket.FastHTTPUpgrader{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }},
 	}
 	r := router.New()
@@ -1652,7 +1818,7 @@ func newPinHarness(t *testing.T, baseURL string, forward []string, maxConns int)
 	server := &fasthttp.Server{Handler: r.Handler}
 	go server.Serve(ln) //nolint:errcheck
 	t.Cleanup(func() { _ = server.Shutdown() })
-	return &pinHarness{t: t, account: account, client: client, pool: pool, plugin: plugin, addr: ln.Addr().String(), handler: h}
+	return &pinHarness{t: t, account: account, client: client, pool: pool, plugin: plugin, store: store, addr: ln.Addr().String(), handler: h}
 }
 
 // dial opens a client session with the given upgrade headers.
@@ -2365,9 +2531,596 @@ func TestNativeWSCheckoutPolicyFollowsTheServingGeneration(t *testing.T) {
 		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
 	}}}
 	require.True(t, h.tryNativeWSUpstream(session, ctx, req, []byte(`{"type":"response.create","model":"gpt-realtime","input":"hi"}`)))
-	require.Nil(t, session.Upstream(), "a forwarding provider's turn releases its private connection and never pins a pooled one")
+	pinned := session.Upstream()
+	require.NotNil(t, pinned, "the session pins its private connection")
+	require.True(t, pinned.FreshOnly(), "a forwarding provider's turn never pins a pooled connection")
+	h.endSession(clientConn, session)
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, handshakes, 1)
 	require.Equal(t, "client", handshakes[0].Get("X-Team-Id"), "the serving generation's list selects the header")
+}
+
+// TestResponsesWSSessionPinsPrivateUpstream pins one private upstream connection per Responses
+// WebSocket session of a provider with a forward_headers list, and of a session that carries
+// request-scoped x-bf-eh-* headers: later turns reuse it with no new handshake (so an unstored
+// response chains on the next turn), the pin is dropped and redialed after admission when the
+// provider's list, key or endpoint, or a header a pre-hook writes, changes, two sessions never
+// share a socket, and a refused turn writes nothing upstream and keeps the pin.
+func TestResponsesWSSessionPinsPrivateUpstream(t *testing.T) {
+	t.Run("two turns reuse one socket with one handshake", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, ""))
+		handshakes, messages, _ := up.snapshot()
+		require.Len(t, handshakes, 1, "the second turn must reuse the session's socket")
+		require.Equal(t, []string{"client"}, handshakes[0].Values("X-Team-Id"), "the handshake carried the forwarded header once")
+		require.Equal(t, 2, messages)
+	})
+
+	t.Run("an unstored response chains on the next turn", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		first := responseID(t, h.turn(conn, ""))
+		second := h.turn(conn, first)
+		require.NotContains(t, second, "previous_response_not_found", "turn 2 must reach the socket that served turn 1")
+		responseID(t, second)
+	})
+
+	transitions := []struct {
+		name      string
+		initial   []string
+		before    int                     // turns before the change
+		change    func(a *pinTestAccount) // nil: no reload
+		upstream2 bool                    // the change points the provider at a second upstream
+		check     func(t *testing.T, redial http.Header)
+	}{
+		{"list changed", []string{"x-team-id"}, 2, func(a *pinTestAccount) { a.forward = []string{"x-team-id", "x-org-id"} }, false,
+			func(t *testing.T, redial http.Header) { require.Equal(t, "org", redial.Get("X-Org-Id")) }},
+		{"list removed", []string{"x-team-id"}, 2, func(a *pinTestAccount) { a.forward = nil }, false,
+			func(t *testing.T, redial http.Header) {
+				require.Empty(t, redial.Get("X-Team-Id"), "a provider without a list forwards nothing")
+			}},
+		{"list added", nil, 2, func(a *pinTestAccount) { a.forward = []string{"x-team-id"} }, false,
+			func(t *testing.T, redial http.Header) { require.Equal(t, "client", redial.Get("X-Team-Id")) }},
+		{"key changed", []string{"x-team-id"}, 2, func(a *pinTestAccount) { a.keyID = "k2" }, false,
+			func(t *testing.T, redial http.Header) { require.Equal(t, "Bearer sk-k2", redial.Get("Authorization")) }},
+		{"endpoint changed", []string{"x-team-id"}, 2, nil, true,
+			func(t *testing.T, redial http.Header) { require.Equal(t, "client", redial.Get("X-Team-Id")) }},
+	}
+	for _, tc := range transitions {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newPinUpstream(t)
+			up2 := newPinUpstream(t)
+			h := newPinHarness(t, up.srv.URL, tc.initial, 10)
+			conn := h.dial(http.Header{"X-Team-Id": {"client"}, "X-Org-Id": {"org"}})
+			defer conn.Close()
+			for i := 0; i < tc.before; i++ {
+				responseID(t, h.turn(conn, ""))
+			}
+			if tc.upstream2 {
+				h.reload(func(a *pinTestAccount) { a.baseURL = up2.srv.URL })
+			} else {
+				h.reload(tc.change)
+			}
+			responseID(t, h.turn(conn, ""))
+			responseID(t, h.turn(conn, ""))
+			first, _, _ := up.snapshot()
+			second, _, _ := up2.snapshot()
+			all := append(first, second...)
+			require.Len(t, all, 2, "one socket before the change, one after it, each reused")
+			tc.check(t, all[1])
+		})
+	}
+
+	t.Run("a header a pre-hook writes is part of the pin", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		h.plugin.extra.Store("a")
+		responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, ""))
+		h.plugin.extra.Store("b")
+		responseID(t, h.turn(conn, ""))
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 2, "the same pre-hook header reuses the socket, a changed one redials")
+		require.Equal(t, "a", handshakes[0].Get("X-Plugin"))
+		require.Equal(t, "b", handshakes[1].Get("X-Plugin"))
+	})
+
+	t.Run("a header only a pre-hook writes takes a private socket", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		conn := h.dial(http.Header{})
+		defer conn.Close()
+		h.plugin.extra.Store("a")
+		responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, ""))
+		h.plugin.extra.Store("b")
+		responseID(t, h.turn(conn, ""))
+		handshakes, _, _ := up.snapshot()
+		// The first turn checks a pooled socket out before the pre-hooks, as v2.10.0 does, and hands
+		// it back unused once the pre-hook header makes the turn private.
+		require.Len(t, handshakes, 3, "with no list and no x-bf-eh headers, a pre-hook header still decides private, and a changed one redials")
+		require.Empty(t, handshakes[0].Get("X-Plugin"), "the optimistic pooled checkout carries no client header")
+		require.Equal(t, "a", handshakes[1].Get("X-Plugin"))
+		require.Equal(t, "b", handshakes[2].Get("X-Plugin"))
+	})
+
+	t.Run("a list removed while a pre-hook adds a header stays private", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		h.plugin.extra.Store("a")
+		responseID(t, h.turn(conn, ""))
+		h.reload(func(a *pinTestAccount) { a.forward = nil })
+		responseID(t, h.turn(conn, ""))
+		h.plugin.extra.Store("b")
+		responseID(t, h.turn(conn, ""))
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 3, "each change redials; a pooled pin would have kept the stale X-Plugin")
+		require.Equal(t, "client", handshakes[0].Get("X-Team-Id"))
+		require.Empty(t, handshakes[1].Get("X-Team-Id"), "the removed list forwards nothing")
+		require.Equal(t, "a", handshakes[1].Get("X-Plugin"))
+		require.Equal(t, "b", handshakes[2].Get("X-Plugin"))
+	})
+
+	t.Run("two sessions never share a private socket", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		a := h.dial(http.Header{"X-Team-Id": {"a"}})
+		defer a.Close()
+		b := h.dial(http.Header{"X-Team-Id": {"b"}})
+		defer b.Close()
+		a1, b1 := responseID(t, h.turn(a, "")), responseID(t, h.turn(b, ""))
+		a2, b2 := responseID(t, h.turn(a, a1)), responseID(t, h.turn(b, b1))
+		conn := func(id string) string { return strings.Split(id, "_")[1] }
+		require.Equal(t, conn(a1), conn(a2), "session a stays on its socket")
+		require.Equal(t, conn(b1), conn(b2), "session b stays on its socket")
+		require.NotEqual(t, conn(a1), conn(b1), "the sessions never share a socket")
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 2)
+	})
+
+	t.Run("a refused turn writes nothing upstream and keeps the pin", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		first := responseID(t, h.turn(conn, ""))
+		h.plugin.refuse.Store(true)
+		require.Contains(t, h.turn(conn, ""), "budget exceeded")
+		_, messages, _ := up.snapshot()
+		require.Equal(t, 1, messages, "the refused turn wrote nothing upstream")
+		h.plugin.refuse.Store(false)
+		responseID(t, h.turn(conn, first))
+		handshakes, messages, _ := up.snapshot()
+		require.Len(t, handshakes, 1, "the pin survived the refused turn")
+		require.Equal(t, 2, messages)
+	})
+
+	t.Run("x-bf-eh session pins its socket and dials after admission", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		conn := h.dial(http.Header{"X-Bf-Eh-X-Trace": {"t1"}})
+		defer conn.Close()
+		h.plugin.refuse.Store(true)
+		require.Contains(t, h.turn(conn, ""), "budget exceeded")
+		handshakes, _, _ := up.snapshot()
+		require.Empty(t, handshakes, "a refused turn must not dial with the client's headers")
+		h.plugin.refuse.Store(false)
+		first := responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, first))
+		handshakes, _, _ = up.snapshot()
+		require.Len(t, handshakes, 1)
+		require.Equal(t, "t1", handshakes[0].Get("X-Trace"))
+	})
+
+	// requireRedial runs two turns, applies change, runs two more and returns the two handshakes:
+	// one socket before the change and one after it, each reused.
+	requireRedial := func(t *testing.T, h *pinHarness, up *pinUpstream, conn *websocket.Conn, change func()) (before, after http.Header) {
+		t.Helper()
+		responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, ""))
+		change()
+		responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, ""))
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 2, "the change redials once and the new socket is reused")
+		return handshakes[0], handshakes[1]
+	}
+
+	t.Run("a global denylist change between turns redials without the denied header", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id", "x-org-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}, "X-Org-Id": {"org"}})
+		defer conn.Close()
+		before, after := requireRedial(t, h, up, conn, func() {
+			h.store.deny.Store(lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-org-id"}}))
+		})
+		require.Equal(t, "org", before.Get("X-Org-Id"))
+		require.Empty(t, after.Get("X-Org-Id"), "the denied header is gone from the redial")
+		require.Equal(t, "client", after.Get("X-Team-Id"))
+	})
+
+	t.Run("an MCP allowlist change between turns redials", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-*"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		before, after := requireRedial(t, h, up, conn, func() { h.store.mcp.Store(&schemas.WhiteList{"x-team-id"}) })
+		require.Equal(t, "client", before.Get("X-Team-Id"))
+		require.Empty(t, after.Get("X-Team-Id"), "a header an MCP client names forwards only on an exact entry")
+	})
+
+	t.Run("a pre-hook that changes a forwarded value redials", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		before, after := requireRedial(t, h, up, conn, func() { h.plugin.forward.Store("plugin") })
+		require.Equal(t, "client", before.Get("X-Team-Id"))
+		require.Equal(t, "plugin", after.Get("X-Team-Id"))
+	})
+
+	t.Run("a refreshed credential under the same key ID keeps the socket", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		first := responseID(t, h.turn(conn, ""))
+		h.account.set(func(a *pinTestAccount) { a.secret = "sk-refreshed" })
+		second := h.turn(conn, first)
+		require.NotContains(t, second, "previous_response_not_found", "a refreshed token must not break the unstored chain")
+		responseID(t, second)
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 1, "the provider's own credential headers are not part of the pin")
+		require.Equal(t, "Bearer sk-k1", handshakes[0].Get("Authorization"))
+	})
+
+	t.Run("removing the list does not dial before the pre-hooks admit the turn", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		responseID(t, h.turn(conn, ""))
+		h.reload(func(a *pinTestAccount) { a.forward = nil })
+		h.plugin.refuse.Store(true)
+		require.Contains(t, h.turn(conn, ""), "budget exceeded")
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 1, "a refused turn dials nothing")
+		h.plugin.refuse.Store(false)
+		responseID(t, h.turn(conn, ""))
+		handshakes, _, _ = up.snapshot()
+		require.Len(t, handshakes, 2, "the admitted turn redials")
+		require.Empty(t, handshakes[1].Get("X-Team-Id"), "a provider without a list forwards nothing")
+	})
+
+	t.Run("a refused turn of a pooled session keeps its checkout pinned, as v2.10.0 does", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		conn := h.dial(nil)
+		defer conn.Close()
+		h.plugin.refuse.Store(true)
+		require.Contains(t, h.turn(conn, ""), "budget exceeded")
+		handshakes, messages, _ := up.snapshot()
+		require.Len(t, handshakes, 1, "the pooled checkout runs before the pre-hooks")
+		require.Zero(t, messages, "a refused turn writes nothing upstream")
+		h.plugin.refuse.Store(false)
+		first := responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, first))
+		handshakes, _, _ = up.snapshot()
+		require.Len(t, handshakes, 1, "the admitted turns reuse the pinned checkout")
+	})
+
+	t.Run("a pooled checkout that fails after admission closes the native attempt", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		conn := h.dial(nil)
+		defer conn.Close()
+		h.plugin.extra.Store("a")
+		responseID(t, h.turn(conn, "")) // the session now holds a private pin
+		h.plugin.extra.Store("")
+		h.pool.Close() // so the post-admission pooled checkout that replaces it fails
+		responseID(t, h.turn(conn, ""))
+		require.Contains(t, h.plugin.postErrors(), "failed to get upstream websocket",
+			"the admitted native attempt gets its post-hook with the checkout failure before the bridge")
+		_, _, bridged := up.snapshot()
+		require.Len(t, bridged, 1, "the turn is served by the HTTP bridge")
+	})
+
+	t.Run("the serving generation decides the checkout while the capture union lags", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 10)
+		h.handler.config.Providers[schemas.OpenAI] = configstore.ProviderConfig{NetworkConfig: &schemas.NetworkConfig{}}
+		h.handler.config.RebuildProviderForwardMatcher()
+		require.Nil(t, h.handler.config.GetProviderForwardMatcher())
+		conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+		defer conn.Close()
+		responseID(t, h.turn(conn, ""))
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 1)
+		require.Equal(t, "client", handshakes[0].Get("X-Team-Id"))
+	})
+
+	t.Run("regression: a session without forwarded headers pools and pins as before", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		conn := h.dial(nil)
+		defer conn.Close()
+		first := responseID(t, h.turn(conn, ""))
+		responseID(t, h.turn(conn, first))
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 1)
+		require.Empty(t, handshakes[0].Get("X-Team-Id"))
+	})
+}
+
+// TestResponsesWSCloseReleasesPinnedSlotsOnce pins that shutting the handler down while sessions
+// hold a pinned upstream (private or pooled) releases each slot through the pool exactly once:
+// session shutdown owns the release, whether the handler or the client ends the session first.
+func TestResponsesWSCloseReleasesPinnedSlotsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		forward []string
+	}{{"private pin", []string{"x-team-id"}}, {"pooled pin", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newPinUpstream(t)
+			h := newPinHarness(t, up.srv.URL, tc.forward, 1)
+			conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+			responseID(t, h.turn(conn, ""))
+			h.handler.Close()
+			h.requireOnePoolSlot(conn, up.wsURL())
+		})
+	}
+}
+
+// TestResponsesWSPrivatePinReleasesItsSlotOnce drives each exit that ends a native turn on a
+// session holding a private pin and proves, after the session ends, that the pool holds its one
+// slot exactly once again: no exit leaks it and none releases it twice.
+func TestResponsesWSPrivatePinReleasesItsSlotOnce(t *testing.T) {
+	for _, mode := range []string{"", "close_after_read", "encrypted_refusal", "stall", "refuse_redial"} {
+		name := mode
+		if name == "" {
+			name = "normal session end"
+		}
+		t.Run(name, func(t *testing.T) {
+			up := newPinUpstream(t)
+			up2 := newPinUpstream(t)
+			h := newPinHarness(t, up.srv.URL, []string{"x-team-id"}, 1)
+			conn := h.dial(http.Header{"X-Team-Id": {"client"}})
+			responseID(t, h.turn(conn, ""))
+			switch mode {
+			case "":
+			case "refuse_redial":
+				up2.mode.Store("refuse_upgrade")
+				h.reload(func(a *pinTestAccount) { a.baseURL = up2.srv.URL })
+				h.turn(conn, "")
+			default:
+				up.mode.Store(mode)
+				h.turn(conn, "")
+			}
+			h.requireOnePoolSlot(conn, up.wsURL())
+		})
+	}
+}
+
+// TestResponsesWSFeatureOffCheckoutMatchesV2100 pins the pooled checkout order of a session with no
+// forward_headers list, no x-bf-eh headers and no private pin: the checkout runs before the
+// pre-hooks, as in v2.10.0, so a failed checkout falls back to the HTTP bridge before any hook
+// runs (one billable pre-hook pass, the bridge's). When a pre-hook then adds a header, the pooled
+// checkout is discarded unused (never idled, so another caller cannot borrow a socket that
+// authenticated with this caller's key, and its slot fits the private socket) and the turn dials
+// privately. A session that holds a private pin checks nothing out before admission, so a refused
+// turn keeps its pin.
+func TestResponsesWSFeatureOffCheckoutMatchesV2100(t *testing.T) {
+	turnDirect := func(t *testing.T, h *pinHarness, session *bfws.Session) bool {
+		ctx, cancel := createBifrostContextFromHeaders(h.handler.handlerStore, &sessionHeaders{headers: map[string][]string{}})
+		defer cancel()
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime", Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}}}
+		return h.handler.tryNativeWSUpstream(session, ctx, req, []byte(`{"type":"response.create","model":"gpt-realtime","input":"hi"}`))
+	}
+	newSession := func(t *testing.T) *bfws.Session {
+		clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upgrader := newWSTestUpgrader()
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			for {
+				if _, _, err := c.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}))
+		t.Cleanup(clientSrv.Close)
+		clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+		require.NoError(t, err)
+		session := bfws.NewSession(clientConn)
+		t.Cleanup(session.Close)
+		return session
+	}
+
+	t.Run("a failed pooled checkout falls back before any hook runs", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		h.pool.Close() // every checkout now fails
+		require.False(t, turnDirect(t, h, newSession(t)), "the turn falls back to the HTTP bridge")
+		require.Zero(t, h.plugin.preCalls.Load(), "no pre-hook runs before the bridge, so the bridge's pass is the only one")
+		require.Empty(t, h.plugin.postErrors(), "no native attempt was opened, so no post-hook closes one")
+	})
+
+	turnAs := func(t *testing.T, h *pinHarness, session *bfws.Session, providerKey string) bool {
+		ctx, cancel := createBifrostContextFromHeaders(h.handler.handlerStore, &sessionHeaders{
+			authorization: "Bearer " + providerKey, headers: map[string][]string{"x-bf-direct-key": {"true"}},
+		})
+		defer cancel()
+		req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime", Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}}}
+		return h.handler.tryNativeWSUpstream(session, ctx, req, []byte(`{"type":"response.create","model":"gpt-realtime","input":"hi"}`))
+	}
+
+	// Every direct key has the same key ID, so a socket left idle under one caller's key would be
+	// borrowed by the next caller with another key. The unused checkout is discarded, never idled.
+	t.Run("an unused checkout under one caller's direct key never reaches another caller", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 4)
+		h.store.allowDirectKeys = true
+		h.plugin.extra.Store("a")
+		require.True(t, turnAs(t, h, newSession(t), "sk-caller-a"))
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 2)
+		require.Equal(t, "Bearer sk-caller-a", handshakes[0].Get("Authorization"), "the speculative checkout authenticated with caller A's key")
+		h.plugin.extra.Store("")
+		session := newSession(t)
+		require.True(t, turnAs(t, h, session, "sk-caller-b"))
+		handshakes, _, _ = up.snapshot()
+		require.Len(t, handshakes, 3, "caller B dialed its own socket instead of borrowing caller A's")
+		require.Equal(t, "Bearer sk-caller-b", handshakes[2].Get("Authorization"))
+	})
+
+	// The unused checkout gives its capacity slot back, so a pool with one slot still fits the
+	// private socket the turn needs.
+	t.Run("an unused checkout frees its slot for the private socket", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 1)
+		session := newSession(t)
+		h.plugin.extra.Store("a")
+		require.True(t, turnDirect(t, h, session), "the turn stays native on a one-slot pool")
+		pinned := session.Upstream()
+		require.NotNil(t, pinned)
+		require.True(t, pinned.FreshOnly(), "on the private socket")
+		require.Empty(t, h.plugin.postErrors(), "no attempt was abandoned")
+	})
+
+	t.Run("a pre-hook header discards the pooled checkout unused", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 2)
+		session := newSession(t)
+		h.plugin.extra.Store("a")
+		require.True(t, turnDirect(t, h, session), "the turn stays native")
+		pinned := session.Upstream()
+		require.NotNil(t, pinned)
+		require.True(t, pinned.FreshOnly(), "the pre-hook header makes the turn private")
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 2)
+		require.Empty(t, handshakes[0].Get("X-Plugin"), "the pooled checkout carried no client header")
+		require.Equal(t, "a", handshakes[1].Get("X-Plugin"))
+		require.Empty(t, h.plugin.postErrors(), "no attempt was abandoned")
+		again, err := h.pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: "k1", Endpoint: up.wsURL()}, nil, nil)
+		require.NoError(t, err)
+		defer h.pool.Discard(again)
+		handshakes, _, _ = up.snapshot()
+		require.Len(t, handshakes, 3, "the unused pooled socket was discarded, never left idle for another turn")
+	})
+
+	t.Run("a refused turn keeps the session's private pin", func(t *testing.T) {
+		up := newPinUpstream(t)
+		h := newPinHarness(t, up.srv.URL, nil, 10)
+		session := newSession(t)
+		h.plugin.extra.Store("a")
+		require.True(t, turnDirect(t, h, session))
+		pinned := session.Upstream()
+		require.NotNil(t, pinned)
+		require.True(t, pinned.FreshOnly())
+		h.plugin.extra.Store("")
+		h.plugin.refuse.Store(true)
+		require.True(t, turnDirect(t, h, session), "a refused turn is answered on the session")
+		require.Same(t, pinned, session.Upstream(), "a refused turn leaves the private pin in place")
+		require.False(t, pinned.IsClosed(), "and open")
+		handshakes, _, _ := up.snapshot()
+		require.Len(t, handshakes, 2, "the refused turn checked nothing out")
+	})
+}
+
+// BenchmarkResponsesTurnUpstreamSetup measures one native Responses WebSocket turn through
+// tryNativeWSUpstream against a local upstream, for a provider with no forward_headers list (the
+// pooled pin is reused), for the first turn of a session to a provider with a list (a fresh-only
+// dial with the handshake headers built: the cost every such turn paid before the session pin),
+// and for a later turn of that session (the private pin is reused: no dial; the handshake headers
+// are built and compared). In the first-turn case the upstream closes each connection after its
+// reply and the benchmark waits for that close, untimed, before releasing the connection: the
+// gateway then closes passively and keeps no ephemeral port in TIME_WAIT, so -count 10 does not
+// exhaust the local port range.
+func BenchmarkResponsesTurnUpstreamSetup(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		forward  []string
+		newEvery bool // a new session per turn, so every turn is a first turn
+	}{
+		{"no_list", nil, false},
+		{"list_first_turn", []string{"x-team-id"}, true},
+		{"list_reused_turn", []string{"x-team-id"}, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			up := newPinUpstream(b)
+			if tc.newEvery {
+				up.mode.Store("close_after_reply")
+			}
+			h := newPinHarness(b, up.srv.URL, tc.forward, 1000)
+			clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upgrader := newWSTestUpgrader()
+				c, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				for {
+					if _, _, err := c.ReadMessage(); err != nil {
+						return
+					}
+				}
+			}))
+			defer clientSrv.Close()
+			clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
+			require.NoError(b, err)
+			defer clientConn.Close()
+			setup := &sessionHeaders{headers: map[string][]string{"x-team-id": {"client"}}}
+			event := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hi"}`)
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime", Input: []schemas.ResponsesMessage{{
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}}}
+			session := bfws.NewSession(clientConn)
+			release := func(s *bfws.Session) {
+				if pinned := s.TakeUpstream(); pinned != nil {
+					if tc.newEvery {
+						for !pinned.IsClosed() {
+							if _, _, err := pinned.ReadMessage(); err != nil {
+								break
+							}
+						}
+					}
+					h.pool.Discard(pinned)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if tc.newEvery {
+					b.StopTimer()
+					release(session)
+					session = bfws.NewSession(clientConn)
+					b.StartTimer()
+				}
+				ctx, cancel := createBifrostContextFromHeaders(h.handler.handlerStore, setup)
+				if !h.handler.tryNativeWSUpstream(session, ctx, req, event) {
+					b.Fatal("the turn fell back to the HTTP bridge")
+				}
+				cancel()
+			}
+			b.StopTimer()
+			release(session)
+		})
+	}
 }
