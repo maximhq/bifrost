@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -2462,4 +2463,17 @@ func TestExtraParamsReadRawJSON(t *testing.T) {
 	assert.False(t, ok, "a raw JSON string names no bool")
 	_, ok = extraParamBool(json.RawMessage(nil))
 	assert.False(t, ok, "an empty raw message marshals as null and names nothing")
+}
+
+// BenchmarkRawBodyStoresResponse measures reading the store setting of a raw Responses body with a
+// 1 MiB input and an explicit store field. The fields are read in place: 0 B/op.
+func BenchmarkRawBodyStoresResponse(b *testing.B) {
+	body := []byte(`{"model":"gpt-4o","input":"` + strings.Repeat("a", 1<<20) + `","store":false}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if rawBodyStoresResponse(body) {
+			b.Fatal("store:false read as stored")
+		}
+	}
 }

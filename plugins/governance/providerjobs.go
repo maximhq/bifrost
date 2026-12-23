@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -1620,9 +1621,10 @@ func rawBodyStoresResponse(body []byte) bool {
 	if !bytes.Contains(body, []byte(`"store"`)) {
 		return true
 	}
+	// gjson.ParseBytes copies the body; a string view of the bytes reads the fields in place.
 	last := gjson.Result{}
-	gjson.ParseBytes(body).ForEach(func(key, value gjson.Result) bool {
-		if key.String() == "store" {
+	gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body))).ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "store" {
 			last = value
 		}
 		return true
