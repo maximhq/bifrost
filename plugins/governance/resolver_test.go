@@ -2182,7 +2182,7 @@ func BenchmarkCallerCredentialAccess(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if runsAsWritten(ctx) {
-					_ = literalAccessFor(access, plugin.modelCatalog, plugin.inMemoryStore, callerCredentialServes(ctx, plugin.inMemoryStore, schemas.Anthropic, schemas.ChatCompletionRequest))
+					_ = literalAccessFor(access, plugin.modelCatalog, plugin.inMemoryStore, isCallerCredentialUsed(ctx, plugin.inMemoryStore, schemas.Anthropic, schemas.ChatCompletionRequest))
 				}
 			}
 		})

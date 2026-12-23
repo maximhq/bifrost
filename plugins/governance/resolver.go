@@ -173,7 +173,7 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 		// alias is resolved for it, so it is held to its literal name.
 		modelAccess := access
 		if evaluationRequest.LiteralModel || runsAsWritten(ctx) {
-			modelAccess = literalAccessFor(access, r.modelCatalog, r.governanceInMemoryStore, callerCredentialServes(ctx, r.governanceInMemoryStore, provider, requestType))
+			modelAccess = literalAccessFor(access, r.modelCatalog, r.governanceInMemoryStore, isCallerCredentialUsed(ctx, r.governanceInMemoryStore, provider, requestType))
 		}
 		if !modelAccess.IsModelAllowed(string(provider), model) {
 			return &EvaluationResult{
@@ -343,7 +343,7 @@ func plainModelName(model string) bool {
 // still applies, but on a copy with its keys cleared: key aliases are the only thing
 // IsModelAllowedForProvider reads them for. Without a catalog names match as written.
 //
-// callerCredential says the caller's own credential serves the request (see callerCredentialServes).
+// callerCredential says the caller's own credential serves the request (see isCallerCredentialUsed).
 // An unrestricted allowlist then allows every model: the catalog answers one with what the configured
 // keys can serve, and none of them is used. Explicit lists and blacklists are matched as always. A name
 // that is not a plain one (see plainModelName) still needs the catalog to know it.

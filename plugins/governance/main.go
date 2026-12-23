@@ -810,7 +810,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 		}
 		access := g.Access()
 		if access != nil && runsAsWritten(ctx) {
-			access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, callerCredentialServes(ctx, p.inMemoryStore, evaluationRequest.Provider, evaluationRequest.RequestType))
+			access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, isCallerCredentialUsed(ctx, p.inMemoryStore, evaluationRequest.Provider, evaluationRequest.RequestType))
 		}
 		return resolveLimitsWith(ctx, p.store, access, evaluationRequest.Provider, evaluationRequest.Model)
 	}()
@@ -1106,7 +1106,7 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 
 // ResolveFallbackAccess is the access a fallback on provider will be matched against, asked before
 // the chain runs. Core drops the first attempt's direct key and key pins before any fallback, so none
-// of them counts; a token that skips key selection stays (see callerCredentialServes). A key the fallback
+// of them counts; a token that skips key selection stays (see isCallerCredentialUsed). A key the fallback
 // itself pins is not known here, so an alias is judged over every key the permit allows.
 func (p *GovernancePlugin) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
 	access, err := p.ResolveAccess(ctx)
@@ -1801,7 +1801,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// become in the meantime.
 	access := ctx.Grant().Access()
 	if access != nil && (requestType == schemas.ListModelsRequest || requestType == schemas.PassthroughRequest) && runsAsWritten(ctx) {
-		access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, callerCredentialServes(ctx, p.inMemoryStore, provider, requestType))
+		access = literalAccessFor(access, p.modelCatalog, p.inMemoryStore, isCallerCredentialUsed(ctx, p.inMemoryStore, provider, requestType))
 	}
 
 	// A request that presented something sees only the models it may use, and a credential that

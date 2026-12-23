@@ -223,12 +223,12 @@ func hasDirectKeyAuth(ctx *schemas.BifrostContext) bool {
 	return ok
 }
 
-// callerCredentialServes reports whether the caller's own credential, not a configured key, is what
+// isCallerCredentialUsed reports whether the caller's own credential, not a configured key, is what
 // this attempt sends to provider: a direct key, or a token that skips key selection on a provider core
 // skips it for. The skip flag stays on the context across fallbacks, so the provider is checked the
 // way core checks it; core drops a direct key before any fallback. A keyless custom provider is sent
 // no key at all, a direct one included.
-func callerCredentialServes(ctx *schemas.BifrostContext, store InMemoryStore, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
+func isCallerCredentialUsed(ctx *schemas.BifrostContext, store InMemoryStore, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
 	if hasDirectKeyAuth(ctx) {
 		if store == nil {
 			return true
