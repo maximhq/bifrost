@@ -149,7 +149,9 @@ func (provider *GMIProvider) Responses(ctx *schemas.BifrostContext, key schemas.
 		return nil, err
 	}
 
-	return chatResponse.ToBifrostResponsesResponse(), nil
+	responsesResponse := chatResponse.ToBifrostResponsesResponse()
+	responsesResponse.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
+	return responsesResponse, nil
 }
 
 // ResponsesStream performs a streaming responses request to the GMI Cloud API through chat completions.

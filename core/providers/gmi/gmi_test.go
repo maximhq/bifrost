@@ -204,6 +204,9 @@ func TestGMIRequestPaths(t *testing.T) {
 				if resp == nil || len(resp.Output) == 0 {
 					t.Fatalf("expected responses output, got %#v", resp)
 				}
+				if resp.ExtraFields.ConvertedRequestType != schemas.ChatCompletionRequest {
+					t.Errorf("ConvertedRequestType = %q, want %q", resp.ExtraFields.ConvertedRequestType, schemas.ChatCompletionRequest)
+				}
 			},
 		},
 		{
