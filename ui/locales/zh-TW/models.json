@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "虛擬金鑰已輪換。舊金鑰在 {{when}} 前仍然有效。",
 		"editDescriptionLong": "更新虛擬金鑰配置與許可權。",
 		"createDescriptionLong": "建立帶有特定許可權、預算與速率限制的新虛擬金鑰。",
-		"managedEditHelp": "此虛擬金鑰屬於存取配置檔案。它可以存取和花費的內容由配置檔案決定：金鑰本身只攜帶名稱和描述。",
+		"managedEditHelp": "此虛擬金鑰屬於存取設定檔。它可以存取的內容和可以花費的金額由設定檔決定。你仍可以重新命名或停用該金鑰，並變更其內容記錄和中繼資料。",
 		"managedCreateHelp": "此虛擬金鑰將由你的存取配置檔案管理。請設定名稱和描述；供應商、預算、速率限制和 MCP 存取會在建立時從配置檔案應用。",
 		"managedCreateHelpNamed": "此虛擬金鑰將由你的存取配置檔案 <name>{{name}}</name> 管理。請設定名稱和描述；供應商、預算、速率限制和 MCP 存取會在建立時從配置檔案應用。",
 		"teamLockedHelp": "正在團隊 <name>{{name}}</name> 下建立此虛擬金鑰。團隊分配已預設；其他欄位仍可編輯。",
@@ -1394,7 +1394,6 @@
 			"removeAria": "移除虛擬金鑰"
 		},
 		"ownerProfileNoticeUnnamed": "由此 {{owner}} 的存取設定檔管理。其預算、速率限制和供應商設定會套用至此金鑰。",
-		"managedByProfileToggleHint": "此虛擬金鑰由存取設定檔管理。請在設定檔中啟用或停用。",
 		"noUpdatePermission": "您沒有更新虛擬金鑰的權限。"
 	},
 	"modelLimits": {

@@ -1,0 +1,1 @@
+- fix: a virtual key governed by an access profile can be enabled and disabled from the keys table and its edit sheet, whether it belongs to a user, team, business unit or customer (Enterprise)

@@ -75,7 +75,7 @@ When a user receives a profile:
 
 1. **User copy** - Bifrost copies the profile to the user, with its own budget and rate-limit counters. Each user's usage is tracked separately.
 2. **Virtual key** - A user with no virtual key is issued one. A key is never attached to a profile directly: it belongs to the user, and is governed by every profile the user holds. That is why it keeps working as their profiles change.
-3. **Locked key** - Only the name and description of a virtual key can be edited, so the policy can't be worked around. To change what the key allows, edit the profile.
+3. **Locked key** - The key's providers, budgets, rate limits and tool access can't be edited, so the policy can't be worked around. To change what the key allows, edit the profile. The key can still be renamed or [deactivated](#deactivate-a-key).
 
 When a user loses their last profile, their virtual keys are removed.
 
@@ -201,7 +201,15 @@ A virtual key is never attached to a profile directly. Every key has at most one
 
 ### Keys are locked when their owner holds a profile
 
-A key whose owner holds a profile can't be edited directly, except for its name and description. This stops a user who can edit keys from loosening their own policy. To change what the key allows, edit the owner's profile and propagate.
+What a key can reach and spend can't be edited on the key while its owner holds a profile. This stops a user who can edit keys from loosening their own policy. To change what the key allows, edit the owner's profile and propagate.
+
+A user's key keeps its name, description, active state, content logging and metadata editable. A key owned by a team, business unit, or customer can also be deleted or moved to another owner.
+
+### Deactivate a key
+
+To stop one key without touching its owner's profile, turn off its switch under **Virtual Keys**, or **Is this key active?** in its edit sheet. Requests that present the key are refused with `403` and `virtual key is inactive` until you turn it back on. Usage and limits are kept.
+
+Deactivating a key affects only that key. Its owner's other keys keep working, and a user can still call Bifrost with their identity provider sign-in.
 
 ### Keys members create
 

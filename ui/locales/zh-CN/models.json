@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "虚拟密钥已轮换。旧密钥在 {{when}} 前仍然有效。",
 		"editDescriptionLong": "更新虚拟密钥配置与权限。",
 		"createDescriptionLong": "创建带有特定权限、预算与速率限制的新虚拟密钥。",
-		"managedEditHelp": "此虚拟密钥属于访问配置文件。它可以访问和花费的内容由配置文件决定：密钥本身只携带名称和描述。",
+		"managedEditHelp": "此虚拟密钥属于访问配置文件。它可以访问的内容和可以花费的金额由配置文件决定。你仍可以重命名或停用该密钥，并更改其内容日志记录和元数据。",
 		"managedCreateHelp": "此虚拟密钥将由你的访问配置文件管理。请设置名称和描述；供应商、预算、速率限制和 MCP 访问会在创建时从配置文件应用。",
 		"managedCreateHelpNamed": "此虚拟密钥将由你的访问配置文件 <name>{{name}}</name> 管理。请设置名称和描述；供应商、预算、速率限制和 MCP 访问会在创建时从配置文件应用。",
 		"teamLockedHelp": "正在团队 <name>{{name}}</name> 下创建此虚拟密钥。团队分配已预设；其他字段仍可编辑。",
@@ -1394,7 +1394,6 @@
 		"leavesGoverningOwnerUser": "如果分配给此密钥的用户有访问配置文件，该配置文件将接管此密钥，密钥会继续正常工作；否则请在下方配置，否则密钥将拒绝请求。",
 		"leavesGoverningOwnerUnassigned": "请在下方配置，否则取消分配后密钥将拒绝请求。",
 		"ownerProfileNoticeUnnamed": "由此{{owner}}的访问配置文件进行治理。其预算、速率限制和供应商设置适用于此密钥。",
-		"managedByProfileToggleHint": "此虚拟密钥由访问配置文件管理。请在配置文件中启用或停用。",
 		"noUpdatePermission": "您没有更新虚拟密钥的权限。"
 	},
 	"modelLimits": {

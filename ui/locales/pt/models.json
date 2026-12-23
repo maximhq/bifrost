@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "Chave virtual rodada com sucesso. A chave anterior permanece válida até {{when}}.",
 		"editDescriptionLong": "Atualize a configuração e as permissões da chave virtual.",
 		"createDescriptionLong": "Crie uma nova chave virtual com permissões, orçamentos e limites de taxa específicos.",
-		"managedEditHelp": "Esta chave virtual pertence a um perfil de acesso. O que pode alcançar e o que pode gastar são do perfil: a própria chave só transporta um nome e uma descrição.",
+		"managedEditHelp": "Esta chave virtual pertence a um perfil de acesso. O perfil define o que pode alcançar e o que pode gastar. Ainda pode mudar o nome da chave, desativá-la e alterar o registo de conteúdo e os metadados.",
 		"managedCreateHelp": "Esta chave virtual será gerida pelo seu perfil de acesso. Defina um nome e uma descrição; fornecedores, orçamentos, limites de taxa e acesso MCP são aplicados pelo perfil.",
 		"managedCreateHelpNamed": "Esta chave virtual será gerida pelo seu perfil de acesso <name>{{name}}</name>. Defina um nome e uma descrição; fornecedores, orçamentos, limites de taxa e acesso MCP são aplicados pelo perfil.",
 		"teamLockedHelp": "A criar esta chave virtual sob a equipa <name>{{name}}</name>. A atribuição de equipa está pré-definida; todos os outros campos são editáveis.",
@@ -1394,7 +1394,6 @@
 		"leavesGoverningOwnerUser": "Se o usuário a quem você atribuí-la tiver um perfil de acesso, esse perfil assumirá o controle da chave e ela continuará funcionando; caso contrário, configure-a abaixo ou ela recusará solicitações.",
 		"leavesGoverningOwnerUnassigned": "Configure-a abaixo ou ela recusará solicitações quando ficar sem atribuição.",
 		"ownerProfileNoticeUnnamed": "Governada pelo perfil de acesso deste {{owner}}. Os orçamentos, limites de taxa e provedores do perfil se aplicam a esta chave.",
-		"managedByProfileToggleHint": "Esta chave virtual é gerenciada por um perfil de acesso. Ative ou desative-a pelo perfil.",
 		"noUpdatePermission": "Você não tem permissão para atualizar chaves virtuais."
 	},
 	"modelLimits": {

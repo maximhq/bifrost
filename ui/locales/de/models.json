@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "Virtueller Schlüssel erfolgreich rotiert. Der vorherige Schlüssel bleibt bis {{when}} gültig.",
 		"editDescriptionLong": "Aktualisiere die Konfiguration und Berechtigungen des virtuellen Schlüssels.",
 		"createDescriptionLong": "Erstelle einen neuen virtuellen Schlüssel mit spezifischen Berechtigungen, Budgets und Rate-Limits.",
-		"managedEditHelp": "Dieser virtuelle Schlüssel gehört zu einem Zugriffsprofil. Was er erreichen und was er ausgeben kann, bestimmt das Profil: Der Schlüssel selbst trägt nur einen Namen und eine Beschreibung.",
+		"managedEditHelp": "Dieser virtuelle Schlüssel gehört zu einem Zugriffsprofil. Das Profil bestimmt, was er erreichen und was er ausgeben kann. Sie können den Schlüssel weiterhin umbenennen, deaktivieren und seine Inhaltsprotokollierung und Metadaten ändern.",
 		"managedCreateHelp": "Dieser virtuelle Schlüssel wird von deinem Zugriffsprofil verwaltet. Lege einen Namen und eine Beschreibung fest; Anbieter, Budgets, Rate-Limits und MCP-Zugriff werden bei der Erstellung über das Profil angewendet.",
 		"managedCreateHelpNamed": "Dieser virtuelle Schlüssel wird von deinem Zugriffsprofil <name>{{name}}</name> verwaltet. Lege einen Namen und eine Beschreibung fest; Anbieter, Budgets, Rate-Limits und MCP-Zugriff werden bei der Erstellung über das Profil angewendet.",
 		"teamLockedHelp": "Dieser virtuelle Schlüssel wird unter dem Team <name>{{name}}</name> erstellt. Die Teamzuweisung ist voreingestellt; alle anderen Felder können bearbeitet werden.",
@@ -1394,7 +1394,6 @@
 		"leavesGoverningOwnerUser": "Hat der Benutzer, dem du den Schlüssel zuweist, ein Zugriffsprofil, übernimmt dieses Profil den Schlüssel und er funktioniert weiter. Andernfalls konfiguriere ihn unten, sonst weist er Anfragen ab.",
 		"leavesGoverningOwnerUnassigned": "Konfiguriere ihn unten, sonst weist er Anfragen ab, sobald er nicht mehr zugewiesen ist.",
 		"ownerProfileNoticeUnnamed": "Wird durch das Zugriffsprofil von {{owner}} verwaltet. Dessen Budgets, Ratenlimits und Anbieter gelten für diesen Schlüssel.",
-		"managedByProfileToggleHint": "Dieser virtuelle Schlüssel wird von einem Zugriffsprofil verwaltet. Aktivieren oder deaktivieren Sie ihn im Profil.",
 		"noUpdatePermission": "Sie haben keine Berechtigung, virtuelle Schlüssel zu aktualisieren."
 	},
 	"modelLimits": {

@@ -318,14 +318,7 @@ function VKActiveSwitch({
 	onToggle: (vk: VirtualKey, checked: boolean) => Promise<void>;
 }) {
 	const { t } = useTranslation("models");
-	const { isUserProfileManaged } = useVirtualKeyUsage(vk);
-	// A user's managed key can't be toggled here even by a caller who does have update access. A
-	// key its owner's access profile governs is still the owner's key, toggled like any other.
-	const disabledReason = isUserProfileManaged
-		? t("virtualKeys.managedByProfileToggleHint")
-		: !hasUpdateAccess
-			? t("virtualKeys.noUpdatePermission")
-			: undefined;
+	const disabledReason = !hasUpdateAccess ? t("virtualKeys.noUpdatePermission") : undefined;
 
 	const control = (
 		<Switch

@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "가상 키가 성공적으로 순환되었어요. 이전 키는 {{when}}까지 유효해요.",
 		"editDescriptionLong": "가상 키 구성 및 권한을 업데이트해요.",
 		"createDescriptionLong": "특정 권한, 예산 및 속도 제한이 있는 새 가상 키를 만듭니다.",
-		"managedEditHelp": "이 가상 키는 액세스 프로필에 속해요. 도달할 수 있는 것과 지출할 수 있는 것은 프로필의 것이에요. 키 자체에는 이름과 설명만 전달돼요.",
+		"managedEditHelp": "이 가상 키는 액세스 프로필에 속해요. 접근 범위와 지출 한도는 프로필이 정해요. 키 이름 변경, 비활성화, 콘텐츠 로깅과 메타데이터 변경은 계속할 수 있어요.",
 		"managedCreateHelp": "이 가상 키는 귀하의 액세스 프로필에 의해 관리돼요. 이름과 설명을 설정하세요. 공급자, 예산, 요금 제한 및 MCP 액세스는 생성 시 프로필에서 적용돼요.",
 		"managedCreateHelpNamed": "이 가상 키는 귀하의 액세스 프로필 <name>{{name}}</name>에 의해 관리돼요. 이름과 설명을 설정하세요. 공급자, 예산, 요금 제한 및 MCP 액세스는 생성 시 프로필에서 적용돼요.",
 		"teamLockedHelp": "<name>{{name}}</name> 팀에서 이 가상 키를 생성해요. 팀 할당은 사전 설정되어 있어요. 다른 모든 필드는 편집 가능해요.",
@@ -1394,7 +1394,6 @@
 		"leavesGoverningOwnerUser": "할당할 사용자에게 액세스 프로필이 있으면 해당 프로필이 키를 관리하므로 계속 작동합니다. 그렇지 않으면 아래에서 설정해야 합니다. 설정하지 않으면 요청이 거부됩니다.",
 		"leavesGoverningOwnerUnassigned": "아래에서 설정하세요. 설정하지 않으면 할당 해제된 후 요청이 거부됩니다.",
 		"ownerProfileNoticeUnnamed": "이 키는 {{owner}}의 액세스 프로필에 따라 관리됩니다. 프로필의 예산, 요청 한도 및 공급자가 이 키에 적용됩니다.",
-		"managedByProfileToggleHint": "이 가상 키는 액세스 프로필에서 관리됩니다. 프로필에서 활성화하거나 비활성화하세요.",
 		"noUpdatePermission": "가상 키를 업데이트할 권한이 없습니다."
 	},
 	"modelLimits": {
