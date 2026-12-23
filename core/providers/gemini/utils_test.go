@@ -545,7 +545,11 @@ func TestAudioURLBudgetChargesDecodedSizeNotPadding(t *testing.T) {
 		"https://audio.example/b.wav": make([]byte, 15*1024*1024),
 	}
 	stubAudioFetch(t, func(_ context.Context, url string) (string, string, error) {
-		return "audio/wav", base64.StdEncoding.EncodeToString(payloads[url]), nil
+		encoded := base64.StdEncoding.EncodeToString(payloads[url])
+		if strings.HasSuffix(encoded, "==") {
+			encoded = encoded[:72] + "\r\n" + encoded[72:len(encoded)-1] + "\r\n=\n"
+		}
+		return "audio/wav", encoded, nil
 	})
 	require.True(t, strings.HasSuffix(base64.StdEncoding.EncodeToString(payloads["https://audio.example/a.wav"]), "=="))
 

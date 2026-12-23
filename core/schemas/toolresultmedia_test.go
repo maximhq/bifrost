@@ -295,3 +295,17 @@ func TestFlatToolAudioPlaceholderExcludesPadding(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "[audio/wav, 4 bytes returned by the tool, not shown]", got)
 }
+
+func TestFlatToolAudioPlaceholderWrappedSize(t *testing.T) {
+	for payload, size := range map[string]int{
+		"Uk\r\nlGRg=\r\n=\n":                   4,
+		"-_8":                                  2,
+		"\r\n":                                 0,
+		strings.Repeat("A", 1366) + "=\r\n=\n": 1024,
+	} {
+		block := ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/wav;base64," + payload)}
+		got, ok := ResponsesToolResultMediaPlaceholder(block)
+		require.True(t, ok)
+		assert.Equal(t, "[audio/wav, "+byteSize(size)+" returned by the tool, not shown]", got)
+	}
+}

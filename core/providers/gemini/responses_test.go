@@ -4599,3 +4599,26 @@ func TestConvertContentBlockToGeminiPart_FlatInputAudio(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, part, "raw pcm must not reach Gemini as inline audio without its sample rate")
 }
+
+func TestFunctionOutputContentAudioURLNeverFetched(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer server.Close()
+	stubAudioFetch(t, func(_ context.Context, url string) (string, string, error) {
+		resp, err := server.Client().Get(url)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return "audio/wav", "QUJD", err
+	})
+	request := responsesAudioURLRequest(server.URL)
+	request.Input[0].Type = schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput)
+	request.Input[0].ResponsesToolMessage = &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, resolve := range []func(*schemas.BifrostContext, *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error){ResolveResponsesAudioURLs, resolveInteractionsAudioURLs} {
+		resolved, err := resolve(ctx, request)
+		require.NoError(t, err)
+		require.Zero(t, requests.Load())
+		require.Same(t, request, resolved)
+	}
+}

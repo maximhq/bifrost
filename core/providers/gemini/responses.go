@@ -5589,14 +5589,22 @@ func convertResponsesToolChoiceToGemini(toolChoice *schemas.ResponsesToolChoice)
 // alone: Gemini does not take audio in functionResponse.parts, so the converter sends
 // a text placeholder and a dead URL must not fail the request.
 func ResolveResponsesAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
-	return resolveResponsesRequestAudioURLs(ctx, request, nil)
+	return resolveResponsesRequestAudioURLs(ctx, request, func(msg *schemas.ResponsesMessage) bool {
+		// generateContent handles system and developer content before tool items.
+		if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) {
+			return false
+		}
+		return isFunctionOutputMessage(msg)
+	})
 }
 
 // resolveInteractionsAudioURLs is ResolveResponsesAudioURLs for an Interactions body. It
 // skips system and developer messages, whose audio the converter drops, so a dead URL
 // there cannot fail a request that would never send it.
 func resolveInteractionsAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
-	return resolveResponsesRequestAudioURLs(ctx, request, interactionsKeepsOnlyText)
+	return resolveResponsesRequestAudioURLs(ctx, request, func(msg *schemas.ResponsesMessage) bool {
+		return interactionsKeepsOnlyText(msg) || (msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput)
+	})
 }
 
 func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, skip func(*schemas.ResponsesMessage) bool) (*schemas.BifrostResponsesRequest, error) {
@@ -5613,6 +5621,10 @@ func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *sche
 	resolved := *request
 	resolved.Input = input
 	return &resolved, nil
+}
+
+func isFunctionOutputMessage(msg *schemas.ResponsesMessage) bool {
+	return msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput && msg.ResponsesToolMessage != nil
 }
 
 func responsesBlocksHaveAudioURL(blocks []schemas.ResponsesMessageContentBlock) bool {
@@ -6059,7 +6071,7 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 		}
 
 		// Check if this is a function call output message
-		isFunctionOutput := msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput && msg.ResponsesToolMessage != nil
+		isFunctionOutput := isFunctionOutputMessage(&msg)
 
 		// If we have pending function responses and current message is NOT a function output,
 		// flush the pending responses as a single Content (for parallel function calling)

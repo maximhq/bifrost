@@ -2463,7 +2463,7 @@ func (b *AudioURLBudget) fetch(ctx context.Context, audioURL, location string) (
 		}
 		return "", "", providerUtils.InvalidRequestErrorf("failed to download audio for %s: %v", location, err)
 	}
-	size := decodedBase64Len(encoded)
+	size := schemas.Base64PayloadSize(encoded)
 	if size == 0 {
 		return "", "", providerUtils.InvalidRequestErrorf("audio downloaded for %s is empty", location)
 	}
@@ -2475,16 +2475,6 @@ func (b *AudioURLBudget) fetch(ctx context.Context, audioURL, location string) (
 		audioType = mediaType
 	}
 	return encoded, audioType, nil
-}
-
-// decodedBase64Len is the exact decoded size of padded standard base64. DecodedLen alone counts
-// the trailing padding as data, so it can overstate the size by up to two bytes.
-func decodedBase64Len(encoded string) int {
-	size := base64.StdEncoding.DecodedLen(len(encoded))
-	for i := len(encoded) - 1; i >= 0 && i >= len(encoded)-2 && encoded[i] == '='; i-- {
-		size--
-	}
-	return size
 }
 
 // ResolveChatAudioURLs returns request with URL-only input audio replaced by inline
