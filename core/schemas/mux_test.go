@@ -3274,3 +3274,130 @@ func TestStopSequenceAndStopDetails_SurviveChatResponsesConversion(t *testing.T)
 		assertStop(t, "terminal chunk", chunk.Choices[0].StopSequence, chunk.Choices[0].StopDetails)
 	})
 }
+
+// A Claude thinking item carries its text in content and summary, and its signature on the
+// content block and, labelled, in encrypted_content. Bridged to chat it becomes one signed
+// text detail. Items that carry only one of each keep every detail they had.
+func TestToChatMessagesBridgesClaudeThinkingOnce(t *testing.T) {
+	reasoning := func(content *ResponsesMessageContent, summary []ResponsesReasoningSummary, encrypted *string) ResponsesMessage {
+		return ResponsesMessage{ID: Ptr("rs_1"), Type: Ptr(ResponsesMessageTypeReasoning), Content: content,
+			ResponsesReasoning: &ResponsesReasoning{Summary: summary, EncryptedContent: encrypted}}
+	}
+	text := func(s string, signature *string) *ResponsesMessageContent {
+		return &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{Type: ResponsesOutputMessageContentTypeReasoning, Text: Ptr(s), Signature: signature}}}
+	}
+	summary := []ResponsesReasoningSummary{{Type: ResponsesReasoningContentBlockTypeSummaryText, Text: "plan"}}
+	none := []ResponsesReasoningSummary{}
+	label := Ptr(LabelClaudeReasoningToken(ReasoningTokenKindSignature, "sig"))
+	describe := func(details []ChatReasoningDetails) []string {
+		var out []string
+		for _, d := range details {
+			switch d.Type {
+			case BifrostReasoningDetailsTypeText:
+				signature := "-"
+				if d.Signature != nil {
+					signature = *d.Signature
+				}
+				out = append(out, "text("+*d.Text+","+signature+")")
+			case BifrostReasoningDetailsTypeSummary:
+				out = append(out, "summary("+*d.Summary+")")
+			case BifrostReasoningDetailsTypeEncrypted:
+				out = append(out, "encrypted("+*d.Data+")")
+			}
+		}
+		return out
+	}
+	// A Claude thinking item becomes the one text detail Chat carries Claude's thinking in,
+	// its signature native, whichever shape the client sent it back in.
+	for name, tc := range map[string]struct {
+		item ResponsesMessage
+		want []string
+	}{
+		"Claude item, signature only in the label":       {reasoning(text("plan", nil), summary, label), []string{"text(plan,sig)"}},
+		"Claude text beside the label (Codex)":           {reasoning(text("plan", nil), none, label), []string{"text(plan,sig)"}},
+		"Claude summary and label (AI SDK)":              {reasoning(nil, summary, label), []string{"text(plan,sig)"}},
+		"Claude thinking display omitted":                {reasoning(text("", nil), none, label), []string{"text(,sig)"}},
+		"Claude signature on the block and in the label": {reasoning(text("plan", Ptr("sig")), summary, label), []string{"text(plan,sig)"}},
+		"Claude signature on the block only (v2.10)":     {reasoning(text("plan", Ptr("sig")), none, nil), []string{"text(plan,sig)"}},
+		"Gemini thought, signature unlabelled":           {reasoning(text("plan", Ptr("sig")), none, Ptr("sig")), []string{"text(plan,sig)", "encrypted(sig)"}},
+		"OpenAI reasoning":                               {reasoning(nil, summary, Ptr("gAAAA")), []string{"summary(plan)", "encrypted(gAAAA)"}},
+		"Claude redacted thinking":                       {reasoning(nil, none, Ptr("bifrost:rt1:redacted:anthropic-claude-v1::data")), []string{"encrypted(bifrost:rt1:redacted:anthropic-claude-v1::data)"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer := "Hi"
+			messages := ToChatMessages([]ResponsesMessage{tc.item, {Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleAssistant),
+				Content: &ResponsesMessageContent{ContentStr: &answer}}}, nil)
+			if len(messages) != 1 || messages[0].ChatAssistantMessage == nil {
+				t.Fatalf("want one assistant message, got %+v", messages)
+			}
+			if got := describe(messages[0].ChatAssistantMessage.ReasoningDetails); !slices.Equal(got, tc.want) {
+				t.Fatalf("reasoning_details = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestToChatMessagesKeepsSummaryBesideReasoningText pins that a reasoning item's summary
+// reaches Chat next to its reasoning text. They are different fields (gpt-oss returns its
+// raw chain of thought in content and a summary beside it); only a Claude item, whose label
+// signs one thinking block, carries the same text in both.
+func TestToChatMessagesKeepsSummaryBesideReasoningText(t *testing.T) {
+	user := ResponsesMessage{Type: new(ResponsesMessageTypeMessage), Role: new(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: new("q")}}
+	item := ResponsesMessage{ID: new("rs_1"), Type: new(ResponsesMessageTypeReasoning),
+		Content:            &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{Type: ResponsesOutputMessageContentTypeReasoning, Text: new("raw")}}},
+		ResponsesReasoning: &ResponsesReasoning{Summary: []ResponsesReasoningSummary{{Type: ResponsesReasoningContentBlockTypeSummaryText, Text: "brief"}}, EncryptedContent: new("gAAAAB")}}
+	answer := ResponsesMessage{Type: new(ResponsesMessageTypeMessage), Role: new(ResponsesInputMessageRoleAssistant),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{Type: ResponsesOutputMessageContentTypeText, Text: new("Hi")}}}}
+	var got []string
+	for _, m := range ToChatMessages([]ResponsesMessage{user, item, answer}, nil) {
+		if m.ChatAssistantMessage == nil {
+			continue
+		}
+		for _, d := range m.ChatAssistantMessage.ReasoningDetails {
+			switch d.Type {
+			case BifrostReasoningDetailsTypeText:
+				got = append(got, "text("+*d.Text+")")
+			case BifrostReasoningDetailsTypeSummary:
+				got = append(got, "summary("+*d.Summary+")")
+			case BifrostReasoningDetailsTypeEncrypted:
+				got = append(got, "encrypted("+*d.Data+")")
+			}
+		}
+	}
+	if want := []string{"text(raw)", "summary(brief)", "encrypted(gAAAAB)"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasoning details = %v, want %v", got, want)
+	}
+}
+
+// TestChatToResponsesKeepsSignedThinkingWithoutText pins that a signed reasoning.text detail
+// survives the Chat to Responses conversion when it has no text. Claude's thinking with
+// display "omitted" is that detail (empty text, its signature), and a streamed signature
+// delta carries the signature alone; dropping either loses the turn's thinking on replay.
+func TestChatToResponsesKeepsSignedThinkingWithoutText(t *testing.T) {
+	user := ResponsesMessage{Type: new(ResponsesMessageTypeMessage), Role: new(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: new("q")}}
+	answer := ResponsesMessage{Type: new(ResponsesMessageTypeMessage), Role: new(ResponsesInputMessageRoleAssistant),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{Type: ResponsesOutputMessageContentTypeText, Text: new("Hi")}}}}
+	omitted := ResponsesMessage{ID: new("rs_1"), Type: new(ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &ResponsesReasoning{Summary: []ResponsesReasoningSummary{}, EncryptedContent: new(LabelClaudeReasoningToken(ReasoningTokenKindSignature, "sig"))}}
+	assistant := func(detail ChatReasoningDetails) ChatMessage {
+		return ChatMessage{Role: ChatMessageRoleAssistant, Content: &ChatMessageContent{ContentStr: new("Hi")},
+			ChatAssistantMessage: &ChatAssistantMessage{ReasoningDetails: []ChatReasoningDetails{detail}}}
+	}
+	for name, chat := range map[string][]ChatMessage{
+		"Claude thinking display omitted, bridged to Chat and back": ToChatMessages([]ResponsesMessage{user, omitted, answer}, nil),
+		"empty text and its signature":                              {assistant(ChatReasoningDetails{Type: BifrostReasoningDetailsTypeText, Text: new(""), Signature: new("sig")})},
+		"a signature with no text (a streamed signature delta)":     {assistant(ChatReasoningDetails{Type: BifrostReasoningDetailsTypeText, Signature: new("sig")})},
+	} {
+		var blocks []ResponsesMessageContentBlock
+		for _, m := range chat {
+			for _, rm := range m.ToResponsesMessages() {
+				if rm.Type != nil && *rm.Type == ResponsesMessageTypeReasoning && rm.Content != nil {
+					blocks = append(blocks, rm.Content.ContentBlocks...)
+				}
+			}
+		}
+		if len(blocks) != 1 || blocks[0].Signature == nil || *blocks[0].Signature != "sig" || blocks[0].Text == nil || *blocks[0].Text != "" {
+			t.Errorf("%s: reasoning blocks = %+v, want one empty reasoning_text block signed \"sig\"", name, blocks)
+		}
+	}
+}

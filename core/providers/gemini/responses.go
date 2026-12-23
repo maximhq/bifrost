@@ -37,7 +37,7 @@ func thoughtSignatureFromEncryptedContent(encryptedContent *string) []byte {
 	if encryptedContent == nil || *encryptedContent == "" {
 		return nil
 	}
-	decoded, err := base64.StdEncoding.DecodeString(providerUtils.ReasoningTokenPayload(*encryptedContent))
+	decoded, err := base64.StdEncoding.DecodeString(schemas.ReasoningTokenPayload(*encryptedContent))
 	if err != nil || len(decoded) == 0 {
 		return nil
 	}
@@ -164,7 +164,8 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 	if bifrostReq.Params != nil {
 		requestTools = bifrostReq.Params.Tools
 	}
-	requestTools, input, _, err := lowerGeminiClientToolSearch(requestTools, bifrostReq.Input)
+	// Claude's reasoning stays out: Gemini would take its base64 signature for a thought signature.
+	requestTools, input, _, err := lowerGeminiClientToolSearch(requestTools, providerUtils.WithoutClaudeReasoningItems(ctx, bifrostReq.Model, bifrostReq.Input))
 	if err != nil {
 		return nil, err
 	}
@@ -441,6 +442,28 @@ func thoughtTextParts(reasoning *schemas.ResponsesReasoning) []*Part {
 		parts = append(parts, &Part{Text: summaryBlock.Text, Thought: true})
 	}
 	return parts
+}
+
+// reasoningContentRendered reports whether a reasoning item's content blocks carry thought
+// text, and whether one of them carries a signature, which the content conversion renders.
+func reasoningContentRendered(content *schemas.ResponsesMessageContent) (text, signed bool) {
+	if content == nil {
+		return false, false
+	}
+	for _, block := range content.ContentBlocks {
+		if block.Type != schemas.ResponsesOutputMessageContentTypeReasoning {
+			continue
+		}
+		text = text || (block.Text != nil && *block.Text != "")
+		signed = signed || (block.Signature != nil && *block.Signature != "")
+	}
+	return text, signed
+}
+
+// isClaudeSignatureLabel reports whether value is a labelled Claude thinking signature.
+func isClaudeSignatureLabel(value string) bool {
+	kind, _, ok := schemas.ClaudeReasoningToken(value)
+	return ok && kind == schemas.ReasoningTokenKindSignature
 }
 
 // replayThoughtTextParts is thoughtTextParts for the request converter, which renders a
@@ -724,9 +747,17 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 					continue
 				}
 
-				currentParts = append(currentParts, thoughtTextParts(msg.ResponsesReasoning)...)
+				// A Claude item with its text in content (as clients may send it back) repeats that
+				// text in summary, and may carry its signature on the block too, both rendered above.
+				// Any other item's summary is a field of its own.
+				contentText, contentSigned := reasoningContentRendered(msg.Content)
+				claudeLabelled := msg.ResponsesReasoning.EncryptedContent != nil && isClaudeSignatureLabel(*msg.ResponsesReasoning.EncryptedContent)
+				if !contentText || !claudeLabelled {
+					currentParts = append(currentParts, thoughtTextParts(msg.ResponsesReasoning)...)
+				}
 				// A signature naming its call rides on that call's part, or is dropped with it.
-				if msg.ResponsesReasoning.EncryptedContent != nil && !isCallSignatureItem(&msg) {
+				if msg.ResponsesReasoning.EncryptedContent != nil && !isCallSignatureItem(&msg) &&
+					!(contentSigned && isClaudeSignatureLabel(*msg.ResponsesReasoning.EncryptedContent)) {
 					decodedSig := thoughtSignatureFromEncryptedContent(msg.ResponsesReasoning.EncryptedContent)
 					if decodedSig != nil && !preservedToolSignatures[base64.StdEncoding.EncodeToString(decodedSig)] {
 						currentParts = append(currentParts, &Part{

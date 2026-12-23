@@ -1367,7 +1367,7 @@ func ToCohereResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*Coh
 
 	// Process ResponsesInput (which contains the Responses items)
 	if bifrostReq.Input != nil {
-		cohereReq.Messages = ConvertBifrostMessagesToCohereMessages(bifrostReq.Input, bifrostReq.Params)
+		cohereReq.Messages = ConvertBifrostMessagesToCohereMessages(providerUtils.WithoutClaudeReasoningItems(nil, bifrostReq.Model, bifrostReq.Input), bifrostReq.Params)
 	}
 
 	return cohereReq, nil
@@ -1736,7 +1736,7 @@ func convertBifrostReasoningToCohereThinking(msg *schemas.ResponsesMessage) []Co
 	// field, so it travels as a marked thinking block -- imperfect, but strictly
 	// better than silently losing it.
 	if enc := msg.ResponsesReasoning.EncryptedContent; enc != nil && *enc != "" {
-		encryptedText := formatEncryptedReasoning(providerUtils.ReasoningTokenPayload(*enc))
+		encryptedText := formatEncryptedReasoning(schemas.ReasoningTokenPayload(*enc))
 		thinkingBlocks = append(thinkingBlocks, CohereContentBlock{
 			Type:     CohereContentBlockTypeThinking,
 			Thinking: &encryptedText,

@@ -6,7 +6,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
-	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -446,5 +445,5 @@ func TestBedrockReasoningItemTextlessBlockKeepsEmptySummary(t *testing.T) {
 
 // claudeSignatureLabel is how a Claude signature rides in encrypted_content.
 func claudeSignatureLabel(signature string) string {
-	return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
+	return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)
 }

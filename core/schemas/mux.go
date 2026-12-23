@@ -472,10 +472,17 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 			for _, d := range am.ReasoningDetails {
 				switch d.Type {
 				case BifrostReasoningDetailsTypeText:
-					if d.Text != nil && *d.Text != "" {
+					// A signed detail stays even with no text: Claude's thinking with display
+					// "omitted" is empty text and its signature, which the next turn replays.
+					signed := d.Signature != nil && *d.Signature != ""
+					if (d.Text != nil && *d.Text != "") || signed {
+						text := d.Text
+						if text == nil {
+							text = new("")
+						}
 						contentBlocks = append(contentBlocks, ResponsesMessageContentBlock{
 							Type:      ResponsesOutputMessageContentTypeReasoning,
-							Text:      d.Text,
+							Text:      text,
 							Signature: d.Signature,
 						})
 					}
@@ -843,6 +850,61 @@ func responsesBlocksWithoutToolChanges(blocks []ResponsesMessageContentBlock) []
 	return kept
 }
 
+// labelsSignature reports whether token is a reasoning-token label carrying signature, as
+// an item's encrypted_content may carry its content block's signature too.
+func labelsSignature(token, signature string) bool {
+	label, ok := ParseReasoningToken(token)
+	return ok && signature != "" && label.Kind == ReasoningTokenKindSignature && label.Payload == signature
+}
+
+// claudeSignatureLabelled reports whether token is a labelled Claude thinking signature.
+func claudeSignatureLabelled(token *string) bool {
+	if token == nil {
+		return false
+	}
+	kind, _, ok := ClaudeReasoningToken(*token)
+	return ok && kind == ReasoningTokenKindSignature
+}
+
+// claudeThinkingDetail returns a Claude thinking item as Chat carries it, one reasoning.text
+// detail whose signature is native, when the item's only signature is the Claude label in its
+// encrypted_content: Bifrost's own items, and what clients rebuild from them. The text is the
+// item's reasoning_text blocks, or its summary when it has none, each joined by a blank line.
+func claudeThinkingDetail(rm *ResponsesMessage) (text, signature string, ok bool) {
+	if rm.ResponsesReasoning == nil || rm.ResponsesReasoning.EncryptedContent == nil {
+		return "", "", false
+	}
+	kind, signature, ok := ClaudeReasoningToken(*rm.ResponsesReasoning.EncryptedContent)
+	if !ok || kind != ReasoningTokenKindSignature || signature == "" {
+		return "", "", false
+	}
+	count := 0
+	if rm.Content != nil {
+		for _, block := range rm.Content.ContentBlocks {
+			if block.Type != ResponsesOutputMessageContentTypeReasoning || block.Text == nil {
+				continue
+			}
+			if block.Signature != nil && *block.Signature != "" {
+				return "", "", false
+			}
+			if count > 0 {
+				text += "\n\n"
+			}
+			text += *block.Text
+			count++
+		}
+	}
+	if count == 0 {
+		for i, summary := range rm.ResponsesReasoning.Summary {
+			if i > 0 {
+				text += "\n\n"
+			}
+			text += summary.Text
+		}
+	}
+	return text, signature, true
+}
+
 // chatConvertibleRolelessItem reports whether ToChatMessages has a chat rendering for a
 // Responses item that arrives without a role.
 func chatConvertibleRolelessItem(t ResponsesMessageType) bool {
@@ -931,9 +993,30 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 		}
 		if rm.Type != nil && *rm.Type == ResponsesMessageTypeReasoning {
 			// Buffer reasoning so it attaches to the next assistant message.
+			if text, signature, ok := claudeThinkingDetail(&rm); ok {
+				if pendingReasoning.Len() > 0 {
+					pendingReasoning.WriteByte('\n')
+				}
+				pendingReasoning.WriteString(text)
+				pendingReasoningDetails = append(pendingReasoningDetails, ChatReasoningDetails{
+					ID:        rm.ID,
+					Index:     len(pendingReasoningDetails),
+					Type:      BifrostReasoningDetailsTypeText,
+					Text:      new(text),
+					Signature: new(signature),
+				})
+				continue
+			}
+			// Otherwise each block, summary and token goes out once: a signature on a content
+			// block and labelled in encrypted_content too is the same token.
+			contentText, contentSignature := false, ""
 			if rm.Content != nil {
 				for _, block := range rm.Content.ContentBlocks {
 					if block.Type == ResponsesOutputMessageContentTypeReasoning && block.Text != nil {
+						contentText = true
+						if block.Signature != nil && contentSignature == "" {
+							contentSignature = *block.Signature
+						}
 						if pendingReasoning.Len() > 0 {
 							pendingReasoning.WriteByte('\n')
 						}
@@ -949,16 +1032,19 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 				}
 			}
 			if rm.ResponsesReasoning != nil {
-				for _, summary := range rm.ResponsesReasoning.Summary {
-					summaryText := summary.Text
-					pendingReasoningDetails = append(pendingReasoningDetails, ChatReasoningDetails{
-						ID:      rm.ID,
-						Index:   len(pendingReasoningDetails),
-						Type:    BifrostReasoningDetailsTypeSummary,
-						Summary: &summaryText,
-					})
+				// Only a Claude item's summary repeats its text; elsewhere it is a field of its own.
+				if !contentText || !claudeSignatureLabelled(rm.ResponsesReasoning.EncryptedContent) {
+					for _, summary := range rm.ResponsesReasoning.Summary {
+						summaryText := summary.Text
+						pendingReasoningDetails = append(pendingReasoningDetails, ChatReasoningDetails{
+							ID:      rm.ID,
+							Index:   len(pendingReasoningDetails),
+							Type:    BifrostReasoningDetailsTypeSummary,
+							Summary: &summaryText,
+						})
+					}
 				}
-				if rm.ResponsesReasoning.EncryptedContent != nil {
+				if enc := rm.ResponsesReasoning.EncryptedContent; enc != nil && !labelsSignature(*enc, contentSignature) {
 					pendingReasoningDetails = append(pendingReasoningDetails, ChatReasoningDetails{
 						ID:    rm.ID,
 						Index: len(pendingReasoningDetails),

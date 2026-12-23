@@ -1130,8 +1130,8 @@ func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					// where Claude reads it. Encrypted details without data (e.g. gemini
 					// thought signatures) keep the thinking-block mapping below.
 					if reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && reasoningDetail.Data != nil && *reasoningDetail.Data != "" {
-						kind, payload, labelled := providerUtils.ClaudeReasoningToken(*reasoningDetail.Data)
-						if labelled && kind == providerUtils.ReasoningTokenKindSignature {
+						kind, payload, labelled := schemas.ClaudeReasoningToken(*reasoningDetail.Data)
+						if labelled && kind == schemas.ReasoningTokenKindSignature {
 							content = append(content, AnthropicContentBlock{
 								Type:      AnthropicContentBlockTypeThinking,
 								Signature: new(payload),
