@@ -151,6 +151,25 @@ VertexKeyConfig:
       type: boolean
       default: false
       description: Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool, and keep strict on tools. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.
+    batch_gcs_config:
+      type: object
+      description: >-
+        Cloud Storage buckets listed for this key's Vertex file and batch operations. The list is
+        stored and returned with the key; file and batch requests do not consult it yet.
+      properties:
+        buckets:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket_name:
+                type: string
+              prefix:
+                type: string
+                description: GCS object name prefix. Names a folder, so "jobs" and "jobs/" both mean objects under "jobs/".
+            required: [bucket_name]
+            additionalProperties: false
+      additionalProperties: false
     aws_workload_identity:
       type: object
       description: >-

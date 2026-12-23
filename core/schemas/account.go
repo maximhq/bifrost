@@ -984,6 +984,20 @@ type VertexKeyConfig struct {
 	UseNativeStructuredOutput bool `json:"use_native_structured_output,omitempty"`
 	// AWSWorkloadIdentity federates the workload's AWS identity into GCP; see VertexAWSWorkloadIdentityConfig.
 	AWSWorkloadIdentity *VertexAWSWorkloadIdentityConfig `json:"aws_workload_identity,omitempty"`
+	// BatchGCSConfig lists the Cloud Storage buckets for this key's file and batch operations.
+	BatchGCSConfig *BatchGCSConfig `json:"batch_gcs_config,omitempty"`
+}
+
+// GCSBucketConfig represents a single Cloud Storage bucket configuration for file and batch operations.
+type GCSBucketConfig struct {
+	BucketName string `json:"bucket_name"`      // GCS bucket name
+	Prefix     string `json:"prefix,omitempty"` // GCS object name prefix for file and batch operations
+}
+
+// BatchGCSConfig holds Cloud Storage bucket configurations for Vertex file and batch operations.
+// The list is stored and returned with the key; file and batch requests do not consult it yet.
+type BatchGCSConfig struct {
+	Buckets []GCSBucketConfig `json:"buckets,omitempty"` // List of GCS bucket configurations
 }
 
 // VertexAWSWorkloadIdentityConfig configures GCP Workload Identity Federation from an AWS identity.

@@ -6347,3 +6347,99 @@ func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	require.NoError(t, db.Exec(insert, long, long).Error)
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
 }
+
+// openMigrationCaseDB opens a fresh shared-cache in-memory SQLite database for one migration case.
+func openMigrationCaseDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	n := time.Now().UnixNano() + testDBCounter
+	testDBCounter++
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:migcase_%d?mode=memory&cache=shared", n)), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return db
+}
+
+// migrationRecordCount returns how many times the migration ID is recorded in the migrations table.
+func migrationRecordCount(t *testing.T, db *gorm.DB, id string) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, db.Table("migrations").Where("id = ?", id).Count(&n).Error)
+	return n
+}
+
+// requireColumnMigration runs the three upgrade cases a column-adding migration step must pass on
+// SQLite, through the real triggerMigrations:
+//   - empty: a fresh database ends with every column and the step's ID recorded once;
+//   - populated: a database at the schema before the step (columns dropped, ID removed) with rows
+//     written by seed gains the columns, keeps every seeded row, and records the ID once;
+//   - already migrated: running the whole list again is a no-op that records the ID once.
+//
+// seed writes rows into the pre-step schema and returns a check that they are still there.
+func requireColumnMigration(t *testing.T, id, table string, columns []string, seed func(t *testing.T, db *gorm.DB) func(t *testing.T, db *gorm.DB)) {
+	t.Helper()
+	ctx := context.Background()
+	requireColumns := func(t *testing.T, db *gorm.DB) {
+		t.Helper()
+		for _, column := range columns {
+			assert.True(t, db.Migrator().HasColumn(table, column), "%s.%s must exist after migration %s", table, column, id)
+		}
+		assert.EqualValues(t, 1, migrationRecordCount(t, db, id), "migration %s must be recorded exactly once", id)
+	}
+
+	t.Run("empty database", func(t *testing.T) {
+		db := openMigrationCaseDB(t)
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+		requireColumns(t, db)
+	})
+
+	t.Run("populated database at the schema before the step", func(t *testing.T) {
+		db := openMigrationCaseDB(t)
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+		for _, column := range columns {
+			if db.Migrator().HasColumn(table, column) {
+				require.NoError(t, db.Exec(fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", table, column)).Error)
+			}
+		}
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", id).Error)
+		stillThere := seed(t, db)
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+		requireColumns(t, db)
+		stillThere(t, db)
+	})
+
+	t.Run("already migrated database", func(t *testing.T) {
+		db := openMigrationCaseDB(t)
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+		require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+		requireColumns(t, db)
+	})
+}
+
+// The add_vertex_batch_gcs_config_column step gives config_keys the column that holds a Vertex
+// key's bucket list. Existing key rows are kept and read back unchanged.
+func TestMigrationAddVertexBatchGCSConfigColumn_UpgradeCases(t *testing.T) {
+	requireColumnMigration(t, "add_vertex_batch_gcs_config_column", "config_keys", []string{"vertex_batch_gcs_config_json"},
+		func(t *testing.T, db *gorm.DB) func(t *testing.T, db *gorm.DB) {
+			now := time.Now().UTC().Format("2006-01-02 15:04:05")
+			provider := tables.TableProvider{Name: "vertex"}
+			require.NoError(t, db.Create(&provider).Error)
+			require.NoError(t, db.Exec(`INSERT INTO config_keys (name, provider_id, provider, key_id, value, vertex_project_id, vertex_region, encryption_status, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 'plain_text', ?, ?)`,
+				"vertex-before-upgrade", provider.ID, "vertex", "vx-before-upgrade", "", "my-gcp-project", "us-central1", now, now).Error)
+			return func(t *testing.T, db *gorm.DB) {
+				var row struct {
+					KeyID           string
+					VertexProjectID string
+					VertexRegion    string
+				}
+				require.NoError(t, db.Raw("SELECT key_id, vertex_project_id, vertex_region FROM config_keys WHERE name = ?", "vertex-before-upgrade").Scan(&row).Error)
+				assert.Equal(t, "vx-before-upgrade", row.KeyID)
+				assert.Equal(t, "my-gcp-project", row.VertexProjectID)
+				assert.Equal(t, "us-central1", row.VertexRegion)
+			}
+		})
+}
