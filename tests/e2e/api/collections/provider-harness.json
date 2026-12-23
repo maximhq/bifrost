@@ -395219,7 +395219,7 @@
     },
     {
       "name": "601. Thinking that does not fit max_tokens is a 400 on Bedrock (reasoning max tokens too low) (#9530)",
-      "description": "Claude Haiku 4.5 has no adaptive thinking, so Bedrock Converse gets a thinking budget, which needs max_tokens above 1024. A smaller max_tokens was answered with a 500 api_error (\"failed to convert bifrost request to the expected provider request body\"), which clients retry although the request can never succeed. It is now a 400 invalid_request_error that names max_tokens, as on the Anthropic provider. The gateway refuses the request before it reaches the provider (no cost). 601.1 is non-streaming, 601.2 streaming.",
+      "description": "Claude Haiku 4.5 has no adaptive thinking, so Bedrock Converse gets a thinking budget, which needs max_tokens above 1024. A smaller max_tokens was answered with a 500 api_error (\"failed to convert bifrost request to the expected provider request body\"), which clients retry although the request can never succeed. It is now a 400 invalid_request_error that names max_tokens, as on the Anthropic provider. The gateway refuses the request before it reaches the provider (no cost). 601.1 (non-streaming) and 601.2 (streaming) go through /anthropic/v1/messages, which uses the Responses converter; 601.3 and 601.4 are the same on /v1/chat/completions, which uses the Chat converter.",
       "item": [
         {
           "name": "[EXPECT-400] 601.1 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages thinking does not fit max_tokens - #9530",
@@ -395306,6 +395306,96 @@
                 "anthropic",
                 "v1",
                 "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 601.3 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/chat/completions thinking does not fit max_tokens - #9530",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock chat: thinking that does not fit max_tokens is a 400 naming max_tokens - #9530', function () {",
+                  "  var txt = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + txt).to.equal(400);",
+                  "  var err = pm.response.json().error || {};",
+                  "  pm.expect(err.type, txt).to.equal('invalid_request_error');",
+                  "  pm.expect(err.message, txt).to.include('max_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_completion_tokens\": 64,\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Write two sentences about the sea.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 601.4 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/chat/completions streaming thinking does not fit max_tokens - #9530",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('bedrock chat streaming: thinking that does not fit max_tokens is a 400 naming max_tokens - #9530', function () {",
+                  "  var txt = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + txt).to.equal(400);",
+                  "  var err = pm.response.json().error || {};",
+                  "  pm.expect(err.type, txt).to.equal('invalid_request_error');",
+                  "  pm.expect(err.message, txt).to.include('max_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_completion_tokens\": 64,\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Write two sentences about the sea.\"\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
               ]
             }
           },
