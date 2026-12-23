@@ -28,6 +28,12 @@ import (
 // created them: the create response records the key, the read, download, delete, remix and
 // container-file paths honour it, and list pages are narrowed to what the key may see.
 //
+// A stored response (the Responses API keeps one unless the request says store: false) is the
+// same kind of object: its id opens the retrieve, delete, cancel and input_items requests, and a
+// later request continues from it through previous_response_id. The create records the key, from
+// the whole answer or from the first stream event that names the response, and those five
+// references honour it. Responses have no list request, so there is no page to narrow.
+//
 // Who created an object is read from the ownership row written here, and, for batches and
 // videos, from the accounting job row the logging plugin writes, which predates ownership rows.
 // A batch row also names the batch's input, output and error files, so those files are bound to
@@ -91,6 +97,8 @@ func providerObjectLabel(kind string) string {
 		return "cached content"
 	case configstoreTables.ProviderObjectKindContainerFile:
 		return "container file"
+	case configstoreTables.ProviderObjectKindResponse:
+		return "response"
 	}
 	return "object"
 }
@@ -193,6 +201,7 @@ func providerObjectReference(req *schemas.BifrostRequest) (providerObjectRef, bo
 	file := configstoreTables.ProviderObjectKindFile
 	container := configstoreTables.ProviderObjectKindContainer
 	cached := configstoreTables.ProviderObjectKindCachedContent
+	response := configstoreTables.ProviderObjectKindResponse
 	switch {
 	case req.BatchRetrieveRequest != nil:
 		return objectRef(batch, req.BatchRetrieveRequest.Provider, req.BatchRetrieveRequest.BatchID)
@@ -257,8 +266,58 @@ func providerObjectReference(req *schemas.BifrostRequest) (providerObjectRef, bo
 		return objectRef(cached, req.CachedContentDeleteRequest.Provider, req.CachedContentDeleteRequest.Name)
 	case req.CachedContentListRequest != nil:
 		return listRef(cached, req.CachedContentListRequest.Provider)
+	case req.ResponsesRetrieveRequest != nil:
+		// A streamed retrieve replays the same stored response and carries the same request.
+		return objectRef(response, req.ResponsesRetrieveRequest.Provider, req.ResponsesRetrieveRequest.ResponseID)
+	case req.ResponsesDeleteRequest != nil:
+		return objectRef(response, req.ResponsesDeleteRequest.Provider, req.ResponsesDeleteRequest.ResponseID)
+	case req.ResponsesCancelRequest != nil:
+		return objectRef(response, req.ResponsesCancelRequest.Provider, req.ResponsesCancelRequest.ResponseID)
+	case req.ResponsesInputItemsRequest != nil:
+		return objectRef(response, req.ResponsesInputItemsRequest.Provider, req.ResponsesInputItemsRequest.ResponseID)
+	case req.CompactionRequest != nil:
+		return previousResponseRef(req.CompactionRequest.Provider, req.CompactionRequest.PreviousResponseID)
 	}
 	return providerObjectRef{}, false
+}
+
+// previousResponseRef returns the stored response a request continues from through
+// previous_response_id. The provider reads that response's whole conversation into the new one
+// under the shared key, so it is checked like the response itself.
+func previousResponseRef(provider schemas.ModelProvider, previousResponseID *string) (providerObjectRef, bool) {
+	if previousResponseID == nil {
+		return providerObjectRef{}, false
+	}
+	ref, ok := objectRef(configstoreTables.ProviderObjectKindResponse, provider, strings.TrimSpace(*previousResponseID))
+	ref.indirect = true
+	return ref, ok
+}
+
+// continuationRefs returns the stored responses a request continues from: the typed
+// previous_response_id, the one in extra_params, and the one in the raw request body, when each
+// is set. A raw body is what a Go SDK caller hands over to be sent as it is, so an id that is
+// only there reaches the provider without ever being a typed field. Whether the raw body or the
+// typed request is sent is settled per attempt, after this check has run, so all three are read.
+func continuationRefs(provider schemas.ModelProvider, typed *string, extra map[string]any, rawBody []byte) []providerObjectRef {
+	var refs []providerObjectRef
+	if ref, ok := previousResponseRef(provider, typed); ok {
+		refs = append(refs, ref)
+	}
+	if id, ok := extraParamString(extra["previous_response_id"]); ok {
+		if ref, ok := previousResponseRef(provider, &id); ok {
+			refs = append(refs, ref)
+		}
+	}
+	// Only the top-level field names the response continued from; a metadata key of the same
+	// name is an annotation.
+	if len(rawBody) > 0 {
+		if id := gjson.GetBytes(rawBody, "previous_response_id"); id.Type == gjson.String {
+			if ref, ok := previousResponseRef(provider, new(id.String())); ok {
+				refs = append(refs, ref)
+			}
+		}
+	}
+	return refs
 }
 
 // extraParamString reads an extra_params value the way the body is built from it. The body is
@@ -383,7 +442,8 @@ func responsesCreateStore(ctx *schemas.BifrostContext, req *schemas.BifrostReque
 // one object by id (providerObjectReference). Several shapes name objects indirectly: a container
 // create copies the files in file_ids into the new container, a container-file create can copy an
 // existing file in by file_id, a video edit runs on its source video, a chat or responses request
-// can carry uploaded files by file_id in its messages, and a chat, responses, image or
+// can carry uploaded files by file_id in its messages, a responses or compaction request can
+// continue from a stored response (previous_response_id), and a chat, responses, image or
 // transcription request can run on a cached content (Gemini's cached_content, in either key
 // spelling). Those are checked like a direct reference, since the provider would otherwise hand
 // another key's file, video or cache to the caller through the object it is creating or the
@@ -474,7 +534,37 @@ func providerObjectReferences(req *schemas.BifrostRequest) []providerObjectRef {
 			refs = append(refs, ref)
 		}
 		refs = append(refs, toolObjectRefs(req, provider)...)
+		if r := req.ResponsesRequest; r != nil {
+			// extra_params are merged into the body that is sent, over the typed field, so the id
+			// can arrive there instead, and a raw request body carries its own. All are checked:
+			// which one reaches the provider depends on request settings this check does not read.
+			var typed *string
+			var extraParams map[string]any
+			if r.Params != nil {
+				typed, extraParams = r.Params.PreviousResponseID, r.Params.ExtraParams
+			}
+			refs = append(refs, continuationRefs(provider, typed, extraParams, r.RawRequestBody)...)
+		}
 		return refs
+	}
+	// Counting the input tokens of a continuation makes the provider read the stored response,
+	// and the count it returns says the response exists and how large it is. A compaction reads
+	// the stored conversation itself. Both places the id can arrive in are checked, as for a
+	// create: extra_params are merged into the body that is sent, over the typed field.
+	if r := req.CountTokensRequest; r != nil {
+		var typed *string
+		var extraParams map[string]any
+		if r.Params != nil {
+			typed, extraParams = r.Params.PreviousResponseID, r.Params.ExtraParams
+		}
+		if refs := continuationRefs(r.Provider, typed, extraParams, r.RawRequestBody); len(refs) > 0 {
+			return refs
+		}
+	}
+	if r := req.CompactionRequest; r != nil {
+		if refs := continuationRefs(r.Provider, r.PreviousResponseID, r.ExtraParams, r.RawRequestBody); len(refs) > 0 {
+			return refs
+		}
 	}
 	if ref, ok := providerObjectReference(req); ok {
 		return []providerObjectRef{ref}
@@ -554,7 +644,7 @@ var passthroughCollections = map[string]string{
 // passthroughObjectRefs returns the provider objects a passthrough request reaches. The router
 // forwards the provider's own path and body under the shared key, so the object a path addresses
 // (files/<id>, batches/<id>, containers/<id> and the files inside it, videos/<id>,
-// cachedContents/<id>) is checked directly, a GET of one of those collections is a list, and the
+// cachedContents/<id>, responses/<id>) is checked directly, a GET of one of those collections is a list, and the
 // objects a JSON body names are checked like the same references on the native routes (see
 // jsonObjectRefs). A body that is not JSON names nothing that can be checked.
 func passthroughObjectRefs(r *schemas.BifrostPassthroughRequest) []providerObjectRef {
@@ -614,6 +704,11 @@ func passthroughObjectRefs(r *schemas.BifrostPassthroughRequest) []providerObjec
 			add(configstoreTables.ProviderObjectKindVideo, raw)
 		case "cachedContents":
 			add(configstoreTables.ProviderObjectKindCachedContent, "cachedContents/"+id)
+		case "responses":
+			// responses/compact and responses/input_tokens are operations, not stored responses.
+			if id != "compact" && id != "input_tokens" {
+				add(configstoreTables.ProviderObjectKindResponse, id)
+			}
 		}
 	}
 	if len(r.Body) == 0 || !mayNameProviderObjects(r.Body) {
@@ -632,6 +727,7 @@ var providerObjectBodyMarkers = [][]byte{
 	[]byte(`"file_id`), []byte(`"fileUri"`), []byte(`"file_uri"`),
 	[]byte(`"cached_content"`), []byte(`"cachedContent"`), []byte(`code_interpreter`),
 	[]byte(`"input_file_id"`), []byte(`"training_file"`), []byte(`"validation_file"`), []byte(`"fileName"`),
+	[]byte(`"previous_response_id"`),
 }
 
 var unicodeEscape = []byte(`\u`)
@@ -654,10 +750,10 @@ func mayNameProviderObjects(body []byte) bool {
 
 // jsonObjectRefs returns the provider objects a JSON request body names anywhere in it: file_id
 // and file_ids, a code_interpreter tool's container named by id, a Gemini fileUri (or file_uri),
-// a cached content (cached_content or cachedContent), and the input file a batch or fine-tune
-// runs on (input_file_id, training_file, validation_file, and a Gemini batch's fileName). It
-// reads passthrough bodies and the bodies of inline batch items, which reach the provider as
-// written.
+// a cached content (cached_content or cachedContent), the stored response a request continues from
+// (previous_response_id, read only at the top of the body), and the input file a batch or fine-tune runs on (input_file_id,
+// training_file, validation_file, and a Gemini batch's fileName). It reads passthrough bodies and
+// the bodies of inline batch items, which reach the provider as written.
 func jsonObjectRefs(provider schemas.ModelProvider, body any) []providerObjectRef {
 	var refs []providerObjectRef
 	add := func(kind, id string) {
@@ -666,8 +762,10 @@ func jsonObjectRefs(provider schemas.ModelProvider, body any) []providerObjectRe
 			refs = append(refs, ref)
 		}
 	}
-	var walk func(value any)
-	walk = func(value any) {
+	// top is true only for the body's own object. previous_response_id is a field of the request
+	// itself; the same name deeper in the body (a metadata key, say) is the caller's own data.
+	var walk func(value any, top bool)
+	walk = func(value any, top bool) {
 		switch v := value.(type) {
 		case map[string]any:
 			if t, _ := v["type"].(string); t == "code_interpreter" {
@@ -704,16 +802,20 @@ func jsonObjectRefs(provider schemas.ModelProvider, body any) []providerObjectRe
 					if name, ok := item.(string); ok {
 						add(configstoreTables.ProviderObjectKindCachedContent, name)
 					}
+				case "previous_response_id":
+					if id, ok := item.(string); ok && top {
+						add(configstoreTables.ProviderObjectKindResponse, id)
+					}
 				}
-				walk(item)
+				walk(item, false)
 			}
 		case []any:
 			for _, item := range v {
-				walk(item)
+				walk(item, false)
 			}
 		}
 	}
-	walk(body)
+	walk(body, true)
 	return refs
 }
 

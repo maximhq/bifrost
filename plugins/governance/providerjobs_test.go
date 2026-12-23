@@ -1952,6 +1952,218 @@ func storedResponseRequests(responseID string) map[string]*schemas.BifrostReques
 	}
 }
 
+// A stored response is bound to the virtual key that created it. Retrieve, delete, cancel and
+// input_items on another key's response are refused as not found, and so is a new response or a
+// compaction that continues from it through previous_response_id. The creating key reaches its own
+// response, a response nobody recorded stays reachable, and a request that presented no key is
+// unrestricted.
+func TestPreLLMHookBindsStoredResponsesToTheCreatingVirtualKey(t *testing.T) {
+	plugin, store := newProviderJobTestPlugin(t)
+	seedProviderObject(t, store, configstoreTables.ProviderObjectKindResponse, "openai", "resp_own", "vk-mcp-stamp")
+	seedProviderObject(t, store, configstoreTables.ProviderObjectKindResponse, "openai", "resp_other", "vk-someone-else")
+
+	for name := range storedResponseRequests("x") {
+		t.Run(name, func(t *testing.T) {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), storedResponseRequests("resp_own")[name])
+			require.NoError(t, err)
+			assert.Nil(t, shortCircuit, "the creating key reaches its own response")
+
+			_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), storedResponseRequests("resp_other")[name])
+			require.NoError(t, err)
+			require.NotNil(t, shortCircuit, "another key's response is refused")
+			require.NotNil(t, shortCircuit.Error.StatusCode)
+			assert.Equal(t, 404, *shortCircuit.Error.StatusCode, "refused as not found, not as forbidden")
+			require.NotNil(t, shortCircuit.Error.Type)
+			assert.Equal(t, string(DecisionAccessBlocked), *shortCircuit.Error.Type)
+			assert.Equal(t, "response 'resp_other' not found", shortCircuit.Error.Error.Message)
+
+			_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), storedResponseRequests("resp_unknown")[name])
+			require.NoError(t, err)
+			assert.Nil(t, shortCircuit, "a response with no row cannot be bound and stays reachable")
+
+			_, shortCircuit, err = plugin.PreLLMHook(emptyCtx(), storedResponseRequests("resp_other")[name])
+			require.NoError(t, err)
+			assert.Nil(t, shortCircuit, "a request that presented no key is unrestricted")
+		})
+	}
+
+	// A passthrough request addresses a response by its path, or continues from one in its body; an
+	// inline batch item continues from one in its body. Both reach the provider as written.
+	t.Run("passthrough and inline batch items", func(t *testing.T) {
+		pass := func(method, path, body string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Method: method, Path: path, Body: []byte(body)}}
+		}
+		inline := func(responseID string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest, BatchCreateRequest: &schemas.BifrostBatchCreateRequest{Provider: schemas.OpenAI,
+				Requests: []schemas.BatchRequestItem{{CustomID: "a", Body: map[string]any{"model": "m", "input": "x", "previous_response_id": responseID}}}}}
+		}
+		for name, req := range map[string]*schemas.BifrostRequest{
+			"retrieve":             pass("GET", "/v1/responses/resp_other", ""),
+			"delete":               pass("DELETE", "/v1/responses/resp_other", ""),
+			"cancel":               pass("POST", "/v1/responses/resp_other/cancel", ""),
+			"input items":          pass("GET", "/v1/responses/resp_other/input_items", ""),
+			"previous_response_id": pass("POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","previous_response_id":"resp_other"}`),
+			"compact":              pass("POST", "/v1/responses/compact", `{"model":"gpt-4o-mini","previous_response_id":"resp_other"}`),
+			"escaped key":          pass("POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","\u0070revious_response_id":"resp_other"}`),
+			"inline batch item":    inline("resp_other"),
+		} {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			require.NotNil(t, shortCircuit, "%s: another key's response is refused", name)
+			assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+			assert.Contains(t, shortCircuit.Error.Error.Message, "resp_other", name)
+		}
+		for name, req := range map[string]*schemas.BifrostRequest{
+			"own retrieve":             pass("GET", "/v1/responses/resp_own", ""),
+			"own previous_response_id": pass("POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","previous_response_id":"resp_own"}`),
+			"unrecorded retrieve":      pass("GET", "/v1/responses/resp_unknown", ""),
+			"create":                   pass("POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x"}`),
+			// metadata takes any string keys. One that happens to be called previous_response_id is
+			// an annotation, not the response the request continues from.
+			"metadata annotation":   pass("POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","metadata":{"previous_response_id":"resp_other"}}`),
+			"compact":               pass("POST", "/v1/responses/compact", `{"model":"gpt-4o-mini","input":"x"}`),
+			"own inline batch item": inline("resp_own"),
+		} {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			assert.Nil(t, shortCircuit, name)
+		}
+	})
+
+	// extra_params are merged into the body that is sent, over the typed field, so the id a
+	// request continues from can arrive there. Both places are checked.
+	t.Run("previous_response_id in extra params", func(t *testing.T) {
+		create := func(typed *string, extraID string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI, Model: "m",
+				Params: &schemas.ResponsesParameters{PreviousResponseID: typed, ExtraParams: map[string]any{"previous_response_id": extraID}},
+			}}
+		}
+		// The body is built by marshalling extra_params, which writes a *string or a named string
+		// type as the same JSON string a plain one gives. Each is checked like the plain one.
+		type responseID string
+		pointer := create(nil, "")
+		pointer.ResponsesRequest.Params.ExtraParams["previous_response_id"] = new("resp_other")
+		named := create(nil, "")
+		named.ResponsesRequest.Params.ExtraParams["previous_response_id"] = responseID("resp_other")
+		// A json.RawMessage is marshalled as the JSON it holds: a JSON string is the same id.
+		raw := create(nil, "")
+		raw.ResponsesRequest.Params.ExtraParams["previous_response_id"] = json.RawMessage(`"resp_other"`)
+		for name, req := range map[string]*schemas.BifrostRequest{
+			"only in extra params":      create(nil, "resp_other"),
+			"over an owned typed field": create(new("resp_own"), "resp_other"),
+			"as a string pointer":       pointer,
+			"as a named string type":    named,
+			"as raw JSON":               raw,
+		} {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			require.NotNil(t, shortCircuit, "%s: another key's response is refused", name)
+			assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+			assert.Contains(t, shortCircuit.Error.Error.Message, "resp_other", name)
+		}
+		_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), create(nil, "resp_own"))
+		require.NoError(t, err)
+		assert.Nil(t, shortCircuit, "the creating key continues from its own response")
+
+		// A compaction carries the id in the same two places.
+		for name, req := range map[string]*schemas.BifrostRequest{
+			// A compaction with neither input nor a typed previous_response_id is refused before
+			// governance runs, so the id that is only in extra params travels with an input.
+			"compaction, only in extra params": {RequestType: schemas.CompactionRequest, CompactionRequest: &schemas.BifrostCompactionRequest{Provider: schemas.OpenAI, Model: "m",
+				Input:       []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("x")}}},
+				ExtraParams: map[string]any{"previous_response_id": "resp_other"}}},
+			"compaction, over an owned typed field": {RequestType: schemas.CompactionRequest, CompactionRequest: &schemas.BifrostCompactionRequest{Provider: schemas.OpenAI, Model: "m",
+				PreviousResponseID: new("resp_own"), ExtraParams: map[string]any{"previous_response_id": "resp_other"}}},
+		} {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			require.NotNil(t, shortCircuit, "%s: another key's response is refused", name)
+			assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+		}
+		_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), &schemas.BifrostRequest{RequestType: schemas.CompactionRequest, CompactionRequest: &schemas.BifrostCompactionRequest{Provider: schemas.OpenAI, Model: "m",
+			PreviousResponseID: new("resp_own"), ExtraParams: map[string]any{"previous_response_id": "resp_own"}}})
+		require.NoError(t, err)
+		assert.Nil(t, shortCircuit, "the creating key compacts its own response")
+
+		count := create(new("resp_own"), "resp_other")
+		count.RequestType, count.CountTokensRequest, count.ResponsesRequest = schemas.CountTokensRequest, count.ResponsesRequest, nil
+		_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), count)
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "an input-token count is checked in both places too")
+		assert.Equal(t, 404, *shortCircuit.Error.StatusCode)
+	})
+
+	// With client.enforce_vk_object_ownership turned off every key reaches every response.
+	t.Run("setting off", func(t *testing.T) {
+		prev := plugin.objectOwnershipEnforcedFn
+		defer func() { plugin.objectOwnershipEnforcedFn = prev }() // later subtests run with the setting as it was
+		plugin.objectOwnershipEnforcedFn = func() bool { return false }
+		for name, req := range storedResponseRequests("resp_other") {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			assert.Nil(t, shortCircuit, "%s: another key's response is reachable while the setting is off", name)
+		}
+		plugin.objectOwnershipEnforcedFn = func() bool { return true }
+		_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), storedResponseRequests("resp_other")["retrieve"])
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "another key's response is refused once the setting is on")
+	})
+
+	// A caller of the Go SDK can hand over the body to send as raw bytes. The provider is sent
+	// those bytes as they are, so an id that is only there is checked like the typed one.
+	t.Run("previous_response_id in a raw request body", func(t *testing.T) {
+		raw := func(id string) []byte {
+			return []byte(`{"model":"m","input":"x","previous_response_id":"` + id + `"}`)
+		}
+		requests := func(id string) map[string]*schemas.BifrostRequest {
+			return map[string]*schemas.BifrostRequest{
+				"create": {RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI, Model: "m", RawRequestBody: raw(id)}},
+				"create over an owned typed field": {RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI, Model: "m", RawRequestBody: raw(id),
+					Params: &schemas.ResponsesParameters{PreviousResponseID: new("resp_own")}}},
+				"input-token count": {RequestType: schemas.CountTokensRequest, CountTokensRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI, Model: "m", RawRequestBody: raw(id)}},
+				"compaction": {RequestType: schemas.CompactionRequest, CompactionRequest: &schemas.BifrostCompactionRequest{
+					Provider: schemas.OpenAI, Model: "m", RawRequestBody: raw(id)}},
+			}
+		}
+		for name, req := range requests("resp_other") {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			require.NotNil(t, shortCircuit, "%s: another key's response is refused", name)
+			assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+			assert.Contains(t, shortCircuit.Error.Error.Message, "resp_other", name)
+		}
+		for name, req := range requests("resp_own") {
+			_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+			require.NoError(t, err)
+			assert.Nil(t, shortCircuit, "%s: the creating key continues from its own response", name)
+		}
+		// Only the top-level field is the response a request continues from.
+		_, shortCircuit, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m",
+				RawRequestBody: []byte(`{"model":"m","input":"x","metadata":{"previous_response_id":"resp_other"}}`)}})
+		require.NoError(t, err)
+		assert.Nil(t, shortCircuit, "a metadata key of the same name is an annotation")
+	})
+
+	// Without a config store nothing is recorded: a lifecycle request cannot be checked and is
+	// refused like any other object addressed by id, while a request that only continues from a
+	// response is left open, like every other object a request names in passing.
+	t.Run("no config store", func(t *testing.T) {
+		bare := newAccessTestPlugin(t, buildVKForMCPStamping(nil), nil)
+		_, shortCircuit, err := bare.PreLLMHook(presentCtx(mcpTestVKValue), storedResponseRequests("resp_any")["retrieve"])
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit)
+		assert.Equal(t, 403, *shortCircuit.Error.StatusCode)
+		_, shortCircuit, err = bare.PreLLMHook(presentCtx(mcpTestVKValue), storedResponseRequests("resp_any")["previous_response_id"])
+		require.NoError(t, err)
+		assert.Nil(t, shortCircuit)
+	})
+}
+
 // A Responses create records the virtual key it ran under against the id of the response it
 // stored, whether the answer came whole or as a stream, and whether or not the ownership setting is
 // on. A response the provider did not store (store: false) has nothing to reach later and is not
@@ -2318,6 +2530,22 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)}), whole("resp_unstored_while_off", nil))
 		assert.Empty(t, owner("resp_unstored_while_off"))
 	})
+
+	// The recorded response is refused to another key and reachable to its creator.
+	otherKey := buildVKForMCPStamping(nil)
+	otherKey.ID = "vk-other"
+	otherKey.Value = *schemas.NewSecretVar("sk-bf-other")
+	otherPlugin := newAccessTestPlugin(t, otherKey, nil)
+	otherPlugin.configStore = store
+	for name, req := range storedResponseRequests("resp_whole") {
+		_, shortCircuit, err := otherPlugin.PreLLMHook(presentCtx("sk-bf-other"), req)
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "%s: the recorded response is refused to another key", name)
+		assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+	}
+	_, shortCircuit, err := otherPlugin.PreLLMHook(presentCtx("sk-bf-other"), storedResponseRequests("resp_stream")["retrieve"])
+	require.NoError(t, err)
+	require.NotNil(t, shortCircuit, "the response recorded from a stream is refused to another key")
 
 	// A successful delete forgets the response; one the provider did not confirm keeps it.
 	deleted := func(id string, gone bool) *schemas.BifrostResponse {
