@@ -8,6 +8,10 @@ import (
 	"github.com/maximhq/bifrost/framework/lrucache"
 )
 
+func (mc *ModelCatalog) installCapabilityResolver() {
+	schemas.SetCapabilityResolvers(mc.GetModelCapabilities, mc.datasheet.ModelListReasoning)
+}
+
 // datasheetCapabilityLoader reads one capability record out of the datasheet.
 // Installed at Init so the cache has a single load path and tests can substitute
 // one without a config store.

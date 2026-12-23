@@ -704,11 +704,19 @@ func (t *Tracer) PopulateLLMResponseAttributes(ctx *schemas.BifrostContext, hand
 	// response is missing the final usage chunk, so pricing it would report 0.
 	priceable := t.pricingManager != nil && t.Demand().Any
 	if priceable && err != nil && err.ExtraFields.BilledUsage != nil {
-		// Core calls BifrostError.PopulateRoutingInfo around RunPostLLMHooks for
-		// every provider attempt, so RoutingInfo carries Provider / Model /
-		// ResolvedKeyAlias here.
-		ef := err.ExtraFields
+		// Older SDK callers may only have populated the flat error fields.
+		// Keep any attempt-specific alias, fallback and region already recorded.
+		ef := &err.ExtraFields
 		routingInfo := ef.RoutingInfo
+		if routingInfo.Provider == "" {
+			routingInfo.Provider = ef.Provider
+		}
+		if routingInfo.Model == "" {
+			routingInfo.Model = ef.ResolvedModelUsed
+			if routingInfo.Model == "" {
+				routingInfo.Model = ef.OriginalModelRequested
+			}
+		}
 		cost := t.pricingManager.CalculateCostForUsage(
 			ef.BilledUsage,
 			routingInfo,

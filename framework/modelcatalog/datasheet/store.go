@@ -62,7 +62,8 @@ type Store struct {
 	baseModelIndex         map[string]string                              // model → canonical base name
 	supportedResponseTypes map[string][]string                            // model → [chat_completion, responses, …]
 	supportedParams        map[string][]string                            // model → [temperature, top_p, …]
-	modelParameterKeys     []string                                       // usable parameter rows, including empty allowlists
+	parameterRows          map[string]parameterRow                        // usable rows, including empty allowlists
+	qualifiedParameterKeys map[string][]string                            // final path component → sorted qualified keys
 	modelParamsSyncMu      sync.Mutex                                     // serialize DB snapshot, write, and publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so

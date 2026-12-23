@@ -3079,8 +3079,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
 		// Fable 5.1+ rejects a forced tool_choice outright, so the synthetic tool
 		// is left unpinned there too and reached under Converse's default "auto".
-		if !caps.SyntheticSOToolChoiceOmitted(schemas.IsLlamaModelFamily(ctx, bifrostReq.Model)) && !thinkingEnabled &&
-			caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
+		if shouldPinStructuredOutput(ctx, caps, bifrostReq.Model, thinkingEnabled, responsesChoiceNone(bifrostReq.Params.ToolChoice)) {
 			bedrockReq.ToolConfig.ToolChoice = &BedrockToolChoice{
 				Tool: &BedrockToolChoiceTool{
 					Name: responsesStructuredOutputTool.ToolSpec.Name,

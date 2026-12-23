@@ -19,6 +19,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -1396,4 +1397,134 @@ func TestParseOpenAIImageEditRequest_JSONFileIDRefused(t *testing.T) {
 	err := parseOpenAIImageEditMultipartRequest(ctx, &openai.OpenAIImageEditRequest{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "file_id")
+}
+
+func TestOpenAIRawPassthroughUnaryCustomTools(t *testing.T) {
+	names := map[string]struct{}{"blue": {}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	checked := 0
+	for _, route := range CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{}) {
+		switch route.Path {
+		case "/openai/v1/chat/completions":
+			checked++
+			t.Run("chat", func(t *testing.T) {
+				raw := `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"blue","arguments":"{\"input\":\"PING\"}"}}]}}]}`
+				var resp schemas.BifrostChatResponse
+				require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+				resp.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+				providerUtils.RestoreChatCustomToolCalls(&schemas.BifrostChatRequest{CustomToolNames: names}, &resp)
+				require.NotNil(t, resp.Choices[0].Message.ToolCalls[0].Custom)
+				require.Equal(t, "PING", resp.Choices[0].Message.ToolCalls[0].Custom.Input)
+				wire, err := route.ChatResponseConverter(ctx, &resp)
+				require.NoError(t, err)
+				require.Equal(t, raw, wire)
+			})
+		case "/openai/v1/responses":
+			checked++
+			t.Run("responses", func(t *testing.T) {
+				raw := `{"output":[{"type":"function_call","name":"blue","arguments":"{\"input\":\"PING\"}"}]}`
+				var resp schemas.BifrostResponsesResponse
+				require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+				resp.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+				providerUtils.RestoreResponsesToolCalls(&schemas.BifrostResponsesRequest{CustomToolNames: names}, &resp)
+				require.NotNil(t, resp.Output[0].ResponsesCustomToolCall)
+				require.Equal(t, "PING", resp.Output[0].ResponsesCustomToolCall.Input)
+				wire, err := route.ResponsesResponseConverter(ctx, &resp)
+				require.NoError(t, err)
+				require.Equal(t, raw, wire)
+			})
+		}
+	}
+	require.Equal(t, 2, checked, "expected both OpenAI SDK routes")
+}
+
+func TestOpenAIRawPassthroughRestoredCustomTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	names := map[string]struct{}{"blue": {}}
+	var chat, responses *StreamConfig
+	for _, route := range CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{}) {
+		switch route.Path {
+		case "/openai/v1/chat/completions":
+			chat = route.StreamConfig
+		case "/openai/v1/responses":
+			responses = route.StreamConfig
+		}
+	}
+	require.NotNil(t, chat)
+	require.NotNil(t, responses)
+
+	// The quote ends the JSON string, and shares a provider frame with the input.
+	t.Run("chat", func(t *testing.T) {
+		var inputs []string
+		run := providerUtils.WrapChatCustomToolRestorePostHookRunner(func(ctx *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			_, wire, err := chat.ChatStreamResponseConverter(ctx, r.ChatResponse)
+			require.NoError(t, err)
+			body, err := json.Marshal(wire)
+			require.NoError(t, err)
+			tool := gjson.GetBytes(body, "choices.0.delta.tool_calls.0")
+			require.True(t, tool.Get("custom").Exists(), "%s", body)
+			inputs = append(inputs, tool.Get("custom.input").String())
+			return r, e
+		}, &schemas.BifrostChatRequest{CustomToolNames: names})
+		for _, raw := range []string{
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"blue","arguments":""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"input\":\""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"PING\""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}`,
+		} {
+			var chunk schemas.BifrostChatResponse
+			require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
+			chunk.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+			run(ctx, &schemas.BifrostResponse{ChatResponse: &chunk}, nil)
+			require.Equal(t, raw, chunk.ExtraFields.RawResponse, "logging retains the original capture")
+		}
+		require.Equal(t, []string{"", "PING"}, inputs)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		var types []string
+		run := providerUtils.WrapResponsesToolRestorePostHookRunner(func(ctx *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			label, wire, err := responses.ResponsesStreamResponseConverter(ctx, r.ResponsesStreamResponse)
+			require.NoError(t, err)
+			body, err := json.Marshal(wire)
+			require.NoError(t, err)
+			require.Equal(t, label, gjson.GetBytes(body, "type").String(), "%s", body)
+			types = append(types, label)
+			switch label {
+			case "response.custom_tool_call_input.delta":
+				require.Equal(t, "PING", gjson.GetBytes(body, "delta").String())
+			case "response.custom_tool_call_input.done":
+				require.Equal(t, "PING", gjson.GetBytes(body, "input").String())
+			case "response.output_item.added", "response.output_item.done":
+				require.Equal(t, "custom_tool_call", gjson.GetBytes(body, "item.type").String())
+			case "response.completed":
+				require.Equal(t, "PING", gjson.GetBytes(body, "response.output.0.input").String())
+			}
+			return r, e
+		}, &schemas.BifrostResponsesRequest{CustomToolNames: names})
+		for _, raw := range []string{
+			`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","name":"blue","arguments":""}}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"input\":\""}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"PING\""}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"}"}`,
+			`{"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"input\":\"PING\"}"}`,
+			`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","name":"blue","arguments":"{\"input\":\"PING\"}"}}`,
+			`{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc_1","name":"blue","arguments":"{\"input\":\"PING\"}"}]}}`,
+		} {
+			var chunk schemas.BifrostResponsesStreamResponse
+			require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
+			chunk.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+			run(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &chunk}, nil)
+			require.Equal(t, raw, chunk.ExtraFields.RawResponse)
+		}
+		require.Equal(t, []string{"response.output_item.added", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done", "response.output_item.done", "response.completed"}, types)
+	})
+}
+
+func BenchmarkOpenAIChatRawPassthrough(b *testing.B) {
+	chunk := &schemas.BifrostChatResponse{ExtraFields: schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: `{"choices":[]}`}}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _, _ = openAIChatStreamWireConverter(nil, chunk)
+	}
 }

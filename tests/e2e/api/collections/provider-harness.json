@@ -395232,6 +395232,14 @@
             "method": "POST",
             "header": [
               {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-480.1-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
                 "key": "Content-Type",
                 "value": "application/json"
               }
@@ -395310,6 +395318,14 @@
             "method": "POST",
             "header": [
               {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-480.2-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
                 "key": "Content-Type",
                 "value": "application/json"
               }
@@ -395386,6 +395402,14 @@
           "request": {
             "method": "POST",
             "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-480.3-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
               {
                 "key": "Content-Type",
                 "value": "application/json"
@@ -395464,6 +395488,14 @@
           "request": {
             "method": "POST",
             "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-480.4-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
               {
                 "key": "Content-Type",
                 "value": "application/json"
@@ -395544,6 +395576,14 @@
             "method": "POST",
             "header": [
               {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-480.5-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
                 "key": "Content-Type",
                 "value": "application/json"
               }
@@ -395610,6 +395650,14 @@
             "method": "POST",
             "header": [
               {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-481.1-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
                 "key": "Content-Type",
                 "value": "application/json"
               },
@@ -395673,6 +395721,14 @@
           "request": {
             "method": "POST",
             "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-481.2-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
               {
                 "key": "Content-Type",
                 "value": "application/json"
@@ -395745,6 +395801,14 @@
           "request": {
             "method": "POST",
             "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-481.3-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
               {
                 "key": "Content-Type",
                 "value": "application/json"
@@ -395819,6 +395883,14 @@
             "method": "POST",
             "header": [
               {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-481.4-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
                 "key": "Content-Type",
                 "value": "application/json"
               },
@@ -395879,6 +395951,14 @@
           "request": {
             "method": "POST",
             "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-481.5-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
               {
                 "key": "Content-Type",
                 "value": "application/json"
@@ -399135,6 +399215,1010 @@
             },
             "url": "{{baseUrl}}/v1/realtime/calls?model={{secretLimitsProvider}}/gpt-realtime-mini"
           }
+        }
+      ]
+    },
+    {
+      "name": "604. Tool conversion regressions (#11591 / #11566)",
+      "description": "Converse filters allowlists after conversion, preserves synthetic schema tools and omits unsupported GPT-OSS controls. Token limits must leave unfinished calls incomplete. OpenAI SDK streams must expose decoded custom input even when raw responses are requested.",
+      "item": [
+        {
+          "name": "604.1 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/responses keeps only declared functions from the allowlist - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.1 keeps only declared functions from the allowlist', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  var wire = (result.extra_fields || {}).raw_request;",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(wire.toolConfig.tools.map(function (t) { return t.toolSpec.name; }), raw).to.eql(['blue']);",
+                  "  pm.expect(wire.additionalModelRequestFields.tool_choice, raw).to.eql({type: 'allowed_tools', mode: 'auto', tools: [{type: 'function', name: 'blue'}]});",
+                  "  var calls = result.output.filter(function (t) { return t.type === 'function_call'; });",
+                  "  calls.forEach(function (call) { pm.expect(call.name, raw).to.equal('blue'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.1-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": false,\n  \"input\": \"Test. Use blue with PING if available. Otherwise say OK. No browsing.\",\n  \"max_output_tokens\": 192,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"blue\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"auto\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"blue\"\n      },\n      {\n        \"type\": \"web_search\"\n      }\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.2 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/responses stream keeps only declared functions from the allowlist - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.2 keeps only declared functions from the allowlist', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var last = events[events.length - 1];",
+                  "  pm.expect(last.type, raw).to.equal('response.completed');",
+                  "  var result = last.response;",
+                  "  var wire;",
+                  "  events.forEach(function (e) { if (e.extra_fields && e.extra_fields.raw_request) wire = e.extra_fields.raw_request; });",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(wire.toolConfig.tools.map(function (t) { return t.toolSpec.name; }), raw).to.eql(['blue']);",
+                  "  pm.expect(wire.additionalModelRequestFields.tool_choice, raw).to.eql({type: 'allowed_tools', mode: 'required', tools: [{type: 'function', name: 'blue'}]});",
+                  "  var calls = result.output.filter(function (t) { return t.type === 'function_call'; });",
+                  "  pm.expect(calls.length, raw).to.be.above(0);",
+                  "  calls.forEach(function (call) { pm.expect(call.name, raw).to.equal('blue'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.2-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": true,\n  \"input\": \"Test. Use blue with PING if available. Otherwise say OK. No browsing.\",\n  \"max_output_tokens\": 192,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"blue\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"required\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"blue\"\n      },\n      {\n        \"type\": \"web_search\"\n      }\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.3 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/chat/completions pins the schema tool with reasoning and tool_choice none - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.3 pins the schema tool with reasoning and tool_choice none', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  var wire = (result.extra_fields || {}).raw_request;",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(wire.toolConfig.toolChoice.tool.name, raw).to.equal('bf_so_reply');",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  var text = result.choices[0].message.content;",
+                  "  pm.expect(JSON.parse(text), raw).to.eql({msg: 'PING'});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.3-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Test Return a single JSON object containing the string PING in the field msg, following the output schema. Do not use a function unless needed to provide the JSON.\"\n    }\n  ],\n  \"max_completion_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"red\",\n        \"description\": \"Echo the supplied text once.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"input\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"input\"\n          ],\n          \"additionalProperties\": false\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"reply\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"msg\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"msg\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"reasoning_effort\": \"medium\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.4 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/responses pins the schema tool with reasoning and tool_choice none - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.4 pins the schema tool with reasoning and tool_choice none', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  var wire = (result.extra_fields || {}).raw_request;",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(wire.toolConfig.toolChoice.tool.name, raw).to.equal('bf_so_reply');",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  var text = result.output.filter(function (m) { return m.type === 'message'; })[0].content[0].text;",
+                  "  pm.expect(JSON.parse(text), raw).to.eql({msg: 'PING'});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.4-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": false,\n  \"input\": \"Test Return a single JSON object containing the string PING in the field msg, following the output schema. Do not use a function unless needed to provide the JSON.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"red\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"reply\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"msg\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"msg\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"reasoning\": {\n    \"effort\": \"medium\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.5 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/chat/completions stream pins the schema tool with reasoning and tool_choice none - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.5 pins the schema tool with reasoning and tool_choice none', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var wire;",
+                  "  events.forEach(function (e) { if (e.extra_fields && e.extra_fields.raw_request) wire = e.extra_fields.raw_request; });",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(wire.toolConfig.toolChoice.tool.name, raw).to.equal('bf_so_reply');",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  var text = '';",
+                  "  events.forEach(function (e) { (e.choices || []).forEach(function (c) { text += (c.delta || {}).content || ''; }); });",
+                  "  pm.expect(JSON.parse(text), raw).to.eql({msg: 'PING'});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.5-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Test Return a single JSON object containing the string PING in the field msg, following the output schema. Do not use a function unless needed to provide the JSON.\"\n    }\n  ],\n  \"max_completion_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"red\",\n        \"description\": \"Echo the supplied text once.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"input\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"input\"\n          ],\n          \"additionalProperties\": false\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"reply\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"msg\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"msg\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"reasoning_effort\": \"medium\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.6 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/responses stream pins the schema tool with reasoning and tool_choice none - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.6 pins the schema tool with reasoning and tool_choice none', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var last = events[events.length - 1];",
+                  "  pm.expect(last.type, raw).to.equal('response.completed');",
+                  "  var result = last.response;",
+                  "  var wire;",
+                  "  events.forEach(function (e) { if (e.extra_fields && e.extra_fields.raw_request) wire = e.extra_fields.raw_request; });",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(wire.toolConfig.toolChoice.tool.name, raw).to.equal('bf_so_reply');",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  var text = events.filter(function (e) { return e.type === 'response.output_text.delta'; }).map(function (e) { return e.delta; }).join('');",
+                  "  pm.expect(JSON.parse(text), raw).to.eql({msg: 'PING'});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.6-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": true,\n  \"input\": \"Test Return a single JSON object containing the string PING in the field msg, following the output schema. Do not use a function unless needed to provide the JSON.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"red\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"reply\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"msg\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"msg\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"reasoning\": {\n    \"effort\": \"medium\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.7 [PROVIDER:bedrock] bedrock/global.openai.gpt-6.2-sol /v1/responses stream marks the 25-token custom call incomplete - #11566",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.7 marks the 25-token custom call incomplete', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var last = events[events.length - 1];",
+                  "  pm.expect(last.type, raw).to.equal('response.incomplete');",
+                  "  var result = last.response;",
+                  "  var wire;",
+                  "  events.forEach(function (e) { if (e.extra_fields && e.extra_fields.raw_request) wire = e.extra_fields.raw_request; });",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  var expected = 'He said \"Hi\" to me.';",
+                  "  var text = '', done, item;",
+                  "  events.forEach(function (e) {",
+                  "    pm.expect(e.type.indexOf('response.function_call_arguments.'), raw).to.equal(-1);",
+                  "    if (e.type === 'response.custom_tool_call_input.delta') text += e.delta;",
+                  "    if (e.type === 'response.custom_tool_call_input.done') done = e.input;",
+                  "    if (e.type === 'response.output_item.done' && e.item.type === 'custom_tool_call') item = e.item;",
+                  "  });",
+                  "  pm.expect(text, raw).to.equal(expected);",
+                  "  pm.expect(done, raw).to.equal(expected);",
+                  "  pm.expect(item.input, raw).to.equal(expected);",
+                  "  pm.expect(item.status, raw).to.equal('incomplete');",
+                  "  var finalItem = result.output.filter(function (t) { return t.type === 'custom_tool_call'; })[0];",
+                  "  pm.expect(finalItem.status, raw).to.equal(item.status);",
+                  "  pm.expect(finalItem.input, raw).to.equal(expected);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.7-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.openai.gpt-6.2-sol\",\n  \"stream\": true,\n  \"input\": \"Call echo_a_a_a once with these exact characters including inner quotes and spaces: He said \\\"Hi\\\" to me.\",\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"echo_a_a_a\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"name\": \"echo_a_a_a\"\n  },\n  \"max_output_tokens\": 25\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.8 [PROVIDER:bedrock] bedrock/openai.gpt-oss-120b-1:0 /v1/chat/completions omits unsupported allowed_tools on GPT-OSS - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.8 omits unsupported allowed_tools on GPT-OSS', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  var wire = (result.extra_fields || {}).raw_request;",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(raw.indexOf(\"Invalid 'tool_choice'\"), raw).to.equal(-1);",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  pm.expect(wire.toolConfig.tools.map(function (t) { return t.toolSpec.name; }), raw).to.eql(['red', 'blue']);",
+                  "  pm.expect(!!result.choices[0].finish_reason, raw).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.8-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/openai.gpt-oss-120b-1:0\",\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call blue once with PING.\"\n    }\n  ],\n  \"max_completion_tokens\": 380,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"red\",\n        \"description\": \"Echo the supplied text once.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"input\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"input\"\n          ],\n          \"additionalProperties\": false\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"blue\",\n        \"description\": \"Echo the supplied text once.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"input\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"input\"\n          ],\n          \"additionalProperties\": false\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"allowed_tools\": {\n      \"mode\": \"required\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"blue\"\n          }\n        }\n      ]\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.9 [PROVIDER:bedrock] bedrock/openai.gpt-oss-120b-1:0 /v1/responses omits unsupported allowed_tools on GPT-OSS - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.9 omits unsupported allowed_tools on GPT-OSS', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  var wire = (result.extra_fields || {}).raw_request;",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(raw.indexOf(\"Invalid 'tool_choice'\"), raw).to.equal(-1);",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  pm.expect(wire.toolConfig.tools.map(function (t) { return t.toolSpec.name; }), raw).to.eql(['red', 'blue']);",
+                  "  pm.expect(result.output.length, raw).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.9-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/openai.gpt-oss-120b-1:0\",\n  \"stream\": false,\n  \"input\": \"Call blue once with PING.\",\n  \"max_output_tokens\": 380,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"red\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"blue\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"required\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"blue\"\n      }\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.10 [PROVIDER:bedrock] bedrock/openai.gpt-oss-20b-1:0 /v1/chat/completions stream omits unsupported allowed_tools on GPT-OSS - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.10 omits unsupported allowed_tools on GPT-OSS', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var wire;",
+                  "  events.forEach(function (e) { if (e.extra_fields && e.extra_fields.raw_request) wire = e.extra_fields.raw_request; });",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(raw.indexOf(\"Invalid 'tool_choice'\"), raw).to.equal(-1);",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  pm.expect(wire.toolConfig.tools.map(function (t) { return t.toolSpec.name; }), raw).to.eql(['red', 'blue']);",
+                  "  pm.expect(events.some(function (e) { return (e.choices || []).some(function (c) { return !!c.finish_reason; }); }), raw).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.10-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/openai.gpt-oss-20b-1:0\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call blue once with PING.\"\n    }\n  ],\n  \"max_completion_tokens\": 380,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"red\",\n        \"description\": \"Echo the supplied text once.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"input\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"input\"\n          ],\n          \"additionalProperties\": false\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"blue\",\n        \"description\": \"Echo the supplied text once.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"input\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"input\"\n          ],\n          \"additionalProperties\": false\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"allowed_tools\": {\n      \"mode\": \"required\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"blue\"\n          }\n        }\n      ]\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.11 [PROVIDER:bedrock] bedrock/openai.gpt-oss-20b-1:0 /v1/responses stream omits unsupported allowed_tools on GPT-OSS - #11591",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.11 omits unsupported allowed_tools on GPT-OSS', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var last = events[events.length - 1];",
+                  "  pm.expect(last.type, raw).to.equal('response.completed');",
+                  "  var result = last.response;",
+                  "  var wire;",
+                  "  events.forEach(function (e) { if (e.extra_fields && e.extra_fields.raw_request) wire = e.extra_fields.raw_request; });",
+                  "  pm.expect(wire, raw).to.be.an('object');",
+                  "  pm.expect(raw.indexOf(\"Invalid 'tool_choice'\"), raw).to.equal(-1);",
+                  "  pm.expect((wire.additionalModelRequestFields || {}).tool_choice, raw).to.equal(undefined);",
+                  "  pm.expect(wire.toolConfig.tools.map(function (t) { return t.toolSpec.name; }), raw).to.eql(['red', 'blue']);",
+                  "  pm.expect(result.output.length, raw).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.11-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/openai.gpt-oss-20b-1:0\",\n  \"stream\": true,\n  \"input\": \"Call blue once with PING.\",\n  \"max_output_tokens\": 380,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"red\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"blue\",\n      \"description\": \"Echo the supplied text once.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"input\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"input\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"required\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"blue\"\n      }\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.12 [PROVIDER:openai] openai/gpt-4o-mini /openai/v1/chat/completions stream streams exact custom input with raw response enabled - #11566",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.12 streams exact custom input with raw response enabled', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var text = '', name;",
+                  "  events.forEach(function (e) {",
+                  "    (e.choices || []).forEach(function (c) {",
+                  "      ((c.delta || {}).tool_calls || []).forEach(function (call) {",
+                  "        pm.expect(call['function'], raw).to.equal(undefined);",
+                  "        if (call.type) pm.expect(call.type, raw).to.equal('custom');",
+                  "        if (call.custom.name) name = call.custom.name;",
+                  "        text += call.custom.input || '';",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  pm.expect(name, raw).to.equal('blue');",
+                  "  pm.expect(text, raw).to.equal('PING and PONG are test strings.');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.12-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call blue exactly once with this exact text as input and no surrounding quotes: PING and PONG are test strings.\"\n    }\n  ],\n  \"max_completion_tokens\": 400,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"blue\",\n        \"description\": \"Echo the supplied text once.\"\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"custom\": {\n      \"name\": \"blue\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "604.13 [PROVIDER:openai] openai/gpt-4o-mini /openai/v1/responses stream streams exact custom input with raw response enabled - #11566",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('604.13 streams exact custom input with raw response enabled', function () {",
+                  "  pm.expect(pm.response.code, raw).to.equal(200);",
+                  "  var events = [], label = '';",
+                  "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('event:') === 0) label = line.slice(6).trim();",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var e = JSON.parse(data);",
+                  "    pm.expect(e.error, raw).to.equal(undefined);",
+                  "    if (label) pm.expect(e.type, raw).to.equal(label);",
+                  "    label = '';",
+                  "    events.push(e);",
+                  "  });",
+                  "  pm.expect(events.length, raw).to.be.above(0);",
+                  "  var last = events[events.length - 1];",
+                  "  pm.expect(last.type, raw).to.equal('response.completed');",
+                  "  var result = last.response;",
+                  "  var expected = 'PING and PONG are test strings.';",
+                  "  var text = '', done, item;",
+                  "  events.forEach(function (e) {",
+                  "    pm.expect(e.type.indexOf('response.function_call_arguments.'), raw).to.equal(-1);",
+                  "    if (e.type === 'response.custom_tool_call_input.delta') text += e.delta;",
+                  "    if (e.type === 'response.custom_tool_call_input.done') done = e.input;",
+                  "    if (e.type === 'response.output_item.done' && e.item.type === 'custom_tool_call') item = e.item;",
+                  "  });",
+                  "  pm.expect(text, raw).to.equal(expected);",
+                  "  pm.expect(done, raw).to.equal(expected);",
+                  "  pm.expect(item.input, raw).to.equal(expected);",
+                  "  pm.expect(item.status, raw).to.equal('completed');",
+                  "  var finalItem = result.output.filter(function (t) { return t.type === 'custom_tool_call'; })[0];",
+                  "  pm.expect(finalItem.status, raw).to.equal(item.status);",
+                  "  pm.expect(finalItem.input, raw).to.equal(expected);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "custom-tools-604.13-{{$guid}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"stream\": true,\n  \"input\": \"Call blue exactly once with this exact text as input and no surrounding quotes: PING and PONG are test strings.\",\n  \"max_output_tokens\": 400,\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"blue\",\n      \"description\": \"Echo the supplied text once.\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"name\": \"blue\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
         }
       ]
     }

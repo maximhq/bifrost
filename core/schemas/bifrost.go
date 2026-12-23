@@ -2194,6 +2194,9 @@ type BifrostResponseExtraFields struct {
 	// changes the chunk's normalized text can apply the same change with SyncRawResponseText.
 	// Not serialized; empty means the producer did not declare a shape.
 	RawResponseFormat RawResponseFormat `json:"-"`
+	// CustomToolsRestored marks stream frames whose raw function wrappers no
+	// longer match the emitted deltas. Unary responses retain raw passthrough.
+	CustomToolsRestored bool `json:"-"`
 	// Debug spelling is retained for the cache and guardrail Go/JSON contracts.
 	CacheDebug                *BifrostCacheMetadata     `json:"cache_debug,omitempty"`
 	RoutingMetadata           *BifrostRoutingMetadata   `json:"routing_metadata,omitempty"`

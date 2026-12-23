@@ -4,6 +4,24 @@ import (
 	"slices"
 )
 
+// ListedModelReasoning returns the reasoning flag and whether it was set,
+// without filling the inference cache with every model in a listing. SDKs
+// that only install a record resolver still use it.
+func ListedModelReasoning(provider ModelProvider, model string) (bool, bool) {
+	resolve := capabilityResolver.Load()
+	if resolve == nil || model == "" {
+		return false, false
+	}
+	model = normalizeCapabilityModel(provider, model)
+	if resolve.listReasoning != nil {
+		return resolve.listReasoning(provider, model)
+	}
+	if caps := resolve.record(provider, model); caps != nil && caps.SupportsReasoning != nil {
+		return *caps.SupportsReasoning, true
+	}
+	return false, false
+}
+
 // Reasoning effort labels, ascending. "none" disables reasoning entirely.
 const (
 	ReasoningEffortNone    = "none"

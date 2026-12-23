@@ -369,12 +369,12 @@ func TestRestoreCustomToolCall_MatchesNamespace(t *testing.T) {
 		}
 	}
 	custom, function, defaultNamespace := call("run", "shell"), call("run", "jobs"), call("exec", "functions")
-	require.True(t, restoreCustomToolCall(custom, names))
+	require.True(t, restoreCustomToolCall(custom, names, true))
 	require.Equal(t, "ls", custom.ResponsesCustomToolCall.Input)
 	require.Equal(t, "shell", *custom.Namespace)
-	require.False(t, restoreCustomToolCall(function, names))
+	require.False(t, restoreCustomToolCall(function, names, true))
 	require.Equal(t, `{"input":"ls"}`, *function.Arguments)
-	require.True(t, restoreCustomToolCall(defaultNamespace, names), "functions is the default namespace")
+	require.True(t, restoreCustomToolCall(defaultNamespace, names, true), "functions is the default namespace")
 }
 
 // runStream feeds events through the restore wrapper and returns what reaches the post hooks.
@@ -709,6 +709,34 @@ func TestWrapChatCustomToolRestorePostHookRunner(t *testing.T) {
 		require.Equal(t, "😀", last[1].Custom.Input)
 	})
 
+	t.Run("finish restores only actual input", func(t *testing.T) {
+		patch := "diff\n\t" + strings.Repeat("x", 1893)
+		for _, tc := range []struct{ raw, finish, want string }{
+			{`{"input`, "length", ""},
+			{`{}`, "length", ""},
+			{`{"input":"{}"}`, "length", "{}"},
+			{`{"input":"\qrest"}`, "tool_calls", ""},
+			{`{"input":"A` + "\n" + `B\qC"}`, "tool_calls", "A\nB"},
+			{`{"input":"\q`, "length", ""},
+			{`{"input":"prefixlong\uDC00 more text"}`, "tool_calls", "prefixlong� more text"},
+			{`{"input":"` + patch + `"}`, "tool_calls", patch},
+			{`{"input":"diff` + "\n\t" + `line\nnext\uD800!"}`, "tool_calls", "diff\n\tline\nnext�!"},
+		} {
+			chunks := []*schemas.BifrostChatResponse{chunk(nil, fn(0, schemas.Ptr("a"), schemas.Ptr("ApplyPatch"), ""))}
+			for i := range len(tc.raw) {
+				chunks = append(chunks, chunk(nil, fn(0, nil, nil, tc.raw[i:i+1])))
+			}
+			sent, _ := run(append(chunks, chunk(&tc.finish))...)
+			var input strings.Builder
+			for _, c := range sent {
+				for _, call := range c.Choices[0].Delta.ToolCalls {
+					input.WriteString(call.Custom.Input)
+				}
+			}
+			require.Equal(t, tc.want, input.String(), tc.raw)
+		}
+	})
+
 	t.Run("an ordinary call streams unchanged", func(t *testing.T) {
 		sent, skipped := run(chunk(nil, fn(1, schemas.Ptr("call_2"), schemas.Ptr("get_weather"), `{"city":"x"}`)))
 		require.Equal(t, 0, skipped)
@@ -799,6 +827,10 @@ func TestCustomInputDecoderSplits(t *testing.T) {
 		`{"input":""}`, " \t{ \n\"input\" \r: \"a b\" }",
 		`{"input":"\b\f\n\r\t\/\\\"\u0000\u2028\uD83D\ude00\udbff\uDFFF"}`,
 		`{"input":"你好😀é\\n\r\n{\"input\":\"hello\"}\\\\"}`,
+		`{"input":"prefixlong\uDC00 more text"}`,
+		`{"input":"a\uD800"}`, `{"input":"\uD83Dxyz hello"}`,
+		`{"input":"\uD800\u0041\uD800\uD83D\uDE00"}`,
+		`{"input":"a\uD800\\\n\uDF00\u0000"}`,
 		wrapCustomToolInput(strings.Repeat("新\n", 60)),
 	} {
 		var want struct{ Input string }
@@ -817,6 +849,78 @@ func TestCustomInputDecoderSplits(t *testing.T) {
 			got.WriteString(d.push(raw[i : i+1]))
 		}
 		require.Equal(t, want.Input, got.String())
+	}
+}
+
+func TestCustomInputRawControls(t *testing.T) {
+	for c := byte(0); c < ' '; c++ {
+		for _, prefix := range []string{"prefix", `prefix\n`} {
+			raw := `{"input":"` + prefix + string(c) + ` suffix"}`
+			want := strings.ReplaceAll(prefix, `\n`, "\n") + string(c) + " suffix"
+			require.Equal(t, want, unwrapCustomToolInput(raw), "input %q", raw)
+			for i := range len(raw) {
+				var d customInputDecoder
+				require.Equal(t, want, d.push(raw[:i])+d.push(raw[i:]), "split %d of %q", i, raw)
+			}
+		}
+	}
+}
+
+func TestCustomInputMalformedUnicode(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"input":"prefix\u00ZZ suffix\nend"}`, "prefix\\u00ZZ suffix\nend"},
+		{`{"input":"prefix\u09"}`, `prefix\u09`},
+		{`{"input":"a\uD800\uDCZ9b"}`, `a�\uDCZ9b`},
+		{`{"input":"a\\u00ZZb"}`, `a\u00ZZb`},
+		{`{"input":"prefix\` + "\n" + ` suffix"}`, "prefix\\\n suffix"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			require.Equal(t, tc.want, unwrapCustomToolInput(tc.raw))
+			for i := 0; i <= len(tc.raw); i++ {
+				var d customInputDecoder
+				require.Equal(t, tc.want, d.push(tc.raw[:i])+d.push(tc.raw[i:]), "split %d", i)
+			}
+		})
+	}
+}
+
+func TestCustomInputInvalidEscapes(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"input":"A` + "\n" + `B\qC"}`, "A\nB"},
+		{`{"input":"\qrest"}`, ""},
+		{`{"input":"abc\tdef\0ghi"}`, "abc\tdef"},
+		{`{"input":"abc\😀def"}`, "abc"},
+		{`{"input":"\uD800\qend"}`, "�"},
+		{`{"input":"\uD83D\uDE00\u00ZZ\tend\q"}`, "😀\\u00ZZ\tend"},
+		{`{"input":"abc\qdef`, "abc"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			for i := 0; i <= len(tc.raw); i++ {
+				var d customInputDecoder
+				first := d.push(tc.raw[:i])
+				require.True(t, utf8.ValidString(first))
+				require.Equal(t, tc.want, first+d.push(tc.raw[i:]), "split %d", i)
+				require.Empty(t, d.push("late"))
+			}
+			got, truncated := decodeCustomToolInput(tc.raw)
+			require.Equal(t, tc.want, got)
+			require.True(t, truncated)
+		})
+	}
+}
+
+func TestCustomInputRawWhitespace(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"input":"diff` + "\n\t" + `patch"}`, "diff\n\tpatch"},
+		{`{"input":"before\n` + "\r\n\t" + `after\"\\end"}`, "before\n\r\n\tafter\"\\end"},
+		{`{"input":"\uD83D` + "\n" + `\uDE00\tend"}`, "�\n�\tend"},
+		{`{"input":"diff` + "\n" + `\tmore\uD83D\uDE`, "diff\n\tmore"},
+	} {
+		require.Equal(t, tc.want, unwrapCustomToolInput(tc.raw))
+		for i := 0; i <= len(tc.raw); i++ {
+			var d customInputDecoder
+			require.Equal(t, tc.want, d.push(tc.raw[:i])+d.push(tc.raw[i:]), "split %d of %q", i, tc.raw)
+		}
 	}
 }
 
@@ -842,6 +946,24 @@ func TestChatCustomInputFallback(t *testing.T) {
 	}
 }
 
+func checkCustomInputFragments(t *testing.T, raw, want string, width uint8) {
+	t.Helper()
+	var d customInputDecoder
+	var got strings.Builder
+	for len(raw) > 0 {
+		n := min(len(raw), int(width)+1)
+		text := d.push(raw[:n])
+		if !utf8.ValidString(text) {
+			t.Fatal("invalid UTF-8 fragment")
+		}
+		got.WriteString(text)
+		raw = raw[n:]
+	}
+	if got.String() != want {
+		t.Fatalf("got %q, want %q", got.String(), want)
+	}
+}
+
 func FuzzCustomInputDecoder(f *testing.F) {
 	f.Add("hello\n😀\\\"", uint8(1))
 	f.Add("", uint8(0))
@@ -849,26 +971,47 @@ func FuzzCustomInputDecoder(f *testing.F) {
 		if !utf8.ValidString(input) {
 			t.Skip()
 		}
-		raw := wrapCustomToolInput(input)
-		var d customInputDecoder
-		var got strings.Builder
-		for len(raw) > 0 {
-			n := min(len(raw), int(width)+1)
-			text := d.push(raw[:n])
-			if !utf8.ValidString(text) {
-				t.Fatal("invalid UTF-8 fragment")
-			}
-			got.WriteString(text)
-			raw = raw[n:]
-		}
-		if got.String() != input {
-			t.Fatalf("got %q, want %q", got.String(), input)
-		}
+		checkCustomInputFragments(t, wrapCustomToolInput(input), input, width)
 	})
 }
 
+// Even malformed provider arguments must yield the same input at every split.
+func FuzzCustomInputPartitions(f *testing.F) {
+	for _, body := range []string{"A\nB\\qC", `\uD800\uDCZ9\n`, `\uD800\uDE00`, "a\xffb", `\\q`, "é😀"} {
+		f.Add(body, uint8(0))
+	}
+	f.Fuzz(func(t *testing.T, body string, width uint8) {
+		raw := customInputPrefix + body + `"}`
+		want, _ := decodeCustomToolInput(raw)
+		checkCustomInputFragments(t, raw, want, width)
+	})
+}
+
+func BenchmarkDecodeCustomToolInput(b *testing.B) {
+	for _, tc := range []struct{ name, args string }{
+		{"plain", `{"input":"a line of patch"}`},
+		{"escaped", `{"input":"a line of patch\n"}`},
+		{"malformed", `{"input":"a line\q of patch\n"}`},
+		{"long", wrapCustomToolInput(strings.Repeat("a line of patch\n", 120))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = decodeCustomToolInput(tc.args)
+			}
+		})
+	}
+}
+
 func BenchmarkCustomInputDecoder(b *testing.B) {
-	for _, tc := range []struct{ name, fragment string }{{"plain", "a line of patch"}, {"escaped", `a line of patch\n`}, {"unicode", `\uD83D\uDE00`}} {
+	for _, tc := range []struct{ name, fragment string }{
+		{"plain", "a line of patch"},
+		{"escaped", `a line of patch\n`},
+		{"unicode", `\uD83D\uDE00`},
+		{"raw whitespace", "diff\n\tpatch"},
+		{"mixed", "diff\n\tpatch" + `\n`},
+		{"literal form feed", "diff\fpatch" + `\n`},
+	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var d customInputDecoder
 			d.push(customInputPrefix)
@@ -881,6 +1024,16 @@ func BenchmarkCustomInputDecoder(b *testing.B) {
 }
 
 func TestTruncatedCustomToolInput(t *testing.T) {
+	for _, prefix := range []string{customInputPrefix, " { \"input\" : \""} {
+		for i := 1; i <= len(prefix); i++ {
+			if strings.TrimSpace(prefix[:i]) == "" {
+				continue
+			}
+			got, truncated := decodeCustomToolInput(prefix[:i])
+			require.True(t, truncated, "prefix %q", prefix[:i])
+			require.Empty(t, got)
+		}
+	}
 	for _, raw := range []string{`{"input":"ABC`, ` { "input" : "a\nb\`, `{"input":"x\uD83D\uDE`, `{"input":"`, "{\"input\":\"x\xe2\x82"} {
 		var decoder customInputDecoder
 		var deltas strings.Builder
@@ -888,7 +1041,7 @@ func TestTruncatedCustomToolInput(t *testing.T) {
 			deltas.WriteString(decoder.push(raw[i : i+1]))
 		}
 		item := &schemas.ResponsesMessage{Status: schemas.Ptr("completed"), ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: &raw}}
-		functionCallAsCustomCall(item)
+		functionCallAsCustomCall(item, true)
 		require.Equal(t, "incomplete", *item.Status)
 		require.Equal(t, deltas.String(), item.ResponsesCustomToolCall.Input)
 		require.Equal(t, deltas.String(), unwrapCustomToolInput(raw))
@@ -910,5 +1063,69 @@ func TestIncompleteCustomToolEmptyArguments(t *testing.T) {
 			require.Equal(t, "{}", item.ResponsesCustomToolCall.Input)
 			require.Equal(t, "completed", *item.Status)
 		}
+	}
+}
+
+func TestCustomToolTerminalEvents(t *testing.T) {
+	id := schemas.Ptr("fc_1")
+	for _, tc := range []struct {
+		args, input, status string
+	}{
+		{"", "", "incomplete"},
+		{"{}", "", "incomplete"},
+		{" { \n } ", "", "incomplete"},
+		{`{"input`, "", "incomplete"},
+		{`{"input":"foo\uD83D\uDE`, "foo", "incomplete"},
+		{`{"input":"final quote"`, "final quote", "incomplete"},
+		{`{"input":"ends with }"  `, "ends with }", "incomplete"},
+		{`{"input":"done" }  `, "done", "completed"},
+		{`{"input":"prefix` + "\f" + ` suffix\nend"}`, "prefix\f suffix\nend", "completed"},
+		{`{"input":""}`, "", "completed"},
+		{`{"input":"{}"}`, "{}", "completed"},
+		{`{"input":"A` + "\n" + `B\qC"}`, "A\nB", "incomplete"},
+		{`{"input":"a\qB\u12`, "a", "incomplete"},
+		{`{"input":"\\q\\n\/\"\b\f\r\t\n"}`, "\\q\\n/\"\b\f\r\t\n", "completed"},
+		{`{"input":"A` + "\xff" + `B\tC"}`, "A�B\tC", "completed"},
+		{`{"input":"prefixlong\uDC00 more text"}`, "prefixlong� more text", "completed"},
+		{`{"input":"\uD800\u0041"}`, "�A", "completed"},
+		{`{"input":"diff` + "\r\n\t" + `patch\n\uDC00end"}`, "diff\r\n\tpatch\n�end", "completed"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			item := func(status, args string) *schemas.ResponsesMessage {
+				return &schemas.ResponsesMessage{
+					ID: id, Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), Status: &status,
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: schemas.Ptr("echo"), Arguments: &args},
+				}
+			}
+			events := []*schemas.BifrostResponsesStreamResponse{
+				{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, Item: item("in_progress", "")},
+			}
+			for i := range len(tc.args) {
+				events = append(events, &schemas.BifrostResponsesStreamResponse{
+					Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, ItemID: id, Delta: schemas.Ptr(tc.args[i : i+1]),
+				})
+			}
+			done := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone, ItemID: id, Arguments: &tc.args}
+			output := item("completed", tc.args)
+			// Another item can hit the token limit after this call finished successfully.
+			resp := &schemas.BifrostResponsesResponse{Status: schemas.Ptr("incomplete"), Output: []schemas.ResponsesMessage{*item("completed", tc.args)}}
+			events = append(events, done,
+				&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, Item: output},
+				&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeIncomplete, Response: resp})
+			sent := runStream(t, map[string]struct{}{"echo": {}}, events)
+			require.Equal(t, "in_progress", *sent[0].Item.Status)
+			var deltas strings.Builder
+			for _, event := range sent {
+				if event.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta {
+					deltas.WriteString(*event.Delta)
+				}
+			}
+			require.Equal(t, tc.input, deltas.String())
+			require.Equal(t, tc.input, *done.Input)
+			for _, call := range []*schemas.ResponsesMessage{output, &resp.Output[0]} {
+				require.Equal(t, tc.input, call.ResponsesCustomToolCall.Input)
+				require.Equal(t, tc.status, *call.Status)
+			}
+		})
 	}
 }
