@@ -2114,6 +2114,28 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":false}`), whole("resp_raw_unstored", nil))
 		assert.Empty(t, owner("resp_raw_unstored"))
 	})
+	// Only a literal false turns storing off. A raw body that names store twice follows the last
+	// one, and an extra_params store that is sent but is not a boolean stores the response.
+	t.Run("store is on unless it is one literal false", func(t *testing.T) {
+		raw := func(body string) *schemas.BifrostRequest {
+			req := create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)})
+			req.ResponsesRequest.RawRequestBody = []byte(body)
+			return req
+		}
+		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":false,"store":true}`), whole("resp_raw_dup_stored", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_dup_stored"), "the last store in the raw body is true")
+		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":true,"store":false}`), whole("resp_raw_dup_unstored", nil))
+		assert.Empty(t, owner("resp_raw_dup_unstored"), "the last store in the raw body is false")
+		run(t, presentCtx(mcpTestVKValue), raw(`{"model":"m","input":"x","store":"false"}`), whole("resp_raw_string", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_string"), "a string store is not false")
+
+		for name, value := range map[string]any{"string": "false", "null": nil, "number": 0} {
+			id := "resp_extra_nonbool_" + name
+			params := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": value}}
+			run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, params), whole(id, nil))
+			assert.Equal(t, "vk-mcp-stamp", owner(id), "a sent extra_params store of %s is not false", name)
+		}
+	})
 	// The provider's own word is enough: a response it reports as not stored is not recorded even
 	// when the request said nothing about store.
 	t.Run("not stored, by the provider's report alone", func(t *testing.T) {
@@ -2226,6 +2248,15 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 			run(t, ctx, pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
 				answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_next\",\"object\":\"response\",\"store\":true}}\n\n"))
 			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_next"), "a reused context kept the earlier request's recorded marker")
+		})
+		// A raw body that names store twice is read by its last store, as JSON decoders read it.
+		t.Run("a raw body with store twice follows the last one", func(t *testing.T) {
+			run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","store":false,"store":true}`),
+				answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_dup_stored","object":"response"}`))
+			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_dup_stored"), "the last store is true")
+			run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","store":true,"store":false}`),
+				answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_dup_unstored","object":"response"}`))
+			assert.Empty(t, owner("resp_pass_dup_unstored"), "the last store is false")
 		})
 		// Only the request in hand is a create: a context reused from an earlier passthrough
 		// create does not make a later raw read claim the response it returns.

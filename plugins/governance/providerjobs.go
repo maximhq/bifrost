@@ -343,22 +343,28 @@ func extraParamValue(value any) (reflect.Value, []byte, bool) {
 // extra_params are merged into the body that is sent, over the typed field, only when the request
 // has passthrough extra params on (BifrostContextKeyPassthroughExtraParams), as
 // marshalConvertedRequestBody does. Then a store in extra_params wins either way; otherwise the
-// typed field is what the provider sees. A raw request body may be what is sent, and it stores the
-// response when it says true or says nothing at all: recording a response that was not stored is
-// harmless, while missing one that was leaves it open to every key.
+// typed field is what the provider sees; an extra_params store that is present but not a boolean
+// counts as stored. A raw request body may be what is sent, and it stores the response unless its
+// store is the literal false (see rawBodyStoresResponse): recording a response that was not stored
+// is harmless, while missing one that was leaves it open to every key.
 func responsesCreateStore(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *bool {
 	if req == nil || req.ResponsesRequest == nil {
 		return nil
 	}
-	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 && gjson.GetBytes(raw, "store").Type != gjson.False {
+	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 && rawBodyStoresResponse(raw) {
 		return new(true)
 	}
 	if req.ResponsesRequest.Params == nil {
 		return nil
 	}
 	if merged, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); merged {
-		if stored, ok := extraParamBool(req.ResponsesRequest.Params.ExtraParams["store"]); ok {
-			return &stored
+		if value, present := req.ResponsesRequest.Params.ExtraParams["store"]; present {
+			// A store the provider will not read as false (null, a string, a number) stores the
+			// response: only a literal false turns storing off.
+			if stored, ok := extraParamBool(value); ok {
+				return &stored
+			}
+			return new(true)
 		}
 	}
 	return req.ResponsesRequest.Params.Store
@@ -1599,10 +1605,29 @@ func resetStoredResponseMarkers(ctx *schemas.BifrostContext, req *schemas.Bifros
 	passthroughCreate := isPassthroughResponseCreate(req)
 	ctx.SetValue(governancePassthroughResponseCreateContextKey, passthroughCreate)
 	// The raw body carries store where the typed request has a field for it.
-	if passthroughCreate && gjson.GetBytes(req.PassthroughRequest.Body, "store").Type == gjson.False {
+	if passthroughCreate && !rawBodyStoresResponse(req.PassthroughRequest.Body) {
 		unstored = true
 	}
 	ctx.SetValue(governanceUnstoredResponseContextKey, unstored)
+}
+
+// rawBodyStoresResponse reports whether a raw Responses create body stores its response: it does
+// unless its top-level store is the literal false. A body that names store more than once is read
+// as JSON decoders read it, by the last one, and a store of any other value (null, a string) is
+// not false. A body that never mentions store returns before it is parsed. Time O(len(body));
+// no allocation.
+func rawBodyStoresResponse(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"store"`)) {
+		return true
+	}
+	last := gjson.Result{}
+	gjson.ParseBytes(body).ForEach(func(key, value gjson.Result) bool {
+		if key.String() == "store" {
+			last = value
+		}
+		return true
+	})
+	return last.Type != gjson.False
 }
 
 // createdStoredResponseID returns the id of the stored response a Responses create just produced,
