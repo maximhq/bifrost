@@ -44,6 +44,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.DeepSeek,
 	schemas.Elevenlabs,
 	schemas.Gemini,
+	schemas.GMI,
 	schemas.Groq,
 	schemas.HuggingFace,
 	schemas.Kimchi,
