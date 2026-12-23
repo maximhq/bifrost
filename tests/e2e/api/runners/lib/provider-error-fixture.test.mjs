@@ -93,3 +93,13 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
 });
+
+test("a realtime client secret is minted, and a session create is not answered", async (t) => {
+  const post = await startFixture(t);
+  const minted = await post({ session: { type: "realtime", model: "gpt-realtime" } }, "/v1/realtime/client_secrets");
+  assert.equal(minted.status, 200);
+  const secret = await minted.json();
+  assert.equal(secret.value, "ek_fixture");
+  assert.ok(secret.expires_at > Date.now() / 1000, "the secret has not expired");
+  assert.equal((await post({}, "/v1/realtime/calls")).status, 404);
+});
