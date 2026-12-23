@@ -25,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/network/proxytest"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
@@ -2647,4 +2648,145 @@ func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 			require.Equal(t, "openai/deep", global.Reviewer.QualifiedName())
 		}
 	}
+}
+
+// newCountingMCPLibraryServer serves a one-entry MCP library catalog on loopback for every path
+// and counts the requests it answers.
+func newCountingMCPLibraryServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"servers":[{"name":"Loopback Entry","connection_type":"http","connection_url":"https://mcp.example.invalid/loopback/mcp","auth_type":"none"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// forceSyncWithoutCatalog runs the MCP library force sync on h with no model catalog, so the
+// handler resolves the library URL from the runtime framework config.
+func forceSyncWithoutCatalog(h *MCPHandler) *fasthttp.RequestCtx {
+	var req fasthttp.Request
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(&req, nil, nil)
+	h.forceSyncMCPLibrary(ctx)
+	return ctx
+}
+
+// TestUpdateConfig_APISavedMCPLibraryURLSyncsUnderThePublicAddressRule: PUT /api/config accepts a
+// catalog URL only when it is a public address, and every later sync of a URL saved that way
+// fetches it under the same rule. Here the save-time check is stood in by a plain dialer (as a
+// name that resolved to a public address when it was saved), and the URL answers on loopback
+// when the sync runs: the sync is refused and the loopback catalog is never fetched.
+func TestUpdateConfig_APISavedMCPLibraryURLSyncsUnderThePublicAddressRule(t *testing.T) {
+	prevDial := checkURLAccessibilityDialContext
+	checkURLAccessibilityDialContext = (&net.Dialer{}).DialContext
+	t.Cleanup(func() { checkURLAccessibilityDialContext = prevDial })
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	srv, hits := newCountingMCPLibraryServer(t)
+
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"mcp_library_url":"` + srv.URL + `/catalog.json"}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	hits.Store(0)
+	sync := forceSyncWithoutCatalog(&MCPHandler{store: cfg})
+	assert.Equal(t, int32(0), hits.Load(), "a catalog URL saved through the API must not be fetched from a loopback address")
+	assert.Equal(t, fasthttp.StatusInternalServerError, sync.Response.StatusCode(), string(sync.Response.Body()))
+	assert.Contains(t, string(sync.Response.Body()), "non-public address")
+}
+
+// TestForceSyncMCPLibrary_ConfigFileURLKeepsPrivateAddresses: a library URL that came from
+// config.json (here, set straight on the runtime framework config, as startup does) keeps the
+// config.json rule, so a catalog on the operator's own network still syncs.
+func TestForceSyncMCPLibrary_ConfigFileURLKeepsPrivateAddresses(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	srv, hits := newCountingMCPLibraryServer(t)
+	cfg.FrameworkConfig = &framework.FrameworkConfig{Pricing: &modelcatalog.Config{MCPLibraryURL: new(srv.URL + "/catalog.json")}}
+
+	sync := forceSyncWithoutCatalog(&MCPHandler{store: cfg})
+	require.Equal(t, fasthttp.StatusOK, sync.Response.StatusCode(), string(sync.Response.Body()))
+	assert.Contains(t, string(sync.Response.Body()), "MCP library sync completed, 1 entries synced")
+	assert.Equal(t, int32(1), hits.Load())
+}
+
+// TestUpdateConfig_MarksAPISavedURLsPublicOnly: a catalog URL changed through
+// PUT /api/config is stored as public-only, so later syncs fetch it under the
+// public-address rule it was accepted under. A URL the save sends back
+// unchanged keeps the rule it already had, and a reset to the built-in default
+// clears the mark.
+func TestUpdateConfig_MarksAPISavedURLsPublicOnly(t *testing.T) {
+	prevDial := checkURLAccessibilityDialContext
+	checkURLAccessibilityDialContext = (&net.Dialer{}).DialContext
+	t.Cleanup(func() { checkURLAccessibilityDialContext = prevDial })
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	// runtimePricing reads the catalog config the save published, as the sync does.
+	runtimePricing := func() *modelcatalog.Config {
+		cfg.Mu.RLock()
+		defer cfg.Mu.RUnlock()
+		return cfg.FrameworkConfig.Pricing
+	}
+
+	// What startup stores for a config.json mirror on the operator's network.
+	mirror := "http://10.0.0.5/pricing.json"
+	require.NoError(t, store.UpdateFrameworkConfig(bgCtx(), &configtables.TableFrameworkConfig{
+		PricingURL:         &mirror,
+		ModelParametersURL: bifrost.Ptr(modelcatalog.DefaultModelParametersURL),
+		MCPLibraryURL:      bifrost.Ptr(modelcatalog.DefaultMCPLibraryURL),
+	}))
+	customURL := newDatasheetServer(t).URL
+
+	save := func(t *testing.T, framework string) *configtables.TableFrameworkConfig {
+		t.Helper()
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":` + framework + `}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		persisted, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		require.NotNil(t, persisted)
+		return persisted
+	}
+
+	// The stored mirror is sent back unchanged; the other two URLs are new.
+	persisted := save(t, `{"pricing_url":"`+mirror+`","model_parameters_url":"`+customURL+`","mcp_library_url":"`+customURL+`"}`)
+	assert.Equal(t, mirror, *persisted.PricingURL)
+	assert.False(t, persisted.PricingURLPublicOnly, "an unchanged config.json URL keeps the config.json rule")
+	assert.True(t, persisted.ModelParametersURLPublicOnly)
+	assert.True(t, persisted.MCPLibraryURLPublicOnly)
+	runtime := runtimePricing()
+	assert.False(t, runtime.PricingURLPublicOnly)
+	assert.True(t, runtime.ModelParametersURLPublicOnly)
+	assert.True(t, runtime.MCPLibraryURLPublicOnly)
+
+	// A save that resends the API-saved URLs and changes something else keeps their mark,
+	// and the request body cannot clear it.
+	persisted = save(t, `{"pricing_url":"`+mirror+`","model_parameters_url":"`+customURL+`","mcp_library_url":"`+customURL+`","pricing_sync_interval":7200,"model_parameters_url_public_only":false,"mcp_library_url_public_only":false}`)
+	assert.False(t, persisted.PricingURLPublicOnly)
+	assert.True(t, persisted.ModelParametersURLPublicOnly)
+	assert.True(t, persisted.MCPLibraryURLPublicOnly)
+	assert.True(t, runtimePricing().ModelParametersURLPublicOnly)
+
+	// Replacing the config.json mirror through the API marks it too.
+	persisted = save(t, `{"pricing_url":"`+customURL+`"}`)
+	assert.True(t, persisted.PricingURLPublicOnly)
+	assert.True(t, runtimePricing().PricingURLPublicOnly)
+
+	// Back to the built-in defaults: no mark.
+	persisted = save(t, `{"pricing_url":"","model_parameters_url":"","mcp_library_url":""}`)
+	assert.False(t, persisted.PricingURLPublicOnly)
+	assert.False(t, persisted.ModelParametersURLPublicOnly)
+	assert.False(t, persisted.MCPLibraryURLPublicOnly)
+	runtime = runtimePricing()
+	assert.False(t, runtime.PricingURLPublicOnly)
+	assert.False(t, runtime.ModelParametersURLPublicOnly)
+	assert.False(t, runtime.MCPLibraryURLPublicOnly)
 }
