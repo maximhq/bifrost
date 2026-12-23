@@ -6213,7 +6213,7 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 							// functionResponse.parts (images, PDF and plain text only); name it instead.
 							// Audio is judged by the block's type, so an image block that also carries
 							// a stray input_audio field still goes out as the image.
-							isAudio := block.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && block.Audio != nil
+							isAudio := (block.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && block.Audio != nil) || block.HasFlatAudio()
 							if !supportsMultimodalToolOutput || isAudio {
 								if placeholder, isMedia := schemas.ResponsesToolResultMediaPlaceholder(block); isMedia {
 									textParts = append(textParts, placeholder)

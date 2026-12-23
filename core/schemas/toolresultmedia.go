@@ -180,6 +180,13 @@ func ToolResultMediaPlaceholder(block ChatContentBlock) string {
 // ResponsesToolResultMediaPlaceholder names a Responses media block (image, file or audio); false if block is not media.
 func ResponsesToolResultMediaPlaceholder(block ResponsesMessageContentBlock) (string, bool) {
 	switch {
+	case block.HasFlatAudio() && block.Audio == nil:
+		if block.AudioURL != nil {
+			if mimeType, base64, payload, ok := ParseDataURL(*block.AudioURL); ok && base64 {
+				return MediaPlaceholder(mimeType, len(payload)), true
+			}
+		}
+		return MediaPlaceholder("audio", 0), true
 	case block.ResponsesInputMessageContentBlockImage != nil:
 		kind, data := "image", ""
 		if url := block.ResponsesInputMessageContentBlockImage.ImageURL; url != nil {

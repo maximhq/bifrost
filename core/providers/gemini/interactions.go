@@ -1112,7 +1112,7 @@ func toGeminiInteractionsFunctionResult(output *schemas.ResponsesToolMessageOutp
 			// Audio is judged by the block's type, so an image block that also carries a stray
 			// input_audio field still goes out as the image.
 			isAudio := func(b schemas.ResponsesMessageContentBlock) bool {
-				return b.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && b.Audio != nil
+				return (b.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && b.Audio != nil) || b.HasFlatAudio()
 			}
 			if slices.ContainsFunc(outputBlocks, isAudio) {
 				outputBlocks = slices.Clone(outputBlocks)

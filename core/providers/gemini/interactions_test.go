@@ -3113,6 +3113,7 @@ func TestGeminiInteractionsFunctionResultAudioURL(t *testing.T) {
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: name, Output: &schemas.ResponsesToolMessageOutputStruct{
 				ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{
 					{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, Audio: &schemas.ResponsesInputMessageContentBlockAudio{Format: "wav", URL: "https://audio.example/tool.wav"}},
+					{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, AudioURL: schemas.Ptr("data:audio/mpeg;base64,QUJD")},
 				},
 			}},
 		}
@@ -3137,6 +3138,8 @@ func TestGeminiInteractionsFunctionResultAudioURL(t *testing.T) {
 			assert.Equal(t, "text", results.Get("result.0.type").String(), string(body))
 			placeholder, _ := schemas.ResponsesToolResultMediaPlaceholder(input[len(input)-1].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0])
 			assert.Equal(t, placeholder, results.Get("result.0.text").String(), string(body))
+			assert.Equal(t, "[audio/mpeg, 3 bytes returned by the tool, not shown]", results.Get("result.1.text").String())
+			assert.NotContains(t, string(body), "QUJD")
 			assert.Equal(t, int32(0), fetches.Load(), "tool output audio is never downloaded")
 		})
 	}

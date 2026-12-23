@@ -3436,6 +3436,7 @@ func TestResponsesToolOutputAudioBecomesPlaceholder(t *testing.T) {
 	}{
 		{"url without tool media", "gemini-2.5-flash", responsesAudioBlock(deadURL)},
 		{"url with tool media", "gemini-3-pro-preview", responsesAudioBlock(deadURL)},
+		{"flat with tool media", "gemini-3-pro-preview", schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, AudioURL: schemas.Ptr("data:audio/wav;base64,QUJD")}},
 		{"inline with tool media", "gemini-3-pro-preview", inline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3484,6 +3485,7 @@ func TestResponsesToolOutputAudioBecomesPlaceholder(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, string(payload), "[audio/wav")
 			require.Contains(t, string(payload), "returned by the tool, not shown]")
+			require.NotContains(t, string(payload), "QUJD")
 			require.NotContains(t, string(payload), deadURL)
 			require.NotContains(t, string(payload), `"inlineData"`)
 			require.NotContains(t, string(payload), `"inline_data"`)
