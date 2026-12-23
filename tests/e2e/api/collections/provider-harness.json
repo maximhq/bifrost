@@ -395347,7 +395347,7 @@
           }
         },
         {
-          "name": "bedrock/{{bedrockModel}} anthropic request metadata headers - #9297",
+          "name": "bedrock/{{bedrockModel}} anthropic request metadata headers [PROVIDER:bedrock] - #9297",
           "event": [
             {
               "listen": "test",
