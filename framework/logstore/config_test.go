@@ -3,7 +3,9 @@ package logstore
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -184,4 +186,77 @@ func TestNewLogStoreRejectsInvalidRoute(t *testing.T) {
 	_, err := NewLogStore(context.Background(), cfg, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "object_storage_routes")
+}
+
+// The log database holds request and response content, so a database file the store creates is
+// readable and writable by the process owner only. A file that already exists keeps its mode.
+func TestSQLiteLogStoreCreatesOwnerOnlyDatabaseFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	ctx := context.Background()
+
+	created := filepath.Join(t.TempDir(), "logs.db")
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: created}, asyncTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { store.Close(ctx) })
+	info, err := os.Stat(created)
+	require.NoError(t, err)
+	assert.Zero(t, info.Mode().Perm()&0o077, "no group or other access, whatever the umask: mode %o", info.Mode().Perm())
+
+	existing := filepath.Join(t.TempDir(), "logs.db")
+	require.NoError(t, os.WriteFile(existing, nil, 0o640))
+	require.NoError(t, os.Chmod(existing, 0o640))
+	kept, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: existing}, asyncTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { kept.Close(ctx) })
+	info, err = os.Stat(existing)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+}
+
+// The driver treats everything after a "?" in the path as options, so such a path would open a
+// different file from the one created here. It is refused instead of silently using another file.
+func TestSQLiteLogStoreRefusesAPathWithAQueryMarker(t *testing.T) {
+	dir := t.TempDir()
+	_, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(dir, "logs.db?x")}, asyncTestLogger{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "?")
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries, "no file is created for a refused path")
+}
+
+// A path written as a SQLite URI ("file:logs.db") names two different files: the one created
+// here would be literally "file:logs.db", while the driver opens "logs.db" and creates it with
+// its own default mode. It is refused, so the database is always the file made owner-only.
+func TestSQLiteLogStoreRefusesAFileURIPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, path := range []string{"file:logs.db", "FILE:logs.db", "file:" + filepath.Join(dir, "logs.db")} {
+		_, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: path}, asyncTestLogger{})
+		require.Error(t, err, "path %q", path)
+		require.Contains(t, err.Error(), "file:", "path %q", path)
+	}
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	require.Empty(t, entries, "no file is created for a refused path")
+}
+
+// A log database file that already exists keeps the mode its operator gave it when the store
+// opens it, and an ordinary path opens with no error.
+func TestSQLiteLogStoreKeepsTheModeOfAnExistingDatabaseFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	ctx := context.Background()
+	existing := filepath.Join(t.TempDir(), "logs.db")
+	require.NoError(t, os.WriteFile(existing, nil, 0o644))
+	require.NoError(t, os.Chmod(existing, 0o644))
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: existing}, asyncTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { store.Close(ctx) })
+	info, err := os.Stat(existing)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
 }
