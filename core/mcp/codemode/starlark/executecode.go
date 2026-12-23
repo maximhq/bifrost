@@ -503,22 +503,25 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		ChatAssistantMessageToolCall: &toolCallReq,
 	}
 
-	// Acquire a connection through the shared ClientManager abstraction outside
-	// the gate, mirroring the gateway's exec.go:prepareToolExecution → gate
-	// ordering. Connection lifecycle is the caller's concern; the gate's op
-	// closure only performs the wire CallTool.
-	conn, release, err := s.clientManager.AcquireClientConn(nestedCtx, client)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
 	// The client's own tool_execution_timeout bounds the call, as it does a direct call, and the
-	// code mode global is only the fallback.
+	// code mode global is only the fallback. Apply it before AcquireClientConn: a per-call
+	// client dials and initializes here, and that handshake is part of the call.
 	toolExecutionTimeout := s.getToolExecutionTimeout()
 	if client.ExecutionConfig != nil && client.ExecutionConfig.ToolExecutionTimeout > 0 {
 		toolExecutionTimeout = client.ExecutionConfig.ToolExecutionTimeout
 	}
+	acquireCtx, acquireCancel := schemas.NewBifrostContextWithTimeout(nestedCtx, toolExecutionTimeout)
+	defer acquireCancel()
+
+	// Acquire a connection through the shared ClientManager abstraction outside
+	// the gate, mirroring the gateway's exec.go:prepareToolExecution → gate
+	// ordering. Connection lifecycle is the caller's concern; the gate's op
+	// closure only performs the wire CallTool.
+	conn, release, err := s.clientManager.AcquireClientConn(acquireCtx, client)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	// Delegate to the canonical plugin gate. RunWithPluginPipeline owns the
 	// tracing span, MCPRequestType/ClientName/ToolName stamping (via
