@@ -8859,8 +8859,8 @@ func withPassthroughStreamUsage(req *schemas.BifrostPassthroughRequest) *schemas
 	if req == nil || req.BodySource != nil || len(req.Body) == 0 {
 		return req
 	}
-	body := EnsurePassthroughStreamUsage(req.Method, req.Path, req.Body)
-	if bytes.Equal(body, req.Body) {
+	body, changed := EnsurePassthroughStreamUsage(req.Method, req.Path, req.Body)
+	if !changed {
 		return req
 	}
 	upstream := *req

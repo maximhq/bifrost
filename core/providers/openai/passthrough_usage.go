@@ -69,34 +69,44 @@ func ClassifyPassthroughPath(method, path string) schemas.RequestType {
 //
 // Any other request is returned unchanged: a non-POST, a route other than chat or text
 // completions (Responses streams carry usage on their own), a non-streamed body, a chat with
-// data_sources, or a body that is not a JSON object. The input slice is never modified.
-func EnsurePassthroughStreamUsage(method, path string, body []byte) []byte {
-	switch ClassifyPassthroughPath(method, path) {
-	case schemas.ChatCompletionRequest, schemas.TextCompletionRequest:
-	default:
-		return body
+// data_sources, or a body that is not a JSON object. The input slice is never modified. changed
+// reports whether the returned body differs from the input, so callers need no byte compare.
+func EnsurePassthroughStreamUsage(method, path string, body []byte) (updated []byte, changed bool) {
+	if !PassthroughStreamUsageRoute(method, path) {
+		return body, false
 	}
 	// A JSON object starts with "{" after optional whitespace. Checking that byte keeps a
 	// body that is left unchanged from being copied just to learn its type.
 	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(body) {
-		return body
+		return body, false
 	}
 	if gjson.GetBytes(body, "stream").Type != gjson.True {
-		return body
+		return body, false
 	}
 	if gjson.GetBytes(body, "stream_options.include_usage").Type == gjson.True {
-		return body
+		return body, false
 	}
 	// A chat that brings its own data sources (Azure OpenAI On Your Data) is served by a
 	// surface that does not take stream_options, so its body is sent as the caller wrote it.
 	if gjson.GetBytes(body, "data_sources").Exists() {
-		return body
+		return body, false
 	}
 	updated, err := sjson.SetBytes(body, "stream_options.include_usage", true)
 	if err != nil {
-		return body
+		return body, false
 	}
-	return updated
+	return updated, true
+}
+
+// PassthroughStreamUsageRoute reports whether a passthrough request addresses a route whose stream
+// reports usage only when asked (a POST to chat or text completions). It reads only the method and
+// path, so a caller can skip any other work for every other route. No allocation.
+func PassthroughStreamUsageRoute(method, path string) bool {
+	switch ClassifyPassthroughPath(method, path) {
+	case schemas.ChatCompletionRequest, schemas.TextCompletionRequest:
+		return true
+	}
+	return false
 }
 
 // ExtractOpenAIPassthroughUsage extracts usage from a passthrough response payload. method is the
