@@ -81,27 +81,35 @@ func parseBedrockRegionAndModel(model string) (region, bareModel string) {
 // US rate card. Default-region requests are left unstamped.
 func resolveBedrockRegion(ctx *schemas.BifrostContext, key schemas.Key, model string) string {
 	region := DefaultBedrockRegion
+	explicit := false
 	if modelRegion, _ := parseBedrockRegionAndModel(model); modelRegion != "" {
 		region = modelRegion
+		explicit = true
 	} else if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
 		if v := ra.Config.Region.GetValue(); v != "" {
 			region = v
+			explicit = true
 		} else if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 			region = key.BedrockKeyConfig.Region.GetValue()
+			explicit = true
 		}
 	} else if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 		region = key.BedrockKeyConfig.Region.GetValue()
+		explicit = true
 	}
 	// Stamp the resolved region on ctx so the pricing path resolves the same
-	// region the request went to. Default-region requests are left unstamped:
-	// they keep the bare lookup exactly as before. A stale stamp from an earlier
-	// resolve on the same context is cleared for the default region so a
-	// non-default run cannot leak into a later default-region one.
+	// region the request went to. An explicitly configured default region
+	// (us-east-1) is still stamped: the request was made with an explicit
+	// region, so the pricing lookup must use the same regional row. Default-
+	// region requests left unstamped (no explicit source) keep the bare lookup
+	// exactly as before. A stale stamp from an earlier resolve on the same
+	// context is cleared for the default region so a non-default run cannot
+	// leak into a later default-region one.
 	if ctx != nil {
-		if region == DefaultBedrockRegion {
-			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
-		} else {
+		if explicit || region != DefaultBedrockRegion {
 			ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, region)
+		} else {
+			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
 		}
 	}
 	return region

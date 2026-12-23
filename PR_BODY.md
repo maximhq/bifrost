@@ -1,6 +1,6 @@
 ### Summary
 
-Defensive change for Bedrock / Bedrock Mantle keyed runs in GovCloud: when a key carries a region and the datasheet stores a regional row (`<region>/<model>`), the request is now priced from that row before the commercial row. Rows the sync already stores under the region-prefixed model name are now reachable instead of being bypassed. No behavior change for non-GovCloud runs; no regional row falls back to the existing lookup.
+Defensive change for Bedrock / Bedrock Mantle keyed runs: when a key carries a region and the datasheet stores a regional row (`<region>/<model>`), the request is now priced from that row before the bare row. Rows the sync already stores under the region-prefixed model name are now reachable instead of being bypassed. Non-GovCloud runs are covered too — any AWS region whose datasheet stores a regional row is picked up; the change is not GovCloud-specific. The existing lookup is unchanged whenever no regional row matches, including for non-GovCloud requests. The same resolution applies to every Bedrock/Bedrock Mantle keyed request, not just GovCloud ones.
 
 Closes #9619 — see the issue for background and production evidence: https://github.com/maximhq/bifrost/issues/9619
 
@@ -12,7 +12,7 @@ Bedrock and Bedrock Mantle keys carry a `region` that is used to sign the AWS re
 
 - `resolvePricing` tries the regional row for every candidate (`serverSideFallbackModel`, `aliasModelName`, `aliasModelID`, `routingInfo.Model`) **before** the bare loop, so a regional row from a later candidate beats a bare row from an earlier one.
 - `getBasePricing` preserves the region prefix when inferring the vendor namespace (`us-gov-west-1/anthropic.claude-sonnet-5` is reached as `us-gov-west-1/anthropic.<model>`).
-- `invokeURL`/`makeStreamingRequest` stamp the resolved region onto the request context (`schemas.BifrostContextKeyBedrockRegion`) so the pricing path resolves the same region the request went to. The stamp is cleared for the default region so a non-default run cannot leak into a later default-region one.
+- `invokeURL`/`makeStreamingRequest` stamp the resolved region onto the request context (`schemas.BifrostContextKeyBedrockRegion`) so the pricing path resolves the same region the request went to. An explicitly configured default region is stamped too (the request was made with an explicit region); only an unconfigured default region leaves the context unstamped so a non-default run cannot leak into a later default-region one.
 - Bedrock Mantle (`resolveRegion`) now honors the resolved-alias region like Bedrock, and stamps the region the same way.
 - New tests: regional row precedence (later candidate wins over earlier bare row), vendor-prefix inference with region preserved, `invokeURL`/`makeStreamingRequest` region stamp, stale-stamp clearing for the default region.
 

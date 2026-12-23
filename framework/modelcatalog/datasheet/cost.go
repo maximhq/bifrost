@@ -2772,15 +2772,17 @@ func populateOutputImageCount(imageUsage *schemas.ImageUsage, dataLen int) {
 var bedrockRegionPrefixRegex = regexp.MustCompile(`^[a-z]{2,3}(?:-[a-z]+)+-\d+$`)
 
 // regionPrefixedCandidate returns "<region>/<candidate>" when candidate does not already
-// carry an AWS region prefix, or "" when it already does. Bedrock pricing rows are stored
-// either as bare model names (US) or as "<region>/<model>" (regional, e.g. us-gov-west-1),
-// and the bare lookup must never win over a regional row for a regional run.
+// carry an AWS region prefix, or the candidate itself when it already does. Bedrock pricing
+// rows are stored either as bare model names (US) or as "<region>/<model>" (regional, e.g.
+// us-gov-west-1), and the bare lookup must never win over a regional row for a regional run.
 func regionPrefixedCandidate(candidate, region string) string {
 	if region == "" || candidate == "" {
 		return ""
 	}
 	if idx := strings.IndexByte(candidate, '/'); idx > 0 && bedrockRegionPrefixRegex.MatchString(candidate[:idx]) {
-		return ""
+		// The candidate already carries an AWS region prefix — it is already
+		// a regional row, so probe it as-is instead of wrapping it.
+		return candidate
 	}
 	return region + "/" + candidate
 }

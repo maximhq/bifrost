@@ -541,9 +541,39 @@ func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.Bifros
 	}
 	config := key.BedrockKeyConfig
 
+	// Resolve the region the same way the ARN path does, independent of any
+	// ARN construction: the alias-level region wins over the key config when
+	// set, and the bare default is only stamped when nothing explicit was
+	// provided. This keeps the request's pricing stamp aligned with the
+	// region actually addressed, including an explicit default region.
 	region := DefaultBedrockRegion
-	if config.Region != nil && config.Region.GetValue() != "" {
+	explicit := false
+	if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
+		if v := ra.Config.Region.GetValue(); v != "" {
+			region = v
+			explicit = true
+		} else if config != nil && config.Region != nil && config.Region.GetValue() != "" {
+			region = config.Region.GetValue()
+			explicit = true
+		}
+	} else if config != nil && config.Region != nil && config.Region.GetValue() != "" {
 		region = config.Region.GetValue()
+		explicit = true
+	}
+	// Stamp the resolved region on ctx so the pricing path resolves the same
+	// region the request went to. An explicitly configured default region
+	// (us-east-1) is still stamped: the request was made with an explicit
+	// region, so the pricing lookup must use the same regional row. Default-
+	// region requests left unstamped (no explicit source) keep the bare lookup
+	// exactly as before. A stale stamp from an earlier resolve on the same
+	// context is cleared for the default region so a non-default run cannot
+	// leak into a later default-region one.
+	if ctx != nil {
+		if explicit || region != DefaultBedrockRegion {
+			ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, region)
+		} else {
+			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://%s%s", resolveBedrockHost(bedrockEndpoints(config), bedrockServiceAgentRuntime, region), path), bytes.NewBuffer(jsonData))
@@ -4293,29 +4323,36 @@ func (provider *BedrockProvider) BatchResults(ctx *schemas.BifrostContext, keys 
 // via the resolved alias in ctx.
 func (provider *BedrockProvider) getModelPathAndRegion(ctx *schemas.BifrostContext, basePath, model string, key schemas.Key) (path, region string) {
 	r, bareModel := parseBedrockRegionAndModel(model)
+	explicit := r != ""
 	if r == "" {
 		if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
 			if v := ra.Config.Region.GetValue(); v != "" {
 				r = v
+				explicit = true
 			}
 		}
 		if r == "" {
 			if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 				r = key.BedrockKeyConfig.Region.GetValue()
+				explicit = true
 			} else {
 				r = DefaultBedrockRegion
 			}
 		}
 	}
 	// Stamp the resolved region on ctx so the pricing path resolves the same
-	// region the request went to. A stale stamp from an earlier resolve on the
+	// region the request went to. An explicitly configured default region
+	// (us-east-1) is still stamped: the request was made with an explicit
+	// region, so the pricing lookup must use the same regional row. Default-
+	// region requests left unstamped (no explicit source) keep the bare
+	// lookup exactly as before. A stale stamp from an earlier resolve on the
 	// same context is cleared for the default region so a non-default run
 	// cannot leak into a later default-region one.
 	if ctx != nil {
-		if r == DefaultBedrockRegion {
-			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
-		} else {
+		if explicit || r != DefaultBedrockRegion {
 			ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, r)
+		} else {
+			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
 		}
 	}
 	p := fmt.Sprintf("%s/%s", bareModel, basePath)
