@@ -50,6 +50,7 @@ var heldTables = map[string]livestore.Kind{
 	"governance_rate_limits":                      livestore.KindRateLimit,
 	"governance_limits":                           livestore.KindLimit,
 	"governance_limit_windows":                    livestore.KindLimit,
+	"governance_limit_overrides":                  livestore.KindLimitOverride,
 	"mcp_per_user_discoveries":                    livestore.KindMCPUserDiscovery,
 	"config_client":                               livestore.KindClientSettings,
 	"framework_configs":                           livestore.KindFrameworkSettings,

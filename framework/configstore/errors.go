@@ -7,6 +7,9 @@ import (
 )
 
 var ErrNotFound = errors.New("not found")
+
+// ErrLimitWindowNotFound is returned when a limit is saved with the ID of a window it does not hold.
+var ErrLimitWindowNotFound = errors.New("the limit has no window with this id")
 var ErrAlreadyExists = errors.New("already exists")
 
 // ErrFolderHasHiddenPrompts is returned when a folder delete would cascade to prompts the caller's

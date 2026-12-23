@@ -718,10 +718,10 @@ func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
 						require.NoError(t, budget.SetOverrideAt(5, mode, cycles, anchor))
 						budget.RefreshOverrideCyclesRemaining()
 						w.Override = &configstoreTables.TableLimitOverride{WindowID: tc.id, Amount: 5, Mode: mode, CyclesTotal: cycles, AnchorReset: &anchor}
-						got, ok := costCap(limit, w, CounterKey{}, unixNanos(start.Add(drift)))
+						got, ok := store.costCap(limit, w, CounterKey{}, unixNanos(start.Add(drift)))
 						require.True(t, ok)
 						require.Equal(t, budget.EffectiveMaxLimit(), got, "%s %s for %d, %d periods on, drift %s", tc.id, mode, total, periods, drift)
-						got, _ = costCap(limit, w, CounterKey{ConsumerType: "consumer", ConsumerID: "h"}, unixNanos(start))
+						got, _ = store.costCap(limit, w, CounterKey{ConsumerType: "consumer", ConsumerID: "h"}, unixNanos(start))
 						require.Equal(t, 10.0, got)
 					}
 				}
@@ -738,7 +738,7 @@ func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
 	}
 	calendar := &registry.Limit{TableLimit: configstoreTables.TableLimit{CalendarAligned: true}}
 	for start, want := range map[time.Time]float64{february: 15, february.AddDate(0, 1, 0): 10} {
-		got, _ := costCap(calendar, monthly, CounterKey{}, unixNanos(start))
+		got, _ := store.costCap(calendar, monthly, CounterKey{}, unixNanos(start))
 		require.Equal(t, want, got, "in the month from %s", start)
 	}
 

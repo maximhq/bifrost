@@ -41,16 +41,18 @@ const (
 )
 
 // Governance kinds: virtual keys, the teams and customers they sit under, the budgets and rate
-// limits those hold, limits with their windows, model configs, and virtual MCPs.
+// limits those hold, limits with their windows, the raised caps of consumers on those windows,
+// model configs, and virtual MCPs.
 const (
-	KindVirtualKey  Kind = "virtual_key"
-	KindTeam        Kind = "team"
-	KindCustomer    Kind = "customer"
-	KindBudget      Kind = "budget"
-	KindRateLimit   Kind = "rate_limit"
-	KindLimit       Kind = "limit"
-	KindModelConfig Kind = "model_config"
-	KindVirtualMCP  Kind = "virtual_mcp"
+	KindVirtualKey    Kind = "virtual_key"
+	KindTeam          Kind = "team"
+	KindCustomer      Kind = "customer"
+	KindBudget        Kind = "budget"
+	KindRateLimit     Kind = "rate_limit"
+	KindLimit         Kind = "limit"
+	KindLimitOverride Kind = "limit_override"
+	KindModelConfig   Kind = "model_config"
+	KindVirtualMCP    Kind = "virtual_mcp"
 )
 
 // KindAgent names the agent-gateway registration collection.
@@ -113,7 +115,8 @@ type Collections struct {
 	Customers          *Collection[registry.Customer]
 	Budgets            *Collection[registry.Budget]
 	RateLimits         *Collection[registry.RateLimit]
-	Limits             *Collection[registry.Limit] // every limit, each with its windows
+	Limits             *Collection[registry.Limit]         // every limit, each with its windows
+	LimitOverrides     *Collection[registry.LimitOverride] // the raised caps of consumers
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
@@ -606,7 +609,9 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 // keys' grant sets, at most DefaultReadBatch keys at a time, since each key read binds the keys' IDs
 // again in its grant preloads; and every read of budgets and rate limits reads o's limit owners with
 // the registry's own. Limits (KindLimit) are read with their windows, found by a
-// window's ID through registry.LimitByWindow, and link to no other kind.
+// window's ID through registry.LimitByWindow, and link to no other kind. The raised caps of template
+// consumers (KindLimitOverride) are records of their own, children of their limit: raising one consumer's cap
+// reads one record, and a limit's refresh re-reads the ones on it, some of which its write may have ended.
 func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	var err error
 	if c.Customers, err = s.Register(KindCustomer, []Kind{KindBudget, KindRateLimit}, Loader[registry.Customer]{
@@ -696,6 +701,17 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ByID: registry.LimitsByID,
 	},
 		MultiIndex(registry.LimitByWindow, registry.LimitWindowIDs),
+	); err != nil {
+		return err
+	}
+	if c.LimitOverrides, err = s.Register(KindLimitOverride, []Kind{KindLimit}, Loader[registry.LimitOverride]{
+		ID:   registry.LimitOverrideID,
+		Page: registry.LimitOverridesPage,
+		ByID: registry.LimitOverridesByID,
+	},
+		ReadInBatches[registry.LimitOverride](DefaultReadBatch),
+		ChildIDsOf(KindLimit, registry.LimitOverrideLimit, registry.LimitOverrideIDsByLimits, Cascade),
+		MultiIndex(registry.LimitOverrideByConsumer, registry.LimitOverrideConsumers),
 	); err != nil {
 		return err
 	}

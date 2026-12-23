@@ -179,6 +179,17 @@ func (gs *LocalGovernanceStore) SetConsumerStart(fn ConsumerStart) {
 	gs.consumerStart.Store(&fn)
 }
 
+// overrideOf is the raised cap key's consumer has on w, nil for none.
+func (gs *LocalGovernanceStore) overrideOf(w *registry.LimitWindow, key CounterKey) *configstoreTables.TableLimitOverride {
+	if schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
+		return w.Override
+	}
+	if o, ok := gs.live.Collections.LimitOverrides.Get(registry.LimitOverrideKey(key.WindowID, key.ConsumerType, key.ConsumerID)); ok {
+		return &o.TableLimitOverride
+	}
+	return nil
+}
+
 // consumerBegan is when key's consumer began to count on w: the window's creation, or the time the consumer
 // was given the limit when that is later. It does not move the periods, which are the window's for everyone.
 // ok is false for a consumer that is gone or that no build answers for: it is neither checked nor charged, so
@@ -268,14 +279,15 @@ func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, 
 
 // costCap is w's cost cap for key's consumer in the period that began at start: the window's cap, plus the
 // consumer's override while it is active. ok is false for a window that caps no cost.
-func costCap(limit *registry.Limit, w *registry.LimitWindow, key CounterKey, start int64) (limitTo float64, ok bool) {
+func (gs *LocalGovernanceStore) costCap(limit *registry.Limit, w *registry.LimitWindow, key CounterKey, start int64) (limitTo float64, ok bool) {
 	if w.MaxCost == nil {
 		return 0, false
 	}
-	if w.Override == nil || !schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
+	o := gs.overrideOf(w, key)
+	if o == nil {
 		return *w.MaxCost, true
 	}
-	return *w.MaxCost + overrideAmount(limit, w, w.Override, timeOfNanos(start, time.UTC)), true
+	return *w.MaxCost + overrideAmount(limit, w, o, timeOfNanos(start, time.UTC)), true
 }
 
 // overrideAmount is what o adds to w's cost cap in the period that began at start, 0 when it is not
@@ -341,7 +353,7 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 			if remote != nil {
 				used.TotalUsage.add(remote(key, used.ResetAt))
 			}
-			if limitTo, ok := costCap(limit, w, key, used.Start); ok && used.TotalUsage.Cost >= limitTo && costSpent == nil {
+			if limitTo, ok := gs.costCap(limit, w, key, used.Start); ok && used.TotalUsage.Cost >= limitTo && costSpent == nil {
 				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, limitTo)
 			}
 			if w.MaxTokens != nil && used.TotalUsage.Tokens >= *w.MaxTokens {
@@ -435,7 +447,7 @@ func (gs *LocalGovernanceStore) AddLimitStatus(status *BudgetAndRateLimitStatus,
 			if remote != nil {
 				used.add(remote(key, cur.ResetAt))
 			}
-			if limitTo, ok := costCap(limit, w, key, cur.Start); ok && limitTo > 0 {
+			if limitTo, ok := gs.costCap(limit, w, key, cur.Start); ok && limitTo > 0 {
 				status.BudgetPercentUsed = max(status.BudgetPercentUsed, used.Cost/limitTo*100)
 			}
 			if w.MaxTokens != nil && *w.MaxTokens > 0 {

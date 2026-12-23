@@ -1854,6 +1854,11 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 		alreadyCharged["rate-limit:"+id] = true
 	}
 
+	chargedLimits := make(map[schemas.LimitRef]bool, len(usage.LimitRefs))
+	for _, ref := range usage.LimitRefs {
+		chargedLimits[ref] = true
+	}
+
 	var errs []error
 	// Every model here is one a result row actually ran, as written, so no alias target is charged.
 	ctx = context.WithValue(ctx, literalLimitsContextKey, true)
@@ -1879,6 +1884,14 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 			}
 		}
 		modelCtx := withCachedReadTokens(ctx, modelUsage.CachedReadTokens)
+		for _, ref := range p.store.CollectModelScopedLimits(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model) {
+			// Keyed per model, as the budgets are.
+			if chargedLimits[ref] || !p.tracker.tryClaimBatchBilling(settlementClaim{requestID: usage.RequestID, target: "limit", model: modelUsage.Model, ref: ref}) {
+				continue
+			}
+			p.store.ChargeLimits(modelCtx, []schemas.Limit{{ID: ref.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}},
+				CounterUsage{Cost: modelUsage.Cost, Tokens: modelUsage.TokensUsed, Requests: requestsOf(usage)})
+		}
 		for _, rateLimitID := range rateLimitIDs {
 			if alreadyCharged["rate-limit:"+rateLimitID] {
 				continue

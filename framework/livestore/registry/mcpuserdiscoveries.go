@@ -93,24 +93,30 @@ func appendKeyParts(dst []byte, parts ...string) []byte {
 // parseMCPUserDiscoveryKey splits a binding key into its parts, substrings of key, and reports
 // false for a string MCPUserDiscoveryKey did not build.
 func parseMCPUserDiscoveryKey(key string) (mode, identity, mcpClientID string, ok bool) {
-	var parts [3]string
+	parts, ok := parseKeyParts(key)
+	return parts[0], parts[1], parts[2], ok
+}
+
+// parseKeyParts splits a key appendKeyParts built from three parts, and reports false for any other
+// string. The parts are substrings of key.
+func parseKeyParts(key string) (parts [3]string, ok bool) {
 	rest := key
 	for i := range parts {
 		colon := strings.IndexByte(rest, ':')
 		if colon < 0 {
-			return "", "", "", false
+			return [3]string{}, false
 		}
 		n, err := strconv.Atoi(rest[:colon])
 		if err != nil || n < 0 || n > len(rest)-colon-1 {
-			return "", "", "", false
+			return [3]string{}, false
 		}
 		parts[i] = rest[colon+1 : colon+1+n]
 		rest = rest[colon+1+n:]
 	}
 	if rest != "" {
-		return "", "", "", false
+		return [3]string{}, false
 	}
-	return parts[0], parts[1], parts[2], true
+	return parts, true
 }
 
 // MCPUserDiscoveryCaller is a caller's key in MCPUserDiscoveryByCaller.
