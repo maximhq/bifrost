@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestIsPublicIP guards the SSRF denylist used for dial-time validation. It
@@ -1326,4 +1329,348 @@ func TestGuardedClientTrustsGlobalProxyTLS(t *testing.T) {
 			})
 		}
 	}
+}
+
+// flippingProxy answers proxyURL on its first call and "direct" on every later
+// one, standing in for a proxy configuration that changes while a request is in
+// flight. It counts its calls.
+type flippingProxy struct {
+	proxyURL *url.URL
+	calls    atomic.Int32
+}
+
+// pick implements the selector as described on flippingProxy.
+func (f *flippingProxy) pick(*http.Request) (*url.URL, error) {
+	if f.calls.Add(1) == 1 {
+		return f.proxyURL, nil
+	}
+	return nil, nil
+}
+
+// TestGuardedClientPinsTheProxyDecisionForTheWholeRequest: a guarded client
+// decides a request's route once. When the configuration says "proxy" for the
+// route pick and "direct" by the time the proxied transport would ask again,
+// the request still goes to the proxy and never dials the destination
+// directly over the proxied side.
+func TestGuardedClientPinsTheProxyDecisionForTheWholeRequest(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set("X-Served-By", "target")
+	}))
+	defer target.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "proxy")
+	}))
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+
+	selector := &flippingProxy{proxyURL: proxyURL}
+	directDials := atomic.Int32{}
+	dial := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		directDials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, netw, addr)
+	}
+	allow := func(net.IP, string) error { return nil }
+	client := newGuardedHTTPClientWith(5*time.Second, dial, allow, selector.pick, &fakeResolver{ips: []net.IP{net.ParseIP("127.0.0.1")}})
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Get(target.URL + "/x")
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, "proxy", resp.Header.Get("X-Served-By"), "the request was not sent to the proxy it was routed to")
+	require.Zero(t, targetHits.Load(), "the destination was dialed directly over the proxied side")
+	require.Zero(t, directDials.Load(), "the direct dialer was used for a proxied request")
+	require.EqualValues(t, 1, selector.calls.Load(), "the live configuration was read more than once for one request")
+}
+
+// TestGuardedClientNeverTrustsTheProxyCAOnADirectDialAfterAReload: with the
+// global proxy CA trusted on the proxied side, a request routed to the proxy
+// whose configuration turns "direct" mid-request is not dialed directly with
+// those roots: the destination, whose certificate only the proxy CA signs, never
+// completes a handshake, and the request fails at the proxy instead.
+func TestGuardedClientNeverTrustsTheProxyCAOnADirectDialAfterAReload(t *testing.T) {
+	targetAddr, proxyCA := caSignedTarget(t)
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer refusing.Close()
+	proxyURL, _ := url.Parse(refusing.URL)
+
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, refusing.URL)
+	cfg.CACertPEM = proxyCA
+	previous := DefaultHTTPClientFactory()
+	SetDefaultHTTPClientFactory(NewHTTPClientFactory(cfg, noopTestLogger{}))
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(previous) })
+
+	selector := &flippingProxy{proxyURL: proxyURL}
+	allow := func(net.IP, string) error { return nil }
+	client := newGuardedHTTPClientWith(5*time.Second, (&net.Dialer{}).DialContext, allow, selector.pick, &fakeResolver{ips: []net.IP{net.ParseIP("127.0.0.1")}})
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Get("https://" + targetAddr + "/")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("the request reached the destination (status %d): it was dialed directly and verified against the proxy CA", resp.StatusCode)
+	}
+	require.NotContains(t, err.Error(), "certificate", "the destination's certificate was checked, so it was dialed directly")
+	require.EqualValues(t, 1, selector.calls.Load())
+}
+
+// TestProxyAwareTransportRefusesADirectAnswerOnTheProxiedSide: a ViaProxy whose
+// own selector reads the live configuration again, and finds it turned off
+// after RoundTrip chose the proxy, fails the request with errProxyRouteChanged
+// instead of dialing the destination over the proxied side.
+func TestProxyAwareTransportRefusesADirectAnswerOnTheProxiedSide(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { targetHits.Add(1) }))
+	defer target.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer proxy.Close()
+
+	factory := NewHTTPClientFactory(enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxy.URL), noopTestLogger{})
+	previous := DefaultHTTPClientFactory()
+	SetDefaultHTTPClientFactory(factory)
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(previous) })
+
+	// A caller's own selector that reads the live factory (not the request's snapshot),
+	// so its second read sees the configuration change.
+	live := func(*http.Request) (*url.URL, error) { return factory.ProxyURLForPurpose(ClientPurposeAPI), nil }
+	var once sync.Once
+	turnOffAfterFirstRead := func(req *http.Request) (*url.URL, error) {
+		u, err := live(req)
+		once.Do(func() { factory.UpdateProxyConfig(&GlobalProxyConfig{}) })
+		return u, err
+	}
+	// The proxied side's dialer reaches the target whatever address it is asked
+	// for, so a direct dial over it would succeed and be seen.
+	var dialed []string
+	var mu sync.Mutex
+	viaDial := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, addr)
+		mu.Unlock()
+		return (&net.Dialer{}).DialContext(ctx, netw, target.Listener.Addr().String())
+	}
+	rt := &ProxyAwareTransport{
+		Proxy:    turnOffAfterFirstRead,
+		Direct:   &http.Transport{},
+		ViaProxy: &http.Transport{Proxy: turnOffAfterFirstRead, DialContext: viaDial},
+	}
+	defer rt.CloseIdleConnections()
+	_, port, _ := net.SplitHostPort(target.Listener.Addr().String())
+	_, err := (&http.Client{Transport: rt}).Get("http://upstream.test:" + port + "/x")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, dialed, "the proxied side dialed although its selector answered direct")
+	require.ErrorIs(t, err, errProxyRouteChanged)
+	require.Zero(t, targetHits.Load(), "the destination was dialed directly over the proxied side")
+}
+
+// TestProxyAwareTransportUsesOneSettingsSnapshotPerRequest: when the global
+// proxy endpoint and CA rotate while a request is being routed, the request
+// keeps the proxy it was routed to and the CA of the same settings: the
+// target, signed by the first CA and reached through the first proxy, is
+// accepted.
+func TestProxyAwareTransportUsesOneSettingsSnapshotPerRequest(t *testing.T) {
+	firstCA, secondCA := newTestCA(t), newTestCA(t)
+	target := serveSignedBy(t, firstCA, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "target")
+	}))
+	firstProxy, firstTunnels := fixedTunnelProxy(t, target)
+	secondProxy, secondTunnels := fixedTunnelProxy(t, target)
+	_, port, _ := net.SplitHostPort(target)
+
+	first := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, firstProxy)
+	first.CACertPEM = firstCA.pem
+	second := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, secondProxy)
+	second.CACertPEM = secondCA.pem
+	factory := NewHTTPClientFactory(first, noopTestLogger{})
+	previous := DefaultHTTPClientFactory()
+	SetDefaultHTTPClientFactory(factory)
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(previous) })
+
+	live := DefaultProxyFunc(ClientPurposeAPI)
+	var once sync.Once
+	rotateAfterFirstRead := func(req *http.Request) (*url.URL, error) {
+		u, err := live(req)
+		once.Do(func() { factory.UpdateProxyConfig(second) })
+		return u, err
+	}
+	rt := &ProxyAwareTransport{
+		Proxy:    rotateAfterFirstRead,
+		Direct:   &http.Transport{},
+		ViaProxy: &http.Transport{Proxy: rotateAfterFirstRead, DialContext: PrivateNetworkDialContext(5 * time.Second)},
+	}
+	defer rt.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://upstream.test:"+port+"/", nil)
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	require.NoError(t, err, "the request was verified with a CA from another configuration than its proxy's")
+	resp.Body.Close()
+	require.Equal(t, "target", resp.Header.Get("X-Served-By"))
+	require.EqualValues(t, 1, firstTunnels.Load(), "the request left its chosen proxy")
+	require.Zero(t, secondTunnels.Load())
+}
+
+// TestProxiedSideTunnelsAnInternationalizedHostThroughTheHTTPSProxy: a request
+// for an internationalized host routed through an https:// global proxy reaches
+// its target through the proxy's tunnel; the proxied side dials only the proxy,
+// never the destination directly, whatever form of the host net/http dials.
+func TestProxiedSideTunnelsAnInternationalizedHostThroughTheHTTPSProxy(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "target")
+	}))
+	defer target.Close()
+	proxyURL, proxyCA := tunnelingHTTPSProxy(t, target.Listener.Addr().String())
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxyURL)
+	cfg.CACertPEM = proxyCA
+	previous := DefaultHTTPClientFactory()
+	SetDefaultHTTPClientFactory(NewHTTPClientFactory(cfg, noopTestLogger{}))
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(previous) })
+
+	var mu sync.Mutex
+	var dialed []string
+	record := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, addr)
+		mu.Unlock()
+		return (&net.Dialer{}).DialContext(ctx, netw, addr)
+	}
+	rt := &ProxyAwareTransport{
+		Proxy:    DefaultProxyFunc(ClientPurposeAPI),
+		Direct:   &http.Transport{},
+		ViaProxy: &http.Transport{Proxy: DefaultProxyFunc(ClientPurposeAPI), DialContext: record},
+	}
+	defer rt.CloseIdleConnections()
+	_, port, _ := net.SplitHostPort(target.Listener.Addr().String())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://bücher.test:"+port+"/", nil)
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	mu.Lock()
+	defer mu.Unlock()
+	proxyHost := strings.TrimPrefix(proxyURL, "https://")
+	for _, addr := range dialed {
+		require.Equal(t, proxyHost, addr, "the proxied side dialed %s directly", addr)
+	}
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, "target", resp.Header.Get("X-Served-By"))
+}
+
+// TestProxiedSideReachesAnInternationalizedHTTPProxy: a plain http proxy whose
+// host is an internationalized name is recorded in the form net/http dials (ASCII),
+// so the proxied side reaches it and the request is served through it.
+func TestProxiedSideReachesAnInternationalizedHTTPProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "proxy")
+	}))
+	defer proxy.Close()
+	_, proxyPort, _ := net.SplitHostPort(proxy.Listener.Addr().String())
+	cfg := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, "http://bücher.example:"+proxyPort)
+	cfg.CACertPEM = newTestCA(t).pem
+	previous := DefaultHTTPClientFactory()
+	SetDefaultHTTPClientFactory(NewHTTPClientFactory(cfg, noopTestLogger{}))
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(previous) })
+
+	var mu sync.Mutex
+	var dialed []string
+	// The proxy's name does not resolve here: every dial reaches the local proxy
+	// listener, and the address net/http asked for is recorded.
+	toProxy := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, addr)
+		mu.Unlock()
+		return (&net.Dialer{}).DialContext(ctx, netw, proxy.Listener.Addr().String())
+	}
+	rt := &ProxyAwareTransport{
+		Proxy:    DefaultProxyFunc(ClientPurposeAPI),
+		Direct:   &http.Transport{},
+		ViaProxy: &http.Transport{Proxy: DefaultProxyFunc(ClientPurposeAPI), DialContext: toProxy},
+	}
+	defer rt.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://api.example/v1", nil)
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	require.NoError(t, err, "the proxied side refused to dial the proxy it routed the request to")
+	resp.Body.Close()
+	require.Equal(t, "proxy", resp.Header.Get("X-Served-By"))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"xn--bcher-kva.example:" + proxyPort}, dialed, "only the proxy, in its ASCII form, is dialed")
+}
+
+// rotatingProxyAwareTransport is a ProxyAwareTransport whose route pick first
+// applies next to the factory, standing in for an UpdateProxyConfig that lands
+// after the transport read the settings and before the route is picked.
+func rotatingProxyAwareTransport(factory *HTTPClientFactory, next *GlobalProxyConfig) *ProxyAwareTransport {
+	live := DefaultProxyFunc(ClientPurposeAPI)
+	var once sync.Once
+	pick := func(req *http.Request) (*url.URL, error) {
+		once.Do(func() { factory.UpdateProxyConfig(next) })
+		return live(req)
+	}
+	return &ProxyAwareTransport{
+		Proxy:    pick,
+		Direct:   &http.Transport{},
+		ViaProxy: &http.Transport{Proxy: pick, DialContext: PrivateNetworkDialContext(5 * time.Second)},
+	}
+}
+
+// TestProxyAwareTransportRoutesFromItsOneSettingsRead: when the global proxy
+// settings change after the transport read them for a request and before the
+// route is picked, the request is routed, verified and pooled with the settings
+// of that one read: on an endpoint rotation it stays on the first proxy and its
+// CA, and on a CA-only rotation it keeps the CA it read.
+func TestProxyAwareTransportRoutesFromItsOneSettingsRead(t *testing.T) {
+	firstCA, secondCA := newTestCA(t), newTestCA(t)
+	target := serveSignedBy(t, firstCA, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Served-By", "target")
+	}))
+	_, port, _ := net.SplitHostPort(target)
+	get := func(t *testing.T, rt *ProxyAwareTransport) error {
+		t.Helper()
+		defer rt.CloseIdleConnections()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://upstream.test:"+port+"/", nil)
+		resp, err := (&http.Client{Transport: rt}).Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	register := func(t *testing.T, cfg *GlobalProxyConfig) *HTTPClientFactory {
+		factory := NewHTTPClientFactory(cfg, noopTestLogger{})
+		previous := DefaultHTTPClientFactory()
+		SetDefaultHTTPClientFactory(factory)
+		t.Cleanup(func() { SetDefaultHTTPClientFactory(previous) })
+		return factory
+	}
+
+	t.Run("endpoint rotation", func(t *testing.T) {
+		firstProxy, firstTunnels := fixedTunnelProxy(t, target)
+		secondProxy, secondTunnels := fixedTunnelProxy(t, target)
+		first := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, firstProxy)
+		first.CACertPEM = firstCA.pem
+		second := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, secondProxy)
+		second.CACertPEM = secondCA.pem
+		factory := register(t, first)
+		require.NoError(t, get(t, rotatingProxyAwareTransport(factory, second)), "the request was routed with one read's proxy and verified with another's CA")
+		require.EqualValues(t, 1, firstTunnels.Load(), "the request left the proxy of the settings it read")
+		require.Zero(t, secondTunnels.Load())
+	})
+	t.Run("CA-only rotation", func(t *testing.T) {
+		proxy, tunnels := fixedTunnelProxy(t, target)
+		first := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxy)
+		first.CACertPEM = firstCA.pem
+		second := enabledFor(ClientPurposeAPI, GlobalProxyTypeHTTP, proxy)
+		second.CACertPEM = secondCA.pem
+		factory := register(t, first)
+		require.NoError(t, get(t, rotatingProxyAwareTransport(factory, second)), "the request did not keep the CA of the settings it read")
+		require.EqualValues(t, 1, tunnels.Load())
+	})
 }
