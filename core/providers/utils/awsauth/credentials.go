@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -60,8 +61,56 @@ func (s *chainSource) Retrieve(ctx context.Context) (aws.Credentials, error) {
 }
 
 // assumeRoleProviders caches one AssumeRole provider per role and source credential, so STS
-// is called only when the assumed credentials near expiry.
-var assumeRoleProviders sync.Map // assumeRoleKey -> *aws.CredentialsCache
+// is called only when the assumed credentials near expiry. Key edits and secret rotations
+// create new entries; idle entries are removed after an hour, on a five-minute sweep.
+var assumeRoleProviders sync.Map // assumeRoleKey -> *assumeRoleEntry
+var assumeRoleSweeperOnce sync.Once
+
+const assumeRoleIdleTTL = time.Hour
+const assumeRoleSweepInterval = 5 * time.Minute
+
+// A negative timestamp marks an entry whose eviction has committed. CAS makes touching
+// and eviction mutually exclusive, including when a lookup races with a sweep.
+type assumeRoleEntry struct {
+	provider *aws.CredentialsCache
+	lastUsed atomic.Int64
+}
+
+func (e *assumeRoleEntry) touch(now int64) bool {
+	for {
+		last := e.lastUsed.Load()
+		if last < 0 {
+			return false
+		}
+		if e.lastUsed.CompareAndSwap(last, now) {
+			return true
+		}
+	}
+}
+
+func sweepAssumeRoleProviders(now time.Time) {
+	cutoff := now.Add(-assumeRoleIdleTTL).Unix()
+	assumeRoleProviders.Range(func(key, value any) bool {
+		entry := value.(*assumeRoleEntry)
+		last := entry.lastUsed.Load()
+		if last >= 0 && last < cutoff && entry.lastUsed.CompareAndSwap(last, -1) {
+			assumeRoleProviders.CompareAndDelete(key, entry)
+		}
+		return true
+	})
+}
+
+func ensureAssumeRoleSweeper() {
+	assumeRoleSweeperOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(assumeRoleSweepInterval)
+			defer ticker.Stop()
+			for now := range ticker.C {
+				sweepAssumeRoleProviders(now)
+			}
+		}()
+	})
+}
 
 // usesDefaultChain reports whether cfg carries no static keys.
 func (cfg Config) usesDefaultChain() bool {
@@ -77,8 +126,13 @@ func CredentialsProvider(ctx context.Context, cfg Config, region string) (aws.Cr
 	}
 	key := assumeRoleKey(cfg, region)
 	if cached, ok := assumeRoleProviders.Load(key); ok {
-		return cached.(*aws.CredentialsCache), nil
+		entry := cached.(*assumeRoleEntry)
+		if entry.touch(time.Now().Unix()) {
+			return entry.provider, nil
+		}
+		assumeRoleProviders.CompareAndDelete(key, entry)
 	}
+	ensureAssumeRoleSweeper()
 	awsCfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region), config.WithCredentialsProvider(source))
 	if err != nil {
 		return nil, err
@@ -102,8 +156,19 @@ func CredentialsProvider(ctx context.Context, cfg Config, region string) (aws.Cr
 		}
 		o.RoleSessionName = sessionName
 	}), withExpiryWindow)
-	actual, _ := assumeRoleProviders.LoadOrStore(key, provider)
-	return actual.(*aws.CredentialsCache), nil
+	entry := &assumeRoleEntry{provider: provider}
+	entry.lastUsed.Store(time.Now().Unix())
+	for {
+		actual, loaded := assumeRoleProviders.LoadOrStore(key, entry)
+		if !loaded {
+			return entry.provider, nil
+		}
+		cached := actual.(*assumeRoleEntry)
+		if cached.touch(time.Now().Unix()) {
+			return cached.provider, nil
+		}
+		assumeRoleProviders.CompareAndDelete(key, cached)
+	}
 }
 
 // Invalidate makes the next lookup for cfg in region fetch fresh credentials, for when AWS
@@ -111,7 +176,7 @@ func CredentialsProvider(ctx context.Context, cfg Config, region string) (aws.Cr
 func Invalidate(cfg Config, region string) {
 	if cfg.RoleARN != "" {
 		if cached, ok := assumeRoleProviders.Load(assumeRoleKey(cfg, region)); ok {
-			cached.(*aws.CredentialsCache).Invalidate()
+			cached.(*assumeRoleEntry).provider.Invalidate()
 		}
 	}
 	if cfg.usesDefaultChain() {
