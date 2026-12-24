@@ -33,7 +33,8 @@ import (
 // retention are skipped on PostgreSQL when the root has more than MaxRows rows, counted up to one past it. The
 // stripped rows walk the root's rows newest first (a provider or model root, every caller's) and look at no more
 // than MaxRows of them per table (on ClickHouse, from the timestamp of its MaxRows-th newest row on). A query that fails or is skipped is reported with the table and counters it was
-// for, never as a zero.
+// for, never as a zero. A counter skipped this way can be totalled by its scope instead (GovernanceScopeUsage,
+// PostgreSQL and ClickHouse).
 //
 // On PostgreSQL a totals query matches every counter of a kind at once: it joins each row's ids against the
 // counters' (id, window start) list, passed as one JSON parameter, so a root with thousands of counters costs
@@ -57,6 +58,14 @@ type GovernanceDiagnosticsReader interface {
 	// error wrapping ErrGovernanceRowsCapped that says where it stopped looking. Only the first
 	// GovernanceDiagnosticsMaxLikeIDs of each id list are matched, and a longer list returns that error too.
 	GovernanceUsageRows(ctx context.Context, root GovernanceLogRoot, budgetIDs, rateLimitIDs []string, uncharged bool, since time.Time, limit int, limits GovernanceQueryLimits, emit func(GovernanceUsageRow) error) (bool, error)
+	// GovernanceScopeUsage totals each counter window over the logs rows in its scope, from mv_logs_hourly's
+	// whole hours plus raw rows for the rest of the window, or on ClickHouse, which has no view, from raw rows
+	// only (see governancescopeusage.go). It returns one usage per counter, in order; SQLite returns each with
+	// Err set.
+	GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, limits GovernanceQueryLimits) []GovernanceScopeUsage
+	// GovernanceLogViewsRefreshing reports whether any gateway instance is refreshing the materialized views of
+	// the logs table now. It is false on a store without those views.
+	GovernanceLogViewsRefreshing(ctx context.Context) (bool, error)
 }
 
 // GovernanceQueryLimits bounds the diagnostics reads so they never compete with the gateway for the database.
