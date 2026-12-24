@@ -3886,6 +3886,23 @@ func TestInvokeIngressCarriesToolStrict(t *testing.T) {
 	}
 }
 
+// TestToBedrockInvokeAI21Response_FinishReasonTranslation: AI21 speaks stop/length, so the
+// internal max_output_tokens reason must not leak through the AI21 invoke builder.
+func TestToBedrockInvokeAI21Response_FinishReasonTranslation(t *testing.T) {
+	for reason, want := range map[string]string{
+		schemas.ResponsesResponseIncompleteReasonMaxOutputTokens: "length",
+		// AI21 has no content filter value; passed through on purpose.
+		schemas.ResponsesResponseIncompleteReasonContentFilter: "content_filter",
+	} {
+		resp := &schemas.BifrostResponsesResponse{
+			IncompleteDetails: &schemas.ResponsesResponseIncompleteDetails{Reason: reason},
+		}
+		result := toBedrockInvokeAI21Response(resp)
+		require.Len(t, result.Choices, 1)
+		assert.Equal(t, want, result.Choices[0].FinishReason, reason)
+	}
+}
+
 // InvokeModel passes Anthropic's native `document` block through; it must be
 // normalized into the Converse-shaped Document field instead of being dropped.
 
