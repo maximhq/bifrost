@@ -138,12 +138,15 @@ func (p *Pool) reserveAndDial(key PoolKey, headers http.Header, proxyConfig *sch
 }
 
 // Return puts a connection back into the idle pool for reuse.
-// If the connection is expired or the pool is full, it is closed instead.
+// If the connection is closed, fresh-only or expired, or the pool is full, it is closed instead.
+// A checkout gives back its capacity slot once, closed or not: a Return or Discard after the first
+// release is a no-op. An idled socket moves to a new UpstreamConn (handOff), so the returned value
+// is spent and the next Get hands out a checkout of its own.
 func (p *Pool) Return(conn *UpstreamConn) {
-	if conn == nil || conn.IsClosed() {
+	if conn == nil || !conn.released.CompareAndSwap(false, true) {
 		return
 	}
-	if conn.freshOnly || p.isExpired(conn) {
+	if conn.IsClosed() || conn.freshOnly || p.isExpired(conn) {
 		conn.Close()
 		p.mu.Lock()
 		p.inFlight--
@@ -173,17 +176,29 @@ func (p *Pool) Return(conn *UpstreamConn) {
 		return
 	}
 
-	p.idle[key] = append(conns, conn)
+	if idle := conn.handOff(); idle != nil {
+		p.idle[key] = append(conns, idle)
+	}
 }
 
-// Discard closes a connection without returning it to the pool.
+// Discard closes a connection without returning it to the pool and gives back its capacity slot,
+// once: a Discard or Return after the first release only closes it, so an error path and a
+// session teardown that both release the same connection cannot free two slots. It claims the
+// release before it closes; a close racing a Return that already claimed it either loses to the
+// hand-off (the socket was idled and this checkout is detached, so Close is a no-op) or wins and
+// the hand-off gives the socket up.
 func (p *Pool) Discard(conn *UpstreamConn) {
-	if conn != nil {
-		conn.Close()
-		p.mu.Lock()
-		p.inFlight--
-		p.mu.Unlock()
+	if conn == nil {
+		return
 	}
+	released := conn.released.CompareAndSwap(false, true)
+	conn.Close()
+	if !released {
+		return
+	}
+	p.mu.Lock()
+	p.inFlight--
+	p.mu.Unlock()
 }
 
 // Close shuts down the pool and closes all idle connections.

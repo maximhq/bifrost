@@ -91,17 +91,14 @@ func (h *WSResponsesHandler) RegisterRoutes(r *router.Router, middlewares ...sch
 
 // endSession tears down a client's session when its connection ends, normally or after a
 // recovered panic. The upstream a session pins between turns was borrowed from the pool, so it goes
-// back through the pool exactly once before the session is removed: Session.Close only closes it,
-// which would leave it counted in flight, and a pool at its limit then refuses every later borrow.
-// Upstreams dialed with request-scoped headers are never pinned, so whatever is pinned is pooled.
-func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
-	if session := h.sessions.Get(conn); session != nil {
-		if upstream := session.Upstream(); upstream != nil {
-			session.SetUpstream(nil)
-			if h.pool != nil {
-				h.pool.Discard(upstream)
-			}
-		}
+// back through the pool exactly once before the session is removed; otherwise it stays counted in
+// flight and a pool at its limit refuses every later borrow. The session owns the release:
+// endSession takes the pin under the session lock, and Close (a handler shutdown through
+// SessionManager.CloseAll, which may run first and empties the manager) gives it back through the
+// releaser handleUpgrade sets, so exactly one of them releases it.
+func (h *WSResponsesHandler) endSession(conn *ws.Conn, session *bfws.Session) {
+	if upstream := session.TakeUpstream(); upstream != nil && h.pool != nil {
+		h.pool.Discard(upstream)
 	}
 	h.sessions.Remove(conn)
 }
@@ -117,7 +114,10 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 			writeWSError(conn, 429, "websocket_connection_limit_reached", sessionErr.Error())
 			return
 		}
-		defer h.endSession(conn)
+		if h.pool != nil {
+			session.SetUpstreamReleaser(h.pool.Discard)
+		}
+		defer h.endSession(conn, session)
 
 		// Capture session headers from the upgrade request for per-event context creation
 		sessionHeaders := captureSessionHeaders(ctx)

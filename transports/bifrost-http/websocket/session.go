@@ -26,6 +26,8 @@ type Session struct {
 	// Upstream connection currently pinned to this session (for native WS mode).
 	// nil when using HTTP bridge.
 	upstream *UpstreamConn
+	// releaseUpstream gives an upstream the session drops back to its pool; nil only closes it.
+	releaseUpstream func(*UpstreamConn)
 
 	// LastResponseID tracks the most recent response ID for previous_response_id chaining.
 	lastResponseID string
@@ -216,20 +218,50 @@ func (s *Session) WriteMessage(messageType int, data []byte) error {
 	return s.clientConn.WriteMessage(messageType, data)
 }
 
+// SetUpstreamReleaser sets how the session gives back an upstream it drops (on Close, or when
+// SetUpstream replaces or refuses one): a pool's Discard, so a pinned connection's slot is
+// released by whichever of session shutdown and session teardown reaches it first. Without a
+// releaser a dropped upstream is only closed. Set it once, before the first SetUpstream.
+func (s *Session) SetUpstreamReleaser(release func(*UpstreamConn)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releaseUpstream = release
+}
+
+// dropUpstreamLocked gives conn back through the releaser, or closes it. Called with s.mu held.
+func (s *Session) dropUpstreamLocked(conn *UpstreamConn) {
+	if s.releaseUpstream != nil {
+		s.releaseUpstream(conn)
+		return
+	}
+	conn.Close()
+}
+
 // SetUpstream pins an upstream connection to this session.
 func (s *Session) SetUpstream(conn *UpstreamConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		if conn != nil {
-			conn.Close()
+			s.dropUpstreamLocked(conn)
 		}
 		return
 	}
 	if s.upstream != nil && s.upstream != conn {
-		s.upstream.Close()
+		s.dropUpstreamLocked(s.upstream)
 	}
 	s.upstream = conn
+}
+
+// TakeUpstream unpins the session's upstream and returns it, so the caller owns its release; nil
+// when none is pinned or the session is closed (Close already gave it back). Taking it under the
+// session lock makes session teardown and Close mutually exclusive owners of one release.
+func (s *Session) TakeUpstream() *UpstreamConn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	conn := s.upstream
+	s.upstream = nil
+	return conn
 }
 
 // Upstream returns the currently pinned upstream connection, or nil.
@@ -646,7 +678,7 @@ func (s *Session) Close() {
 		_ = s.clientConn.Close()
 	}
 	if s.upstream != nil {
-		s.upstream.Close()
+		s.dropUpstreamLocked(s.upstream)
 		s.upstream = nil
 	}
 }

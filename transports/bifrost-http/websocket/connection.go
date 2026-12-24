@@ -33,6 +33,43 @@ type UpstreamConn struct {
 	closed     atomic.Bool
 	validating atomic.Bool // guards concurrent ValidateIdleHeartbeat calls
 	freshOnly  bool        // checked out by Pool.GetFresh: never returned to the idle pool
+	released   atomic.Bool // this checkout gave its pool slot back (Return or Discard); never cleared
+	pinID      any         // what a private connection's handshake was built from, set by its owner
+}
+
+// FreshOnly reports whether the connection was checked out by Pool.GetFresh: dialed for one
+// caller's headers and never idled for another.
+func (c *UpstreamConn) FreshOnly() bool {
+	return c.freshOnly
+}
+
+// SetPinIdentity records what the owner of a private connection built its handshake from, so a
+// later turn can tell whether reusing it would send the same handshake. The owner sets it once,
+// before it pins the connection, and only the owner reads it.
+func (c *UpstreamConn) SetPinIdentity(id any) {
+	c.pinID = id
+}
+
+// PinIdentity returns the identity recorded by SetPinIdentity, or nil.
+func (c *UpstreamConn) PinIdentity() any {
+	return c.pinID
+}
+
+// handOff moves the socket into a new UpstreamConn for the idle pool and detaches c: c reads as
+// closed, so a later Close, Return or Discard of this checkout is a no-op, while the socket stays
+// open under the new value. A release therefore belongs to one checkout, and a stale release of an
+// earlier checkout can never close or free a socket another caller has borrowed since. Called only
+// by Pool.Return after c's release; O(1), one allocation per socket returned to the idle pool.
+// The detach and Close claim the socket with the same compare-and-swap on closed, so a Close that
+// wins (a concurrent Discard after Return's checks) leaves handOff nil and the socket is never
+// idled closed.
+func (c *UpstreamConn) handOff() *UpstreamConn {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	idle := &UpstreamConn{conn: c.conn, provider: c.provider, keyID: c.keyID, endpoint: c.endpoint, createdAt: c.createdAt}
+	idle.lastUsed.Store(c.lastUsed.Load())
+	return idle
 }
 
 // newUpstreamConn creates a new UpstreamConn wrapping the given websocket connection.

@@ -2,6 +2,9 @@ package websocket
 
 import (
 	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -536,6 +539,130 @@ func TestSessionCloseLeavesRealtimeAvatarToItsOwner(t *testing.T) {
 	})
 	assert.Same(t, unit, avatar.Unit)
 	assert.Equal(t, 12*time.Second, avatar.Active, "the time up to the end still counts after close")
+}
+
+// TestSessionReleasesEachPinnedUpstreamOnce pins the session's ownership of its pinned upstream
+// when a pool releaser is set: Close, replacing the pin and pinning after Close each give the
+// dropped connection back through the releaser, TakeUpstream hands the release to the caller, and
+// a TakeUpstream racing Close releases it exactly once. The pool's in-flight count returns to zero
+// after every path, never below.
+func TestSessionReleasesEachPinnedUpstreamOnce(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "k", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	newPool := func(t *testing.T) *Pool {
+		pool := NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 4, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	checkout := func(t *testing.T, pool *Pool) *UpstreamConn {
+		conn, err := pool.GetFresh(key, nil, nil)
+		require.NoError(t, err)
+		return conn
+	}
+	inFlight := func(pool *Pool) int {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return pool.inFlight
+	}
+	// counting returns a releaser that discards through pool and records each connection released.
+	counting := func(pool *Pool) (func(*UpstreamConn), func(*UpstreamConn) int) {
+		var mu sync.Mutex
+		released := map[*UpstreamConn]int{}
+		return func(c *UpstreamConn) {
+				mu.Lock()
+				released[c]++
+				mu.Unlock()
+				pool.Discard(c)
+			}, func(c *UpstreamConn) int {
+				mu.Lock()
+				defer mu.Unlock()
+				return released[c]
+			}
+	}
+	t.Run("close releases the pin once, a second close nothing", func(t *testing.T) {
+		pool := newPool(t)
+		release, times := counting(pool)
+		session := NewSession(nil)
+		session.SetUpstreamReleaser(release)
+		conn := checkout(t, pool)
+		session.SetUpstream(conn)
+		session.Close()
+		session.Close()
+		assert.Equal(t, 1, times(conn))
+		assert.True(t, conn.IsClosed())
+		assert.Equal(t, 0, inFlight(pool))
+		assert.Nil(t, session.TakeUpstream(), "nothing is left to take after Close")
+	})
+	t.Run("replacing the pin releases the old one once and keeps the new one", func(t *testing.T) {
+		pool := newPool(t)
+		release, times := counting(pool)
+		session := NewSession(nil)
+		session.SetUpstreamReleaser(release)
+		first, second := checkout(t, pool), checkout(t, pool)
+		session.SetUpstream(first)
+		session.SetUpstream(second)
+		assert.Equal(t, 1, times(first))
+		assert.Zero(t, times(second))
+		assert.Same(t, second, session.Upstream())
+		assert.False(t, second.IsClosed())
+		assert.Equal(t, 1, inFlight(pool))
+		session.Close()
+		assert.Equal(t, 1, times(second))
+		assert.Equal(t, 0, inFlight(pool))
+	})
+	t.Run("a pin after close is released", func(t *testing.T) {
+		pool := newPool(t)
+		session := NewSession(nil)
+		session.SetUpstreamReleaser(pool.Discard)
+		session.Close()
+		conn := checkout(t, pool)
+		session.SetUpstream(conn)
+		assert.True(t, conn.IsClosed())
+		assert.Equal(t, 0, inFlight(pool))
+		assert.Nil(t, session.Upstream())
+	})
+	t.Run("take hands the release to the caller", func(t *testing.T) {
+		pool := newPool(t)
+		session := NewSession(nil)
+		session.SetUpstreamReleaser(pool.Discard)
+		conn := checkout(t, pool)
+		session.SetUpstream(conn)
+		assert.Same(t, conn, session.TakeUpstream())
+		session.Close()
+		assert.False(t, conn.IsClosed(), "Close does not release a taken upstream")
+		assert.Equal(t, 1, inFlight(pool))
+		pool.Discard(conn)
+		assert.Equal(t, 0, inFlight(pool))
+	})
+	t.Run("take racing close releases once", func(t *testing.T) {
+		pool := newPool(t)
+		for range 100 {
+			release, times := counting(pool)
+			var taken atomic.Int32
+			session := NewSession(nil)
+			session.SetUpstreamReleaser(release)
+			conn := checkout(t, pool)
+			session.SetUpstream(conn)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if owned := session.TakeUpstream(); owned != nil {
+					taken.Add(1)
+					pool.Discard(owned)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				session.Close()
+			}()
+			wg.Wait()
+			require.Equal(t, 1, times(conn)+int(taken.Load()), "exactly one owner releases the connection")
+			require.True(t, conn.IsClosed())
+			require.Equal(t, 0, inFlight(pool))
+		}
+	})
 }
 
 func newTestConn() *ws.Conn {
