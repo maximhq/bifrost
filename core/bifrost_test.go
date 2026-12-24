@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -12539,6 +12540,646 @@ func BenchmarkBedrockCustomToolPreparation(b *testing.B) {
 			for b.Loop() {
 				_, _ = prepareResponsesRequest(ctx, nil, p, key, req, schemas.ResponsesRequest)
 			}
+		})
+	}
+}
+
+// forwardSpanTracer records every span the request path starts, so a test can read the
+// attributes each provider attempt exported. Everything else falls through to NoOpTracer.
+type forwardSpanTracer struct {
+	schemas.NoOpTracer
+	mu    sync.Mutex
+	spans []*schemas.Span
+}
+
+// StartSpanID records a new span of kind and returns it as its own handle.
+func (f *forwardSpanTracer) StartSpanID(_ context.Context, name string, kind schemas.SpanKind) (string, schemas.SpanHandle) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	span := &schemas.Span{SpanID: fmt.Sprintf("span-%d", len(f.spans)), Name: name, Kind: kind}
+	f.spans = append(f.spans, span)
+	return span.SpanID, span
+}
+
+// SpanFromHandle returns the span StartSpanID handed out.
+func (f *forwardSpanTracer) SpanFromHandle(handle schemas.SpanHandle) *schemas.Span {
+	span, _ := handle.(*schemas.Span)
+	return span
+}
+
+// attempts returns the provider-attempt spans (first call and retries) whose provider attribute
+// is provider, in start order, and forgets every recorded span.
+func (f *forwardSpanTracer) attempts(provider schemas.ModelProvider) []*schemas.Span {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var got []*schemas.Span
+	for _, span := range f.spans {
+		if span.Kind != schemas.SpanKindLLMCall && span.Kind != schemas.SpanKindRetry {
+			continue
+		}
+		if span.Attributes[schemas.AttrBifrostProviderName] == string(provider) {
+			got = append(got, span)
+		}
+	}
+	f.spans = nil
+	return got
+}
+
+// TestForwardedHeadersSpanExport pins what each provider attempt's span exports from the
+// forwarded set: the first span on a listing provider carries every listed header, with a
+// sensitive name redacted; a fallback span on a provider without a list carries none of them;
+// a retry that rotated to the other key of a two-key provider exports them on both attempts' spans;
+// and a name the caller also
+// sent as an extra header is exported once, with the value that goes on the wire.
+func TestForwardedHeadersSpanExport(t *testing.T) {
+	var mu sync.Mutex
+	fail := map[string]bool{}
+	served := map[string]int{} // Authorization value to requests answered
+	rateLimitNext := 0         // calls still to refuse with a 429, whatever their key
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		failing := fail[r.Header.Get("Authorization")]
+		served[r.Header.Get("Authorization")]++
+		rateLimited := rateLimitNext > 0
+		if rateLimited {
+			rateLimitNext--
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if rateLimited {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited","type":"rate_limit_error"}}`))
+			return
+		}
+		if failing {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"down","type":"server_error"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 4, 16, server.URL)
+	account.AddProviderWithBaseURL(schemas.Groq, 4, 16, server.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.configs[schemas.Groq].NetworkConfig.MaxRetries = 0
+	account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = []string{"x-team-id", "x-team-secret"}
+	account.SetKeysForProvider(schemas.Groq, []schemas.Key{{ID: "g1", Name: "g1", Value: *schemas.NewSecretVar("sk-g1"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-k1"), Models: schemas.WhiteList{"*"}, Weight: 1},
+		{ID: "k2", Name: "k2", Value: *schemas.NewSecretVar("sk-k2"), Models: schemas.WhiteList{"*"}, Weight: 1},
+	})
+	tracer := &forwardSpanTracer{}
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger(), Tracer: tracer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	request := func(t *testing.T, extra map[string][]string, primary schemas.ModelProvider, fallbacks ...schemas.Fallback) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+		defer ctx.Cancel()
+		c := schemas.NewForwardCandidates(4)
+		c.Add("x-team-id", "t1")
+		c.Add("x-team-id", "t2")
+		c.Add("x-team-secret", "s3cr3t")
+		c.Add("x-unlisted", "u")
+		ctx.SetForwardCandidates(c)
+		if extra != nil {
+			ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, extra)
+		}
+		_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider:  primary,
+			Model:     "m",
+			Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Fallbacks: fallbacks,
+		})
+		if bifrostErr != nil {
+			t.Fatalf("request failed: %v", bifrostErr.Error.Message)
+		}
+	}
+	attr := func(span *schemas.Span, name string) (any, bool) {
+		v, ok := span.Attributes[schemas.AttrExtraHeaderPrefix+name]
+		return v, ok
+	}
+
+	t.Run("first span on the listing provider exports the selection, redacted", func(t *testing.T) {
+		request(t, nil, schemas.OpenAI)
+		spans := tracer.attempts(schemas.OpenAI)
+		if len(spans) != 1 {
+			t.Fatalf("openai spans %d, want 1", len(spans))
+		}
+		if v, _ := attr(spans[0], "x-team-id"); fmt.Sprint(v) != "[t1 t2]" {
+			t.Fatalf("x-team-id exported as %v", v)
+		}
+		if v, _ := attr(spans[0], "x-team-secret"); v != schemas.RedactedAttrValue {
+			t.Fatalf("x-team-secret exported as %v, want it redacted", v)
+		}
+		if _, ok := attr(spans[0], "x-unlisted"); ok {
+			t.Fatal("an unlisted header must not be exported")
+		}
+	})
+
+	t.Run("fallback span on a provider without a list exports none of it", func(t *testing.T) {
+		mu.Lock()
+		fail["Bearer sk-k1"], fail["Bearer sk-k2"] = true, true
+		mu.Unlock()
+		t.Cleanup(func() {
+			mu.Lock()
+			fail = map[string]bool{}
+			mu.Unlock()
+		})
+		request(t, nil, schemas.OpenAI, schemas.Fallback{Provider: schemas.Groq, Model: "m"})
+		tracer.mu.Lock()
+		all := append([]*schemas.Span(nil), tracer.spans...)
+		tracer.mu.Unlock()
+		openaiSpans := tracer.attempts(schemas.OpenAI)
+		tracer.spans = all
+		groqSpans := tracer.attempts(schemas.Groq)
+		if len(openaiSpans) != 1 || len(groqSpans) != 1 {
+			t.Fatalf("spans openai %d groq %d, want 1 and 1", len(openaiSpans), len(groqSpans))
+		}
+		if v, _ := attr(openaiSpans[0], "x-team-id"); fmt.Sprint(v) != "[t1 t2]" {
+			t.Fatalf("failed first attempt exported x-team-id as %v", v)
+		}
+		for _, name := range []string{"x-team-id", "x-team-secret", "x-unlisted"} {
+			if v, ok := attr(groqSpans[0], name); ok {
+				t.Fatalf("fallback span exported %s = %v", name, v)
+			}
+		}
+	})
+
+	t.Run("a retry rotated to the other key exports the selection on both attempts", func(t *testing.T) {
+		// The first key the request picks is rate limited, a per-key failure, so the one retry
+		// rotates to the other key: one request, two upstream calls, one on each key.
+		account.mu.Lock()
+		account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+		account.mu.Unlock()
+		if err := client.UpdateProvider(schemas.OpenAI); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			account.mu.Lock()
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			account.mu.Unlock()
+			_ = client.UpdateProvider(schemas.OpenAI)
+		})
+		tracer.attempts(schemas.OpenAI)
+		mu.Lock()
+		served = map[string]int{}
+		rateLimitNext = 1
+		mu.Unlock()
+		request(t, nil, schemas.OpenAI)
+		mu.Lock()
+		gotServed := maps.Clone(served)
+		mu.Unlock()
+		if gotServed["Bearer sk-k1"] != 1 || gotServed["Bearer sk-k2"] != 1 {
+			t.Fatalf("one call on each key, served %v", gotServed)
+		}
+		spans := tracer.attempts(schemas.OpenAI)
+		if len(spans) != 2 {
+			t.Fatalf("openai spans %d, want the first attempt and the rotated retry", len(spans))
+		}
+		for i, span := range spans {
+			if v, _ := attr(span, "x-team-id"); fmt.Sprint(v) != "[t1 t2]" {
+				t.Fatalf("span %d exported x-team-id as %v", i, v)
+			}
+		}
+	})
+
+	t.Run("a name also sent as an extra header is exported once with the wire value", func(t *testing.T) {
+		request(t, map[string][]string{"X-Team-Id": {"from-eh"}}, schemas.OpenAI)
+		spans := tracer.attempts(schemas.OpenAI)
+		if len(spans) != 1 {
+			t.Fatalf("openai spans %d, want 1", len(spans))
+		}
+		found := 0
+		for k, v := range spans[0].Attributes {
+			if strings.EqualFold(k, schemas.AttrExtraHeaderPrefix+"x-team-id") {
+				found++
+				if v != "from-eh" {
+					t.Fatalf("x-team-id exported as %v, want the extra header's value", v)
+				}
+			}
+		}
+		if found != 1 {
+			t.Fatalf("x-team-id exported %d times, want once", found)
+		}
+	})
+}
+
+// TestForwardedAnthropicBetaStaysOnTheListingProvider pins that a client anthropic-beta reaches
+// only the wire of the Anthropic provider whose forward_headers list selects it, in either
+// fallback order. Listing provider first: a fallback provider without the list never sees the
+// forwarded token, because it is merged at egress and never written into the extra headers both
+// attempts share. Listing provider second: an automatic token the first attempt injected into
+// those shared extra headers yields to the forwarded token that claims the same prefix, so one
+// mcp-client version goes on the wire and not two.
+func TestForwardedAnthropicBetaStaysOnTheListingProvider(t *testing.T) {
+	type hit struct{ provider, beta string }
+	run := func(t *testing.T, listing schemas.ModelProvider, forwardedBeta string, params *schemas.ChatParameters) []hit {
+		t.Helper()
+		var mu sync.Mutex
+		var hits []hit
+		newServer := func(name string, status int) *httptest.Server {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				hits = append(hits, hit{name, strings.Join(r.Header.Values("anthropic-beta"), ",")})
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				if status != http.StatusOK {
+					_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"down"}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+			}))
+			t.Cleanup(server.Close)
+			return server
+		}
+		a := newServer("a", http.StatusInternalServerError)
+		b := newServer("b", http.StatusOK)
+
+		const providerB = schemas.ModelProvider("anthropic-b")
+		account := NewMockAccount()
+		account.AddProviderWithBaseURL(schemas.Anthropic, 2, 8, a.URL)
+		account.AddProviderWithBaseURL(providerB, 2, 8, b.URL)
+		account.SetCustomProviderConfig(providerB, &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic})
+		for _, p := range []schemas.ModelProvider{schemas.Anthropic, providerB} {
+			account.configs[p].NetworkConfig.MaxRetries = 0
+			account.SetKeysForProvider(p, []schemas.Key{{ID: string(p), Name: string(p), Value: *schemas.NewSecretVar("sk-ant-" + string(p)), Models: schemas.WhiteList{"*"}, Weight: 1}})
+		}
+		if listing == "" {
+			listing = providerB
+		}
+		account.configs[listing].NetworkConfig.ForwardHeaders = []string{"anthropic-beta"}
+		client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Shutdown)
+
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+		defer ctx.Cancel()
+		candidates := schemas.NewForwardCandidates(1)
+		candidates.Add("anthropic-beta", forwardedBeta)
+		ctx.SetForwardCandidates(candidates)
+		_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider:  schemas.Anthropic,
+			Model:     "claude-sonnet-4-5",
+			Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params:    params,
+			Fallbacks: []schemas.Fallback{{Provider: providerB, Model: "claude-sonnet-4-5"}},
+		})
+		if bifrostErr != nil {
+			t.Fatalf("request failed: %v", bifrostErr.Error.Message)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(hits) != 2 || hits[0].provider != "a" || hits[1].provider != "b" {
+			t.Fatalf("upstream calls %v, want a then b", hits)
+		}
+		return append([]hit(nil), hits...)
+	}
+
+	t.Run("listing provider first: the fallback never sees the forwarded token", func(t *testing.T) {
+		const forwardedBeta = "files-api-2025-04-14"
+		hits := run(t, schemas.Anthropic, forwardedBeta, nil)
+		if !strings.Contains(hits[0].beta, forwardedBeta) {
+			t.Fatalf("primary anthropic-beta %q, want it to carry %q", hits[0].beta, forwardedBeta)
+		}
+		if strings.Contains(hits[1].beta, forwardedBeta) {
+			t.Fatalf("fallback anthropic-beta %q must not carry the forwarded %q", hits[1].beta, forwardedBeta)
+		}
+	})
+
+	t.Run("listing provider second: the forwarded token claims its prefix over an earlier automatic one", func(t *testing.T) {
+		const forwardedBeta = "mcp-client-2025-04-04"
+		const automaticBeta = "mcp-client-2025-11-20"
+		params := &schemas.ChatParameters{MCPServers: []schemas.ChatMCPServer{{Type: "url", URL: "https://mcp.example.com", Name: "m"}}}
+		hits := run(t, "", forwardedBeta, params)
+		if !strings.Contains(hits[0].beta, automaticBeta) || strings.Contains(hits[0].beta, forwardedBeta) {
+			t.Fatalf("primary without the list sent anthropic-beta %q, want only the automatic %q", hits[0].beta, automaticBeta)
+		}
+		if !strings.Contains(hits[1].beta, forwardedBeta) || strings.Contains(hits[1].beta, automaticBeta) {
+			t.Fatalf("listing fallback sent anthropic-beta %q, want the forwarded %q and not the automatic %q", hits[1].beta, forwardedBeta, automaticBeta)
+		}
+	})
+}
+
+// TestForwardHeadersIsolatedPerBifrostInstance pins that two Bifrost instances in one process
+// keep their own forward_headers lists for the same provider name: each instance's upstream
+// receives only the header its own list names, from the same captured client headers.
+func TestForwardHeadersIsolatedPerBifrostInstance(t *testing.T) {
+	newInstance := func(list []string) (*Bifrost, func() http.Header) {
+		var mu sync.Mutex
+		var got http.Header
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			got = r.Header.Clone()
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+		}))
+		t.Cleanup(server.Close)
+		account := NewMockAccount()
+		account.AddProviderWithBaseURL(schemas.OpenAI, 2, 8, server.URL)
+		account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+		account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = list
+		account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Name: "k", Value: *schemas.NewSecretVar("sk-k"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+		client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Shutdown)
+		return client, func() http.Header {
+			mu.Lock()
+			defer mu.Unlock()
+			return got
+		}
+	}
+	one, gotOne := newInstance([]string{"x-one"})
+	two, gotTwo := newInstance([]string{"x-two"})
+	for _, client := range []*Bifrost{one, two} {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+		candidates := schemas.NewForwardCandidates(2)
+		candidates.Add("x-one", "1")
+		candidates.Add("x-two", "2")
+		ctx.SetForwardCandidates(candidates)
+		_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "m",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+		})
+		ctx.Cancel()
+		if bifrostErr != nil {
+			t.Fatalf("request failed: %v", bifrostErr.Error.Message)
+		}
+	}
+	if h := gotOne(); h.Get("x-one") != "1" || h.Get("x-two") != "" {
+		t.Fatalf("instance one sent x-one %q x-two %q, want only x-one", h.Get("x-one"), h.Get("x-two"))
+	}
+	if h := gotTwo(); h.Get("x-two") != "2" || h.Get("x-one") != "" {
+		t.Fatalf("instance two sent x-one %q x-two %q, want only x-two", h.Get("x-one"), h.Get("x-two"))
+	}
+}
+
+// forwardGateAccount holds the first key lookup of a forwarding delivery to gated until release
+// is closed, and closes entered when that lookup starts. The worker selects forwarded headers
+// before it looks up keys, so the gated delivery has already selected when entered closes.
+type forwardGateAccount struct {
+	*MockAccount
+	gated    schemas.ModelProvider
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	timedOut atomic.Bool
+}
+
+// GetKeysForProvider blocks the gated provider's first forwarding lookup until release closes
+// (or five seconds pass, which it records so the test fails), then answers from the mock account.
+func (a *forwardGateAccount) GetKeysForProvider(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
+	if bc, ok := schemas.BifrostContextFromContext(ctx); ok && provider == a.gated && bc.ForwardCandidates() != nil {
+		first := false
+		a.once.Do(func() { first = true })
+		if first {
+			close(a.entered)
+			select {
+			case <-a.release:
+			case <-time.After(5 * time.Second):
+				a.timedOut.Store(true)
+			}
+		}
+	}
+	return a.MockAccount.GetKeysForProvider(ctx, provider)
+}
+
+// TestForwardSelectionBelongsToOneDelivery pins that two deliveries running at once on one
+// request context, to providers with different lists, each forward only what their own list
+// selects. Delivery A selects and is held before its egress while delivery B selects and sends;
+// A then builds its request, and must not read the selection made for B.
+func TestForwardSelectionBelongsToOneDelivery(t *testing.T) {
+	const providerB = schemas.ModelProvider("openai-b")
+	bHit := make(chan struct{})
+	var bOnce sync.Once
+	var mu sync.Mutex
+	got := map[string]http.Header{}
+	newServer := func(name string) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			got[name] = r.Header.Clone()
+			mu.Unlock()
+			if name == "b" {
+				bOnce.Do(func() { close(bHit) })
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	a, b := newServer("a"), newServer("b")
+	mock := NewMockAccount()
+	mock.AddProviderWithBaseURL(schemas.OpenAI, 2, 8, a.URL)
+	mock.AddProviderWithBaseURL(providerB, 2, 8, b.URL)
+	mock.SetCustomProviderConfig(providerB, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
+	for p, list := range map[schemas.ModelProvider][]string{schemas.OpenAI: {"x-one"}, providerB: {"x-two"}} {
+		mock.configs[p].NetworkConfig.MaxRetries = 0
+		mock.configs[p].NetworkConfig.ForwardHeaders = list
+		mock.SetKeysForProvider(p, []schemas.Key{{ID: string(p), Name: string(p), Value: *schemas.NewSecretVar("sk-" + string(p)), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	}
+	account := &forwardGateAccount{MockAccount: mock, gated: schemas.OpenAI, entered: make(chan struct{}), release: bHit}
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+	defer ctx.Cancel()
+	candidates := schemas.NewForwardCandidates(2)
+	candidates.Add("x-one", "1")
+	candidates.Add("x-two", "2")
+	ctx.SetForwardCandidates(candidates)
+	send := func(provider schemas.ModelProvider) *schemas.BifrostError {
+		_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: provider,
+			Model:    "m",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+		})
+		return bifrostErr
+	}
+	errs := make(chan *schemas.BifrostError, 2)
+	go func() { errs <- send(schemas.OpenAI) }()
+	select {
+	case <-account.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery A never reached its key lookup")
+	}
+	go func() { errs <- send(providerB) }()
+	for range 2 {
+		if bifrostErr := <-errs; bifrostErr != nil {
+			t.Fatalf("request failed: %v", bifrostErr.Error.Message)
+		}
+	}
+	if account.timedOut.Load() {
+		t.Fatal("delivery A was released by the timeout, not by delivery B's send, so the deliveries never overlapped")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if h := got["a"]; h.Get("x-one") != "1" || h.Get("x-two") != "" {
+		t.Fatalf("provider A sent x-one %q x-two %q, want only x-one from its own list", h.Get("x-one"), h.Get("x-two"))
+	}
+	if h := got["b"]; h.Get("x-two") != "2" || h.Get("x-one") != "" {
+		t.Fatalf("provider B sent x-one %q x-two %q, want only x-two from its own list", h.Get("x-one"), h.Get("x-two"))
+	}
+}
+
+// TestForwardedHeadersReachTheUpstreamFromEveryCoreEnqueue pins, on the wire, that both core
+// enqueue sites (unary and streaming) hand the worker the delivery scope it selects on: a provider
+// whose list names a captured header receives it, and a provider with no list never does. A
+// site that made the scope but queued the request context instead would select nothing.
+func TestForwardedHeadersReachTheUpstreamFromEveryCoreEnqueue(t *testing.T) {
+	const listed, unlisted = schemas.OpenAI, schemas.ModelProvider("openai-nolist")
+	var mu sync.Mutex
+	got := map[string]string{}
+	newServer := func(name string) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mode := "unary"
+			if body.Stream {
+				mode = "stream"
+			}
+			mu.Lock()
+			got[name+"/"+mode] = r.Header.Get("x-team-id")
+			mu.Unlock()
+			if body.Stream {
+				serveStream(w, "m")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(listed, 2, 8, newServer("listed").URL)
+	account.AddProviderWithBaseURL(unlisted, 2, 8, newServer("unlisted").URL)
+	account.SetCustomProviderConfig(unlisted, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
+	account.configs[listed].NetworkConfig.ForwardHeaders = []string{"x-team-id"}
+	for _, p := range []schemas.ModelProvider{listed, unlisted} {
+		account.configs[p].NetworkConfig.MaxRetries = 0
+		account.SetKeysForProvider(p, []schemas.Key{{ID: string(p), Name: string(p), Value: *schemas.NewSecretVar("sk-" + string(p)), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	}
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+	newRequest := func(p schemas.ModelProvider) (*schemas.BifrostContext, *schemas.BifrostChatRequest) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+		t.Cleanup(ctx.Cancel)
+		candidates := schemas.NewForwardCandidates(1)
+		candidates.Add("x-team-id", "t1")
+		ctx.SetForwardCandidates(candidates)
+		return ctx, &schemas.BifrostChatRequest{
+			Provider: p,
+			Model:    "m",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+		}
+	}
+	sites := map[string]func(p schemas.ModelProvider) *schemas.BifrostError{
+		"unary": func(p schemas.ModelProvider) *schemas.BifrostError {
+			ctx, req := newRequest(p)
+			_, bifrostErr := client.ChatCompletionRequest(ctx, req)
+			return bifrostErr
+		},
+		"stream": func(p schemas.ModelProvider) *schemas.BifrostError {
+			ctx, req := newRequest(p)
+			stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, req)
+			if bifrostErr != nil {
+				return bifrostErr
+			}
+			for range stream {
+			}
+			return nil
+		},
+	}
+	for mode, send := range sites {
+		t.Run(mode, func(t *testing.T) {
+			for _, p := range []schemas.ModelProvider{listed, unlisted} {
+				if bifrostErr := send(p); bifrostErr != nil {
+					t.Fatalf("%s request failed: %v", p, bifrostErr.Error.Message)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if v := got["listed/"+mode]; v != "t1" {
+				t.Fatalf("the listed provider received x-team-id %q, want t1", v)
+			}
+			if v, ok := got["unlisted/"+mode]; !ok || v != "" {
+				t.Fatalf("the provider with no list received x-team-id %q (reached: %v), want none", v, ok)
+			}
+		})
+	}
+}
+
+// BenchmarkForwardHeadersEndToEnd measures a chat request through Init, the provider queue,
+// a worker and the fasthttp egress to a local upstream, run in parallel, with forwarding off
+// (no list, no candidates) and on (a two-pattern list selecting two of four candidates).
+func BenchmarkForwardHeadersEndToEnd(b *testing.B) {
+	body := []byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	b.Cleanup(server.Close)
+	for _, on := range []bool{false, true} {
+		name := "off"
+		if on {
+			name = "on"
+		}
+		b.Run(name, func(b *testing.B) {
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 64, 4096, server.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			if on {
+				account.configs[schemas.OpenAI].NetworkConfig.ForwardHeaders = []string{"x-team-id", "x-org-*"}
+			}
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Name: "k", Value: *schemas.NewSecretVar("sk-k"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer client.Shutdown()
+			input := []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					if on {
+						candidates := schemas.NewForwardCandidates(4)
+						candidates.Add("x-team-id", "t1")
+						candidates.Add("x-org-id", "o1")
+						candidates.Add("x-unlisted", "u")
+						candidates.Add("x-other", "v")
+						ctx.SetForwardCandidates(candidates)
+					}
+					_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "m", Input: input})
+					ctx.Cancel()
+					if bifrostErr != nil {
+						b.Fatalf("request failed: %v", bifrostErr.Error.Message)
+					}
+				}
+			})
 		})
 	}
 }

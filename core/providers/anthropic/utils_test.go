@@ -1193,6 +1193,116 @@ func TestAddMissingBetaHeadersToContext_PassthroughWins(t *testing.T) {
 }
 
 func TestMergeBetaHeaders(t *testing.T) {
+	// forwardBeta captures value as the client's anthropic-beta and returns the delivery scope
+	// that selected it for an Anthropic provider listing the header.
+	forwardBeta := func(t *testing.T, ctx *schemas.BifrostContext, value string) *schemas.BifrostContext {
+		t.Helper()
+		c := schemas.NewForwardCandidates(1)
+		c.Add(AnthropicBetaHeader, value)
+		ctx.SetForwardCandidates(c)
+		m, err := schemas.NewForwardHeaderMatcher([]string{AnthropicBetaHeader}, schemas.Anthropic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx = ctx.ForDelivery()
+		ctx.SelectForwardedHeaders(m)
+		return ctx
+	}
+	// Two deliveries made from one request context (a Go SDK caller sharing a context across
+	// concurrent calls) both add automatic betas and read anthropic-beta back. The extra-header
+	// map they share is replaced, never written in place, so neither the forwarded-beta read nor
+	// MergeBetaHeaders races the other delivery's write. Run under -race.
+	t.Run("concurrent_deliveries_never_write_the_shared_extra_headers_in_place", func(t *testing.T) {
+		root := schemas.NewBifrostContext(context.Background(), time.Time{})
+		defer root.Cancel()
+		root.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{AnthropicBetaHeader: {"context-1m-2025-08-07"}, "x-other": {"o"}})
+		shared := root.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+		forwardBeta(t, root, "files-api-2025-04-14")
+		m, err := schemas.NewForwardHeaderMatcher([]string{AnthropicBetaHeader}, schemas.Anthropic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					d := root.ForDelivery()
+					d.SelectForwardedHeaders(m)
+					AddMissingBetaHeadersToContext(d, &AnthropicMessageRequest{MCPServers: []AnthropicMCPServerV2{{URL: "http://example.com"}}}, schemas.Anthropic)
+					_ = MergeBetaHeaders(d, nil)
+				}
+			}()
+		}
+		wg.Wait()
+		if got := shared[AnthropicBetaHeader]; !slices.Equal(got, []string{"context-1m-2025-08-07"}) {
+			t.Fatalf("the caller's map was written in place: %v", got)
+		}
+	})
+	t.Run("caller_extra_header_beta_overrides_forwarded", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx = forwardBeta(t, ctx, "files-api-2025-04-14")
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{AnthropicBetaHeader: {"context-1m-2025-08-07"}})
+		if got := MergeBetaHeaders(ctx, nil); !slices.Equal(got, []string{"context-1m-2025-08-07"}) {
+			t.Fatalf("the caller's x-bf-eh-anthropic-beta must replace the forwarded value, got %v", got)
+		}
+	})
+	t.Run("auto_injected_beta_does_not_override_forwarded", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx = forwardBeta(t, ctx, "files-api-2025-04-14")
+		AddMissingBetaHeadersToContext(ctx, &AnthropicMessageRequest{MCPServers: []AnthropicMCPServerV2{{URL: "http://example.com"}}}, schemas.Anthropic)
+		got := MergeBetaHeaders(ctx, nil)
+		if !slices.Contains(got, "files-api-2025-04-14") || !slices.Contains(got, AnthropicMCPClientBetaHeader) {
+			t.Fatalf("automatic tokens compose with the forwarded value, got %v", got)
+		}
+	})
+	t.Run("caller_override_also_drops_forwarded_from_auto_inject_claims", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx = forwardBeta(t, ctx, AnthropicMCPClientBetaHeaderDeprecated)
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{AnthropicBetaHeader: {"context-1m-2025-08-07"}})
+		AddMissingBetaHeadersToContext(ctx, &AnthropicMessageRequest{MCPServers: []AnthropicMCPServerV2{{URL: "http://example.com"}}}, schemas.Anthropic)
+		got := MergeBetaHeaders(ctx, nil)
+		if slices.Contains(got, AnthropicMCPClientBetaHeaderDeprecated) || !slices.Contains(got, AnthropicMCPClientBetaHeader) || !slices.Contains(got, "context-1m-2025-08-07") {
+			t.Fatalf("an overridden forwarded value must neither reach the request nor block automatic tokens, got %v", got)
+		}
+	})
+	t.Run("caller_value_equal_to_an_automatic_token_still_overrides_forwarded", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx = forwardBeta(t, ctx, "files-api-2025-04-14")
+		// The caller's value sits under another spelling of the key, so the automatic injection
+		// does not see it and adds the same token under the canonical key. Both are present, and
+		// the caller's copy is still the caller's.
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"Anthropic-Beta": {AnthropicMCPClientBetaHeader}})
+		AddMissingBetaHeadersToContext(ctx, &AnthropicMessageRequest{MCPServers: []AnthropicMCPServerV2{{URL: "http://example.com"}}}, schemas.Anthropic)
+		if got := MergeBetaHeaders(ctx, nil); slices.Contains(got, "files-api-2025-04-14") || !slices.Contains(got, AnthropicMCPClientBetaHeader) {
+			t.Fatalf("a caller anthropic-beta must replace the forwarded value even when it equals an automatic token, got %v", got)
+		}
+	})
+	t.Run("provider_forwarded_beta_is_merged_once", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		c := schemas.NewForwardCandidates(1)
+		c.Add(AnthropicBetaHeader, "files-api-2025-04-14")
+		ctx.SetForwardCandidates(c)
+		m, err := schemas.NewForwardHeaderMatcher([]string{AnthropicBetaHeader}, schemas.Anthropic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx = ctx.ForDelivery()
+		ctx.SelectForwardedHeaders(m)
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{AnthropicBetaHeader: {"files-api-2025-04-14"}})
+		got := MergeBetaHeaders(ctx, nil)
+		if !slices.Equal(got, []string{"files-api-2025-04-14"}) {
+			t.Fatalf("got %v", got)
+		}
+		ctx = ctx.ForDelivery()
+		ctx.SelectForwardedHeaders(nil)
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{})
+		if got := MergeBetaHeaders(ctx, nil); len(got) != 0 {
+			t.Fatalf("a provider that does not list it gets nothing, got %v", got)
+		}
+	})
+
 	t.Run("context_extra_headers_case_insensitive_key", func(t *testing.T) {
 		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
 		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
@@ -6803,5 +6913,18 @@ func TestParseJSONInput(t *testing.T) {
 				t.Errorf("parseJSONInput(%q) = %s, want %s", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// BenchmarkAnthropicBetaComposeForwardingOff measures automatic anthropic-beta injection plus the
+// egress merge for a request that needs one automatic token, with no forward state on the
+// context (forwarding off). The forward_headers bookkeeping must add nothing here.
+func BenchmarkAnthropicBetaComposeForwardingOff(b *testing.B) {
+	req := &AnthropicMessageRequest{MCPServers: []AnthropicMCPServerV2{{URL: "http://example.com"}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		_ = AddMissingBetaHeadersToContext(ctx, req, schemas.Anthropic)
+		_ = MergeBetaHeaders(ctx, nil)
 	}
 }

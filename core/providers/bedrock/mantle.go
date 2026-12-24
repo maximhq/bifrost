@@ -113,6 +113,7 @@ func signOpenAIV4Headers(
 			req.Header.Set(k, v.GetValue())
 		}
 	}
+	addRequestAmzHeaders(ctx, req)
 
 	keyCfg := key.BedrockKeyConfig
 	// Create a synthetic BedrockKeyConfig in case of bedrock_mantle: its
@@ -144,7 +145,77 @@ func signOpenAIV4Headers(
 	if token := req.Header.Get("X-Amz-Security-Token"); token != "" {
 		headers["X-Amz-Security-Token"] = token
 	}
+	// The caller sets these last, so every x-amz-* header goes out with the value signed here
+	// (SigV4 signs several values of one name joined with commas).
+	for name, values := range req.Header {
+		if name == "X-Amz-Date" || name == "X-Amz-Security-Token" || name == "X-Amz-Content-Sha256" || !strings.HasPrefix(name, "X-Amz-") {
+			continue
+		}
+		headers[name] = strings.Join(values, ",")
+	}
 	return headers, nil
+}
+
+// bedrockSigningInputs are the x-amz-* headers the SigV4 signer computes itself; a forwarded or
+// per-request value for them is never put on the request it signs.
+var bedrockSigningInputs = map[string]struct{}{"x-amz-date": {}, "x-amz-security-token": {}, "x-amz-content-sha256": {}}
+
+// addRequestAmzHeaders puts on req, the request a body signer signs, the x-amz-* headers the
+// provider request will also carry from the client headers selected by forward_headers and from
+// the per-request extra headers, with the precedence SetExtraHeaders applies on the wire: a
+// per-request value replaces a forwarded one, and a name held with no values leaves the static
+// value. The signing inputs stay the signer's own whatever the selection or the per-request
+// headers hold. AWS refuses an x-amz-* header it was not asked to sign; other headers stay
+// unsigned. O(F + E) in the forwarded and per-request names; with neither present it allocates
+// nothing.
+func addRequestAmzHeaders(ctx *schemas.BifrostContext, req *http.Request) {
+	forwarded := schemas.ForwardedHeadersFromContext(ctx)
+	perRequest, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if forwarded == nil && len(perRequest) == 0 {
+		return
+	}
+	if forwarded != nil {
+		for _, name := range forwarded.Names() {
+			if _, signing := bedrockSigningInputs[name]; signing || !strings.HasPrefix(name, "x-amz-") || hasHeaderFold(perRequest, name) {
+				continue
+			}
+			req.Header.Del(name)
+			for _, v := range forwarded.Values(name) {
+				req.Header.Add(name, v)
+			}
+		}
+	}
+	for name, values := range perRequest {
+		lower := strings.ToLower(name)
+		if _, signing := bedrockSigningInputs[lower]; signing || len(values) == 0 || !strings.HasPrefix(lower, "x-amz-") || hasEarlierSpelling(perRequest, name) {
+			continue
+		}
+		req.Header.Del(name)
+		for _, v := range values {
+			req.Header.Add(name, v)
+		}
+	}
+}
+
+// hasEarlierSpelling reports whether headers holds name in a letter case that sorts first in byte
+// order, so a name given in several spellings resolves the same way every time. O(len(headers)).
+func hasEarlierSpelling(headers map[string][]string, name string) bool {
+	for k, values := range headers {
+		if len(values) > 0 && k < name && strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasHeaderFold reports whether headers holds name in any letter case. O(len(headers)).
+func hasHeaderFold(headers map[string][]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // mantleChatCompletions handles non-streaming chat completions for mantle models (gpt-*

@@ -1769,8 +1769,25 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 			req.Header.Set(canonicalKey, value.GetValue())
 		}
 	}
+	ctxExtraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	// Client headers this provider's forward_headers list selected sit between the static
+	// headers above and the context extra headers below.
+	if forwarded := schemas.ForwardedHeadersFromContext(ctx); forwarded != nil {
+		for _, name := range forwarded.Names() {
+			if skipForwardedHeader(name, ctxExtraHeaders, skipHeaders) {
+				continue
+			}
+			for i, v := range forwarded.Values(name) {
+				if i == 0 {
+					req.Header.Set(name, v)
+				} else {
+					req.Header.Add(name, v)
+				}
+			}
+		}
+	}
 	// Give priority to extra headers in the context
-	if extraHeaders, ok := (ctx).Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
+	if extraHeaders := ctxExtraHeaders; extraHeaders != nil {
 		for k, values := range filterHeaders(extraHeaders) {
 			if skipHeaders != nil && slices.Contains(skipHeaders, strings.ToLower(k)) {
 				continue
@@ -1784,6 +1801,30 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 			}
 		}
 	}
+}
+
+// skipForwardedHeader reports whether a provider-forwarded client header is left off the request:
+// refused for forwarding (hop-by-hop names included), in the provider's skip list, or also present in the context extra headers, which
+// win and are applied after it. O(S + E) for S skip entries and E context names in the rare case
+// a direct lookup misses; no allocation.
+func skipForwardedHeader(name string, ctxExtraHeaders map[string][]string, skipHeaders []string) bool {
+	if schemas.IsForwardRefusedHeader(name) { // selection refuses these too; the refused set holds every hop-by-hop name
+		return true
+	}
+	for _, skip := range skipHeaders {
+		if strings.EqualFold(skip, name) {
+			return true
+		}
+	}
+	if _, ok := ctxExtraHeaders[name]; ok {
+		return true
+	}
+	for k := range ctxExtraHeaders {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // internalHeaderPrefix marks Bifrost's own request headers (x-bf-vk and friends). They carry
@@ -2924,8 +2965,26 @@ func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders ma
 		}
 	}
 
+	ctxExtraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	// Client headers this provider's forward_headers list selected sit between the static
+	// headers above and the context extra headers below.
+	if forwarded := schemas.ForwardedHeadersFromContext(ctx); forwarded != nil {
+		for _, name := range forwarded.Names() {
+			if skipForwardedHeader(name, ctxExtraHeaders, skipHeaders) {
+				continue
+			}
+			for i, v := range forwarded.Values(name) {
+				if i == 0 {
+					req.Header.Set(name, v)
+				} else {
+					req.Header.Add(name, v)
+				}
+			}
+		}
+	}
+
 	// Give priority to extra headers in the context
-	if extraHeaders, ok := (ctx).Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string); ok {
+	if extraHeaders := ctxExtraHeaders; extraHeaders != nil {
 		for k, values := range filterHeaders(extraHeaders) {
 			if skipHeaders != nil && slices.Contains(skipHeaders, strings.ToLower(k)) {
 				continue

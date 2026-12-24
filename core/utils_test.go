@@ -3,6 +3,7 @@ package bifrost
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1310,5 +1311,104 @@ func TestCustomInputAsDelta(t *testing.T) {
 		}
 		repeated, _ := customInputAsDelta(done, state)
 		require.Same(t, done, repeated)
+	}
+}
+
+// TestClearContextForInternalRequestShadowsForwardState pins that an internal sub-request never
+// sees the caller's captured client headers, even when the provider serving it lists the name.
+func TestClearContextForInternalRequestShadowsForwardState(t *testing.T) {
+	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	c := schemas.NewForwardCandidates(1)
+	c.Add("x-team-id", "t1")
+	caller.SetForwardCandidates(c)
+
+	internal := schemas.NewBifrostContext(caller, schemas.NoDeadline)
+	ClearContextForInternalRequest(internal)
+	m, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.OpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	internal = internal.ForDelivery()
+	internal.SelectForwardedHeaders(m)
+	if internal.ForwardCandidates() != nil || internal.ForwardedHeaders() != nil {
+		t.Fatal("an internal request must not reach the caller's forward candidates")
+	}
+	if caller.ForwardCandidates() != c {
+		t.Fatal("the caller keeps its own candidates")
+	}
+}
+
+// TestExportRequestHeaderSpanAttributesFoldsCase pins that a header name held by more than one
+// caller set is exported once whatever its letter case, from the set that wins on the wire.
+func TestExportRequestHeaderSpanAttributesFoldsCase(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	c := schemas.NewForwardCandidates(3)
+	c.Add("x-team-id", "forwarded")
+	c.Add("x-app", "forwarded-app")
+	c.Add("x-only-forwarded", "f")
+	ctx.SetForwardCandidates(c)
+	m, err := schemas.NewForwardHeaderMatcher([]string{"x-*"}, schemas.OpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = ctx.ForDelivery()
+	ctx.SelectForwardedHeaders(m)
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"X-Team-Id": {"plugin"}, "X-App": {"plugin-app"}})
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, map[string][]string{"x-APP": {"passthrough"}})
+	got := map[string]string{}
+	writes := map[string]int{}
+	ExportRequestHeaderSpanAttributes(ctx, func(k string, v any) {
+		writes[strings.ToLower(k)]++
+		got[strings.ToLower(k)] = fmt.Sprint(v)
+	})
+	want := map[string]string{
+		schemas.AttrExtraHeaderPrefix + "x-team-id":        "plugin",
+		schemas.AttrExtraHeaderPrefix + "x-app":            "passthrough",
+		schemas.AttrExtraHeaderPrefix + "x-only-forwarded": "f",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v || writes[k] != 1 {
+			t.Fatalf("%s = %q written %d times, want %q once (all %v)", k, got[k], writes[k], v, got)
+		}
+	}
+}
+
+// TestExportRequestHeaderSpanAttributesFoldsCaseWithinASet pins that a name one caller set holds
+// under two spellings is exported once, from one spelling chosen the same way every time, and
+// that precedence across sets still holds.
+func TestExportRequestHeaderSpanAttributesFoldsCaseWithinASet(t *testing.T) {
+	for range 20 { // map order varies between runs; the result must not
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"X-App": {"upper"}, "x-app": {"lower"}, "X-Team-Id": {"t"}, "x-team-id": {"t2"}})
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, map[string][]string{"X-Team-Id": {"pass-upper"}, "x-team-ID": {"pass-other"}})
+		writes := map[string]int{}
+		got := map[string]string{}
+		ExportRequestHeaderSpanAttributes(ctx, func(k string, v any) {
+			writes[strings.ToLower(k)]++
+			got[strings.ToLower(k)] = fmt.Sprint(v)
+		})
+		app, team := schemas.AttrExtraHeaderPrefix+"x-app", schemas.AttrExtraHeaderPrefix+"x-team-id"
+		if len(writes) != 2 || writes[app] != 1 || writes[team] != 1 {
+			t.Fatalf("each name is exported once, got writes %v", writes)
+		}
+		if got[app] != "upper" || got[team] != "pass-upper" {
+			t.Fatalf("got %v, want x-app from the first spelling in byte order and x-team-id from passthrough", got)
+		}
+	}
+}
+
+// BenchmarkExportRequestHeaderSpanAttributes measures the span export of a request with a few
+// extra headers and no provider-forwarded state, the common case.
+func BenchmarkExportRequestHeaderSpanAttributes(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"x-app": {"a"}, "x-region": {"eu"}, "x-request-tag": {"t"}})
+	set := func(string, any) {}
+	b.ReportAllocs()
+	for b.Loop() {
+		ExportRequestHeaderSpanAttributes(ctx, set)
 	}
 }

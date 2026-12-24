@@ -295,6 +295,11 @@ func (provider *DatabricksProvider) gatewayTagsHeader(ctx *schemas.BifrostContex
 			}
 		}
 	}
+	for _, name := range ctx.ForwardedHeaders().Names() {
+		if strings.EqualFold(name, gatewayRequestTagsHeader) {
+			return ""
+		}
+	}
 
 	tags := map[string]string{}
 	for label, ctxKey := range map[string]schemas.BifrostContextKey{

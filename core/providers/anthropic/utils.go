@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -3095,7 +3096,7 @@ func addMissingBetaHeadersToContext(ctx *schemas.BifrostContext, req *AnthropicM
 			extraHeaders = ctxExtraHeaders
 		}
 	}
-	existing := extraHeaders[AnthropicBetaHeader]
+	existing := slices.Clip(extraHeaders[AnthropicBetaHeader]) // appends never reach the shared array
 	// Passthrough wins: skip auto-injected headers when a same-prefix header already exists
 	// from passthrough. This prevents conflicting versions (e.g. mcp-client-2025-04-04 +
 	// mcp-client-2025-11-20) in the same request. On the OAuth path the caller's own
@@ -3103,6 +3104,13 @@ func addMissingBetaHeadersToContext(ctx *schemas.BifrostContext, req *AnthropicM
 	// this sees nothing, injects its own version, and MergeBetaHeaders (which dedups by exact
 	// token, not by prefix) forwards both.
 	claimed := existing
+	// A client anthropic-beta this provider's forward_headers list selected also claims its
+	// prefixes, unless the caller's own extra headers override it. It is merged onto the wire by
+	// MergeBetaHeaders and never written into the shared extra headers, so a fallback provider
+	// that does not list it never sees it.
+	if forwarded := forwardedBetaValues(ctx); len(forwarded) > 0 {
+		claimed = append(append(make([]string, 0, len(claimed)+len(forwarded)), claimed...), forwarded...)
+	}
 	if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughHeaders).(map[string][]string); ok {
 		for k, vals := range passthrough {
 			if strings.EqualFold(k, AnthropicBetaHeader) {
@@ -3115,8 +3123,13 @@ func addMissingBetaHeadersToContext(ctx *schemas.BifrostContext, req *AnthropicM
 			existing = append(existing, h)
 		}
 	}
-	extraHeaders[AnthropicBetaHeader] = existing
-	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, extraHeaders)
+	if callerCount := len(extraHeaders[AnthropicBetaHeader]); len(existing) > callerCount {
+		recordCallerBetaCount(ctx, callerCount)
+	}
+	// Every delivery of the request reads this map without a lock, so a copy replaces it. O(K).
+	replaced := maps.Clone(extraHeaders)
+	replaced[AnthropicBetaHeader] = existing
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, replaced)
 	return nil
 }
 
@@ -3772,8 +3785,13 @@ var betaHeaderPrefixToFeature = map[string]func(ProviderFeatureSupport) bool{
 	AnthropicThinkingBindingControlsBetaHeaderPrefix:     func(f ProviderFeatureSupport) bool { return f.ThinkingBinding },
 }
 
-// MergeBetaHeaders collects anthropic-beta values from provider ExtraHeaders and
-// per-request context headers, deduplicating them.
+// MergeBetaHeaders collects anthropic-beta values from provider ExtraHeaders, per-request
+// context headers and the client headers this provider's forward_headers list selected,
+// deduplicating them. A caller's own anthropic-beta in the context extra headers replaces a
+// forwarded one. Automatically injected tokens compose with either, except that a forwarded
+// token claims its known prefix: an automatic token with the same prefix (written into the shared
+// extra headers by an earlier attempt on a provider without the list) is dropped, so one version
+// of a beta goes on the wire whichever order the attempts ran in.
 func MergeBetaHeaders(ctx context.Context, providerExtraHeaders map[string]schemas.SecretVar) []string {
 	seen := make(map[string]bool)
 	var all []string
@@ -3791,6 +3809,11 @@ func MergeBetaHeaders(ctx context.Context, providerExtraHeaders map[string]schem
 		}
 	}
 
+	forwarded := forwardedBetaValues(ctx)
+	callerCount := -1
+	if len(forwarded) > 0 {
+		callerCount = callerBetaCount(ctx)
+	}
 	for _, key := range []schemas.BifrostContextKey{
 		schemas.BifrostContextKeyExtraHeaders,
 		schemas.BifrostContextKeyPassthroughHeaders,
@@ -3803,12 +3826,89 @@ func MergeBetaHeaders(ctx context.Context, providerExtraHeaders map[string]schem
 			if !strings.EqualFold(k, AnthropicBetaHeader) {
 				continue
 			}
-			for _, v := range vals {
+			for i, v := range vals {
+				if callerCount >= 0 && key == schemas.BifrostContextKeyExtraHeaders && k == AnthropicBetaHeader &&
+					i >= callerCount && betaHeaderPrefixExists(forwarded, v) {
+					continue
+				}
 				add(v)
 			}
 		}
 	}
+	for _, v := range forwarded {
+		add(v)
+	}
 	return all
+}
+
+// callerBetaCountKey holds how many leading values of the context extra headers' canonical
+// anthropic-beta entry the caller sent, recorded the first time AddMissingBetaHeadersToContext
+// appends automatic tokens after them. Provenance is positional, never by token text, so a caller
+// value equal to an automatic token stays the caller's. Recorded only when a client anthropic-beta
+// is a forward candidate, so a request without provider-level forwarding pays nothing. One int.
+//
+// It assumes the caller's values lead the canonical anthropic-beta entry and automatic tokens are
+// appended after them. A plugin that rewrites that entry between attempts decides which beta
+// version is sent. No header reaches another provider in any case.
+const callerBetaCountKey schemas.BifrostContextKey = "bf-anthropic-caller-beta-count"
+
+// recordCallerBetaCount stores n as the caller's anthropic-beta count unless one is stored
+// already (a fallback attempt appends after the first attempt's tokens, behind the same caller
+// values) or no client anthropic-beta can be forwarded. O(1); no lock when forwarding is off.
+func recordCallerBetaCount(ctx *schemas.BifrostContext, n int) {
+	if len(ctx.ForwardCandidates().Values(AnthropicBetaHeader)) == 0 {
+		return
+	}
+	if _, ok := ctx.Value(callerBetaCountKey).(int); ok {
+		return
+	}
+	ctx.SetValue(callerBetaCountKey, n)
+}
+
+// callerBetaCount returns the recorded caller anthropic-beta count, or -1 when no automatic token
+// was recorded (every value is the caller's).
+func callerBetaCount(ctx context.Context) int {
+	if n, ok := ctx.Value(callerBetaCountKey).(int); ok {
+		return n
+	}
+	return -1
+}
+
+// callerSetsBetaHeader reports whether the context extra headers carry an anthropic-beta value
+// the caller sent, as opposed to one AddMissingBetaHeadersToContext appended. Values under a
+// non-canonical spelling of the key, and the leading caller count under the canonical one, are
+// the caller's. O(V); no allocation.
+func callerSetsBetaHeader(ctx context.Context) bool {
+	extraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if len(extraHeaders) == 0 {
+		return false
+	}
+	callerCount := callerBetaCount(ctx)
+	for k, vals := range extraHeaders {
+		if !strings.EqualFold(k, AnthropicBetaHeader) {
+			continue
+		}
+		if k == AnthropicBetaHeader && callerCount >= 0 {
+			vals = vals[:min(callerCount, len(vals))]
+		}
+		for _, v := range vals {
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// forwardedBetaValues returns the client anthropic-beta values this provider's forward_headers
+// list selected, or nil when none is selected or the caller's extra headers set anthropic-beta,
+// which wins over a forwarded value. Pointer loads only when nothing is forwarded.
+func forwardedBetaValues(ctx context.Context) []string {
+	forwarded := schemas.ForwardedHeadersFromContext(ctx).Values(AnthropicBetaHeader)
+	if len(forwarded) == 0 || callerSetsBetaHeader(ctx) {
+		return nil
+	}
+	return forwarded
 }
 
 // clampToModelOutputCeiling lowers maxTokens to the target model's max_output_tokens: the datasheet row, else the static Claude table.

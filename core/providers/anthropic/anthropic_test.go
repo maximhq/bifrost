@@ -227,3 +227,46 @@ func TestAnthropicHTTPErrorPreservesUpstreamErrorCode(t *testing.T) {
 		}
 	}
 }
+
+// TestAnthropicForwardedBetaYieldsToCallerOverride pins anthropic-beta precedence on the wire: a
+// client anthropic-beta the provider's forward_headers list selected is sent, and a caller's own
+// x-bf-eh-anthropic-beta (context extra headers) replaces it instead of joining it.
+func TestAnthropicForwardedBetaYieldsToCallerOverride(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotBeta []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotBeta = append(gotBeta, r.Header.Get("anthropic-beta"))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer server.Close()
+	provider := anthropic.NewAnthropicProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"anthropic-beta"}, schemas.Anthropic)
+	require.NoError(t, err)
+	call := func(callerBeta string) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		c := schemas.NewForwardCandidates(1)
+		c.Add("anthropic-beta", "files-api-2025-04-14")
+		ctx.SetForwardCandidates(c)
+		ctx = ctx.ForDelivery()
+		ctx.SelectForwardedHeaders(matcher)
+		if callerBeta != "" {
+			ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"anthropic-beta": {callerBeta}})
+		}
+		text := "hi"
+		_, bifrostErr := provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("sk-ant-test")}, &schemas.BifrostChatRequest{
+			Provider: schemas.Anthropic, Model: "claude-sonnet-4-5",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}},
+		})
+		require.Nil(t, bifrostErr)
+	}
+	call("")
+	call("context-1m-2025-08-07")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"files-api-2025-04-14", "context-1m-2025-08-07"}, gotBeta)
+}
