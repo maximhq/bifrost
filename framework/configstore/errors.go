@@ -10,6 +10,14 @@ var ErrNotFound = errors.New("not found")
 
 // ErrLimitWindowNotFound is returned when a limit is saved with the ID of a window it does not hold.
 var ErrLimitWindowNotFound = errors.New("the limit has no window with this id")
+
+// ErrLimitPlaceTaken is returned when a limit is saved at a provider and model its owner already has another
+// limit at. It wraps ErrAlreadyExists.
+var ErrLimitPlaceTaken = fmt.Errorf("a limit for this provider and model %w", ErrAlreadyExists)
+
+// ErrLimitIDTaken is returned when a limit or a window is made under an ID that exists already, whoever has it. It
+// wraps ErrAlreadyExists.
+var ErrLimitIDTaken = fmt.Errorf("a limit or window with this id %w", ErrAlreadyExists)
 var ErrAlreadyExists = errors.New("already exists")
 
 // ErrFolderHasHiddenPrompts is returned when a folder delete would cascade to prompts the caller's

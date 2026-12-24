@@ -76,6 +76,22 @@ func (w *TableLimitWindow) CarriedPeriod(anchor time.Time) (opened, boundary tim
 	return opened, GetCalendarPeriodStart(w.ResetPeriod, *w.CalendarAlignedAt, w.ResetConfig.QuarterStart()), true
 }
 
+// CountsSince is when the usage a counter of w holds began to count, for a counter whose period began at start and
+// that was last cleared at cleared, zero for never. A rebuild from the request logs reads them from there. A counter
+// never cleared counts from the period's start, or from when w was made when that is later: a calendar period can
+// have begun long before w. One cleared before w was made holds usage w took over from another window, which counts
+// from that clear.
+func (w *TableLimitWindow) CountsSince(start, cleared time.Time) time.Time {
+	switch {
+	case cleared.IsZero() && start.Before(w.CreatedAt):
+		return w.CreatedAt
+	case !cleared.IsZero() && (cleared.Before(w.CreatedAt) || start.Before(cleared)):
+		return cleared
+	default:
+		return start
+	}
+}
+
 // BeforeSave refuses a window the gateway could not enforce, on every GORM create and save of the
 // row: the rules are those validateLimitWindow lists.
 func (w *TableLimitWindow) BeforeSave(tx *gorm.DB) error {
@@ -85,9 +101,9 @@ func (w *TableLimitWindow) BeforeSave(tx *gorm.DB) error {
 // TableLimitCounter is one counter of a limit's window: the cost, tokens and requests charged to
 // one consumer (a type and an ID; both empty for the limit's owner) in the window's current
 // period. WindowStart is when that period began. UsageResetAt is when the counter was last cleared,
-// by its period's reset or a Reset Usage; nil is not known, which counts as cleared before any Reset
-// Usage of the window. PeriodsFrom is when a consumer that counted before it had this limit began to:
-// its rolling periods are counted from there, so each ends when it would have, and nil counts them from
+// by its period's reset or a Reset Usage, or began to count when another window counted its usage first
+// (CountsSince); nil is not known, which counts as cleared before any Reset Usage of the window.
+// PeriodsFrom is when a consumer that counted before it had this limit began to: its rolling periods are counted from there, so each ends when it would have, and nil counts them from
 // the window's creation. It is written with the row and never changed. V2BudgetID and V2RateLimitID name
 // the v2 budget and rate limit a consumer's counter was made from, which request logs written before the
 // upgrade name; an owner's counter leaves them empty.

@@ -3897,8 +3897,9 @@ func savedCounter(row *configstoreTables.TableLimitCounter) *CounterState {
 }
 
 // LoadLimitCounters reads the saved counters of one consumer on the given windows and keeps those
-// memory holds none for, marked with when they were read (CounterState.LoadedAt). It is for a consumer that begins
-// with usage it was given: a caller loads it before it publishes the consumer, so no request is counted from zero first.
+// memory holds none for, marked with when they were read (CounterState.LoadedAt); an empty type and ID name the
+// limits' owner. It is for a consumer, or an owner's new window, that begins with usage it was given: a caller loads
+// it before it publishes the consumer or the window, so no request is counted from zero first.
 func (gs *LocalGovernanceStore) LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error {
 	if gs.configStore == nil || len(windowIDs) == 0 {
 		return nil
