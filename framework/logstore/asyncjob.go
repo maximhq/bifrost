@@ -149,17 +149,22 @@ func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultT
 
 	var contextValues map[any]any
 	var g schemas.Grant
+	var forwardCandidates *schemas.ForwardCandidates
 	if bifrostCtx != nil {
 		contextValues = bifrostCtx.GetUserValues()
 		g = bifrostCtx.Grant()
+		forwardCandidates = bifrostCtx.ForwardCandidates()
 	}
-	go e.executeJob(job, operation, contextValues, g)
+	go e.executeJob(job, operation, contextValues, g, forwardCandidates)
 
 	return job, nil
 }
 
 // executeJob runs the operation in the background and updates the job record.
-func (e *AsyncJobExecutor) executeJob(job *AsyncJob, operation AsyncOperation, contextValues map[any]any, g schemas.Grant) {
+// forwardCandidates are the client headers captured for provider-level forwarding at submit; the
+// provider that serves the job selects from them as it would for the original request. A
+// selection is never carried, since the job may be served by another provider.
+func (e *AsyncJobExecutor) executeJob(job *AsyncJob, operation AsyncOperation, contextValues map[any]any, g schemas.Grant, forwardCandidates *schemas.ForwardCandidates) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
 	// Restore original request context values (virtual key, tracing headers, etc.)
@@ -174,6 +179,9 @@ func (e *AsyncJobExecutor) executeJob(job *AsyncJob, operation AsyncOperation, c
 	// an identity on and refuses it outright.
 	if g != nil {
 		ctx.SetGrant(g)
+	}
+	if forwardCandidates != nil {
+		ctx.SetForwardCandidates(forwardCandidates)
 	}
 
 	// Clear trace context inherited from the original HTTP request.

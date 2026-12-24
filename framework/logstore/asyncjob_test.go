@@ -153,6 +153,40 @@ func TestSubmitJob_PropagatesGrant(t *testing.T) {
 	assert.Equal(t, "sk-bf-test", gotGrant.Identity().Credential().Value)
 }
 
+// TestSubmitJob_CarriesForwardCandidatesNotSelection pins that the background context gets the
+// submit call's captured forward candidates, so the provider that serves the job selects from
+// them, and never the submit call's selection.
+func TestSubmitJob_CarriesForwardCandidatesNotSelection(t *testing.T) {
+	executor := newTestAsyncExecutor(t)
+
+	submitCtx := schemas.NewBifrostContext(context.Background(), time.Now().Add(1*time.Minute))
+	candidates := schemas.NewForwardCandidates(1)
+	candidates.Add("x-team-id", "t1")
+	submitCtx.SetForwardCandidates(candidates)
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.OpenAI)
+	require.NoError(t, err)
+	submitCtx.SelectForwardedHeaders(matcher)
+	require.Equal(t, 1, submitCtx.ForwardedHeaders().Len())
+
+	var gotCandidates *schemas.ForwardCandidates
+	var gotSelected *schemas.ForwardedHeaders
+	var done atomic.Bool
+	operation := func(bgCtx *schemas.BifrostContext) (interface{}, *schemas.BifrostError) {
+		gotCandidates = bgCtx.ForwardCandidates()
+		gotSelected = bgCtx.ForwardedHeaders()
+		done.Store(true)
+		return map[string]string{"status": "ok"}, nil
+	}
+
+	job, err := executor.SubmitJob(submitCtx, 3600, operation, schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	waitForJobCompletion(t, &done)
+
+	assert.Same(t, candidates, gotCandidates)
+	assert.Nil(t, gotSelected, "a selection must never be carried into the job")
+}
+
 func TestSubmitJob_StoresRequestID(t *testing.T) {
 	// File-backed store: the test polls the job row across goroutines, and a
 	// :memory: DSN gives each pooled connection its own database.

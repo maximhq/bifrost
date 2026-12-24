@@ -79,6 +79,7 @@ type NetworkConfig struct {
 	HTTP2PingIntervalInSeconds     int                  `json:"http2_ping_interval_in_seconds,omitempty"` // Seconds of stream idle before an HTTP/2 keepalive PING (0 = disabled; only when enforce_http2)
 	BetaHeaderOverrides            map[string]bool      `json:"beta_header_overrides,omitempty"`          // Override default beta header support per provider (keys are prefixes like "redact-thinking-")
 	AllowPrivateNetwork            bool                 `json:"allow_private_network,omitempty"`          // Allow connections to RFC 1918 private IPs (for k8s pods, LAN deployments). Link-local (169.254.x.x) is always blocked.
+	ForwardHeaders                 []string             `json:"forward_headers,omitempty"`                // Client request header names (trailing * allowed) forwarded only to this provider
 }
 
 // UnmarshalJSON customizes JSON unmarshaling for NetworkConfig.
@@ -670,6 +671,8 @@ type ProviderConfig struct {
 	InjectedTools           []InjectedTool          `json:"injected_tools,omitempty"`
 	Passthrough             *PassthroughPolicy      `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward; nil forwards every route
 	OnClientDisconnect      *ClientDisconnectPolicy `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects; nil cancels
+
+	forwardHeaderMatcher *ForwardHeaderMatcher // compiled NetworkConfig.ForwardHeaders; see WithCompiledForwardHeaders
 }
 
 // PromptCacheConfig opts a provider into synthesizing prompt-cache breakpoints for
@@ -794,6 +797,11 @@ func (config *ProviderConfig) CheckAndSetDefaults() {
 		headersCopy := make(map[string]SecretVar, len(config.NetworkConfig.ExtraHeaders))
 		maps.Copy(headersCopy, config.NetworkConfig.ExtraHeaders)
 		config.NetworkConfig.ExtraHeaders = headersCopy
+	}
+
+	// Create a defensive copy of ForwardHeaders to prevent data races
+	if config.NetworkConfig.ForwardHeaders != nil {
+		config.NetworkConfig.ForwardHeaders = slices.Clone(config.NetworkConfig.ForwardHeaders)
 	}
 
 	// Create a defensive copy of BetaHeaderOverrides to prevent data races
