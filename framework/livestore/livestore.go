@@ -167,8 +167,8 @@ func (e *MissingError) Error() string {
 //
 // A load that reads records again through a link (the held children a parent it read no longer
 // lists, the SetNull children of a record it found gone, the records a References link finds under
-// a record it read back under another row ID, the records it read that name a parent it found gone
-// or created again) reads each such batch as a load of its own: BeforeLoad runs with the batch as
+// a record it read back under another row ID or did not hold, the records it read that name a parent
+// it found gone or created again) reads each such batch as a load of its own: BeforeLoad runs with the batch as
 // its scope right before the batch's query, from the context the load's caller gave and under the
 // record locks of the load that follows the link, and AfterLoad with the batch's records once that
 // load publishes, after the load's own AfterLoad, or AfterLoadFailed when the batch's read fails. A
@@ -624,7 +624,8 @@ func (s *Store) Links() []Link {
 }
 
 // LoadAll fixes the registry and fills every collection from db. The kinds' rows are read
-// concurrently, since no loader reads another collection; the records are then published page by
+// concurrently, since no loader reads another collection, those of the kinds that declare RowID before
+// the others (readAllKinds); the records are then published page by
 // page in dependency order, IDs shared as each page is published, exactly as a kind-by-kind load
 // publishes them. Subscribers registered before it receive each kind once, every record as
 // created. Registration fails after it with ErrLoaded, and so does a second LoadAll or
@@ -681,35 +682,48 @@ func (s *Store) LoadAll(ctx context.Context, db *gorm.DB) error {
 }
 
 // readAllKinds reads every kind's pages, loadParallelism kinds at a time, and returns them in the
-// order of s.order. The first read that fails cancels the others.
+// order of s.order. The kinds that declare their rows' IDs (RowID) are read before the others start:
+// a record that names one is then never older than it, so when a row is deleted and created again while
+// the store loads, either memory holds the old row, which a later refresh finds replaced, or the
+// records naming it were read after its delete. The first read that fails cancels the others.
 func (s *Store) readAllKinds(ctx context.Context, db *gorm.DB) ([][][]any, error) {
 	read := make([][][]any, len(s.order))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(loadParallelism)
-	for i, kind := range s.order {
-		h := s.kinds[kind]
-		g.Go(func() error {
-			var pages [][]any
-			after := ""
-			for {
-				recs, next, err := h.readPage(gctx, db, after, pageSize)
-				if err != nil {
-					return fmt.Errorf("livestore: load %s: %w", kind, err)
-				}
-				pages = append(pages, recs)
-				if next == "" || len(recs) == 0 {
-					break
-				}
-				after = next
+	for _, withRowIDs := range []bool{true, false} {
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(loadParallelism)
+		for i, kind := range s.order {
+			h := s.kinds[kind]
+			if h.declaresRowID() != withRowIDs {
+				continue
 			}
-			read[i] = pages
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, err
+			g.Go(func() error {
+				pages, err := readPages(gctx, db, kind, h)
+				read[i] = pages
+				return err
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
 	}
 	return read, nil
+}
+
+// readPages reads every page of kind, whose collection is h.
+func readPages(ctx context.Context, db *gorm.DB, kind Kind, h kindHandle) ([][]any, error) {
+	var pages [][]any
+	after := ""
+	for {
+		recs, next, err := h.readPage(ctx, db, after, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("livestore: load %s: %w", kind, err)
+		}
+		pages = append(pages, recs)
+		if next == "" || len(recs) == 0 {
+			return pages, nil
+		}
+		after = next
+	}
 }
 
 // LoadRecords is LoadAll for a store with no database: the records come from the caller, built
@@ -1570,15 +1584,22 @@ func (s *Store) expandChildren(ctx context.Context, p *plan) error {
 		// A record read under the ID of a held record with another row ID was created again. A
 		// record naming it by ID alone cannot tell the old row from the new one, and may already
 		// name the new one, so the records its References links find are read again, as their
-		// rows hold them now. Its ChildOf children are re-read below with the new record.
+		// rows hold them now. One memory does not hold may be that as well: memory never read the
+		// old row, or dropped it and failed to read the records naming it. Its ChildOf children are
+		// re-read below with the new record.
 		h := s.kinds[kind]
 		var recreated []string
 		for _, id := range present {
-			held, ok := h.heldRecord(id)
-			if !ok {
+			now := h.rowIDOf(p.upserts[kind][id])
+			if now == "" {
 				continue
 			}
-			if was, now := h.rowIDOf(held), h.rowIDOf(p.upserts[kind][id]); was != "" && now != "" && was != now {
+			held, ok := h.heldRecord(id)
+			if !ok {
+				recreated = append(recreated, id)
+				continue
+			}
+			if was := h.rowIDOf(held); was != "" && was != now {
 				recreated = append(recreated, id)
 			}
 		}
@@ -2132,6 +2153,7 @@ type kindHandle interface {
 	sharePage(recs []any)
 	loadByID(ctx context.Context, db *gorm.DB, ids []string) (map[string]any, error)
 	idOf(v any) string
+	declaresRowID() bool
 	rowIDOf(v any) string
 	heldRecord(id string) (any, bool)
 	heldID(id string) (string, bool)
