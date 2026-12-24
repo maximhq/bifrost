@@ -19,8 +19,8 @@ import {
 	Flag,
 	FolderGit,
 	Gavel,
-	GitCompareArrows,
 	Globe,
+	HeartPulse,
 	Hexagon,
 	History,
 	House,
@@ -30,6 +30,7 @@ import {
 	LayoutGrid,
 	Logs,
 	Megaphone,
+	MemoryStick,
 	Network,
 	Palette,
 	Plug,
@@ -61,7 +62,7 @@ import {
 	Webhook,
 } from "lucide-react";
 
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
@@ -149,7 +150,6 @@ export function useNavItems(): NavItem[] {
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
-	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
 	const hasRoutersAccess = useRbac(RbacResource.Routers, RbacOperation.View);
 	const hasGuardrailsProvidersAccess = useRbac(RbacResource.GuardrailsProviders, RbacOperation.View);
 	const hasGuardrailsConfigAccess = useRbac(RbacResource.GuardrailsConfig, RbacOperation.View);
@@ -295,21 +295,6 @@ export function useNavItems(): NavItem[] {
 						hasAccess: hasGovernanceLegacyAccess,
 					},
 					{
-						id: "models.routing-rules",
-						title: t("nav.routingRules"),
-						url: "/workspace/routing-rules",
-						icon: Network,
-						hasAccess: hasRoutingRulesAccess,
-					},
-					{
-						id: "models.complexity-router",
-						title: t("nav.complexityRouter"),
-						url: "/workspace/complexity-router",
-						icon: GitCompareArrows,
-						// The Complexity Router APIs are gated on Governance.
-						hasAccess: hasGovernanceLegacyAccess,
-					},
-					{
 						id: "models.routers",
 						title: t("nav.routers"),
 						url: "/workspace/model-routers",
@@ -410,7 +395,6 @@ export function useNavItems(): NavItem[] {
 				icon: Bot,
 				description: t("navDesc.agents"),
 				hasAccess: hasAgentGatewayAccess,
-				new: true,
 				subItems: [
 					{
 						id: "agents.catalog",
@@ -704,11 +688,12 @@ export function useNavItems(): NavItem[] {
 			},
 			{
 				id: "cluster",
-				title: t("nav.cluster"),
+				title: t("nav.systemHealth"),
 				url: "/workspace/cluster",
 				enterpriseOnly: true,
-				icon: Network,
-				description: t("navDesc.cluster"),
+				new: true,
+				icon: HeartPulse,
+				description: t("navDesc.systemHealth"),
 				hasAccess: hasClusterConfigAccess,
 				subItems: [
 					{
@@ -725,6 +710,14 @@ export function useNavItems(): NavItem[] {
 						url: "/workspace/cluster/storage",
 						icon: Database,
 						description: t("navDesc.clusterStorage"),
+						hasAccess: hasClusterConfigAccess,
+					},
+					{
+						id: "cluster.memory",
+						title: t("nav.inMemoryData"),
+						url: "/workspace/cluster/memory",
+						icon: MemoryStick,
+						description: t("navDesc.inMemoryData"),
 						hasAccess: hasClusterConfigAccess,
 					},
 					{
@@ -952,7 +945,6 @@ export function useNavItems(): NavItem[] {
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,
 			hasAnyGovernanceAccess,
-			hasRoutingRulesAccess,
 			hasRoutersAccess,
 			hasGuardrailsProvidersAccess,
 			hasGuardrailsConfigAccess,

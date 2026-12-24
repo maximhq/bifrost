@@ -31,6 +31,7 @@ export interface ModelResponse {
 }
 
 export interface ListModelsResponse {
+	classifier_score_supported?: boolean;
 	models: ModelResponse[];
 	total: number;
 }
@@ -193,6 +194,8 @@ export interface GetModelsRequest {
 	includeAliases?: boolean;
 	/** Lists only models that serve decisions natively. */
 	decisions?: boolean;
+	classifierText?: boolean;
+	classifierScore?: boolean;
 }
 
 export interface GetBaseModelsRequest {
@@ -410,7 +413,7 @@ export const providersApi = baseApi.injectEndpoints({
 							const index = draft.findIndex((k) => k.key_id === keyId);
 							if (index !== -1) {
 								// `enabled` has to ride along: callers filter providers on it
-								// (the complexity router only offers providers with a serving
+								// (a router's classifier only offers providers with a serving
 								// key), so dropping it leaves a toggled key looking unchanged
 								// here until the next full refetch.
 								draft[index] = {
@@ -500,7 +503,7 @@ export const providersApi = baseApi.injectEndpoints({
 			// The provider's own key rows come back in the response and are
 			// patched in below. "DBKeys" covers getAllKeys, whose DBKey.models is
 			// the same per-key model list a refresh rewrites; without it the
-			// routing-rule, pricing-override and virtual-key pickers keep showing
+			// model router, pricing-override and virtual-key pickers keep showing
 			// the pre-refresh models, since a query only refetches on a tag it
 			// provides itself.
 			invalidatesTags: ["Models", "DBKeys"],
@@ -547,7 +550,7 @@ export const providersApi = baseApi.injectEndpoints({
 
 		// Get models with optional filtering
 		getModels: builder.query<ListModelsResponse, GetModelsRequest>({
-			query: ({ query, provider, keys, vks, limit, offset, unfiltered, includeAliases, decisions }) => {
+			query: ({ query, provider, keys, vks, limit, offset, unfiltered, includeAliases, decisions, classifierText, classifierScore }) => {
 				const params = new URLSearchParams();
 				if (query) params.append("query", query);
 				if (provider) params.append("provider", provider);
@@ -557,6 +560,8 @@ export const providersApi = baseApi.injectEndpoints({
 				if (offset !== undefined) params.append("offset", offset.toString());
 				if (unfiltered !== undefined) params.append("unfiltered", unfiltered.toString());
 				if (includeAliases) params.append("include_aliases", "true");
+				if (classifierScore) params.append("classifier_score", "true");
+				if (classifierText) params.append("classifier_text", "true");
 				if (decisions) params.append("decisions", "true");
 				return `/models?${params.toString()}`;
 			},

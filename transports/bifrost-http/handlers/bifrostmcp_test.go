@@ -761,7 +761,11 @@ func newBifrostMCPTestEndpoint(t *testing.T, root fasthttp.RequestHandler) *Bifr
 	if _, err := m.Server(context.Background()); err != nil {
 		t.Fatalf("loading spec: %v", err)
 	}
-	return NewBifrostMCPHandler(m)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
 
 // postBifrostMCP sends one JSON-RPC message to /v1/mcp and returns the
@@ -929,7 +933,10 @@ func TestBifrostMCPEndpoint_Routes(t *testing.T) {
 
 func TestBifrostMCPEndpoint_UnavailableUntilLoaded(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := NewBifrostMCPHandler(NewBifrostMCP(BifrostMCPOptions{}))
+	h, err := NewBifrostMCPHandler(NewBifrostMCP(BifrostMCPOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	status, resp := postBifrostMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
 	if status != fasthttp.StatusServiceUnavailable {
 		t.Errorf("status %d, %v; want 503", status, resp)
@@ -1007,7 +1014,11 @@ func TestBifrostMCPRequiresBifrostURL(t *testing.T) {
 		t.Errorf("the spec was fetched with no base URL to serve it: %v", fetched)
 	}
 	r := router.New()
-	NewBifrostMCPHandler(m).RegisterRoutes(r)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.RegisterRoutes(r)
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)
 	req.SetRequestURI("/v1/mcp")
@@ -1041,7 +1052,11 @@ func TestBifrostMCPEndpoint_BifrostURLSetsHostAndScheme(t *testing.T) {
 	if _, err := m.Server(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	status, resp := postBifrostMCP(t, NewBifrostMCPHandler(m), callBifrostMCPTool("getVersion"), func(ctx *fasthttp.RequestCtx) {
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, resp := postBifrostMCP(t, h, callBifrostMCPTool("getVersion"), func(ctx *fasthttp.RequestCtx) {
 		ctx.Request.Header.Set("Authorization", "Bearer bfst-test")
 		ctx.Request.Header.SetHost("spoofed.example")
 		ctx.Request.Header.Set("X-Forwarded-Proto", "http")
@@ -1084,6 +1099,24 @@ func TestBifrostMCPExecutor_UsesConfiguredReadBufferSize(t *testing.T) {
 	}
 	if seenAuth != auth {
 		t.Errorf("/api saw an Authorization of %d bytes, want %d", len(seenAuth), len(auth))
+	}
+}
+
+// The in-process server sends no Server header, like the gateway's own server.
+func TestBifrostMCPExecutor_SendsNoServerHeader(t *testing.T) {
+	SetLogger(&mockLogger{})
+	exec := NewBifrostMCPExecutor(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("ok") }, 4<<20, 64<<10)
+	t.Cleanup(func() { _ = exec.Close() })
+	resp, err := exec.Client.Get(testBifrostMCPBaseURL + "/api/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	if server, ok := resp.Header["Server"]; ok {
+		t.Errorf("Server header %q, want none", server)
 	}
 }
 
@@ -1262,7 +1295,10 @@ func BenchmarkBifrostMCPToolCall(b *testing.B) {
 	if _, err := m.Server(context.Background()); err != nil {
 		b.Fatal(err)
 	}
-	h := NewBifrostMCPHandler(m)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		b.Fatal(err)
+	}
 	body := []byte(callBifrostMCPTool("getVersion"))
 	b.ReportAllocs()
 	for b.Loop() {
@@ -1490,7 +1526,10 @@ func TestBifrostMCPToolsListAsksToolAccess(t *testing.T) {
 	if _, err := m.Server(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	h := NewBifrostMCPHandler(m)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
 	viewer := func(ctx *fasthttp.RequestCtx) { ctx.SetUserValue("test-role", "viewer") }
 
 	names := toolsListNames(t, h, viewer)
@@ -1507,17 +1546,23 @@ func TestBifrostMCPToolsListAsksToolAccess(t *testing.T) {
 		t.Errorf("the caller was resolved %d times for one tools/list, want once", resolved)
 	}
 
-	// mcp-go decodes "method" with encoding/json, which matches keys
-	// case-insensitively and keeps the last duplicate, so these all dispatch as a
-	// tools/list. Each must be filtered like the canonical spelling.
+	// mcp-go refuses a "method" key in another case or sent twice, so no spelling
+	// of tools/list is dispatched around the filter.
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"Method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":1,"METHOD":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"ping","Method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"ping"}`,
 	} {
-		listed := toolsListNamesFor(t, h, body, viewer)
-		if !listed["listProviders"] || listed["getVersion"] || listed["createVirtualKey"] {
-			t.Errorf("%s: want the filtered list, got listProviders=%v getVersion=%v createVirtualKey=%v", body, listed["listProviders"], listed["getVersion"], listed["createVirtualKey"])
+		status, resp := postBifrostMCP(t, h, body, viewer)
+		rpcErr, _ := resp["error"].(map[string]any)
+		if code, _ := rpcErr["code"].(float64); status != fasthttp.StatusOK || code != -32600 {
+			t.Errorf("%s: want an invalid request (-32600), got status %d %v", body, status, resp)
+		}
+		if _, listed := resp["result"]; listed {
+			t.Errorf("%s: a refused request must list nothing, got %v", body, resp["result"])
 		}
 	}
 

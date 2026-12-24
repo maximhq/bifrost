@@ -70,6 +70,175 @@ ensure_app_dir() {
 # Prepare the app directory before starting the application
 ensure_app_dir
 
+# Materialize config.json from the environment when the platform cannot mount
+# a file (Railway, Render, one-click templates). BIFROST_CONFIG_JSON holds the
+# raw document; BIFROST_CONFIG_B64 holds the same document base64-encoded for
+# platforms whose variable editors mangle quotes or newlines. JSON wins when
+# both are set. An existing config.json is never overwritten, so a persisted
+# APP_DIR keeps whatever the dashboard has written since first boot.
+write_config_from_env() {
+    CONFIG_FILE="$APP_DIR/config.json"
+    if [ -f "$CONFIG_FILE" ]; then
+        return 0
+    fi
+    if [ -d "$CONFIG_FILE" ] || { [ -L "$CONFIG_FILE" ] && [ -d "$(readlink -f "$CONFIG_FILE" 2>/dev/null)" ]; }; then
+        echo "Error: $CONFIG_FILE is a directory; cannot write configuration there"
+        return 1
+    fi
+    if [ -z "$BIFROST_CONFIG_JSON" ] && [ -z "$BIFROST_CONFIG_B64" ]; then
+        return 0
+    fi
+
+    # Stage the document in a temp file created with mode 0600 (it may carry
+    # literal secrets even though env. references are recommended), then move
+    # it into place. A failed decode or a partial write therefore never leaves
+    # a config.json behind for the next boot to keep.
+    CONFIG_TMP=$(mktemp "$CONFIG_FILE.tmp.XXXXXX")
+    if [ -n "$BIFROST_CONFIG_JSON" ]; then
+        CONFIG_SOURCE=BIFROST_CONFIG_JSON
+        (umask 077 && printf '%s\n' "$BIFROST_CONFIG_JSON" > "$CONFIG_TMP") || {
+            rm -f "$CONFIG_TMP"
+            echo "Error: Could not write $CONFIG_FILE from BIFROST_CONFIG_JSON"
+            exit 1
+        }
+    else
+        CONFIG_SOURCE=BIFROST_CONFIG_B64
+        (umask 077 && printf '%s' "$BIFROST_CONFIG_B64" | base64 -d > "$CONFIG_TMP") || {
+            rm -f "$CONFIG_TMP"
+            echo "Error: Could not decode BIFROST_CONFIG_B64 into $CONFIG_FILE"
+            exit 1
+        }
+    fi
+    mv -f "$CONFIG_TMP" "$CONFIG_FILE" || {
+        rm -f "$CONFIG_TMP"
+        echo "Error: Could not move the decoded configuration into $CONFIG_FILE"
+        exit 1
+    }
+    echo "Wrote $CONFIG_FILE from $CONFIG_SOURCE"
+}
+
+write_config_from_env
+
+# Hosted platforms (Fly.io, Heroku, Railway, Render) attach a database as one
+# DATABASE_URL. The reference config.json reads PG_HOST, PG_PORT, PG_USER,
+# PG_PASSWORD, PG_DATABASE and PG_SSL_MODE, so derive whichever of those is not
+# already set from the URL. Explicit PG_* values always win.
+# Percent-decode one URL component. Pure POSIX sh: dash and busybox printf do
+# not understand \x escapes in %b, so each %HH is turned into an octal escape.
+url_decode() {
+    _in="$1"
+    _out=""
+    while [ -n "$_in" ]; do
+        case "$_in" in
+            %[0-9A-Fa-f][0-9A-Fa-f]*)
+                _hex="${_in#%}"
+                _hex="${_hex%"${_hex#??}"}"
+                # shellcheck disable=SC2059 # the octal escape is the format on purpose
+                # Append a sentinel so command substitution does not strip a decoded newline.
+                _char=$(printf "\\$(printf '%03o' "0x$_hex")" ; printf x)
+                _out="$_out${_char%x}"
+                _in="${_in#???}"
+                ;;
+            *)
+                _out="$_out${_in%"${_in#?}"}"
+                _in="${_in#?}"
+                ;;
+        esac
+    done
+    printf '%s' "$_out"
+}
+
+derive_pg_env_from_database_url() {
+    [ -n "$DATABASE_URL" ] || return 0
+    case "$DATABASE_URL" in
+        postgres://*|postgresql://*) ;;
+        *) return 0 ;;
+    esac
+
+    rest="${DATABASE_URL#*://}"
+    # Fragment and query first, then cut the authority at the first "/": an
+    # "@" or ":" in the path must never be read as credentials or a port.
+    rest="${rest%%#*}"
+    query=""
+    case "$rest" in
+        *\?*) query="${rest#*\?}"; rest="${rest%%\?*}" ;;
+    esac
+
+    authority="${rest%%/*}"
+    dbname=""
+    case "$rest" in
+        */*) dbname="${rest#*/}" ;;
+    esac
+
+    userinfo=""
+    hostport="$authority"
+    case "$authority" in
+        *@*) userinfo="${authority%@*}"; hostport="${authority##*@}" ;;
+    esac
+
+    user="$userinfo"
+    pass=""
+    case "$userinfo" in
+        *:*) user="${userinfo%%:*}"; pass="${userinfo#*:}" ;;
+    esac
+
+    # Bracketed IPv6 literals carry colons of their own; strip the brackets
+    # and only read a port that follows the closing bracket.
+    host="$hostport"
+    port="5432"
+    case "$hostport" in
+        \[*\]:*) host="${hostport%%\]:*}"; host="${host#\[}"; port="${hostport##*\]:}" ;;
+        \[*\])   host="${hostport#\[}"; host="${host%\]}" ;;
+        *:*)     host="${hostport%%:*}"; port="${hostport##*:}" ;;
+    esac
+    # "host:" and "?sslmode=" are valid URL forms with an empty value; they
+    # take the same defaults as a missing one.
+    [ -n "$port" ] || port="5432"
+
+    sslmode="prefer"
+    # Prepend "&" so "&sslmode=" matches a key boundary, not text embedded in a
+    # parameter value (e.g. application_name=sslmode=disable).  "##" (greedy)
+    # strips up to the LAST occurrence, consistent with duplicate-key semantics.
+    _qwithamp="&${query}"
+    case "$_qwithamp" in
+        *\&sslmode=*)
+            _raw="${_qwithamp##*&sslmode=}"; _raw="${_raw%%&*}"
+            # _raw is "" when sslmode has an empty value; fall through to the
+            # default-restore below ("prefer").
+            if [ -n "$_raw" ]; then
+                _tmp=$(url_decode "$_raw"; printf x); sslmode="${_tmp%x}"
+            fi
+            ;;
+    esac
+    [ -n "$sslmode" ] || sslmode="prefer"
+
+    [ -n "$PG_HOST" ]     || export PG_HOST="$host"
+    [ -n "$PG_PORT" ]     || export PG_PORT="$port"
+    if [ -z "$PG_USER" ]; then
+        _tmp=$(url_decode "$user"; printf x); PG_USER="${_tmp%x}"
+        export PG_USER
+    fi
+    if [ -z "$PG_PASSWORD" ]; then
+        _tmp=$(url_decode "$pass"; printf x); PG_PASSWORD="${_tmp%x}"
+        export PG_PASSWORD
+    fi
+    if [ -z "$PG_DATABASE" ]; then
+        _tmp=$(url_decode "$dbname"; printf x); PG_DATABASE="${_tmp%x}"
+        export PG_DATABASE
+    fi
+    [ -n "$PG_SSL_MODE" ] || export PG_SSL_MODE="$sslmode"
+    echo "Derived PG_* connection settings from DATABASE_URL (host=$PG_HOST db=$PG_DATABASE sslmode=$PG_SSL_MODE)"
+}
+
+derive_pg_env_from_database_url
+
+# Platforms that pick the listening port (Heroku, Render, Cloud Run, Koyeb,
+# DigitalOcean App Platform) announce it as PORT. When PORT is set it wins over
+# APP_PORT, so the image needs no per-platform port configuration.
+if [ -n "$PORT" ]; then
+    export APP_PORT="$PORT"
+fi
+
 # Parse command line arguments and set environment variables
 parse_args() {
     while [ $# -gt 0 ]; do
@@ -105,6 +274,12 @@ parse_args() {
 if [ $# -gt 1 ]; then
     parse_args "$@"
 fi
+
+# Record the port the server will listen on (after PORT and --port) so the
+# image HEALTHCHECK, which runs in a separate process without the arguments,
+# probes the right one. Best effort: a read-only filesystem must not stop the start.
+BIFROST_PORT_FILE="${BIFROST_PORT_FILE:-/tmp/bifrost.port}"
+printf '%s' "$APP_PORT" > "$BIFROST_PORT_FILE" 2>/dev/null || true
 
 # Build the command with environment variables and standard arguments
 exec /app/main -app-dir "$APP_DIR" -port "$APP_PORT" -host "$APP_HOST" -log-level "$LOG_LEVEL" -log-style "$LOG_STYLE"

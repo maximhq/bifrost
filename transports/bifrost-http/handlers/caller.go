@@ -16,9 +16,9 @@ type CallerHandler struct {
 }
 
 // NewCallerHandler returns the handler. resolve is the deployment's row-level
-// access control, nil when it has none.
-func NewCallerHandler(resolve warp.CallerRestrictionResolver) *CallerHandler {
-	return &CallerHandler{resolve: resolve}
+// access control, nil when it has none. Nothing is required, so the error is always nil.
+func NewCallerHandler(resolve warp.CallerRestrictionResolver) (*CallerHandler, error) {
+	return &CallerHandler{resolve: resolve}, nil
 }
 
 // CallerResponse describes the caller of a request.

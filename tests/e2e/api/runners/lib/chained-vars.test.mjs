@@ -320,6 +320,31 @@ test("an existing pre-request script is kept, with the guard ahead of it", () =>
   assert.strictEqual(r2.event.filter((e) => e.listen === "prerequest").length, 1);
 });
 
+test("a consumer gated on a fixture variable is only failed by the guard when the gate is open", () => {
+  const c = chain();
+  const r2 = c.item[0].item[1];
+  r2.event.unshift({
+    listen: "prerequest",
+    script: { type: "text/javascript", exec: ["if (pm.variables.get('demoFixture') !== '1') {", "  pm.execution.skipRequest();", "}"] },
+  });
+  injectChainedVarGuards(c);
+  const guard = r2.event.find((e) => e.listen === "prerequest").script.exec.join("\n");
+  const run = (fixture) => {
+    const tests = [];
+    const pm = {
+      variables: { get: (k) => (k === "demoFixture" ? fixture : undefined) },
+      collectionVariables: { get: () => undefined },
+      test: (name) => tests.push(name),
+      expect: () => ({ to: { eql: () => {} } }),
+      execution: { skipRequest: () => {} },
+    };
+    new Function("pm", guard)(pm);
+    return tests.filter((t) => /prerequisite request did not set/.test(t)).length;
+  };
+  assert.strictEqual(run(undefined), 0);
+  assert.strictEqual(run("1"), 1);
+});
+
 // ----- script-only dependencies (the cache-parity rounds) ------------------------------------
 
 // Mirrors the generated cache rows. Round 1 writes a cache and records its counters with

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Ptr creates a pointer to any value.
@@ -1051,14 +1052,7 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 	}
 
 	if original.MCP != nil {
-		copyTool.MCP = &MCPToolMetadata{
-			Title:         original.MCP.Title,
-			Icons:         slices.Clone(original.MCP.Icons),
-			OutputSchema:  slices.Clone(original.MCP.OutputSchema),
-			Meta:          slices.Clone(original.MCP.Meta),
-			UIResourceURI: original.MCP.UIResourceURI,
-			Visibility:    slices.Clone(original.MCP.Visibility),
-		}
+		copyTool.MCP = original.MCP.Clone()
 	}
 
 	// Deep copy Custom if present
@@ -1255,7 +1249,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -1523,6 +1517,10 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		if original.ResponsesToolMessage.Namespace != nil {
 			copyNamespace := *original.ResponsesToolMessage.Namespace
 			copy.ResponsesToolMessage.Namespace = &copyNamespace
+		}
+
+		if original.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			copy.ResponsesToolMessage.EncryptedFunctionArgs = new(slices.Clone(*original.ResponsesToolMessage.EncryptedFunctionArgs))
 		}
 
 		if original.ResponsesToolMessage.Execution != nil {
@@ -2157,6 +2155,20 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		copy.MediaResolution = copyMediaResolution
 	}
 
+	if vm := original.VideoMetadata; vm != nil {
+		copyVideoMetadata := &VideoMetadata{}
+		if vm.FPS != nil {
+			copyVideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			copyVideoMetadata.StartOffset = new(*vm.StartOffset)
+		}
+		if vm.EndOffset != nil {
+			copyVideoMetadata.EndOffset = new(*vm.EndOffset)
+		}
+		copy.VideoMetadata = copyVideoMetadata
+	}
+
 	// The guard marker is replayed to Bedrock verbatim; copy the qualifiers slice so the
 	// two blocks never share backing storage.
 	if original.GuardContent != nil {
@@ -2212,6 +2224,23 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 			Data:   original.Audio.Data,
 		}
 		copy.Audio = copyAudio
+	}
+	if original.AudioURL != nil {
+		copyAudioURL := *original.AudioURL
+		copy.AudioURL = &copyAudioURL
+	}
+	if original.AudioFormat != nil {
+		copyAudioFormat := *original.AudioFormat
+		if original.AudioFormat.SampleRate != nil {
+			copyAudioFormat.SampleRate = new(*original.AudioFormat.SampleRate)
+		}
+		copy.AudioFormat = &copyAudioFormat
+	}
+	if original.VideoID != nil {
+		copy.VideoID = new(*original.VideoID)
+	}
+	if original.Execution != nil {
+		copy.Execution = new(*original.Execution)
 	}
 
 	// Deep copy ResponsesOutputMessageContentText
@@ -2330,6 +2359,11 @@ func IsNovaModel(model string) bool {
 	return strings.Contains(model, "nova")
 }
 
+// IsAmazonErgoModel checks if the model is Amazon Ergo, with or without a region prefix.
+func IsAmazonErgoModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "amazon.ergo")
+}
+
 func IsNova2Model(model string) bool {
 	return strings.Contains(model, "nova-2") && (strings.Contains(model, "lite") || strings.Contains(model, "sonic"))
 }
@@ -2356,14 +2390,37 @@ func IsDeepSeekModel(model string) bool {
 // "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
 // positive quietly degrades a model that was fine.
 func IsMoonshotModel(model string) bool {
-	for _, segment := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool {
-		return r == '/' || r == '.' || r == ':'
-	}) {
-		if segment == "moonshotai" || strings.HasPrefix(segment, "kimi-") {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
 			return true
 		}
+		start = end
 	}
 	return false
+}
+
+// IsGPT63AstraModel reports whether the model is OpenAI's gpt-6.3-astra (dated snapshots and
+// provider-prefixed names included). It is the name-based fallback for the Responses features
+// that model introduced (flat input_audio, video_read, persistent reasoning) until the
+// datasheet row says otherwise.
+func IsGPT63AstraModel(model string) bool {
+	const needle = "gpt-6.3-astra"
+	if len(model) < len(needle) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(model), needle)
 }
 
 // IsGPT56Model reports whether the model belongs to the gpt-5.6 family, which is the
@@ -2400,6 +2457,29 @@ func IsGPT56Model(model string) bool {
 // ModelCaps.SupportsPromptCacheBreakpoint: the gpt-5.6 and gpt-6 families.
 func ModelSupportsPromptCacheBreakpoint(model string) bool {
 	return IsGPT56Model(model) || strings.Contains(strings.ToLower(model), "gpt-6")
+}
+
+// ModelSupportsRootSchemaComposition is the name-based fallback for
+// ModelCaps.SupportsRootSchemaComposition: OpenAI gpt-5 and later accept a root
+// oneOf/anyOf/allOf in function parameters; gpt-4.x, gpt-4o, gpt-3.5 and the o-series
+// reject it with a 400. Any other model reports false, so its root composition is
+// flattened. The major version is one digit, so Azure's "gpt-35-turbo" (gpt-3.5) is not
+// read as 35.
+func ModelSupportsRootSchemaComposition(model string) bool {
+	lower := strings.ToLower(model)
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], "gpt-")
+		if idx < 0 {
+			return false
+		}
+		i := start + idx + len("gpt-")
+		start = i
+		if i < len(lower) && lower[i] >= '5' && lower[i] <= '9' &&
+			(i+1 == len(lower) || lower[i+1] < '0' || lower[i+1] > '9') {
+			return true
+		}
+	}
+	return false
 }
 
 // IsAnthropicModel checks if the model is an Anthropic model.
@@ -2483,6 +2563,17 @@ func IsClefModel(model string) bool {
 // snapshots share the prefix.
 func IsPerplexityDeciderModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "pplx-decider")
+}
+
+// IsFireworksDecisionModel checks if the model is one of Fireworks' decision models
+// ("accounts/fireworks/models/rune"), served on its systemone endpoint rather than
+// chat. Fireworks also accepts the short forms "rune" and "fireworks/rune". Later
+// variants share the name ("rune-...").
+func IsFireworksDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	model = strings.TrimPrefix(model, "accounts/fireworks/models/")
+	model = strings.TrimPrefix(model, "fireworks/")
+	return model == "rune" || strings.HasPrefix(model, "rune-")
 }
 
 // IsBasetenDecisionModel checks if the model is one of Baseten's decision models
@@ -2719,6 +2810,36 @@ func IsLlamaModel(model string) bool {
 
 func IsGeminiModel(model string) bool {
 	return strings.Contains(model, "gemini")
+}
+
+// IsGemini3PlusModel reports whether model names Gemini 3 or later.
+func IsGemini3PlusModel(model string) bool {
+	model = strings.ToLower(model)
+	idx := strings.Index(model, "gemini-")
+	if idx == -1 {
+		return false
+	}
+	afterPrefix := model[idx+7:] // len("gemini-") = 7
+	if len(afterPrefix) == 0 {
+		return false
+	}
+	firstChar := afterPrefix[0]
+	if firstChar < '0' || firstChar > '9' {
+		return false
+	}
+	return firstChar >= '3'
+}
+
+// GeminiSearchUnits is how many search units queries Google Search queries bill as: Gemini 3 and
+// later bill each query, an older model bills one unit however many ran.
+func GeminiSearchUnits(queries int, model string) int {
+	if queries <= 0 {
+		return 0
+	}
+	if !IsGemini3PlusModel(model) {
+		return 1
+	}
+	return queries
 }
 
 func IsVeoModel(model string) bool {
@@ -3003,4 +3124,53 @@ func SameBaseModel(a, b string) bool {
 
 	// Compare normalized base names.
 	return BaseModelName(a) == BaseModelName(b)
+}
+
+// ProviderModel identifies a model on a configured provider. Model is the full upstream ID.
+type ProviderModel struct {
+	Provider ModelProvider `json:"provider"`
+	Model    string        `json:"model"`
+}
+
+// ParseQualifiedModel reads a provider/model header.
+func ParseQualifiedModel(value string) ProviderModel {
+	provider, model, _ := strings.Cut(value, "/")
+	return ProviderModel{Provider: ModelProvider(provider), Model: model}
+}
+
+// Valid matches the config schema: no whitespace anywhere and no slash in the provider.
+func (m ProviderModel) Valid() bool {
+	return m.Provider != "" && m.Model != "" && !strings.Contains(string(m.Provider), "/") &&
+		!strings.ContainsFunc(string(m.Provider), unicode.IsSpace) && !strings.ContainsFunc(m.Model, unicode.IsSpace)
+}
+
+func (m ProviderModel) QualifiedName() string {
+	return string(m.Provider) + "/" + m.Model
+}
+
+// SafeguardsClassifier configures both roles of gateway tool-use review.
+type SafeguardsClassifier struct {
+	Classifier ProviderModel `json:"classifier"`
+	Reviewer   ProviderModel `json:"reviewer"`
+}
+
+func (c *SafeguardsClassifier) Valid() bool {
+	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
+}
+
+// UnmarshalJSON requires a complete model selection for both roles.
+func (c *SafeguardsClassifier) UnmarshalJSON(data []byte) error {
+	type fields SafeguardsClassifier
+	var decoded fields
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	pair := SafeguardsClassifier(decoded)
+	if !pair.Valid() {
+		return fmt.Errorf("classifier and reviewer each require a provider and model")
+	}
+	*c = pair
+	return nil
 }

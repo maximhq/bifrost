@@ -508,6 +508,28 @@ func computeContainerCreationCost(pricing *configstoreTables.TableModelPricing) 
 	return totalOnlyCost(*pricing.CodeInterpreterCostPerSession)
 }
 
+// readsStoredRun reports whether a request only read or cancelled a stored run that job accounting settles.
+func readsStoredRun(requestType schemas.RequestType, result *schemas.BifrostResponse) bool {
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesCancelRequest:
+		return result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil
+	case schemas.ResponsesRetrieveStreamRequest:
+		stream := result.ResponsesStreamResponse
+		return stream != nil && stream.Response != nil && stream.Response.ProviderJob != nil
+	}
+	return false
+}
+
+// responsesReadReportsCost reports whether a Responses retrieve, streamed retrieve or cancel
+// carries a cost its provider reported on the usage.
+func responsesReadReportsCost(result *schemas.BifrostResponse) bool {
+	response := result.ResponsesResponse
+	if response == nil && result.ResponsesStreamResponse != nil {
+		response = result.ResponsesStreamResponse.Response
+	}
+	return response != nil && response.Usage != nil && response.Usage.Cost != nil
+}
+
 // calculateBaseCost extracts usage from the response and routes to the appropriate compute function.
 func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes LookupScopes) *schemas.BifrostCost {
 	extraFields := result.GetExtraFields()
@@ -543,10 +565,32 @@ func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes Lookup
 	if requestType == schemas.VideoRetrieveRequest {
 		return nil
 	}
+	// The same holds for a stored run: a Gemini Interaction's every read and cancel repeats the run's full
+	// usage. The run is billed once, by job accounting, under the create. A response no run covers is priced
+	// as before.
+	if readsStoredRun(requestType, result) {
+		return nil
+	}
+	// A stored Responses response repeats its usage on every read once it has finished,
+	// including what its server tools used, and a tool is priced at its own model, so it would
+	// price here even though the read names no model. The work was charged when it ran: from
+	// the create, or for a background response from its settlement, which prices it as a create.
+	// A read that carries a cost its provider reported keeps it, as above.
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest:
+		if !responsesReadReportsCost(result) {
+			return nil
+		}
+	}
 
 	// Extract usage data from the response (passthrough and native paths unified)
 	input := extractCostInput(result)
 	input.tier.voiceLive = extraFields.PricingSurface == schemas.PricingSurfaceVoiceLive
+	// A region the provider reported on the response wins; otherwise the region the
+	// attempt's provider configuration sends to (an OpenAI data residency endpoint).
+	if input.tier.inferenceGeo == "" {
+		input.tier.inferenceGeo = routingInfo.ProcessingRegion.InferenceGeo()
+	}
 
 	// A video is billed once, at settlement — the job may still be queued, may
 	// produce different dimensions than were asked for, and may fail outright. This
@@ -764,7 +808,7 @@ func usageIterations(result *schemas.BifrostResponse) []schemas.ResponsesRespons
 // rather than as free: an estimate that may understate an expensive advisor, but never drops the
 // pass from the bill. The flat per-request surcharge is not charged again per pass.
 func (s *Store) calculateAdvisorIterationCost(iterations []schemas.ResponsesResponseUsage, routingInfo schemas.RoutingInfo, tier serviceTier, scopes LookupScopes) *schemas.BifrostCost {
-	tier = serviceTier{isFast: tier.isFast, inferenceGeoUS: tier.inferenceGeoUS}
+	tier = serviceTier{isFast: tier.isFast, inferenceGeo: tier.inferenceGeo}
 	var total *schemas.BifrostCost
 	for i := range iterations {
 		it := &iterations[i]
@@ -854,6 +898,7 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	switch requestType {
 	case schemas.ChatCompletionRequest, schemas.TextCompletionRequest, schemas.ResponsesRequest, schemas.RealtimeRequest, schemas.CompactionRequest:
 		cost = computeTextCost(pricing, input.usage, input.tier)
+		cost = cost.Add(computeAvatarCost(pricing, input.avatar))
 	case schemas.BatchResultsRequest:
 		cost = computeBatchTextCost(pricing, input.usage, input.tier)
 	case schemas.EmbeddingRequest:
@@ -893,8 +938,8 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	// the resolved pricing row carries one. It maps to no token category, so it
 	// folds into the input side (InputCostDetails.RequestCost) and the total.
 	// Deliberately added after the off-peak scaling: a flat per-request fee is
-	// not a usage charge and is not discounted. A live billing window is not a request.
-	if pricing.CostPerRequest != nil && requestType != schemas.LiveRequest {
+	// not a usage charge and is not discounted. A live billing window is not a request, nor is avatar time.
+	if pricing.CostPerRequest != nil && requestType != schemas.LiveRequest && input.avatar == nil {
 		if cost == nil {
 			cost = &schemas.BifrostCost{}
 		}
@@ -929,6 +974,7 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 	case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
 		input.usage = responsesUsageToBifrostUsage(result.ResponsesResponse.Usage)
 		input.audioSeconds = input.usage.AudioSeconds
+		input.avatar = result.ResponsesResponse.Usage.Avatar
 		input.tier = tierFromResponse(result.ResponsesResponse.ServiceTier, result.ResponsesResponse.Speed, result.ResponsesResponse.InferenceGeo)
 		if details := result.ResponsesResponse.Usage.InputTokensDetails; details != nil {
 			input.audioTokenDetails = &schemas.TranscriptionUsageInputTokenDetails{
@@ -1266,11 +1312,11 @@ func computeTextCost(pricing *configstoreTables.TableModelPricing, usage *schema
 		searchCost = float64(usage.ToolUsage.WebSearch.NumRequests) * *pricing.WebSearchCostPerRequest
 	}
 
-	// Data residency (Anthropic inference_geo:"us") scales all token/cache costs
-	// by a flat multiplier; the per-search fee is not a token category, so it is
-	// excluded.
-	if tier.inferenceGeoUS && pricing.InferenceGeoUSMultiplier != nil {
-		m := *pricing.InferenceGeoUSMultiplier
+	// Data residency (Anthropic inference_geo, or a provider's regional processing
+	// endpoint) scales all token/cache costs by a flat multiplier; the per-search
+	// fee is not a token category, so it is excluded.
+	if multiplier := regionalMultiplier(pricing, tier.inferenceGeo); multiplier != nil {
+		m := *multiplier
 		textInputCost *= m
 		cacheReadCost *= m
 		cacheWriteCost *= m
@@ -1470,19 +1516,20 @@ func computeBatchTextCost(pricing *configstoreTables.TableModelPricing, usage *s
 		outputCost = float64(usage.CompletionTokens) * outputRate
 	}
 
-	// Data residency (Anthropic inference_geo:"us") scales all token or cache costs
-	// by a flat multiplier, mirroring computeTextCost — batch and data residency
-	// are independent axes, so a batch request can still carry it. Scale each side
-	// so the input/output split is preserved.
-	if tier.inferenceGeoUS && pricing.InferenceGeoUSMultiplier != nil {
-		inputCost *= *pricing.InferenceGeoUSMultiplier
-		outputCost *= *pricing.InferenceGeoUSMultiplier
+	// Data residency scales all token or cache costs by a flat multiplier,
+	// mirroring computeTextCost: batch and data residency are independent axes,
+	// so a batch request can still carry it. Scale each side so the input/output
+	// split is preserved.
+	if multiplier := regionalMultiplier(pricing, tier.inferenceGeo); multiplier != nil {
+		inputCost *= *multiplier
+		outputCost *= *multiplier
 	}
 	return newInputOutputCost(inputCost, outputCost)
 }
 
 // computeEmbeddingCost handles embedding requests (input-only).
-func computeEmbeddingCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, tier serviceTier) *schemas.BifrostCost {
+func computeEmbeddingCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	if usage == nil {
 		return nil
 	}
@@ -1507,7 +1554,8 @@ func computeEmbeddingCost(pricing *configstoreTables.TableModelPricing, usage *s
 // Per-query pricing needs no usage at all, so a nil usage still bills one query rather than
 // returning zero: Vertex reports no usage on rerank, and dropping the charge there would silently
 // under-report every one of its calls.
-func computeRerankCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, tier serviceTier) *schemas.BifrostCost {
+func computeRerankCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	queryCost := 0.0
 	if pricing.InputCostPerQuery != nil {
 		// Providers that report their own billed unit count win: Cohere's search_units already
@@ -1572,7 +1620,8 @@ func computeRerankCost(pricing *configstoreTables.TableModelPricing, usage *sche
 // rate bills those tokens at the decision rate rather than the chat rate. A
 // decision without cached tokens costs, and reports, exactly what it did
 // before cache pricing.
-func computeDecisionCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, tier serviceTier) *schemas.BifrostCost {
+func computeDecisionCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	if usage == nil {
 		return nil
 	}
@@ -1668,7 +1717,8 @@ func newInputOutputCostWithDetails(inputCost, outputCost float64, inputDetails *
 // input text rather than per token. PromptTokens from usage is treated as the character count
 // since TTS providers report their billable unit in that field.
 // Output falls back to per-second duration when no audio token rate is configured.
-func computeSpeechCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, audioSeconds *float64, audioTextInputChars int, tier serviceTier) *schemas.BifrostCost {
+func computeSpeechCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, audioSeconds *float64, audioTextInputChars int, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	tierTokens := inputTierTokens(usage)
 
 	// Input: per-character rate first, then the tokens the provider reported, then the character count.
@@ -1699,7 +1749,8 @@ func computeSpeechCost(pricing *configstoreTables.TableModelPricing, usage *sche
 // computeTranscriptionCost handles transcription (STT) requests.
 // Input is audio, output is text (CompletionTokens).
 // Input and output are calculated independently — tokens first, then per-second fallback.
-func computeTranscriptionCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, audioSeconds *float64, audioTokenDetails *schemas.TranscriptionUsageInputTokenDetails, tier serviceTier) *schemas.BifrostCost {
+func computeTranscriptionCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, audioSeconds *float64, audioTokenDetails *schemas.TranscriptionUsageInputTokenDetails, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	tierTokens := inputTierTokens(usage)
 
 	// Input: audio tokens/details first, then per-second fallback
@@ -1776,7 +1827,8 @@ func computeAudioOutputCost(pricing *configstoreTables.TableModelPricing, usage 
 // then per-pixel pricing, falling back to per-image count pricing.
 // imageQuality must be one of "low", "medium", "high", "standard", "auto" to use
 // quality-specific rates; other values use base rates.
-func computeImageCost(pricing *configstoreTables.TableModelPricing, imageUsage *schemas.ImageUsage, imageSize string, imageQuality string, tier serviceTier) *schemas.BifrostCost {
+func computeImageCost(pricing *configstoreTables.TableModelPricing, imageUsage *schemas.ImageUsage, imageSize string, imageQuality string, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	if imageUsage == nil {
 		return nil
 	}
@@ -2035,7 +2087,8 @@ func imageQualityRate(pricing *configstoreTables.TableModelPricing, quality stri
 
 // computeVideoCost handles video generation requests.
 // Input and output are calculated independently — tokens first, then per-second fallback.
-func computeVideoCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, videoSeconds *int, videoSize string, videoCount int, tier serviceTier) *schemas.BifrostCost {
+func computeVideoCost(pricing *configstoreTables.TableModelPricing, usage *schemas.BifrostLLMUsage, videoSeconds *int, videoSize string, videoCount int, tier serviceTier) (result *schemas.BifrostCost) {
+	defer func() { applyRegionalUplift(result, pricing, tier) }()
 	tierTokens := inputTierTokens(usage)
 
 	// Input: text prompt tokens first, then per-second fallback
@@ -2136,6 +2189,23 @@ func computeLiveCost(pricing *configstoreTables.TableModelPricing, seconds *floa
 	return newInputOutputCostWithDetails(cost, 0, &schemas.InputCostDetails{AudioCost: cost}, nil)
 }
 
+// computeAvatarCost bills realtime avatar time at the model's avatar rates. Custom avatar time falls back
+// to the standard rate when the custom rate is unset.
+func computeAvatarCost(pricing *configstoreTables.TableModelPricing, avatar *schemas.AvatarUsage) *schemas.BifrostCost {
+	if avatar == nil || avatar.Seconds <= 0 {
+		return nil
+	}
+	rate := pricing.OutputCostPerAvatarSecond
+	if avatar.Tier == schemas.AvatarTierCustom && pricing.OutputCostPerCustomAvatarSecond != nil {
+		rate = pricing.OutputCostPerCustomAvatarSecond
+	}
+	if rate == nil {
+		return nil
+	}
+	cost := avatar.Seconds * *rate
+	return newInputOutputCostWithDetails(0, cost, nil, &schemas.OutputCostDetails{AvatarCost: cost})
+}
+
 // computeOCRCost handles OCR requests, billing per page processed.
 // ocr_cost_per_page covers base processing; annotation_cost_per_page is added when set.
 func computeOCRCost(pricing *configstoreTables.TableModelPricing, ocrProcessedPages *int, ocrIsAnnotated *bool) *schemas.BifrostCost {
@@ -2192,13 +2262,47 @@ func tierFromResponse(s *schemas.BifrostServiceTier, speed *string, inferenceGeo
 			tier.isPriority = true
 		case schemas.BifrostServiceTierFlex:
 			tier.isFlex = true
+		case schemas.BifrostServiceTierDeferred:
+			tier.isDeferred = true
 		case schemas.BifrostServiceTierUltrafast:
 			tier.isUltrafast = true
 		}
 	}
 	tier.isFast = speed != nil && *speed == "fast"
-	tier.inferenceGeoUS = inferenceGeo != nil && strings.EqualFold(*inferenceGeo, "us")
+	if inferenceGeo != nil {
+		tier.inferenceGeo = strings.ToLower(strings.TrimSpace(*inferenceGeo))
+	}
 	return tier
+}
+
+// applyRegionalUplift scales cost's usage charges by the regional processing uplift of the region
+// tier was served from, leaving per-request and per-search fees as they are. computeTextCost and
+// computeBatchTextCost apply the same multiplier inline; every other modality priced from usage
+// defers this on its result, so each of its returns carries it.
+func applyRegionalUplift(cost *schemas.BifrostCost, pricing *configstoreTables.TableModelPricing, tier serviceTier) {
+	if cost == nil || tier.inferenceGeo == "" {
+		return
+	}
+	if multiplier := regionalMultiplier(pricing, tier.inferenceGeo); multiplier != nil {
+		scaleUsageCost(cost, *multiplier)
+	}
+}
+
+// regionalMultiplier returns the multiplier a request's processing region applies to its token and
+// cache costs, or nil when the region carries none for this model. A US region reads the regional
+// processing uplift first and the Anthropic inference_geo_us_multiplier second, so a row priced with
+// either key bills US data residency.
+func regionalMultiplier(pricing *configstoreTables.TableModelPricing, inferenceGeo string) *float64 {
+	switch inferenceGeo {
+	case schemas.InferenceGeoUS:
+		if pricing.RegionalProcessingUpliftMultiplierUS != nil {
+			return pricing.RegionalProcessingUpliftMultiplierUS
+		}
+		return pricing.InferenceGeoUSMultiplier
+	case schemas.InferenceGeoEU:
+		return pricing.RegionalProcessingUpliftMultiplierEU
+	}
+	return nil
 }
 
 // tieredInputRate returns the effective per-token input rate based on total token count.
@@ -2219,6 +2323,14 @@ func tieredInputRate(pricing *configstoreTables.TableModelPricing, totalTokens i
 		}
 		if pricing.InputCostPerTokenUltrafast != nil {
 			return *pricing.InputCostPerTokenUltrafast
+		}
+	}
+	if tier.isDeferred {
+		if totalTokens > TokenTierAbove200K && pricing.InputCostPerTokenAbove200kTokensDeferred != nil {
+			return *pricing.InputCostPerTokenAbove200kTokensDeferred
+		}
+		if pricing.InputCostPerTokenDeferred != nil {
+			return *pricing.InputCostPerTokenDeferred
 		}
 	}
 	if tier.isFlex {
@@ -2278,6 +2390,14 @@ func tieredOutputRate(pricing *configstoreTables.TableModelPricing, totalTokens 
 		}
 		if pricing.OutputCostPerTokenUltrafast != nil {
 			return *pricing.OutputCostPerTokenUltrafast
+		}
+	}
+	if tier.isDeferred {
+		if totalTokens > TokenTierAbove200K && pricing.OutputCostPerTokenAbove200kTokensDeferred != nil {
+			return *pricing.OutputCostPerTokenAbove200kTokensDeferred
+		}
+		if pricing.OutputCostPerTokenDeferred != nil {
+			return *pricing.OutputCostPerTokenDeferred
 		}
 	}
 	if tier.isFlex {
@@ -2402,6 +2522,15 @@ func tieredCacheReadInputTokenRate(pricing *configstoreTables.TableModelPricing,
 		}
 		if pricing.CacheReadInputTokenCostUltrafast != nil {
 			return *pricing.CacheReadInputTokenCostUltrafast
+		}
+	}
+	// Deferred (Vertex) has its own >200k rate; with no deferred rate it bills at the standard rates below.
+	if tier.isDeferred {
+		if totalTokens > TokenTierAbove200K && pricing.CacheReadInputTokenCostAbove200kTokensDeferred != nil {
+			return *pricing.CacheReadInputTokenCostAbove200kTokensDeferred
+		}
+		if pricing.CacheReadInputTokenCostDeferred != nil {
+			return *pricing.CacheReadInputTokenCostDeferred
 		}
 	}
 	if tier.isFlex {
@@ -3257,6 +3386,7 @@ func scaleUsageCost(cost *schemas.BifrostCost, m float64) {
 		d.ImageCost *= m
 		d.ReasoningCost *= m
 		d.CitationCost *= m
+		d.AvatarCost *= m
 		cost.OutputCost *= m
 		cost.OutputCost += d.SearchQueriesCost
 	} else {

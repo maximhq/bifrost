@@ -9,7 +9,9 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestAgentRegistrationHashPreservesFieldBoundaries(t *testing.T) {
@@ -100,6 +102,34 @@ func TestAgentRegistrationPersistenceAndReload(t *testing.T) {
 	require.NoError(t, store.DeleteAgentRegistration(ctx, reg.Name))
 	_, err = store.GetAgentRegistration(ctx, reg.Name)
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestAgentRegistrationCreateAnswersATakenNameAsAlreadyExists checks a create whose name is taken
+// fails with ErrAlreadyExists, both when the check finds the name and when another create takes it
+// after the check, which the database's unique name refuses, rather than with a bare error.
+func TestAgentRegistrationCreateAnswersATakenNameAsAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	registration := func() *schemas.AgentRegistration {
+		return &schemas.AgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true}
+	}
+	require.NoError(t, store.CreateAgentRegistration(ctx, registration()))
+	require.ErrorIs(t, store.CreateAgentRegistration(ctx, registration()), ErrAlreadyExists, "the check finds the name")
+
+	// Stands in for another create of the same name committing right after this one counted it.
+	raced := false
+	rival := tables.TableAgentRegistration{Name: "racer", AgentCardURL: "https://racer.example/card", Enabled: true}
+	require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("bifrost:test_take_name_after_count", func(tx *gorm.DB) {
+		if _, counted := tx.Statement.Dest.(*int64); counted && !raced && tx.Statement.Table == rival.TableName() {
+			raced = true
+			require.NoError(t, tx.Session(&gorm.Session{NewDB: true}).Create(&rival).Error)
+		}
+	}))
+	racer := registration()
+	racer.Name = "racer"
+	err := store.CreateAgentRegistration(ctx, racer)
+	require.True(t, raced, "the rival create ran between the check and the insert")
+	require.ErrorIs(t, err, ErrAlreadyExists, "the database refuses the name")
 }
 
 func TestUpdateAgentRegistrationEncryptsUpdatedCredentials(t *testing.T) {
@@ -288,4 +318,53 @@ func TestAgentDestinationPolicyHash(t *testing.T) {
 	changed, err := GenerateAgentRegistrationHash(reg)
 	require.NoError(t, err)
 	require.NotEqual(t, initial, changed)
+}
+
+// TestAgentRegistrationReadsHonorQueryScope checks that registration reads apply a
+// query scope from ctx, so the enterprise DAC wrapper can hide agents outside the
+// caller's scope. The scope narrows registration rows only: a visible agent still
+// comes back with all of its grants. A ctx without a scope reads every agent.
+func TestAgentRegistrationReadsHonorQueryScope(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	vk := &tables.TableVirtualKey{ID: "vk-agent-scope", Name: "Agent Scope", Value: *schemas.NewSecretVar("vk-agent-scope-value"), IsActive: schemas.Ptr(true)}
+	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "hidden", AgentCardURL: "https://example.com/hidden", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "visible", AgentCardURL: "https://example.com/visible", Enabled: true, AllowByDefault: true, VirtualKeyIDs: []string{vk.ID}, CreatedAt: now, UpdatedAt: now}))
+
+	scoped := queryscope.WithQueryScope(ctx, func(db *gorm.DB) *gorm.DB {
+		return db.Where("config_agent_registrations.allow_by_default = ?", true)
+	})
+
+	registrations, err := store.ListAgentRegistrations(scoped)
+	require.NoError(t, err)
+	require.Len(t, registrations, 1)
+	require.Equal(t, "visible", registrations[0].Name)
+	require.Equal(t, []string{vk.ID}, registrations[0].VirtualKeyIDs, "the scope narrows agents, not their grants")
+
+	got, err := store.GetAgentRegistration(scoped, "visible")
+	require.NoError(t, err)
+	require.Equal(t, []string{vk.ID}, got.VirtualKeyIDs)
+	_, err = store.GetAgentRegistration(scoped, "hidden")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	registrations, err = store.ListAgentRegistrations(ctx)
+	require.NoError(t, err)
+	require.Len(t, registrations, 2, "an unscoped read sees every agent")
+}
+
+// TestADisabledAgentRegistrationIsStoredDisabled checks that a registration created with enabled
+// false is stored disabled, so the runtime that reads the row does not serve it.
+func TestADisabledAgentRegistrationIsStoredDisabled(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "off", AgentCardURL: "https://example.com", Enabled: false}))
+	got, err := store.GetAgentRegistration(ctx, "off")
+	require.NoError(t, err)
+	require.False(t, got.Enabled, "a disabled create is stored disabled")
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "on", AgentCardURL: "https://example.com", Enabled: true}))
+	got, err = store.GetAgentRegistration(ctx, "on")
+	require.NoError(t, err)
+	require.True(t, got.Enabled, "an enabled create is stored enabled")
 }

@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { getLocalTimezone, getPreferredTimezone, getSupportedTimezones, TIMEZONE_STORAGE_KEY } from "../timezones";
+import { useSyncExternalStore } from "react";
+import { getLocalTimezone, getPreferredTimezone, getSupportedTimezones, setPreferredTimezone, subscribeTimezone } from "../timezones";
 
 export { getSupportedTimezones };
 
@@ -10,26 +10,10 @@ export { getSupportedTimezones };
  *
  * Returns a `[timezone, setTimezone]` tuple. Defaults to the browser's
  * local timezone. Invalid stored values are silently replaced with the default.
- *
- * Safe for SSR/Next.js — reads localStorage lazily in an effect to avoid
- * hydration mismatches.
+ * Every caller shares one value, so a change in one picker reaches every page
+ * that puts the zone in its query arguments.
  */
 export function useTimezonePreference(): [string, (tz: string) => void] {
-	const [timezone, setTimezoneState] = useState<string>(getLocalTimezone);
-
-	// Hydrate from localStorage after mount (client-only).
-	useEffect(() => {
-		setTimezoneState(getPreferredTimezone());
-	}, []);
-
-	const setTimezone = useCallback((tz: string) => {
-		setTimezoneState(tz);
-		try {
-			localStorage.setItem(TIMEZONE_STORAGE_KEY, tz);
-		} catch {
-			// localStorage unavailable — preference won't persist.
-		}
-	}, []);
-
-	return [timezone, setTimezone];
+	const timezone = useSyncExternalStore(subscribeTimezone, getPreferredTimezone, getLocalTimezone);
+	return [timezone, setPreferredTimezone];
 }

@@ -97,7 +97,7 @@ func TestGetModelParameters_ResolvesQualifiedAndBareIDs(t *testing.T) {
 	}
 
 	t.Run("nil inMemoryStore falls back to exact DB lookup", func(t *testing.T) {
-		bare := &ProviderHandler{configStore: store}
+		bare := &ProviderHandler{configStore: store, config: &lib.Config{}}
 
 		var req fasthttp.Request
 		req.SetRequestURI("/api/models/parameters?model=gpt-5.5")

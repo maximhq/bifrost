@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 func testToken(id, access string, expiresAt *time.Time) cachedUserToken {
@@ -118,20 +119,24 @@ func TestUserTokenCache_EvictByMCPClient(t *testing.T) {
 	assert.Equal(t, 1, c.Len())
 }
 
-func TestUserTokenCache_EvictByVirtualKey(t *testing.T) {
-	c := newTestTokenCache(t)
+// TestUserTokenCache_CallerLabelDropsAVirtualKeysTokens checks that the virtual key's caller label
+// reaches its tokens on every client and nothing filed under another caller or mode.
+func TestUserTokenCache_CallerLabelDropsAVirtualKeysTokens(t *testing.T) {
+	live := testLiveStore(t)
+	c, err := newUserTokenCache(live)
+	require.NoError(t, err)
 	keyVK1A := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", "client-a", "")
 	keyVK1B := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", "client-b", "")
 	keyVK2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk2", "client-a", "")
 	// A user-mode identity that happens to equal the VK ID must survive:
-	// the eviction is scoped to vk-mode entries only.
+	// the label is scoped to vk-mode entries only.
 	keyUser := userTokenCacheKey(schemas.MCPAuthModeUser, "vk1", "client-a", "")
 	for i, k := range []string{keyVK1A, keyVK1B, keyVK2, keyUser} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("vt%d", i), "access", nil)))
 		require.NoError(t, err)
 	}
 
-	c.EvictByVirtualKey("vk1")
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk1"))
 	_, ok := c.Get(keyVK1A)
 	assert.False(t, ok)
 	_, ok = c.Get(keyVK1B)
@@ -141,26 +146,29 @@ func TestUserTokenCache_EvictByVirtualKey(t *testing.T) {
 	_, ok = c.Get(keyUser)
 	assert.True(t, ok, "a user-mode identity equal to the VK ID must survive")
 
-	// Empty and unknown VK IDs are no-ops.
-	c.EvictByVirtualKey("")
-	c.EvictByVirtualKey("vk-x")
+	// An unknown VK's label is a no-op.
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk-x"))
 	assert.Equal(t, 2, c.Len())
 }
 
-func TestUserTokenCache_EvictByUser(t *testing.T) {
-	c := newTestTokenCache(t)
+// TestUserTokenCache_CallerLabelDropsAUsersTokens checks that the user's caller label reaches the
+// user's tokens on every client and nothing filed under another caller or mode.
+func TestUserTokenCache_CallerLabelDropsAUsersTokens(t *testing.T) {
+	live := testLiveStore(t)
+	c, err := newUserTokenCache(live)
+	require.NoError(t, err)
 	keyU1A := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", "client-a", "")
 	keyU1B := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", "client-b", "")
 	keyU2 := userTokenCacheKey(schemas.MCPAuthModeUser, "u2", "client-a", "")
 	// A vk-mode identity that happens to equal the user ID must survive:
-	// the eviction is scoped to user-mode entries only.
+	// the label is scoped to user-mode entries only.
 	keyVK := userTokenCacheKey(schemas.MCPAuthModeVK, "u1", "client-a", "")
 	for i, k := range []string{keyU1A, keyU1B, keyU2, keyVK} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("ut%d", i), "access", nil)))
 		require.NoError(t, err)
 	}
 
-	c.EvictByUser("u1")
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "u1"))
 	_, ok := c.Get(keyU1A)
 	assert.False(t, ok)
 	_, ok = c.Get(keyU1B)
@@ -170,25 +178,9 @@ func TestUserTokenCache_EvictByUser(t *testing.T) {
 	_, ok = c.Get(keyVK)
 	assert.True(t, ok, "a vk-mode identity equal to the user ID must survive")
 
-	// Empty and unknown user IDs are no-ops.
-	c.EvictByUser("")
-	c.EvictByUser("u-x")
+	// An unknown user's label is a no-op.
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "u-x"))
 	assert.Equal(t, 2, c.Len())
-}
-
-func TestUserTokenCache_Flush(t *testing.T) {
-	c := newTestTokenCache(t)
-	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), fmt.Sprintf("k%d", i), fillWith(testToken(fmt.Sprintf("t%d", i), "access", nil)))
-		require.NoError(t, err)
-	}
-
-	c.Flush()
-	assert.Equal(t, 0, c.Len())
-	for i := 1; i <= 3; i++ {
-		_, ok := c.Get(fmt.Sprintf("k%d", i))
-		assert.False(t, ok)
-	}
 }
 
 func TestUserTokenCache_InflightDedup(t *testing.T) {
@@ -475,7 +467,7 @@ func TestGetUserAccessTokenByMode_EvictByIDAfterDelete(t *testing.T) {
 	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound, "post-eviction lookup must see the delete, not the cached token")
 }
 
-func TestGetUserAccessTokenByMode_FlushAfterNeedsReauth(t *testing.T) {
+func TestGetUserAccessTokenByMode_ClientEvictionAfterNeedsReauth(t *testing.T) {
 	store := newCountingConfigStore()
 	seedUserToken(store.testConfigStore, "tok-1", "cfg-1", "mcp-1", "sess-1", "cached-access", bifrost.Ptr(time.Now().Add(1*time.Hour)))
 
@@ -486,9 +478,9 @@ func TestGetUserAccessTokenByMode_FlushAfterNeedsReauth(t *testing.T) {
 	require.NoError(t, err)
 
 	// Credential rotation marks every token row for the config
-	// needs_reauth, then the handler-level callback flushes the cache.
+	// needs_reauth, then the handler evicts the client's cached tokens.
 	require.NoError(t, store.MarkTokensNeedsReauthByConfigID(ctx, "cfg-1", "rotated"))
-	provider.FlushUserTokenCache()
+	provider.EvictUserTokensByMCPClient("mcp-1")
 
 	// The active-only lookup no longer matches the row, so the caller sees
 	// the re-auth requirement instead of the cached token.
@@ -557,7 +549,7 @@ func TestGetUserAccessTokenByMode_ForceRefreshEvictsAndServesNewToken(t *testing
 }
 
 // testLiveStore returns a new, empty live store closed when the test ends.
-var testLiveStore = livestoretest.New
+var testLiveStore = livestoretest.Loaded
 
 // newTestTokenCache returns a token cache in a live store of its own.
 func newTestTokenCache(t testing.TB) *userTokenCache {

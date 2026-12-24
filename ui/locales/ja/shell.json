@@ -17,8 +17,6 @@
 		"datasheet": "データシートエディター",
 		"modelProviders": "モデルプロバイダー",
 		"budgetsLimits": "予算と制限",
-		"routingRules": "ルーティングルール",
-		"complexityRouter": "複雑度ルーター",
 		"routers": "ルーター",
 		"circuitBreaker": "サーキットブレーカー",
 		"pricingOverrides": "料金オーバーライド",
@@ -87,9 +85,10 @@
 		"agentSettings": "エージェント設定",
 		"orgChart": "組織図",
 		"incidents": "インシデント",
-		"cluster": "クラスター",
+		"systemHealth": "システムヘルス",
 		"clusterNodes": "ノード",
 		"clusterStorage": "ストレージ",
+		"inMemoryData": "インメモリデータ",
 		"skills": "スキル",
 		"skillsSettings": "スキル設定"
 	},
@@ -108,8 +107,6 @@
 		"datasheet": "モデルの上限、機能、価格を編集",
 		"modelProviders": "モデルを構成",
 		"budgetsLimits": "予算とレート制限",
-		"routingRules": "インテリジェントルーティングルール",
-		"complexityRouter": "複雑度ティアによるルーティング",
 		"circuitBreaker": "プライマリエンドポイント障害時の自動フォールバック",
 		"pricingOverrides": "スコープ付き料金オーバーライド",
 		"modelSettings": "モデルとルーティングの構成",
@@ -172,11 +169,12 @@
 		"agentSettings": "Agent Gateway の構成",
 		"orgChart": "事業部門・チーム・ユーザーごとの予算と使用状況",
 		"guardrailIncidents": "ガードレールによりブロックまたはフラグ付けされたリクエスト",
-		"cluster": "Bifrost クラスターを監視",
+		"systemHealth": "ノード、ストレージ、インメモリデータを監視",
 		"clusterNodes": "ノードの状態、CPU、メモリ、リクエストレート",
 		"clusterStorage": "構成・ログストアのデータベース、プール、スロークエリ",
+		"inMemoryData": "各ノードがメモリに保持するエントリ数と推定サイズ",
 		"clusterIncidents": "メモリ、メッセージ配信、データベースのインシデント",
-		"clusterSettings": "監視、サンプル保持、メモリしきい値",
+		"clusterSettings": "スナップショット、監視、サンプル保持、メモリしきい値",
 		"adaptiveRoutingIncidents": "適応型ルーティングのインシデント",
 		"skills": "スキルとマーケットプレイス設定を管理",
 		"skillsSettings": "スキルマーケットプレイスの構成"
@@ -227,7 +225,6 @@
 			"team": "チームを作成",
 			"customer": "顧客を作成",
 			"user": "ユーザーを作成",
-			"routingRule": "ルーティングルールを作成",
 			"mcpServer": "MCP サーバーを追加",
 			"modelLimit": "モデル制限を作成",
 			"webhook": "Webhook を作成",
@@ -245,7 +242,8 @@
 			"prompt": "プロンプトを作成",
 			"promptFolder": "プロンプトフォルダを作成",
 			"skill": "スキルを作成",
-			"apiKey": "API キーを作成"
+			"apiKey": "API キーを作成",
+			"modelRouter": "ルーターを作成"
 		},
 		"toast": {
 			"linkCopied": "リンクをコピーしました",
@@ -331,6 +329,7 @@
 		"promptRepository": "プロンプトリポジトリ",
 		"modelProviders": "モデルプロバイダー",
 		"routingTree": "ルーティングツリー",
+		"systemHealthSettings": "システムヘルスの設定",
 		"userProvisioning": "ユーザープロビジョニング"
 	},
 	"error": {
@@ -568,7 +567,9 @@
 			"no_bifrost_mcp": {
 				"summary": "このデプロイでは Warp がセットアップされていません。",
 				"cause": "Warp はこのデプロイの構成を読み取るために Bifrost MCP を必要としますが、読み込まれていません。",
-				"suggestions": ["管理者にクライアント設定で Bifrost URL を設定するよう依頼してください。"]
+				"suggestions": [
+					"管理者にクライアント設定で Bifrost URL を設定するよう依頼してください。"
+				]
 			},
 			"not_configured": {
 				"summary": "Warp はまだ設定されていません。",

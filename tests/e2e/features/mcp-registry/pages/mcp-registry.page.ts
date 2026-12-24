@@ -20,7 +20,7 @@ export interface OpenAPISpecFile {
 /**
  * Authentication types for HTTP/SSE connections
  */
-export type MCPAuthType = 'none' | 'headers' | 'oauth' | 'per_user_oauth'
+export type MCPAuthType = 'none' | 'headers' | 'oauth' | 'per_user_oauth' | 'client_credentials' | 'aws_sigv4'
 
 /** Header value shape used by API (value / env_var / from_env) */
 export type EnvVarLike = { value: string; env_var?: string; from_env?: boolean }
@@ -41,6 +41,8 @@ export interface MCPClientConfig {
   isPingAvailable?: boolean
   /** Max protocol version option: 'global', 'auto' or a version */
   maxProtocolVersion?: string
+  /** One-line summary models see in the code mode catalogue; '' clears it on edit */
+  description?: string
   // STDIO specific
   command?: string
   args?: string
@@ -64,6 +66,8 @@ export interface MCPClientConfig {
   openapiBaseUrl?: string
   /** "Per-Caller Discovery" switch; only rendered for per-user auth types */
   perUserDiscovery?: boolean
+  /** "Use last signed-in user's credential" select; only rendered for per-user OAuth */
+  lastUserCredential?: 'inherit' | 'enabled' | 'disabled'
 }
 
 /**
@@ -88,6 +92,7 @@ export class MCPRegistryPage extends BasePage {
   readonly codeModeSwitch: Locator
   readonly pingAvailableSwitch: Locator
   readonly perUserDiscoverySwitch: Locator
+  readonly lastUserCredentialSelect: Locator
   // STDIO inputs
   readonly commandInput: Locator
   readonly argsInput: Locator
@@ -135,6 +140,7 @@ export class MCPRegistryPage extends BasePage {
     this.codeModeSwitch = page.locator('[data-testid="code-mode-switch"]')
     this.pingAvailableSwitch = this.sheet.locator('#ping-available')
     this.perUserDiscoverySwitch = this.sheet.locator('[data-testid="mcp-per-user-discovery"]')
+    this.lastUserCredentialSelect = this.sheet.getByTestId('mcp-last-user-credential-select')
 
     // STDIO inputs
     this.commandInput = page.locator('[data-testid="stdio-command-input"]')
@@ -383,6 +389,11 @@ export class MCPRegistryPage extends BasePage {
     return (await this.storedClientConfig(request, name)).server_type_on_slug as string | undefined
   }
 
+  /** The stored description of the named client over the API ("" = unset). */
+  async storedDescription(request: APIRequestContext, name: string): Promise<string> {
+    return ((await this.storedClientConfig(request, name)).description as string | undefined) ?? ''
+  }
+
   /** The stored endpoint_slug of the named client over the API. */
   async storedEndpointSlug(request: APIRequestContext, name: string): Promise<string> {
     return (await this.storedClientConfig(request, name)).endpoint_slug as string
@@ -392,6 +403,12 @@ export class MCPRegistryPage extends BasePage {
   async selectServerTypeOnSlug(scope: Locator, value: string): Promise<void> {
     await scope.getByTestId('mcp-client-server-type-on-slug-select').click()
     await this.page.getByTestId(`mcp-client-server-type-on-slug-${value}`).click()
+  }
+
+  /** Picks a last signed-in user's credential option from the given select trigger. */
+  async selectLastUserCredential(trigger: Locator, value: 'inherit' | 'enabled' | 'disabled'): Promise<void> {
+    await trigger.click()
+    await this.page.getByTestId(`mcp-client-last-user-credential-${value}`).click()
   }
 
   /** Picks a max protocol version option in the open add form or detail sheet. */
@@ -406,6 +423,10 @@ export class MCPRegistryPage extends BasePage {
   async fillClientForm(config: MCPClientConfig): Promise<void> {
     // Fill name
     await this.nameInput.fill(config.name)
+
+    if (config.description !== undefined) {
+      await this.sheet.getByTestId('client-description-input').fill(config.description)
+    }
 
     if (config.maxProtocolVersion) {
       await this.selectMaxProtocolVersion(this.sheet, config.maxProtocolVersion)
@@ -508,6 +529,11 @@ export class MCPRegistryPage extends BasePage {
         if (checked !== config.perUserDiscovery) {
           await this.perUserDiscoverySwitch.click()
         }
+      }
+
+      if (config.lastUserCredential !== undefined) {
+        await expect(this.lastUserCredentialSelect).toBeVisible({ timeout: 5000 })
+        await this.selectLastUserCredential(this.lastUserCredentialSelect, config.lastUserCredential)
       }
     } else if (config.connectionType === 'openapi') {
       await this.parseOpenAPISpec({ supply: () => this.fillOpenAPISource(config) })
@@ -988,6 +1014,10 @@ export class MCPRegistryPage extends BasePage {
 
     if (updates.maxProtocolVersion) {
       await this.selectMaxProtocolVersion(this.detailSheet, updates.maxProtocolVersion)
+    }
+
+    if (updates.description !== undefined) {
+      await this.detailSheet.getByTestId('mcp-client-description-input').fill(updates.description)
     }
 
     if (updates.serverTypeOnSlug) {

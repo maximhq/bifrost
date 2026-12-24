@@ -1,5 +1,6 @@
 import { formatCost, formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import { LogMessageCell } from "@/app/workspace/logs/views/columns";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { getMCPArgumentPreview } from "@/lib/utils/mcpLogPresentation";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ import type { ParseKeys } from "i18next";
 import { ChevronLeft, ChevronRight, ExternalLink, Loader2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const PAGE_SIZE = 10;
 type HeaderKey = ParseKeys<"observability"> | "";
@@ -144,13 +146,13 @@ function CorrelatedStatusBar({ status }: { status: string }) {
 }
 
 function CorrelatedApp({ appKey, userAgent }: { appKey?: string; userAgent?: string }) {
+	const customAppIcons = useCustomAppIcons();
 	const app = appKey ? mapAppToClientApp(appKey) : mapUserAgentToApp(userAgent);
 	const label = logAppDisplayName(app, userAgent);
+	const icon = (appKey && customAppIcons[appKey]) || app.icon;
 	return (
 		<div className="flex min-w-0 items-center gap-2" title={userAgent}>
-			{app.icon ? (
-				<img className="shrink-0 rounded-sm" src={app.icon} alt={label} width={18} height={18} loading="lazy" decoding="async" />
-			) : null}
+			{icon ? <img className="shrink-0 rounded-sm" src={icon} alt={label} width={18} height={18} loading="lazy" decoding="async" /> : null}
 			<span className="truncate text-xs">{label}</span>
 		</div>
 	);
@@ -298,9 +300,9 @@ export function CorrelatedLogsContent({
 		isError: mcpError,
 	} = useGetMCPLogsQuery(
 		{ filters: mcpFilters, pagination: { limit: PAGE_SIZE, offset: page * PAGE_SIZE, sort_by: "timestamp", order: sortOrder } },
-		{ skip: !active || isLLM, pollingInterval },
+		{ skip: !active || isLLM, ...pollWhileVisible(pollingInterval) },
 	);
-	const { data: mcpStats } = useGetMCPLogsStatsQuery({ filters: mcpFilters }, { skip: isLLM, pollingInterval });
+	const { data: mcpStats } = useGetMCPLogsStatsQuery({ filters: mcpFilters }, { skip: isLLM, ...pollWhileVisible(pollingInterval) });
 
 	const total = isLLM ? (llmStats?.total_requests ?? 0) : (mcpStats?.total_executions ?? 0);
 	const loading = isLLM ? llmLoading : mcpLoading;

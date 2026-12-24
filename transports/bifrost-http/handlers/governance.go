@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -39,10 +40,18 @@ func dbForUpdate(db *gorm.DB) *gorm.DB {
 	return db.Clauses(clause.Locking{Strength: "UPDATE"})
 }
 
-// GovernanceManager is the interface for the governance manager
+// GovernanceManager applies saved governance changes (virtual keys, teams, customers, limits,
+// model configs, Virtual MCPs) to memory.
 type GovernanceManager interface {
 	GetGovernanceData(ctx context.Context) *governance.GovernanceData
-	ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error)
+	// ReloadVirtualKey, ReloadTeam, ReloadCustomer and ReloadModelConfig bring a written owner into
+	// memory and return only an error; a handler that answers with the owner reads its row itself
+	// after the reload and its follow-ups, and a response that shows the row's limits gives them
+	// live usage through OverlayLiveUsage. A write that switches calendar alignment on,
+	// for the owner or for one of a key's tiers, has the open windows of its limits moved onto the
+	// calendar grid before the refresh brings them in aligned. A failure means memory did not follow
+	// the saved write.
+	ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// ResetBudgetUsageInMemory clears usage for the given budgets in the store that
 	// enforces spend, leaving each reset boundary untouched. Enterprise also
 	// propagates the reset to cluster peers, which is what owner addresses.
@@ -53,29 +62,40 @@ type GovernanceManager interface {
 	// without it that switch clears the usage of every window that opened before
 	// the current boundary.
 	AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
+	// RemoveVirtualKey, RemoveTeam, RemoveCustomer, RemoveModelConfig and RemoveVirtualMCP make memory
+	// follow a delete the handler committed: the deleted record is dropped without reading its row,
+	// and the live store follows its links in the same refresh, removing the records it owns and
+	// re-reading the records that named it; the caches bound to the record are evicted on every exit.
+	// A failure means memory did not follow the saved delete.
 	RemoveVirtualKey(ctx context.Context, id string) error
-	ReloadTeam(ctx context.Context, id string) (*configstoreTables.TableTeam, error)
+	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
+	// database, the usage the governance store counts for them (see GovernanceStore.OverlayLiveUsage),
+	// changing them in place, and reports whether a governance store was loaded to read it from;
+	// without one nothing changes.
+	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool
+	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveTeam(ctx context.Context, id string) error
-	ReloadCustomer(ctx context.Context, id string) (*configstoreTables.TableCustomer, error)
+	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveCustomer(ctx context.Context, id string) error
-	ReloadModelConfig(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error)
+	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveModelConfig(ctx context.Context, id string) error
 	// ModelConfigIndexKey is the spelling the governance store indexes a config for
 	// (model, provider) under; two configs with the same key shadow each other.
 	ModelConfigIndexKey(model string, provider *string) string
-	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*configstoreTables.TableProvider, error)
-	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
-	UpsertPricingOverride(ctx context.Context, override *configstoreTables.TablePricingOverride) error
-	DeletePricingOverride(ctx context.Context, id string) error
+	ReloadPricingOverride(ctx context.Context, id string, opts ...livestore.RefreshOption) error
+	RemovePricingOverride(ctx context.Context, id string) error
 	// Virtual MCP cache refresh after a write, surgically per operation (mirrors the VK/team callbacks).
-	ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error)
+	ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error
 	RemoveVirtualMCP(ctx context.Context, id uint) error
-	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error
+	// ReloadVirtualMCPAssignment and RemoveVirtualMCPAssignment bring a key's attached or detached
+	// Virtual MCP id into memory by re-reading the key.
+	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error
+	RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error
 	// ReloadVirtualKeys reloads many virtual keys exactly as ReloadVirtualKey
 	// reloads one, from batched reads. Enterprise also propagates the reload to
 	// cluster peers. An error means nothing was reloaded, and the caller falls
 	// back to ReloadVirtualKey per key.
-	ReloadVirtualKeys(ctx context.Context, ids []string) error
+	ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error
 }
 
 // BudgetUsageResetOwner identifies the entity whose budgets had their usage reset.
@@ -216,6 +236,24 @@ func lookupManagedByResolver(scope string) (ManagedByResolver, bool) {
 // tracked OUTSIDE the VK's own budget rows
 type ExternalQuotaBudgetResolver func(ctx context.Context, vk *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error)
 
+// ExternalGovernance is the budgets and effective rate limit that govern a key or an entity from
+// elsewhere, such as an access profile.
+type ExternalGovernance struct {
+	Budgets   []configstoreTables.TableBudget
+	RateLimit *configstoreTables.TableRateLimit
+}
+
+// ExternalGovernanceBatchResolver is ExternalQuotaBudgetResolver's budgets and rate limit for many
+// keys at once. The map holds an entry for every key governed from elsewhere; keys absent from it
+// keep their own.
+type ExternalGovernanceBatchResolver func(ctx context.Context, vks []*configstoreTables.TableVirtualKey) (map[string]ExternalGovernance, error)
+
+// ExternalEntityGovernanceResolver returns, keyed by entity id, the governance of the given teams,
+// customers or business units that comes from elsewhere (enterprise: the entity access profile a
+// list row shows in place of the entity's own limits). Entities absent from the map keep their own.
+// kind is "team", "customer" or "business_unit".
+type ExternalEntityGovernanceResolver func(ctx context.Context, kind string, ids []string) (map[string]ExternalGovernance, error)
+
 // VirtualKeyAssigneeResolver returns the user each of the given virtual keys is
 // assigned to, keyed by virtual key ID. Keys with no assignee are simply absent
 // from the map. Batched rather than per-key because the list endpoint resolves a
@@ -263,14 +301,20 @@ type ExternalQuotaBudgetResult struct {
 	// Budgets/RateLimit so the flag reaches the response even when the profile has
 	// neither — it drives the managed-key UI (lock + notice).
 	Managed bool
+	// CalendarAligned is the reset mode of the governance that replaces the key's own. It
+	// replaces the key's calendar_aligned in responses so reset labels match the budgets shown.
+	CalendarAligned bool
 	// UsageUserID, when non-empty, scopes the per_model_usage query to this user id
 	// instead of the VK id.
 	UsageUserID string
 }
 
 type GovernanceHandler struct {
-	configStore       configstore.ConfigStore
-	governanceManager GovernanceManager
+	configStore configstore.ConfigStore
+	manager     GovernanceManager
+	// live holds the client settings, read for the rotation cooldown and the expired-key cleanup
+	// default.
+	live *livestore.Store
 	// logManager sources actual per-model usage (from request logs) for the quota
 	// endpoint's model_usage breakdown. Optional: nil when the logging plugin is
 	// not enabled, in which case the breakdown is simply omitted.
@@ -279,6 +323,12 @@ type GovernanceHandler struct {
 	// but whose usage lives outside the VK's own budget rows (enterprise
 	// access-profile-managed VKs). Injected at construction; nil on OSS builds.
 	externalQuotaBudgetResolver ExternalQuotaBudgetResolver
+	// externalGovernanceBatchResolver, when non-nil, answers externalQuotaBudgetResolver for a whole
+	// key list; the usage sorts use it. Nil on OSS builds.
+	externalGovernanceBatchResolver ExternalGovernanceBatchResolver
+	// externalEntityGovernanceResolver, when non-nil, supplies the entity profile limits the team and
+	// customer usage sorts order by. Nil on OSS builds.
+	externalEntityGovernanceResolver ExternalEntityGovernanceResolver
 	// virtualKeyAssigneeResolver, when non-nil, supplies the user each VK is
 	// assigned to (enterprise: the enterprise_virtual_key_users link). Injected at
 	// construction; nil on OSS builds, which have no user directory.
@@ -324,12 +374,19 @@ type GovernanceRouteOverrides struct {
 // read paths use it to name each key's owning business unit.
 // configStore is nil when the config store is disabled; the handler's routes then answer 503
 // from RequireConfigStoreMiddleware.
+// live is the live store the client settings are read from and is required.
 // Side effect: with a config store, ensures the default virtual_key scope-name resolver is
 // registered against it, so resolveModelConfigScopeName can render VK names for OSS-only
 // builds without further wiring.
-func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver, virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver) (*GovernanceHandler, error) {
+func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, live *livestore.Store, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver, virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver) (*GovernanceHandler, error) {
 	if manager == nil {
-		return nil, fmt.Errorf("governance manager is required")
+		return nil, MissingDependency("governance", "manager")
+	}
+	if live == nil {
+		return nil, MissingDependency("governance", "live")
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return nil, fmt.Errorf("governance handler: %w", livestore.ErrNoClientSettings)
 	}
 	if configStore != nil {
 		RegisterScopeNameResolver(configstoreTables.ModelConfigScopeVirtualKey, func(ctx context.Context, scopeID string) (string, bool) {
@@ -357,8 +414,9 @@ func NewGovernanceHandler(manager GovernanceManager, configStore configstore.Con
 		})
 	}
 	return &GovernanceHandler{
-		governanceManager:           manager,
+		manager:                     manager,
 		configStore:                 configStore,
+		live:                        live,
 		logManager:                  logManager,
 		externalQuotaBudgetResolver: externalQuotaBudgetResolver,
 		virtualKeyAssigneeResolver:  virtualKeyAssigneeResolver,
@@ -407,11 +465,21 @@ type CreateVirtualKeyRequest struct {
 	AgentGrants []struct {
 		AgentName string `json:"agent_name" validate:"required"`
 	} `json:"agent_grants,omitempty"` // Empty means no agents allowed (deny-by-default)
-	// RelayGrants names the relays the key may call, one by one. Empty means no relay (deny-by-default).
+	// RelayConfigs names the relays the key may call. Empty means no relay (deny-by-default).
+	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"`
+	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
+	// relay_configs is sent.
 	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
 }
 
-// relayGrantBody is one relay a virtual key may call.
+// relayConfigBody is one relay a virtual key may call, and which of its routes, as allowed_models
+// names models: ["*"] for every route, route IDs for those routes, and none when omitted or empty.
+type relayConfigBody struct {
+	RelayName string            `json:"relay_name" validate:"required"`
+	Routes    schemas.WhiteList `json:"routes,omitempty"`
+}
+
+// relayGrantBody is one entry of the deprecated relay_grants: a relay granted on every route.
 type relayGrantBody struct {
 	RelayName string `json:"relay_name" validate:"required"`
 }
@@ -475,7 +543,10 @@ type UpdateVirtualKeyRequest struct {
 	AgentGrants []struct {
 		AgentName string `json:"agent_name" validate:"required"`
 	} `json:"agent_grants,omitempty"` // Omitted leaves grants unchanged; [] clears all grants
-	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"` // Omitted leaves grants unchanged; [] clears them
+	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"` // Omitted leaves grants unchanged; [] clears them
+	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
+	// relay_configs is sent.
+	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
 }
 
 var errVirtualKeyDualAssociation = errors.New("VirtualKey cannot be attached to more than one of Team, Customer or Business Unit")
@@ -605,6 +676,9 @@ type CreateRateLimitRequest struct {
 	TokenResetDuration   *string `json:"token_reset_duration,omitempty"`   // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
 	RequestMaxLimit      *int64  `json:"request_max_limit,omitempty"`      // Maximum requests allowed
 	RequestResetDuration *string `json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
+	// ExcludeCachedReadTokens leaves prompt cache reads out of the token count.
+	// A new rate limit counts cached reads when it is omitted.
+	ExcludeCachedReadTokens *bool `json:"exclude_cached_read_tokens,omitempty"`
 }
 
 // UpdateRateLimitRequest represents the request body for updating a rate limit using flexible approach
@@ -613,6 +687,9 @@ type UpdateRateLimitRequest struct {
 	TokenResetDuration   *string `json:"token_reset_duration,omitempty"`   // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
 	RequestMaxLimit      *int64  `json:"request_max_limit,omitempty"`      // Maximum requests allowed
 	RequestResetDuration *string `json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
+	// ExcludeCachedReadTokens leaves prompt cache reads out of the token count.
+	// Omitted keeps the stored value, false clears it, and a rate limit created by the update counts cached reads.
+	ExcludeCachedReadTokens *bool `json:"exclude_cached_read_tokens,omitempty"`
 }
 
 // teamUpdateSetsOwnLimits reports whether this update would leave the team with a budget or a rate
@@ -875,6 +952,23 @@ func applyRateLimitUpdate(rateLimit *configstoreTables.TableRateLimit, req *Upda
 	} else if req.RequestResetDuration != nil {
 		rateLimit.RequestResetDuration = req.RequestResetDuration
 	}
+	applyExcludeCachedReadTokens(rateLimit, req.ExcludeCachedReadTokens)
+}
+
+// applyExcludeCachedReadTokens sets a stored rate limit's cached read flag when a request names
+// it. nil keeps the stored value: the update then takes the flag from the row it reads under its
+// lock, so a flag saved after this handler read the row is not overwritten with the older copy.
+func applyExcludeCachedReadTokens(rateLimit *configstoreTables.TableRateLimit, exclude *bool) {
+	rateLimit.KeepStoredExcludeCachedReadTokens = exclude == nil
+	if exclude != nil {
+		rateLimit.ExcludeCachedReadTokens = *exclude
+	}
+}
+
+// excludeCachedReadTokensOrDefault returns the cached read flag a new rate limit takes: the
+// request's value, or false (cached reads count) when the request names none.
+func excludeCachedReadTokensOrDefault(exclude *bool) bool {
+	return exclude != nil && *exclude
 }
 
 func isRateLimitRemovalRequest(req *UpdateRateLimitRequest) bool {
@@ -960,7 +1054,27 @@ func (h *GovernanceHandler) adoptCalendarAlignment(ctx context.Context, switched
 	if rateLimitID != nil && *rateLimitID != "" {
 		rateLimitIDs = append(rateLimitIDs, *rateLimitID)
 	}
-	return h.governanceManager.AdoptCalendarAlignmentInMemory(ctx, owner, budgetIDs, rateLimitIDs)
+	return h.manager.AdoptCalendarAlignmentInMemory(ctx, owner, budgetIDs, rateLimitIDs)
+}
+
+// overlayVirtualKeyUsage is the manager's OverlayLiveUsage over every tier a key's response shows: the key's own
+// limits, each provider config's and those of each per-model budget under it.
+func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) {
+	if vk == nil {
+		return
+	}
+	budgets := [][]configstoreTables.TableBudget{vk.Budgets}
+	rateLimits := []*configstoreTables.TableRateLimit{vk.RateLimit}
+	for i := range vk.ProviderConfigs {
+		pc := &vk.ProviderConfigs[i]
+		budgets = append(budgets, pc.Budgets)
+		rateLimits = append(rateLimits, pc.RateLimit)
+		for j := range pc.ModelBudgets {
+			budgets = append(budgets, pc.ModelBudgets[j].Budgets)
+			rateLimits = append(rateLimits, pc.ModelBudgets[j].RateLimit)
+		}
+	}
+	h.manager.OverlayLiveUsage(ctx, budgets, rateLimits)
 }
 
 // NewBudgetUsage says what usage a budget the reconciler creates starts with.
@@ -1004,7 +1118,7 @@ func ReconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, t
 			return nil, &badRequestError{err: fmt.Errorf("budget max_limit must be greater than zero: %.2f", b.MaxLimit)}
 		}
 		if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-			return nil, &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
+			return nil, &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
 		}
 		if seenDurations[b.ResetDuration] {
 			return nil, &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
@@ -1115,7 +1229,7 @@ type vkModelConfigDesired struct {
 	budgets           []CreateBudgetRequest
 	rateLimitProvided bool
 	rateLimitRemove   bool
-	rateLimit         *configstoreTables.TableRateLimit
+	rateLimit         *UpdateRateLimitRequest
 	// reconcileModelBudgets applies to a provider's "*" tier entry: when true the request's
 	// per-model budgets for this provider are authoritative and configs absent from them are
 	// pruned; when false (model_budgets omitted) existing per-model configs are left untouched.
@@ -1243,8 +1357,9 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 			rl.TokenResetDuration = d.rateLimit.TokenResetDuration
 			rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
 			rl.RequestResetDuration = d.rateLimit.RequestResetDuration
+			applyExcludeCachedReadTokens(&rl, d.rateLimit.ExcludeCachedReadTokens)
 			if err := validateRateLimit(&rl); err != nil {
-				return err
+				return &badRequestError{err: err}
 			}
 			if err := h.configStore.UpdateRateLimit(ctx, &rl, tx); err != nil {
 				return err
@@ -1263,8 +1378,9 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 					rl.TokenResetDuration = d.rateLimit.TokenResetDuration
 					rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
 					rl.RequestResetDuration = d.rateLimit.RequestResetDuration
+					applyExcludeCachedReadTokens(&rl, d.rateLimit.ExcludeCachedReadTokens)
 					if err := validateRateLimit(&rl); err != nil {
-						return err
+						return &badRequestError{err: err}
 					}
 					if err := h.configStore.UpdateRateLimit(ctx, &rl, tx); err != nil {
 						return err
@@ -1281,16 +1397,17 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 				}
 			}
 			rl := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        d.rateLimit.TokenMaxLimit,
-				TokenResetDuration:   d.rateLimit.TokenResetDuration,
-				RequestMaxLimit:      d.rateLimit.RequestMaxLimit,
-				RequestResetDuration: d.rateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           d.rateLimit.TokenMaxLimit,
+				TokenResetDuration:      d.rateLimit.TokenResetDuration,
+				RequestMaxLimit:         d.rateLimit.RequestMaxLimit,
+				RequestResetDuration:    d.rateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(d.rateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := validateRateLimit(&rl); err != nil {
-				return err
+				return &badRequestError{err: err}
 			}
 			if err := h.configStore.CreateRateLimit(ctx, &rl, tx); err != nil {
 				return err
@@ -1394,14 +1511,16 @@ func (h *GovernanceHandler) deleteVKModelConfig(ctx context.Context, tx *gorm.DB
 	return nil
 }
 
-// rateLimitFromRequestFields builds a transient TableRateLimit (limit/duration fields only)
-// for the VK governance sync, from the shared rate-limit request field shape.
-func rateLimitFromRequestFields(tokenMax *int64, tokenDur *string, reqMax *int64, reqDur *string) *configstoreTables.TableRateLimit {
-	return &configstoreTables.TableRateLimit{
-		TokenMaxLimit:        tokenMax,
-		TokenResetDuration:   tokenDur,
-		RequestMaxLimit:      reqMax,
-		RequestResetDuration: reqDur,
+// rateLimitFromRequestFields builds the transient rate limit settings the VK governance sync
+// applies, from the shared rate-limit request field shape. A nil exclude keeps a stored limit's
+// cached read flag and leaves a new one counting cached reads.
+func rateLimitFromRequestFields(tokenMax *int64, tokenDur *string, reqMax *int64, reqDur *string, exclude *bool) *UpdateRateLimitRequest {
+	return &UpdateRateLimitRequest{
+		TokenMaxLimit:           tokenMax,
+		TokenResetDuration:      tokenDur,
+		RequestMaxLimit:         reqMax,
+		RequestResetDuration:    reqDur,
+		ExcludeCachedReadTokens: exclude,
 	}
 }
 
@@ -1444,9 +1563,9 @@ func buildVKCreateModelBudgets(provider *string, providerName string, mbs []vkMo
 	}
 	out := make([]vkModelConfigDesired, 0, len(mbs))
 	for _, mb := range mbs {
-		var rl *configstoreTables.TableRateLimit
+		var rl *UpdateRateLimitRequest
 		if mb.RateLimit != nil {
-			rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration)
+			rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration, mb.RateLimit.ExcludeCachedReadTokens)
 		}
 		out = append(out, vkModelConfigDesired{
 			provider:          provider,
@@ -1474,12 +1593,12 @@ func buildVKUpdateModelBudgets(provider *string, providerName string, mbs []vkMo
 	out := make([]vkModelConfigDesired, 0, len(mbs))
 	for _, mb := range mbs {
 		rlRemove := false
-		var rl *configstoreTables.TableRateLimit
+		var rl *UpdateRateLimitRequest
 		if mb.RateLimit != nil {
 			if isRateLimitRemovalRequest(mb.RateLimit) {
 				rlRemove = true
 			} else {
-				rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration)
+				rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration, mb.RateLimit.ExcludeCachedReadTokens)
 			}
 		}
 		out = append(out, vkModelConfigDesired{
@@ -1684,6 +1803,8 @@ func applyExternalQuotaBudgets(ctx context.Context, resolver ExternalQuotaBudget
 	// none — we must NOT fall back to the misleading VK rows. This mirrors the UI's
 	// managing-profile branch and getVirtualKeyQuota, so all read paths agree.
 	vk.IsAccessProfileManaged = ext.Managed
+	// The key's own flag described its own rows, which are no longer the ones shown.
+	vk.CalendarAligned = ext.CalendarAligned
 	budgets := make([]configstoreTables.TableBudget, len(ext.Budgets))
 	for i := range ext.Budgets {
 		budgets[i] = ext.Budgets[i].TableBudget
@@ -1890,6 +2011,8 @@ type UpdateProviderGovernanceRequest struct {
 }
 
 // RegisterRoutes registers all governance routes with the default OSS family handlers.
+// The enterprise server locks the whole /api/governance/ group for writes while a usage sync runs, so keep
+// governance write routes under that prefix.
 func (h *GovernanceHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	h.RegisterRoutesWithOverrides(r, GovernanceRouteOverrides{}, middlewares...)
 }
@@ -1921,8 +2044,6 @@ func (h *GovernanceHandler) RegisterRoutesWithOverrides(r *router.Router, overri
 	// Budget and Rate Limit GET operations
 	r.GET("/api/governance/budgets", lib.ChainMiddlewares(h.getBudgets, middlewares...))
 	r.GET("/api/governance/rate-limits", lib.ChainMiddlewares(h.getRateLimits, middlewares...))
-
-	// Routing Rules CRUD operations
 
 	// Model Config CRUD operations
 	r.GET("/api/governance/model-configs", lib.ChainMiddlewares(h.getModelConfigs, middlewares...))
@@ -1990,12 +2111,12 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	// Check if "from_memory" query parameter is set to true
 	fromMemory := string(ctx.QueryArgs().Peek("from_memory")) == "true"
 	if fromMemory {
-		// The in-memory cache holds no VK↔user assignments (GovernanceData.Users carries
-		// only budget/rate-limit ids), so a user_id filter cannot be applied here. Reject
-		// the combination rather than silently dropping the filter: the database path
-		// fails closed on user_id, and returning every cached key instead would be the
-		// exact inverse of that contract. Metadata filters are applied below; the
-		// other filters keep their long-standing ignored-under-from_memory behaviour.
+		// The from_memory listing carries no VK↔user assignments, so a user_id filter
+		// cannot be applied here. Reject the combination rather than silently dropping
+		// the filter: the database path fails closed on user_id, and returning every
+		// cached key instead would be the exact inverse of that contract. Metadata
+		// filters are applied below; the other filters keep their long-standing
+		// ignored-under-from_memory behaviour.
 		if len(ctx.QueryArgs().Peek("user_id")) > 0 {
 			SendError(ctx, 400, "user_id filter is not supported with from_memory=true; omit from_memory to filter virtual keys by user")
 			return
@@ -2007,7 +2128,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 400, err.Error())
 			return
 		}
-		data := h.governanceManager.GetGovernanceData(ctx)
+		data := h.manager.GetGovernanceData(ctx)
 		if data == nil {
 			SendError(ctx, 500, "Governance data is not available")
 			return
@@ -2039,6 +2160,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
 		h.applyBusinessUnits(ctx, hydratedVKs)
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(hydratedVKs)
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": hydratedVKs,
 			"count":        len(hydratedVKs),
@@ -2114,7 +2238,13 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		} else if params.Offset < 0 {
 			params.Offset = 0
 		}
-		virtualKeys, totalCount, err := h.configStore.GetVirtualKeysPaginated(ctx, params)
+		var virtualKeys []configstoreTables.TableVirtualKey
+		var totalCount int64
+		if IsUsageSort(params.SortBy) {
+			virtualKeys, totalCount, err = h.getVirtualKeysSortedByUsage(ctx, params)
+		} else {
+			virtualKeys, totalCount, err = h.configStore.GetVirtualKeysPaginated(ctx, params)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve virtual keys: %v", err)
 			SendError(ctx, 500, "Failed to retrieve virtual keys")
@@ -2131,6 +2261,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		}
 		h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 		h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": virtualKeys,
 			"count":        len(virtualKeys),
@@ -2158,6 +2291,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	}
 	h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 	h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_keys": virtualKeys,
 		"count":        len(virtualKeys),
@@ -2165,6 +2301,18 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		"limit":        len(virtualKeys),
 		"offset":       0,
 	})
+}
+
+// redactValuesRequested reports whether the request sets redact_values=true.
+func redactValuesRequested(ctx *fasthttp.RequestCtx) bool {
+	return string(ctx.QueryArgs().Peek("redact_values")) == "true"
+}
+
+// maskVirtualKeyValues masks each key's value, keeping the first and last 4 characters.
+func maskVirtualKeyValues(vks []*configstoreTables.TableVirtualKey) {
+	for _, vk := range vks {
+		vk.Value = *vk.Value.Redacted()
+	}
 }
 
 // parseVirtualKeyMetadataFilters collects metadata_<key>=<value> query parameters, the same
@@ -2209,18 +2357,26 @@ func virtualKeyMatchesMetadataFilters(vk *configstoreTables.TableVirtualKey, fil
 	return true
 }
 
-// relayGrantNames turns the request's grants into names, refusing a name given twice.
-func relayGrantNames(grants []relayGrantBody) ([]string, error) {
-	seen := make(map[string]bool, len(grants))
-	names := make([]string, 0, len(grants))
-	for _, g := range grants {
+// relayGrantRows turns the request's relay_configs into grant rows, or, when only the deprecated
+// relay_grants is sent, grants each relay it names on every route. It refuses a relay given twice;
+// the store checks the relays and routes exist.
+func relayGrantRows(configs []relayConfigBody, grants []relayGrantBody) ([]configstoreTables.TableVirtualKeyRelayGrant, error) {
+	if configs == nil {
+		configs = make([]relayConfigBody, 0, len(grants))
+		for _, g := range grants {
+			configs = append(configs, relayConfigBody{RelayName: g.RelayName, Routes: schemas.WhiteList{"*"}})
+		}
+	}
+	seen := make(map[string]bool, len(configs))
+	rows := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(configs))
+	for _, g := range configs {
 		if seen[g.RelayName] {
 			return nil, &badRequestError{err: fmt.Errorf("duplicate relay_name: %s", g.RelayName)}
 		}
 		seen[g.RelayName] = true
-		names = append(names, g.RelayName)
+		rows = append(rows, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: g.Routes})
 	}
-	return names, nil
+	return rows, nil
 }
 
 func classifyRelayGrantError(err error) error {
@@ -2289,7 +2445,7 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration): %s", b.ResetDuration))
+				SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration))
 				return
 			}
 			if seenDurations[b.ResetDuration] {
@@ -2339,11 +2495,14 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	var vk configstoreTables.TableVirtualKey
+	// The key's value as generated: saving encrypts vk.Value in place.
+	var value schemas.SecretVar
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		value = *schemas.NewSecretVar(governance.GenerateVirtualKey())
 		vk = configstoreTables.TableVirtualKey{
 			ID:                uuid.NewString(),
 			Name:              req.Name,
-			Value:             *schemas.NewSecretVar(governance.GenerateVirtualKey()),
+			Value:             value,
 			Description:       req.Description,
 			TeamID:            req.TeamID,
 			CustomerID:        req.CustomerID,
@@ -2421,9 +2580,9 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				// Provider-config budgets/rate-limit are stored in the VK-scoped model config
 				// for this provider (written by syncVKGovernanceToModelConfigs).
 				providerNameStr := string(providerName)
-				var pcRateLimit *configstoreTables.TableRateLimit
+				var pcRateLimit *UpdateRateLimitRequest
 				if pc.RateLimit != nil {
-					pcRateLimit = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration)
+					pcRateLimit = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 				}
 				vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 					provider:              &providerNameStr,
@@ -2441,9 +2600,9 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		// Fold VK top-level + per-provider governance into VK-scoped model configs.
-		var topRateLimit *configstoreTables.TableRateLimit
+		var topRateLimit *UpdateRateLimitRequest
 		if req.RateLimit != nil {
-			topRateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration)
+			topRateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration, req.RateLimit.ExcludeCachedReadTokens)
 		}
 		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, &vk, vkModelConfigDesired{
 			budgetsProvided:   true,
@@ -2501,12 +2660,12 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				return classifyAgentGrantReplacementError(err)
 			}
 		}
-		if req.RelayGrants != nil {
-			names, err := relayGrantNames(req.RelayGrants)
+		if req.RelayConfigs != nil || req.RelayGrants != nil {
+			grants, err := relayGrantRows(req.RelayConfigs, req.RelayGrants)
 			if err != nil {
 				return err
 			}
-			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, names, tx); err != nil {
+			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, grants, tx); err != nil {
 				return classifyRelayGrantError(err)
 			}
 		}
@@ -2525,21 +2684,31 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "virtual_key.created", "virtual_key", vk.ID, vk.Name, nil, auditVirtualKey(&vk))
-	preloadedVk, err := h.governanceManager.ReloadVirtualKey(ctx, vk.ID)
-	if err != nil {
+	if err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
 		if saved, readErr := h.configStore.GetVirtualKey(ctx, vk.ID); readErr == nil && saved != nil {
 			h.hydrateVKGovernance(ctx, saved)
 			rec.SetAfter(auditVirtualKey(saved))
 		}
 		logger.Error("failed to reload virtual key after create: %v", err)
-		SendError(ctx, 500, "Virtual key created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual key created")
+		return
+	}
+	// The row the response shows, read back with the retries a reload gives its re-read; a read that
+	// still fails is answered as a failed read-back, not with the row as written.
+	preloadedVk, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableVirtualKey, error) {
+		return h.configStore.GetVirtualKey(readCtx, vk.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back created virtual key: %v", err)
+		sendReadBackFailure(ctx, err, "Virtual key created", func(error) { SendError(ctx, 404, "Virtual key not found") })
 		return
 	}
 	// Reverse-map governance from the model configs just written, for display.
 	h.hydrateVKGovernance(ctx, preloadedVk)
 
 	rec.SetAfter(auditVirtualKey(preloadedVk))
+	h.overlayVirtualKeyUsage(ctx, preloadedVk)
 	SendJSON(ctx, map[string]any{
 		"message":     "Virtual key created successfully",
 		"virtual_key": preloadedVk,
@@ -2552,30 +2721,30 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 	// Check if "from_memory" query parameter is set to true
 	fromMemory := string(ctx.QueryArgs().Peek("from_memory")) == "true"
 	if fromMemory {
-		data := h.governanceManager.GetGovernanceData(ctx)
+		data := h.manager.GetGovernanceData(ctx)
 		if data == nil {
 			SendError(ctx, 500, "Governance data is not available")
 			return
 		}
-		byKey := buildVKModelConfigIndex(data.ModelConfigs)
-		perModelByKey := buildVKModelBudgetsIndex(data.ModelConfigs)
-		for _, vk := range data.VirtualKeys {
-			if vk.ID == vkID {
-				clone := *vk
-				pcs := make([]configstoreTables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
-				copy(pcs, vk.ProviderConfigs)
-				clone.ProviderConfigs = pcs
-				applyVKGovernanceFromModelConfigs(&clone, byKey, perModelByKey)
-				h.applyExternalBudgets(ctx, &clone)
-				h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
-				h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
-				SendJSON(ctx, map[string]interface{}{
-					"virtual_key": &clone,
-				})
-				return
-			}
+		vk := data.VirtualKeys[vkID]
+		if vk == nil {
+			SendError(ctx, 404, "Virtual key not found")
+			return
 		}
-		SendError(ctx, 404, "Virtual key not found")
+		clone := *vk
+		pcs := make([]configstoreTables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
+		copy(pcs, vk.ProviderConfigs)
+		clone.ProviderConfigs = pcs
+		applyVKGovernanceFromModelConfigs(&clone, buildVKModelConfigIndex(data.ModelConfigs), buildVKModelBudgetsIndex(data.ModelConfigs))
+		h.applyExternalBudgets(ctx, &clone)
+		h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
+		h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
+		}
+		SendJSON(ctx, map[string]interface{}{
+			"virtual_key": &clone,
+		})
 		return
 	}
 	vk, err := h.configStore.GetVirtualKey(ctx, vkID)
@@ -2602,6 +2771,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{vk})
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_key":     vk,
 		"virtual_mcp_ids": vmcpIDs,
@@ -2710,11 +2882,18 @@ func (h *GovernanceHandler) mutateVirtualKeyBudgetOverride(ctx *fasthttp.Request
 		event = "virtual_key.budget_override_removed"
 	}
 	lib.RecordAuditChange(ctx, event, "virtual_key", vkID, vkName, before, auditBudgetOverride(budget))
-	if _, err := h.governanceManager.ReloadVirtualKey(ctx, vkID); err != nil {
+	if err := h.manager.ReloadVirtualKey(ctx, vkID); err != nil {
 		logger.Error("failed to reload virtual key after budget override: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "budget override saved but virtual key reload failed")
+		if clear {
+			SendReloadFailure(ctx, "Budget override removed")
+		} else {
+			SendReloadFailure(ctx, "Budget override updated")
+		}
 		return
 	}
+	shown := []configstoreTables.TableBudget{*budget}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{shown}, nil)
+	budget = &shown[0]
 	SendJSON(ctx, BudgetOverrideResponse{
 		Budget:            budget,
 		EffectiveMaxLimit: budget.EffectiveMaxLimit(),
@@ -2942,15 +3121,19 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					}
 					// Provider-config governance is stored in the VK-scoped model config for this provider.
 					pName := string(providerName)
-					var pcRL *configstoreTables.TableRateLimit
-					if pc.RateLimit != nil {
-						pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration)
+					// A rate limit with no caps and no windows is a removal on an update, as for an
+					// existing config, so a new config never stores a limit with nothing to limit.
+					rlRemove := isRateLimitRemovalRequest(pc.RateLimit)
+					var pcRL *UpdateRateLimitRequest
+					if pc.RateLimit != nil && !rlRemove {
+						pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 						provider:              &pName,
 						budgetsProvided:       true,
 						budgets:               pc.Budgets,
 						rateLimitProvided:     pc.RateLimit != nil,
+						rateLimitRemove:       rlRemove,
 						rateLimit:             pcRL,
 						reconcileModelBudgets: pc.ModelBudgets != nil,
 					})
@@ -3015,12 +3198,12 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					// leaves existing budgets unchanged; an explicit set reconciles them.
 					pName := string(providerName)
 					rlRemove := false
-					var pcRL *configstoreTables.TableRateLimit
+					var pcRL *UpdateRateLimitRequest
 					if pc.RateLimit != nil {
 						if isRateLimitRemovalRequest(pc.RateLimit) {
 							rlRemove = true
 						} else {
-							pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration)
+							pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 						}
 					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
@@ -3073,11 +3256,23 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			if isRateLimitRemovalRequest(req.RateLimit) {
 				top.rateLimitRemove = true
 			} else {
-				top.rateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration)
+				top.rateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration, req.RateLimit.ExcludeCachedReadTokens)
 			}
 		}
 		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, vk, top, vkGovProviders, req.ProviderConfigs != nil, usageReset); err != nil {
 			return err
+		}
+		// A calendar switch reaches every tier of the key, those this request leaves alone included,
+		// in both directions. It is written on each key-scoped model config as one column, touching no
+		// budget row, so the write itself resets no usage; after a switch off, a window already past its
+		// rolling reset resets at the next sweep, as the key's own limits do. Written by table name: a
+		// blank model would have the row's save hook validate zero values.
+		if req.CalendarAligned != nil {
+			if err := tx.Table(configstoreTables.TableModelConfig{}.TableName()).
+				Where("scope = ? AND scope_id = ?", configstoreTables.ModelConfigScopeVirtualKey, vk.ID).
+				Update("calendar_aligned", vk.CalendarAligned).Error; err != nil {
+				return fmt.Errorf("failed to write calendar alignment to the virtual key's tiers: %w", err)
+			}
 		}
 		if req.MCPConfigs != nil {
 			// Check for duplicate MCPClientName values among all configs before processing
@@ -3180,12 +3375,12 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 				return classifyAgentGrantReplacementError(err)
 			}
 		}
-		if req.RelayGrants != nil {
-			names, err := relayGrantNames(req.RelayGrants)
+		if req.RelayConfigs != nil || req.RelayGrants != nil {
+			grants, err := relayGrantRows(req.RelayConfigs, req.RelayGrants)
 			if err != nil {
 				return err
 			}
-			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, names, tx); err != nil {
+			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, grants, tx); err != nil {
 				return classifyRelayGrantError(err)
 			}
 		}
@@ -3232,54 +3427,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	h.hydrateVKGovernance(ctx, preloadedVk)
 	rec := lib.RecordAuditChange(ctx, "virtual_key.updated", "virtual_key", vk.ID, vk.Name, before, auditVirtualKey(preloadedVk))
 
-	if _, err := h.governanceManager.ReloadVirtualKey(ctx, vk.ID); err != nil {
-		// Should never happen but just in case
-		logger.Error("failed to reload virtual key after update: %v", err)
-		SendError(ctx, 500, "Virtual key updated in database but failed to reload in-memory state")
-		return
-	}
-	// Clear usage in the store that actually enforces spend. This must run after
-	// the reload, not before: ReloadVirtualKey rebuilds the virtual key in memory
-	// and deliberately carries the cached CurrentUsage forward, which would undo
-	// the reset. Enterprise additionally propagates this to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.governanceManager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerVirtualKey, ID: vk.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage after update: %v", err)
-			SendError(ctx, 500, "Virtual key updated but budget usage reset did not take effect")
-			return
-		}
-	}
-	if alignmentSwitchedOn {
-		// The VK's own windows, plus every model config that inherits the flag from
-		// it: provider governance carries no alignment field of its own, so a VK
-		// switch is the only event that aligns those budgets and their rate limits.
-		// Reload is allowed to return no entity; fall back to the row already held.
-		adoptBudgets, adoptRateLimitID := vk.Budgets, vk.RateLimitID
-		if preloadedVk != nil {
-			adoptBudgets, adoptRateLimitID = preloadedVk.Budgets, preloadedVk.RateLimitID
-		}
-		if err := h.adoptCalendarAlignment(ctx, true,
-			BudgetUsageResetOwner{Kind: BudgetOwnerVirtualKey, ID: vk.ID}, adoptBudgets, adoptRateLimitID); err != nil {
-			logger.Error("failed to adopt calendar alignment for virtual key: %v", err)
-			SendError(ctx, 500, "Virtual key updated but calendar alignment did not take effect")
-			return
-		}
-		modelConfigs, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vk.ID})
-		if err != nil {
-			logger.Error("failed to load model configs for calendar alignment adoption: %v", err)
-			SendError(ctx, 500, "Virtual key updated but calendar alignment did not take effect")
-			return
-		}
-		for i := range modelConfigs {
-			if err := h.adoptCalendarAlignment(ctx, true,
-				BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: modelConfigs[i].ID}, modelConfigs[i].Budgets, modelConfigs[i].RateLimitID); err != nil {
-				logger.Error("failed to adopt calendar alignment for model config %s: %v", modelConfigs[i].ID, err)
-				SendError(ctx, 500, "Virtual key updated but calendar alignment did not take effect")
-				return
-			}
-		}
-	}
-
 	// Per-user credential reconciliation when the VK's MCP allowlist
 	// changed. Mirrors the AP-propagation path: the store orphans /
 	// reactivates credentials keyed to this VK (vk-keyed creds) and to the
@@ -3299,14 +3446,55 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	if _, err := h.governanceManager.ReloadVirtualKey(ctx, vk.ID); err != nil {
-		// Should never happen but just in case
+	if err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		logger.Error("failed to reload virtual key after update: %v", err)
-		SendError(ctx, 500, "Virtual key updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual key updated")
 		return
+	}
+	// Clear usage in the store that actually enforces spend. This must run after
+	// the reload, not before: ReloadVirtualKey rebuilds the virtual key in memory
+	// and deliberately carries the cached CurrentUsage forward, which would undo
+	// the reset. Enterprise additionally propagates this to cluster peers.
+	if len(usageReset.budgetIDs) > 0 {
+		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerVirtualKey, ID: vk.ID}, usageReset.budgetIDs); err != nil {
+			logger.Error("failed to reset in-memory budget usage after update: %v", err)
+			SendReloadFailure(ctx, "Virtual key updated")
+			return
+		}
+	}
+	if alignmentSwitchedOn {
+		// The VK's own windows, plus every tier: each key-scoped model config took the
+		// key's flag in the transaction above. The row read after the commit holds the
+		// limits; fall back to the row the transaction held when that read failed.
+		adoptBudgets, adoptRateLimitID := vk.Budgets, vk.RateLimitID
+		if preloadedVk != nil {
+			adoptBudgets, adoptRateLimitID = preloadedVk.Budgets, preloadedVk.RateLimitID
+		}
+		if err := h.adoptCalendarAlignment(ctx, true,
+			BudgetUsageResetOwner{Kind: BudgetOwnerVirtualKey, ID: vk.ID}, adoptBudgets, adoptRateLimitID); err != nil {
+			logger.Error("failed to adopt calendar alignment for virtual key: %v", err)
+			SendReloadFailure(ctx, "Virtual key updated")
+			return
+		}
+		modelConfigs, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vk.ID})
+		if err != nil {
+			logger.Error("failed to load model configs for calendar alignment adoption: %v", err)
+			SendReloadFailure(ctx, "Virtual key updated")
+			return
+		}
+		for i := range modelConfigs {
+			if err := h.adoptCalendarAlignment(ctx, true,
+				BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: modelConfigs[i].ID}, modelConfigs[i].Budgets, modelConfigs[i].RateLimitID); err != nil {
+				logger.Error("failed to adopt calendar alignment for model config %s: %v", modelConfigs[i].ID, err)
+				SendReloadFailure(ctx, "Virtual key updated")
+				return
+			}
+		}
 	}
 
 	rec.SetAfter(auditVirtualKey(preloadedVk))
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	h.overlayVirtualKeyUsage(ctx, preloadedVk)
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key updated successfully",
 		"virtual_key": preloadedVk,
@@ -3316,7 +3504,11 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 // rotateVirtualKeyByID rotates one virtual key through the shared
 // VirtualKeyRotator so the endpoints and background producers stay identical.
 func (h *GovernanceHandler) rotateVirtualKeyByID(ctx context.Context, vkID string) (*configstoreTables.TableVirtualKey, error) {
-	return NewVirtualKeyRotator(h.configStore, h.governanceManager).RotateVirtualKey(ctx, vkID)
+	rotator, err := NewVirtualKeyRotator(h.configStore, h.manager, h.live)
+	if err != nil {
+		return nil, err
+	}
+	return rotator.RotateVirtualKey(ctx, vkID)
 }
 
 // recordVirtualKeyRotated records a rotation without either key value.
@@ -3327,21 +3519,18 @@ func recordVirtualKeyRotated(ctx *fasthttp.RequestCtx, vk *configstoreTables.Tab
 	lib.RecordAuditChange(ctx, "virtual_key.rotated", "virtual_key", vk.ID, vk.Name, nil, map[string]any{"virtual_key_id": vk.ID, "rotated": true})
 }
 
-// virtualKeyReloadWarning reports a rotation that was saved but not loaded into memory.
-const virtualKeyReloadWarning = "rotated, but the in-memory reload failed; the old value may still work until the key is saved again or Bifrost restarts"
-
 // rotateVirtualKey handles POST /api/governance/virtual-keys/{vk_id}/rotate - Rotate only the virtual key value
 func (h *GovernanceHandler) rotateVirtualKey(ctx *fasthttp.RequestCtx) {
 	vkID := ctx.UserValue("vk_id").(string)
 	preloadedVk, err := h.rotateVirtualKeyByID(ctx, vkID)
-	if errors.Is(err, ErrVirtualKeyRotatedReloadFailed) && preloadedVk != nil {
+	if lib.IsSavedNotApplied(err) && preloadedVk != nil {
 		// The new value is saved; returning it is the only way the caller ever sees it.
 		logger.Error("failed to reload rotated virtual key %s: %v", vkID, err)
 		recordVirtualKeyRotated(ctx, preloadedVk)
 		SendJSON(ctx, map[string]interface{}{
 			"message":     "Virtual key rotated, but the in-memory reload failed; the old value may still work until the key is saved again or Bifrost restarts",
-			"warning":     virtualKeyReloadWarning,
 			"virtual_key": preloadedVk,
+			"loaded":      false,
 		})
 		return
 	}
@@ -3355,9 +3544,11 @@ func (h *GovernanceHandler) rotateVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	recordVirtualKeyRotated(ctx, preloadedVk)
+	h.overlayVirtualKeyUsage(ctx, preloadedVk)
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key rotated successfully",
 		"virtual_key": preloadedVk,
+		"loaded":      true,
 	})
 }
 
@@ -3390,15 +3581,19 @@ func (h *GovernanceHandler) rotateVirtualKeys(ctx *fasthttp.RequestCtx) {
 
 	rotated := make([]*configstoreTables.TableVirtualKey, 0, len(ids))
 	failures := make(map[string]string)
-	reloadFailures := make(map[string]string)
+	// loaded says, per rotated key, whether memory reloaded it; a key that did not keeps
+	// accepting its old value until it is reloaded.
+	loaded := make(map[string]bool)
 	for _, id := range ids {
 		vk, err := h.rotateVirtualKeyByID(ctx, id)
-		if errors.Is(err, ErrVirtualKeyRotatedReloadFailed) && vk != nil {
+		loaded[id] = true
+		if lib.IsSavedNotApplied(err) && vk != nil {
 			logger.Error("failed to reload rotated virtual key %s: %v", id, err)
-			reloadFailures[id] = virtualKeyReloadWarning
+			loaded[id] = false
 			err = nil
 		}
 		if err != nil {
+			delete(loaded, id)
 			if errors.Is(err, configstore.ErrNotFound) {
 				failures[id] = "virtual key not found"
 			} else {
@@ -3407,8 +3602,11 @@ func (h *GovernanceHandler) rotateVirtualKeys(ctx *fasthttp.RequestCtx) {
 			logger.Error("failed to rotate virtual key %s: %v", id, err)
 			continue
 		}
-		rotated = append(rotated, vk)
 		recordVirtualKeyRotated(ctx, vk)
+		// A rotation leaves the key's limits as they were, so memory's usage for them stands
+		// whether or not the reload took the new value.
+		h.overlayVirtualKeyUsage(ctx, vk)
+		rotated = append(rotated, vk)
 	}
 
 	response := map[string]interface{}{
@@ -3418,8 +3616,8 @@ func (h *GovernanceHandler) rotateVirtualKeys(ctx *fasthttp.RequestCtx) {
 	if len(failures) > 0 {
 		response["errors"] = failures
 	}
-	if len(reloadFailures) > 0 {
-		response["warnings"] = reloadFailures
+	if len(loaded) > 0 {
+		response["loaded"] = loaded
 	}
 	if len(rotated) == 0 {
 		response["message"] = "Failed to rotate virtual keys"
@@ -3454,15 +3652,14 @@ func (h *GovernanceHandler) deleteVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete virtual key")
 		return
 	}
-	// Removing key from in-memory store. RemoveVirtualKey also evicts the
-	// VK's cached OAuth access tokens and header credentials internally,
-	// covering the rows the database delete above cascaded over.
-	err = h.governanceManager.RemoveVirtualKey(ctx, vk.ID)
-	if err != nil {
-		// But we ignore this error because its not
-		logger.Error("failed to remove virtual key: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "virtual_key.deleted", "virtual_key", vk.ID, vk.Name, auditVirtualKey(vk), nil)
+	// RemoveVirtualKey also evicts the key's cached OAuth access tokens and header credentials,
+	// covering the rows the database delete above cascaded over.
+	if err := h.manager.RemoveVirtualKey(ctx, vk.ID); err != nil {
+		logger.Error("failed to remove virtual key %s from memory after its delete: %v", vk.ID, err)
+		SendReloadFailure(ctx, "Virtual key deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Virtual key deleted successfully",
 	})
@@ -3478,17 +3675,32 @@ func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
 	limitStr := string(ctx.QueryArgs().Peek("limit"))
 	offsetStr := string(ctx.QueryArgs().Peek("offset"))
 	search := string(ctx.QueryArgs().Peek("search"))
+	sortBy, desc, ok := ListSortParams(ctx, "order", teamSortValues...)
+	if !ok {
+		return
+	}
 
-	if limitStr != "" || offsetStr != "" || search != "" {
+	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
 		limit, _ := strconv.Atoi(limitStr)
 		offset, _ := strconv.Atoi(offsetStr)
 		limit, offset = ClampPaginationParams(limit, offset)
-		teams, totalCount, err := h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
-			Limit:      limit,
-			Offset:     offset,
-			Search:     search,
-			CustomerID: customerID,
-		})
+		fetch := func(offset, limit int) ([]configstoreTables.TableTeam, int64, error) {
+			return h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
+				Limit:      limit,
+				Offset:     offset,
+				Search:     search,
+				CustomerID: customerID,
+			})
+		}
+		var teams []configstoreTables.TableTeam
+		var totalCount int64
+		var err error
+		if sortBy == "" {
+			teams, totalCount, err = fetch(offset, limit)
+		} else if teams, totalCount, err = LoadAllPages(fetch); err == nil {
+			h.sortTeams(ctx, teams, sortBy, desc)
+			teams = PageOf(teams, offset, limit)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve teams: %v", err)
 			SendError(ctx, 500, fmt.Sprintf("Failed to retrieve teams: %v", err))
@@ -3558,13 +3770,14 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 		}
 		if req.RateLimit != nil {
 			rateLimit := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:   req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-				RequestResetDuration: req.RateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+				TokenResetDuration:      req.RateLimit.TokenResetDuration,
+				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+				RequestResetDuration:    req.RateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
 				return err
@@ -3582,7 +3795,7 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 				return &badRequestError{err: fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)}
 			}
 			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
+				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
 			}
 			if seenDurations[b.ResetDuration] {
 				return &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
@@ -3615,16 +3828,26 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 	}
 	// Reloading team from in-memory store
 	rec := lib.RecordAuditChange(ctx, "team.created", "team", team.ID, team.Name, nil, auditTeam(&team))
-	preloadedTeam, err := h.governanceManager.ReloadTeam(ctx, team.ID)
-	if err != nil {
+	if err := h.manager.ReloadTeam(ctx, team.ID); err != nil {
 		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
 		if saved, readErr := h.configStore.GetTeam(ctx, team.ID); readErr == nil && saved != nil {
 			rec.SetAfter(auditTeam(saved))
 		}
 		logger.Error("failed to reload team after create: %v", err)
-		SendError(ctx, 500, "Team created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Team created")
 		return
 	}
+	// The row the response shows, read back with the retries a reload gives its re-read; a read that
+	// still fails is answered as a failed read-back, not with the row as written.
+	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableTeam, error) {
+		return h.configStore.GetTeam(readCtx, team.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back created team: %v", err)
+		sendReadBackFailure(ctx, err, "Team created", func(error) { SendError(ctx, 404, "Team not found") })
+		return
+	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
 	rec.SetAfter(auditTeam(preloadedTeam))
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team created successfully",
@@ -3679,7 +3902,7 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	// keys, and one that is invisible in the profile's editor. Every other field here, and every edit
 	// to a team that holds no profile, is untouched.
 	if teamUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderTeam, teamID)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, governance.LegacyLimitHolderTeam, teamID)
 		if err != nil {
 			// Fail closed: without knowing whether something else governs this team, accepting a budget
 			// could put a second cap on its keys.
@@ -3780,13 +4003,14 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 			} else {
 				// Create new rate limit
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -3830,38 +4054,42 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	// would clear usage against stale in-memory config while the database already
 	// holds the new one, and still answer 200 with the pre-update team.
 	rec := lib.RecordAuditChange(ctx, "team.updated", "team", team.ID, team.Name, before, auditTeam(team))
-	preloadedTeam, err := h.governanceManager.ReloadTeam(ctx, team.ID)
-	if err != nil {
+	if err := h.manager.ReloadTeam(ctx, team.ID); err != nil {
 		logger.Error("failed to reload team: %v", err)
-		SendError(ctx, 500, "Team updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Team updated")
 		return
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
 	// otherwise undo the reset. Enterprise propagates it to cluster peers.
 	if len(usageReset.budgetIDs) > 0 {
-		if err := h.governanceManager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, usageReset.budgetIDs); err != nil {
+		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, usageReset.budgetIDs); err != nil {
 			logger.Error("failed to reset in-memory budget usage for Team: %v", err)
-			SendError(ctx, 500, "Team updated but budget usage reset did not take effect")
+			SendReloadFailure(ctx, "Team updated")
 			return
 		}
 	}
-	// Reload is allowed to return no entity; fall back to the row already held.
-	adoptBudgets, adoptRateLimitID := team.Budgets, team.RateLimitID
-	if preloadedTeam != nil {
-		adoptBudgets, adoptRateLimitID = preloadedTeam.Budgets, preloadedTeam.RateLimitID
-	}
+	// The written row holds the budget and rate limit IDs the transaction stored.
 	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, adoptBudgets, adoptRateLimitID); err != nil {
+		BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, team.Budgets, team.RateLimitID); err != nil {
 		logger.Error("failed to adopt calendar alignment for Team: %v", err)
-		SendError(ctx, 500, "Team updated but calendar alignment did not take effect")
+		SendReloadFailure(ctx, "Team updated")
 		return
 	}
-	after := auditTeam(preloadedTeam)
-	if after == nil {
-		after = auditTeam(team)
+	// The row the response shows, read back once the reload, the usage reset and the calendar adoption
+	// ran, with the retries a reload gives its re-read; a read that still fails is answered as a failed
+	// read-back, not with the row as written.
+	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableTeam, error) {
+		return h.configStore.GetTeam(readCtx, team.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back updated team: %v", err)
+		sendReadBackFailure(ctx, err, "Team updated", func(error) { SendError(ctx, 404, "Team not found") })
+		return
 	}
-	rec.SetAfter(after)
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
+	rec.SetAfter(auditTeam(preloadedTeam))
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team updated successfully",
 		"team":    preloadedTeam,
@@ -3894,11 +4122,13 @@ func (h *GovernanceHandler) deleteTeam(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete team")
 		return
 	}
-	// The row goes first: removing the team re-reads the keys under it, which then no longer name it.
-	if err := h.governanceManager.RemoveTeam(ctx, team.ID); err != nil {
-		logger.Error("failed to remove team: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "team.deleted", "team", team.ID, team.Name, auditTeam(team), nil)
+	// The row goes first: the keys the delete cleared the team from are re-read, and no longer name it.
+	if err := h.manager.RemoveTeam(ctx, team.ID); err != nil {
+		logger.Error("failed to remove team %s from memory after its delete: %v", team.ID, err)
+		SendReloadFailure(ctx, "Team deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team deleted successfully",
 	})
@@ -3911,16 +4141,31 @@ func (h *GovernanceHandler) getCustomers(ctx *fasthttp.RequestCtx) {
 	limitStr := string(ctx.QueryArgs().Peek("limit"))
 	offsetStr := string(ctx.QueryArgs().Peek("offset"))
 	search := string(ctx.QueryArgs().Peek("search"))
+	sortBy, desc, ok := ListSortParams(ctx, "order", customerSortValues...)
+	if !ok {
+		return
+	}
 
-	if limitStr != "" || offsetStr != "" || search != "" {
+	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
 		limit, _ := strconv.Atoi(limitStr)
 		offset, _ := strconv.Atoi(offsetStr)
 		limit, offset = ClampPaginationParams(limit, offset)
-		customers, totalCount, err := h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
-			Limit:  limit,
-			Offset: offset,
-			Search: search,
-		})
+		fetch := func(offset, limit int) ([]configstoreTables.TableCustomer, int64, error) {
+			return h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
+				Limit:  limit,
+				Offset: offset,
+				Search: search,
+			})
+		}
+		var customers []configstoreTables.TableCustomer
+		var totalCount int64
+		var err error
+		if sortBy == "" {
+			customers, totalCount, err = fetch(offset, limit)
+		} else if customers, totalCount, err = LoadAllPages(fetch); err == nil {
+			h.sortCustomers(ctx, customers, sortBy, desc)
+			customers = PageOf(customers, offset, limit)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve customers: %v", err)
 			SendError(ctx, 500, "failed to retrieve customers")
@@ -4005,13 +4250,14 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		}
 		if req.RateLimit != nil {
 			rateLimit := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:   req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-				RequestResetDuration: req.RateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+				TokenResetDuration:      req.RateLimit.TokenResetDuration,
+				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+				RequestResetDuration:    req.RateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
 				return err
@@ -4036,16 +4282,26 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "customer.created", "customer", customer.ID, customer.Name, nil, auditCustomer(&customer))
-	preloadedCustomer, err := h.governanceManager.ReloadCustomer(ctx, customer.ID)
-	if err != nil {
+	if err := h.manager.ReloadCustomer(ctx, customer.ID); err != nil {
 		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
 		if saved, readErr := h.configStore.GetCustomer(ctx, customer.ID); readErr == nil && saved != nil {
 			rec.SetAfter(auditCustomer(saved))
 		}
 		logger.Error("failed to reload customer after create: %v", err)
-		SendError(ctx, 500, "Customer created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Customer created")
 		return
 	}
+	// The row the response shows, read back with the retries a reload gives its re-read; a read that
+	// still fails is answered as a failed read-back, not with the row as written.
+	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableCustomer, error) {
+		return h.configStore.GetCustomer(readCtx, customer.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back created customer: %v", err)
+		sendReadBackFailure(ctx, err, "Customer created", func(error) { SendError(ctx, 404, "Customer not found") })
+		return
+	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
 	rec.SetAfter(auditCustomer(preloadedCustomer))
 	SendJSON(ctx, map[string]interface{}{
 		"message":  "Customer created successfully",
@@ -4094,7 +4350,7 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	// that is invisible in the profile's editor. Editing a customer that holds no profile is
 	// untouched, and so is every field here but these two.
 	if customerUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderCustomer, customerID)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, governance.LegacyLimitHolderCustomer, customerID)
 		if err != nil {
 			// Fail closed: without knowing whether something else governs this customer, accepting a
 			// budget could put a second cap on its keys.
@@ -4178,13 +4434,14 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 			} else {
 				// Create new rate limit
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -4222,40 +4479,42 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	// and depends on it, so continuing would clear usage against stale in-memory
 	// config and still answer 200 with the pre-update customer.
 	rec := lib.RecordAuditChange(ctx, "customer.updated", "customer", customer.ID, customer.Name, before, auditCustomer(customer))
-	preloadedCustomer, err := h.governanceManager.ReloadCustomer(ctx, customer.ID)
-	if err != nil {
+	if err := h.manager.ReloadCustomer(ctx, customer.ID); err != nil {
 		logger.Error("failed to reload customer: %v", err)
-		SendError(ctx, 500, "Customer updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Customer updated")
 		return
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
 	// otherwise undo the reset. Enterprise propagates it to cluster peers.
 	if len(usageReset.budgetIDs) > 0 {
-		if err := h.governanceManager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, usageReset.budgetIDs); err != nil {
+		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, usageReset.budgetIDs); err != nil {
 			logger.Error("failed to reset in-memory budget usage for Customer: %v", err)
-			SendError(ctx, 500, "Customer updated but budget usage reset did not take effect")
+			SendReloadFailure(ctx, "Customer updated")
 			return
 		}
 	}
-	// Read the windows off the reload when it produced one, else off the row this
-	// handler already holds: ReloadCustomer is allowed to return no entity.
-	adoptBudgets, adoptRateLimitID := customer.Budgets, customer.RateLimitID
-	if preloadedCustomer != nil {
-		adoptBudgets, adoptRateLimitID = preloadedCustomer.Budgets, preloadedCustomer.RateLimitID
-	}
+	// The written row holds the budget and rate limit IDs the transaction stored.
 	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, adoptBudgets, adoptRateLimitID); err != nil {
+		BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, customer.Budgets, customer.RateLimitID); err != nil {
 		logger.Error("failed to adopt calendar alignment for Customer: %v", err)
-		SendError(ctx, 500, "Customer updated but calendar alignment did not take effect")
+		SendReloadFailure(ctx, "Customer updated")
 		return
 	}
-
-	after := auditCustomer(preloadedCustomer)
-	if after == nil {
-		after = auditCustomer(customer)
+	// The row the response shows, read back once the reload, the usage reset and the calendar adoption
+	// ran, with the retries a reload gives its re-read; a read that still fails is answered as a failed
+	// read-back, not with the row as written.
+	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableCustomer, error) {
+		return h.configStore.GetCustomer(readCtx, customer.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back updated customer: %v", err)
+		sendReadBackFailure(ctx, err, "Customer updated", func(error) { SendError(ctx, 404, "Customer not found") })
+		return
 	}
-	rec.SetAfter(after)
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
+	rec.SetAfter(auditCustomer(preloadedCustomer))
 	SendJSON(ctx, map[string]interface{}{
 		"message":  "Customer updated successfully",
 		"customer": preloadedCustomer,
@@ -4283,12 +4542,14 @@ func (h *GovernanceHandler) deleteCustomer(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete customer")
 		return
 	}
-	// The row goes first: removing the customer re-reads the keys and teams under it, which then no
-	// longer name it.
-	if err := h.governanceManager.RemoveCustomer(ctx, customer.ID); err != nil {
-		logger.Error("failed to remove customer: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "customer.deleted", "customer", customer.ID, customer.Name, auditCustomer(customer), nil)
+	// The row goes first: the keys and teams the delete cleared the customer from are re-read, and no
+	// longer name it.
+	if err := h.manager.RemoveCustomer(ctx, customer.ID); err != nil {
+		logger.Error("failed to remove customer %s from memory after its delete: %v", customer.ID, err)
+		SendReloadFailure(ctx, "Customer deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Customer deleted successfully",
 	})
@@ -4335,7 +4596,7 @@ func validateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
 			return fmt.Errorf("rate limit token reset duration is required")
 		}
 		if d, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err != nil || d <= 0 {
-			return fmt.Errorf("invalid rate limit token reset duration (must be a positive duration): %s", *rateLimit.TokenResetDuration)
+			return fmt.Errorf("invalid rate limit token reset duration (must be a positive duration or 'never'): %s", *rateLimit.TokenResetDuration)
 		}
 	}
 	if rateLimit.RequestMaxLimit != nil && (*rateLimit.RequestMaxLimit < 0 || *rateLimit.RequestMaxLimit == 0) {
@@ -4347,7 +4608,7 @@ func validateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
 			return fmt.Errorf("rate limit request reset duration is required")
 		}
 		if d, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err != nil || d <= 0 {
-			return fmt.Errorf("invalid rate limit request reset duration (must be a positive duration): %s", *rateLimit.RequestResetDuration)
+			return fmt.Errorf("invalid rate limit request reset duration (must be a positive duration or 'never'): %s", *rateLimit.RequestResetDuration)
 		}
 	}
 	return nil
@@ -4378,7 +4639,7 @@ func validateBudget(budget *configstoreTables.TableBudget) error {
 		return fmt.Errorf("budget reset duration is required")
 	}
 	if d, err := configstoreTables.ParseDuration(budget.ResetDuration); err != nil || d <= 0 {
-		return fmt.Errorf("invalid budget reset duration (must be a positive duration): %s", budget.ResetDuration)
+		return fmt.Errorf("invalid budget reset duration (must be a positive duration or 'never'): %s", budget.ResetDuration)
 	}
 	if budget.ResetConfig != nil {
 		if !configstoreTables.IsQuarterlyDuration(budget.ResetDuration) {
@@ -4397,7 +4658,7 @@ func validateBudget(budget *configstoreTables.TableBudget) error {
 func (h *GovernanceHandler) getModelConfigs(ctx *fasthttp.RequestCtx) {
 	fromMemory := string(ctx.QueryArgs().Peek("from_memory")) == "true"
 	if fromMemory {
-		data := h.governanceManager.GetGovernanceData(ctx)
+		data := h.manager.GetGovernanceData(ctx)
 		if data == nil {
 			SendError(ctx, 500, "Governance data is not available")
 			return
@@ -4724,13 +4985,9 @@ func (h *GovernanceHandler) rejectModelConfigSpellingCollision(ctx *fasthttp.Req
 		}
 		return strings.EqualFold(strings.TrimSpace(*a), strings.TrimSpace(*b))
 	}
-	// Compare on the key the governance store indexes by: catalog-aware when the manager is
-	// available (a provider-less dated alias collapses onto its base model), the
-	// catalog-independent canonical spelling otherwise.
-	indexKey := governance.CanonicalModelConfigName
-	if h.governanceManager != nil {
-		indexKey = h.governanceManager.ModelConfigIndexKey
-	}
+	// Compare on the key the governance store indexes by, which is catalog-aware: a
+	// provider-less dated alias collapses onto its base model.
+	indexKey := h.manager.ModelConfigIndexKey
 	want := indexKey(modelName, provider)
 	for i := range all {
 		existing := &all[i]
@@ -4821,7 +5078,7 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if d, err := configstoreTables.ParseDuration(req.Budgets[i].ResetDuration); err != nil || d <= 0 {
-			SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration): %s", req.Budgets[i].ResetDuration))
+			SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration or 'never'): %s", req.Budgets[i].ResetDuration))
 			return
 		}
 		if seenDurations[req.Budgets[i].ResetDuration] {
@@ -4845,13 +5102,14 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 		// Create rate limit if provided (mc references it via RateLimitID, so create first).
 		if req.RateLimit != nil {
 			rateLimit := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:   req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-				RequestResetDuration: req.RateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+				TokenResetDuration:      req.RateLimit.TokenResetDuration,
+				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+				RequestResetDuration:    req.RateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := validateRateLimit(&rateLimit); err != nil {
 				return err
@@ -4886,12 +5144,22 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 	}
 	// Reload model config in memory
 	rec := lib.RecordAuditChange(ctx, "model_config.created", "model_config", mc.ID, mc.ModelName, nil, &mc)
-	preloadedMC, err := h.governanceManager.ReloadModelConfig(ctx, mc.ID)
-	if err != nil {
+	if err := h.manager.ReloadModelConfig(ctx, mc.ID); err != nil {
 		logger.Error("failed to reload model config after create: %v", err)
-		SendError(ctx, 500, "Model config created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Model config created")
 		return
 	}
+	// The row the response shows, read back with the retries a reload gives its re-read; a read that
+	// still fails is answered as a failed read-back, not with the row as written.
+	preloadedMC, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableModelConfig, error) {
+		return h.configStore.GetModelConfigByID(readCtx, mc.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back created model config: %v", err)
+		sendReadBackFailure(ctx, err, "Model config created", func(error) { SendError(ctx, 404, "Model config not found") })
+		return
+	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedMC.Budgets}, []*configstoreTables.TableRateLimit{preloadedMC.RateLimit})
 	h.resolveModelConfigScopeName(ctx, preloadedMC, map[string]string{})
 	h.resolveModelConfigManagedBy(ctx, preloadedMC, map[string]configstoreTables.SourceRef{})
 	rec.SetAfter(preloadedMC)
@@ -4977,6 +5245,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 				rateLimit.TokenResetDuration = req.RateLimit.TokenResetDuration
 				rateLimit.RequestMaxLimit = req.RateLimit.RequestMaxLimit
 				rateLimit.RequestResetDuration = req.RateLimit.RequestResetDuration
+				applyExcludeCachedReadTokens(&rateLimit, req.RateLimit.ExcludeCachedReadTokens)
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
 				}
@@ -4987,13 +5256,14 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 			} else {
 				// Create new rate limit
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -5023,28 +5293,40 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, fmt.Sprintf("Failed to update model config: %v", err))
 		return
 	}
-	// Reload model config in memory (also reloads from DB to get full relationships).
+	// Reload model config in memory.
 	//
 	// Not swallowed on this path: the usage reset below is ordered after the reload
 	// and depends on it, so continuing would clear usage against stale in-memory
 	// config and still answer 200 with the pre-update model config.
 	rec := lib.RecordAuditChange(ctx, "model_config.updated", "model_config", mc.ID, mc.ModelName, before, mc)
-	updatedMC, err := h.governanceManager.ReloadModelConfig(ctx, mc.ID)
-	if err != nil {
+	if err := h.manager.ReloadModelConfig(ctx, mc.ID); err != nil {
 		logger.Error("failed to reload model config in memory: %v", err)
-		SendError(ctx, 500, "Model config updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Model config updated")
 		return
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
 	// otherwise undo the reset. Enterprise propagates it to cluster peers.
 	if len(usageReset.budgetIDs) > 0 {
-		if err := h.governanceManager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: mc.ID}, usageReset.budgetIDs); err != nil {
+		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: mc.ID}, usageReset.budgetIDs); err != nil {
 			logger.Error("failed to reset in-memory budget usage for Model config: %v", err)
-			SendError(ctx, 500, "Model config updated but budget usage reset did not take effect")
+			SendReloadFailure(ctx, "Model config updated")
 			return
 		}
 	}
+	// The row the response shows, read back once the reload and the usage reset ran, with the retries a
+	// reload gives its re-read; a read that still fails is answered as a failed read-back, not with the
+	// row as written.
+	updatedMC, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableModelConfig, error) {
+		return h.configStore.GetModelConfigByID(readCtx, mc.ID)
+	})
+	if err != nil {
+		logger.Error("failed to read back updated model config: %v", err)
+		sendReadBackFailure(ctx, err, "Model config updated", func(error) { SendError(ctx, 404, "Model config not found") })
+		return
+	}
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{updatedMC.Budgets}, []*configstoreTables.TableRateLimit{updatedMC.RateLimit})
 	h.resolveModelConfigScopeName(ctx, updatedMC, map[string]string{})
 	h.resolveModelConfigManagedBy(ctx, updatedMC, map[string]configstoreTables.SourceRef{})
 	rec.SetAfter(updatedMC)
@@ -5077,12 +5359,12 @@ func (h *GovernanceHandler) deleteModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete model config")
 		return
 	}
-	// Remove model config from in-memory store
-	if err := h.governanceManager.RemoveModelConfig(ctx, mcID); err != nil {
-		logger.Error("failed to remove model config from memory: %v", err)
-		// Continue anyway, the config is deleted from DB
-	}
 	lib.RecordAuditChange(ctx, "model_config.deleted", "model_config", mc.ID, mc.ModelName, mc, nil)
+	if err := h.manager.RemoveModelConfig(ctx, mcID); err != nil {
+		logger.Error("failed to remove model config %s from memory after its delete: %v", mcID, err)
+		SendReloadFailure(ctx, "Model config deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Model config deleted successfully",
 	})
@@ -5128,7 +5410,7 @@ func (h *GovernanceHandler) getProviderGovernance(ctx *fasthttp.RequestCtx) {
 	fromMemory := string(ctx.QueryArgs().Peek("from_memory")) == "true"
 	var result []ProviderGovernanceResponse
 	if fromMemory {
-		data := h.governanceManager.GetGovernanceData(ctx)
+		data := h.manager.GetGovernanceData(ctx)
 		if data == nil {
 			SendError(ctx, 500, "Governance data is not available")
 			return
@@ -5255,6 +5537,7 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 				rateLimit.TokenResetDuration = req.RateLimit.TokenResetDuration
 				rateLimit.RequestMaxLimit = req.RateLimit.RequestMaxLimit
 				rateLimit.RequestResetDuration = req.RateLimit.RequestResetDuration
+				applyExcludeCachedReadTokens(&rateLimit, req.RateLimit.ExcludeCachedReadTokens)
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
 				}
@@ -5264,13 +5547,14 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 				mc.RateLimit = &rateLimit
 			} else {
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -5353,23 +5637,31 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Sync the in-memory governance store with the change.
+	// Record the change as written, then sync the in-memory governance store with it. A provider
+	// left with no budget and no rate limit has no stored governance, so it answers with the
+	// provider alone.
 	resp := ProviderGovernanceResponse{Provider: providerName}
-	if deleted {
-		if err := h.governanceManager.RemoveModelConfig(ctx, mc.ID); err != nil {
-			logger.Error("failed to remove provider governance from memory: %v", err)
-		}
-	} else if len(mc.Budgets) > 0 || mc.RateLimitID != nil {
-		if reloaded, err := h.governanceManager.ReloadModelConfig(ctx, mc.ID); err != nil {
-			logger.Error("failed to reload provider governance in memory: %v", err)
-			if r, ok := modelConfigToProviderGovernance(&mc); ok {
-				resp = r
-			}
-		} else if r, ok := modelConfigToProviderGovernance(reloaded); ok {
+	if !deleted && (len(mc.Budgets) > 0 || mc.RateLimitID != nil) {
+		if r, ok := modelConfigToProviderGovernance(&mc); ok {
 			resp = r
 		}
 	}
-	lib.RecordAuditChange(ctx, "provider_governance.updated", "provider_governance", providerName, providerName, before, resp)
+	rec := lib.RecordAuditChange(ctx, "provider_governance.updated", "provider_governance", providerName, providerName, before, resp)
+	// The row the response shows, read back once memory followed.
+	var stored *configstoreTables.TableModelConfig
+	if deleted {
+		if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
+			logger.Error("failed to remove provider governance from memory: %v", err)
+			SendReloadFailure(ctx, "Provider governance updated")
+			return
+		}
+	} else if len(mc.Budgets) > 0 || mc.RateLimitID != nil {
+		if err := h.manager.ReloadModelConfig(ctx, mc.ID); err != nil {
+			logger.Error("failed to reload provider governance in memory: %v", err)
+			SendReloadFailure(ctx, "Provider governance updated")
+			return
+		}
+	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
 	// otherwise undo the reset. Skipped when the governance was deleted outright,
@@ -5378,9 +5670,9 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 		// Provider governance stores its budgets on a VK-agnostic model config, which
 		// is also what the reload above refreshes, so the reset is addressed to that
 		// model config rather than to the provider itself.
-		if err := h.governanceManager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: mc.ID}, usageReset.budgetIDs); err != nil {
+		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: mc.ID}, usageReset.budgetIDs); err != nil {
 			logger.Error("failed to reset in-memory budget usage for provider governance: %v", err)
-			SendError(ctx, 500, "Provider governance updated but budget usage reset did not take effect")
+			SendReloadFailure(ctx, "Provider governance updated")
 			return
 		}
 	}
@@ -5388,8 +5680,30 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 		if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
 			BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: mc.ID}, mc.Budgets, mc.RateLimitID); err != nil {
 			logger.Error("failed to adopt calendar alignment for provider governance: %v", err)
-			SendError(ctx, 500, "Provider governance updated but calendar alignment did not take effect")
+			SendReloadFailure(ctx, "Provider governance updated")
 			return
+		}
+	}
+	// The row the response shows, read back once the reload and its follow-ups ran, with the retries a
+	// reload gives its re-read; a read that still fails is answered as a failed read-back, not with the
+	// row as written.
+	if !deleted && (len(mc.Budgets) > 0 || mc.RateLimitID != nil) {
+		var err error
+		stored, err = lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableModelConfig, error) {
+			return h.configStore.GetModelConfigByID(readCtx, mc.ID)
+		})
+		if err != nil {
+			logger.Error("failed to read back provider governance after update: %v", err)
+			sendReadBackFailure(ctx, err, "Provider governance updated", func(error) { SendError(ctx, 404, "Provider governance not found") })
+			return
+		}
+	}
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	if stored != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{stored.Budgets}, []*configstoreTables.TableRateLimit{stored.RateLimit})
+		if r, ok := modelConfigToProviderGovernance(stored); ok {
+			resp = r
+			rec.SetAfter(resp)
 		}
 	}
 	SendJSON(ctx, map[string]interface{}{
@@ -5408,9 +5722,8 @@ func (h *GovernanceHandler) deleteProviderGovernance(ctx *fasthttp.RequestCtx) {
 	}
 	mc, err := h.configStore.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &providerName)
 	if err != nil {
-		if err == configstore.ErrNotFound {
-			// No provider-level governance to remove — treat as success (idempotent).
-			SendJSON(ctx, map[string]interface{}{"message": "Provider governance deleted successfully"})
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, 404, "Provider governance not found")
 			return
 		}
 		logger.Error("failed to load provider governance: %v", err)
@@ -5419,24 +5732,28 @@ func (h *GovernanceHandler) deleteProviderGovernance(ctx *fasthttp.RequestCtx) {
 	}
 	// DeleteModelConfig cascades to the owned budget/rate-limit rows.
 	if err := h.configStore.DeleteModelConfig(ctx, mc.ID); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, 404, "Provider governance not found")
+			return
+		}
 		logger.Error("failed to delete provider governance: %v", err)
 		SendError(ctx, 500, "Failed to delete provider governance")
 		return
-	}
-	if err := h.governanceManager.RemoveModelConfig(ctx, mc.ID); err != nil {
-		logger.Error("failed to remove provider governance from memory: %v", err)
 	}
 	var before any
 	if r, ok := modelConfigToProviderGovernance(mc); ok {
 		before = r
 	}
 	lib.RecordAuditChange(ctx, "provider_governance.deleted", "provider_governance", providerName, providerName, before, nil)
+	if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
+		logger.Error("failed to remove provider governance from memory: %v", err)
+		SendReloadFailure(ctx, "Provider governance deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Provider governance deleted successfully",
 	})
 }
-
-// Routing Rules CRUD Operations
 
 // ---------------------------------------------------------------------------
 // Pricing Override Operations
@@ -5653,9 +5970,9 @@ func (h *GovernanceHandler) createPricingOverride(ctx *fasthttp.RequestCtx) {
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.created", "pricing_override", override.ID, override.Name, nil, override)
 
-	if err := h.governanceManager.UpsertPricingOverride(ctx, &override); err != nil {
-		logger.Error("failed to upsert pricing override: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to upsert pricing override")
+	if err := h.manager.ReloadPricingOverride(ctx, override.ID); err != nil {
+		logger.Error("failed to reload pricing override %s: %v", override.ID, err)
+		SendReloadFailure(ctx, "Pricing override saved")
 		return
 	}
 	SendJSONWithStatus(ctx, map[string]interface{}{
@@ -5775,9 +6092,9 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.updated", "pricing_override", override.ID, override.Name, existing, override)
 
-	if err := h.governanceManager.UpsertPricingOverride(ctx, &override); err != nil {
-		logger.Error("failed to upsert pricing override: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to upsert pricing override")
+	if err := h.manager.ReloadPricingOverride(ctx, override.ID); err != nil {
+		logger.Error("failed to reload pricing override %s: %v", override.ID, err)
+		SendReloadFailure(ctx, "Pricing override saved")
 		return
 	}
 	SendJSON(ctx, map[string]interface{}{
@@ -5786,6 +6103,8 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// deletePricingOverride handles DELETE /api/governance/pricing-overrides/{id}: it deletes the
+// override, then drops it from memory.
 func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 	id := ctx.UserValue("id").(string)
 	existing, _ := h.configStore.GetPricingOverrideByID(ctx, id)
@@ -5798,10 +6117,6 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete pricing override")
 		return
 	}
-
-	if err := h.governanceManager.DeletePricingOverride(ctx, id); err != nil {
-		logger.Warn("failed to delete pricing override from memory: %v", err)
-	}
 	targetName := id
 	var before any
 	if existing != nil {
@@ -5809,6 +6124,11 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.deleted", "pricing_override", id, targetName, before, nil)
+	if err := h.manager.RemovePricingOverride(ctx, id); err != nil {
+		logger.Error("failed to delete pricing override %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Pricing override deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Pricing override deleted successfully",
 	})

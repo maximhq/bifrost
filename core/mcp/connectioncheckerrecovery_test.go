@@ -437,8 +437,7 @@ func TestReconnectClient_ConcurrentReconnectsRunOnce(t *testing.T) {
 		}
 	}
 	require.Len(t, refused, 1, "exactly one of the two reconnects runs")
-	assert.True(t, errors.Is(refused[0], errReconnectInProgress))
-	assert.EqualError(t, refused[0], "reconnect already in progress for this client")
+	assert.True(t, errors.Is(refused[0], ErrMCPClientBusy))
 	assert.Equal(t, connects+1, u.count("initialize"), "the client is dialled once")
 	requireRecovered(t, m, config.ID)
 }

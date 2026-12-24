@@ -10,6 +10,7 @@ import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -27,6 +28,8 @@ export function TeamsView() {
 		{
 			search: parseAsSafeString.withDefault(""),
 			offset: parseAsInteger.withDefault(0),
+			sort_by: parseAsString.withDefault(""),
+			order: parseAsString.withDefault(""),
 			selected_team: parseAsString.withDefault(""),
 		},
 		{ history: "push" },
@@ -44,13 +47,14 @@ export function TeamsView() {
 			limit: PAGE_SIZE,
 			offset: urlState.offset,
 			search: debouncedSearch || undefined,
+			sort_by: urlState.sort_by || undefined,
+			order: urlState.order === "desc" ? "desc" : urlState.order === "asc" ? "asc" : undefined,
 		},
 		{
 			skip: !hasTeamsAccess,
-			// Hold the poll while the team sheet is open so a background refetch
+			// Hold the poll and the focus refetch while the team sheet is open so a refetch
 			// can't reset the form under an in-progress edit.
-			pollingInterval: urlState.selected_team ? 0 : POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(urlState.selected_team ? 0 : POLLING_INTERVAL),
 		},
 	);
 
@@ -91,6 +95,9 @@ export function TeamsView() {
 			offset={urlState.offset}
 			limit={PAGE_SIZE}
 			onOffsetChange={(newOffset) => setUrlState({ offset: newOffset })}
+			sortBy={urlState.sort_by}
+			order={urlState.order}
+			onSortChange={(sortBy, order) => setUrlState({ sort_by: sortBy || null, order: order || null, offset: 0 })}
 			selectedTeamId={urlState.selected_team || null}
 			onTeamAdd={() => setUrlState({ selected_team: "new" })}
 			onTeamSelect={(team) => {

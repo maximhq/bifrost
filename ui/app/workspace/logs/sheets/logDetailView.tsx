@@ -30,6 +30,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { OverheadBreakdown } from "@/components/logs/overheadBreakdown";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { MESSAGE_ROLES, useMessageRoleFilterPreference } from "@/lib/hooks/useMessageRoleFilterPreference";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -48,8 +49,8 @@ import {
 	Status,
 } from "@/lib/constants/logs";
 import { getLogRoutingPanel } from "@/lib/registries/logs";
-import { useGetLogsQuery, useGetProvidersQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
-import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/complexityRouter";
+import { useGetLogsQuery, useGetProvidersQuery } from "@/lib/store";
+import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/modelRouters";
 import {
 	BatchRequestCounts,
 	ContentBlock,
@@ -87,6 +88,7 @@ import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
+import { hasSafeguardsDetail, SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
@@ -129,6 +131,7 @@ import {
 	type MessageRole,
 } from "../views/responsesItemRow";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Full-precision cost for the detail view; per-request costs are often < $0.01,
 // where formatCost's 2-4 dp rounding would hide the value.
@@ -349,6 +352,7 @@ const OUTPUT_COST_LABELS: [keyof OutputCostDetails, ParseKeys<"observability">][
 	["reasoning_cost", "logs.detail.costDetails.reasoning"],
 	["citation_cost", "logs.detail.costDetails.citations"],
 	["search_queries_cost", "logs.detail.costDetails.webSearch"],
+	["avatar_cost", "logs.detail.costDetails.avatar"],
 ];
 
 // Lists the non-zero cost categories; undefined when there are none or text is the only one.
@@ -515,7 +519,7 @@ function NextSessionRequestLink({ log, onOpenLog }: { log: LogEntry; onOpenLog: 
 		},
 		// The caller may send its follow-up after this opens, so look again while
 		// the page is in view.
-		{ skip: !log.session_id, pollingInterval: 10_000, skipPollingIfUnfocused: true },
+		{ skip: !log.session_id, ...pollWhileVisible(10_000) },
 	);
 	const next = currentData ? pickNextSessionLog(currentData.logs, log) : undefined;
 	// A failed lookup is not "there is no next request": say so, and offer a retry.
@@ -756,16 +760,7 @@ export function LogDetailView({
 
 	const selectedPromptDisplayName = resolvedSelectedPromptName ?? log.selected_prompt_name ?? "";
 
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons();
 
 	const isContainer = isContainerOperation(log.object);
 	const detectedApp = log.app ? mapAppToClientApp(log.app) : log.user_agent ? mapUserAgentToApp(log.user_agent) : null;
@@ -969,10 +964,12 @@ export function LogDetailView({
 		return 0;
 	})();
 
-	const showToolsTab = isPassthrough
-		? isParsedPassthrough && declaredTools.length > 0
-		: !log.list_models_output && !isBatch && !isEmbedding;
-	const showRawTab = !isPassthrough || isParsedPassthrough;
+	// The server strips content for roles without Logs:ViewContent, so the tabs that only hold content go.
+	const contentWithheld = Boolean(log.content_withheld);
+	const showToolsTab =
+		!contentWithheld &&
+		(isPassthrough ? isParsedPassthrough && declaredTools.length > 0 : !log.list_models_output && !isBatch && !isEmbedding);
+	const showRawTab = !contentWithheld && (!isPassthrough || isParsedPassthrough);
 	const availableTabs = [
 		showBatchDetailsTab && "details",
 		showTabs && !isBatch && "messages",
@@ -1104,6 +1101,7 @@ export function LogDetailView({
 								</Badge>
 								{showsPassthroughTag(log) && <PassthroughTag testId="logdetails-passthrough-tag" />}
 								<StatusPill status={log.status as Status} />
+								<SafeguardsBadge log={log} />
 								{statusCode != null && (
 									<Badge
 										variant="outline"
@@ -1112,17 +1110,28 @@ export function LogDetailView({
 										{statusCode}
 									</Badge>
 								)}
-								{log.routing_rule && (
+								{log.model_router_id && (
 									<Link
 										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-										data-testid="logdetails-header-routing-rule-link"
+										search={(prev) => ({
+											...prev,
+											offset: 0,
+											selected_log: "",
+											model_router_ids: [log.model_router_id!],
+											routing_rule_ids: [],
+										})}
+										data-testid="logdetails-header-model-router-link"
 									>
 										<Badge variant="outline" className="bg-card text-muted-foreground rounded-sm px-2 py-0.5 font-normal hover:underline">
-											{t("logs.detail.rule")}: {log.routing_rule.name}
+											{t("labels.modelRouter")}: {log.model_router_name || log.model_router_id}
 										</Badge>
 									</Link>
 								)}
+								{log.metadata?.client_disconnected ? (
+									<Badge variant="outline" className="rounded-sm px-2 py-0.5">
+										{t("logs.detail.clientDisconnect")}
+									</Badge>
+								) : null}
 								{log.metadata?.isAsyncRequest ? (
 									<Badge variant="outline" className="rounded-sm bg-teal-100 px-2 py-0.5 text-teal-800 dark:bg-teal-900 dark:text-teal-200">
 										{t("logs.detail.async")}
@@ -1204,18 +1213,24 @@ export function LogDetailView({
 									<CopyInlineButton text={log.cache_debug.cache_id} testId="logdetails-copy-cache-id-button" />
 								</div>
 							)}
-							{log.routing_rule && (
+							{log.model_router_id && (
 								<div className="mt-1 flex items-center gap-2">
 									<div className="text-muted-foreground w-24 shrink-0 text-[10.5px] font-semibold tracking-wider uppercase">
-										{t("logs.detail.rule")}
+										{t("labels.modelRouter")}
 									</div>
 									<Link
 										to="/workspace/logs"
-										search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
+										search={(prev) => ({
+											...prev,
+											offset: 0,
+											selected_log: "",
+											model_router_ids: [log.model_router_id!],
+											routing_rule_ids: [],
+										})}
 										className="truncate text-[13px] font-medium text-blue-600 hover:underline dark:text-blue-400"
-										data-testid="logdetails-header-rule-link"
+										data-testid="logdetails-header-router-link"
 									>
-										&ldquo;{log.routing_rule.name}&rdquo;
+										&ldquo;{log.model_router_name || log.model_router_id}&rdquo;
 									</Link>
 								</div>
 							)}
@@ -1780,22 +1795,6 @@ export function LogDetailView({
 										}
 									/>
 								)}
-								{log.routing_rule && (
-									<LogEntryDetailsView
-										className="w-full"
-										label={t("labels.routingRule")}
-										value={
-											<Link
-												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", routing_rule_ids: [log.routing_rule!.id] })}
-												className="text-blue-600 hover:underline dark:text-blue-400"
-												data-testid="logdetails-routing-rule-link"
-											>
-												{log.routing_rule.name}
-											</Link>
-										}
-									/>
-								)}
 								{log.model_router_id && (
 									<LogEntryDetailsView
 										className="w-full"
@@ -1803,7 +1802,13 @@ export function LogDetailView({
 										value={
 											<Link
 												to="/workspace/logs"
-												search={(prev) => ({ ...prev, offset: 0, selected_log: "", model_router_ids: [log.model_router_id!] })}
+												search={(prev) => ({
+													...prev,
+													offset: 0,
+													selected_log: "",
+													model_router_ids: [log.model_router_id!],
+													routing_rule_ids: [],
+												})}
 												className="text-blue-600 hover:underline dark:text-blue-400"
 												data-testid="logdetails-model-router-link"
 											>
@@ -2583,6 +2588,15 @@ export function LogDetailView({
 								</div>
 							</>
 						)}
+						{!isContainer && log.safeguards && hasSafeguardsDetail(log.safeguards) && (
+							<>
+								<DottedSeparator />
+								<div className="space-y-4" data-testid="logdetails-safeguards">
+									<BlockHeader title={t("logs.detail.safeguards")} />
+									<SafeguardsDetail safeguards={log.safeguards} toolNames={safeguardToolNames(log)} />
+								</div>
+							</>
+						)}
 						{!isContainer &&
 							!isPassthrough &&
 							log.metadata &&
@@ -2807,6 +2821,10 @@ export function LogDetailView({
 											))}
 										</Accordion>
 									</div>
+								) : contentWithheld ? (
+									<div data-testid="log-batch-content-withheld" className="text-muted-foreground p-5 text-center text-sm">
+										{t("logs.detail.contentWithheldForYourRole")}
+									</div>
 								) : (
 									<div className="text-muted-foreground p-5 text-center text-sm">
 										{t("logs.detail.noBatchRequestOrResultDetailsWereCapturedFor")}
@@ -2817,14 +2835,26 @@ export function LogDetailView({
 					)}
 
 					<TabsContent value="messages" className="space-y-4">
-						{log.content_hidden && (
-							<div className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm">
-								{t("logs.detail.contentLoggingHasBeenDisabledForThisRequest")}
+						{contentWithheld ? (
+							<div
+								data-testid="log-content-withheld"
+								className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm"
+							>
+								{t("logs.detail.contentWithheldForYourRole")}
 							</div>
+						) : (
+							log.content_hidden && (
+								<div className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm">
+									{t("logs.detail.contentLoggingHasBeenDisabledForThisRequest")}
+								</div>
+							)
 						)}
 						{/* An unparsed passthrough row just renders the raw json, so there's nothing to filter */}
 						<div
-							className={cn("flex justify-end", (log.content_hidden || (isPassthrough && !isParsedPassthrough) || isEmbedding) && "hidden")}
+							className={cn(
+								"flex justify-end",
+								(log.content_hidden || contentWithheld || (isPassthrough && !isParsedPassthrough) || isEmbedding) && "hidden",
+							)}
 						>
 							<DropdownMenu>
 								<DropdownMenuTrigger asChild>

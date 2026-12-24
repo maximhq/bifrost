@@ -4,10 +4,13 @@ package starlark
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -273,7 +276,6 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 			hints = append(hints, fmt.Sprintf("Variable '%s' is not defined.", undefinedVar))
 			hints = append(hints, "Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.")
 			if len(serverKeys) > 0 {
-				hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
 				hints = append(hints, "Access tools using: server_name.tool_name(param=\"value\")")
 			}
 		}
@@ -285,20 +287,48 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 	} else if strings.Contains(errorMessage, "not callable") {
 		hints = append(hints, "You're trying to call something that is not a function.")
 		hints = append(hints, "Ensure you're using the correct tool name.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use readToolFile to see available tools for a server.")
 	} else {
 		hints = append(hints, "Check the error message above for details.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use: result = server_name.tool_name(param=\"value\")")
 		hints = append(hints, "Access dict values with brackets: result[\"key\"]")
 	}
 
 	return hints
+}
+
+const structuredMediaKey = "_media"
+
+// structuredMediaObject reports whether media can be named without replacing server data.
+func structuredMediaObject(result *mcp.CallToolResult) (map[string]any, bool) {
+	object, ok := result.StructuredContent.(map[string]any)
+	if !ok || object == nil {
+		return nil, false
+	}
+	_, taken := object[structuredMediaKey]
+	return object, !taken
+}
+
+// Bound placeholder count and size before allocating the structured projection.
+func structuredMediaPlaceholders(result *mcp.CallToolResult, valueLimit int) ([]string, error) {
+	var names []string
+	size := 0
+	for _, block := range result.Content {
+		kind, data := mediaKind(block)
+		if data == "" {
+			continue
+		}
+		if len(names) >= valueLimit/128 || len(kind) > valueLimit-size {
+			return nil, fmt.Errorf("code mode tool result exceeds size limit")
+		}
+		name := schemas.MediaPlaceholder(kind, len(data))
+		if len(name) > valueLimit-size {
+			return nil, fmt.Errorf("code mode tool result exceeds size limit")
+		}
+		size += len(name)
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 // extractTextFromMCPResponse extracts text content from an MCP tool response,
@@ -310,7 +340,19 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 	// Structured content is the machine-readable result the MCP spec defines; the text
 	// blocks beside it are a copy kept for older clients. An error result keeps its text.
 	if !toolResponse.IsError && toolResponse.StructuredContent != nil {
-		encoded, err := schemas.MarshalSorted(toolResponse.StructuredContent)
+		value := toolResponse.StructuredContent
+		if object, ok := structuredMediaObject(toolResponse); ok {
+			names, err := structuredMediaPlaceholders(toolResponse, valueLimit)
+			if err != nil {
+				return "", err
+			}
+			if len(names) > 0 {
+				named := maps.Clone(object)
+				named[structuredMediaKey] = names
+				value = named
+			}
+		}
+		encoded, err := schemas.MarshalSorted(value)
 		if err != nil {
 			return "", err
 		}
@@ -332,10 +374,12 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 		switch content := contentBlock.(type) {
 		case mcp.TextContent:
 			parts = []string{content.Text}
-		case mcp.ImageContent:
-			parts = []string{schemas.MediaPlaceholder(orKind(content.MIMEType, "image"), len(content.Data))}
-		case mcp.AudioContent:
-			parts = []string{schemas.MediaPlaceholder(orKind(content.MIMEType, "audio"), len(content.Data))}
+		case mcp.ImageContent, mcp.AudioContent:
+			kind, data := mediaKind(contentBlock)
+			if len(kind) > valueLimit-size {
+				return "", fmt.Errorf("code mode tool result exceeds size limit")
+			}
+			parts = []string{schemas.MediaPlaceholder(kind, len(data))}
 		case mcp.EmbeddedResource:
 			parts = []string{embeddedResourceText(content.Resource)}
 		case mcp.ResourceLink:
@@ -405,6 +449,49 @@ func embeddedResourceText(resource mcp.ResourceContents) string {
 		return schemas.MediaPlaceholder(orKind(contents.MIMEType, "resource "+contents.URI), len(contents.Blob))
 	}
 	return "[embedded resource returned by the tool, not shown]"
+}
+
+// fencedText wraps model-facing text in a Markdown code fence. Code mode output
+// is plain text: .pyi comments and listing headers start with "#", which
+// Markdown-rendering clients otherwise draw as headings. The fence never
+// collides with the content because it outgrows every backtick run. content is
+// kept as is, so a caller that counted or selected its lines gets every one of
+// them back; callers trim a trailing newline they do not want shown.
+func fencedText(content, language string) string {
+	longest, run := 0, 0
+	for i := range len(content) {
+		if content[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fenceLen := max(3, longest+1)
+	var sb strings.Builder
+	sb.Grow(2*fenceLen + len(language) + len(content) + 2)
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	sb.WriteString(language)
+	sb.WriteByte('\n')
+	sb.WriteString(content)
+	sb.WriteByte('\n')
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	return sb.String()
+}
+
+// availableServersLine returns the one-line server footer for a failed
+// executeToolCode run, or "" when no server is bound.
+func availableServersLine(serverKeys []string) string {
+	if len(serverKeys) == 0 {
+		return ""
+	}
+	return "\n\nAvailable servers: " + strings.Join(serverKeys, ", ")
 }
 
 // createToolResponseMessage creates a tool response message with the execution result.
@@ -478,9 +565,51 @@ func parseToolName(toolName string) string {
 	return parsed
 }
 
-// getCanonicalToolName returns the exact callable tool identifier exposed in Starlark.
+// getCanonicalToolName returns the identifier a raw tool name normalizes to. Two
+// raw names on one server can share it; callableChatToolNames gives each its own.
 func getCanonicalToolName(clientName, originalToolName string) string {
 	return parseToolName(stripClientPrefix(originalToolName, clientName))
+}
+
+// serverToolNames holds what one server's tools are called by: names maps each
+// raw tool name to its callable name, bindings every identifier executeToolCode
+// binds to the raw name it calls (see codemcp.CodeModeToolNames).
+type serverToolNames struct {
+	names    map[string]string
+	bindings map[string]string
+}
+
+// toolNameCache computes each server's serverToolNames once per tool call, so
+// the lookups, stubs and docs one call renders share them.
+type toolNameCache map[string]serverToolNames
+
+// of returns the names of clientName's tools, computing them on first use.
+func (c toolNameCache) of(clientName string, tools []schemas.ChatTool) serverToolNames {
+	if cached, ok := c[clientName]; ok {
+		return cached
+	}
+	var computed serverToolNames
+	computed.names, computed.bindings = codemcp.CodeModeToolNames(clientName, rawToolNames(tools))
+	c[clientName] = computed
+	return computed
+}
+
+// callableChatToolNames maps each raw tool name of one server to the exact
+// identifier it is called by in executeToolCode, which is also its file name
+// and its def name (see codemcp.CodeModeCallableNames).
+func callableChatToolNames(clientName string, tools []schemas.ChatTool) map[string]string {
+	return codemcp.CodeModeCallableNames(clientName, rawToolNames(tools))
+}
+
+// rawToolNames returns the raw names of tools.
+func rawToolNames(tools []schemas.ChatTool) []string {
+	rawNames := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		if tool.Function != nil && tool.Function.Name != "" {
+			rawNames = append(rawNames, tool.Function.Name)
+		}
+	}
+	return rawNames
 }
 
 // getCompatibilityToolAlias returns the case-preserving alias derived from the raw tool name.
@@ -512,25 +641,44 @@ func matchesToolReference(requestedToolName, clientName, originalToolName string
 	return false
 }
 
-// isValidStarlarkIdentifier reports whether name can be used directly in Starlark code.
-func isValidStarlarkIdentifier(name string) bool {
-	if name == "" {
-		return false
-	}
-
-	runes := []rune(name)
-	first := runes[0]
-	if !unicode.IsLetter(first) && first != '_' && first != '$' {
-		return false
-	}
-
-	for _, r := range runes[1:] {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '$' {
-			return false
+// findToolReference returns the index of the tool requestedToolName names, or
+// -1. Two raw names such as get-user and get_user share one canonical name, so
+// an identifier executeToolCode binds (see codemcp.CodeModeToolNames) wins,
+// then an exact raw name, then a callable name matched case-insensitively,
+// then the first loose match: a listed file or a stub's name resolves to the
+// tool it was shown for, in any case, and a bound alias to the tool it calls.
+// Callable names are lowercase and unique per server, so comparing them with
+// the lowercased request names at most one tool, including a suffixed one such
+// as get_user_2. EqualFold would not: it folds ſ (U+017F) to s, so crm-ſearch
+// could answer a request for SEARCH ahead of crm-search. server holds the
+// names of tools, the server's tools.
+func findToolReference(tools []schemas.ChatTool, server serverToolNames, requestedToolName, clientName string) int {
+	if bound, ok := server.bindings[requestedToolName]; ok {
+		for i, tool := range tools {
+			if tool.Function != nil && tool.Function.Name == bound {
+				return i
+			}
 		}
 	}
-
-	return true
+	for i, tool := range tools {
+		if tool.Function != nil && stripClientPrefix(tool.Function.Name, clientName) == requestedToolName {
+			return i
+		}
+	}
+	lowered := strings.ToLower(requestedToolName)
+	for i, tool := range tools {
+		if tool.Function != nil && server.names[tool.Function.Name] == lowered {
+			return i
+		}
+	}
+	// The loose forms normalize every name, so they are tried only when
+	// nothing above matched.
+	for i, tool := range tools {
+		if tool.Function != nil && matchesToolReference(requestedToolName, clientName, tool.Function.Name) {
+			return i
+		}
+	}
+	return -1
 }
 
 // validateNormalizedToolName validates a normalized tool name to prevent path traversal.
@@ -555,4 +703,419 @@ func stripClientPrefix(prefixedToolName, clientName string) string {
 	}
 	// If prefix doesn't match, return as-is (shouldn't happen, but be safe)
 	return prefixedToolName
+}
+
+// stubParameters is the parameter list a stub shows. A root-level oneOf/anyOf/allOf (a tagged
+// union) is flattened into one list, since a Python signature cannot branch; when it is too
+// complex to flatten, the root's own properties are shown.
+//
+// The stub is a hint for the model, not a validator: the MCP server checks every argument the
+// script sends, so rendering stays best effort for shapes generators do not emit.
+func stubParameters(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	flat, err := schemas.FlattenRootComposition(params)
+	if err != nil {
+		return params
+	}
+	return flat
+}
+
+// formatPythonParams formats tool parameters as Python function parameters. Pass them through
+// stubParameters first, so a root-level union shows its arguments.
+func formatPythonParams(params *schemas.ToolFunctionParameters) string {
+	if params == nil || params.Properties == nil || params.Properties.Len() == 0 {
+		return ""
+	}
+
+	props := params.Properties
+	required := make(map[string]bool)
+	if params.Required != nil {
+		for _, req := range params.Required {
+			required[req] = true
+		}
+	}
+
+	// Sort properties: required first, then optional, alphabetically within each group
+	requiredNames := make([]string, 0)
+	optionalNames := make([]string, 0)
+	props.Range(func(name string, _ interface{}) bool {
+		if required[name] {
+			requiredNames = append(requiredNames, name)
+		} else {
+			optionalNames = append(optionalNames, name)
+		}
+		return true
+	})
+	// Simple alphabetical sort for each group
+	for i := 0; i < len(requiredNames)-1; i++ {
+		for j := i + 1; j < len(requiredNames); j++ {
+			if requiredNames[i] > requiredNames[j] {
+				requiredNames[i], requiredNames[j] = requiredNames[j], requiredNames[i]
+			}
+		}
+	}
+	for i := 0; i < len(optionalNames)-1; i++ {
+		for j := i + 1; j < len(optionalNames); j++ {
+			if optionalNames[i] > optionalNames[j] {
+				optionalNames[i], optionalNames[j] = optionalNames[j], optionalNames[i]
+			}
+		}
+	}
+
+	parts := make([]string, 0, props.Len())
+
+	// Add required params first
+	for _, propName := range requiredNames {
+		prop, _ := props.Get(propName)
+		pyType, ok := propertyType(prop)
+		if !ok {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", propName, pyType))
+	}
+
+	// Add optional params with default None
+	for _, propName := range optionalNames {
+		prop, _ := props.Get(propName)
+		pyType, ok := propertyType(prop)
+		if !ok {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s = None", propName, pyType))
+	}
+
+	return strings.Join(parts, ", ")
+}
+
+// jsonSchema is a read-only view of one JSON Schema object.
+type jsonSchema interface {
+	Get(key string) (interface{}, bool)
+}
+
+// plainSchema adapts a decoded map[string]interface{} to jsonSchema.
+type plainSchema map[string]interface{}
+
+func (s plainSchema) Get(key string) (interface{}, bool) {
+	v, ok := s[key]
+	return v, ok
+}
+
+// asJSONSchema returns v as a jsonSchema without copying it. Live discovery keeps property
+// schemas as map[string]interface{}, but a per-call client restores its tools from the config
+// store after a restart, and that decode turns every nested object into *OrderedMap. Both
+// shapes have to render the same stub.
+func asJSONSchema(v interface{}) (jsonSchema, bool) {
+	switch node := v.(type) {
+	case map[string]interface{}:
+		return plainSchema(node), true
+	case *schemas.OrderedMap:
+		if node == nil {
+			return nil, false
+		}
+		return node, true
+	case schemas.OrderedMap:
+		return &node, true
+	}
+	return nil, false
+}
+
+// unionToPython renders an anyOf/oneOf property: Literal[...] when every member is a const or an
+// enum, otherwise the members joined with " | ". Repeated renderings are listed once.
+func unionToPython(prop jsonSchema) (string, bool) {
+	var members []jsonSchema
+	for _, keyword := range []string{"anyOf", "oneOf"} {
+		value, ok := prop.Get(keyword)
+		if !ok {
+			continue
+		}
+		var acceptsAnything bool
+		members, acceptsAnything, _ = schemaList(value)
+		if acceptsAnything {
+			return "Any", true
+		}
+		break
+	}
+	if len(members) == 0 {
+		return "", false
+	}
+
+	var literals []string
+	for _, member := range members {
+		values, ok := literalValues(member)
+		if !ok {
+			literals = nil
+			break
+		}
+		literals = appendUnique(literals, values...)
+	}
+	if literals != nil {
+		return "Literal[" + strings.Join(literals, ", ") + "]", true
+	}
+
+	var types []string
+	for _, member := range members {
+		rendered := jsonSchemaToPython(member)
+		if rendered == "Any" {
+			return "Any", true
+		}
+		types = appendUnique(types, rendered)
+	}
+	return strings.Join(types, " | "), true
+}
+
+// literalValues returns the Python literals an enum or const schema allows, or false when there is
+// none or one cannot be a Literal member. With both, only the const is allowed, and only if the
+// enum lists it.
+func literalValues(prop jsonSchema) ([]string, bool) {
+	var values []string
+	enumVal, hasEnum := prop.Get("enum")
+	if hasEnum {
+		enum, _ := enumVal.([]interface{})
+		if len(enum) == 0 {
+			return nil, false
+		}
+		for _, e := range enum {
+			literal, ok := pythonLiteral(e)
+			if !ok {
+				return nil, false
+			}
+			values = appendUnique(values, literal)
+		}
+	}
+	constVal, hasConst := prop.Get("const")
+	if !hasConst {
+		return values, hasEnum
+	}
+	literal, ok := pythonLiteral(constVal)
+	if !ok || hasEnum && !slices.Contains(values, literal) {
+		return nil, false
+	}
+	return []string{literal}, true
+}
+
+// schemaList reads a composition's members in any decoded shape. Boolean members are reported
+// rather than listed: acceptsAnything for a true member, matchesNothing for a false one (or
+// {"not": {}}, its object form), so each operator can apply its own rule.
+func schemaList(value interface{}) (members []jsonSchema, acceptsAnything, matchesNothing bool) {
+	var items []interface{}
+	switch typed := value.(type) {
+	case []interface{}:
+		items = typed
+	case []schemas.OrderedMap:
+		items = make([]interface{}, len(typed))
+		for i := range typed {
+			items[i] = &typed[i]
+		}
+	default:
+		return nil, false, false
+	}
+	members = make([]jsonSchema, 0, len(items))
+	for _, item := range items {
+		if accepts, ok := item.(bool); ok {
+			acceptsAnything = acceptsAnything || accepts
+			matchesNothing = matchesNothing || !accepts
+			continue
+		}
+		member, ok := asJSONSchema(item)
+		if !ok {
+			continue
+		}
+		if neverMatches(member) {
+			matchesNothing = true
+			continue
+		}
+		members = append(members, member)
+	}
+	return members, acceptsAnything, matchesNothing
+}
+
+// neverMatches reports {"not": {}}, a schema no value satisfies.
+func neverMatches(schema jsonSchema) bool {
+	not, ok := schema.Get("not")
+	if !ok || schemaLen(schema) != 1 {
+		return false
+	}
+	inner, ok := asJSONSchema(not)
+	return ok && schemaLen(inner) == 0
+}
+
+// schemaLen is the number of keywords in a schema.
+func schemaLen(schema jsonSchema) int {
+	switch node := schema.(type) {
+	case plainSchema:
+		return len(node)
+	case *schemas.OrderedMap:
+		return node.Len()
+	}
+	return -1
+}
+
+// appendUnique appends each value not already in list, keeping first-seen order.
+func appendUnique(list []string, values ...string) []string {
+	for _, value := range values {
+		if !slices.Contains(list, value) {
+			list = append(list, value)
+		}
+	}
+	return list
+}
+
+// jsonSchemaToPython converts a JSON Schema type definition to a Python type string.
+func jsonSchemaToPython(prop jsonSchema) string {
+	// Allowed values take precedence over the type, so the model sees them.
+	if values, ok := literalValues(prop); ok {
+		return "Literal[" + strings.Join(values, ", ") + "]"
+	}
+
+	if union, ok := unionToPython(prop); ok {
+		return union
+	}
+
+	if narrowed, ok := allOfToPython(prop); ok {
+		return narrowed
+	}
+
+	return typeToPython(prop)
+}
+
+// typeToPython renders a schema's own "type"; a list of types is their union, and a missing or
+// unknown type is Any.
+func typeToPython(prop jsonSchema) string {
+	typeField, _ := prop.Get("type")
+	switch typeVal := typeField.(type) {
+	case string:
+		if name := pythonTypeName(typeVal, prop); name != "" {
+			return name
+		}
+	case []interface{}:
+		var names []string
+		for _, t := range typeVal {
+			typeName, _ := t.(string)
+			name := pythonTypeName(typeName, prop)
+			if name == "" {
+				return "Any"
+			}
+			names = appendUnique(names, name)
+		}
+		if len(names) > 0 {
+			return strings.Join(names, " | ")
+		}
+	}
+
+	return "Any"
+}
+
+// propertyType renders one property's schema. A true schema accepts anything (Any); a false one,
+// or a value that is not a schema, is never a valid argument and is left out.
+func propertyType(prop interface{}) (string, bool) {
+	if accepts, ok := prop.(bool); ok {
+		return "Any", accepts
+	}
+	propSchema, ok := asJSONSchema(prop)
+	if !ok {
+		return "", false
+	}
+	return jsonSchemaToPython(propSchema), true
+}
+
+// allOfToPython renders a property-level allOf as its narrowest member, since Python has no
+// intersection type: the values every fixed-value member allows, else the one type the property
+// and its typed members agree on. Members that say nothing about the type are ignored, and false
+// means the allOf adds nothing, so the property's own type applies.
+func allOfToPython(prop jsonSchema) (string, bool) {
+	value, ok := prop.Get("allOf")
+	if !ok {
+		return "", false
+	}
+	members, _, matchesNothing := schemaList(value)
+	if matchesNothing {
+		return "Any", true // no value satisfies every member
+	}
+	if len(members) == 0 {
+		return "", false
+	}
+
+	var literals, types []string
+	fixed := false
+	if own := typeToPython(prop); own != "Any" {
+		types = append(types, own)
+	}
+	for _, member := range members {
+		if values, ok := literalValues(member); ok {
+			if !fixed {
+				literals, fixed = values, true
+			} else {
+				literals = slices.DeleteFunc(literals, func(v string) bool { return !slices.Contains(values, v) })
+			}
+			continue
+		}
+		if rendered := jsonSchemaToPython(member); rendered != "Any" {
+			types = appendUnique(types, rendered)
+		}
+	}
+
+	// Every integer is a number, so number and integer together narrow to int.
+	if slices.Contains(types, "int") {
+		types = slices.DeleteFunc(types, func(t string) bool { return t == "float" })
+	}
+
+	switch {
+	case fixed && len(literals) > 0:
+		return "Literal[" + strings.Join(literals, ", ") + "]", true
+	case fixed:
+		return "Any", true // no value satisfies every member
+	case len(types) == 1:
+		return types[0], true
+	case len(types) > 1:
+		return "Any", true // types that cannot both hold
+	}
+	return "", false
+}
+
+// pythonTypeName maps one JSON Schema type name to Python, or "" for an unknown name.
+func pythonTypeName(typeName string, prop jsonSchema) string {
+	switch typeName {
+	case "string":
+		return "str"
+	case "number":
+		return "float"
+	case "integer":
+		return "int"
+	case "boolean":
+		return "bool"
+	case "array":
+		itemsType := "Any"
+		itemsVal, _ := prop.Get("items")
+		if items, ok := asJSONSchema(itemsVal); ok {
+			itemsType = jsonSchemaToPython(items)
+		}
+		return fmt.Sprintf("list[%s]", itemsType)
+	case "object":
+		return "dict"
+	case "null":
+		return "None"
+	}
+	return ""
+}
+
+// pythonLiteral renders a JSON value as a Python literal Literal[...] can hold: a quoted string,
+// a bare number, True/False or None. Objects and lists cannot be Literal members.
+func pythonLiteral(value interface{}) (string, bool) {
+	switch v := value.(type) {
+	case nil:
+		return "None", true
+	case string:
+		return strconv.Quote(v), true
+	case bool:
+		if v {
+			return "True", true
+		}
+		return "False", true
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), true
+	case json.Number:
+		return v.String(), true
+	case int, int64, int32, uint, uint64, uint32:
+		return fmt.Sprint(v), true
+	}
+	return "", false
 }

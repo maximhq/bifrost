@@ -1,4 +1,5 @@
 import PageTitle from "@/components/pageTitle";
+import { usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { DisabledReasonMenuItem } from "@/components/ui/disabledReason";
 import { BudgetDisplay } from "@/components/budgetDisplay";
 import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
@@ -21,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
+import { SortableHeader, UsageSortHeader, useBudgetSortModes, useRateLimitSortModes } from "@/components/table/sortHeaders";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -40,16 +42,13 @@ import {
 	useLazyGetVirtualKeysQuery,
 	useUpdateVirtualKeyMutation,
 } from "@/lib/store";
-import { VirtualKey } from "@/lib/types/governance";
+import { VirtualKey, VirtualKeySortBy } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
 import { actionDisabledReason, formatCurrency, getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import { virtualKeyMetadataKeyError } from "@/lib/utils/virtualKeyMetadata";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import {
-	ArrowDown,
-	ArrowUp,
-	ArrowUpDown,
 	Building2,
 	ChevronLeft,
 	ChevronRight,
@@ -72,14 +71,19 @@ import {
 	X,
 } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useVirtualKeyUsage } from "../hooks/useVirtualKeyUsage";
-import { sharedBudgetNote } from "../hooks/useVirtualKeyUsage.utils";
-import VirtualKeyDetailSheet from "./virtualKeyDetailsSheet";
+import { sharedBudgetNote, summarizeProfileBudgets } from "../hooks/useVirtualKeyUsage.utils";
+import { ProfileBudgetSummary } from "./profileBudgetSummary";
+import { compactIconButtonClass, SecretKeyActionButton } from "./secretKeyActionButton";
 import { VirtualKeysEmptyState } from "./virtualKeysEmptyState";
-import VirtualKeySheet from "./virtualKeySheet";
 import { assignedToLabel, csvAssignedToCell, latestGraceDeadline } from "./virtualKeysTable.utils";
+
+const loadVirtualKeyDetailSheet = () => import("./virtualKeyDetailsSheet");
+const loadVirtualKeySheet = () => import("./virtualKeySheet");
+const VirtualKeyDetailSheet = lazy(loadVirtualKeyDetailSheet);
+const VirtualKeySheet = lazy(loadVirtualKeySheet);
 
 // Registers the enterprise user picker as a side effect; a no-op in OSS builds,
 // where the user filter stays hidden because no picker is registered.
@@ -154,8 +158,11 @@ function downloadCSV(content: string) {
 
 function VKBudgetCell({ vk }: { vk: VirtualKey }) {
 	const { t } = useTranslation("models");
-	const { displayBudgets, isManagedByProfile, isOwnerGoverned, assignedUsers } = useVirtualKeyUsage(vk);
+	const { displayBudgets, isManagedByProfile, isOwnerGoverned, assignedUsers, managingProfiles } = useVirtualKeyUsage(vk);
 	const sharedNote = sharedBudgetNote(t, { isManagedByProfile, isOwnerGoverned, assignee: assignedUsers[0] });
+	if (managingProfiles.length > 1) {
+		return <ProfileBudgetSummary summary={summarizeProfileBudgets(managingProfiles)} sharedNote={sharedNote} />;
+	}
 	return <BudgetDisplay budgets={displayBudgets} calendarAligned={vk.calendar_aligned} sharedNote={sharedNote} />;
 }
 
@@ -393,6 +400,8 @@ function VKActionsMenu({
 						reason={actionDisabledReason(hasUpdateAccess, "edit", "virtual keys")}
 						className="cursor-pointer"
 						data-testid={`vk-edit-btn-${vk.name}`}
+						onMouseEnter={() => void loadVirtualKeySheet()}
+						onFocus={() => void loadVirtualKeySheet()}
 						onSelect={(e) => {
 							e.preventDefault();
 							onEdit(vk);
@@ -505,6 +514,7 @@ export default function VirtualKeysTable({
 	selectedVkId,
 	onSelectedVkChange,
 }: VirtualKeysTableProps) {
+	usePrefetchWhenIdle(loadVirtualKeyDetailSheet, loadVirtualKeySheet);
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	// The metadata filter as the list endpoint takes it; one key/value pair in this UI.
@@ -636,7 +646,7 @@ export default function VirtualKeysTable({
 			const graceNote = graceUntil
 				? ` ${t("virtualKeys.rotateGraceNote", { date: new Date(graceUntil).toLocaleString(getLocale()) })}`
 				: "";
-			const notLoadedCount = result.warnings ? Object.keys(result.warnings).length : 0;
+			const notLoadedCount = Object.values(result.loaded ?? {}).filter((loaded) => loaded === false).length;
 			const notLoaded =
 				notLoadedCount > 0 ? { description: t("virtualKeys.rotatedBulkNotLoaded", { notLoaded: notLoadedCount }) } : undefined;
 			if (failureCount > 0) {
@@ -699,7 +709,7 @@ export default function VirtualKeysTable({
 					team_id: teamFilter || undefined,
 					user_id: userFilter || undefined,
 					metadata: metadataFilterParam,
-					sort_by: (sortBy as "name" | "budget_spent" | "created_at" | "status") || undefined,
+					sort_by: (sortBy as VirtualKeySortBy) || undefined,
 					order: (order as "asc" | "desc") || undefined,
 				}).then((result) => {
 					if (result.data?.virtual_keys?.length) {
@@ -724,7 +734,7 @@ export default function VirtualKeysTable({
 					team_id: teamFilter || undefined,
 					user_id: userFilter || undefined,
 					metadata: metadataFilterParam,
-					sort_by: (sortBy as "name" | "budget_spent" | "created_at" | "status") || undefined,
+					sort_by: (sortBy as VirtualKeySortBy) || undefined,
 					order: (order as "asc" | "desc") || undefined,
 				}).then((result) => {
 					if (result.data?.virtual_keys?.length) {
@@ -738,19 +748,23 @@ export default function VirtualKeysTable({
 		}
 	};
 
-	// Enterprise records reveals and copies in the audit log; a no-op in OSS builds.
+	// Enterprise records reveals and copies in the audit log and resolves false when that fails; always true in OSS.
 	const reportVkAccess = useVirtualKeyAccessAudit();
 
-	const toggleKeyVisibility = (vkId: string) => {
-		const newRevealed = new Set(revealedKeys);
-		if (newRevealed.has(vkId)) {
-			newRevealed.delete(vkId);
-		} else {
-			newRevealed.add(vkId);
-			// Only the reveal edge is a disclosure; re-hiding is not.
-			reportVkAccess(vkId, "reveal");
+	const hideKey = (vkId: string) => {
+		setRevealedKeys((prev) => {
+			const next = new Set(prev);
+			next.delete(vkId);
+			return next;
+		});
+	};
+
+	const revealKey = async (vkId: string) => {
+		if (!(await reportVkAccess(vkId, "reveal"))) {
+			toast.error(t("virtualKeys.secretKey.auditFailedReveal"));
+			return;
 		}
-		setRevealedKeys(newRevealed);
+		setRevealedKeys((prev) => new Set(prev).add(vkId));
 	};
 
 	const maskKey = (key: string, revealed: boolean) => {
@@ -759,6 +773,28 @@ export default function VirtualKeysTable({
 	};
 
 	const { copy: copyToClipboard } = useCopyToClipboard();
+	const { copy: copyName } = useCopyToClipboard({ successMessage: t("virtualKeys.nameCopied") });
+
+	// The clipboard write starts inside the click with a pending value, so Safari keeps the user gesture while the audit call runs.
+	const copyKey = (vk: VirtualKey) => {
+		const audited = reportVkAccess(vk.id, "copy");
+		const fallback = async () => {
+			if (await audited) copyToClipboard(vk.value);
+			else toast.error(t("virtualKeys.secretKey.auditFailedCopy"));
+		};
+		if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+			void fallback();
+			return;
+		}
+		const blob = audited.then((ok) => {
+			if (!ok) throw new Error("audit not recorded");
+			return new Blob([vk.value], { type: "text/plain" });
+		});
+		navigator.clipboard
+			.write([new ClipboardItem({ "text/plain": blob })])
+			.then(() => toast.success(tc("copyToClipboard.success")))
+			.catch(() => void fallback());
+	};
 
 	const hasActiveFilters = debouncedSearch || customerFilter || teamFilter || userFilter || metadataFilterKey;
 
@@ -769,19 +805,6 @@ export default function VirtualKeysTable({
 	// the assigned user where there is a user directory to match against. Same signal as
 	// the user filter below, so the placeholder never promises what OSS cannot do.
 	const searchHint = UserPicker ? t("virtualKeys.searchHintWithUser") : t("virtualKeys.searchHintWithoutUser");
-
-	const toggleSort = (column: string) => {
-		if (sortBy === column) {
-			if (order === "asc") {
-				onSortChange(column, "desc");
-			} else {
-				// Clicking again clears sort
-				onSortChange("", "");
-			}
-		} else {
-			onSortChange(column, "asc");
-		}
-	};
 
 	const handleExportCSV = async () => {
 		if (exportScope === "current_page") {
@@ -804,7 +827,7 @@ export default function VirtualKeysTable({
 				team_id: teamFilter || undefined,
 				user_id: userFilter || undefined,
 				metadata: metadataFilterParam,
-				sort_by: (sortBy as "name" | "budget_spent" | "created_at" | "status") || undefined,
+				sort_by: (sortBy as VirtualKeySortBy) || undefined,
 				order: (order as "asc" | "desc") || undefined,
 				export: true,
 			}).unwrap();
@@ -823,25 +846,23 @@ export default function VirtualKeysTable({
 		setShowExportDialog(true);
 	};
 
-	const SortableHeader = ({ column, label }: { column: string; label: string }) => {
-		const isActive = sortBy === column;
-		const Icon = isActive ? (order === "desc" ? ArrowDown : ArrowUp) : ArrowUpDown;
-		return (
-			<Button variant="ghost" onClick={() => toggleSort(column)} data-testid={`vk-sort-${column}`} className="!px-0">
-				{label}
-				<Icon className={cn("ml-2 h-4 w-4", isActive && "text-foreground")} />
-			</Button>
-		);
-	};
+	const budgetSortModes = useBudgetSortModes();
+	const rateLimitSortModes = useRateLimitSortModes();
 
 	// True empty state: no VKs at all (not just filtered to zero)
 	if (totalCount === 0 && !hasActiveFilters) {
 		return (
 			<>
 				{showVirtualKeySheet && (
-					<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+					<Suspense fallback={null}>
+						<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+					</Suspense>
 				)}
-				<VirtualKeysEmptyState onAddClick={handleAddVirtualKey} canCreate={hasCreateAccess} />
+				<VirtualKeysEmptyState
+					onAddClick={handleAddVirtualKey}
+					onAddPrefetch={() => void loadVirtualKeySheet()}
+					canCreate={hasCreateAccess}
+				/>
 			</>
 		);
 	}
@@ -849,17 +870,21 @@ export default function VirtualKeysTable({
 	return (
 		<>
 			{showVirtualKeySheet && (
-				<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+				<Suspense fallback={null}>
+					<VirtualKeySheet virtualKey={editingVirtualKey} onSave={handleVirtualKeySaved} onCancel={() => setShowVirtualKeySheet(false)} />
+				</Suspense>
 			)}
 
 			{!!selectedVkId && selectedVirtualKey && (
-				<VirtualKeyDetailSheet
-					virtualKey={selectedVirtualKey}
-					onClose={handleDetailSheetClose}
-					onNavigate={handleDetailNavigate}
-					hasPrev={selectedVirtualKeyIndex > 0 || (selectedVirtualKeyIndex !== -1 && offset > 0)}
-					hasNext={selectedVirtualKeyIndex !== -1 && (selectedVirtualKeyIndex < virtualKeys.length - 1 || offset + limit < totalCount)}
-				/>
+				<Suspense fallback={null}>
+					<VirtualKeyDetailSheet
+						virtualKey={selectedVirtualKey}
+						onClose={handleDetailSheetClose}
+						onNavigate={handleDetailNavigate}
+						hasPrev={selectedVirtualKeyIndex > 0 || (selectedVirtualKeyIndex !== -1 && offset > 0)}
+						hasNext={selectedVirtualKeyIndex !== -1 && (selectedVirtualKeyIndex < virtualKeys.length - 1 || offset + limit < totalCount)}
+					/>
+				</Suspense>
 			)}
 
 			{/* Export Dialog */}
@@ -1113,6 +1138,8 @@ export default function VirtualKeysTable({
 									<Button
 										className="size-9 px-0 @5xl/vk-toolbar:w-auto @5xl/vk-toolbar:px-4"
 										onClick={handleAddVirtualKey}
+										onMouseEnter={() => void loadVirtualKeySheet()}
+										onFocus={() => void loadVirtualKeySheet()}
 										disabled={!hasCreateAccess}
 										aria-label={t("virtualKeys.addVirtualKey")}
 										data-testid="create-vk-btn"
@@ -1142,16 +1169,46 @@ export default function VirtualKeysTable({
 									/>
 								</TableHead>
 								<TableHead className="w-[250px]">
-									<SortableHeader column="name" label={t("virtualKeys.name")} />
+									<SortableHeader
+										column="name"
+										label={t("virtualKeys.name")}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+										testId="vk-sort-name"
+									/>
 								</TableHead>
 								<TableHead className="w-[160px]">{t("virtualKeys.assignedTo")}</TableHead>
 								<TableHead className="w-[440px]">{t("virtualKeys.key")}</TableHead>
 								<TableHead className="w-[200px]">
-									<SortableHeader column="budget_spent" label={t("virtualKeys.budget")} />
+									<UsageSortHeader
+										label={t("virtualKeys.budget")}
+										testId="vk-sort-budget"
+										modes={budgetSortModes}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+									/>
 								</TableHead>
-								<TableHead className="w-[200px]">{t("virtualKeys.rateLimits")}</TableHead>
+								<TableHead className="w-[200px]">
+									<UsageSortHeader
+										label={t("virtualKeys.rateLimits")}
+										testId="vk-sort-rate-limit"
+										modes={rateLimitSortModes}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+									/>
+								</TableHead>
 								<TableHead className="w-[180px]">
-									<SortableHeader column="status" label={t("virtualKeys.status")} />
+									<SortableHeader
+										column="status"
+										label={t("virtualKeys.status")}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+										testId="vk-sort-status"
+									/>
 								</TableHead>
 								<TableHead className={`bg-muted sticky right-0 z-30 w-[56px] text-right ${PIN_SHADOW_RIGHT}`}></TableHead>
 							</TableRow>
@@ -1174,6 +1231,7 @@ export default function VirtualKeysTable({
 											key={vk.id}
 											data-testid={`vk-row-${vk.name}`}
 											className="group hover:bg-muted/50 cursor-pointer transition-colors"
+											onMouseEnter={() => void loadVirtualKeyDetailSheet()}
 											onClick={() => handleRowClick(vk)}
 										>
 											<TableCell onClick={(e) => e.stopPropagation()}>
@@ -1185,7 +1243,21 @@ export default function VirtualKeysTable({
 												/>
 											</TableCell>
 											<TableCell className="max-w-[200px]">
-												<div className="truncate font-medium">{vk.name}</div>
+												<div className="flex items-center gap-1">
+													<div className="truncate font-medium">{vk.name}</div>
+													<button
+														type="button"
+														className={compactIconButtonClass}
+														onClick={(e) => {
+															e.stopPropagation();
+															copyName(vk.name);
+														}}
+														aria-label={t("virtualKeys.copyNameAria", { name: vk.name })}
+														data-testid={`vk-copy-name-btn-${vk.name}`}
+													>
+														<Copy className="size-3.5" />
+													</button>
+												</div>
 											</TableCell>
 											<TableCell>
 												<VKAssignedToCell vk={vk} />
@@ -1195,27 +1267,37 @@ export default function VirtualKeysTable({
 													<code className="cursor-default py-1 font-mono text-sm" data-testid="vk-key-value">
 														{maskKey(vk.value, isRevealed)}
 													</code>
-													<div className="flex items-center">
-														<Button
-															variant="ghost"
-															size="sm"
-															onClick={() => toggleKeyVisibility(vk.id)}
-															data-testid={`vk-visibility-btn-${vk.name}`}
+													<div className="flex items-center gap-0.5">
+														{isRevealed ? (
+															<button
+																type="button"
+																className={compactIconButtonClass}
+																onClick={() => hideKey(vk.id)}
+																aria-label={t("virtualKeys.secretKey.hideAria")}
+																data-testid={`vk-visibility-btn-${vk.name}`}
+															>
+																<EyeOff className="size-3.5" />
+															</button>
+														) : (
+															<SecretKeyActionButton
+																action="reveal"
+																vkName={vk.name}
+																onCopyName={() => copyName(vk.name)}
+																onConfirm={() => void revealKey(vk.id)}
+																testId={`vk-visibility-btn-${vk.name}`}
+															>
+																<Eye className="size-3.5" />
+															</SecretKeyActionButton>
+														)}
+														<SecretKeyActionButton
+															action="copy"
+															vkName={vk.name}
+															onCopyName={() => copyName(vk.name)}
+															onConfirm={() => copyKey(vk)}
+															testId={`vk-copy-btn-${vk.name}`}
 														>
-															{isRevealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-														</Button>
-														<Button
-															variant="ghost"
-															size="sm"
-															onClick={() => {
-																// Not awaited: the clipboard write must not wait on the beacon.
-																reportVkAccess(vk.id, "copy");
-																copyToClipboard(vk.value);
-															}}
-															data-testid={`vk-copy-btn-${vk.name}`}
-														>
-															<Copy className="h-4 w-4" />
-														</Button>
+															<Copy className="size-3.5" />
+														</SecretKeyActionButton>
 													</div>
 												</div>
 											</TableCell>

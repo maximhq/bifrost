@@ -751,3 +751,23 @@ func TestAdoptCalendarAlignmentOnRateLimits(t *testing.T) {
 		assert.True(t, rl.TokenLastReset.Equal(stale))
 	})
 }
+
+// TestRollingResetDue pins that a row's creation is not a reset boundary: the database stamps
+// CreatedAt just after the caller set the opening LastReset, and that window must stay open until
+// the next lattice point. Creation does close a window that ended a full duration before it.
+func TestRollingResetDue(t *testing.T) {
+	hour := time.Hour
+	created := utcDate(2026, time.March, 10, 0)
+	opened := created.Add(-3 * time.Millisecond)
+
+	due := func(lastReset, now time.Time) bool {
+		return RollingResetDue(created, lastReset, RollingWindowStart(created, hour, now), hour)
+	}
+	assert.False(t, due(opened, created.Add(time.Minute)), "a new row's first window stays open")
+	assert.False(t, due(opened, created.Add(59*time.Minute)), "until its first lattice point")
+	assert.True(t, due(opened, created.Add(hour)), "the first lattice point resets it")
+	assert.False(t, due(created.Add(hour), created.Add(90*time.Minute)), "a reset onto the lattice stays put")
+	assert.True(t, due(created.Add(-2*hour), created.Add(time.Minute)), "a window that ended before creation resets at creation")
+	assert.True(t, due(created.Add(-hour), created.Add(time.Minute)), "exactly one window before creation has ended")
+	assert.False(t, RollingResetDue(created, created, created, hour), "a target equal to the last reset is never due")
+}

@@ -309,15 +309,15 @@ func (a *Access) IsAgentAllowed(agentName string) bool {
 }
 
 // IsRelayAllowed implements schemas.Access.
-func (a *Access) IsRelayAllowed(endpointName string) bool {
+func (a *Access) IsRelayAllowed(endpointName, routeID string) bool {
 	if a == nil || endpointName == "" {
 		return false
 	}
-	base := a.callerAllows(func(p schemas.Permit) bool { return allowsRelay(p, endpointName) })
+	base := a.callerAllows(func(p schemas.Permit) bool { return allowsRelay(p, endpointName, routeID) })
 	if a.scoping == nil {
 		return base
 	}
-	return a.compose(base, allowsRelay(a.scoping, endpointName))
+	return a.compose(base, allowsRelay(a.scoping, endpointName, routeID))
 }
 
 // PermitsForModel implements schemas.Access.
@@ -407,7 +407,7 @@ func (a *Access) KeysForModel(provider string, model string) (keyIDs []string, r
 
 // RestrictsKeys reports whether any permit of the access holds a key restriction for provider.
 // When none does, KeysForModel reports no restriction for every model of the provider, so a caller
-// on a hot path can skip it. It reads the permits in place and allocates nothing.
+// on a hot path can skip it. It allocates nothing.
 func (a *Access) RestrictsKeys(provider string) bool {
 	if a == nil {
 		return false
@@ -416,13 +416,7 @@ func (a *Access) RestrictsKeys(provider string) bool {
 		if isNilPermit(p) {
 			return false
 		}
-		// This package's own permit is read in place; ProviderPermits hands out a copy.
-		pps := []schemas.ProviderPermit(nil)
-		if own, ok := p.(*Permit); ok {
-			pps = own.providerPermits
-		} else {
-			pps = p.ProviderPermits()
-		}
+		pps := p.ProviderPermits()
 		for i := range pps {
 			if pps[i].Provider == provider && !pps[i].KeyIDs.IsUnrestricted() {
 				return true
@@ -806,11 +800,11 @@ func (a *Access) DeniedPermitsForAgent(agentName string) []schemas.Permit {
 }
 
 // DeniedPermitsForRelay implements schemas.Access.
-func (a *Access) DeniedPermitsForRelay(endpointName string) []schemas.Permit {
+func (a *Access) DeniedPermitsForRelay(endpointName, routeID string) []schemas.Permit {
 	if a == nil {
 		return nil
 	}
-	return a.deniedBy(func(p schemas.Permit) bool { return allowsRelay(p, endpointName) }, true)
+	return a.deniedBy(func(p schemas.Permit) bool { return allowsRelay(p, endpointName, routeID) }, true)
 }
 
 // DeniedPermitsForMCPTool implements schemas.Access.
@@ -928,12 +922,10 @@ func anyPermit(layer []schemas.Permit, permits func(schemas.Permit) bool) bool {
 
 // anyBase reports whether any permit of the granting level allows it.
 func (a *Access) anyBase(permits func(schemas.Permit) bool) bool {
-	for _, base := range a.granting() {
-		if permits(base) {
-			return true
-		}
+	if a.levelMode != Intersect {
+		return anyPermit(a.bases, permits)
 	}
-	return false
+	return anyPermit(a.granting(), permits)
 }
 
 // compose applies the request's composition mode between the two sides' verdicts. It is only

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,6 +84,26 @@ func (a oneClientAccount) GetConfigForMCPClientByName(name string) (*schemas.MCP
 	return a.client, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a oneClientAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a oneClientAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a oneClientAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a oneClientAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 func TestFactory_EndToEndThroughCoreManager(t *testing.T) {
 	var got struct {
 		path, query, auth, static string
@@ -151,6 +172,29 @@ func TestFactory_SpecURLAndFile(t *testing.T) {
 	srv, err = Factory(WithConfigDir(dir))(context.Background(), &schemas.MCPClientConfig{Name: "f", OpenAPIConfig: &schemas.MCPOpenAPIConfig{SpecFile: str("spec.yaml")}}, deps)
 	require.NoError(t, err)
 	assert.NotNil(t, srv)
+}
+
+// TestFactory_SpecURLUsesSpecHTTPClient: spec_url is fetched with deps.SpecHTTPClient
+// when core supplies one (an aws_sigv4 client's unsigned client), never with the
+// signing HTTPClient the upstream calls use.
+func TestFactory_SpecURLUsesSpecHTTPClient(t *testing.T) {
+	specServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(fixture(t, "petstore-3.1.json"))
+	}))
+	t.Cleanup(specServer.Close)
+	var viaSpec, viaAPI atomic.Int32
+	counting := func(n *atomic.Int32) *http.Client {
+		inner := specServer.Client().Transport
+		return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n.Add(1)
+			return inner.RoundTrip(r)
+		})}
+	}
+	deps := schemas.InProcessServerDeps{HTTPClient: counting(&viaAPI), SpecHTTPClient: counting(&viaSpec)}
+	_, err := Factory()(context.Background(), &schemas.MCPClientConfig{Name: "u", OpenAPIConfig: &schemas.MCPOpenAPIConfig{SpecURL: str(specServer.URL + "/openapi.json")}}, deps)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), viaSpec.Load())
+	assert.Zero(t, viaAPI.Load(), "the spec must not be fetched with the upstream client")
 }
 
 // TestFactory_SpecFetchTimeoutScalesWithLimit: the connect-time spec_url fetch

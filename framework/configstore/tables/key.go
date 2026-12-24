@@ -45,13 +45,15 @@ type TableKey struct {
 	AzureUseVoiceLiveEndpoints *bool `gorm:"column:azure_use_voice_live_endpoints" json:"azure_use_voice_live_endpoints,omitempty"`
 
 	// Vertex config fields (embedded)
-	VertexProjectID               *schemas.SecretVar `gorm:"type:text" json:"vertex_project_id,omitempty"`
-	VertexProjectNumber           *schemas.SecretVar `gorm:"type:text" json:"vertex_project_number,omitempty"`
-	VertexRegion                  *schemas.SecretVar `gorm:"type:text" json:"vertex_region,omitempty"`
-	VertexAuthCredentials         *schemas.SecretVar `gorm:"type:text" json:"vertex_auth_credentials,omitempty"`
-	VertexForceSingleRegion       *bool              `gorm:"column:vertex_force_single_region" json:"vertex_force_single_region,omitempty"`
-	VertexUseSessionRouting       *bool              `gorm:"column:vertex_use_session_routing" json:"vertex_use_session_routing,omitempty"`
-	VertexAWSWorkloadIdentityJSON *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
+	VertexProjectID                 *schemas.SecretVar `gorm:"type:text" json:"vertex_project_id,omitempty"`
+	VertexProjectNumber             *schemas.SecretVar `gorm:"type:text" json:"vertex_project_number,omitempty"`
+	VertexRegion                    *schemas.SecretVar `gorm:"type:text" json:"vertex_region,omitempty"`
+	VertexAuthCredentials           *schemas.SecretVar `gorm:"type:text" json:"vertex_auth_credentials,omitempty"`
+	VertexForceSingleRegion         *bool              `gorm:"column:vertex_force_single_region" json:"vertex_force_single_region,omitempty"`
+	VertexUseSessionRouting         *bool              `gorm:"column:vertex_use_session_routing" json:"vertex_use_session_routing,omitempty"`
+	VertexUseNativeStructuredOutput *bool              `gorm:"column:vertex_use_native_structured_output" json:"vertex_use_native_structured_output,omitempty"`
+	VertexAWSWorkloadIdentityJSON   *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
+	VertexBatchGCSConfigJSON        *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BatchGCSConfig
 
 	// Bedrock config fields (embedded)
 	BedrockAccessKey         *schemas.SecretVar `gorm:"type:text" json:"bedrock_access_key,omitempty"`
@@ -104,6 +106,9 @@ type TableKey struct {
 	// Cloudflare config fields (embedded)
 	CloudflareAccountID *schemas.SecretVar `gorm:"type:text" json:"cloudflare_account_id,omitempty"`
 
+	// CoreWeave Forge config fields (embedded)
+	CoreWeaveForgeProject *string `gorm:"column:coreweave_forge_project;type:text" json:"coreweave_forge_project,omitempty"`
+
 	// Anthropic config fields (embedded)
 	AnthropicWorkloadIdentityJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.AnthropicWorkloadIdentityConfig
 
@@ -132,6 +137,8 @@ type TableKey struct {
 	// split OpenAI the way the JSON tag does.
 	UseOpenAIEndpoints *bool `gorm:"column:use_openai_endpoints;default:false" json:"use_openai_endpoints,omitempty"`
 
+	ServiceTier *schemas.BifrostServiceTier `gorm:"type:varchar(50)" json:"service_tier,omitempty"` // tier sent on requests that set none
+
 	Status      string `gorm:"type:varchar(50);default:'unknown'" json:"status"`
 	Description string `gorm:"type:text" json:"description,omitempty"`
 
@@ -148,22 +155,23 @@ type TableKey struct {
 	OAuthSettingsJSON *schemas.SecretVar `gorm:"column:oauth_settings_json;type:text" json:"-"` // Non-credential settings; still encrypted, since extra_params is free-form
 
 	// Virtual fields for runtime use (not stored in DB)
-	Models                 schemas.WhiteList               `gorm:"-" json:"models"` // ["*"] allows all models; empty denies all (deny-by-default)
-	BlacklistedModels      schemas.BlackList               `gorm:"-" json:"blacklisted_models"`
-	Aliases                schemas.KeyAliases              `gorm:"-" json:"aliases,omitempty"`
-	AzureKeyConfig         *schemas.AzureKeyConfig         `gorm:"-" json:"azure_key_config,omitempty"`
-	VertexKeyConfig        *schemas.VertexKeyConfig        `gorm:"-" json:"vertex_key_config,omitempty"`
-	BedrockKeyConfig       *schemas.BedrockKeyConfig       `gorm:"-" json:"bedrock_key_config,omitempty"`
-	BedrockMantleKeyConfig *schemas.BedrockMantleKeyConfig `gorm:"-" json:"bedrock_mantle_key_config,omitempty"`
-	SageMakerKeyConfig     *schemas.SageMakerKeyConfig     `gorm:"-" json:"sagemaker_key_config,omitempty"`
-	VLLMKeyConfig          *schemas.VLLMKeyConfig          `gorm:"-" json:"vllm_key_config,omitempty"`
-	ReplicateKeyConfig     *schemas.ReplicateKeyConfig     `gorm:"-" json:"replicate_key_config,omitempty"`
-	OllamaKeyConfig        *schemas.OllamaKeyConfig        `gorm:"-" json:"ollama_key_config,omitempty"`
-	SGLKeyConfig           *schemas.SGLKeyConfig           `gorm:"-" json:"sgl_key_config,omitempty"`
-	DatabricksKeyConfig    *schemas.DatabricksKeyConfig    `gorm:"-" json:"databricks_key_config,omitempty"`
-	CloudflareKeyConfig    *schemas.CloudflareKeyConfig    `gorm:"-" json:"cloudflare_key_config,omitempty"`
-	AnthropicKeyConfig     *schemas.AnthropicKeyConfig     `gorm:"-" json:"anthropic_key_config,omitempty"`
-	OAuthKeyConfig         *schemas.OAuthKeyConfig         `gorm:"-" json:"oauth_key_config,omitempty"`
+	Models                  schemas.WhiteList                `gorm:"-" json:"models"` // ["*"] allows all models; empty denies all (deny-by-default)
+	BlacklistedModels       schemas.BlackList                `gorm:"-" json:"blacklisted_models"`
+	Aliases                 schemas.KeyAliases               `gorm:"-" json:"aliases,omitempty"`
+	AzureKeyConfig          *schemas.AzureKeyConfig          `gorm:"-" json:"azure_key_config,omitempty"`
+	VertexKeyConfig         *schemas.VertexKeyConfig         `gorm:"-" json:"vertex_key_config,omitempty"`
+	BedrockKeyConfig        *schemas.BedrockKeyConfig        `gorm:"-" json:"bedrock_key_config,omitempty"`
+	BedrockMantleKeyConfig  *schemas.BedrockMantleKeyConfig  `gorm:"-" json:"bedrock_mantle_key_config,omitempty"`
+	SageMakerKeyConfig      *schemas.SageMakerKeyConfig      `gorm:"-" json:"sagemaker_key_config,omitempty"`
+	VLLMKeyConfig           *schemas.VLLMKeyConfig           `gorm:"-" json:"vllm_key_config,omitempty"`
+	ReplicateKeyConfig      *schemas.ReplicateKeyConfig      `gorm:"-" json:"replicate_key_config,omitempty"`
+	OllamaKeyConfig         *schemas.OllamaKeyConfig         `gorm:"-" json:"ollama_key_config,omitempty"`
+	SGLKeyConfig            *schemas.SGLKeyConfig            `gorm:"-" json:"sgl_key_config,omitempty"`
+	DatabricksKeyConfig     *schemas.DatabricksKeyConfig     `gorm:"-" json:"databricks_key_config,omitempty"`
+	CloudflareKeyConfig     *schemas.CloudflareKeyConfig     `gorm:"-" json:"cloudflare_key_config,omitempty"`
+	CoreWeaveForgeKeyConfig *schemas.CoreWeaveForgeKeyConfig `gorm:"-" json:"coreweave_forge_key_config,omitempty"`
+	AnthropicKeyConfig      *schemas.AnthropicKeyConfig      `gorm:"-" json:"anthropic_key_config,omitempty"`
+	OAuthKeyConfig          *schemas.OAuthKeyConfig          `gorm:"-" json:"oauth_key_config,omitempty"`
 }
 
 // TableName sets the table name for each model
@@ -289,11 +297,18 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.VertexForceSingleRegion = &fsr
 		sr := k.VertexKeyConfig.UseSessionRouting
 		k.VertexUseSessionRouting = &sr
+		nso := k.VertexKeyConfig.UseNativeStructuredOutput
+		k.VertexUseNativeStructuredOutput = &nso
 		wif, err := MarshalVertexAWSWorkloadIdentityJSON(k.VertexKeyConfig.AWSWorkloadIdentity)
 		if err != nil {
 			return err
 		}
 		k.VertexAWSWorkloadIdentityJSON = wif
+		batchGCS, err := MarshalVertexBatchGCSConfigJSON(k.VertexKeyConfig.BatchGCSConfig)
+		if err != nil {
+			return err
+		}
+		k.VertexBatchGCSConfigJSON = batchGCS
 	} else {
 		k.VertexProjectID = nil
 		k.VertexProjectNumber = nil
@@ -301,7 +316,9 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.VertexAuthCredentials = nil
 		k.VertexForceSingleRegion = nil
 		k.VertexUseSessionRouting = nil
+		k.VertexUseNativeStructuredOutput = nil
 		k.VertexAWSWorkloadIdentityJSON = nil
+		k.VertexBatchGCSConfigJSON = nil
 	}
 	if k.BedrockKeyConfig != nil {
 		if k.BedrockKeyConfig.AccessKey.IsSet() {
@@ -596,6 +613,13 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.CloudflareAccountID = nil
 	}
 
+	if k.CoreWeaveForgeKeyConfig != nil && k.CoreWeaveForgeKeyConfig.Project != "" {
+		p := k.CoreWeaveForgeKeyConfig.Project
+		k.CoreWeaveForgeProject = &p
+	} else {
+		k.CoreWeaveForgeProject = nil
+	}
+
 	if k.AnthropicKeyConfig.HasWorkloadIdentity() {
 		wif, err := marshalAnthropicWorkloadIdentityJSON(k.AnthropicKeyConfig.WorkloadIdentity)
 		if err != nil {
@@ -728,6 +752,9 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		}
 		if err := encryptString(k.VertexAWSWorkloadIdentityJSON); err != nil {
 			return fmt.Errorf("failed to encrypt vertex aws workload identity: %w", err)
+		}
+		if err := encryptString(k.VertexBatchGCSConfigJSON); err != nil {
+			return fmt.Errorf("failed to encrypt vertex batch gcs config: %w", err)
 		}
 		// Bedrock
 		if err := encryptSecretVarPtr(&k.BedrockAccessKey); err != nil {
@@ -911,6 +938,9 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		}
 		if err := decryptString(k.VertexAWSWorkloadIdentityJSON); err != nil {
 			return fmt.Errorf("failed to decrypt vertex aws workload identity: %w", err)
+		}
+		if err := decryptString(k.VertexBatchGCSConfigJSON); err != nil {
+			return fmt.Errorf("failed to decrypt vertex batch gcs config: %w", err)
 		}
 		// Bedrock
 		if err := decryptSecretVarPtr(&k.BedrockAccessKey); err != nil {
@@ -1111,7 +1141,7 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		k.AzureKeyConfig = azureConfig
 	}
 	// Reconstruct Vertex config if fields are present
-	if k.VertexProjectID != nil || k.VertexProjectNumber != nil || k.VertexRegion != nil || k.VertexAuthCredentials != nil || k.VertexForceSingleRegion != nil || k.VertexUseSessionRouting != nil || (k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "") {
+	if k.VertexProjectID != nil || k.VertexProjectNumber != nil || k.VertexRegion != nil || k.VertexAuthCredentials != nil || k.VertexForceSingleRegion != nil || k.VertexUseSessionRouting != nil || k.VertexUseNativeStructuredOutput != nil || (k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "") || (k.VertexBatchGCSConfigJSON != nil && *k.VertexBatchGCSConfigJSON != "") {
 		config := &schemas.VertexKeyConfig{}
 
 		if k.VertexProjectID != nil {
@@ -1134,12 +1164,22 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		if k.VertexUseSessionRouting != nil {
 			config.UseSessionRouting = *k.VertexUseSessionRouting
 		}
+		if k.VertexUseNativeStructuredOutput != nil {
+			config.UseNativeStructuredOutput = *k.VertexUseNativeStructuredOutput
+		}
 		if k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "" {
 			var wif schemas.VertexAWSWorkloadIdentityConfig
 			if err := json.Unmarshal([]byte(*k.VertexAWSWorkloadIdentityJSON), &wif); err != nil {
 				return err
 			}
 			config.AWSWorkloadIdentity = &wif
+		}
+		if k.VertexBatchGCSConfigJSON != nil && *k.VertexBatchGCSConfigJSON != "" {
+			var batchGCSConfig schemas.BatchGCSConfig
+			if err := json.Unmarshal([]byte(*k.VertexBatchGCSConfigJSON), &batchGCSConfig); err != nil {
+				return err
+			}
+			config.BatchGCSConfig = &batchGCSConfig
 		}
 		k.VertexKeyConfig = config
 	}
@@ -1284,6 +1324,14 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 	} else {
 		k.CloudflareKeyConfig = nil
 	}
+	// Reconstruct CoreWeave Forge config if fields are present
+	if k.CoreWeaveForgeProject != nil && *k.CoreWeaveForgeProject != "" {
+		k.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{
+			Project: *k.CoreWeaveForgeProject,
+		}
+	} else {
+		k.CoreWeaveForgeKeyConfig = nil
+	}
 	// Reconstruct Anthropic config if the workload identity block is present
 	if k.AnthropicWorkloadIdentityJSON != nil && *k.AnthropicWorkloadIdentityJSON != "" {
 		var wif schemas.AnthropicWorkloadIdentityConfig
@@ -1385,6 +1433,19 @@ func secretVarStorageString(sv *schemas.SecretVar) string {
 		return sv.GetRawRef()
 	}
 	return sv.GetValue()
+}
+
+// MarshalVertexBatchGCSConfigJSON serializes a Vertex key's bucket list for the
+// vertex_batch_gcs_config_json column, returning nil when the key has none so the column stays NULL.
+func MarshalVertexBatchGCSConfigJSON(cfg *schemas.BatchGCSConfig) (*string, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	data, err := sonic.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return new(string(data)), nil
 }
 
 // MarshalVertexAWSWorkloadIdentityJSON serializes the Vertex AWS workload identity block for the

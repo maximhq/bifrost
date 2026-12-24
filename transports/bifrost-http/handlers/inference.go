@@ -25,6 +25,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -39,23 +40,30 @@ func forwardProviderHeadersFromContext(ctx *fasthttp.RequestCtx, bifrostCtx *sch
 
 // CompletionHandler manages HTTP requests for completion operations
 type CompletionHandler struct {
-	modelsManager ModelsManager
-	client        *bifrost.Bifrost
-	config        *lib.Config
+	accessResolver AccessResolver
+	client         *bifrost.Bifrost
+	config         *lib.Config
 }
 
-// NewInferenceHandler creates a new completion handler instance
-func NewInferenceHandler(modelsManager ModelsManager, client *bifrost.Bifrost, config *lib.Config) *CompletionHandler {
-	return &CompletionHandler{
-		modelsManager: modelsManager,
-		client:        client,
-		config:        config,
+// NewInferenceHandler creates a new completion handler instance. client and config are required;
+// accessResolver may be nil, which leaves a model listing's provider fan-out unnarrowed.
+func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost, config *lib.Config) (*CompletionHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("inference", "client")
 	}
+	if config == nil {
+		return nil, MissingDependency("inference", "config")
+	}
+	return &CompletionHandler{
+		accessResolver: accessResolver,
+		client:         client,
+		config:         config,
+	}, nil
 }
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
 // the ModelCatalogResolver built-in PreRequestHook plugin fills it in as the last routing
-// layer when no other routing plugin (governance routing rules, governance VK LB, enterprise
+// layer when no other routing plugin (model routers, governance VK LB, enterprise
 // LB) picked one. The empty-provider validation in handleRequest/handleStreamRequest catches
 // the case where catalog resolution also fails.
 func resolveModelAndProvider(_ *fasthttp.RequestCtx, _ *lib.Config, model string) (schemas.ModelProvider, string, error) {
@@ -160,6 +168,7 @@ var responsesParamsKnownFields = map[string]bool{
 	"fallbacks":              true,
 	"stream":                 true,
 	"background":             true,
+	"background_options":     true,
 	"conversation":           true,
 	"include":                true,
 	"instructions":           true,
@@ -974,10 +983,10 @@ func (h *CompletionHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 // integration routes that list models; a handler wired without one leaves the fan-out alone,
 // because narrowing is an optimization over the answer and not the check that produces it.
 func (h *CompletionHandler) applyListModelsProviderFilter(bifrostCtx *schemas.BifrostContext) {
-	if h.modelsManager == nil {
+	if h.accessResolver == nil {
 		return
 	}
-	h.modelsManager.NarrowListModelsProviders(bifrostCtx)
+	h.accessResolver.NarrowListModelsProviders(bifrostCtx)
 }
 
 // listModels handles GET /v1/models - Process list models requests
@@ -991,6 +1000,12 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	defer cancel() // Ensure cleanup on function exit
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
+		return
+	}
+	// Refuse an anonymous listing once here: past this point governance refuses it again for every
+	// configured provider and core logs one warning per provider.
+	if refusal := governance.AnonymousListingRefusal(bifrostCtx, h.config.ClientSettings().EnforceAuthOnInference); refusal != nil {
+		SendBifrostError(ctx, refusal)
 		return
 	}
 	if provider == "" {
@@ -2082,6 +2097,9 @@ func (h *CompletionHandler) responsesRetrieve(ctx *fasthttp.RequestCtx) {
 		}
 		bifrostReq.StartingAfter = schemas.Ptr(n)
 	}
+	if raw := ctx.QueryArgs().Peek("last_event_id"); len(raw) > 0 {
+		bifrostReq.LastEventID = schemas.Ptr(string(raw))
+	}
 	if raw := ctx.QueryArgs().Peek("include_obfuscation"); len(raw) > 0 {
 		b, err := strconv.ParseBool(string(raw))
 		if err != nil {
@@ -2464,7 +2482,7 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// write-failure detector too few chances to fire before the stream finished).
 		// A periodic no-op heartbeat forces an extra write attempt during otherwise-idle
 		// gaps, closing that window without touching fasthttp's connection internals.
-		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, cancel)
+		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 
 		defer func() {
 			// Must run before reader.Done(): closing eventCh while the heartbeat goroutine
@@ -2602,13 +2620,16 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			sent := reader.SendEvent(eventType, chunkJSON)
 			streamClientWriteNs += time.Since(writeStart).Nanoseconds()
 			if !sent {
-				cancel() // Client disconnected, cancel upstream stream
+				// Client disconnected: cancel upstream, unless on_client_disconnect keeps it running.
+				lib.CancelOnClientDisconnect(bifrostCtx, cancel)
 				// Drain remaining chunks so the provider goroutine's defer
 				// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
 				// before our own defer fires traceCompleter. Without this, Inject runs
 				// against an empty pendingLogsToInject and the cancellation log is orphaned.
+				// A call kept running drains to its natural end, so its real usage is logged.
 				for range stream {
 				}
+				cancel()
 				return
 			}
 		}

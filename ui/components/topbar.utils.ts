@@ -48,7 +48,8 @@ const routeTitleOverrides: Record<string, string> = {
 	"/workspace/alerting/rules": "Alert Rules",
 	"/workspace/cluster/overview": "Cluster Nodes",
 	"/workspace/cluster/incidents": "Cluster Incidents",
-	"/workspace/cluster/settings": "Cluster Settings",
+	"/workspace/cluster/memory": "In-Memory Data",
+	"/workspace/cluster/settings": "System Health Settings",
 	"/workspace/cluster/storage": "Cluster Storage",
 	"/workspace/config": "Settings",
 	"/workspace/config/license": "License Info",
@@ -64,7 +65,7 @@ const routeTitleOverrides: Record<string, string> = {
 	"/workspace/observability": "Observability Connectors",
 	"/workspace/prompt-repo": "Prompt Repository",
 	"/workspace/providers": "Model Providers",
-	"/workspace/routing-rules/tree": "Routing Tree",
+	"/workspace/model-routers/tree": "Routing Tree",
 	"/workspace/scim": "User Provisioning",
 };
 
@@ -74,6 +75,8 @@ const routeTitleI18nKeys: Partial<Record<string, ParseKeys<"shell">>> = {
 	"/workspace/alerting/history": "titles.alertHistory",
 	"/workspace/alerting/rules": "titles.alertRules",
 	"/workspace/cluster": "titles.clusterConfig",
+	"/workspace/cluster/memory": "nav.inMemoryData",
+	"/workspace/cluster/settings": "titles.systemHealthSettings",
 	"/workspace/config": "titles.settings",
 	"/workspace/config/license": "titles.licenseInfo",
 	"/workspace/edge-control/config": "titles.edgeSettings",
@@ -87,7 +90,7 @@ const routeTitleI18nKeys: Partial<Record<string, ParseKeys<"shell">>> = {
 	"/workspace/observability": "titles.observabilityConnectors",
 	"/workspace/prompt-repo": "titles.promptRepository",
 	"/workspace/providers": "titles.modelProviders",
-	"/workspace/routing-rules/tree": "titles.routingTree",
+	"/workspace/model-routers/tree": "titles.routingTree",
 	"/workspace/scim": "titles.userProvisioning",
 };
 

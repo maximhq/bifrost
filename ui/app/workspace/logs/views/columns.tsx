@@ -1,3 +1,4 @@
+import { useRelativeTimeTick } from "@/lib/hooks/useRelativeTimeTick";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import { formatCost, formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import { AttributionCell } from "@/components/logAttributionCell";
@@ -24,6 +25,7 @@ import {
 	DisplayLogEntry,
 	LLMUsage,
 	LogEntry,
+	LogSafeguards,
 	ResponsesMessage,
 	ResponsesMessageContentBlock,
 } from "@/lib/types/logs";
@@ -34,7 +36,7 @@ import { showsPassthroughTag } from "../sheets/logDetailView.utils";
 import { PassthroughIcon } from "./passthroughTag";
 import { format, formatDistanceToNow } from "date-fns";
 import { ArrowUpDown, ChevronRight, Loader2, MoreHorizontal, Trash2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { memo, type ReactNode, useMemo, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
@@ -388,11 +390,21 @@ export function LogMessageCell({
 // fallback attempts linked by parent_request_id. A settled batch or video nests
 // its cost row the same way, so a chain under one is "linked", not "fallbacks".
 function chainSummary(log: LogEntry, count: number, t: TFunction<"observability">): string {
-	if (log.batch_debug || log.video_debug) return t("logs.tree.linkedCount", { count });
+	if (log.batch_debug || log.video_debug || log.safeguards?.requested) return t("logs.tree.linkedCount", { count });
 	return t("logs.tree.fallbackCount", { count });
 }
 
+export function safeguardStageLabel(
+	safeguards: LogSafeguards,
+	t: (key: "logs.tree.classificationStage" | "logs.tree.toolsReviewStage" | "logs.tree.safeguardsClassifier") => string,
+): string {
+	if (safeguards.stage === 1) return t("logs.tree.classificationStage");
+	if (safeguards.stage === 2) return t("logs.tree.toolsReviewStage");
+	return t("logs.tree.safeguardsClassifier");
+}
+
 function nestedRowLabel(log: DisplayLogEntry, t: TFunction<"observability">): string {
+	if (log.safeguards?.stage) return safeguardStageLabel(log.safeguards, t);
 	if (log.__rowKind === "session-member") {
 		return log.__turn != null ? t("logs.tree.turnNumber", { turn: log.__turn }) : t("logs.tree.turn");
 	}
@@ -484,11 +496,32 @@ function GroupToggle({
 // Cells shared with the other log tables (relay, MCP) so a latency, cost, time or
 // app value reads the same wherever it appears. Keep them pure presentational.
 
-export function LogTimeCell({ timestamp, testId = "logs-row-open-btn" }: { timestamp?: string | null; testId?: string }) {
-	const { t } = useTranslation("observability");
-	const date = timestamp ? new Date(timestamp) : null;
-	const isValid = date && date.toString() !== "Invalid Date";
-	if (!isValid) {
+export const LogTimeCell = memo(function LogTimeCell({
+	timestamp,
+	testId = "logs-row-open-btn",
+}: {
+	timestamp?: string | null;
+	testId?: string;
+}) {
+	const { t, i18n: activeI18n } = useTranslation("observability");
+	// Keyed on the resolved locale, not the language code, so the text follows the date-fns
+	// locale once its chunk arrives.
+	const locale = dateFnsLocale(activeI18n.resolvedLanguage);
+	const date = useMemo(() => {
+		if (!timestamp) return null;
+		const d = new Date(timestamp);
+		return Number.isNaN(d.getTime()) ? null : d;
+	}, [timestamp]);
+	const absolute = useMemo(() => {
+		if (!date) return null;
+		const displayTime = format(date, "MMM dd  HH:mm:ss", { locale });
+		return { displayTime, ariaTime: displayTime.replace("  ", " ") };
+	}, [date, locale]);
+	// Re-renders this cell on the shared tick so the relative time stays current.
+	useRelativeTimeTick();
+	const formatted = date && absolute ? { ...absolute, relative: formatDistanceToNow(date, { addSuffix: true, locale }) } : null;
+
+	if (!formatted) {
 		return <div className="truncate text-xs">{t("labels.nA")}</div>;
 	}
 	// The row opens the detail sheet on click, which a keyboard can't do. This
@@ -499,20 +532,16 @@ export function LogTimeCell({ timestamp, testId = "logs-row-open-btn" }: { times
 			type="button"
 			data-testid={testId}
 			aria-label={t("logs.tree.openLogDetails", {
-				time: format(date, "MMM dd HH:mm:ss", { locale: dateFnsLocale(i18n.resolvedLanguage) }),
-				relative: formatDistanceToNow(date, { addSuffix: true, locale: dateFnsLocale(i18n.resolvedLanguage) }),
+				time: formatted.ariaTime,
+				relative: formatted.relative,
 			})}
 			className="focus-visible:ring-ring flex cursor-pointer flex-col rounded-sm text-left leading-tight focus-visible:ring-2 focus-visible:outline-none"
 		>
-			<span className="font-mono text-xs tabular-nums">
-				{format(date, "MMM dd  HH:mm:ss", { locale: dateFnsLocale(i18n.resolvedLanguage) })}
-			</span>
-			<span className="text-muted-foreground text-[10.5px] tabular-nums">
-				{formatDistanceToNow(date, { addSuffix: true, locale: dateFnsLocale(i18n.resolvedLanguage) })}
-			</span>
+			<span className="font-mono text-xs tabular-nums">{formatted.displayTime}</span>
+			<span className="text-muted-foreground text-[10.5px] tabular-nums">{formatted.relative}</span>
 		</button>
 	);
-}
+});
 
 export function LogLatencyCell({ latency }: { latency?: number | null }) {
 	const { t } = useTranslation("observability");
@@ -552,9 +581,31 @@ export function LogAppCell({
 	const icon = app ? customAppIcons[app] || clientApp.icon : clientApp.icon;
 	const label = logAppDisplayName(clientApp, userAgent ?? undefined);
 	return (
-		<div className="flex min-w-0 items-center gap-2" title={userAgent || undefined}>
-			{icon ? <img className="rounded-sm" src={icon} alt={label} width={20} height={20} loading="lazy" decoding="async" /> : null}
-			<span className="truncate text-[12px]">{label}</span>
+		<div className="flex min-w-0 items-center gap-2">
+			{icon ? (
+				<img
+					className="shrink-0 rounded-sm"
+					src={icon}
+					alt={label}
+					title={userAgent || undefined}
+					width={20}
+					height={20}
+					loading="lazy"
+					decoding="async"
+				/>
+			) : null}
+			<TruncatedLabel
+				className="text-[12px]"
+				tooltipSide="top"
+				tooltip={
+					<div className="flex max-w-xs flex-col gap-0.5">
+						<span>{label}</span>
+						{userAgent ? <span className="text-muted-foreground font-mono text-[11px] break-all">{userAgent}</span> : null}
+					</div>
+				}
+			>
+				{label}
+			</TruncatedLabel>
 		</div>
 	);
 }
@@ -624,7 +675,20 @@ export const createColumns = (
 									style={{ paddingLeft: TREE_TRUNK_X[depth - 1] + 8 }}
 								>
 									<TreeBranch log={log} opensChildren={false} />
-									<span className="truncate">{nestedRowLabel(log, t)}</span>
+									{log.safeguards?.stage ? (
+										<Tooltip>
+											<TooltipTrigger asChild>
+												<span className="cursor-help truncate" data-testid="logs-safeguard-stage-label">
+													{nestedRowLabel(log, t)}
+												</span>
+											</TooltipTrigger>
+											<TooltipContent sideOffset={6} className="max-w-xs">
+												{log.safeguards.stage === 1 ? t("logs.tree.classificationStageHelp") : t("logs.tree.toolsReviewStageHelp")}
+											</TooltipContent>
+										</Tooltip>
+									) : (
+										<span className="truncate">{nestedRowLabel(log, t)}</span>
+									)}
 								</div>
 							);
 						}
@@ -874,6 +938,9 @@ export const createColumns = (
 						</Tooltip>
 					);
 				}
+				if (groupedView && row.original.safeguards?.requested && row.original.children_cost) {
+					return <LogCostCell cost={(row.original.cost ?? 0) + row.original.children_cost} />;
+				}
 				if (row.original.cost == null) {
 					const batchCost = row.original.batch_debug?.accounting?.cost;
 					if (batchCost != null) {
@@ -958,10 +1025,10 @@ export const createColumns = (
 			cell: ({ row }) => <AttributionCell name={row.original.virtual_key_name} id={row.original.virtual_key_id} />,
 		},
 		{
-			id: "routing_rule",
-			header: t("labels.routingRule"),
+			id: "model_router",
+			header: t("labels.modelRouter"),
 			size: 170,
-			cell: ({ row }) => <AttributionCell name={row.original.routing_rule_name} id={row.original.routing_rule_id} />,
+			cell: ({ row }) => <AttributionCell name={row.original.model_router_name} id={row.original.model_router_id} />,
 		},
 		{
 			id: "team",

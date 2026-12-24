@@ -1,0 +1,615 @@
+---
+title: "v2.9.2"
+description: "v2.9.2 changelog - 2026-12-18"
+---
+
+<Update label="Bifrost Enterprise" description="v2.9.2">
+
+## Changelog
+
+v2.9.2 moves the enterprise gateway onto OSS transports v2.9.2. Operators can now rebuild governance budget and rate limit counters from the request logs across the whole cluster. A new `ViewContent` permission on Logs and MCP Logs separates log metrics from message content. Wingback joins the guardrail providers. The OSS release adds a per-provider client disconnect policy, upstream request IDs in logs, and lifetime (`"never"`) budgets and rate limits.
+
+## ✨ Features
+
+- **Sync Governance Usage from Logs** - A new cluster operation rebuilds budget and rate limit usage counters from the request logs on every node while the gateway keeps serving. Start it from the Cluster page or `POST /api/cluster/governance-usage-sync/start` (needs `Settings:Update`). Counters are committed in batches of 5,000, each frozen on every node for about a second, then written to the config database and set on every node. It needs a PostgreSQL or ClickHouse log store, and the run report lists skipped, busy and late-charged counters.
+- **Writes Held During a Usage Sync** - While a sync runs, writes under `/api/governance/`, `/api/scim/provision/`, `/scim/v2/` and `/api/cluster/ghost-nodes`, plus log, MCP log and relay log deletes, return 409 with `Retry-After: 30`. Reads always pass. Periodic role sync pauses, and an SSO login that would change a user's roles, teams, business units or access profiles returns 503 with `Retry-After: 30`.
+- **Log Content Permission** - `Logs` and `MCPLogs` gain a `ViewContent` operation. A role with `View` but without `ViewContent` sees log metrics only, with no message content or raw request/response JSON. Default roles include it, and the upgrade grants it to every role and API key that holds `View`, so no one loses access until an admin removes it.
+- **Wingback Guardrail Provider** - Wingback screens prompts, responses and MCP tool traffic through the Wingback Guard API v1. The integration API key selects the tenant, Monitor or Enforce mode and protection group. Masked text and tool-call arguments are written back, the rule's history window is respected, and saving the provider verifies the key through `/guard/verify`. [Docs](https://docs.getbifrost.ai/enterprise/guardrails)
+- **Dark-Mode Branding** - Branding adds optional `logo_dark` and `icon_dark` slots, with upload rows on the Branding settings page that preview on fixed light and dark backgrounds. Each theme uses its own upload and falls back to the other theme's, then to the Bifrost default. The branding request body limit rises from 1MB to 2MB.
+- **Increases on Per-Model Access Profile Budgets** - Users can now request budget increases from Home on per-model access profile budgets. Requests carry `target_provider` and `target_model`, and the approver notification names them.
+- **Lifetime Budgets in Enterprise Views** - The OSS `"never"` reset duration works for business units, org chart cycles, agent usage and alert targets. An override on a lifetime budget lasts until removed, so the request sheet locks it to "Until removed" and the API rejects a request for a number of cycles.
+- **Calendar Ranges on the Activity Tab** - The entity activity tab offers Today, This week and This month next to the sliding ranges, resolved to midnight in the viewer's timezone. It opens on This month when the entity's budget is calendar-aligned.
+- **Disable Claim Merge** - New provisioning setting `disableClaimMerge`, off by default, under Advanced settings in the SSO config step. When on, login, token refresh, the full-mode auth proxy and directory sync treat IdP claims as complete: claims replace claim memory, and a missing role attribute clears the role. [Docs](https://docs.getbifrost.ai/enterprise/user-provisioning)
+- **Skip Directory Users Without a Role** - New provisioning setting `skipUsersWithoutRole`, off by default. Directory sync then skips new users whose role cannot be resolved from their directory record, instead of creating them with the import's default role. Skipped users are counted in the sync job as `skipped_without_role` or `skipped_role_unknown`.
+- **Deprovision Audit Events** - Users removed by the IdP (periodic claims sync, token refresh, directory reconcile) now record a `user.deleted` system event with initiator `system:identity_deprovision` and the reason. Sessions ended by a failed token refresh record `auth.session_ended`.
+- **OIDC Discovery Cache** - An issuer's OIDC discovery document, and a missing one (404 or 410), is cached for 15 minutes and shared by login, token refresh and userinfo. While discovery is down, a generic provider with no configured `tokenEndpoint` fails the refresh instead of sending credentials to a guessed token URL.
+- **Expandable SSO Mapping Previews** - On the SSO overview, "+N more" on any mapping group or the SCIM attributes card now expands the full list in place.
+
+## 🌎 Open Source Features
+
+- **Client Disconnect Policy** - Providers accept `on_client_disconnect` with separate `unary` and `stream` modes. `cancel` (default) closes the upstream call as before, `complete` lets it finish and logs its real usage, and `complete_if_billed` lets it finish only for models whose datasheet says the provider bills the full response on cancel.
+- **Regional Processing Uplift** - OpenAI providers pointed at `us.api.openai.com` or `eu.api.openai.com` are priced with the datasheet's `regional_processing_uplift_multiplier_us` / `_eu`. The region stays on log rows, streams and batches so recalculated and settled costs keep the uplift, and both multipliers can be overridden in custom pricing.
+- **Deferred Service Tier** - Vertex Interactions requests that report `service_tier: "deferred"` are priced at new deferred input, output and cache-read rates. Gemini Interactions now forwards and returns the `deferred` tier on the Responses API.
+- **OpenAI Background Responses Accounting** - `background: true` runs are billed once through job accounting instead of on every retrieve or cancel. A broken background stream bills the whole run, and server tools charged outside tokens (code interpreter and shell containers, the image generation tool) are priced at settlement.
+- **Upstream Request IDs in Logs** - Log rows record the provider's request IDs for each attempt (`request-id`, `x-request-id`, `apim-request-id` and similar), so a refused attempt can be traced even after a retry succeeds.
+- **Safeguards in Logs** - Log rows record whether safeguards were sent to the provider (`safeguards_sent`) and whether its response carried non-empty `safeguard_results` (`safeguard_results_received`).
+- **Azure Count Tokens** - `POST /v1/responses/input_tokens` and the `/openai` and `/anthropic` count-tokens routes now work for Azure. Claude deployments use the Anthropic count-tokens endpoint and OpenAI deployments use `responses/input_tokens`.
+- **Vertex Native Structured Output** - Vertex keys accept an opt-in `use_native_structured_output`. With it on, Claude `response_format` and `text.format` are sent as native `output_config.format` instead of a synthetic tool, so models that reject forced tool use (Sonnet 5.5, Opus 5.5) still follow the schema.
+- **GPT-6.3 Astra on the Responses API** - Bifrost accepts the flat `input_audio` shape (`audio_url`, `file_id`, raw PCM with `format`), the `video_read` tool with `input_video_reference`, and persistent reasoning with the `clock` tool. Each is sent only to models whose datasheet supports it; elsewhere it is dropped and listed in `extra_fields`. Non-streaming OpenAI Responses now report dropped tools and params in `extra_fields` too.
+- **Meta Muse on Vertex** - Muse models route through the `meta` publisher's Responses API. A `meta/` prefix on the model ID is stripped from the outgoing body, so IDs returned by model listing work as is.
+- **Disable Store on Bedrock, Bedrock Mantle and Vertex** - `openai_config.disable_store` now forces `store=false` on the OpenAI-compatible chat and Responses paths of these providers, unary and streaming.
+- **Amazon Ergo Reasoning Effort** - Bedrock Converse sends reasoning effort to Amazon Ergo models (`low` to `max`). `minimal` maps to `low` and `none` sends nothing.
+- **Gemini Decisions Media Processing** - `/v1/decisions` and the Go SDK accept `processing` options for page and spreadsheet selection, audio and video clipping, video sampling and content layers, plus audio channels, sample rate and citations. A prompt Gemini blocks returns 400 with its block reason.
+- **Stop Sequence on Chat Completions** - Chat choices report `stop_sequence` (the custom stop sequence that matched) and `stop_details` (refusal detail), unary and streamed, as `/v1/responses` already does. Anthropic chat stream egress now returns `stop_reason: stop_sequence` with the matched string instead of `end_turn`.
+  <Note>
+  The undocumented `stop` key on non-streaming chat choices is deprecated. It mirrors `stop_sequence` for now and will be removed in the next release.
+  </Note>
+- **MCP OAuth return_url** - MCP OAuth sign-ins accept a `return_url`: an absolute URL whose origin is on the new admin-managed allowlist, or a dashboard path under `/workspace/`. The callback returns the browser there with `status` and, on failure, `error`.
+  <Note>
+  `"origin": "home"` on per-user sign-in is deprecated and will be removed in a future major version. Send `"return_url": "/workspace/home?tab=access"` instead; `return_url` wins when both are sent.
+  </Note>
+- **Last Signed-In User for MCP Discovery** - Per-user OAuth MCP servers can keep their tool list refreshing with the most recent user's credential when the admin sign-in expires. Set `last_user_credential` per server (`inherit`, `enabled`, `disabled`) or `client.mcp_last_user_credential` globally. The dashboard shows whose credential is in use.
+- **Never Reset Duration** - Budgets and token and request rate limits accept `"never"` as a reset duration, a lifetime cap that no reset clears, on every owner.
+- **Canonical Model Names on Histograms** - `/api/logs/histogram/models` and `/api/logs/histogram/cost` return `canonical_model_names`, a map from each model key to the `model_name` set on the alias it resolved through. Clients can label provider-specific IDs, such as Bedrock model IDs, without their own mapping.
+
+## ⚠️ Breaking Changes
+
+These come from the OSS v2.9.2 release.
+
+- **Nil-Context Go SDK Calls** - Go SDK requests sent with a `nil` context no longer share state with the client.
+  <Warning>
+  Go SDK users passing a `nil` `*schemas.BifrostContext`: these requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when you share key selection, governance, or custom values across calls.
+  </Warning>
+- **Go Interfaces Gained Methods** - Custom implementations and mocks of three exported interfaces must be updated.
+  <Warning>
+  `schemas.OAuth2Provider`: `InitiateUserOAuthFlow` takes a new last parameter, `returnURL string`, and the interface adds `GetLastUserAccessToken`. `schemas.MCPCredentialStore` adds `TryAdminConnectionHeaders`. `configstore.ConfigStore` adds `GetLastSignedInOauthUserTokens`, `SetOauthStandInToken` and `GetOauthStandInTokensByMCPClientIDs`, and `GetGovernanceConfig`, `GetVirtualKeyProviderConfigs` and `GetVirtualKeyMCPConfigs` take an optional `tx ...*gorm.DB`. Callers compile unchanged. Implementers do not.
+  </Warning>
+- **Go Helper Signatures** - Two exported helpers changed.
+  <Warning>
+  `openai.HandleOpenAICountTokensRequest` takes an auth header map instead of a `schemas.Key`; pass `openai.BearerAuthHeader(key)`. `schemas.ParseMCPServerTypeOnSlug` is removed; use `schemas.MCPServerTypeOnSlug(v).Validate()` or unmarshal the JSON value.
+  </Warning>
+- **Histogram Timezone Validation** - Histogram routes now validate `?timezone=` and bucket weeks from Monday.
+  <Warning>
+  `/api/logs/histogram/*`, the dashboard, MCP, relay log and agent history histograms return 400 for a zone that does not load and for `Local`. Before, any value was ignored. Weekly buckets now start on Monday, UTC included; before, they started on Thursday. Clients that compare weekly totals across the upgrade will see different bucket boundaries.
+  </Warning>
+- **Malformed Gemini Output Is an Error** - Gemini and Vertex Gemini answers that finish with `MALFORMED_RESPONSE` or `MALFORMED_FUNCTION_CALL` and no content now fail.
+  <Warning>
+  These answers return a 502 with error type `malformed_response` or `malformed_function_call`. Before, they returned a successful empty completion (`end_turn` with empty `content` on `/anthropic`). The 502 is retried and can fall back. Clients that treated an empty answer as success now get an error once retries run out.
+  </Warning>
+- **Gemini Call IDs No Longer Carry Thought Signatures** - Tool call IDs from Gemini are short and unmodified.
+  <Warning>
+  The `<id>_ts_<signature>` form is gone. On `/v1/responses` the signature travels in a reasoning item placed before the call (`encrypted_content` starting with `bfts_<call_id>:`). On `/anthropic` it travels in a `redacted_thinking` block. Clients that parsed `_ts_` out of call IDs must read the reasoning item instead, and must replay it with the history. Conversations recorded with the old IDs still replay.
+  </Warning>
+- **No Usage on OpenAI Background Creates** - With job accounting on, a `background: true` create response carries no usage.
+  <Warning>
+  The run is billed once when it settles, from the usage on its final read. Clients that read usage from the create response must read it from the final retrieve instead. Without job accounting, nothing changes.
+  </Warning>
+- **"never" Reset Duration in Mixed-Version Clusters** - Older nodes cannot parse a `"never"` reset duration.
+  <Warning>
+  During a rolling upgrade, a node still on an older version keeps enforcing a budget or rate limit whose reset duration is `"never"`, but logs parse errors for it. Finish upgrading every node before you set `"never"` on any budget or rate limit.
+  </Warning>
+
+## 🐞 Fixed
+
+- **Per-Limit Governance Alerts** - Alerting no longer folds all of an owner's rate limits into one row. Each budget and rate limit gets its own row, limits on a virtual key's provider configs are now evaluated, and rules gain `provider` and `model` CEL variables.
+- **Unified OIDC Session Refresh** - `/oauth/refresh`, the inline middleware refresh and the background sweep share one refresh. A failed refresh ends the session on every path, and concurrent refreshes of one session make a single IdP call.
+- **Userinfo Claims on Token Refresh** - Token refresh now reads the IdP's `/userinfo` claims as login does (Entra excepted), so refreshed sessions keep the same roles and teams.
+- **Keycloak Role Claims on Refresh** - Refresh reads the verified ID token and the access token's `realm_access`, `resource_access` and `groups`, as login does.
+- **Deleted Users Restored by Scheduled Sync** - Scheduled directory sync restores a user deleted only in Bifrost when the IdP lists them as active, as a manual sync already did.
+- **Login-Only Auth Proxy** - Login-only auth proxy mode no longer runs the provider's directory lookup. Refreshed tokens that fail issuer, tenant, audience or signature checks are logged as a configuration mismatch.
+- **IdP Error Details in Logs** - A failed SSO code exchange or token refresh logs only the OAuth error code, not the IdP's `error_description`, which can name the user. Logger calls that printed `%!(EXTRA ...)` now format their values.
+- **Access Profile Reset Labels** - Budgets and rate limits managed by a calendar-aligned access profile now show the profile's reset mode on the virtual key, user, team, customer, business unit and Home views, instead of plain "Monthly".
+- **Queued Passthrough Log Redaction** - Guardrail redaction now applies to the `params` column of passthrough log rows queued by the logging writer.
+- **Guardrails on Multi-Choice Streams** - Chat and text streams with `n>1` are held to the end and each choice is evaluated and rewritten separately, so interleaved choices no longer merge.
+- **MCP Settings on Admin Reauthorization** - Reauthorizing an MCP server as admin no longer resets its description, server type on slug and last user credential setting.
+- **Access Profiles for Internal Requests** - Internal requests that carry the user only on the grant identity, such as safeguard classifier stages, now resolve the user's access profiles instead of failing with `access_not_found`.
+- **Governance Prune Guards** - Enterprise prune guards for virtual keys, governance limits and legacy limits read through the `config.json` governance sync transaction.
+- **Budget Burn Chart Timezone** - The budget burn card keeps UTC day buckets, matching budget resets, and labels them in the viewer's timezone. User rankings start `this_week` and `this_month` at local midnight.
+- **Histograms in the Viewer's Timezone** - Histogram routes accept `?timezone=` (IANA zone; an unknown zone or `Local` returns 400). Day and longer buckets start at local midnight and weeks start on Monday. The dashboard and logs charts send the viewer's zone and show it in tooltips.
+- **Per-Message Effort** - A trailing effort-only system message (as sent by Pi) is forwarded natively on Anthropic, Vertex, Azure/Foundry and Bedrock InvokeModel for Fable 5.1/5.2, Mythos 5.1/5.2, Opus 5/5.5, Sonnet 5.5 and Haiku 5.5. Elsewhere it is dropped and the reply runs at the effort in effect, instead of failing the request.
+- **Bedrock Count Tokens** - `/bedrock/model/{id}/count-tokens` returns real AWS counts for Claude Code instead of byte estimates. Bifrost now counts under the base model ID and strips `output_config.effort` and `eager_input_streaming`, which AWS CountTokens rejects.
+- **Databricks Native APIs** - Databricks serves Claude through the Anthropic Messages API, Gemini through its native API and GPT through the Responses API. PDFs, `cache_control`, Anthropic tools, Gemini JSON Schema keywords and GPT tools with `reasoning_effort` no longer get dropped or rejected.
+- **Error Message on Content-Hidden Logs** - With content logging off, a failed request's log row keeps a trimmed error (the message capped at 2 KB, type, code, status, provider and model), so error breakdowns keep working.
+- **Logging Overrides on WebSocket Sessions** - Realtime and Live WebSocket sessions honor `x-bf-disable-content-logging` when `allow_per_request_content_storage_override` is on, as plain HTTP requests do.
+- **Governance Config Sync** - The startup `config.json` governance sync no longer deadlocks with the usage dump on Postgres. It locks rows in id order, locks only the limits it changes outside source-of-truth mode, and retries on conflict.
+- **Atomic Governance Sync** - The governance sync, prune included, runs in one transaction, and memory is loaded from the store after commit. Under `source_of_truth: config.json`, a virtual key given a new id with the same value or name no longer stops startup.
+- **Calendar Alignment Switched On** - Turning `calendar_aligned` on in `config.json` re-anchors existing budget and rate limit windows instead of letting the next reset sweep clear them early. Customer, team and model-limit tables now show the calendar suffix on reset labels.
+- **Matview Refresh Timeout** - On Postgres, `matview_refresh_timeout` is capped at 4 hours instead of 30 minutes, so large `mv_logs_hourly` refreshes can finish.
+- **Bedrock Empty Tool Description** - An empty tool description is sent to Converse as `"Function tool"` instead of `""`, which Bedrock rejects.
+- **Vertex Model Listing Without a Project** - A 403 from the Model Garden list is retried once with `X-Goog-User-Project` set to the key's project ID, so gcloud user logins and workload identity can list models.
+- **Gemini Thought Signatures and Tool Call IDs** - Thought signatures travel in reasoning items instead of being appended to the call ID, so IDs stay short enough for Codex. Streamed tool calls no longer collide on a fallback ID, and results stay paired with their calls.
+- **Trailing Redacted Thinking on Anthropic Streams** - A signature-only reasoning item after the text answer is dropped at the end of an Anthropic-format stream, so clients such as Claude Code read the text as the last block.
+- **Converse Stream Signature-Only Reasoning** - The Bedrock Converse stream encoder no longer emits a duplicate `contentBlockStop` for a signature-only reasoning item.
+- **Multiple Choices in Streams** - Chat and text streams with `n>1` accumulate each choice separately, so logs, guardrails and finish reasons no longer mix choices.
+- **MCP Protocol Version from the Body** - The MCP gateway accepts a `POST` that names its protocol version only in `params._meta`. An explicit `MCP-Protocol-Version` header still wins.
+- **Logs Pages on Small Screens** - The MCP and relay logs pages scroll on small screens instead of clipping the table.
+- **Malformed Gemini Output** - Malformed Gemini output returns a retryable 502 instead of a 200 with an empty answer (thanks [@StevenACoffman](https://github.com/StevenACoffman)!)
+- **Bedrock Cache-Write TTL Usage** - Bedrock Invoke responses keep the 5m and 1h cache-write TTL usage breakdown (thanks [@gauravch-code](https://github.com/gauravch-code)!)
+- **Zero Provider Cost** - A provider-reported zero `usage.cost` returns as `total_cost` 0 instead of an empty cost object (thanks [@kunalgoesbyken](https://github.com/kunalgoesbyken)!)
+- **Anthropic Tool Schema Root** - Every Anthropic custom tool `input_schema` is sent with a `"type":"object"` root. A typeless root gets the type added with its other keys kept, instead of a 400 (thanks [@KamilDziemba](https://github.com/KamilDziemba)!)
+- **Abandoned Request Traces** - Abandoned and cancelled requests keep correct upstream latency and stream timing in traces (thanks [@G-XD](https://github.com/G-XD)!)
+- **Bedrock Reasoning Effort for Kimi and GLM** - Bedrock Converse sends reasoning effort to Kimi and GLM models, so OpenAI-format clients such as Codex can control reasoning (thanks [@sszj987-crypto](https://github.com/sszj987-crypto)!)
+- **Flat Error Details** - Provider errors with a FastAPI-style `{"detail": "..."}` body report that message instead of a generic status error (thanks [@aloneangel45](https://github.com/aloneangel45)!)
+- **Repeated Passthrough Request Headers** - Passthrough requests forward every value of a header the client repeats instead of only one (thanks [@Zzzisey](https://github.com/Zzzisey)!)
+- **Nil-Context Go SDK Calls** - Go SDK calls with a nil context get their own request and trace identity and cancellation. See Breaking Changes (thanks [@aloneangel45](https://github.com/aloneangel45)!)
+- **OAuth Client Credentials Status** - MCP OAuth `client_credentials` token endpoints that answer with any 2xx status are accepted (thanks [@aplatogg](https://github.com/aplatogg)!)
+- **OpenRouter Model Discovery** - OpenRouter model listing works with the user catalog (`/models/user`) and unfiltered options (thanks [@sszj987-crypto](https://github.com/sszj987-crypto)!)
+- **Anthropic Error Codes** - Optional upstream error codes survive shared HTTP error parsing on Anthropic-compatible routes (thanks [@lmvdz](https://github.com/lmvdz)!)
+- **Anthropic Computer Toolset** - Requests with `computer_toolset_20260801` or `browser_toolset_20260801` no longer get the `fine-grained-tool-streaming` beta, which Anthropic rejects beside a toolset. Haiku 5.5 keeps the computer toolset on the Claude API, Vertex and Bedrock (thanks [@davidelct](https://github.com/davidelct)!)
+- **Stream Terminal Marker per Attempt** - A retry or fallback stream that panics ends with an error chunk and an error post-hook, even after an earlier attempt failed on its first chunk (thanks [@ahmedabdou14](https://github.com/ahmedabdou14)!)
+- **Thinking Blocks with Several Web Searches** - `/anthropic/v1/messages` keeps thinking blocks in place when a turn has two or more web searches, so replays no longer fail with "thinking blocks cannot be modified" (thanks [@sangram-neubird](https://github.com/sangram-neubird)!)
+- **Gemini Thought Signature Replay** - Gemini chat requests replay a function call's signature from `extra_content.google.thought_signature` instead of overwriting it with the skip sentinel (thanks [@pcbeingused33](https://github.com/pcbeingused33)!)
+- **Empty Required Array in Tool Schemas** - Tool schemas keep an explicit `required: []`, so strict zero-argument tools are no longer rejected by OpenAI-compatible strict validators (thanks [@krazyito65](https://github.com/krazyito65)!)
+- **Stream Idle Timeout** - The provider stream idle timer runs only while a read is pending, not between upstream reads (thanks [@Constantine3](https://github.com/Constantine3)!)
+- **Code Mode Tool File Paths** - `readToolFile` and `getToolDocs` accept common path spellings (`server.tool`, a leading `/` or `./`, a `Servers/` prefix, `.py`, a trailing `()`) (thanks [@Xytronix](https://github.com/Xytronix)!)
+- **Cohere Cached Tokens in Streams** - Cohere chat completion streams report cached prompt tokens in usage (thanks [@pcbeingused33](https://github.com/pcbeingused33)!)
+- **Gemini Seed** - Gemini chat completions forward `seed` to `generationConfig.seed` instead of dropping it, and Gemini Responses rejects a seed outside int32 instead of wrapping it (thanks [@pcbeingused33](https://github.com/pcbeingused33)!)
+
+## 🗄️ Database Migrations
+
+### Enterprise
+
+- **ent_add_logs_view_content_permission** - Adds the `ViewContent` operation and the `Logs:ViewContent` and `MCPLogs:ViewContent` permissions. Grants them to every role that holds `View` on the same resource, custom roles included, and adds them to API keys whose scopes hold `View`. Not reversible: rollback is a no-op, since roles may be edited after the migration runs.
+- **ent_add_governance_usage_syncs_table** - Creates the empty `enterprise_governance_usage_syncs` table for usage sync records, with a unique index that allows one running sync. Reversible: rollback drops the table. Safe for rolling deploys.
+
+### Open Source
+
+- **add_regional_processing_uplift_columns** - Adds `regional_processing_uplift_multiplier_us` and `_eu` to the model pricing table. Reversible: rollback drops the columns. Safe for rolling deploys.
+- **add_mcp_oauth_return_url_columns** - Adds `return_url` to `mcp_oauth_flows` and `mcp_oauth_return_url_allowlist_json` to the client config. Reversible: rollback drops the columns. Safe for rolling deploys.
+- **add_vertex_use_native_structured_output_column** - Adds `vertex_use_native_structured_output` to the key table. Reversible: rollback drops the column. Safe for rolling deploys.
+- **add_deferred_tier_pricing_columns** - Adds the deferred-tier rate columns (`input_cost_per_token_deferred`, `output_cost_per_token_deferred`, `cache_read_input_token_cost_deferred` and the rest) to the model pricing table. Reversible: rollback drops the columns. Safe for rolling deploys.
+- **add_on_client_disconnect_json_column** - Adds `on_client_disconnect_json` to the provider table. Reversible: rollback drops the column. Safe for rolling deploys.
+- **add_mcp_last_user_credential_columns** - Adds `last_user_credential` to `config_mcp_clients`, `mcp_last_user_credential` to the client config, and `signed_in_at` / `stood_in_at` to `mcp_oauth_tokens`. Reversible: rollback drops the columns. Safe for rolling deploys.
+- **Lock tables** - None of these migrations touches a lock table. They change small config tables only (`governance_model_pricing`, `mcp_oauth_flows`, `config_client`, `config_keys`, `config_providers`, `config_mcp_clients`, `mcp_oauth_tokens`), each with a bounded 5s lock wait, so no low-traffic window is needed.
+
+## 🐙 Closed OSS Issues
+
+- [#6404](https://github.com/maximhq/bifrost/issues/6404) - Tool schema round-trip drops explicit empty required array
+- [#9000](https://github.com/maximhq/bifrost/issues/9000) - A provider's zero `usage.cost` is returned as `{}`
+- [#9198](https://github.com/maximhq/bifrost/issues/9198) - Bedrock invoke routes drop the cache_creation TTL breakdown from response usage, so 1h cache writes report as 0
+- [#9655](https://github.com/maximhq/bifrost/issues/9655) - Support OpenRouter /models/user for guardrail-aware model discovery
+- [#10165](https://github.com/maximhq/bifrost/issues/10165) - Provider stream idle timer runs between upstream reads
+- [#10182](https://github.com/maximhq/bifrost/issues/10182) - Error messages in FastAPI-style `{"detail": "..."}` bodies are dropped ("provider API error (status 400)")
+- [#10202](https://github.com/maximhq/bifrost/issues/10202) - Scope provider stream terminal notifications to the active attempt
+- [#10293](https://github.com/maximhq/bifrost/issues/10293) - Nil-context Go SDK streams can reuse a realtime turn's request and trace IDs
+- [#10414](https://github.com/maximhq/bifrost/issues/10414) - Bedrock Converse never sends reasoning effort to Kimi and GLM, so OpenAI-format clients (e.g. Codex) can't control reasoning
+- [#10434](https://github.com/maximhq/bifrost/issues/10434) - Passthrough routes drop all but the last value of a repeated request header (e.g. two anthropic-beta lines)
+- [#10451](https://github.com/maximhq/bifrost/issues/10451) - /anthropic/v1/messages request rebuild hoists and reverses thinking blocks when a turn has 2+ web_search calls, so replay 400s ("thinking blocks … cannot be modified")
+- [#10620](https://github.com/maximhq/bifrost/issues/10620) - Cancelled requests can export incorrect upstream latency
+
+## 📀 Base OSS version
+
+`transports/v2.9.2`
+
+## 🔌 If you are compiling plugin against this release - use following deps
+
+```go
+module github.com/maximhq/bifrost-enterprise/transports
+
+go 1.27.5
+
+require (
+	github.com/bytedance/sonic v1.15.3-0.20260730064818-2a36d6da63e2
+	github.com/coreos/go-oidc/v3 v3.18.0
+	github.com/fasthttp/router v1.5.4
+	github.com/google/cel-go v0.30.0
+	github.com/google/uuid v1.6.0
+	github.com/mark3labs/mcp-go v1.5.0
+	github.com/maximhq/bifrost-enterprise/core v0.0.0
+	github.com/maximhq/bifrost-enterprise/framework v0.0.0
+	github.com/maximhq/bifrost-enterprise/plugins v0.0.0
+	github.com/maximhq/bifrost/core v1.21.0
+	github.com/maximhq/bifrost/framework v1.18.0
+	github.com/maximhq/bifrost/plugins/governance v1.12.8
+	github.com/maximhq/bifrost/plugins/logging v1.13.4
+	github.com/maximhq/bifrost/plugins/routing v1.4.5
+	github.com/maximhq/bifrost/plugins/semanticcache v1.7.13
+	github.com/maximhq/bifrost/plugins/telemetry v1.9.13
+	github.com/maximhq/bifrost/transports/v2 v2.9.2
+	github.com/stretchr/testify v1.12.1
+	github.com/valyala/fasthttp v1.74.0
+	golang.org/x/crypto v0.59.0
+	golang.org/x/sync v0.25.0
+	gorm.io/driver/postgres v1.6.0
+	gorm.io/driver/sqlite v1.6.0
+	gorm.io/gorm v1.31.1
+)
+
+require (
+	cel.dev/expr v0.25.2 // indirect
+	cloud.google.com/go v0.123.0 // indirect
+	cloud.google.com/go/auth v0.20.0 // indirect
+	cloud.google.com/go/auth/oauth2adapt v0.2.8 // indirect
+	cloud.google.com/go/bigquery v1.74.0 // indirect
+	cloud.google.com/go/compute/metadata v0.9.0 // indirect
+	cloud.google.com/go/iam v1.7.0 // indirect
+	cloud.google.com/go/monitoring v1.24.3 // indirect
+	cloud.google.com/go/pubsub/v2 v2.4.0 // indirect
+	cloud.google.com/go/secretmanager v1.16.0 // indirect
+	cloud.google.com/go/storage v1.62.1 // indirect
+	dario.cat/mergo v1.0.2 // indirect
+	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.20.0 // indirect
+	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.13.1 // indirect
+	github.com/Azure/azure-sdk-for-go/sdk/internal v1.11.2 // indirect
+	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets v1.4.0 // indirect
+	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/internal v1.2.0 // indirect
+	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.6.4 // indirect
+	github.com/AzureAD/microsoft-authentication-library-for-go v1.6.0 // indirect
+	github.com/BobuSumisu/aho-corasick v1.0.3 // indirect
+	github.com/ClickHouse/ch-go v0.76.0 // indirect
+	github.com/ClickHouse/clickhouse-go/v2 v2.52.0 // indirect
+	github.com/DataDog/datadog-agent/comp/core/tagger/origindetection v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/obfuscate v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/opentelemetry-mapping-go/otlp/attributes v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/proto v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/remoteconfig/state v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/trace v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/trace/log v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/trace/stats v0.82.0 // indirect
+	github.com/DataDog/datadog-agent/pkg/trace/traceutil v0.82.0 // indirect
+	github.com/DataDog/datadog-go/v5 v5.9.0 // indirect
+	github.com/DataDog/dd-trace-go/v2 v2.11.1 // indirect
+	github.com/DataDog/go-libddwaf/v5 v5.0.0 // indirect
+	github.com/DataDog/go-runtime-metrics-internal v0.0.4-0.20260217080614-b0f4edc38a6d // indirect
+	github.com/DataDog/go-sqllexer v0.2.3 // indirect
+	github.com/DataDog/go-tuf v1.1.1-0.5.2 // indirect
+	github.com/DataDog/sketches-go v1.4.8 // indirect
+	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.33.0 // indirect
+	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.55.0 // indirect
+	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.55.0 // indirect
+	github.com/Masterminds/goutils v1.1.1 // indirect
+	github.com/Masterminds/semver/v3 v3.4.0 // indirect
+	github.com/Masterminds/sprig/v3 v3.3.0 // indirect
+	github.com/Microsoft/go-winio v0.6.2 // indirect
+	github.com/ProtonMail/go-crypto v1.1.6 // indirect
+	github.com/STARRY-S/zip v0.2.1 // indirect
+	github.com/a2aproject/a2a-go/v2 v2.8.0 // indirect
+	github.com/andybalholm/brotli v1.3.0 // indirect
+	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
+	github.com/apache/arrow/go/v15 v15.0.2 // indirect
+	github.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect
+	github.com/armon/go-metrics v0.4.1 // indirect
+	github.com/aws/aws-sdk-go-v2 v1.42.0 // indirect
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.10 // indirect
+	github.com/aws/aws-sdk-go-v2/config v1.32.14 // indirect
+	github.com/aws/aws-sdk-go-v2/credentials v1.19.14 // indirect
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.21 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.29 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.29 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/ini v1.8.6 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.4.22 // indirect
+	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.50.6 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.7 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.9.13 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.13.21 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.19.21 // indirect
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.99.0 // indirect
+	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.42.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/signin v1.0.9 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sso v1.30.15 // indirect
+	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.35.19 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sts v1.41.10 // indirect
+	github.com/aws/smithy-go v1.27.1 // indirect
+	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
+	github.com/beorn7/perks v1.0.1 // indirect
+	github.com/blevesearch/go-porterstemmer v1.0.3 // indirect
+	github.com/bodgit/plumbing v1.3.0 // indirect
+	github.com/bodgit/sevenzip v1.6.0 // indirect
+	github.com/bodgit/windows v1.0.1 // indirect
+	github.com/bytedance/gopkg v0.1.3 // indirect
+	github.com/bytedance/sonic/loader v0.5.2 // indirect
+	github.com/canonical/starlark v0.0.0-20260428155828-9a81051fac39 // indirect
+	github.com/cenkalti/backoff v2.2.1+incompatible // indirect
+	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
+	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/charmbracelet/colorprofile v0.3.1 // indirect
+	github.com/charmbracelet/lipgloss v1.1.0 // indirect
+	github.com/charmbracelet/x/ansi v0.10.1 // indirect
+	github.com/charmbracelet/x/cellbuf v0.0.13 // indirect
+	github.com/charmbracelet/x/term v0.2.1 // indirect
+	github.com/cihub/seelog v0.0.0-20170130134532-f561c5e57575 // indirect
+	github.com/cloudflare/circl v1.6.3 // indirect
+	github.com/cloudwego/base64x v0.1.6 // indirect
+	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect
+	github.com/coreos/go-semver v0.3.1 // indirect
+	github.com/coreos/go-systemd/v22 v22.6.0 // indirect
+	github.com/cyphar/filepath-securejoin v0.6.1 // indirect
+	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/dlclark/regexp2/v2 v2.5.1 // indirect
+	github.com/dsnet/compress v0.0.2-0.20230904184137-39efe44ab707 // indirect
+	github.com/dustin/go-humanize v1.1.0 // indirect
+	github.com/ebitengine/purego v0.10.1 // indirect
+	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
+	github.com/emirpasic/gods v1.18.1 // indirect
+	github.com/envoyproxy/go-control-plane/envoy v1.37.0 // indirect
+	github.com/envoyproxy/protoc-gen-validate v1.3.3 // indirect
+	github.com/fasthttp/websocket v1.5.12 // indirect
+	github.com/fatih/color v1.18.0 // indirect
+	github.com/fatih/semgroup v1.2.0 // indirect
+	github.com/felixge/httpsnoop v1.1.0 // indirect
+	github.com/fsnotify/fsnotify v1.9.0 // indirect
+	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
+	github.com/gitleaks/go-gitdiff v0.9.1 // indirect
+	github.com/go-faster/city v1.0.1 // indirect
+	github.com/go-faster/errors v0.8.0 // indirect
+	github.com/go-git/gcfg v1.5.1-0.20230307220236-3a3c6141e376 // indirect
+	github.com/go-git/go-billy/v5 v5.9.0 // indirect
+	github.com/go-git/go-git/v5 v5.19.2 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
+	github.com/go-logr/logr v1.4.4 // indirect
+	github.com/go-logr/stdr v1.2.2 // indirect
+	github.com/go-ole/go-ole v1.3.0 // indirect
+	github.com/go-openapi/analysis v0.26.2 // indirect
+	github.com/go-openapi/errors v0.22.8 // indirect
+	github.com/go-openapi/jsonpointer v1.0.0 // indirect
+	github.com/go-openapi/jsonreference v1.0.1 // indirect
+	github.com/go-openapi/loads v0.25.2 // indirect
+	github.com/go-openapi/runtime v0.33.0 // indirect
+	github.com/go-openapi/runtime/server-middleware v0.30.0 // indirect
+	github.com/go-openapi/spec v0.22.11 // indirect
+	github.com/go-openapi/strfmt v0.27.0 // indirect
+	github.com/go-openapi/swag v0.29.1 // indirect
+	github.com/go-openapi/swag/cmdutils v0.29.1 // indirect
+	github.com/go-openapi/swag/conv v0.29.1 // indirect
+	github.com/go-openapi/swag/fileutils v0.29.1 // indirect
+	github.com/go-openapi/swag/jsonutils v0.29.1 // indirect
+	github.com/go-openapi/swag/loading v0.29.1 // indirect
+	github.com/go-openapi/swag/mangling v0.29.1 // indirect
+	github.com/go-openapi/swag/netutils v0.29.1 // indirect
+	github.com/go-openapi/swag/pools v0.29.1 // indirect
+	github.com/go-openapi/swag/stringutils v0.29.1 // indirect
+	github.com/go-openapi/swag/typeutils v0.29.1 // indirect
+	github.com/go-openapi/swag/yamlutils v0.29.1 // indirect
+	github.com/go-openapi/validate v0.26.5 // indirect
+	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
+	github.com/goccy/go-json v0.10.5 // indirect
+	github.com/gogo/protobuf v1.3.2 // indirect
+	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
+	github.com/golang/protobuf v1.5.4 // indirect
+	github.com/google/btree v1.1.3 // indirect
+	github.com/google/flatbuffers v23.5.26+incompatible // indirect
+	github.com/google/gnostic-models v0.7.0 // indirect
+	github.com/google/jsonschema-go v0.4.3 // indirect
+	github.com/google/pprof v0.0.0-20260802141513-ef3492d7dac3 // indirect
+	github.com/google/s2a-go v0.1.9 // indirect
+	github.com/googleapis/enterprise-certificate-proxy v0.3.16 // indirect
+	github.com/googleapis/gax-go/v2 v2.22.0 // indirect
+	github.com/grandcat/zeroconf v1.0.0 // indirect
+	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect
+	github.com/h2non/filetype v1.1.3 // indirect
+	github.com/hashicorp/consul/api v1.34.3 // indirect
+	github.com/hashicorp/errwrap v1.1.0 // indirect
+	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
+	github.com/hashicorp/go-hclog v1.6.3 // indirect
+	github.com/hashicorp/go-immutable-radix v1.3.1 // indirect
+	github.com/hashicorp/go-metrics v0.5.4 // indirect
+	github.com/hashicorp/go-msgpack/v2 v2.1.5 // indirect
+	github.com/hashicorp/go-multierror v1.1.1 // indirect
+	github.com/hashicorp/go-retryablehttp v0.7.8 // indirect
+	github.com/hashicorp/go-rootcerts v1.0.2 // indirect
+	github.com/hashicorp/go-secure-stdlib/parseutil v0.2.0 // indirect
+	github.com/hashicorp/go-secure-stdlib/strutil v0.1.2 // indirect
+	github.com/hashicorp/go-sockaddr v1.0.7 // indirect
+	github.com/hashicorp/go-version v1.9.0 // indirect
+	github.com/hashicorp/golang-lru v1.0.2 // indirect
+	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
+	github.com/hashicorp/hcl v1.0.1-vault-7 // indirect
+	github.com/hashicorp/memberlist v0.5.4 // indirect
+	github.com/hashicorp/serf v0.10.1 // indirect
+	github.com/hashicorp/vault/api v1.23.0 // indirect
+	github.com/huandu/xstrings v1.5.0 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/pgx/v5 v5.9.2 // indirect
+	github.com/jackc/puddle/v2 v2.2.3 // indirect
+	github.com/jaswdr/faker/v2 v2.8.0 // indirect
+	github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99 // indirect
+	github.com/jinzhu/inflection v1.0.0 // indirect
+	github.com/jinzhu/now v1.1.5 // indirect
+	github.com/json-iterator/go v1.1.12 // indirect
+	github.com/kevinburke/ssh_config v1.2.0 // indirect
+	github.com/klauspost/compress v1.20.4 // indirect
+	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
+	github.com/klauspost/pgzip v1.2.6 // indirect
+	github.com/kylelemons/godebug v1.1.0 // indirect
+	github.com/linkdata/deadlock v0.5.5 // indirect
+	github.com/lucasb-eyer/go-colorful v1.2.0 // indirect
+	github.com/lufia/plan9stats v0.0.0-20260330125221-c963978e514e // indirect
+	github.com/magiconair/properties v1.18.12 // indirect
+	github.com/mattn/go-colorable v0.1.14 // indirect
+	github.com/mattn/go-isatty v0.0.24 // indirect
+	github.com/mattn/go-runewidth v0.0.17 // indirect
+	github.com/mattn/go-sqlite3 v1.14.32 // indirect
+	github.com/maximhq/bifrost/plugins/compat v0.5.12 // indirect
+	github.com/maximhq/bifrost/plugins/maxim v1.7.23 // indirect
+	github.com/maximhq/bifrost/plugins/mocker v1.6.23 // indirect
+	github.com/maximhq/bifrost/plugins/modelcatalogresolver v1.1.23 // indirect
+	github.com/maximhq/bifrost/plugins/otel v1.7.2 // indirect
+	github.com/maximhq/bifrost/plugins/prompts v1.1.23 // indirect
+	github.com/maximhq/maxim-go v0.2.1 // indirect
+	github.com/mholt/archives v0.1.2 // indirect
+	github.com/miekg/dns v1.1.68 // indirect
+	github.com/minio/minlz v1.0.0 // indirect
+	github.com/minio/simdjson-go v0.4.5 // indirect
+	github.com/mitchellh/copystructure v1.2.0 // indirect
+	github.com/mitchellh/go-homedir v1.1.0 // indirect
+	github.com/mitchellh/mapstructure v1.5.0 // indirect
+	github.com/mitchellh/reflectwalk v1.0.2 // indirect
+	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
+	github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee // indirect
+	github.com/molecule-man/go-brrr v1.0.1 // indirect
+	github.com/muesli/termenv v0.16.0 // indirect
+	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
+	github.com/nwaples/rardecode/v2 v2.2.2 // indirect
+	github.com/oapi-codegen/runtime v1.6.0 // indirect
+	github.com/oklog/ulid/v2 v2.1.2 // indirect
+	github.com/outcaste-io/ristretto v0.2.3 // indirect
+	github.com/parquet-go/bitpack v1.0.0 // indirect
+	github.com/parquet-go/jsonlite v1.0.0 // indirect
+	github.com/parquet-go/parquet-go v0.32.0 // indirect
+	github.com/paulmach/orb v0.14.0 // indirect
+	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
+	github.com/petermattis/goid v0.0.0-20260226131333-17d1149c6ac6 // indirect
+	github.com/philhofer/fwd v1.2.0 // indirect
+	github.com/philippgille/chromem-go v0.7.0 // indirect
+	github.com/pierrec/lz4/v4 v4.1.33 // indirect
+	github.com/pinecone-io/go-pinecone/v5 v5.3.0 // indirect
+	github.com/pion/datachannel v1.6.3 // indirect
+	github.com/pion/dtls/v3 v3.1.16 // indirect
+	github.com/pion/ice/v4 v4.4.4 // indirect
+	github.com/pion/interceptor v0.1.49 // indirect
+	github.com/pion/logging v0.2.4 // indirect
+	github.com/pion/mdns/v2 v2.2.1 // indirect
+	github.com/pion/randutil v0.1.0 // indirect
+	github.com/pion/rtcp v1.2.18 // indirect
+	github.com/pion/rtp v1.10.5 // indirect
+	github.com/pion/sctp v1.11.3 // indirect
+	github.com/pion/sdp/v3 v3.0.20 // indirect
+	github.com/pion/srtp/v3 v3.1.0 // indirect
+	github.com/pion/stun/v4 v4.0.1 // indirect
+	github.com/pion/transport/v5 v5.1.1 // indirect
+	github.com/pion/turn/v5 v5.1.2 // indirect
+	github.com/pion/webrtc/v4 v4.2.22 // indirect
+	github.com/pjbgf/sha1cd v0.6.0 // indirect
+	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
+	github.com/pkg/errors v0.9.1 // indirect
+	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
+	github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55 // indirect
+	github.com/prometheus/client_golang v1.23.3-0.20251103151724-a5ae20370e5e // indirect
+	github.com/prometheus/client_model v0.6.2 // indirect
+	github.com/prometheus/common v0.69.0 // indirect
+	github.com/prometheus/procfs v0.21.1 // indirect
+	github.com/puzpuzpuz/xsync/v4 v4.5.0 // indirect
+	github.com/qdrant/go-client v1.16.2 // indirect
+	github.com/redis/go-redis/v9 v9.17.2 // indirect
+	github.com/rivo/uniseg v0.4.7 // indirect
+	github.com/rs/zerolog v1.34.0 // indirect
+	github.com/ryanuber/go-glob v1.0.0 // indirect
+	github.com/sagikazarmark/locafero v0.7.0 // indirect
+	github.com/sagikazarmark/slog-shim v0.1.0 // indirect
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
+	github.com/savsgio/gotils v0.0.0-20250408102913-196191ec6287 // indirect
+	github.com/sean-/seed v0.0.0-20170313163322-e2103e2c3529 // indirect
+	github.com/secure-systems-lab/go-securesystemslib v0.11.0 // indirect
+	github.com/segmentio/asm v1.2.1 // indirect
+	github.com/segmentio/kafka-go v0.4.51 // indirect
+	github.com/sergi/go-diff v1.4.0 // indirect
+	github.com/shirou/gopsutil/v4 v4.26.6 // indirect
+	github.com/shopspring/decimal v1.6.0 // indirect
+	github.com/skeema/knownhosts v1.3.1 // indirect
+	github.com/sorairolake/lzip-go v0.3.5 // indirect
+	github.com/sourcegraph/conc v0.3.0 // indirect
+	github.com/spf13/afero v1.15.0 // indirect
+	github.com/spf13/cast v1.10.0 // indirect
+	github.com/spf13/pflag v1.0.10 // indirect
+	github.com/spf13/viper v1.19.0 // indirect
+	github.com/spiffe/go-spiffe/v2 v2.7.0 // indirect
+	github.com/stretchr/objx v0.5.3 // indirect
+	github.com/subosito/gotenv v1.6.0 // indirect
+	github.com/tetratelabs/wazero v1.11.0 // indirect
+	github.com/therootcompany/xz v1.0.1 // indirect
+	github.com/tidwall/gjson v1.18.0 // indirect
+	github.com/tidwall/match v1.1.1 // indirect
+	github.com/tidwall/pretty v1.2.1 // indirect
+	github.com/tidwall/sjson v1.2.5 // indirect
+	github.com/tiktoken-go/tokenizer v0.10.0 // indirect
+	github.com/tinylib/msgp v1.6.4 // indirect
+	github.com/tklauser/go-sysconf v0.4.0 // indirect
+	github.com/tklauser/numcpus v0.12.0 // indirect
+	github.com/trailofbits/go-mutexasserts v0.0.0-20250514102930-c1f3d2e37561 // indirect
+	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
+	github.com/twpayne/go-geom v1.6.1 // indirect
+	github.com/ulikunitz/xz v0.5.15 // indirect
+	github.com/valyala/bytebufferpool v1.0.0 // indirect
+	github.com/wasilibs/go-re2 v1.9.0 // indirect
+	github.com/wasilibs/wazero-helpers v0.0.0-20240620070341-3dff1577cd52 // indirect
+	github.com/weaviate/weaviate v1.38.0 // indirect
+	github.com/weaviate/weaviate-go-client/v5 v5.7.1 // indirect
+	github.com/wlynxg/anet v0.0.5 // indirect
+	github.com/x448/float16 v0.8.4 // indirect
+	github.com/xanzy/ssh-agent v0.3.3 // indirect
+	github.com/xdg-go/pbkdf2 v1.0.0 // indirect
+	github.com/xdg-go/scram v1.2.0 // indirect
+	github.com/xdg-go/stringprep v1.0.4 // indirect
+	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
+	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
+	github.com/yusufpapurcu/wmi v1.2.4 // indirect
+	github.com/zeebo/xxh3 v1.1.0 // indirect
+	github.com/zricethezav/gitleaks/v8 v8.30.1 // indirect
+	go.etcd.io/etcd/api/v3 v3.6.14 // indirect
+	go.etcd.io/etcd/client/pkg/v3 v3.6.14 // indirect
+	go.etcd.io/etcd/client/v3 v3.6.14 // indirect
+	go.opencensus.io v0.24.0 // indirect
+	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
+	go.opentelemetry.io/collector/component v1.61.0 // indirect
+	go.opentelemetry.io/collector/featuregate v1.61.0 // indirect
+	go.opentelemetry.io/collector/pdata v1.61.0 // indirect
+	go.opentelemetry.io/collector/pdata/pprofile v0.155.0 // indirect
+	go.opentelemetry.io/contrib/detectors/gcp v1.44.0 // indirect
+	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.70.0 // indirect
+	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.70.0 // indirect
+	go.opentelemetry.io/otel v1.47.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.47.0 // indirect
+	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.47.0 // indirect
+	go.opentelemetry.io/otel/log v1.47.0 // indirect
+	go.opentelemetry.io/otel/metric v1.47.0 // indirect
+	go.opentelemetry.io/otel/sdk v1.47.0 // indirect
+	go.opentelemetry.io/otel/sdk/metric v1.47.0 // indirect
+	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
+	go.uber.org/atomic v1.11.0 // indirect
+	go.uber.org/mock v0.6.0 // indirect
+	go.uber.org/multierr v1.11.0 // indirect
+	go.uber.org/zap v1.28.0 // indirect
+	go.yaml.in/yaml/v2 v2.4.4 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
+	go4.org v0.0.0-20230225012048-214862532bf5 // indirect
+	golang.org/x/arch v0.23.0 // indirect
+	golang.org/x/exp v0.0.0-20260529124908-c761662dc8c9 // indirect
+	golang.org/x/mod v0.42.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/oauth2 v0.36.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/telemetry v0.0.0-20261009151841-97e8ea77aa2a // indirect
+	golang.org/x/term v0.48.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/time v0.15.0 // indirect
+	golang.org/x/tools v0.52.0 // indirect
+	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
+	google.golang.org/api v0.282.0 // indirect
+	google.golang.org/genproto v0.0.0-20260319201613-d00831a3d3e7 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc // indirect
+	google.golang.org/grpc v1.83.2 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
+	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
+	gopkg.in/inf.v0 v0.9.1 // indirect
+	gopkg.in/ini.v1 v1.67.1 // indirect
+	gopkg.in/warnings.v0 v0.1.2 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
+	gorm.io/driver/clickhouse v0.7.0 // indirect
+	k8s.io/api v0.36.1 // indirect
+	k8s.io/apimachinery v0.36.1 // indirect
+	k8s.io/client-go v0.36.1 // indirect
+	k8s.io/klog/v2 v2.140.0 // indirect
+	k8s.io/kube-openapi v0.0.0-20260317180543-43fb72c5454a // indirect
+	k8s.io/utils v0.0.0-20260210185600-b8788abfbbc2 // indirect
+	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
+	sigs.k8s.io/randfill v1.0.0 // indirect
+	sigs.k8s.io/structured-merge-diff/v6 v6.3.2 // indirect
+	sigs.k8s.io/yaml v1.6.0 // indirect
+)
+
+replace github.com/maximhq/bifrost-enterprise/core => ../core
+
+replace github.com/maximhq/bifrost-enterprise/framework => ../framework
+
+replace github.com/maximhq/bifrost-enterprise/plugins => ../plugins
+
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336
+```
+
+</Update>

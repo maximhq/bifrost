@@ -49,11 +49,13 @@ func TestResolveMatViewRefreshTimeoutDefaults(t *testing.T) {
 	assert.Equal(t, matViewRefreshTimeoutFloor, resolveMatViewRefreshTimeout("", time.Minute, testLogger{}))
 	assert.Equal(t, 25*time.Minute, resolveMatViewRefreshTimeout("", 5*time.Minute, testLogger{}))
 	// Derived value is capped.
+	assert.Equal(t, 75*time.Minute, resolveMatViewRefreshTimeout("", 15*time.Minute, testLogger{}))
 	assert.Equal(t, maxMatViewRefreshTimeout, resolveMatViewRefreshTimeout("", time.Hour, testLogger{}))
 	// Explicit values are honoured, clamped at both ends.
 	assert.Equal(t, 90*time.Second, resolveMatViewRefreshTimeout("90s", time.Minute, testLogger{}))
 	assert.Equal(t, minMatViewRefreshTimeout, resolveMatViewRefreshTimeout("1s", time.Minute, testLogger{}))
-	assert.Equal(t, maxMatViewRefreshTimeout, resolveMatViewRefreshTimeout("2h", time.Minute, testLogger{}))
+	assert.Equal(t, 2*time.Hour, resolveMatViewRefreshTimeout("2h", time.Minute, testLogger{}))
+	assert.Equal(t, maxMatViewRefreshTimeout, resolveMatViewRefreshTimeout("5h", time.Minute, testLogger{}))
 	// A bad string falls back to the derived default rather than failing startup.
 	assert.Equal(t, matViewRefreshTimeoutFloor, resolveMatViewRefreshTimeout("not-a-duration", time.Minute, testLogger{}))
 }
@@ -309,15 +311,6 @@ func TestMatViewRefreshTickSkippedWhileMigrating(t *testing.T) {
 	assert.False(t, ready.Load(), "a skipped tick must not mark the matviews ready")
 }
 
-// refreshBackendCount counts sessions running a REFRESH MATERIALIZED VIEW.
-func refreshBackendCount(t *testing.T, db *gorm.DB) int {
-	t.Helper()
-	var n int
-	require.NoError(t, db.Raw(`SELECT count(*) FROM pg_stat_activity
-		WHERE state = 'active' AND ltrim(query) ILIKE 'REFRESH MATERIALIZED VIEW%'`).Scan(&n).Error)
-	return n
-}
-
 // backendAlive reports whether the backend with pid still exists.
 func backendAlive(t *testing.T, db *gorm.DB, pid int) bool {
 	t.Helper()
@@ -481,8 +474,14 @@ func TestCloseCancelsRunningMatViewRefresh(t *testing.T) {
 		defer cancel()
 		passErr <- refreshMatViewsLimited(ctx, storeDB, 0, store.matViewLimits)
 	}))
-	require.Eventually(t, func() bool { return refreshBackendCount(t, observer) == 1 },
-		10*time.Second, 50*time.Millisecond, "the refresh must be running before Close")
+	var refreshPID int
+	require.Eventually(t, func() bool {
+		require.NoError(t, observer.Raw(`SELECT COALESCE(max(a.pid), 0)
+			FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+			WHERE l.relation = 'logs'::regclass AND NOT l.granted
+			  AND a.state = 'active' AND ltrim(a.query) ILIKE 'REFRESH MATERIALIZED VIEW%'`).Scan(&refreshPID).Error)
+		return refreshPID != 0
+	}, 10*time.Second, 50*time.Millisecond, "the refresh must be running before Close")
 
 	started := time.Now()
 	require.NoError(t, store.Close(context.Background()))
@@ -491,7 +490,8 @@ func TestCloseCancelsRunningMatViewRefresh(t *testing.T) {
 	err := <-passErr
 	require.Error(t, err)
 	require.True(t, errors.Is(err, context.Canceled) || errors.Is(store.maintenanceCtx.Err(), context.Canceled))
-	require.Zero(t, refreshBackendCount(t, observer), "no REFRESH may keep running after Close")
+	require.Eventually(t, func() bool { return !backendAlive(t, observer, refreshPID) },
+		5*time.Second, 50*time.Millisecond, "the cancelled refresh backend must exit after Close")
 	other := awaitTestAdvisoryLock(t, db, matviewRefreshAdvisoryLockKey, 5*time.Second)
 	releaseTestAdvisoryLock(t, other, matviewRefreshAdvisoryLockKey)
 

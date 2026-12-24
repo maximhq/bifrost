@@ -55,6 +55,24 @@ business-units:
         description: Case-insensitive search by business unit name
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and
+          `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts
+          read the limits the row shows (an access profile's when one governs it), and rows with nothing to
+          compare come last in either order.
+        schema:
+          type: string
+          enum: [name, created_at, user_count, customer_count, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit]
+      - name: sort_order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -115,7 +133,7 @@ business-units:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 business-units-by-id:
   get:
@@ -221,7 +239,7 @@ business-units-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   delete:
     operationId: deleteBusinessUnit
@@ -271,7 +289,7 @@ business-units-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 # ---- Business Unit - User Membership (M:N) ----
 
@@ -401,7 +419,7 @@ business-units-users:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 business-units-user-by-id:
   delete:
@@ -458,7 +476,7 @@ business-units-user-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 # ---- Business Unit Governance (budget + rate limit) ----
 
@@ -525,7 +543,7 @@ business-units-governance:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   put:
     operationId: updateBusinessUnitGovernance
@@ -582,7 +600,7 @@ business-units-governance:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   delete:
     operationId: deleteBusinessUnitGovernance
@@ -630,4 +648,4 @@ business-units-governance:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"

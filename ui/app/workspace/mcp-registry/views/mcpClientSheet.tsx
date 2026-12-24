@@ -25,13 +25,16 @@ import {
 } from "@/lib/store";
 import { MCPClient, MCPOpenAPICredential, MCPOpenAPIPreviewResponse, MCPVKConfig, SecretVar } from "@/lib/types/mcp";
 import {
+	awsSigV4ReservedHeader,
+	clientCredentialsResendMessage,
+	clientCredentialsResendRequired,
 	mcpClientUpdateSchema,
 	resourceCredentialResendMessage,
 	resourceCredentialResendRequired,
 	type MCPClientUpdateSchema,
 } from "@/lib/types/schemas";
 import { parseArrayFromText } from "@/lib/utils/array";
-import { perUserDiscoveryOn, supportsPerUserDiscovery, toolSubtitle } from "@/lib/utils/mcpPerUserDiscovery";
+import { perUserDiscoveryOn, supportsLastUserCredential, supportsPerUserDiscovery, toolSubtitle } from "@/lib/utils/mcpPerUserDiscovery";
 import { titleCaseFromSnakeCase } from "@/lib/utils/strings";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
@@ -73,8 +76,11 @@ import { OAuthAdvancedFields } from "./oauthAdvancedFields";
 import { OpenAPIPreviewPanel, type OpenAPIBaseUrlChoice } from "./openApiPreviewPanel";
 import { OpenAPISpecSource } from "./openApiSpecSource";
 import { CodeModeServerLabel, ServerTypeOnSlugLabel } from "./codeModeFields";
+import { AWSSigV4Fields, awsSigV4FormValues, awsSigV4Payload } from "./awsSigV4Fields";
+import { ClientCredentialsFields, clientCredentialsFormValues, clientCredentialsPayload } from "./clientCredentialsFields";
 import { SectionHeader } from "./sectionHeader";
 import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
+import { LastUserCredentialSelect } from "./lastUserCredentialSelect";
 import { TLSConfigFields } from "./tlsConfigFields";
 import {
 	exchangesAsSSOApplication,
@@ -110,8 +116,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 
 	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const globalToolSyncInterval = mcpGlobalSettings(bifrostConfig?.client_config).toolSyncIntervalMinutes;
+	const globalLastUserCredential = mcpGlobalSettings(bifrostConfig?.client_config).lastUserCredential;
 	const globalMaxProtocolVersion = bifrostConfig?.client_config?.mcp_max_protocol_version || "auto";
-	const globalToolExecutionTimeout = bifrostConfig?.client_config?.mcp_tool_execution_timeout ?? 30;
+	const globalToolExecutionTimeout = bifrostConfig?.client_config?.mcp_tool_execution_timeout ?? 180;
 	const globalMaxInstructionsLength = bifrostConfig?.client_config?.mcp_max_instructions_per_client || 4096;
 
 	const allToolNames = useMemo(() => mcpClient.tools?.map((t) => t.name) ?? [], [mcpClient.tools]);
@@ -177,6 +184,8 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	);
 	const supportsOAuthCredentialUpdate = mcpClient.config.auth_type === "oauth" || mcpClient.config.auth_type === "per_user_oauth";
 	const supportsTokenExchangeCredentialUpdate = mcpClient.config.auth_type === "token_exchange";
+	const supportsClientCredentialsUpdate = mcpClient.config.auth_type === "client_credentials";
+	const supportsAWSSigV4Update = mcpClient.config.auth_type === "aws_sigv4";
 
 	// OpenAPI-backed servers: the stored document can be replaced from the
 	// General tab. The replacement is parsed through the same preview endpoint
@@ -381,11 +390,13 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 		mode: "onBlur",
 		defaultValues: {
 			name: mcpClient.config.name,
+			description: mcpClient.config.description ?? "",
 			is_code_mode_client: mcpClient.config.is_code_mode_client || false,
 			server_type_on_slug: mcpClient.config.server_type_on_slug ?? "inherit",
 			is_ping_available: mcpClient.config.is_ping_available === true || mcpClient.config.is_ping_available === undefined,
 			needs_session_stickiness: mcpClient.config.needs_session_stickiness === true,
 			per_user_discovery: mcpClient.config.per_user_discovery === true,
+			last_user_credential: mcpClient.config.last_user_credential ?? "inherit",
 			allow_by_default: mcpClient.config.allow_by_default || false,
 			disabled: mcpClient.config.disabled || false,
 			headers: mcpClient.config.headers,
@@ -424,6 +435,8 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 						...tokenExchangeProfileFormValues(mcpClient.config.token_exchange),
 					}
 				: undefined,
+			client_credentials: supportsClientCredentialsUpdate ? clientCredentialsFormValues(mcpClient.config.client_credentials) : undefined,
+			aws_sigv4: supportsAWSSigV4Update ? awsSigV4FormValues(mcpClient.config.aws_sigv4) : undefined,
 			tls_config: mcpClient.config.tls_config
 				? {
 						insecure_skip_verify: mcpClient.config.tls_config.insecure_skip_verify,
@@ -459,16 +472,20 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	const codeModeServer = form.watch("is_code_mode_client");
 	const perUserDiscovery = form.watch("per_user_discovery") === true;
 	const canUsePerUserDiscovery = supportsPerUserDiscovery(mcpClient.config.auth_type, mcpClient.config.connection_type);
+	// No effect with per-caller discovery on, which keeps no admin credential.
+	const canUseLastUserCredential = supportsLastUserCredential(mcpClient.config.auth_type) && !(canUsePerUserDiscovery && perUserDiscovery);
 
 	// Reset form when mcpClient changes
 	useEffect(() => {
 		form.reset({
 			name: mcpClient.config.name,
+			description: mcpClient.config.description ?? "",
 			is_code_mode_client: mcpClient.config.is_code_mode_client || false,
 			server_type_on_slug: mcpClient.config.server_type_on_slug ?? "inherit",
 			is_ping_available: mcpClient.config.is_ping_available === true || mcpClient.config.is_ping_available === undefined,
 			needs_session_stickiness: mcpClient.config.needs_session_stickiness === true,
 			per_user_discovery: mcpClient.config.per_user_discovery === true,
+			last_user_credential: mcpClient.config.last_user_credential ?? "inherit",
 			allow_by_default: mcpClient.config.allow_by_default || false,
 			disabled: mcpClient.config.disabled || false,
 			headers: mcpClient.config.headers,
@@ -507,6 +524,8 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 						...tokenExchangeProfileFormValues(mcpClient.config.token_exchange),
 					}
 				: undefined,
+			client_credentials: supportsClientCredentialsUpdate ? clientCredentialsFormValues(mcpClient.config.client_credentials) : undefined,
+			aws_sigv4: supportsAWSSigV4Update ? awsSigV4FormValues(mcpClient.config.aws_sigv4) : undefined,
 			tls_config: mcpClient.config.tls_config
 				? {
 						insecure_skip_verify: mcpClient.config.tls_config.insecure_skip_verify,
@@ -514,7 +533,14 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 					}
 				: undefined,
 		});
-	}, [form, mcpClient, supportsOAuthCredentialUpdate, supportsTokenExchangeCredentialUpdate]);
+	}, [
+		form,
+		mcpClient,
+		supportsOAuthCredentialUpdate,
+		supportsTokenExchangeCredentialUpdate,
+		supportsClientCredentialsUpdate,
+		supportsAWSSigV4Update,
+	]);
 
 	const initialOauthScopesRaw = (mcpClient.config.oauth_scopes || []).join(", ");
 	const oauthScopesDirty = oauthScopesRaw !== initialOauthScopesRaw;
@@ -568,6 +594,14 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 		form.formState.dirtyFields.token_exchange?.resource_assertion_audience ||
 		tokenExchangeScopesDirty
 	);
+	// The server replaces client_credentials whole, so any change resends the block.
+	const clientCredentialsDirty = Object.keys(form.formState.dirtyFields.client_credentials ?? {}).length > 0;
+	// The server refuses a masked secret or key sent to a new token endpoint or audience.
+	const clientCredentialsRetargeted = !!(
+		form.formState.dirtyFields.client_credentials?.token_url || form.formState.dirtyFields.client_credentials?.assertion_audience
+	);
+	// The server replaces aws_sigv4 whole, so any change resends the block.
+	const awsSigV4Dirty = Object.keys(form.formState.dirtyFields.aws_sigv4 ?? {}).length > 0;
 	// Gates the "takes effect immediately" warning below the toggle — the
 	// backend applies a stickiness change live (opens or closes the shared
 	// connection) as part of the same update, not on some later reconnect.
@@ -594,6 +628,22 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 					: undefined;
 			if (resendField) {
 				form.setError(`token_exchange.${resendField}`, { message: resourceCredentialResendMessage() });
+				return;
+			}
+			const ccResendField = supportsClientCredentialsUpdate
+				? clientCredentialsResendRequired(mcpClient.config.client_credentials, data.client_credentials)
+				: undefined;
+			if (ccResendField) {
+				form.setError(`client_credentials.${ccResendField}`, { message: clientCredentialsResendMessage() });
+				return;
+			}
+			const reservedHeader = supportsAWSSigV4Update ? awsSigV4ReservedHeader(data.headers ?? {}, data.allowed_extra_headers) : undefined;
+			if (reservedHeader) {
+				toast({
+					title: t("registry.awsSigV4.reservedHeaderTitle"),
+					description: t("registry.awsSigV4.reservedHeaderDesc", { name: reservedHeader }),
+					variant: "destructive",
+				});
 				return;
 			}
 			// A replacement document must have been parsed (and not edited since)
@@ -713,6 +763,8 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 				id: mcpClient.config.client_id,
 				data: {
 					name: data.name,
+					// Sent only when edited: PUT has PATCH semantics, and "" clears it.
+					description: form.formState.dirtyFields.description ? (data.description ?? "") : undefined,
 					is_code_mode_client: data.is_code_mode_client,
 					server_type_on_slug: data.server_type_on_slug,
 					is_ping_available: data.is_ping_available,
@@ -723,6 +775,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 					// Sent only when changed: turning it on or off deletes what the
 					// server keeps, so it is never echoed back on an unrelated edit.
 					per_user_discovery: canUsePerUserDiscovery && perUserDiscoveryDirty ? data.per_user_discovery : undefined,
+					// Sent only when changed: omitted keeps the stored value.
+					last_user_credential:
+						canUseLastUserCredential && form.formState.dirtyFields.last_user_credential ? data.last_user_credential : undefined,
 					allow_by_default: data.allow_by_default,
 					disabled: data.disabled,
 					headers: data.headers ?? {},
@@ -765,6 +820,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 								...tokenExchangeProfilePayload(data.token_exchange),
 							}
 						: undefined,
+					client_credentials:
+						supportsClientCredentialsUpdate && clientCredentialsDirty ? clientCredentialsPayload(data.client_credentials) : undefined,
+					aws_sigv4: supportsAWSSigV4Update && awsSigV4Dirty ? awsSigV4Payload(data.aws_sigv4) : undefined,
 					tls_config:
 						data.tls_config !== undefined
 							? {
@@ -972,6 +1030,27 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 															<FormControl>
 																<Input placeholder={t("registry.sheet.clientNamePlaceholder")} {...field} value={field.value || ""} />
 															</FormControl>
+															<FormMessage />
+														</div>
+													</FormItem>
+												)}
+											/>
+											<FormField
+												control={form.control}
+												name="description"
+												render={({ field }) => (
+													<FormItem className="flex flex-col gap-3">
+														<FormLabel>{t("registry.sheet.descriptionLabel")}</FormLabel>
+														<div className="space-y-1">
+															<FormControl>
+																<Input
+																	placeholder={t("registry.sheet.descriptionPlaceholder")}
+																	data-testid="mcp-client-description-input"
+																	{...field}
+																	value={field.value || ""}
+																/>
+															</FormControl>
+															<p className="text-muted-foreground text-xs">{t("registry.sheet.descriptionHelp")}</p>
 															<FormMessage />
 														</div>
 													</FormItem>
@@ -1187,6 +1266,37 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 																		checked={field.value === true}
 																		onCheckedChange={field.onChange}
 																		data-testid="mcpclient-per-user-discovery-switch"
+																	/>
+																</FormControl>
+															</FormItem>
+														)}
+													/>
+												)}
+												{canUseLastUserCredential && (
+													<FormField
+														control={form.control}
+														name="last_user_credential"
+														render={({ field }) => (
+															<FormItem className="flex flex-row items-center justify-between gap-4 px-4 py-3">
+																<div className="flex items-center gap-2">
+																	<FormLabel>{t("registry.form.lastUserCredential")}</FormLabel>
+																	<TooltipProvider>
+																		<Tooltip>
+																			<TooltipTrigger asChild>
+																				<Info className="text-muted-foreground h-4 w-4 cursor-help" />
+																			</TooltipTrigger>
+																			<TooltipContent className="max-w-xs">
+																				<p>{t("registry.form.lastUserCredentialHelp")}</p>
+																			</TooltipContent>
+																		</Tooltip>
+																	</TooltipProvider>
+																</div>
+																<FormControl>
+																	<LastUserCredentialSelect
+																		value={field.value}
+																		onChange={field.onChange}
+																		globalOn={globalLastUserCredential}
+																		data-testid="mcpclient-last-user-credential-select"
 																	/>
 																</FormControl>
 															</FormItem>
@@ -1564,7 +1674,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 											const showTLS = mcpClient.config.connection_type === "http" || mcpClient.config.connection_type === "sse";
 											const showOAuth = supportsOAuthCredentialUpdate;
 											const showTokenExchange = supportsTokenExchangeCredentialUpdate;
-											if (!showTLS && !showOAuth && !showTokenExchange) return null;
+											const showClientCredentials = supportsClientCredentialsUpdate;
+											const showAWSSigV4 = supportsAWSSigV4Update;
+											if (!showTLS && !showOAuth && !showTokenExchange && !showClientCredentials && !showAWSSigV4) return null;
 
 											return (
 												<>
@@ -1633,6 +1745,52 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 																		registrationUrlLabel={t("registry.sheet.registrationUrl")}
 																		registrationUrlTestId="mcpclient-input-oauth-registration-url"
 																	/>
+																</div>
+															</div>
+														</>
+													)}
+
+													{showClientCredentials && (
+														<>
+															<DottedSeparator />
+															<div className="space-y-4">
+																<SectionHeader
+																	title={t("registry.clientCredentials.sectionTitle")}
+																	description={t("registry.clientCredentials.sectionDesc")}
+																	testId="client-credentials-advanced-heading"
+																/>
+																<div className="space-y-4 rounded-md border p-4">
+																	{clientCredentialsRetargeted && (
+																		<div
+																			className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800"
+																			data-testid="client-credentials-retarget-warning"
+																		>
+																			<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+																			<p>{t("registry.clientCredentials.retargetWarning")}</p>
+																		</div>
+																	)}
+																	<ClientCredentialsFields
+																		control={form.control}
+																		disabled={!hasUpdateMCPClientAccess}
+																		maskNonEnvValue
+																		redactNonEnvValue={false}
+																	/>
+																</div>
+															</div>
+														</>
+													)}
+
+													{showAWSSigV4 && (
+														<>
+															<DottedSeparator />
+															<div className="space-y-4">
+																<SectionHeader
+																	title={t("registry.awsSigV4.sectionTitle")}
+																	description={t("registry.awsSigV4.sectionDesc")}
+																	testId="aws-sigv4-advanced-heading"
+																/>
+																<div className="space-y-4 rounded-md border p-4">
+																	<AWSSigV4Fields control={form.control} disabled={!hasUpdateMCPClientAccess} />
 																</div>
 															</div>
 														</>

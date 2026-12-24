@@ -151,13 +151,13 @@ func TestIsEnabled_EnterpriseDefaultIsPerBuild(t *testing.T) {
 	}
 
 	// An override still beats either default, in both directions.
-	if _, err := ent.Set(context.Background(), "oss-on", true); err != nil {
+	if _, err := ent.Set(context.Background(), "oss-on", true, 1); err != nil {
 		t.Fatal(err)
 	}
 	if !ent.IsEnabled("oss-on") {
 		t.Error("enterprise: an operator turning oss-on on must win over the build default")
 	}
-	if _, err := oss.Set(context.Background(), "oss-on", false); err != nil {
+	if _, err := oss.Set(context.Background(), "oss-on", false, 1); err != nil {
 		t.Fatal(err)
 	}
 	if oss.IsEnabled("oss-on") {
@@ -173,12 +173,12 @@ func TestSet_OverridesDefaultAndFiresDelegate(t *testing.T) {
 	d := &recordingDelegate{}
 	s.SetDelegate(d)
 
-	status, err := s.Set(context.Background(), "feat.a", true)
+	status, err := s.Set(context.Background(), "feat.a", true, 42)
 	if err != nil {
 		t.Fatalf("Set: %v", err)
 	}
-	if !status.Enabled || status.Source != SourceDB || status.DisplayName != "Feature A" {
-		t.Errorf("status = %+v, want enabled=true source=db display_name=Feature A", status)
+	if !status.Enabled || status.Source != SourceDB || status.DisplayName != "Feature A" || status.UpdatedAt != 42 {
+		t.Errorf("status = %+v, want enabled=true source=db display_name=Feature A updated_at=42", status)
 	}
 	if !s.IsEnabled("feat.a") {
 		t.Error("IsEnabled after Set: want true")
@@ -188,14 +188,14 @@ func TestSet_OverridesDefaultAndFiresDelegate(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("delegate calls = %d, want 1", len(calls))
 	}
-	if calls[0].id != "feat.a" || !calls[0].enabled {
-		t.Errorf("delegate call = %+v, want feat.a/true", calls[0])
+	if calls[0].id != "feat.a" || !calls[0].enabled || calls[0].writtenAt != 42 {
+		t.Errorf("delegate call = %+v, want feat.a/true written at 42, the caller's database write time", calls[0])
 	}
 }
 
 func TestSet_UnregisteredRejected(t *testing.T) {
 	s := newTestStore(t)
-	_, err := s.Set(context.Background(), "unknown", true)
+	_, err := s.Set(context.Background(), "unknown", true, 1)
 	if !errors.Is(err, ErrFlagUnregistered) {
 		t.Errorf("Set(unknown): want ErrFlagUnregistered, got %v", err)
 	}
@@ -243,7 +243,7 @@ func TestFileLock_RejectsSetAndIgnoresRemote(t *testing.T) {
 		t.Error("ApplyFile did not take effect")
 	}
 
-	_, err := s.Set(context.Background(), "feat.locked", false)
+	_, err := s.Set(context.Background(), "feat.locked", false, 1)
 	if !errors.Is(err, ErrFlagLocked) {
 		t.Errorf("Set on file-locked: want ErrFlagLocked, got %v", err)
 	}
@@ -300,90 +300,33 @@ func TestList_IncludesUnregisteredOverrides(t *testing.T) {
 	}
 }
 
-func TestSnapshotRestore_PreservesSource(t *testing.T) {
-	// Captures the prior entry verbatim - source, writtenAt, fromFile -
-	// so a rollback after a failed downstream write doesn't downgrade a
-	// "file" or "db" sourced flag to SourceRemote (the bug that the
-	// naive ApplyRemote-based rollback had).
+// Validate refuses what Set would refuse (an unregistered flag, an enterprise-only flag in OSS, a
+// flag config.json pins) and accepts a toggle Set would take, changing nothing and announcing
+// nothing either way.
+func TestValidate_RefusesWhatSetRefusesAndChangesNothing(t *testing.T) {
 	s := newTestStore(t)
-	_ = Register(FlagDef{ID: "feat.file", Default: false})
-	s.ApplyFile("feat.file", true) // source=file, fromFile=true
-
-	snap, had := s.Snapshot("feat.file")
-	if !had {
-		t.Fatal("Snapshot: expected hadEntry=true for file-applied flag")
-	}
-
-	// Simulate a successful local mutation that we then need to roll
-	// back. Direct entry write since Set would be rejected by the file
-	// lock - we want to verify Restore puts the metadata back exactly.
-	s.mu.Lock()
-	s.entries.Put("feat.file", entry{enabled: false, source: SourceRemote, writtenAt: 999})
-	s.mu.Unlock()
-
-	s.Restore("feat.file", snap, had)
-
-	st, err := s.Status("feat.file")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Source != SourceFile || !st.Locked || !st.Enabled {
-		t.Errorf("after Restore: status = %+v, want source=file locked=true enabled=true", st)
-	}
-}
-
-func TestSnapshotRestore_DeletesWhenNoPriorEntry(t *testing.T) {
-	// The subtle bug greptile identified: when the flag had no prior
-	// override (default-valued), a naive rollback that inserts a zero-
-	// value entry permanently pollutes the in-memory map with a spurious
-	// {enabled:false, source:remote} record. Restore must delete instead.
-	s := newTestStore(t)
-	_ = Register(FlagDef{ID: "feat.def", Default: true})
-
-	snap, had := s.Snapshot("feat.def")
-	if had {
-		t.Fatal("Snapshot: expected hadEntry=false for default-valued flag")
-	}
-
-	// Simulate a local Set that succeeded then needs rollback.
-	if _, err := s.Set(context.Background(), "feat.def", false); err != nil {
-		t.Fatal(err)
-	}
-
-	s.Restore("feat.def", snap, had)
-
-	// After Restore, the flag should report SourceDefault (no entry),
-	// and IsEnabled should reflect the code default (true), NOT the
-	// rolled-back false that would persist if Restore left an entry.
-	st, err := s.Status("feat.def")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Source != SourceDefault {
-		t.Errorf("after Restore: source = %s, want default (no entry should remain)", st.Source)
-	}
-	if !s.IsEnabled("feat.def") {
-		t.Error("IsEnabled after Restore: want true (code default), got false (spurious entry)")
-	}
-}
-
-func TestSnapshotRestore_NoDelegateFire(t *testing.T) {
-	// Rollback must be local-only - re-broadcasting after a single-node
-	// DB failure would create gossip noise.
-	s := newTestStore(t)
-	_ = Register(FlagDef{ID: "feat.silent"})
-
-	snap, had := s.Snapshot("feat.silent")
-	if _, err := s.Set(context.Background(), "feat.silent", true); err != nil {
-		t.Fatal(err)
-	}
-
+	_ = Register(FlagDef{ID: "feat.open", Default: false})
+	_ = Register(FlagDef{ID: "feat.pinned", Default: false})
+	_ = Register(FlagDef{ID: "ent.gated", EnterpriseOnly: true})
+	s.ApplyFile("feat.pinned", true)
 	d := &recordingDelegate{}
 	s.SetDelegate(d)
-	s.Restore("feat.silent", snap, had)
 
+	for id, want := range map[string]error{
+		"unknown":     ErrFlagUnregistered,
+		"ent.gated":   ErrFlagEnterpriseOnly,
+		"feat.pinned": ErrFlagLocked,
+		"feat.open":   nil,
+	} {
+		if err := s.Validate(id); !errors.Is(err, want) {
+			t.Errorf("Validate(%q) = %v, want %v", id, err, want)
+		}
+	}
+	if st, _ := s.Status("feat.open"); st.Source != SourceDefault || st.Enabled {
+		t.Errorf("feat.open after Validate: %+v, want the code default with no override", st)
+	}
 	if calls := d.Calls(); len(calls) != 0 {
-		t.Errorf("Restore must NOT fire delegate, got %d calls", len(calls))
+		t.Errorf("Validate announced %d toggles, want none", len(calls))
 	}
 }
 
@@ -397,7 +340,7 @@ func TestEnterpriseOnly_InertInOSS(t *testing.T) {
 	}
 
 	// Set is rejected.
-	if _, err := s.Set(context.Background(), "ent.only", true); !errors.Is(err, ErrFlagEnterpriseOnly) {
+	if _, err := s.Set(context.Background(), "ent.only", true, 1); !errors.Is(err, ErrFlagEnterpriseOnly) {
 		t.Errorf("Set on enterprise-only in OSS: want ErrFlagEnterpriseOnly, got %v", err)
 	}
 
@@ -416,7 +359,7 @@ func TestEnterpriseOnly_ActiveInEnterprise(t *testing.T) {
 	s := newEnterpriseTestStore(t)
 	_ = Register(FlagDef{ID: "ent.only", EnterpriseOnly: true, Default: false})
 
-	if _, err := s.Set(context.Background(), "ent.only", true); err != nil {
+	if _, err := s.Set(context.Background(), "ent.only", true, 1); err != nil {
 		t.Fatalf("Set on enterprise-only in enterprise: %v", err)
 	}
 	if !s.IsEnabled("ent.only") {

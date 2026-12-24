@@ -15,7 +15,8 @@
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { readReport } from "./lib/read-report.mjs";
-import { buildHaystack, declaredProviderOf } from "./lib/haystack.mjs";
+import { buildHaystack, declaredProviderOf, taggedProviderOf } from "./lib/haystack.mjs";
+import { isExpectedStatus } from "./lib/expected-status.mjs";
 import { walkRequests, buildProducerIndex, chainedDependencies, scriptDependencies } from "./lib/chained-vars.mjs";
 import { retryableNames } from "./lib/rate-limit-retry.mjs";
 import {
@@ -162,6 +163,7 @@ const PROVIDER_KEYWORDS = {
   replicate: ["replicate", "/replicate", "flux", "black-forest-labs"],
   runware: ["runware", "runware/"],
   machgen: ["machgen", "machgen/"],
+  alchemy: ["alchemy", "alchemy/"],
   typesafe: ["typesafe", "/typesafe", "jev-"],
   // Not a provider: MCP management rows (OAuth discovery, client registration) name no model, so no
   // provider fork selects them. PROVIDER=mcp runs them, together with FEATURE to narrow the set.
@@ -298,17 +300,51 @@ const matchesKeyword = (item, ancestorNames, haystack, keyword) => {
   return aliases.some((alias) => haystack.includes(alias));
 };
 
+// sdkRouteProviderOf returns the provider a typed Interactions request on /genai, or a Responses
+// request on the OpenAI SDK route, names through a "<provider>/" prefix on its body's model or
+// agent, when the route's own family does not cover it. A typed Interactions request with no such
+// prefix returns the route's family (an array), so the caller keeps it out of every other partition.
+// Anything else returns undefined.
+// Scoped to the rows this rule was written for: the typed Interactions route, and Interactions rows
+// that reach Gemini through the OpenAI SDK's Responses route. Widening it re-partitions hundreds of
+// rows that other folders already rely on.
+const SDK_ROUTE_FAMILY = [
+  [/\/genai\/v1(beta1?)?\/(projects\/[^/]+\/locations\/[^/]+\/)?interactions/, ["gemini", "vertex"], false],
+  [/\/openai\/v1\/responses/, ["openai"], true],
+];
+const sdkRouteProviderOf = (item, ancestorNames) => {
+  const req = item.request || {};
+  const url = (typeof req.url === "string" ? req.url : req.url?.raw) || "";
+  const route = SDK_ROUTE_FAMILY.find(([re]) => re.test(url));
+  if (!route) return undefined;
+  if (route[2] && !(ancestorNames || []).some((n) => /interactions/i.test(n))) return undefined;
+  const m = (req.body?.raw || "").match(/"(?:model|agent)"\s*:\s*"([a-z_-]+)\//);
+  if (m && Object.hasOwn(PROVIDER_KEYWORDS, m[1]) && !route[1].includes(m[1])) return m[1];
+  // A typed Interactions row with no foreign prefix runs on the route's own family, whatever
+  // provider a fallback or the case name mentions.
+  return route[2] ? undefined : route[1];
+};
+
 // The `provider` override exists for --plan, which sizes every (provider, class) cell in one pass
 // and so must evaluate this predicate once per provider in the roster. Defaulting to the global
 // keeps every normal call site unchanged, and routing the collision rules through the parameter
 // rather than the global is what keeps the planner's cells identical to the shards' own selection.
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
+  // A [PROVIDER:x] tag on the row or a folder decides outright, before any keyword can claim it.
+  const tagged = taggedProviderOf(item, ancestorNames);
+  if (tagged) return tagged === provider;
   // A request that names a known provider in a "provider" form field belongs to that provider
   // only. Its URL can match another provider's route keyword (an Azure upload posts to
   // /openai/v1/files), and that keyword must not pull it into the other partition.
   const declared = declaredProviderOf(item);
   if (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared)) return declared === provider;
+  // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
+  // another provider's prefix runs on that provider: the route only picks the wire shape. The
+  // route keyword must not pull it into the route's own partition, and the prefix decides.
+  const routed = sdkRouteProviderOf(item, ancestorNames);
+  if (typeof routed === "string") return routed === provider;
+  if (routed && !routed.includes(provider)) return false;
   const keywords = PROVIDER_KEYWORDS[provider] || [provider];
   const haystack = buildHaystack(item, ancestorNames);
   // OpenRouter rows (model "openrouter/<vendor>/<model>") embed vendor substrings like
@@ -341,6 +377,10 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // model's own provider - same collision class as vertex above. Keep them out of the anthropic
   // partition; they still match their own provider's keywords through the model prefix.
   if (provider === "anthropic" && /"model"\s*:\s*"(gemini|openai|azure|baseten)\//.test(item.request?.body?.raw || "")) return false;
+  // A row that sends an OpenAI model on an OpenAI-shaped route can name Gemini in its folder or name, as one that
+  // replays Gemini's items does. It calls OpenAI, so a gemini run leaves it to the openai partition. A row on a
+  // Google SDK route stays: that is the ingress under test.
+  if (provider === "gemini" && /"model"\s*:\s*"openai\//.test(item.request?.body?.raw || "") && /\/v1\/(responses|chat\/completions)$/.test((item.request?.url?.raw || "").split("?")[0]) && !(item.request?.url?.raw || "").includes("/genai/")) return false;
   // Runware rows name the upstream vendor inside the AIR model id ("runware/anthropic:claude@...",
   // "runware/google:gemini@...", "runware/minimax:..."), so they'd otherwise be claimed by those
   // partitions too - same collision class as openrouter/bedrock_mantle/vertex above. Route them
@@ -354,6 +394,15 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const isMachGen = haystack.includes("machgen");
   if (provider === "machgen") return isMachGen;
   if (isMachGen) return false;
+  // CoreWeave Forge model ids carry the upstream vendor ("coreweave_forge/openai/gpt-oss-120b",
+  // "coreweave_forge/meta-llama/..."), so the openai partition would claim them too. Route them
+  // exclusively to coreweave_forge, which is opt-in via PROVIDER=coreweave_forge. A Forge row is
+  // known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  const isCoreWeaveForge =
+    /"model"\s*:\s*"coreweave_forge\//.test(item.request?.body?.raw || "") ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("coreweave_forge");
+  if (provider === "coreweave_forge") return isCoreWeaveForge;
+  if (isCoreWeaveForge) return false;
 
   // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
   // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
@@ -362,6 +411,17 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("soniox");
   if (provider === "soniox") return isSoniox;
   if (isSoniox) return false;
+  // Alchemy rows embed upstream vendor names in model ids (e.g. "alchemy/openai/whisper-large-v3-turbo")
+  // and mention OpenAI shapes in their folder description, so the openai partition would claim them
+  // too. A row is Alchemy by its model prefix (JSON or formdata), name, URL or folder; prose in a
+  // request body is not identity. Route them exclusively to alchemy.
+  const isAlchemy =
+    /"model"\s*:\s*"alchemy\//.test(item.request?.body?.raw || "") ||
+    (Array.isArray(item.request?.body?.formdata) &&
+      item.request.body.formdata.some((f) => f?.key === "model" && typeof f.value === "string" && f.value.toLowerCase().startsWith("alchemy/"))) ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("alchemy");
+  if (provider === "alchemy") return isAlchemy;
+  if (isAlchemy) return false;
   // Hugging Face's router reaches Baseten-hosted models ("huggingface/baseten/..."), so those rows
   // contain "baseten" too. They call Hugging Face with a Hugging Face token, never the baseten
   // provider, so keep them out of the baseten partition. A Hugging Face row is known by what it
@@ -424,6 +484,8 @@ const itemMatchesSmoke = (item, ancestorNames) => {
     const manifest = JSON.parse(readFileSync(SMOKE, "utf8"));
     smokeKeys = new Set();
     for (const pillar of manifest.pillars || []) {
+      // A pillar with its own harness (the relay pillar) names rows of that harness's collection.
+      if (pillar.harness) continue;
       for (const req of pillar.requests || []) smokeKeys.add(smokeKey(req.folder, req.name));
     }
     console.error(`[filter-collection] smoke: ${smokeKeys.size} folder+name key(s) from ${SMOKE}`);
@@ -467,8 +529,14 @@ const itemMatchesRerunFailed = (item) => {
     failedNames = new Set();
     for (const e of r.run?.executions || []) {
       const code = e.response?.code ?? 0;
-      const failed = (e.assertions || []).some((a) => !!a.error) || code === 0 || code >= 400 || !e.response;
+      // A row tagged [EXPECT-<status>] that got that status passed; only its assertions can fail it.
+      const failed = (e.assertions || []).some((a) => !!a.error) || code === 0 || (code >= 400 && !isExpectedStatus(e.item?.name, code)) || !e.response;
       if (failed && e.item?.name) failedNames.add(e.item.name);
+    }
+    // Newman records script errors (a JSONError outside pm.test) only in run.failures, so an expected
+    // status with a passing status assertion can still have failed there.
+    for (const f of r.run?.failures || []) {
+      if (f.source?.name) failedNames.add(f.source.name);
     }
     console.error(`[filter-collection] rerun-failed: ${failedNames.size} failed item(s) from prior run`);
   }
@@ -576,6 +644,21 @@ const expandWithProducers = (selected, entries) => {
       queue.push(dep);
       pulled.push(`${item.name} <- ${variable} <- ${producer}`);
     }
+  }
+  // A cleanup step whose every producer already runs is kept too, although it comes later:
+  // producers are pulled in for any consumer, so a filtered run creates the run-scoped keys and
+  // stored objects it reads and would otherwise never delete them. A cleanup step is a row named
+  // "cleanup: ..." or an Interactions "... interactions cleanup: ..." row. It is added alone, never
+  // expanded, so it brings in no other request, and a cleanup of a producer that did not run stays out.
+  const isCleanupStep = (name) => /^cleanup:/i.test(name) || /interactions cleanup:/i.test(name);
+  for (const { item, ancestors } of entries) {
+    if (keep.has(item) || !isCleanupStep(item.name || "")) continue;
+    // An explicit exclusion still wins: the cleanup is added for its producers, not re-selected.
+    if (itemIsExcluded(item, ancestors)) continue;
+    const deps = depsOf(item);
+    if (!deps.length || !deps.every(({ producerItem }) => producerItem && keep.has(producerItem))) continue;
+    keep.add(item);
+    pulled.push(`${item.name} (cleanup of ${deps.map((d) => d.variable).join(", ")})`);
   }
   if (pulled.length) {
     console.error(`[filter-collection] pulled in ${pulled.length} prerequisite request(s) for chained variables:`);
