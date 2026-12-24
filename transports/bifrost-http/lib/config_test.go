@@ -28015,17 +28015,17 @@ func TestReconcileProviderKeys_AnthropicWorkloadIdentity(t *testing.T) {
 	dbKey.ConfigHash = syncedHash
 	t.Setenv("RECONCILE_TEST_ANTHROPIC_TOKEN", "jwt-v2")
 
-	merged := reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{dbKey})
+	merged, _ := reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{dbKey})
 	require.Len(t, merged, 1)
 	require.Equal(t, syncedHash, merged[0].ConfigHash, "a rotated identity token must not read as a config.json edit")
 
 	legacy := dbKey
 	legacy.ConfigHash = ""
-	merged = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{legacy})
+	merged, _ = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{legacy})
 	require.Len(t, merged, 1)
 	require.Empty(t, merged[0].ConfigHash, "a legacy key matching the file keeps the stored version")
 
-	merged = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("wrkspc_01ghi")}, []schemas.Key{dbKey})
+	merged, _ = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("wrkspc_01ghi")}, []schemas.Key{dbKey})
 	require.Len(t, merged, 1)
 	require.NotNil(t, merged[0].AnthropicKeyConfig.WorkloadIdentity.WorkspaceID, "an edited block must replace the stored key")
 	require.NotEqual(t, syncedHash, merged[0].ConfigHash)
@@ -29936,7 +29936,7 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 		dbKey.ID = "key-1"
 		dbKey.Weight = 0.25 // edited through the API after the last sync
 		dbKey.ConfigHash = legacy
-		merged := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{fileKey}, []schemas.Key{dbKey})
+		merged, _ := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{fileKey}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash format change")
 		require.Equal(t, sorted, merged[0].ConfigHash, "the stored hash must be upgraded to the sorted form")
@@ -29949,7 +29949,7 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 		dbKey.ConfigHash = legacy
 		editedFile := fileKey
 		editedFile.Weight = 2
-		merged := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{editedFile}, []schemas.Key{dbKey})
+		merged, _ := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{editedFile}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight, "a changed config.json must still replace the stored key")
 	})
@@ -31228,7 +31228,7 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 				Keys:                 []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1, ServiceTier: schemas.Ptr(tc.tier)}},
 				CustomProviderConfig: tc.custom,
 			}
-			err := processProvider(nil, tc.provider, cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
+			_, err := processProvider(nil, tc.provider, cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -31258,7 +31258,7 @@ func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
 				StoreRawRequestResponse: true,
 				RawRequestResponseMode:  tc.mode,
 			}
-			err := processProvider(nil, "openai", cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
+			_, err := processProvider(nil, "openai", cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
 			}
