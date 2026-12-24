@@ -291,7 +291,13 @@ func (h *OAuth2ConsentHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	req.Status = configtables.OAuth2AuthorizeRequestStatusConsented
 	req.UpdatedAt = time.Now()
 
-	if err := h.store.ConfigStore.ConsentOAuth2AuthorizeRequest(ctx, req); err != nil {
+	if err := h.recordConsent(ctx, req, bfMode, body.Value); err != nil {
+		if errors.Is(err, configstore.ErrVirtualKeyValueChanged) {
+			// The key was rotated after its value was checked: the consent was given with a value
+			// the key no longer has, and the rotation has already revoked what that value minted.
+			SendError(ctx, fasthttp.StatusBadRequest, "this virtual key value has been rotated; use the key's current value")
+			return
+		}
 		if errors.Is(err, configstore.ErrNotFound) {
 			// The flow was concurrently consented (or otherwise left pending) between
 			// load and write — a racing duplicate submit. Don't overwrite the code
@@ -523,6 +529,24 @@ func (h *OAuth2ConsentHandler) resolveIdentity(ctx *fasthttp.RequestCtx, body co
 	default:
 		return "", "", clientConsentError("unknown mode %q", body.Mode)
 	}
+}
+
+// virtualKeyConsentRecorder is the store capability that records a virtual-key-mode consent only
+// while the key still has the value the consent was given with. RDBConfigStore implements it.
+type virtualKeyConsentRecorder interface {
+	ConsentOAuth2AuthorizeRequestForVirtualKey(ctx context.Context, req *configtables.TableOAuth2AuthorizeRequest, value string) error
+}
+
+// recordConsent writes the consent. A virtual-key-mode consent goes through the store's
+// virtualKeyConsentRecorder when it has one, so a rotation that lands after the value check is not
+// outlived by the consent; a store without it, and every other mode, uses the plain write.
+func (h *OAuth2ConsentHandler) recordConsent(ctx context.Context, req *configtables.TableOAuth2AuthorizeRequest, bfMode schemas.MCPAuthMode, vkValue string) error {
+	if bfMode == schemas.MCPAuthModeVK {
+		if recorder, ok := h.store.ConfigStore.(virtualKeyConsentRecorder); ok {
+			return recorder.ConsentOAuth2AuthorizeRequestForVirtualKey(ctx, req, vkValue)
+		}
+	}
+	return h.store.ConfigStore.ConsentOAuth2AuthorizeRequest(ctx, req)
 }
 
 // resolveVKIdentity validates a VK and checks for user binding.

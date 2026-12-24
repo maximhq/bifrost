@@ -1797,6 +1797,8 @@ func TestUpdateConfig_StoredCredentialsRequireProofWhenAuthBypassed(t *testing.T
 			}))
 			cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
 			h := &ConfigHandler{store: cfg, configManager: authConfigTestManager{store: store, setupToken: setupToken}}
+			sockets := &recordingDashboardSockets{}
+			h.SetDashboardSockets(sockets)
 
 			ctx := putConfigCtx(tc.body)
 			if tc.bypassed {
@@ -1812,6 +1814,14 @@ func TestUpdateConfig_StoredCredentialsRequireProofWhenAuthBypassed(t *testing.T
 			assert.Equal(t, storedUser, stored.AdminUserName.GetValue())
 			ok, _ := encrypt.CompareHash(stored.AdminPassword.GetValue(), tc.wantPass)
 			assert.True(t, ok, "stored password must verify against %q", tc.wantPass)
+			// A saved credential change flushes every session, and the dashboard sockets opened under
+			// them close with it; a refused or credential-free save leaves them open.
+			wantClosed := 0
+			if tc.wantStatus == fasthttp.StatusOK && tc.wantPass == newPass {
+				wantClosed = 1
+			}
+			assert.Equal(t, wantClosed, sockets.closedAll, "dashboard sockets closed by the save")
+			assert.Empty(t, sockets.closedSessions)
 		})
 	}
 }

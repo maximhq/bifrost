@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -262,15 +265,15 @@ func (l *panicWatchLogger) recorded() []string {
 	return append([]string(nil), l.messages...)
 }
 
-// startWebSocketTestServer serves the real /ws route on a random local port.
-func startWebSocketTestServer(t *testing.T) (*WebSocketHandler, string, func()) {
+// startWebSocketTestServer serves the real /ws route on a random local port, behind middlewares.
+func startWebSocketTestServer(t *testing.T, middlewares ...schemas.BifrostHTTPMiddleware) (*WebSocketHandler, string, func()) {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h := NewWebSocketHandler(ctx, nil)
 
 	r := router.New()
-	h.RegisterRoutes(r)
+	h.RegisterRoutes(r, middlewares...)
 
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -563,5 +566,294 @@ func TestWebSocketClientRecordsAPIKeyAuth(t *testing.T) {
 			_ = conn.Close()
 			waitForClientCount(t, h, 0)
 		})
+	}
+}
+
+// sessionFromQuery stands in for the auth middleware: it stamps the session the upgrade
+// authenticated with, here taken from the ?session= query argument.
+func sessionFromQuery(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		if session := string(ctx.QueryArgs().Peek("session")); session != "" {
+			ctx.SetUserValue(schemas.BifrostContextKeySessionToken, session)
+		}
+		next(ctx)
+	}
+}
+
+// dialWebSocketPath opens a client connection to path on the test server.
+func dialWebSocketPath(t *testing.T, addr, path string) *websocket.Conn {
+	t.Helper()
+
+	client, resp, err := websocket.DefaultDialer.Dial("ws://"+addr+path, nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	return client
+}
+
+// TestDashboardSocketsOpenedUnderASessionKeepReceiving pins today's delivery: a socket opened
+// under a session, a second one under the same session and one opened with no session all stay
+// registered and each receives a broadcast. Closing a session's sockets on logout must leave this
+// unchanged while the session lives.
+func TestDashboardSocketsOpenedUnderASessionKeepReceiving(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h, addr, stop := startWebSocketTestServer(t, sessionFromQuery)
+	defer stop()
+
+	conns := map[string]*websocket.Conn{
+		"first s1 socket":        dialWebSocketPath(t, addr, "/ws?session=s1"),
+		"second s1 socket":       dialWebSocketPath(t, addr, "/ws?session=s1"),
+		"socket with no session": dialWebSocketPath(t, addr, "/ws"),
+	}
+	for _, conn := range conns {
+		defer conn.Close()
+	}
+	waitForClientCount(t, h, len(conns))
+
+	h.BroadcastNotification(&schemas.Notification{
+		ID: "while-signed-in", Audience: schemas.NotificationAudienceAll, Severity: schemas.NotificationSeverityInfo,
+		Title: "hello", Message: "message", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	})
+	for name, conn := range conns {
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, payload, err := conn.ReadMessage(); err != nil || !strings.Contains(string(payload), "while-signed-in") {
+			t.Fatalf("%s should receive the broadcast: %s %v", name, payload, err)
+		}
+	}
+	waitForClientCount(t, h, len(conns))
+}
+
+// requireSocketClosed fails unless the server closes conn within a second.
+func requireSocketClosed(t *testing.T, conn *websocket.Conn, name string) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, _, err := conn.ReadMessage()
+		if err == nil {
+			continue
+		}
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("%s: socket still open after its session ended", name)
+		}
+		return
+	}
+}
+
+// TestDashboardSocketsCloseWithTheirSession checks a socket ends with the session it was opened
+// under: ending one session closes only that session's sockets, and a flush of every session
+// closes every socket, including ones no session opened.
+func TestDashboardSocketsCloseWithTheirSession(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h, addr, stop := startWebSocketTestServer(t, sessionFromQuery)
+	defer stop()
+
+	first := dialWebSocketPath(t, addr, "/ws?session=s1")
+	defer first.Close()
+	other := dialWebSocketPath(t, addr, "/ws?session=s2")
+	defer other.Close()
+	second := dialWebSocketPath(t, addr, "/ws?session=s1")
+	defer second.Close()
+	noSession := dialWebSocketPath(t, addr, "/ws")
+	defer noSession.Close()
+	waitForClientCount(t, h, 4)
+
+	h.CloseSessionClients("s1")
+	requireSocketClosed(t, first, "first s1 socket")
+	requireSocketClosed(t, second, "second s1 socket")
+	waitForClientCount(t, h, 2)
+
+	h.BroadcastNotification(&schemas.Notification{
+		ID: "after-logout", Audience: schemas.NotificationAudienceAll, Severity: schemas.NotificationSeverityInfo,
+		Title: "still here", Message: "message", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err := other.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, payload, err := other.ReadMessage(); err != nil || !strings.Contains(string(payload), "after-logout") {
+		t.Fatalf("another session's socket should stay open and keep receiving: %s %v", payload, err)
+	}
+
+	h.CloseAllClients()
+	requireSocketClosed(t, other, "s2 socket")
+	requireSocketClosed(t, noSession, "socket with no session")
+	waitForClientCount(t, h, 0)
+}
+
+// stalledSessionSockets registers n sockets opened under session whose write lock is held, as by
+// a broadcast stuck on a slow peer, and returns the function that releases them.
+func stalledSessionSockets(h *WebSocketHandler, session string, n int) ([]*WebSocketClient, func()) {
+	clients := make([]*WebSocketClient, n)
+	h.mu.Lock()
+	for i := range clients {
+		client := &WebSocketClient{sessionToken: session}
+		client.mu.Lock()
+		clients[i] = client
+		h.clients[new(websocket.Conn)] = client
+	}
+	h.mu.Unlock()
+	return clients, func() {
+		for _, client := range clients {
+			client.mu.Unlock()
+		}
+	}
+}
+
+// TestDashboardSocketsCloseWithinOneDeadline checks ending a session answers within one bound
+// however many of its sockets are stalled: the sockets close together, the wait for them is one
+// dashboardSocketCloseWait deadline in total, they are marked closing at once so new writes skip
+// them, and each still closes once its stalled write lets go.
+func TestDashboardSocketsCloseWithinOneDeadline(t *testing.T) {
+	SetLogger(&mockLogger{})
+	prev := dashboardSocketCloseWait
+	dashboardSocketCloseWait = 200 * time.Millisecond
+	t.Cleanup(func() { dashboardSocketCloseWait = prev })
+	h := NewWebSocketHandler(context.Background(), nil)
+	clients, release := stalledSessionSockets(h, "s1", 5)
+	_, releaseOther := stalledSessionSockets(h, "s2", 1)
+	defer releaseOther()
+
+	start := time.Now()
+	h.CloseSessionClients("s1")
+	elapsed := time.Since(start)
+	if elapsed > dashboardSocketCloseWait+300*time.Millisecond {
+		t.Fatalf("ending a session with 5 stalled sockets took %s, want about %s", elapsed, dashboardSocketCloseWait)
+	}
+	for i, client := range clients {
+		if !client.closing.Load() {
+			t.Fatalf("socket %d is not marked closing", i)
+		}
+		if err := h.sendMessageSafely(client, websocket.TextMessage, []byte("x"), nil); !errors.Is(err, errWebSocketClientClosed) {
+			t.Fatalf("a write to closing socket %d should skip it without waiting, got %v", i, err)
+		}
+	}
+
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for _, client := range clients {
+		for {
+			client.mu.Lock()
+			closed := client.closed
+			client.mu.Unlock()
+			if closed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("a stalled socket did not close once its write let go")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// TestDashboardSocketWriteQueuedAtSignOutDoesNotWrite checks a broadcast already waiting on a
+// socket's write lock when sign-out marks the socket closing does not write once it gets the
+// lock: the closing mark is checked again under the lock, so nothing reaches the peer after the
+// sign-out returns.
+func TestDashboardSocketWriteQueuedAtSignOutDoesNotWrite(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h, addr, stop := startWebSocketTestServer(t, sessionFromQuery)
+	defer stop()
+
+	conn := dialWebSocketPath(t, addr, "/ws?session=s1")
+	defer conn.Close()
+	waitForClientCount(t, h, 1)
+	client := snapshotClients(h)[0]
+
+	client.mu.Lock()
+	unlock := sync.OnceFunc(client.mu.Unlock)
+	defer unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.BroadcastMarshaledMessage([]byte(`{"type":"queued before sign-out"}`))
+	}()
+	waitForWriteLockWaiter(t)
+	// What closeClients does first for every socket of the ended session.
+	client.closing.Store(true)
+	unlock()
+	<-done
+
+	if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, payload, err := conn.ReadMessage(); err == nil {
+		t.Fatalf("a write queued before sign-out reached the peer after it: %s", payload)
+	}
+}
+
+// TestDashboardSocketRegisteredAfterItsSessionEndedIsEnded checks a socket whose upgrade passed
+// the session check before a sign-out, but registered only after the sign-out deleted the
+// session and closed that session's sockets, does not stay open: the upgrade reads the session
+// once more after registering and ends the socket when the session is gone. The same holds for a
+// flush of every session followed by CloseAllClients. A socket of a live session stays open.
+func TestDashboardSocketRegisteredAfterItsSessionEndedIsEnded(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	for _, token := range []string{"s1", "s2"} {
+		require.NoError(t, store.CreateSession(context.Background(), &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}))
+	}
+	h, addr, stop := startWebSocketTestServer(t, sessionFromQuery)
+	defer stop()
+	h.CheckSessionsWith(store)
+
+	// The sign-out of s1 has finished: session deleted, its sockets closed (none were registered).
+	require.NoError(t, store.DeleteSession(context.Background(), "s1"))
+	h.CloseSessionClients("s1")
+
+	late := dialWebSocketPath(t, addr, "/ws?session=s1")
+	defer late.Close()
+	requireSocketClosed(t, late, "s1 socket registered after its sign-out")
+
+	live := dialWebSocketPath(t, addr, "/ws?session=s2")
+	defer live.Close()
+	waitForClientCount(t, h, 1)
+	h.BroadcastMarshaledMessage([]byte(`{"type":"live"}`))
+	if err := live.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, payload, err := live.ReadMessage(); err != nil || string(payload) != `{"type":"live"}` {
+		t.Fatalf("a socket of a live session should stay open and receive: %s %v", payload, err)
+	}
+
+	// Every session flushed, every socket closed; an upgrade that registers afterwards is ended.
+	require.NoError(t, store.FlushSessions(context.Background()))
+	h.CloseAllClients()
+	requireSocketClosed(t, live, "s2 socket at the flush")
+	lateAfterFlush := dialWebSocketPath(t, addr, "/ws?session=s2")
+	defer lateAfterFlush.Close()
+	requireSocketClosed(t, lateAfterFlush, "s2 socket registered after the flush")
+	waitForClientCount(t, h, 0)
+}
+
+// BenchmarkCloseSessionClients measures ending a session that has 100 open sockets among 1000,
+// none of them stalled: the cost of the match and of closing the matched sockets together.
+func BenchmarkCloseSessionClients(b *testing.B) {
+	SetLogger(&mockLogger{})
+	h := NewWebSocketHandler(context.Background(), nil)
+	for range 900 {
+		h.clients[new(websocket.Conn)] = &WebSocketClient{sessionToken: "other"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		keys := make([]*websocket.Conn, 100)
+		for i := range keys {
+			keys[i] = new(websocket.Conn)
+			h.clients[keys[i]] = &WebSocketClient{sessionToken: "s1"}
+		}
+		b.StartTimer()
+		h.CloseSessionClients("s1")
+		b.StopTimer()
+		for _, key := range keys {
+			delete(h.clients, key)
+		}
+		b.StartTimer()
 	}
 }

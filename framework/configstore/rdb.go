@@ -11380,7 +11380,41 @@ func (s *RDBConfigStore) GetPendingOAuth2AuthorizeRequestByUserCodeHash(ctx cont
 // under concurrency: a second consent for the same flow matches zero rows and
 // returns ErrNotFound rather than overwriting the code hash the first one minted.
 func (s *RDBConfigStore) ConsentOAuth2AuthorizeRequest(ctx context.Context, req *tables.TableOAuth2AuthorizeRequest) error {
-	result := s.DB().WithContext(ctx).Model(&tables.TableOAuth2AuthorizeRequest{}).
+	return consentOAuth2AuthorizeRequest(s.DB().WithContext(ctx), req)
+}
+
+// ConsentOAuth2AuthorizeRequestForVirtualKey records a virtual-key-mode consent only while the key
+// row (req.BfSub) still has value. A row matches in the same two shapes findVirtualKeyByValue
+// accepts as current: its value_hash is value's SHA-256, or it is a plaintext row not yet migrated
+// (NULL or empty value_hash) whose value column equals value. It holds the subject lock that
+// key rotation takes before it changes the value and revokes the key's codes, so a consent either
+// commits before a rotation (which then revokes it) or reads the rotated value and is refused with
+// ErrVirtualKeyValueChanged, leaving the request pending. A request that is no longer pending
+// returns ErrNotFound, as in ConsentOAuth2AuthorizeRequest.
+func (s *RDBConfigStore) ConsentOAuth2AuthorizeRequestForVirtualKey(ctx context.Context, req *tables.TableOAuth2AuthorizeRequest, value string) error {
+	valueHash := encrypt.HashSHA256(value)
+	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockOAuth2Subject(tx, req.BfMode, req.BfSub); err != nil {
+			return fmt.Errorf("lock oauth2 subject: %w", err)
+		}
+		var current int64
+		if err := tx.Model(&tables.TableVirtualKey{}).
+			Where("id = ?", req.BfSub).
+			Where(tx.Where("value_hash = ?", valueHash).
+				Or(tx.Where("(value_hash IS NULL OR value_hash = '')").Where(plaintextRowPredicate).Where("value = ?", value))).
+			Count(&current).Error; err != nil {
+			return fmt.Errorf("check virtual key value: %w", err)
+		}
+		if current == 0 {
+			return ErrVirtualKeyValueChanged
+		}
+		return consentOAuth2AuthorizeRequest(tx, req)
+	})
+}
+
+// consentOAuth2AuthorizeRequest is the conditional pending-to-consented update on db.
+func consentOAuth2AuthorizeRequest(db *gorm.DB, req *tables.TableOAuth2AuthorizeRequest) error {
+	result := db.Model(&tables.TableOAuth2AuthorizeRequest{}).
 		Where("id = ? AND status = ?", req.ID, tables.OAuth2AuthorizeRequestStatusPending).
 		Updates(map[string]any{
 			"status":     tables.OAuth2AuthorizeRequestStatusConsented,
