@@ -375,13 +375,6 @@ legacy-access-profiles-clone:
     x-bifrost-successor: '/api/governance/access-profiles/{profile_id}/clone'
     x-bifrost-removal: following-major-release
 
-legacy-access-profiles-propagate:
-  post:
-    $ref: './accessprofiles.yaml#/access-profiles-propagate/post'
-    operationId: propagateAccessProfileLegacy
-    x-bifrost-successor: '/api/governance/access-profiles/{profile_id}/propagate'
-    x-bifrost-removal: following-major-release
-
 legacy-access-profiles-roles:
   post:
     $ref: './accessprofiles.yaml#/access-profiles-roles/post'

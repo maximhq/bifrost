@@ -1044,8 +1044,6 @@ paths:
     $ref: "./paths/management/accessprofiles.yaml#/access-profiles-deactivate"
   /api/governance/access-profiles/{profile_id}/clone:
     $ref: "./paths/management/accessprofiles.yaml#/access-profiles-clone"
-  /api/governance/access-profiles/{profile_id}/propagate:
-    $ref: "./paths/management/accessprofiles.yaml#/access-profiles-propagate"
   /api/governance/access-profiles/{profile_id}/roles:
     $ref: "./paths/management/accessprofiles.yaml#/access-profiles-roles"
   /api/governance/access-profiles/{profile_id}/roles/{role_id}:
@@ -1138,8 +1136,6 @@ paths:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-access-profiles-deactivate"
   /api/access-profiles/{profile_id}/clone:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-access-profiles-clone"
-  /api/access-profiles/{profile_id}/propagate:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-access-profiles-propagate"
   /api/access-profiles/{profile_id}/roles:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-access-profiles-roles"
   /api/access-profiles/{profile_id}/roles/{role_id}:
