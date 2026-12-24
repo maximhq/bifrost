@@ -3372,3 +3372,29 @@ func TestFlushWritesFailsWhenTheWriterStops(t *testing.T) {
 		t.Fatal("FlushWrites did not return after the batch writer stopped")
 	}
 }
+
+// TestWriterDiagnosticsReadsWithoutConsuming checks the getter reports the queue and counters as they are and
+// leaves them as they were: a diagnostics read must not drain the queue or reset a counter.
+func TestWriterDiagnosticsReadsWithoutConsuming(t *testing.T) {
+	p := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry, 4)}
+	p.writeQueue <- &writeQueueEntry{}
+	p.queuedLogBytes.Store(128)
+	p.writerPaused.Store(true)
+	p.droppedRequests.Store(3)
+	p.droppedDuringMaintenance.Store(2)
+	p.droppedDeferredUsage.Store(1)
+
+	for range 2 {
+		got := p.WriterDiagnostics()
+		want := WriterDiagnostics{
+			WriteQueueLen: 1, WriteQueueCap: 4, QueuedLogBytes: 128, WriterPaused: true,
+			DroppedRequests: 3, DroppedDuringMaintenance: 2, DroppedDeferredUsage: 1,
+		}
+		if got != want {
+			t.Fatalf("WriterDiagnostics() = %+v, want %+v", got, want)
+		}
+	}
+	if len(p.writeQueue) != 1 {
+		t.Fatalf("queue length changed to %d", len(p.writeQueue))
+	}
+}
