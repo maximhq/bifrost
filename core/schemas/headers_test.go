@@ -1,6 +1,10 @@
 package schemas
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -271,4 +275,74 @@ func TestValidateForwardHeaderPatternsRefusesNonASCIINames(t *testing.T) {
 	if got, err := ValidateForwardHeaderPatterns([]string{"X-Team-K", "x-k-*"}); err != nil || len(got) != 2 {
 		t.Fatalf("ASCII entries: %q, %v", got, err)
 	}
+}
+
+// TestPublishedSchemasRefuseEveryForwardRefusedHeader pins that every JSON schema that publishes
+// forward_headers refuses each name and prefix the gateway refuses, in any letter case, so a name
+// added to forwardRefusedHeaders cannot be left out of the schemas that validate config before
+// the gateway sees it. Each schema's refused patterns are the ones under "not" in the
+// forward_headers definition.
+func TestPublishedSchemasRefuseEveryForwardRefusedHeader(t *testing.T) {
+	samples := make([]string, 0, 2*(len(forwardRefusedHeaders)+len(forwardRefusedPrefixes)))
+	for name := range forwardRefusedHeaders {
+		samples = append(samples, name, strings.ToUpper(name))
+	}
+	for _, prefix := range forwardRefusedPrefixes {
+		samples = append(samples, prefix+"team", strings.ToUpper(prefix)+"TEAM")
+	}
+	for _, file := range []string{
+		"transports/config.schema.json",
+		"docs/openapi/openapi.json",
+		"docs/openapi/openapi-oss.json",
+	} {
+		data, err := os.ReadFile(filepath.Join("..", "..", file))
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		var doc any
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		refused := forwardHeadersRefusedPatterns(t, doc, false, false)
+		if len(refused) == 0 {
+			t.Fatalf("%s: no refused patterns under forward_headers", file)
+		}
+		for _, name := range samples {
+			matched := false
+			for _, re := range refused {
+				if re.MatchString(name) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Errorf("%s accepts %q in forward_headers, which the gateway refuses", file, name)
+			}
+		}
+	}
+}
+
+// forwardHeadersRefusedPatterns walks a decoded JSON schema and compiles every "pattern" found
+// under a "not" inside a forward_headers definition.
+func forwardHeadersRefusedPatterns(t *testing.T, node any, inForward, inNot bool) []*regexp.Regexp {
+	t.Helper()
+	var out []*regexp.Regexp
+	switch v := node.(type) {
+	case map[string]any:
+		for key, child := range v {
+			switch {
+			case key == "pattern" && inForward && inNot:
+				if s, ok := child.(string); ok {
+					out = append(out, regexp.MustCompile(s))
+				}
+			default:
+				out = append(out, forwardHeadersRefusedPatterns(t, child, inForward || key == "forward_headers", inNot || (inForward && key == "not"))...)
+			}
+		}
+	case []any:
+		for _, child := range v {
+			out = append(out, forwardHeadersRefusedPatterns(t, child, inForward, inNot)...)
+		}
+	}
+	return out
 }

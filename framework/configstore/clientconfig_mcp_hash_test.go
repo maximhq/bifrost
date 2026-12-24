@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -697,4 +698,41 @@ func TestMCPClientHashMatchesLegacyCodeMode(t *testing.T) {
 	edited := row
 	edited.ToolsToExecute = []string{"echo"}
 	assert.False(t, match(edited, legacy, true), "a real config.json edit is not a legacy hash")
+}
+
+// TestGenerateConfigHash_ForwardHeadersAbsentKeepsLegacyHash pins that a provider with no
+// network_config.forward_headers list hashes exactly as it did before the field existed, so an
+// upgrade never reconciles an unchanged provider as edited, and that setting a list does change
+// the hash. The golden value was computed by v2.10.0 for the same config.
+func TestGenerateConfigHash_ForwardHeadersAbsentKeepsLegacyHash(t *testing.T) {
+	const legacyHash = "7562ce09a8b17f2c25c0988731ac2840afaf55b643e72401c5675efa58d25450"
+	config := func(list []string) ProviderConfig {
+		return ProviderConfig{NetworkConfig: &schemas.NetworkConfig{
+			BaseURL:                        "https://api.example.test",
+			DefaultRequestTimeoutInSeconds: 30,
+			MaxRetries:                     2,
+			RetryBackoffInitial:            500 * time.Millisecond,
+			RetryBackoffMax:                5 * time.Second,
+			ExtraHeaders:                   map[string]schemas.SecretVar{"x-static": *schemas.NewSecretVar("v")},
+			ForwardHeaders:                 list,
+		}}
+	}
+	for _, list := range [][]string{nil, {}} {
+		p := config(list)
+		hash, err := p.GenerateConfigHash("openai")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hash != legacyHash {
+			t.Fatalf("list %v: hash %s, want the legacy %s", list, hash, legacyHash)
+		}
+	}
+	p := config([]string{"x-team-id"})
+	withList, err := p.GenerateConfigHash("openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withList == legacyHash {
+		t.Fatal("setting a forward_headers list must change the hash")
+	}
 }

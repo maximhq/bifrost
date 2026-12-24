@@ -3206,6 +3206,39 @@ func TestLoadConfig_OAuthDiscoveryWithoutIssuerURLFailsBoot(t *testing.T) {
 	require.Contains(t, err.Error(), "issuer_url")
 }
 
+// TestLoadConfig_ProviderForwardHeaders pins config.json forward_headers: an invalid list fails
+// boot with the field named, before the file is reconciled into the store, and a valid list is
+// normalized, stored, and reaches the capture matcher on startup.
+func TestLoadConfig_ProviderForwardHeaders(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	withList := func(list ...string) configstore.ProviderConfig {
+		pc := makeProviderConfig("openai-key", "sk-test-123")
+		pc.NetworkConfig = &schemas.NetworkConfig{ForwardHeaders: list}
+		return pc
+	}
+
+	bad := createTempDir(t)
+	createConfigFile(t, bad, &ConfigData{Providers: map[string]configstore.ProviderConfig{"openai": withList("Authorization")}})
+	config, err := LoadConfig(ctx, bad)
+	if config != nil {
+		defer config.Close(ctx)
+	}
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "network_config.forward_headers")
+
+	good := createTempDir(t)
+	createConfigFile(t, good, &ConfigData{Providers: map[string]configstore.ProviderConfig{"openai": withList("X-Team-Id", "x-team-id", "x-tenant-*")}})
+	config, err = LoadConfig(ctx, good)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	require.Equal(t, []string{"x-team-id", "x-tenant-*"}, config.Providers[schemas.OpenAI].NetworkConfig.ForwardHeaders)
+	stored, err := config.ConfigStore.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"x-team-id", "x-tenant-*"}, stored[schemas.OpenAI].NetworkConfig.ForwardHeaders)
+	require.NotNil(t, config.GetProviderForwardMatcher())
+}
+
 // TestLoadConfig_AuthCodeTTLAboveMaxFailsBoot verifies an over-cap auth_code_ttl
 // in config.json makes LoadConfig fail rather than silently clamping the value.
 func TestLoadConfig_AuthCodeTTLAboveMaxFailsBoot(t *testing.T) {

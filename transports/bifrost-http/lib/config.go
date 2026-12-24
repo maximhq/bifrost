@@ -2350,6 +2350,9 @@ func applyToolManagerToClientConfig(cc *configstore.ClientConfig, tm *schemas.MC
 
 // loadProviders loads and merges providers from file with store using hash reconciliation
 func loadProviders(ctx context.Context, config *Config, configData *ConfigData) error {
+	if err := validateFileProviderForwardHeaders(configData); err != nil {
+		return err
+	}
 	var providersInConfigStore map[schemas.ModelProvider]configstore.ProviderConfig
 	var err error
 	if config.ConfigStore != nil {
@@ -10129,6 +10132,32 @@ func (c *Config) GetProviderForwardMatcher() *ProviderForwardMatcher {
 		return nil
 	}
 	return c.providerForwardMatcher.Load()
+}
+
+// NormalizeProviderForwardHeaders validates a provider's network_config.forward_headers and
+// replaces it with its normalized form (lowercased, de-duplicated). The error names the field, so
+// handlers return it as a 400 and config.json load fails with it before any reconcile.
+func NormalizeProviderForwardHeaders(nc *schemas.NetworkConfig) error {
+	if nc == nil || nc.ForwardHeaders == nil {
+		return nil
+	}
+	normalized, err := schemas.ValidateForwardHeaderPatterns(nc.ForwardHeaders)
+	if err != nil {
+		return fmt.Errorf("invalid network_config.forward_headers: %w", err)
+	}
+	nc.ForwardHeaders = normalized
+	return nil
+}
+
+// validateFileProviderForwardHeaders checks every provider's forward_headers in config.json, so a
+// bad list stops startup before the file is reconciled into the store or prunes anything.
+func validateFileProviderForwardHeaders(configData *ConfigData) error {
+	for name, providerCfg := range configData.Providers {
+		if err := NormalizeProviderForwardHeaders(providerCfg.NetworkConfig); err != nil {
+			return fmt.Errorf("provider %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // RebuildProviderForwardMatcher recompiles the capture matcher from every provider's

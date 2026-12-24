@@ -401509,6 +401509,1689 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. Provider forward_headers reach only the provider that lists them (provider forward headers) [SERIAL] [PROVIDER:openai]",
+      "item": [
+        {
+          "name": "605.1 setup: create the fwd custom provider on openai - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on provider names.",
+                  "pm.collectionVariables.unset('pfh_fwd_ready');",
+                  "pm.collectionVariables.unset('pfh_fwd_created');",
+                  "var runId = Date.now() + '-' + Math.floor(Math.random() * 1e6);",
+                  "pm.collectionVariables.set('pfh_fwd', 'harness-fwd-' + runId);",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: fwd custom provider created', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "if (code === 200) { pm.collectionVariables.set('pfh_fwd_created', '1'); }",
+                  "// A 409 means the name belongs to another provider, which must not be deleted. Any other failure may",
+                  "// still have stored the provider, so the name stays for the cleanup rows.",
+                  "if (code === 409) { pm.collectionVariables.unset('pfh_fwd'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_fwd}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"openai-project\"\n    ]\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "605.2 setup: add the profile's OpenAI key to fwd - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_created')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: fwd key added', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "if (code === 200) { pm.collectionVariables.set('pfh_fwd_ready', '1'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{pfh_fwd}}/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{pfh_fwd}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{pfh_fwd}}-key\",\n  \"value\": \"env.OPENAI_API_KEY\",\n  \"models\": [\n    \"*\"\n  ],\n  \"weight\": 1\n}"
+            }
+          }
+        },
+        {
+          "name": "605.3 setup: create the nofwd custom provider on openai - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on provider names.",
+                  "pm.collectionVariables.unset('pfh_nofwd_ready');",
+                  "pm.collectionVariables.unset('pfh_nofwd_created');",
+                  "var runId = Date.now() + '-' + Math.floor(Math.random() * 1e6);",
+                  "pm.collectionVariables.set('pfh_nofwd', 'harness-nofwd-' + runId);",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: nofwd custom provider created', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "if (code === 200) { pm.collectionVariables.set('pfh_nofwd_created', '1'); }",
+                  "// A 409 means the name belongs to another provider, which must not be deleted. Any other failure may",
+                  "// still have stored the provider, so the name stays for the cleanup rows.",
+                  "if (code === 409) { pm.collectionVariables.unset('pfh_nofwd'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_nofwd}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {}\n}"
+            }
+          }
+        },
+        {
+          "name": "605.4 setup: add the profile's OpenAI key to nofwd - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_nofwd_created')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: nofwd key added', function () {",
+                  "  pm.expect(code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "if (code === 200) { pm.collectionVariables.set('pfh_nofwd_ready', '1'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{pfh_nofwd}}/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{pfh_nofwd}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{pfh_nofwd}}-key\",\n  \"value\": \"env.OPENAI_API_KEY\",\n  \"models\": [\n    \"*\"\n  ],\n  \"weight\": 1\n}"
+            }
+          }
+        },
+        {
+          "name": "605.5 [EXPECT-401] fwd/gpt-4o-mini /openai/v1/chat/completions forwards the listed openai-project header - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication).",
+                  "// A project the key does not belong to is refused, so a refusal proves the header was forwarded. Confirm the status on one live run.",
+                  "pm.test('provider forward headers: /openai/v1/chat/completions - the listed openai-project header reaches OpenAI, which refuses the unknown project', function () {",
+                  "  pm.expect(code, 'want 401 (header forwarded, project refused); a 200 means it was not forwarded: ' + txt.slice(0, 600)).to.eql(401);",
+                  "  pm.expect(txt.toLowerCase(), 'the refusal should name the project: ' + txt.slice(0, 600)).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_fwd}}/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "605.6 [EXPECT-401] fwd/gpt-4o-mini /v1/chat/completions forwards the listed openai-project header - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication).",
+                  "// A project the key does not belong to is refused, so a refusal proves the header was forwarded. Confirm the status on one live run.",
+                  "pm.test('provider forward headers: /v1/chat/completions - the listed openai-project header reaches OpenAI, which refuses the unknown project', function () {",
+                  "  pm.expect(code, 'want 401 (header forwarded, project refused); a 200 means it was not forwarded: ' + txt.slice(0, 600)).to.eql(401);",
+                  "  pm.expect(txt.toLowerCase(), 'the refusal should name the project: ' + txt.slice(0, 600)).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_fwd}}/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "605.7 [EXPECT-401] fwd/gpt-4o-mini /v1/responses forwards the listed openai-project header - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication).",
+                  "// A project the key does not belong to is refused, so a refusal proves the header was forwarded. Confirm the status on one live run.",
+                  "pm.test('provider forward headers: /v1/responses - the listed openai-project header reaches OpenAI, which refuses the unknown project', function () {",
+                  "  pm.expect(code, 'want 401 (header forwarded, project refused); a 200 means it was not forwarded: ' + txt.slice(0, 600)).to.eql(401);",
+                  "  pm.expect(txt.toLowerCase(), 'the refusal should name the project: ' + txt.slice(0, 600)).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_fwd}}/gpt-4o-mini\",\n  \"input\": \"Reply with exactly: OK\",\n  \"max_output_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "605.7.1 [EXPECT-401] fwd/gpt-realtime /v1/realtime/client_secrets forwards the listed openai-project header on the mint - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication).",
+                  "// A project the key does not belong to is refused, so a refusal proves the header was forwarded. Confirm the status on one live run.",
+                  "pm.test('provider forward headers: /v1/realtime/client_secrets - the listed openai-project header reaches OpenAI, which refuses the unknown project', function () {",
+                  "  pm.expect(code, 'want 401 (header forwarded, project refused); a 200 or 201 means it was not forwarded: ' + txt.slice(0, 600)).to.eql(401);",
+                  "  pm.expect(txt.toLowerCase(), 'the refusal should name the project: ' + txt.slice(0, 600)).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_fwd}}/gpt-realtime\",\n  \"expires_after\": {\n    \"seconds\": 60\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/client_secrets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "client_secrets"
+              ]
+            }
+          }
+        },
+        {
+          "name": "605.7.2 [EXPECT-401] fwd/gpt-realtime /v1/realtime/calls forwards the listed openai-project header on the SDP exchange - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication).",
+                  "// A project the key does not belong to is refused, so a refusal proves the header was forwarded. Confirm the status on one live run.",
+                  "pm.test('provider forward headers: /v1/realtime/calls - the listed openai-project header reaches OpenAI, which refuses the unknown project', function () {",
+                  "  pm.expect(code, 'want 401 (header forwarded, project refused); a 200 or 201 means it was not forwarded: ' + txt.slice(0, 600)).to.eql(401);",
+                  "  pm.expect(txt.toLowerCase(), 'the refusal should name the project: ' + txt.slice(0, 600)).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=-\nt=0 0\na=group:BUNDLE 0\na=msid-semantic: WMS\nm=audio 9 UDP/TLS/RTP/SAVPF 0\nc=IN IP4 0.0.0.0\na=rtcp:9 IN IP4 0.0.0.0\na=ice-ufrag:AAAA\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\na=setup:actpass\na=mid:0\na=sendrecv\na=rtpmap:0 PCMU/8000\n"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/calls?model={{pfh_fwd}}/gpt-realtime",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "{{pfh_fwd}}/gpt-realtime"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "605.8 nofwd/gpt-4o-mini /v1/chat/completions without a list never forwards openai-project - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_nofwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: /v1/chat/completions control - the openai-project header is not forwarded, so the request succeeds', function () {",
+                  "  pm.expect(code, 'want 200; a 401 naming the project means a provider without the list forwarded it: ' + txt.slice(0, 600)).to.eql(200);",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'want a completion with a nonempty choices array: ' + txt.slice(0, 600)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_nofwd}}/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "605.9 [EXPECT-404] nofwd primary fails, fwd fallback forwards the listed openai-project header - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready') || !pm.collectionVariables.get('pfh_nofwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "var json = {}; try { json = pm.response ? (pm.response.json() || {}) : {}; } catch (e) { json = {}; }",
+                  "// When every fallback fails, the caller gets the primary's error, and the fallbacks' outcomes ride in",
+                  "// extra_fields.fallback_attempts. The primary has no list and names an unknown model, which OpenAI refuses with 404 model_not_found.",
+                  "pm.test('provider forward headers: fallback to the listing provider - the caller gets the primary error (404 model_not_found)', function () {",
+                  "  pm.expect(code, 'want the primary error, 404: ' + txt.slice(0, 600)).to.eql(404);",
+                  "  pm.expect(txt.toLowerCase(), 'the primary error should name the model: ' + txt.slice(0, 600)).to.include('model');",
+                  "});",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication).",
+                  "// A project the key does not belong to is refused, so the fallback's refusal proves the header was forwarded. Confirm the statuses on one live run.",
+                  "pm.test('provider forward headers: fallback to the listing provider - the listed openai-project header reaches OpenAI, which refuses the unknown project', function () {",
+                  "  var attempts = ((json.extra_fields || {}).fallback_attempts) || [];",
+                  "  var fwd = attempts.filter(function (a) { return a.provider === pm.collectionVariables.get('pfh_fwd'); });",
+                  "  pm.expect(fwd.length, 'one fallback attempt on the listing provider: ' + JSON.stringify(attempts)).to.eql(1);",
+                  "  pm.expect(fwd[0].status_code, 'want 401 (header forwarded, project refused); a missing attempt or another status means it was not forwarded: ' + JSON.stringify(fwd[0])).to.eql(401);",
+                  "  pm.expect(String(fwd[0].message || '').toLowerCase(), 'the refusal should name the project: ' + JSON.stringify(fwd[0])).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_nofwd}}/bifrost-harness-unknown-model\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"fallbacks\": [\n    \"{{pfh_fwd}}/gpt-4o-mini\"\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "605.10 fwd primary fails, nofwd fallback does not inherit the forwarded header - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_fwd_ready') || !pm.collectionVariables.get('pfh_nofwd_ready')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: fallback to a provider without a list - the openai-project header is not forwarded, so the request succeeds', function () {",
+                  "  pm.expect(code, 'want 200; a 401 naming the project means a provider without the list forwarded it: ' + txt.slice(0, 600)).to.eql(200);",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'want a completion with a nonempty choices array: ' + txt.slice(0, 600)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{pfh_fwd}}/bifrost-harness-unknown-model\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"fallbacks\": [\n    \"{{pfh_nofwd}}/gpt-4o-mini\"\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "605.11 cleanup: delete the fwd custom provider - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Nothing was created, so there is nothing to delete.",
+                  "if (!pm.collectionVariables.get('pfh_fwd')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: fwd custom provider delete accepted', function () {",
+                  "  pm.expect(code, 'failed, provider ' + pm.collectionVariables.get('pfh_fwd') + ' may remain: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{pfh_fwd}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{pfh_fwd}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "605.12 cleanup: delete the nofwd custom provider - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Nothing was created, so there is nothing to delete.",
+                  "if (!pm.collectionVariables.get('pfh_nofwd')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: nofwd custom provider delete accepted', function () {",
+                  "  pm.expect(code, 'failed, provider ' + pm.collectionVariables.get('pfh_nofwd') + ' may remain: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{pfh_nofwd}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{pfh_nofwd}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "605.13 [EXPECT-400] write refuses forward_headers entry sec-websocket-protocol - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A refused entry stores nothing; the run id keeps the name unique in case a regression stores it.",
+                  "pm.collectionVariables.set('pfh_refused_13', 'harness-pfh-refused-13-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: sec-websocket-protocol is refused at write with 400', function () {",
+                  "  pm.expect(code, 'expected 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the error names the refused entry').to.include('never forwarded');",
+                  "});",
+                  "// A regression that stored the provider must not leave it behind.",
+                  "if (code === 200) {",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  var headers = managementToken ? {Authorization: 'Bearer ' + managementToken} : {};",
+                  "  var cleanupName = pm.variables.get('pfh_refused_13');",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}/api/providers/{{pfh_refused_13}}'), method: 'DELETE', header: headers}, function (err, res) {",
+                  "    // Cleanup failures are reported and never fail the case.",
+                  "    if (err) { console.error('cleanup DELETE of provider ' + cleanupName + ' failed: ' + err); return; }",
+                  "    if (res.code < 200 || res.code >= 300) { console.error('cleanup DELETE of provider ' + cleanupName + ' returned ' + res.code + ': ' + String(res.text() || '').slice(0, 200)); }",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_refused_13}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"sec-websocket-protocol\"\n    ]\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "605.14 [EXPECT-400] write refuses forward_headers entry Sec-WebSocket-Key - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A refused entry stores nothing; the run id keeps the name unique in case a regression stores it.",
+                  "pm.collectionVariables.set('pfh_refused_14', 'harness-pfh-refused-14-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: Sec-WebSocket-Key is refused at write with 400', function () {",
+                  "  pm.expect(code, 'expected 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the error names the refused entry').to.include('never forwarded');",
+                  "});",
+                  "// A regression that stored the provider must not leave it behind.",
+                  "if (code === 200) {",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  var headers = managementToken ? {Authorization: 'Bearer ' + managementToken} : {};",
+                  "  var cleanupName = pm.variables.get('pfh_refused_14');",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}/api/providers/{{pfh_refused_14}}'), method: 'DELETE', header: headers}, function (err, res) {",
+                  "    // Cleanup failures are reported and never fail the case.",
+                  "    if (err) { console.error('cleanup DELETE of provider ' + cleanupName + ' failed: ' + err); return; }",
+                  "    if (res.code < 200 || res.code >= 300) { console.error('cleanup DELETE of provider ' + cleanupName + ' returned ' + res.code + ': ' + String(res.text() || '').slice(0, 200)); }",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_refused_14}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"Sec-WebSocket-Key\"\n    ]\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "605.15 [EXPECT-400] write refuses forward_headers entry origin - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A refused entry stores nothing; the run id keeps the name unique in case a regression stores it.",
+                  "pm.collectionVariables.set('pfh_refused_15', 'harness-pfh-refused-15-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: origin is refused at write with 400', function () {",
+                  "  pm.expect(code, 'expected 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the error names the refused entry').to.include('never forwarded');",
+                  "});",
+                  "// A regression that stored the provider must not leave it behind.",
+                  "if (code === 200) {",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  var headers = managementToken ? {Authorization: 'Bearer ' + managementToken} : {};",
+                  "  var cleanupName = pm.variables.get('pfh_refused_15');",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}/api/providers/{{pfh_refused_15}}'), method: 'DELETE', header: headers}, function (err, res) {",
+                  "    // Cleanup failures are reported and never fail the case.",
+                  "    if (err) { console.error('cleanup DELETE of provider ' + cleanupName + ' failed: ' + err); return; }",
+                  "    if (res.code < 200 || res.code >= 300) { console.error('cleanup DELETE of provider ' + cleanupName + ' returned ' + res.code + ': ' + String(res.text() || '').slice(0, 200)); }",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_refused_15}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"origin\"\n    ]\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "605.16 [EXPECT-400] write refuses forward_headers entry sec-websocket-* - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A refused entry stores nothing; the run id keeps the name unique in case a regression stores it.",
+                  "pm.collectionVariables.set('pfh_refused_16', 'harness-pfh-refused-16-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: sec-websocket-* is refused at write with 400', function () {",
+                  "  pm.expect(code, 'expected 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the error names the refused entry').to.include('never forwarded');",
+                  "});",
+                  "// A regression that stored the provider must not leave it behind.",
+                  "if (code === 200) {",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  var headers = managementToken ? {Authorization: 'Bearer ' + managementToken} : {};",
+                  "  var cleanupName = pm.variables.get('pfh_refused_16');",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}/api/providers/{{pfh_refused_16}}'), method: 'DELETE', header: headers}, function (err, res) {",
+                  "    // Cleanup failures are reported and never fail the case.",
+                  "    if (err) { console.error('cleanup DELETE of provider ' + cleanupName + ' failed: ' + err); return; }",
+                  "    if (res.code < 200 || res.code >= 300) { console.error('cleanup DELETE of provider ' + cleanupName + ' returned ' + res.code + ': ' + String(res.text() || '').slice(0, 200)); }",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_refused_16}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"sec-websocket-*\"\n    ]\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "605.17 [EXPECT-400] write refuses forward_headers entry a2a-notification-token - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A refused entry stores nothing; the run id keeps the name unique in case a regression stores it.",
+                  "pm.collectionVariables.set('pfh_refused_17', 'harness-pfh-refused-17-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: a2a-notification-token is refused at write with 400', function () {",
+                  "  pm.expect(code, 'expected 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the error names the refused entry').to.include('never forwarded');",
+                  "});",
+                  "// A regression that stored the provider must not leave it behind.",
+                  "if (code === 200) {",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  var headers = managementToken ? {Authorization: 'Bearer ' + managementToken} : {};",
+                  "  var cleanupName = pm.variables.get('pfh_refused_17');",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}/api/providers/{{pfh_refused_17}}'), method: 'DELETE', header: headers}, function (err, res) {",
+                  "    // Cleanup failures are reported and never fail the case.",
+                  "    if (err) { console.error('cleanup DELETE of provider ' + cleanupName + ' failed: ' + err); return; }",
+                  "    if (res.code < 200 || res.code >= 300) { console.error('cleanup DELETE of provider ' + cleanupName + ' returned ' + res.code + ': ' + String(res.text() || '').slice(0, 200)); }",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_refused_17}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"a2a-notification-token\"\n    ]\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "605.18 global header filter: read the stored client config - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('pfh_hf_client_config');",
+                  "pm.collectionVariables.unset('pfh_hf_set');",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: global header filter - the stored client config is read', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var cc = (pm.response.json() || {}).client_config;",
+                  "  pm.expect(cc, 'client_config: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  // The saved config goes back unchanged on 605.20 and 605.22, and PUT /api/config refuses log_retention_days below 1.",
+                  "  pm.expect(cc.log_retention_days, 'stored log_retention_days must be at least 1 to restore it: ' + txt.slice(0, 400)).to.be.at.least(1);",
+                  "  pm.collectionVariables.set('pfh_hf_client_config', JSON.stringify(cc));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "605.19 [EXPECT-401] openai/gpt-4o-mini /v1/chat/completions x-bf-eh-openai-project reaches OpenAI with no global header filter - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_hf_client_config')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication); a project the key does not belong to is refused.",
+                  "pm.test('provider forward headers: global header filter control - an x-bf-eh header no filter names reaches OpenAI, which refuses the unknown project', function () {",
+                  "  pm.expect(code, 'want 401 (header forwarded, project refused); a 200 means x-bf-eh forwarding is broken: ' + txt.slice(0, 600)).to.eql(401);",
+                  "  pm.expect(txt.toLowerCase(), 'the refusal should name the project: ' + txt.slice(0, 600)).to.include('project');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "605.20 global header filter: deny openai-proj* for x-bf-eh headers - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('pfh_hf_client_config');",
+                  "if (!saved) { pm.execution.skipRequest(); }",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.header_filter_config = { denylist: ['openai-proj*'] };",
+                  "pm.variables.set('pfh_hf_body', JSON.stringify({ client_config: cc }));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: global header filter - a wildcard denylist entry is stored and applied', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "if (code === 200) { pm.collectionVariables.set('pfh_hf_set', '1'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{pfh_hf_body}}"
+            }
+          }
+        },
+        {
+          "name": "605.21 openai/gpt-4o-mini /v1/chat/completions x-bf-eh-openai-project matched by a global denylist wildcard is not forwarded - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pfh_hf_set')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "// OpenAI scopes a request to the project in the OpenAI-Project header (platform.openai.com/docs/api-reference/authentication); a project the key does not belong to is refused.",
+                  "pm.test('provider forward headers: global header filter - the denylist wildcard drops the x-bf-eh header, so the request succeeds', function () {",
+                  "  pm.expect(code, 'want 200; a 401 naming the project means the global denylist did not drop the header: ' + txt.slice(0, 600)).to.eql(200);",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'want a completion with a nonempty choices array: ' + txt.slice(0, 600)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-openai-project",
+                "value": "proj_bifrost_harness_mismatch"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with exactly: OK\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "605.22 global header filter: restore the stored client config - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('pfh_hf_client_config');",
+                  "if (!saved) { pm.execution.skipRequest(); }",
+                  "// The saved text goes back verbatim: no parse and re-serialize, so field order and values are the stored ones.",
+                  "pm.variables.set('pfh_hf_body', '{\"client_config\":' + saved + '}');",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: global header filter - the stored client config is restored', function () {",
+                  "  pm.expect(code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.collectionVariables.unset('pfh_hf_set');",
+                  "pm.collectionVariables.unset('pfh_hf_client_config');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{pfh_hf_body}}"
+            }
+          }
+        },
+        {
+          "name": "605.23 [EXPECT-400] write refuses forward_headers entry x-amz-security-token - provider forward headers",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A refused entry stores nothing; the run id keeps the name unique in case a regression stores it.",
+                  "pm.collectionVariables.set('pfh_refused_23', 'harness-pfh-refused-23-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// pm.response is undefined when the request got no response; read it once, guarded.",
+                  "var code = pm.response ? pm.response.code : 0;",
+                  "var txt = pm.response ? String(pm.response.text() || '') : 'no response';",
+                  "pm.test('provider forward headers: x-amz-security-token is refused at write with 400', function () {",
+                  "  pm.expect(code, 'expected 400: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the error names the refused entry').to.include('never forwarded');",
+                  "});",
+                  "// A regression that stored the provider must not leave it behind.",
+                  "if (code === 200) {",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  var headers = managementToken ? {Authorization: 'Bearer ' + managementToken} : {};",
+                  "  var cleanupName = pm.variables.get('pfh_refused_23');",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}/api/providers/{{pfh_refused_23}}'), method: 'DELETE', header: headers}, function (err, res) {",
+                  "    // Cleanup failures are reported and never fail the case.",
+                  "    if (err) { console.error('cleanup DELETE of provider ' + cleanupName + ' failed: ' + err); return; }",
+                  "    if (res.code < 200 || res.code >= 300) { console.error('cleanup DELETE of provider ' + cleanupName + ' returned ' + res.code + ': ' + String(res.text() || '').slice(0, 200)); }",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/providers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{pfh_refused_23}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"openai\",\n    \"is_key_less\": false\n  },\n  \"network_config\": {\n    \"forward_headers\": [\n      \"x-amz-security-token\"\n    ]\n  }\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "606. Per-request x-amz headers are signed on Bedrock body-signed routes (bedrock amz signing)",
+      "description": "Bedrock Mantle and the Bedrock OpenAI-compatible routes sign a separate request built from the body. A per-request x-bf-eh-x-amz-* header rides on the wire, so it must be added to that request before SigV4 signing; AWS refuses an x-amz-* header it was not asked to sign. Each row sends x-bf-eh-x-amz-user-agent (a header the AWS SDKs send) and asserts 200 with a completion: red before the signer took request headers (403 signature mismatch), green after. 605.1 and 605.2 run in the bedrock_mantle partition (the bedrock_mantle provider), 605.3 in the bedrock partition (the bedrock provider serving an OpenAI model on its body-signed route).",
+      "item": [
+        {
+          "name": "606.1 bedrock_mantle/openai.gpt-5.6-luna /v1/chat/completions signs a per-request x-amz header (x-bf-eh) - bedrock_mantle - bedrock amz signing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-x-amz-user-agent",
+                "value": "bifrost-harness/amz-signing"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock_mantle/openai.gpt-5.6-luna\",\"max_completion_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// The body signer signs a separate request, so a per-request x-amz-* header must be added to it",
+                  "// before signing. Unsigned, AWS refuses the request (signature mismatch / 403).",
+                  "pm.test('per-request x-amz header is signed: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200 (a 403 naming the signature is the unsigned x-amz header): ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('per-request x-amz header is signed: a completion came back', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'no choices in the response: ' + txt.slice(0, 400)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "606.2 bedrock_mantle/openai.gpt-5.6-luna /v1/chat/completions stream signs a per-request x-amz header (x-bf-eh) - bedrock_mantle - bedrock amz signing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-x-amz-user-agent",
+                "value": "bifrost-harness/amz-signing"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock_mantle/openai.gpt-5.6-luna\",\"stream\":true,\"max_completion_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('stream: per-request x-amz header is signed: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200 (a 403 naming the signature is the unsigned x-amz header): ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('stream: chunks came back with no error event', function () {",
+                  "  pm.expect(txt.indexOf('\"error\"'), 'the stream carried an error: ' + txt.slice(0, 400)).to.eql(-1);",
+                  "});",
+                  "pm.test('stream: at least one completion chunk with choices', function () {",
+                  "  var chunks = txt.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); }).filter(function (d) { return d !== '' && d !== '[DONE]'; });",
+                  "  var withChoices = chunks.filter(function (d) { try { var c = JSON.parse(d); return Array.isArray(c.choices) && c.choices.length > 0; } catch (e) { return false; } });",
+                  "  pm.expect(withChoices.length, 'no non-terminal chunk carried choices: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "606.3 bedrock/openai.gpt-5.6-terra /v1/chat/completions signs a per-request x-amz header (x-bf-eh) - bedrock - bedrock amz signing",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-x-amz-user-agent",
+                "value": "bifrost-harness/amz-signing"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/openai.gpt-5.6-terra\",\"max_completion_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// The body signer signs a separate request, so a per-request x-amz-* header must be added to it",
+                  "// before signing. Unsigned, AWS refuses the request (signature mismatch / 403).",
+                  "pm.test('per-request x-amz header is signed: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200 (a 403 naming the signature is the unsigned x-amz header): ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('per-request x-amz header is signed: a completion came back', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'no choices in the response: ' + txt.slice(0, 400)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -476,6 +476,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
 		}
+		if err := lib.NormalizeProviderForwardHeaders(payload.NetworkConfig); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
 		if isAuthBypassed(ctx) && providerDialTargetChanged(nil, *payload.NetworkConfig) {
 			SendError(ctx, fasthttp.StatusForbidden, providerDialTargetForbiddenMsg)
 			return
@@ -770,6 +774,10 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	if err := validateProviderBaseURLShape(nc.BaseURL); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if err := lib.NormalizeProviderForwardHeaders(&nc); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
@@ -2072,6 +2080,14 @@ func providerInterceptionChanges(old, next configstore.ProviderConfig) []string 
 		return nextV.IsSet() && !nextV.Equals(oldV)
 	}
 	var changed []string
+	// A forwarded client header reaches the provider; adding a name sends caller data where it
+	// did not go before. Removing names only narrows and passes.
+	for _, name := range nextNC.ForwardHeaders {
+		if !slices.Contains(oldNC.ForwardHeaders, name) {
+			changed = append(changed, "network_config.forward_headers")
+			break
+		}
+	}
 	if nextNC.InsecureSkipVerify && !oldNC.InsecureSkipVerify {
 		changed = append(changed, "network_config.insecure_skip_verify")
 	}
@@ -2113,7 +2129,7 @@ func requireGenuineAuthForInterception(ctx *fasthttp.RequestCtx, old, next confi
 	if len(changed) == 0 {
 		return false
 	}
-	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Changing a provider's proxy, TLS trust or absolute request URL settings (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.", strings.Join(changed, ", ")))
+	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Changing a provider's proxy, TLS trust, absolute request URL or header forwarding settings (%s) requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.", strings.Join(changed, ", ")))
 	return true
 }
 
