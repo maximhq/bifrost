@@ -47,6 +47,41 @@ func setupPostgresDeadlockStore(t *testing.T) *RDBConfigStore {
 	return store
 }
 
+// TestPostgresDeleteOrphanedSessions verifies the dashboard-session cleanup
+// predicate against a real PostgreSQL database, not SQLite's compatibility
+// layer. Sessions are eligible only after both expiry and orphan retention.
+func TestPostgresDeleteOrphanedSessions(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	const (
+		orphanedToken        = "pg-orphaned-session"
+		recentlyExpiredToken = "pg-recently-expired-session"
+		activeToken          = "pg-active-session"
+	)
+	orphaned := &tables.SessionsTable{Token: orphanedToken, ExpiresAt: now.Add(-31 * 24 * time.Hour)}
+	recentlyExpired := &tables.SessionsTable{Token: recentlyExpiredToken, ExpiresAt: now.Add(-time.Minute)}
+	active := &tables.SessionsTable{Token: activeToken, ExpiresAt: now.Add(time.Minute)}
+	require.NoError(t, store.CreateSession(ctx, orphaned))
+	require.NoError(t, store.CreateSession(ctx, recentlyExpired))
+	require.NoError(t, store.CreateSession(ctx, active))
+
+	deleted, err := store.DeleteOrphanedSessions(ctx, 30*24*time.Hour)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, deleted)
+
+	gotOrphaned, err := store.GetSession(ctx, orphanedToken)
+	require.NoError(t, err)
+	require.Nil(t, gotOrphaned)
+	gotRecentlyExpired, err := store.GetSession(ctx, recentlyExpiredToken)
+	require.NoError(t, err)
+	require.NotNil(t, gotRecentlyExpired)
+	gotActive, err := store.GetSession(ctx, activeToken)
+	require.NoError(t, err)
+	require.NotNil(t, gotActive)
+}
+
 // TestPostgresProviderGraphConcurrentMutationsDoNotDeadlock verifies provider graph mutations avoid deadlocks.
 func TestPostgresProviderGraphConcurrentMutationsDoNotDeadlock(t *testing.T) {
 	store := setupPostgresDeadlockStore(t)
