@@ -2790,3 +2790,61 @@ func TestUpdateConfig_MarksAPISavedURLsPublicOnly(t *testing.T) {
 	assert.False(t, runtime.ModelParametersURLPublicOnly)
 	assert.False(t, runtime.MCPLibraryURLPublicOnly)
 }
+
+// TestUpdateConfig_TwoSavesRestoreAnAPISetURLMark: after an older binary's save
+// has reset the marks (the URL is kept, the mark is false), saving the same URL
+// again keeps the mark false, because an unchanged URL keeps the rule it has
+// (the dashboard resends every catalog URL on unrelated saves). Saving the
+// built-in default and then the URL again restores the mark.
+func TestUpdateConfig_TwoSavesRestoreAnAPISetURLMark(t *testing.T) {
+	prevDial := checkURLAccessibilityDialContext
+	checkURLAccessibilityDialContext = (&net.Dialer{}).DialContext
+	t.Cleanup(func() { checkURLAccessibilityDialContext = prevDial })
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	customURL := newDatasheetServer(t).URL
+
+	// What an older binary leaves behind: the API-set URLs with every mark false.
+	require.NoError(t, store.UpdateFrameworkConfig(bgCtx(), &configtables.TableFrameworkConfig{
+		PricingURL:         &customURL,
+		ModelParametersURL: &customURL,
+		MCPLibraryURL:      &customURL,
+	}))
+
+	save := func(t *testing.T, framework string) *configtables.TableFrameworkConfig {
+		t.Helper()
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":` + framework + `}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		persisted, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		require.NotNil(t, persisted)
+		return persisted
+	}
+	all := func(url string) string {
+		return `{"pricing_url":"` + url + `","model_parameters_url":"` + url + `","mcp_library_url":"` + url + `"}`
+	}
+
+	persisted := save(t, all(customURL))
+	assert.False(t, persisted.PricingURLPublicOnly, "one save of the unchanged URL keeps the mark it has")
+	assert.False(t, persisted.ModelParametersURLPublicOnly)
+	assert.False(t, persisted.MCPLibraryURLPublicOnly)
+
+	persisted = save(t, all(""))
+	assert.Equal(t, modelcatalog.DefaultPricingURL, *persisted.PricingURL)
+	assert.False(t, persisted.PricingURLPublicOnly)
+
+	persisted = save(t, all(customURL))
+	assert.Equal(t, customURL, *persisted.PricingURL)
+	assert.True(t, persisted.PricingURLPublicOnly)
+	assert.True(t, persisted.ModelParametersURLPublicOnly)
+	assert.True(t, persisted.MCPLibraryURLPublicOnly)
+	cfg.Mu.RLock()
+	runtime := cfg.FrameworkConfig.Pricing
+	cfg.Mu.RUnlock()
+	assert.True(t, runtime.PricingURLPublicOnly)
+	assert.True(t, runtime.ModelParametersURLPublicOnly)
+	assert.True(t, runtime.MCPLibraryURLPublicOnly)
+}

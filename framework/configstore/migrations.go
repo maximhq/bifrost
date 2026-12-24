@@ -18683,7 +18683,9 @@ var frameworkConfigURLPublicOnlyColumns = []string{"PricingURLPublicOnly", "Mode
 // it does not leave them alone: its UpdateFrameworkConfig deletes the row and
 // inserts a new one, so its first save resets all three marks to false while the
 // URLs stay. After a rollback and re-upgrade, an API-set catalog URL is fetched
-// under the config.json rule until it is saved through the API again.
+// under the config.json rule until it is saved through the API as a changed
+// value: save the built-in default, then the URL again (an unchanged URL keeps
+// the mark it has).
 func migrationAddFrameworkConfigURLPublicOnlyColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_framework_config_url_public_only_columns"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -18719,7 +18721,8 @@ func migrationAddFrameworkConfigURLPublicOnlyColumns(ctx context.Context, db *go
 // fetched as if config.json had set it, private addresses included. Keeping the columns does not
 // fully protect the marks across a rollback: an older binary's UpdateFrameworkConfig deletes the
 // row and inserts a new one without them, so its first save of the framework config resets every
-// mark to false. Re-saving an API-set URL after the re-upgrade marks it again.
+// mark to false. After the re-upgrade, saving the built-in default and then the URL again
+// marks it; saving the unchanged URL once keeps the mark it has.
 func rollbackFrameworkConfigURLPublicOnlyColumns(context.Context, *gorm.DB, schemas.Logger) error {
-	return fmt.Errorf("add_framework_config_url_public_only_columns is non-rollbackable: dropping the public-only marks would let every catalog URL saved through the API be fetched without the public-address rule; keep the columns, and after a rollback and re-upgrade re-save any catalog URL set through the API, since an older binary's save of the framework config resets the marks")
+	return fmt.Errorf("add_framework_config_url_public_only_columns is non-rollbackable: dropping the public-only marks would let every catalog URL saved through the API be fetched without the public-address rule; keep the columns, and after a rollback and re-upgrade save the built-in default and then each catalog URL set through the API again, since an older binary's save of the framework config resets the marks")
 }

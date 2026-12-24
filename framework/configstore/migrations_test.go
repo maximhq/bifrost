@@ -6568,7 +6568,8 @@ func (olderFrameworkConfig) TableName() string { return "framework_configs" }
 // TestFrameworkConfigURLPublicOnlyMarksResetByAnOlderWriter pins what a rollback does to the
 // marks: an older binary's UpdateFrameworkConfig deletes the row and inserts one without the mark
 // columns, so after it saves once, the new binary reads every mark back false while the URL stays.
-// That is why the docs say to re-save an API-set catalog URL after a rollback and re-upgrade.
+// That is why the docs say to save the default and then each API-set catalog URL again after a
+// rollback and re-upgrade (TestUpdateConfig_TwoSavesRestoreAnAPISetURLMark covers the saves).
 func TestFrameworkConfigURLPublicOnlyMarksResetByAnOlderWriter(t *testing.T) {
 	db := setupVKTestDBWithoutRotationColumns(t)
 	ctx := context.Background()
