@@ -1900,6 +1900,11 @@ func TestHybridGovernanceDiagnosticsForwardsToInner(t *testing.T) {
 	assert.Contains(t, failures[0].Err, "does not support governance diagnostics")
 	_, _, err := bare.GovernanceRootUsage(ctx, GovernanceLogRoot{}, nil, 10, GovernanceQueryLimits{})
 	assert.Error(t, err)
+	usages := bare.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{{Counter: counters[0]}}, GovernanceQueryLimits{})
+	require.Len(t, usages, 1)
+	assert.Contains(t, usages[0].Err, "does not support governance diagnostics")
+	_, err = bare.GovernanceLogViewsRefreshing(ctx)
+	assert.Error(t, err)
 }
 
 // TestHybrid_BatchUpdateKeepsDBRowContentFree covers a reconcile onto a row that

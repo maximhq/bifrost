@@ -530,7 +530,8 @@ func TestGovernanceCounterUsageSkipsWindowsBeforeTheInsertFloor(t *testing.T) {
 // TestGovernanceUsageRowsKeyWalkUsesKeyIndex pins the virtual key and user walks to their (key, timestamp)
 // indexes on PostgreSQL when the statistics point the other way: vk-a holds over a third of the table, but all of it
 // a month ago, and has five rows in the window, where vk-b's 20,000 recent rows are. Walked by idx_logs_timestamp
-// with a key filter, the read looks at every row of the window to find vk-a's five.
+// with a key filter, the read looks at every row of the window to find vk-a's five. The raw part of a key's scope
+// total has the same choice and is pinned the same way.
 func TestGovernanceUsageRowsKeyWalkUsesKeyIndex(t *testing.T) {
 	store, ok := governanceDiagnosticsStores(t)["postgres"]
 	if !ok {
@@ -601,6 +602,29 @@ func TestGovernanceUsageRowsKeyWalkUsesKeyIndex(t *testing.T) {
 		require.Contains(t, joined, "idx_relay_logs_timestamp", "plan:\n%s", joined)
 		require.Contains(t, joined, c.index, "plan:\n%s", joined)
 		require.NotContains(t, joined, "idx_logs_timestamp", "plan:\n%s", joined)
+
+		// The raw part of the key's scope total, over the same hour, and the count before it.
+		sqls := &governanceSQLLog{Interface: logger.Default.LogMode(logger.Silent)}
+		traced := &RDBLogStore{db: store.db.Session(&gorm.Session{Logger: sqls}), logger: testLogger{}}
+		record, notRead := traced.governanceScopeRawScan(ctx, GovernanceScopePart{Source: "logs", From: now.Add(-time.Hour)},
+			GovernanceLogScope{UserID: c.root.UserID, VirtualKeyID: c.root.VirtualKeyID}, limits)
+		require.Empty(t, notRead)
+		require.Equal(t, int64(5), record.RowCount)
+		read := 0
+		for _, statement := range sqls.sqls {
+			if !strings.Contains(statement, "FROM logs") {
+				continue
+			}
+			read++
+			plan = nil
+			require.NoError(t, store.governanceRead(ctx, limits, func(db *gorm.DB) error {
+				return db.Raw("EXPLAIN " + statement).Scan(&plan).Error
+			}))
+			joined := strings.Join(plan, "\n")
+			require.Contains(t, joined, c.index, "plan:\n%s", joined)
+			require.NotContains(t, joined, "idx_logs_timestamp", "plan:\n%s", joined)
+		}
+		require.Equal(t, 2, read, "the count and the read: %v", sqls.sqls)
 	}
 }
 

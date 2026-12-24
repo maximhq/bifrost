@@ -2018,7 +2018,7 @@ func (h *HybridLogStore) CountUsageRows(ctx context.Context, table string, since
 	return 0, ErrUsageCutUnsupported
 }
 
-// The governance diagnostics dump's log queries go to the inner store too: the counter columns they
+// The governance diagnostics dump's log queries go to the inner store too: the counter and scope columns they
 // read stay in the database when payloads move to object storage.
 
 // errHybridGovernanceDiagnosticsUnsupported is returned when the inner store cannot answer diagnostics queries.
@@ -2045,6 +2045,26 @@ func (h *HybridLogStore) GovernanceRootUsage(ctx context.Context, root Governanc
 func (h *HybridLogStore) GovernanceUsageRows(ctx context.Context, root GovernanceLogRoot, budgetIDs, rateLimitIDs []string, uncharged bool, since time.Time, limit int, limits GovernanceQueryLimits, emit func(GovernanceUsageRow) error) (bool, error) {
 	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
 		return inner.GovernanceUsageRows(ctx, root, budgetIDs, rateLimitIDs, uncharged, since, limit, limits, emit)
+	}
+	return false, errHybridGovernanceDiagnosticsUnsupported
+}
+
+// GovernanceScopeUsage forwards to the inner store.
+func (h *HybridLogStore) GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, limits GovernanceQueryLimits) []GovernanceScopeUsage {
+	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
+		return inner.GovernanceScopeUsage(ctx, counters, limits)
+	}
+	usages := make([]GovernanceScopeUsage, len(counters))
+	for i, counter := range counters {
+		usages[i] = GovernanceScopeUsage{CounterID: counter.Counter.ID, Since: counter.Counter.Since, Scope: counter.Scope, Err: errHybridGovernanceDiagnosticsUnsupported.Error()}
+	}
+	return usages
+}
+
+// GovernanceLogViewsRefreshing forwards to the inner store.
+func (h *HybridLogStore) GovernanceLogViewsRefreshing(ctx context.Context) (bool, error) {
+	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
+		return inner.GovernanceLogViewsRefreshing(ctx)
 	}
 	return false, errHybridGovernanceDiagnosticsUnsupported
 }
