@@ -1783,6 +1783,31 @@ Supported image variation models: **Titan Image Generator v1**, **Titan Image Ge
 
 **Note**: File purpose always `"batch"`, status always `"processed"`
 
+## S3 locations a virtual-key request may name
+
+Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may name only the S3 locations a key allows. This covers file upload, list, retrieve, delete and content, a batch job's input and output, batch results, and `s3://` images, documents and video sent to Converse, Nova embeddings, rerank and the InvokeAgent passthrough (typed or as a raw body).
+
+- A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets, inside the prefix when one is set.
+- A key that lists no buckets refuses every S3 location a virtual-key request names, with a 403 that names the bucket. Bifrost logs one warning per provider at startup naming such keys.
+- To keep accepting any bucket on a key that lists none, set `batch_s3_config.allow_any_bucket`. It has no effect on a key that lists buckets.
+- Upgrading: after the upgrade, a virtual-key request that names a bucket on a key with no list gets a 403 until the key lists the bucket or sets `allow_any_bucket`. Both are set through `config.json` or the API.
+- A batch job's input and output must both pass on the key that signs the job. Batch results and job counts are read from the output of the job the caller names, so that output must pass on the key that reads it.
+- A raw request body that names an S3 location but cannot be read (not JSON, or nested deeper than 128 levels) is refused with a 403, unless the key lists no buckets and sets `allow_any_bucket`.
+- Tool schemas and arguments, tool-result JSON, inline rerank documents and maps keyed by names the caller picks (`requestMetadata`, `promptVariables`, agent session attributes) are data, so an entry in them named like `s3Uri` is not checked.
+- Who is limited: on a key that lists buckets, file and batch operations are limited for every caller. S3 locations inside a request body (Converse, Nova embeddings, rerank, the InvokeAgent passthrough) are checked only for virtual-key requests; a request without a virtual key (direct keys, no governance) keeps the old behavior for them.
+- In a cluster, upgrade every node before relying on the refusal: a node on an older version accepts any bucket.
+
+```json
+{
+  "bedrock_key_config": {
+    "region": "us-east-1",
+    "batch_s3_config": {
+      "allow_any_bucket": true
+    }
+  }
+}
+```
+
 ---
 
 # 10. List Models
