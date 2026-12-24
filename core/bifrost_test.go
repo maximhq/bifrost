@@ -12542,3 +12542,127 @@ func BenchmarkBedrockCustomToolPreparation(b *testing.B) {
 		})
 	}
 }
+
+// TestNarrowCallerStorageKeys pins that a restricted caller's pool keeps only the keys that allow
+// every storage location the request names, before a key is picked, so the request does not
+// succeed or fail by the luck of the pick. A single key (a pin) is left for the provider to refuse,
+// an empty answer leaves the pool as it was for the provider to refuse with its 403, and an
+// unrestricted caller or a provider without the hook is never narrowed.
+func TestNarrowCallerStorageKeys(t *testing.T) {
+	restricted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	restricted.RestrictCallerStorageLocations()
+	open := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+
+	provider := &storageKeysProvider{keep: "b"}
+	if got := narrowCallerStorageKeys(restricted, provider, req, keys); len(got) != 1 || got[0].ID != "b" {
+		t.Errorf("got %v, want only the key that allows the request's locations", got)
+	}
+	for name, got := range map[string][]schemas.Key{
+		"unrestricted caller": narrowCallerStorageKeys(open, &storageKeysProvider{keep: "b"}, req, keys),
+		"no key allows":       narrowCallerStorageKeys(restricted, &storageKeysProvider{keep: "none"}, req, keys),
+		"other provider":      narrowCallerStorageKeys(restricted, struct{ schemas.Provider }{}, req, keys),
+	} {
+		if len(got) != 2 {
+			t.Errorf("%s: got %v, want every key", name, got)
+		}
+	}
+	pinned := &storageKeysProvider{keep: "none"}
+	if got := narrowCallerStorageKeys(restricted, pinned, req, keys[:1]); len(got) != 1 || pinned.calls != 0 {
+		t.Errorf("a single key must reach the provider unchanged without asking it, got %v after %d calls", got, pinned.calls)
+	}
+}
+
+// TestNarrowCallerStorageKeysScansNothing pins that the seam never reads the request: a restricted
+// caller's pool goes to the provider hook whatever the request holds, and the hook decides after
+// its own equal-settings check (providerUtils.MayNameStorageLocation).
+func TestNarrowCallerStorageKeysScansNothing(t *testing.T) {
+	restricted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	restricted.RestrictCallerStorageLocations()
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	plain := &storageKeysProvider{keep: "b"}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+		Input: []schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentStr: new("hello")}}},
+	}}
+	if got := narrowCallerStorageKeys(restricted, plain, req, keys); len(got) != 1 || plain.calls != 1 {
+		t.Errorf("the seam must leave the reading to the provider hook, got %v after %d calls", got, plain.calls)
+	}
+}
+
+// BenchmarkNarrowCallerStorageKeys measures what an unrestricted request pays: one context read.
+func BenchmarkNarrowCallerStorageKeys(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+	provider := &storageKeysProvider{keep: "b"}
+	b.ReportAllocs()
+	for b.Loop() {
+		narrowCallerStorageKeys(ctx, provider, req, keys)
+	}
+}
+
+// BenchmarkNarrowCallerStorageKeysPlainChat measures the seam for a restricted chat request with a
+// 512 KiB inline image: it reads nothing, so it costs a ctx read and an interface check.
+func BenchmarkNarrowCallerStorageKeysPlainChat(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.RestrictCallerStorageLocations()
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+		Input: []schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Text: new("describe this")},
+			{ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64," + strings.Repeat("QUJD", 128<<10)}},
+		}}}},
+	}}
+	provider := &storageKeysProvider{keep: "b"}
+	b.ReportAllocs()
+	for b.Loop() {
+		narrowCallerStorageKeys(ctx, provider, req, keys)
+	}
+}
+
+// BenchmarkNarrowCallerStorageKeysPlainResponses measures the seam for a restricted Responses
+// request with a 512 KiB inline image: it reads nothing.
+func BenchmarkNarrowCallerStorageKeysPlainResponses(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.RestrictCallerStorageLocations()
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: plainResponsesRequest("data:image/png;base64," + strings.Repeat("QUJD", 128<<10))}
+	provider := &storageKeysProvider{keep: "b"}
+	b.ReportAllocs()
+	for b.Loop() {
+		narrowCallerStorageKeys(ctx, provider, req, keys)
+	}
+}
+
+// plainResponsesRequest builds a Responses request whose user message holds a text block and an
+// input image with the given URL, and whose parameters set only instructions.
+func plainResponsesRequest(imageURL string) *schemas.BifrostResponsesRequest {
+	user := schemas.ResponsesInputMessageRoleUser
+	return &schemas.BifrostResponsesRequest{
+		Input: []schemas.ResponsesMessage{{Role: &user, Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: new("describe this")},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: new(imageURL)}},
+		}}}},
+		Params: &schemas.ResponsesParameters{Instructions: new("be brief")},
+	}
+}
+
+// storageKeysProvider is a provider that keeps the keys allowing a request's storage locations.
+type storageKeysProvider struct {
+	schemas.Provider
+	keep  string
+	calls int
+}
+
+// CallerStorageKeys keeps the key named keep and counts how often it was asked.
+func (p *storageKeysProvider) CallerStorageKeys(_ *schemas.BifrostContext, _ *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	p.calls++
+	var kept []schemas.Key
+	for _, key := range keys {
+		if key.ID == p.keep {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
