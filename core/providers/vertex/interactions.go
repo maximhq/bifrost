@@ -293,6 +293,12 @@ func (provider *VertexProvider) interactionsTarget(ctx *schemas.BifrostContext, 
 		Logger:                     provider.logger,
 		PollAPIVersion:             vertexInteractionsAPIVersion,
 	}
+	// Vertex reads every gs:// URI in a create with the key's credentials. The check is set only
+	// for a key that lists buckets, so a key without a list pays nothing.
+	if keyListsGCSBuckets(key) {
+		listed := key
+		target.CheckBody = func(body []byte) *schemas.BifrostError { return sentBodyGCSRefusal(ctx, listed, body) }
+	}
 	// A key with only an API key would fall through to the host's default credentials below.
 	if key.Value.GetValue() != "" && vertexCredentialIdentity(key) == "" {
 		return nil, providerUtils.NewConfigurationError("the interactions API on Vertex does not accept an API key; configure the key with OAuth credentials")

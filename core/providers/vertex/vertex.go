@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -570,6 +571,13 @@ func (provider *VertexProvider) resolveURLSource(ctx *schemas.BifrostContext, ke
 	case urlSourceFetchGCS:
 		encoded, err = provider.fetchGCSObjectEncoded(ctx, key, rawURL)
 	default:
+		// A gs:// reference that is forwarded is still read with this key's credentials, by
+		// Vertex instead of by Bifrost, so it follows the key's bucket list like the one Bifrost
+		// reads itself. Any other scheme, and a gs:// URI that does not parse, is not a location
+		// the list speaks for and is left to the provider.
+		if _, refusal := keysAllowingGCSURI([]schemas.Key{key}, rawURL); refusal != nil {
+			return "", "", false, &gcsLocationRefusedError{refusal: refusal}
+		}
 		forward = true
 	}
 	return mediaType, encoded, forward, err
@@ -586,6 +594,10 @@ func (provider *VertexProvider) fetchGCSObjectEncoded(ctx *schemas.BifrostContex
 	}
 	if bucket == "" || objectKey == "" {
 		return "", fmt.Errorf("invalid GCS URI %q: expected gs://bucket/object", providerUtils.RedactURLForError(rawURL))
+	}
+	// The object is read with the key's own credentials, so it follows the key's bucket list.
+	if _, refusal := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey); refusal != nil {
+		return "", &gcsLocationRefusedError{refusal: refusal}
 	}
 	authHeader, err := provider.gcsGetAuthHeader(key)
 	if err != nil {
@@ -610,12 +622,16 @@ func (provider *VertexProvider) fetchGCSObjectEncoded(ctx *schemas.BifrostContex
 // to Gemini and fetched for Claude, and object-store URIs other than gs:// are resolvable
 // by neither side.
 func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) error {
-	if request == nil || request.Input == nil {
+	if request == nil {
 		return nil
 	}
 	// When the caller is bypassing the converter via a pre-built raw body,
-	// the request struct isn't what gets sent — skip the fetch.
+	// the request struct isn't what gets sent: skip the fetch, but hold the
+	// body's gs:// references to the key's bucket list.
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody())
+	}
+	if request.Input == nil {
 		return nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
@@ -675,10 +691,13 @@ func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostConte
 // rather than the chat ContentBlock.File, so this walks the responses-shape input.
 // Same per-scheme, per-family rules -- see classifyURLSource.
 func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) error {
-	if request == nil || request.Input == nil {
+	if request == nil {
 		return nil
 	}
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody())
+	}
+	if request.Input == nil {
 		return nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
@@ -738,6 +757,9 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 // It supports both text and image content in messages.
 // Returns a BifrostResponse containing the completion results or an error if the request fails.
 func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	if refusal := largePayloadGCSRefusal(ctx, key); refusal != nil {
+		return nil, refusal
+	}
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
 		return provider.openAIChatCompletion(ctx, key, request, endpoint)
 	}
@@ -748,7 +770,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineRemoteURLSources(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline remote URL sources for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline remote URL sources for vertex", err)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		jsonBody, bifrostErr = anthropic.BuildAnthropicChatRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
@@ -823,6 +845,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		if gt != nil {
 			gt.EndSpan(gh, schemas.SpanStatusOk, "")
 		}
+	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -1063,6 +1088,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 // It supports both OpenAI-style streaming (for non-Claude models) and Anthropic-style streaming (for Claude models).
 // Returns a channel of BifrostStreamChunk objects for streaming results or an error if the request fails.
 func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if refusal := largePayloadGCSRefusal(ctx, key); refusal != nil {
+		return nil, refusal
+	}
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
 		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request, endpoint)
 	}
@@ -1082,7 +1110,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineRemoteURLSources(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline remote URL sources for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline remote URL sources for vertex", err)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		// Use Anthropic-style streaming for Claude models.
@@ -1208,6 +1236,9 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		)
 		if bifrostErr != nil {
 			return nil, bifrostErr
+		}
+		if refusal := sentBodyGCSRefusal(ctx, key, jsonData); refusal != nil {
+			return nil, refusal
 		}
 
 		// Auth query is used to pass the API key in the query string
@@ -1340,6 +1371,9 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 
 // Responses performs a responses request to the Vertex API.
 func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if refusal := largePayloadGCSRefusal(ctx, key); refusal != nil {
+		return nil, refusal
+	}
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
 		response, err := provider.openAIChatCompletion(ctx, key, request.ToChatRequest(), endpoint)
 		if err != nil {
@@ -1352,7 +1386,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
 	if useVertexInteractions(ctx, request) {
 		return provider.interactionsResponses(ctx, key, request)
@@ -1370,6 +1404,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
+		}
+		if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+			return nil, refusal
 		}
 		projectID := resolveVertexProjectID(ctx, key)
 		if projectID == "" {
@@ -1513,6 +1550,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		jsonBody = stripVertexGeminiUnsupportedFieldsRaw(jsonBody)
 		if gt != nil {
 			gt.EndSpan(gh, schemas.SpanStatusOk, "")
+		}
+		if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+			return nil, refusal
 		}
 
 		projectID := resolveVertexProjectID(ctx, key)
@@ -1659,6 +1699,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 
 // ResponsesStream performs a streaming responses request to the Vertex API.
 func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if refusal := largePayloadGCSRefusal(ctx, key); refusal != nil {
+		return nil, refusal
+	}
 	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest(), endpoint)
@@ -1668,7 +1711,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
 	if useVertexInteractions(ctx, request) {
 		return provider.interactionsResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
@@ -1697,6 +1740,9 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
+		}
+		if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+			return nil, refusal
 		}
 
 		url := getVertexModelAwarePublisherModelURL(region, "v1", projectID, "anthropic", request.Model, ":streamRawPredict", resolveVertexForceSingleRegion(ctx, key), provider.logger)
@@ -1796,6 +1842,9 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			jsonData = gemini.NormalizeRawGenerateContentRequestForCompatibility(ctx, jsonData, provider.GetProviderKey(), request.Model)
 		}
 		jsonData = stripVertexGeminiUnsupportedFieldsRaw(jsonData)
+		if refusal := sentBodyGCSRefusal(ctx, key, jsonData); refusal != nil {
+			return nil, refusal
+		}
 
 		// Auth query is used to pass the API key in the query string
 		authQuery := ""
@@ -1920,6 +1969,10 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 	}
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	// A gs:// media input on a Gemini embedding is sent as fileData.fileUri.
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	authQuery := ""
@@ -2107,6 +2160,9 @@ func (provider *VertexProvider) Speech(ctx *schemas.BifrostContext, key schemas.
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
 
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -2192,6 +2248,9 @@ func (provider *VertexProvider) geminiSpeech(ctx *schemas.BifrostContext, key sc
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -2301,6 +2360,9 @@ func (provider *VertexProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	completeURL := fmt.Sprintf("https://discoveryengine.googleapis.com/v1/%s:rank", options.RankingConfig)
@@ -2443,6 +2505,9 @@ func (provider *VertexProvider) SpeechStream(ctx *schemas.BifrostContext, postHo
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
 
 	projectID := resolveVertexProjectID(ctx, key)
 	if projectID == "" {
@@ -2551,6 +2616,9 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -2772,6 +2840,9 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
 
 	projectID := resolveVertexProjectID(ctx, key)
 	if projectID == "" {
@@ -2952,6 +3023,11 @@ func (provider *VertexProvider) VideoGeneration(ctx *schemas.BifrostContext, key
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	// The inputs (image.gcsUri, video.uri) are read and storageUri is written with the key's
+	// credentials, so all of them follow its bucket list.
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonData); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -4137,6 +4213,222 @@ func parseGCSURI(uri string) (bucket, objectKey string, err error) {
 	return rest[:idx], rest[idx+1:], nil
 }
 
+// keyAllowsGCSObject reports whether key may be used for objectKey in bucket. A key that
+// lists buckets in batch_gcs_config is limited to them: the bucket must be listed, and when
+// the entry carries a prefix the object key must sit inside it. A key that lists no buckets
+// is not limited, which keeps deployments that name the bucket per request working.
+//
+// The Cloud Storage request carries the key's own Google credentials, so the list is what
+// ties a file or batch operation to the buckets the key was set up for.
+// O(buckets x len(objectKey)) time, no allocation.
+func keyAllowsGCSObject(key schemas.Key, bucket, objectKey string) bool {
+	if !keyListsGCSBuckets(key) {
+		return true
+	}
+	for _, allowed := range key.VertexKeyConfig.BatchGCSConfig.Buckets {
+		if allowed.BucketName != bucket {
+			continue
+		}
+		prefix := strings.TrimPrefix(allowed.Prefix, "/")
+		if prefix == "" {
+			return true
+		}
+		// A prefix names a folder, so "jobs" and "jobs/" both mean keys under "jobs/".
+		if strings.HasSuffix(prefix, "/") {
+			if !strings.HasPrefix(objectKey, prefix) {
+				continue
+			}
+		} else if len(objectKey) <= len(prefix) || objectKey[len(prefix)] != '/' || !strings.HasPrefix(objectKey, prefix) {
+			continue
+		}
+		// Object names are literal, but a ".." segment can be collapsed on the way to Cloud Storage.
+		if objectKey == ".." || strings.HasPrefix(objectKey, "../") || strings.HasSuffix(objectKey, "/..") || strings.Contains(objectKey, "/../") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// keysAllowingGCSObject returns the keys that may be used for objectKey in bucket, in their
+// original order. When no key may be used the operation is refused with a 403.
+// O(keys x buckets); with no key listing buckets it returns keys as they are, with no allocation.
+func keysAllowingGCSObject(keys []schemas.Key, bucket, objectKey string) ([]schemas.Key, *schemas.BifrostError) {
+	// A key with no bucket list allows every object, so with none listed the keys are
+	// returned as they are: the filter costs nothing while the feature is off.
+	if len(keys) > 0 && !slices.ContainsFunc(keys, keyListsGCSBuckets) {
+		return keys, nil
+	}
+	allowed := make([]schemas.Key, 0, len(keys))
+	for _, key := range keys {
+		if keyAllowsGCSObject(key, bucket, objectKey) {
+			allowed = append(allowed, key)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     new(http.StatusForbidden),
+			Error: &schemas.ErrorField{
+				Message: fmt.Sprintf("gcs location %q is not in the bucket list (batch_gcs_config) of any key available for this request", "gs://"+bucket+"/"+objectKey),
+			},
+		}
+	}
+	return allowed, nil
+}
+
+// keysAllowingGCSURI is keysAllowingGCSObject for a gs:// URI. A URI that does not parse is
+// left to the operation, which reports it as malformed.
+func keysAllowingGCSURI(keys []schemas.Key, uri string) ([]schemas.Key, *schemas.BifrostError) {
+	bucket, objectKey, parseErr := parseGCSURI(uri)
+	if parseErr != nil {
+		return keys, nil
+	}
+	return keysAllowingGCSObject(keys, bucket, objectKey)
+}
+
+// keyListsGCSBuckets reports whether key is limited to a list of buckets.
+func keyListsGCSBuckets(key schemas.Key) bool {
+	return key.VertexKeyConfig != nil && key.VertexKeyConfig.BatchGCSConfig != nil && len(key.VertexKeyConfig.BatchGCSConfig.Buckets) > 0
+}
+
+// keysAllowingGCSFolderURI is keysAllowingGCSURI for a location that names a folder, such as
+// a Veo or Imagen output folder. "uploads" and "uploads/" name the same folder, so it is
+// checked with its trailing slash: a key limited to "uploads/" accepts both spellings and
+// still refuses "uploads-archive". The bucket root stays the empty key.
+func keysAllowingGCSFolderURI(keys []schemas.Key, uri string) ([]schemas.Key, *schemas.BifrostError) {
+	bucket, folderKey, parseErr := parseGCSURI(uri)
+	if parseErr != nil {
+		return keys, nil
+	}
+	if folderKey != "" && !strings.HasSuffix(folderKey, "/") {
+		folderKey += "/"
+	}
+	return keysAllowingGCSObject(keys, bucket, folderKey)
+}
+
+// gcsLocationRefusedError carries a bucket list refusal through the error-returning URL
+// inlining helpers, so the caller still answers with the 403.
+type gcsLocationRefusedError struct {
+	refusal *schemas.BifrostError
+}
+
+// Error returns the refusal's message.
+func (e *gcsLocationRefusedError) Error() string {
+	return e.refusal.Error.Message
+}
+
+// inlineURLSourcesError turns a URL inlining failure into the operation's error. A bucket
+// list refusal keeps its 403; anything else is reported as an operation error.
+func inlineURLSourcesError(message string, err error) *schemas.BifrostError {
+	var refused *gcsLocationRefusedError
+	if errors.As(err, &refused) {
+		return refused.refusal
+	}
+	return providerUtils.NewBifrostOperationError(message, err)
+}
+
+// vertexGCSFolderFields are the fields, compared without case or underscores, whose gs:// value
+// names a folder Vertex writes into rather than an object it reads: a Veo or Imagen output
+// (storageUri, outputGcsUri) and a batch output (outputUriPrefix, gcsOutputDirectory). A folder
+// is checked the way a batch output is, so "uploads" and "uploads/" both sit inside a prefix
+// of "uploads/".
+var vertexGCSFolderFields = map[string]struct{}{
+	"storageuri":         {},
+	"outputgcsuri":       {},
+	"outputuriprefix":    {},
+	"gcsoutputdirectory": {},
+}
+
+// vertexGCSURIValue returns value as a gs:// URI when it is one. The scheme is matched in any
+// case and returned lower-cased, so "GS://bucket/x" is checked as the location it names.
+func vertexGCSURIValue(value string) (string, bool) {
+	const scheme = "gs://"
+	if len(value) < len(scheme) || !strings.EqualFold(value[:len(scheme)], scheme) {
+		return "", false
+	}
+	if value[:len(scheme)] == scheme {
+		return value, true
+	}
+	return scheme + value[len(scheme):], true
+}
+
+// refuseRawBodyGCSReferences holds a request body to the key's bucket list. Vertex reads or
+// writes every gs:// URI in the body with this key's credentials, so every string value that
+// is a gs:// URI is checked, at any depth and whatever field carries it: a fileUri, a gcsUri,
+// a Veo or Imagen output folder, or a field only extra_params name. A folder field (see
+// vertexGCSFolderFields) is checked as a folder, anything else as an object. A value that is
+// not a gs:// URI is left to the provider. A body that can spell "gs:" but is not one JSON value,
+// or nests deeper than the shared walker reads, cannot be checked and is refused. A key that
+// lists no buckets, and a body that cannot spell "gs:", are not read at all. O(body) time and
+// bounded depth (providerUtils.CheckJSONStrings) when the key lists buckets.
+func refuseRawBodyGCSReferences(key schemas.Key, body []byte) error {
+	if !keyListsGCSBuckets(key) || !mayNameGCSLocation(body) {
+		return nil
+	}
+	refusal := providerUtils.CheckJSONStrings(body, func(field, value string) *schemas.BifrostError {
+		uri, ok := vertexGCSURIValue(value)
+		if !ok {
+			return nil
+		}
+		var refusal *schemas.BifrostError
+		if _, folder := vertexGCSFolderFields[strings.ToLower(strings.ReplaceAll(field, "_", ""))]; folder {
+			_, refusal = keysAllowingGCSFolderURI([]schemas.Key{key}, uri)
+		} else {
+			_, refusal = keysAllowingGCSURI([]schemas.Key{key}, uri)
+		}
+		return refusal
+	})
+	if refusal != nil {
+		return &gcsLocationRefusedError{refusal: refusal}
+	}
+	return nil
+}
+
+// mayNameGCSLocation reports whether body could spell a gs:// URI: it holds "gs:" in any ASCII
+// case, or a \u escape that could spell one of those bytes. O(n), no allocation.
+func mayNameGCSLocation(body []byte) bool {
+	if bytes.Contains(body, []byte(`\u`)) {
+		return true
+	}
+	for i := 2; i < len(body); i++ {
+		at := bytes.IndexByte(body[i:], ':')
+		if at < 0 {
+			return false
+		}
+		i += at
+		if body[i-1]|0x20 == 's' && body[i-2]|0x20 == 'g' {
+			return true
+		}
+	}
+	return false
+}
+
+// largePayloadGCSRefusal refuses large-payload mode on a key that lists buckets, since the body
+// is streamed to Vertex unread. Send methods call it before they branch on endpoint or model
+// family, so a path that delegates the send is covered too.
+func largePayloadGCSRefusal(ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+	if keyListsGCSBuckets(key) && providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return providerUtils.StorageLocationUncheckableError("large payload mode streams the body unread, and this key lists Cloud Storage buckets")
+	}
+	return nil
+}
+
+// sentBodyGCSRefusal holds the body Bifrost is about to send to the key's bucket list. It runs
+// after extra_params are merged and the body is normalized, so a gs:// URI that only the merge
+// adds is checked too. In large-payload mode the caller's body is streamed to Vertex from a
+// reader Bifrost never reads, so a key that lists buckets refuses it. A key that lists no
+// buckets is not limited, and its body is not read.
+func sentBodyGCSRefusal(ctx *schemas.BifrostContext, key schemas.Key, body []byte) *schemas.BifrostError {
+	if refusal := largePayloadGCSRefusal(ctx, key); refusal != nil {
+		return refusal
+	}
+	if err := refuseRawBodyGCSReferences(key, body); err != nil {
+		return inlineURLSourcesError("failed to check the Cloud Storage references in the vertex request body", err)
+	}
+	return nil
+}
+
 func gcsParseTime(s string) int64 {
 	if s == "" {
 		return 0
@@ -4222,6 +4514,10 @@ func (provider *VertexProvider) FileUpload(ctx *schemas.BifrostContext, key sche
 
 	objectKey := gcsObjectKey(prefix, filename)
 	gcsURI := "gs://" + bucket + "/" + objectKey
+
+	if _, bucketErr := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey); bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	contentType := "application/octet-stream"
 	if request.ContentType != nil && *request.ContentType != "" {
@@ -4432,6 +4728,10 @@ func (provider *VertexProvider) FileList(ctx *schemas.BifrostContext, keys []sch
 	if bucket == "" {
 		return nil, providerUtils.NewBifrostOperationError("gcs_bucket is required for Vertex FileList (provide in storage_config.gcs)", nil)
 	}
+	keys, bucketErr := keysAllowingGCSObject(keys, bucket, prefix)
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	// Serial pagination across keys: exhaust one key's pages before moving to the next.
 	helper, err := providerUtils.NewSerialListHelper(keys, request.After, provider.logger, true)
@@ -4525,6 +4825,10 @@ func (provider *VertexProvider) FileRetrieve(ctx *schemas.BifrostContext, keys [
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileRetrieve", nil)
 	}
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
@@ -4612,6 +4916,10 @@ func (provider *VertexProvider) FileDelete(ctx *schemas.BifrostContext, keys []s
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileDelete", nil)
 	}
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
@@ -4677,6 +4985,10 @@ func (provider *VertexProvider) fileDeleteByKey(ctx *schemas.BifrostContext, key
 func (provider *VertexProvider) FileContent(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostFileContentRequest) (*schemas.BifrostFileContentResponse, *schemas.BifrostError) {
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileContent", nil)
+	}
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	if bucketErr != nil {
+		return nil, bucketErr
 	}
 
 	var lastErr *schemas.BifrostError
@@ -4795,7 +5107,7 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		jsonBody, bifrostErr = anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
@@ -4832,6 +5144,9 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		if jsonBody != nil {
 			jsonBody = stripVertexCountTokensUnsupportedFields(jsonBody)
 		}
+	}
+	if refusal := sentBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)

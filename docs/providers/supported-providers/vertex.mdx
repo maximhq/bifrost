@@ -34,11 +34,11 @@ Vertex AI is Google's unified ML platform providing access to Google's Gemini mo
 | Transcriptions (STT) | ❌            | ❌        | -                                         |
 | Realtime (Gemini Live) | -           | ✅        | `/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent` (WebSocket) |
 | Decisions            | ✅            | -         | `/decisions` (Gemini Decision models, see [Decisions](#decisions)) |
-| Files                | ❌            | ❌        | -                                         |
-| Batch                | ❌            | ❌        | -                                         |
+| Files                | ✅            | -         | Cloud Storage JSON API (`storage.googleapis.com`), see [Cloud Storage bucket list](#cloud-storage-bucket-list) |
+| Batch                | ✅            | -         | `/batchPredictionJobs` (create, list, retrieve, cancel, delete, results) |
 
 <Note>
-**Unsupported Operations** (❌): Text Completions, Transcriptions, Files, and Batch are not supported by Vertex AI. These return `UnsupportedOperationError`.
+**Unsupported Operations** (❌): Image Variation, Text Completions and Transcriptions are not supported by Vertex AI. These return `UnsupportedOperationError`.
 
 **Vertex-specific**: Endpoints vary by model type. Responses API available for both Gemini and Anthropic models. Speech is served by Cloud Text-to-Speech rather than Vertex AI, see [Speech](#speech).
 
@@ -982,6 +982,33 @@ The key configuration for Vertex requires Google Cloud credentials:
   - Examples: `us-central1`, `us-west1`, `eu-west1`, `global`
 - `auth_credentials` - Service account JSON credentials (optional if using default credentials)
 - `aws_workload_identity` - AWS → GCP Workload Identity Federation block; takes precedence over `auth_credentials` (see [section 4](#4-aws-workload-identity-federation-eks))
+- `batch_gcs_config` - the Cloud Storage buckets this key serves (see [Cloud Storage bucket list](#cloud-storage-bucket-list))
+
+### Cloud Storage bucket list
+
+Bifrost reads and writes Cloud Storage with the key's own Google credentials, and Vertex reads every `gs://` URI in a request with them too. `batch_gcs_config.buckets` limits a key to the buckets it lists, and to objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `jobs` and `jobs/` both mean objects under `jobs/`, and `jobs-archive/` is outside it.
+
+```json
+{
+  "vertex_key_config": {
+    "project_id": "my-gcp-project",
+    "region": "us-central1",
+    "batch_gcs_config": {
+      "buckets": [
+        { "bucket_name": "my-vertex-files", "prefix": "uploads/" }
+      ]
+    }
+  }
+}
+```
+
+- File upload, list, retrieve, delete and content on a location outside the list are refused with a `403` before Bifrost calls Cloud Storage. When several keys could serve a file request, only the keys whose list covers the location are tried.
+- A `gs://` file or image in a chat, Responses or count tokens request follows the list whether Bifrost reads it (Claude models) or forwards it for Vertex to read (Gemini models).
+- Every value that starts with `gs://` (in any case) in a body Bifrost sends to Vertex is checked, at any depth and in any field, including fields added through `extra_params` and a raw request body: Gemini chat and Responses, Interactions, embeddings, speech, rerank, cached contents, Veo and Imagen. An output folder (`storageUri`, `outputGcsUri`) is checked as a folder, so `gs://bucket/uploads` is inside a prefix of `uploads/`.
+- A body Bifrost cannot read (not JSON, or nested deeper than 128 levels) that could spell `gs:` is refused with a `403` on a key that lists buckets. Large payload mode streams the body to Vertex without reading it, so a key that lists buckets refuses it with a `403`.
+- The list covers `gs://` locations only. BigQuery tables (`bq://`) and `https://` URLs are not checked against it.
+- Not checked: the raw `/vertex` passthrough route.
+- A key that lists no buckets accepts whichever bucket the request names, as before.
 
 ### Authentication Methods
 
