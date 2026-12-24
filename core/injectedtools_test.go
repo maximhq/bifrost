@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -48,7 +50,7 @@ func webSearchConfig() *schemas.ProviderConfig {
 	}}
 }
 
-func testInjectedSet(t *testing.T) *injectedToolSet {
+func testInjectedSet(t testing.TB) *injectedToolSet {
 	t.Helper()
 	src := fakeInjectedToolSource{tools: map[string]schemas.ChatTool{"tavily-search": tavilySearchTool()}, maxDepth: 4}
 	set := resolveInjectedTools(context.Background(), src, webSearchConfig(), schemas.ChatCompletionRequest, nil)
@@ -540,7 +542,7 @@ func TestRunInjectedChatLoop_ExecutesInjectedCallsAndReturnsFinalAnswer(t *testi
 	}
 	original := &schemas.BifrostChatRequest{Model: "m", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("weather?")}}}}
 
-	resp, err := runInjectedChatLoop(original, set, turns.dispatch, exec)
+	resp, err := runInjectedChatLoop(context.Background(), original, set, turns.dispatch, exec)
 
 	require.Nil(t, err)
 	assert.Equal(t, []string{"c1"}, executed)
@@ -566,7 +568,7 @@ func TestRunInjectedChatLoop_MixedTurnDropsClientCallAndReasks(t *testing.T) {
 		chatTurnResponse("", "tool_calls", 10, chatToolCall("c1", "get_weather"), chatToolCall("c2", "web_search")),
 		chatTurnResponse("", "tool_calls", 10, chatToolCall("c3", "get_weather")),
 	}}
-	resp, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
+	resp, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
 
 	require.Nil(t, err)
 	second := turns.sent[1]
@@ -587,7 +589,7 @@ func TestRunInjectedChatLoop_StopsAtMaxDepth(t *testing.T) {
 		chatTurnResponse("", "tool_calls", 1, chatToolCall("c1", "web_search")),
 		chatTurnResponse("Still searching.", "tool_calls", 1, chatToolCall("c2", "web_search")),
 	}}
-	resp, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
+	resp, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
 
 	require.Nil(t, err)
 	assert.Len(t, turns.sent, 2)
@@ -605,7 +607,7 @@ func TestRunInjectedChatLoop_PropagatesTurnError(t *testing.T) {
 		}
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "upstream down"}}
 	}
-	resp, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, dispatch, searchResult)
+	resp, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, dispatch, searchResult)
 	assert.Nil(t, resp)
 	require.NotNil(t, err)
 	assert.Equal(t, "upstream down", err.Error.Message)
@@ -649,7 +651,7 @@ func TestRunInjectedResponsesLoop_ExecutesInjectedCalls(t *testing.T) {
 		return resp, nil
 	}
 
-	resp, err := runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "m"}, set, dispatch, searchResult)
+	resp, err := runInjectedResponsesLoop(context.Background(), &schemas.BifrostResponsesRequest{Model: "m"}, set, dispatch, searchResult)
 
 	require.Nil(t, err)
 	require.Len(t, sent, 2)
@@ -689,7 +691,7 @@ func TestRunInjectedResponsesLoop_KeepsAdvisorIterations(t *testing.T) {
 		return resp, nil
 	}
 
-	resp, err := runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "m"}, set, dispatch, searchResult)
+	resp, err := runInjectedResponsesLoop(context.Background(), &schemas.BifrostResponsesRequest{Model: "m"}, set, dispatch, searchResult)
 
 	require.Nil(t, err)
 	require.Len(t, resp.Usage.Iterations, 2, "both turns' advisor passes must reach pricing")
@@ -709,7 +711,7 @@ func TestRunInjectedChatLoop_ForcedChoiceRelaxedAfterInjectedTurn(t *testing.T) 
 	original := &schemas.BifrostChatRequest{Model: "m", Params: &schemas.ChatParameters{
 		ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("required")},
 	}}
-	_, err := runInjectedChatLoop(original, set, turns.dispatch, searchResult)
+	_, err := runInjectedChatLoop(context.Background(), original, set, turns.dispatch, searchResult)
 	require.Nil(t, err)
 	assert.Equal(t, "required", *turns.sent[0].Params.ToolChoice.ChatToolChoiceStr, "the first turn keeps the caller's choice")
 	assert.Equal(t, "auto", *turns.sent[1].Params.ToolChoice.ChatToolChoiceStr, "after a search the model must be free to answer")
@@ -732,7 +734,7 @@ func TestRunInjectedResponsesLoop_ForcedChoiceRelaxedAfterInjectedTurn(t *testin
 	original := &schemas.BifrostResponsesRequest{Model: "m", Params: &schemas.ResponsesParameters{
 		ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeWebSearchPreview}},
 	}}
-	_, err := runInjectedResponsesLoop(original, set, dispatch, searchResult)
+	_, err := runInjectedResponsesLoop(context.Background(), original, set, dispatch, searchResult)
 	require.Nil(t, err)
 	assert.Equal(t, schemas.ResponsesToolChoiceTypeFunction, sent[0].Params.ToolChoice.ResponsesToolChoiceStruct.Type, "the first turn forces the injected tool")
 	require.NotNil(t, sent[1].Params.ToolChoice.ResponsesToolChoiceStr)
@@ -779,7 +781,7 @@ func TestRunInjectedChatLoop_OtherChoicesNeverCarryInjectedCalls(t *testing.T) {
 	resp.Choices = append(resp.Choices, second.Choices[0])
 	turns := &scriptedChatTurns{responses: []*schemas.BifrostChatResponse{resp}}
 
-	out, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
+	out, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
 
 	require.Nil(t, err)
 	require.Len(t, out.Choices, 2)
@@ -801,7 +803,7 @@ func TestRunInjectedChatLoop_PrependKeepsContentBlocks(t *testing.T) {
 		final,
 	}}
 
-	out, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
+	out, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
 
 	require.Nil(t, err)
 	blocks := out.Choices[0].Message.Content.ContentBlocks
@@ -822,7 +824,7 @@ func TestRunInjectedLoops_ErrorBillsEarlierTurns(t *testing.T) {
 		}
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "upstream down"}}
 	}
-	_, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, chatDispatch, searchResult)
+	_, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, chatDispatch, searchResult)
 	require.NotNil(t, err)
 	require.NotNil(t, err.ExtraFields.BilledUsage, "chat: the completed first turn is billed")
 	assert.Equal(t, 10, err.ExtraFields.BilledUsage.PromptTokens)
@@ -838,7 +840,7 @@ func TestRunInjectedLoops_ErrorBillsEarlierTurns(t *testing.T) {
 		}
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "upstream down"}}
 	}
-	_, err = runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "m"}, set, responsesDispatch, searchResult)
+	_, err = runInjectedResponsesLoop(context.Background(), &schemas.BifrostResponsesRequest{Model: "m"}, set, responsesDispatch, searchResult)
 	require.NotNil(t, err)
 	require.NotNil(t, err.ExtraFields.BilledUsage, "responses: the completed first turn is billed")
 	assert.Equal(t, 7, err.ExtraFields.BilledUsage.PromptTokens)
@@ -875,7 +877,7 @@ func TestRunInjectedLoops_CancelledTurnKeepsEstimationWhenBillingEarlierTurns(t 
 		}
 		return nil, cancelled()
 	}
-	_, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, chatDispatch, searchResult)
+	_, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, chatDispatch, searchResult)
 	assertEstimated(t, err, 30)
 
 	rcalls := 0
@@ -889,7 +891,7 @@ func TestRunInjectedLoops_CancelledTurnKeepsEstimationWhenBillingEarlierTurns(t 
 		}
 		return nil, cancelled()
 	}
-	_, err = runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "m"}, set, responsesDispatch, searchResult)
+	_, err = runInjectedResponsesLoop(context.Background(), &schemas.BifrostResponsesRequest{Model: "m"}, set, responsesDispatch, searchResult)
 	assertEstimated(t, err, 27)
 
 	// A first-turn cancel has no earlier turn to add: the estimate passes through untouched.
@@ -909,7 +911,7 @@ func TestRunInjectedLoops_KeepLastTurnRawResponse(t *testing.T) {
 		chatTurnResponse("", "tool_calls", 10, chatToolCall("c1", "web_search")),
 		final,
 	}}
-	chat, err := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
+	chat, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, searchResult)
 	require.Nil(t, err)
 	assert.Equal(t, `{"raw":"turn 2"}`, chat.ExtraFields.RawResponse, "chat: logging still gets the provider reply")
 
@@ -922,7 +924,7 @@ func TestRunInjectedLoops_KeepLastTurnRawResponse(t *testing.T) {
 		scripted = scripted[1:]
 		return resp, nil
 	}
-	responses, err := runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "m"}, set, dispatch, searchResult)
+	responses, err := runInjectedResponsesLoop(context.Background(), &schemas.BifrostResponsesRequest{Model: "m"}, set, dispatch, searchResult)
 	require.Nil(t, err)
 	assert.Equal(t, `{"raw":"turn 2"}`, responses.ExtraFields.RawResponse, "responses: logging still gets the provider reply")
 }
@@ -1089,7 +1091,7 @@ func TestRunInjectedResponsesLoop_GatewayToolSearchLoadsTools(t *testing.T) {
 		}
 	}
 	var turns []*schemas.BifrostResponsesRequest
-	resp, bifrostErr := runInjectedResponsesLoop(req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	resp, bifrostErr := runInjectedResponsesLoop(context.Background(), req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		turns = append(turns, turn)
 		if len(turns) == 1 {
 			return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{call("call_s1", "bifrost_tool_search", `{"query":"weather"}`)}}, nil
@@ -1138,7 +1140,7 @@ func TestRunInjectedResponsesLoop_GatewayToolSearchLastTurnCannotSearch(t *testi
 		return names
 	}
 	var turns []*schemas.BifrostResponsesRequest
-	resp, bifrostErr := runInjectedResponsesLoop(req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	resp, bifrostErr := runInjectedResponsesLoop(context.Background(), req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		turns = append(turns, turn)
 		if slices.Contains(toolNames(turn), toolsearch.ToolName) {
 			return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{call(fmt.Sprintf("call_s%d", len(turns)), toolsearch.ToolName, `{"query":"weather"}`)}}, nil
@@ -1260,7 +1262,7 @@ func TestRunInjectedResponsesLoop_GatewayToolSearchSingleTurnCannotSearch(t *tes
 	require.NotNil(t, set.search)
 
 	var turns []*schemas.BifrostResponsesRequest
-	resp, bifrostErr := runInjectedResponsesLoop(req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	resp, bifrostErr := runInjectedResponsesLoop(context.Background(), req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		turns = append(turns, turn)
 		name, args := "lookup_city", `{"city":"Tokyo"}`
 		for _, tool := range turn.Params.Tools {
@@ -1394,7 +1396,7 @@ func TestGatewayToolSearch_AdditionalToolsDeferredNamespaceOnVertex(t *testing.T
 
 	var declared [][]string
 	var turns []*schemas.BifrostResponsesRequest
-	_, bifrostErr := runInjectedResponsesLoop(req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	_, bifrostErr := runInjectedResponsesLoop(context.Background(), req.ResponsesRequest, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		turns = append(turns, turn)
 		declared = append(declared, vertexDeclarations(t, turn))
 		if len(turns) == 1 {
@@ -1543,4 +1545,234 @@ func TestGatewayToolSearch_CodexDeferredNamespaceOnVertex(t *testing.T) {
 	require.NotNil(t, geminiReq.ToolConfig)
 	require.NotNil(t, geminiReq.ToolConfig.FunctionCallingConfig)
 	assert.Equal(t, []string{"mcp__demo__tool_42"}, geminiReq.ToolConfig.FunctionCallingConfig.AllowedFunctionNames, "the choice is realiased to the declared member")
+}
+
+// injectedFanoutGauge counts injected calls running at once and keeps the peak.
+type injectedFanoutGauge struct {
+	mu   sync.Mutex
+	cur  int
+	peak int
+}
+
+// enter records one more running call.
+func (g *injectedFanoutGauge) enter() {
+	g.mu.Lock()
+	g.cur++
+	g.peak = max(g.peak, g.cur)
+	g.mu.Unlock()
+}
+
+// leave records one call finishing.
+func (g *injectedFanoutGauge) leave() {
+	g.mu.Lock()
+	g.cur--
+	g.mu.Unlock()
+}
+
+// reached returns the highest count of calls that ran at once so far.
+func (g *injectedFanoutGauge) reached() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.peak
+}
+
+// waitFor polls cond until it holds or the timeout passes.
+func waitFor(timeout time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return cond()
+}
+
+// injectedFanoutTurns scripts a turn that calls the named injected tools once
+// each (IDs c0, c1, ...) followed by a final answer.
+func injectedFanoutTurns(names []string) *scriptedChatTurns {
+	calls := make([]schemas.ChatAssistantMessageToolCall, len(names))
+	for i, name := range names {
+		calls[i] = chatToolCall(fmt.Sprintf("c%d", i), name)
+	}
+	return &scriptedChatTurns{responses: []*schemas.BifrostChatResponse{
+		chatTurnResponse("", "tool_calls", 1, calls...),
+		chatTurnResponse("done", "stop", 1),
+	}}
+}
+
+// injectedNames returns n copies of name.
+func injectedNames(name string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = name
+	}
+	return out
+}
+
+// codeModeInjectedSet is testInjectedSet plus an injected tool that runs the
+// code mode execution tool.
+func codeModeInjectedSet(t testing.TB) *injectedToolSet {
+	t.Helper()
+	set := testInjectedSet(t)
+	set.targets["executeToolCode"] = injectedTarget{clientName: "bifrost", toolName: "executeToolCode"}
+	set.mcpNames["executeToolCode"] = "executeToolCode"
+	return set
+}
+
+// toolResultsInOrder returns the tool call IDs of the tool messages in req, in
+// the order they appear.
+func toolResultsInOrder(req *schemas.BifrostChatRequest) []string {
+	var ids []string
+	for _, m := range req.Input {
+		if m.Role == schemas.ChatMessageRoleTool && m.ChatToolMessage != nil && m.ToolCallID != nil {
+			ids = append(ids, *m.ToolCallID)
+		}
+	}
+	return ids
+}
+
+// TestRunInjectedChatLoop_BoundsConcurrentInjectedCalls: a turn with many
+// injected calls runs at most 16 at once and returns every result in call order.
+func TestRunInjectedChatLoop_BoundsConcurrentInjectedCalls(t *testing.T) {
+	const n = 40
+	set := testInjectedSet(t)
+	turns := injectedFanoutTurns(injectedNames("web_search", n))
+	gauge := &injectedFanoutGauge{}
+	exec := func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+		gauge.enter()
+		defer gauge.leave()
+		waitFor(150*time.Millisecond, func() bool { return gauge.reached() >= n })
+		return searchResult(call)
+	}
+	_, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, exec)
+	require.Nil(t, err)
+	assert.LessOrEqual(t, gauge.reached(), 16, "injected calls running at once")
+	require.Len(t, turns.sent, 2)
+	want := make([]string, n)
+	for i := range want {
+		want[i] = fmt.Sprintf("c%d", i)
+	}
+	assert.Equal(t, want, toolResultsInOrder(turns.sent[1]), "every call is answered, in call order")
+}
+
+// TestRunInjectedChatLoop_SixteenInjectedCallsRunTogether: 16 or fewer
+// injected calls all start at once.
+func TestRunInjectedChatLoop_SixteenInjectedCallsRunTogether(t *testing.T) {
+	const n = 16
+	set := testInjectedSet(t)
+	turns := injectedFanoutTurns(injectedNames("web_search", n))
+	gauge := &injectedFanoutGauge{}
+	exec := func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+		gauge.enter()
+		defer gauge.leave()
+		waitFor(2*time.Second, func() bool { return gauge.reached() >= n })
+		return searchResult(call)
+	}
+	_, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, exec)
+	require.Nil(t, err)
+	assert.Equal(t, n, gauge.reached())
+	assert.Len(t, toolResultsInOrder(turns.sent[1]), n)
+}
+
+// TestRunInjectedChatLoop_CodeModeCallTakesNoSlot: an injected code mode call
+// listed after many ordinary injected calls starts without waiting for them.
+func TestRunInjectedChatLoop_CodeModeCallTakesNoSlot(t *testing.T) {
+	set := codeModeInjectedSet(t)
+	names := append(injectedNames("web_search", 20), "executeToolCode")
+	turns := injectedFanoutTurns(names)
+	codeModeDone := make(chan struct{})
+	var mu sync.Mutex
+	timedOut := 0
+	exec := func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+		if *call.Function.Name == "executeToolCode" {
+			close(codeModeDone)
+			return searchResult(call)
+		}
+		select {
+		case <-codeModeDone:
+		case <-time.After(2 * time.Second):
+			mu.Lock()
+			timedOut++
+			mu.Unlock()
+		}
+		return searchResult(call)
+	}
+	_, err := runInjectedChatLoop(context.Background(), &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, exec)
+	require.Nil(t, err)
+	assert.Zero(t, timedOut, "ordinary calls waited out their timeout: the code mode call did not start first")
+	assert.Len(t, toolResultsInOrder(turns.sent[1]), len(names))
+}
+
+// TestRunInjectedChatLoop_CancelledQueueAnswersEveryCall: when the request ends
+// while injected calls wait for a slot, the waiting calls are not run and every
+// call still gets a tool result, in call order.
+func TestRunInjectedChatLoop_CancelledQueueAnswersEveryCall(t *testing.T) {
+	const n = 40
+	set := testInjectedSet(t)
+	turns := injectedFanoutTurns(injectedNames("web_search", n))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	ran := 0
+	exec := func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+		mu.Lock()
+		ran++
+		if ran == 16 {
+			cancel()
+		}
+		mu.Unlock()
+		return searchResult(call)
+	}
+	_, err := runInjectedChatLoop(ctx, &schemas.BifrostChatRequest{Model: "m"}, set, turns.dispatch, exec)
+	require.Nil(t, err)
+	assert.Less(t, ran, n, "calls queued after the request ended were run")
+	require.Len(t, turns.sent, 2)
+	want := make([]string, n)
+	for i := range want {
+		want[i] = fmt.Sprintf("c%d", i)
+	}
+	assert.Equal(t, want, toolResultsInOrder(turns.sent[1]), "every call is answered, in call order")
+	cancelled := 0
+	for _, m := range turns.sent[1].Input {
+		if m.Role == schemas.ChatMessageRoleTool && m.ChatToolMessage != nil && m.IsError != nil && *m.IsError {
+			cancelled++
+		}
+	}
+	assert.Equal(t, n-ran, cancelled, "each call that was not run is answered as cancelled")
+}
+
+// BenchmarkExecuteInjectedCalls measures running one turn of N injected calls
+// across the sizes around the concurrency bound.
+func BenchmarkExecuteInjectedCalls(b *testing.B) {
+	for _, n := range []int{0, 1, 16, 17, 200} {
+		b.Run(fmt.Sprintf("calls=%d", n), func(b *testing.B) {
+			calls := make([]schemas.ChatAssistantMessageToolCall, n)
+			for i := range calls {
+				calls[i] = chatToolCall(fmt.Sprintf("c%d", i), "web_search")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				executeInjectedCalls(context.Background(), nil, calls, searchResult)
+			}
+		})
+	}
+	// A real mapped tool set, so each call's exemption is looked up in the set's
+	// targets, with one code mode call among the ordinary ones: 16 calls (fits),
+	// 17 calls (16 ordinary: still the small path) and 18 calls (17 ordinary: the
+	// bounded path, the code mode call started first).
+	set := codeModeInjectedSet(b)
+	for _, n := range []int{16, 17, 18} {
+		b.Run(fmt.Sprintf("mapped/calls=%d with one code mode call", n), func(b *testing.B) {
+			calls := make([]schemas.ChatAssistantMessageToolCall, n)
+			for i := range calls {
+				calls[i] = chatToolCall(fmt.Sprintf("c%d", i), "web_search")
+			}
+			calls[n-1] = chatToolCall(fmt.Sprintf("c%d", n-1), "executeToolCode")
+			b.ReportAllocs()
+			for b.Loop() {
+				executeInjectedCalls(context.Background(), set, calls, searchResult)
+			}
+		})
+	}
 }

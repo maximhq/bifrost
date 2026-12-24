@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1398,5 +1399,277 @@ func TestExecutedToolSummaryNamesMedia(t *testing.T) {
 		if !strings.Contains(string(data), "[image/png") {
 			t.Errorf("%s: expected the image placeholder in the summary; got %s", name, data)
 		}
+	}
+}
+
+// fanoutTurn builds an assistant turn that calls each named tool once, with
+// call IDs call_0, call_1, ... in order.
+func fanoutTurn(names []string) *schemas.BifrostChatResponse {
+	calls := make([]schemas.ChatAssistantMessageToolCall, len(names))
+	for i, name := range names {
+		calls[i] = schemas.ChatAssistantMessageToolCall{
+			ID:       schemas.Ptr(fmt.Sprintf("call_%d", i)),
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: `{"code":"result = 1"}`},
+		}
+	}
+	return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("tool_calls"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role:                 schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: calls},
+		}},
+	}}}
+}
+
+// repeatedNames returns n copies of name.
+func repeatedNames(name string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = name
+	}
+	return out
+}
+
+// fanoutStop is a makeReq that ends the agent loop with a plain answer and
+// records the request it was given.
+func fanoutStop(sent *[]*schemas.BifrostChatRequest) func(*schemas.BifrostContext, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	var mu sync.Mutex
+	return func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+		mu.Lock()
+		*sent = append(*sent, req)
+		mu.Unlock()
+		return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+			FinishReason: schemas.Ptr("stop"),
+			ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+				Role:    schemas.ChatMessageRoleAssistant,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")},
+			}},
+		}}}, nil
+	}
+}
+
+// fanoutResult is the tool result an executor returns for req.
+func fanoutResult(req *schemas.BifrostMCPRequest) *schemas.BifrostMCPResponse {
+	id := *req.ChatAssistantMessageToolCall.ID
+	return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{
+		Role:            schemas.ChatMessageRoleTool,
+		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: &id},
+		Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr("result " + id)},
+	}}
+}
+
+// inflightGauge counts calls running at once and keeps the peak.
+type inflightGauge struct {
+	mu   sync.Mutex
+	cur  int
+	peak int
+}
+
+// enter records one more running call and returns the count now running.
+func (g *inflightGauge) enter() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cur++
+	if g.cur > g.peak {
+		g.peak = g.cur
+	}
+	return g.cur
+}
+
+// leave records one call finishing.
+func (g *inflightGauge) leave() {
+	g.mu.Lock()
+	g.cur--
+	g.mu.Unlock()
+}
+
+// reached returns the highest count of calls that ran at once so far.
+func (g *inflightGauge) reached() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.peak
+}
+
+// waitUntil polls cond until it holds or the timeout passes, and reports
+// whether it held.
+func waitUntil(timeout time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return cond()
+}
+
+// toolResultIDs returns the tool call IDs answered by tool messages in req.
+func toolResultIDs(req *schemas.BifrostChatRequest) map[string]bool {
+	ids := map[string]bool{}
+	for _, m := range req.Input {
+		if m.Role == schemas.ChatMessageRoleTool && m.ChatToolMessage != nil && m.ToolCallID != nil {
+			ids[*m.ToolCallID] = true
+		}
+	}
+	return ids
+}
+
+// runFanoutTurn runs one agent turn over initial with exec and returns the
+// request the next model turn received.
+func runFanoutTurn(t testing.TB, ctx *schemas.BifrostContext, initial *schemas.BifrostChatResponse, exec MCPToolExecutor) *schemas.BifrostChatRequest {
+	t.Helper()
+	var sent []*schemas.BifrostChatRequest
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("go")},
+	}}}
+	_, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, initial, fanoutStop(&sent), nil, exec, &MockAutoClientManager{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err.Error.Message)
+	}
+	if len(sent) == 0 {
+		t.Fatalf("the agent never asked the model again")
+	}
+	return sent[0]
+}
+
+// TestExecuteAgentForChatRequest_BoundsConcurrentToolCalls: a turn with many
+// ordinary tool calls runs at most 16 of them at once, and every call still
+// gets its result.
+func TestExecuteAgentForChatRequest_BoundsConcurrentToolCalls(t *testing.T) {
+	const calls = 40
+	gauge := &inflightGauge{}
+	exec := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		gauge.enter()
+		defer gauge.leave()
+		waitUntil(150*time.Millisecond, func() bool { return gauge.reached() >= calls })
+		return fanoutResult(req), nil
+	}
+	next := runFanoutTurn(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), fanoutTurn(repeatedNames("lookup", calls)), exec)
+	if gauge.peak > 16 {
+		t.Errorf("%d tool calls ran at once; at most 16 ordinary calls may run together", gauge.peak)
+	}
+	if got := len(toolResultIDs(next)); got != calls {
+		t.Errorf("%d of %d calls have a result", got, calls)
+	}
+}
+
+// TestExecuteAgentForChatRequest_SixteenToolCallsRunTogether: a turn with 16
+// or fewer ordinary calls starts them all at once.
+func TestExecuteAgentForChatRequest_SixteenToolCallsRunTogether(t *testing.T) {
+	const calls = 16
+	gauge := &inflightGauge{}
+	exec := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		gauge.enter()
+		defer gauge.leave()
+		waitUntil(2*time.Second, func() bool { return gauge.reached() >= calls })
+		return fanoutResult(req), nil
+	}
+	next := runFanoutTurn(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), fanoutTurn(repeatedNames("lookup", calls)), exec)
+	if gauge.peak != calls {
+		t.Errorf("peak %d calls at once, want all %d", gauge.peak, calls)
+	}
+	if got := len(toolResultIDs(next)); got != calls {
+		t.Errorf("%d of %d calls have a result", got, calls)
+	}
+}
+
+// TestExecuteAgentForChatRequest_CodeModeCallNeverWaitsBehindOrdinaryCalls: a
+// code mode call listed after many ordinary calls starts without waiting for
+// any of them, while they wait for it.
+func TestExecuteAgentForChatRequest_CodeModeCallNeverWaitsBehindOrdinaryCalls(t *testing.T) {
+	names := append(repeatedNames("lookup", 20), ToolTypeExecuteToolCode)
+	var codeModeDone sync.WaitGroup
+	codeModeDone.Add(1)
+	var mu sync.Mutex
+	timedOut := 0
+	exec := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		if *req.ChatAssistantMessageToolCall.Function.Name == ToolTypeExecuteToolCode {
+			codeModeDone.Done()
+			return fanoutResult(req), nil
+		}
+		done := make(chan struct{})
+		go func() { codeModeDone.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			mu.Lock()
+			timedOut++
+			mu.Unlock()
+		}
+		return fanoutResult(req), nil
+	}
+	next := runFanoutTurn(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), fanoutTurn(names), exec)
+	if timedOut > 0 {
+		t.Errorf("%d ordinary calls waited out their timeout: the code mode call did not start first", timedOut)
+	}
+	if got := len(toolResultIDs(next)); got != len(names) {
+		t.Errorf("%d of %d calls have a result", got, len(names))
+	}
+}
+
+// TestExecuteAgentForChatRequest_CancelledTurnAnswersEveryCall: when the
+// request is cancelled while calls are running or waiting, the calls still
+// queued are not run, and every call of the turn is still answered: a queued
+// call by a failed result saying the request ended before it ran.
+func TestExecuteAgentForChatRequest_CancelledTurnAnswersEveryCall(t *testing.T) {
+	const calls = 40
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	var once sync.Once
+	var ran atomic.Int32
+	exec := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		ran.Add(1)
+		once.Do(cancel)
+		time.Sleep(5 * time.Millisecond)
+		return fanoutResult(req), nil
+	}
+	var sent []*schemas.BifrostChatRequest
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4"}
+	if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, fanoutTurn(repeatedNames("lookup", calls)), fanoutStop(&sent), nil, exec, &MockAutoClientManager{}); err != nil {
+		t.Fatalf("unexpected error: %v", err.Error.Message)
+	}
+	if len(sent) == 0 {
+		t.Fatal("the agent never asked the model again")
+	}
+	if got := len(toolResultIDs(sent[0])); got != calls {
+		t.Errorf("%d of %d calls have a result after cancellation", got, calls)
+	}
+	if n := int(ran.Load()); n >= calls {
+		t.Fatalf("all %d calls ran although the request was cancelled", n)
+	}
+	skipped := 0
+	for _, m := range sent[0].Input {
+		if m.Role != schemas.ChatMessageRoleTool || m.Content == nil || m.Content.ContentStr == nil {
+			continue
+		}
+		if strings.Contains(*m.Content.ContentStr, errToolCallCancelled.Error()) {
+			if m.ChatToolMessage == nil || m.IsError == nil || !*m.IsError {
+				t.Errorf("a skipped call's result is not marked failed: %+v", m)
+			}
+			skipped++
+		}
+	}
+	if want := calls - int(ran.Load()); skipped != want {
+		t.Errorf("%d results say the call was cancelled, want %d (the calls that did not run)", skipped, want)
+	}
+}
+
+// BenchmarkExecuteAgentForChatRequest_ToolFanout measures one agent turn that
+// runs N ordinary tool calls, across the sizes around the concurrency bound.
+func BenchmarkExecuteAgentForChatRequest_ToolFanout(b *testing.B) {
+	exec := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+		return fanoutResult(req), nil
+	}
+	for _, n := range []int{1, 16, 17, 200} {
+		b.Run(fmt.Sprintf("calls=%d", n), func(b *testing.B) {
+			initial := fanoutTurn(repeatedNames("lookup", n))
+			b.ReportAllocs()
+			for b.Loop() {
+				runFanoutTurn(b, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), initial, exec)
+			}
+		})
 	}
 }

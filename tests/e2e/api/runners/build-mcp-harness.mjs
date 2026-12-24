@@ -5518,6 +5518,61 @@ const CONN27 = folder("CONN-27 OpenAPI per_user_headers with spec credentials is
   deleteClient("CONN-27", "conn27m-c"),
 ]);
 
+// CONN32_SPEC is an OpenAPI 3.2 document whose one operation, getRaw, takes the whole query string as its argument
+// q, under an apiKey scheme sent in query parameter api_key.
+const CONN32_SPEC = JSON.stringify({ openapi: "3.2.0", info: { title: "Raw", version: "1.0.0" },
+  components: { securitySchemes: { Q: { type: "apiKey", in: "query", name: "api_key" } } }, security: [{ Q: [] }],
+  paths: { "/raw": { get: { operationId: "getRaw", parameters: [{ name: "q", in: "querystring", schema: { type: "string" } }], responses: { 200: { description: "ok" } } } } } });
+const CONN32_SECRET = "conn32-cred-marker";
+// CONN32_REFUSAL is the tool result of a raw query string holding a control character.
+const CONN32_REFUSAL = "querystring argument holds a control character; percent-encode it";
+const contentLacks = (text) => A.custom(`content does not contain ${displayLit(text)}`, [`pm.expect(JSON.stringify(pm.response.json()), 'body: ' + pm.response.text()).to.not.include(${lit(text)});`]);
+const CONN32 = folder("CONN-32 OpenAPI request URL errors name no credential", `Setup: admin credentials; fleet server conn32 with a REST surface that echoes and logs every request; an OpenAPI client conn32 on an OpenAPI 3.2 document whose operation getRaw takes the raw query string as argument q, with an apiKey scheme in query parameter api_key and the credential ${CONN32_SECRET}, base_url conn32's REST surface.`, [
+  ...freshServer("CONN-32", "conn32", ["echo_tool"]),
+  createClient("CONN-32", oasClient("conn32-c", "conn32", "conn32", {}, { spec: CONN32_SPEC, security_credentials: { Q: { value: CONN32_SECRET } } }), "setup: create the OpenAPI client with the query credential"),
+  execArgs("CONN-32", "execute getRaw with a raw query string holding a DEL byte", "conn32-getRaw", { q: "x=1\u007f" }, [A.status(200), toolErrorFlag(true), toolContent(CONN32_REFUSAL), contentLacks(CONN32_SECRET)]),
+  execArgs("CONN-32", "execute getRaw with a raw query string holding a newline", "conn32-getRaw", { q: "x=arg-marker\n" }, [A.status(200), toolErrorFlag(true), toolContent(CONN32_REFUSAL), contentLacks(CONN32_SECRET), contentLacks("arg-marker")]),
+  mockGet("CONN-32", "conn32", "control: nothing was sent for the refused calls", [noRestCalls()]),
+  execArgs("CONN-32", "control: execute getRaw with an ordinary raw query string", "conn32-getRaw", { q: "x=1" }, [A.status(200), toolErrorFlag(false)]),
+  mockGet("CONN-32", "conn32", "the ordinary call carried the credential and the query", [A.custom("one REST call, query api_key=<credential>&x=1", [
+    REST_CALLS,
+    "pm.expect(calls.map(function (x) { return x.query; }), 'body: ' + pm.response.text()).to.eql([" + JSON.stringify(`api_key=${CONN32_SECRET}&x=1`) + "]);",
+  ])]),
+  deleteClient("CONN-32", "conn32-c"),
+]);
+
+// conn33Spec is PETS with its own servers list, so the client takes its server from the document (no base_url).
+const conn33Spec = (servers, opServers) => { const d = JSON.parse(PETS); d.servers = servers; if (opServers) d.paths["/pets/{petId}"].get.servers = opServers; return JSON.stringify(d); };
+const CONN33_LONG = "x".repeat(9000);
+const CONN33 = folder("CONN-33 OpenAPI server variables expand once and stay bounded", `Setup: admin credentials; fleet servers conn33 and conn33p with REST surfaces that echo and log every request. Client conn33 takes its server from ${PETS_TEXT} whose server URL is conn33's REST surface plus /{a}/{b}, with a defaulting to "{b}{b}" and b to "x", and no base_url. Client conn33p takes its server from a document whose server is conn33p's REST surface while getPetById declares its own server http://child.invalid/{a} with a defaulting to 9000 bytes of "x", so getPetById gets no tool. Client conn33r takes its server from a document (uploaded inline, no spec_url) whose server is conn33r's REST surface while getPetById declares the relative server /v2, which cannot be resolved; conn33r has no base_url until it is set.`, [
+  ...freshServer("CONN-33", "conn33", ["echo_tool"]),
+  ...freshServer("CONN-33", "conn33p", ["echo_tool"]),
+  ...freshServer("CONN-33", "conn33r", ["echo_tool"]),
+  createClient("CONN-33", oasClient("conn33-c", "conn33", "conn33", {}, { base_url: undefined, spec: conn33Spec([{ url: `${REST("conn33")}/{a}/{b}`, variables: { a: { default: "{b}{b}" }, b: { default: "x" } } }]) }), "setup: create the client whose server has chained variable defaults"),
+  execArgs("CONN-33", "execute getPetById on the chained-defaults client", "conn33-getPetById", { petId: "7" }, [A.status(200), toolErrorFlag(false)]),
+  mockGet("CONN-33", "conn33", "the default of a was inserted as text, not expanded again through b", [A.custom("one REST call, path /{b}{b}/x/pets/7", [
+    REST_CALLS,
+    "pm.expect(calls.map(function (x) { return x.path; }), 'body: ' + pm.response.text()).to.eql(['/{b}{b}/x/pets/7']);",
+  ])]),
+  createClient("CONN-33", oasClient("conn33p-c", "conn33p", "conn33p", {}, { base_url: undefined, spec: conn33Spec([{ url: REST("conn33p") }], [{ url: "http://child.invalid/{a}", variables: { a: { default: CONN33_LONG } } }]) }), "setup: create the client whose operation server is oversized"),
+  execArgs("CONN-33", "execute getPetById, whose own server cannot be used: the operation has no tool", "conn33p-getPetById", { petId: "7" }, [A.status(400), A.custom("error is: tool 'conn33p-getPetById' is not available or not permitted", [
+    "pm.expect((pm.response.json().error || {}).message, 'body: ' + pm.response.text()).to.equal(\"tool 'conn33p-getPetById' is not available or not permitted\");",
+  ])]),
+  mockGet("CONN-33", "conn33p", "the document's server received nothing for the operation with its own server", [noRestCalls()]),
+  createClient("CONN-33", oasClient("conn33r-c", "conn33r", "conn33r", {}, { base_url: undefined, spec: conn33Spec([{ url: REST("conn33r") }], [{ url: "/v2" }]) }), "setup: create the client whose operation server is relative and cannot be resolved"),
+  execArgs("CONN-33", "execute getPetById, whose own server is unresolved: the tool is kept and the call is refused", "conn33r-getPetById", { petId: "7" }, [A.status(200), toolErrorFlag(true), toolContent("the operation's server is relative and could not be resolved; set openapi_config.spec_url or base_url")]),
+  mockGet("CONN-33", "conn33r", "the refused call never reached the document's server", [noRestCalls()]),
+  request("CONN-33", "PUT an explicit base_url onto the client", "PUT", "/api/mcp/client/conn33r-c", { body: { openapi_config: { base_url: REST("conn33r") } }, asserts: [A.status(200)] }),
+  execArgs("CONN-33", "execute getPetById again: the explicit base_url serves it, with no restart", "conn33r-getPetById", { petId: "7" }, [A.status(200), toolErrorFlag(false)]),
+  mockGet("CONN-33", "conn33r", "the call went to the explicit base_url", [A.custom("one REST call, path /pets/7", [
+    REST_CALLS,
+    "pm.expect(calls.map(function (x) { return x.path; }), 'body: ' + pm.response.text()).to.eql(['/pets/7']);",
+  ])]),
+  deleteClient("CONN-33", "conn33-c"),
+  deleteClient("CONN-33", "conn33p-c"),
+  deleteClient("CONN-33", "conn33r-c"),
+]);
+
 // ================================================================ the MCP library against the mock's HTTP catalog
 
 // The runner boots Bifrost with mcp_library_url at fleet server library's GET /catalog.json, which serves a five-entry
@@ -15865,6 +15920,84 @@ const NET17 = folder("NET-17 Plain http OAuth through an https proxy that refuse
   ...netTeardown("NET-17"),
 ]);
 
+// INF90_CALLS is one model turn calling alpha-echo twenty times.
+const INF90_CALLS = { tool_calls: Array.from({ length: 20 }, (_, i) => ({ id: `t${i}`, name: "alpha-echo", arguments: { text: `n${i}` } })) };
+// FANOUT_SEARCH_CALLS is one model turn calling the injected web_search twenty times.
+const FANOUT_SEARCH_CALLS = { tool_calls: Array.from({ length: 20 }, (_, i) => ({ id: `t${i}`, name: "web_search", arguments: { text: `n${i}` } })) };
+// FANOUT_IDS is the call ids of a twenty-call turn, in call order.
+const FANOUT_IDS = Array.from({ length: 20 }, (_, i) => `t${i}`);
+// fanoutPeak, run in the item's pre-request script: send body to path, watch the gate named key on alpha until the
+// number of held tools/call requests stops growing for 1.5s, keep the peak in <key>_peak, open the gate, then wait for
+// the inference request and keep its status in <key>_chat.
+const fanoutPeak = (key, path, body) => [
+  "var CTL = pm.variables.get('chaos_url') + '/control/alpha';",
+  "var chatDone = false, chatCode = 0, peak = 0, stableSince = Date.now(), polls = 0;",
+  `pm.sendRequest({ url: pm.variables.get('base_url') + ${lit(path)}, method: 'POST', header: [{ key: 'Content-Type', value: 'application/json' }], body: { mode: 'raw', raw: ${lit(JSON.stringify(body))} } }, function (err, res) { chatDone = true; chatCode = err ? 0 : res.code; });`,
+  `function poll() { pm.sendRequest({ url: CTL, method: 'GET' }, function (err, res) { var g = (!err && res.code === 200 ? (res.json().gates || []) : []).filter(function (x) { return x.name === ${lit(key)}; })[0]; var w = g ? g.waiting : 0; if (w > peak) { peak = w; stableSince = Date.now(); } polls++; if ((peak > 0 && Date.now() - stableSince > 1500) || polls > 150) { openGate(); return; } setTimeout(poll, 100); }); }`,
+  `function openGate() { pm.collectionVariables.set(${lit(key + "_peak")}, String(peak)); pm.sendRequest({ url: CTL + '/gates/open', method: 'POST', header: [{ key: 'Content-Type', value: 'application/json' }], body: { mode: 'raw', raw: JSON.stringify({ name: ${lit(key)} }) } }, function () { waitChat(0); }); }`,
+  `function waitChat(n) { if (chatDone || n > 300) { pm.collectionVariables.set(${lit(key + "_chat")}, String(chatCode)); return; } setTimeout(function () { waitChat(n + 1); }, 100); }`,
+  "poll();",
+];
+// fanoutHeld is the item that runs fanoutPeak and asserts the request answered 200 with at most 16 calls held at once.
+const fanoutHeld = (id, key, title, path, body) => request(id, title, "GET", "/control/alpha", {
+  base: CHAOS, noAuth: true, pre: fanoutPeak(key, path, body),
+  asserts: [A.status(200), A.custom("the request answered 200 and at most 16 tool calls were held at once", [
+    `var peak = Number(pm.collectionVariables.get(${lit(key + "_peak")}));`,
+    `pm.expect(pm.collectionVariables.get(${lit(key + "_chat")}), 'inference status').to.equal('200');`,
+    "pm.expect(peak, 'peak held tools/call').to.be.above(0);",
+    "pm.expect(peak, 'peak held tools/call').to.be.at.most(16);",
+  ])],
+});
+// fanoutChatResults asserts turn 2's tool messages answer t0..t19 in call order, each with result(i).
+const fanoutChatResults = (result) => A.custom("twenty tool messages in call order, each with its own call's result", [REQS,
+  "var got = reqs[1].json.messages.filter(function (m) { return m.role === 'tool'; }).map(function (m) { return [m.tool_call_id, typeof m.content === 'string' ? m.content : JSON.stringify(m.content)]; });",
+  `pm.expect(got, JSON.stringify(reqs[1].json.messages)).to.eql(${lit(FANOUT_IDS.map((id, i) => [id, result(i)]))});`,
+]);
+// fanoutResponsesResults asserts turn 2's function_call_output items answer t0..t19 in call order, each with result(i).
+const fanoutResponsesResults = (result) => A.custom("twenty function_call_output items in call order, each with its own call's result", [REQS,
+  "var got = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output'; }).map(function (o) { return [o.call_id, typeof o.output === 'string' ? o.output : JSON.stringify(o.output)]; });",
+  `pm.expect(got, JSON.stringify(reqs[1].json.input)).to.eql(${lit(FANOUT_IDS.map((id, i) => [id, result(i)]))});`,
+]);
+const fanoutEcho = (i) => ECHO_RESULT(`n${i}`);
+const fanoutSearch = (i) => `search:${JSON.stringify({ text: `n${i}` })}`;
+const INF90 = folder("INF-90 Tool calls of one turn run at most 16 at a time", `Setup: ${LLM_TEXT}; alpha (echo, add, greet) registered as client alpha with tools_to_execute and tools_to_auto_execute ["*"]; a gate inf90 on alpha holds every tools/call; turn 1 of the mock LLM calls alpha-echo twenty times, turn 2 answers "done".`, [
+  ...freshServer("INF-90", "alpha", ["echo", "add", "greet"]),
+  alphaClient("INF-90", { tools_to_auto_execute: ["*"] }),
+  llmScript("INF-90", "inf90", { turns: [INF90_CALLS, { text: "done" }] }),
+  gatesSet("INF-90", "alpha", { name: "inf90", method: "tools/call" }),
+  fanoutHeld("INF-90", "inf90", "chat while the gate holds the tool calls: at most 16 are in flight at once", "/v1/chat/completions", { model: MODEL, messages: [userMsg("inf90")] }),
+  llmCaptured("INF-90", "turn 2 carries every one of the twenty results, in call order", "inf90", [reqCount(2), fanoutChatResults(fanoutEcho)]),
+  gatesClear("INF-90", "alpha"),
+  deleteClient("INF-90", "inf-90-alpha"),
+]);
+const INF91 = folder("INF-91 Agent mode on Responses runs at most 16 tool calls at a time", `Setup: ${LLM_TEXT}; alpha (echo, add, greet) registered as client alpha with tools_to_execute and tools_to_auto_execute ["*"]; a gate inf91 on alpha holds every tools/call; on /v1/responses, turn 1 of the mock LLM calls alpha-echo twenty times, turn 2 answers "done".`, [
+  ...freshServer("INF-91", "alpha", ["echo", "add", "greet"]),
+  alphaClient("INF-91", { tools_to_auto_execute: ["*"] }),
+  llmScript("INF-91", "inf91", { turns: [INF90_CALLS, { text: "done" }] }),
+  gatesSet("INF-91", "alpha", { name: "inf91", method: "tools/call" }),
+  fanoutHeld("INF-91", "inf91", "Responses request while the gate holds the tool calls: at most 16 are in flight at once", "/v1/responses", { model: MODEL, input: `${marker("inf91")} hi` }),
+  llmCaptured("INF-91", "turn 2 carries every one of the twenty outputs, in call order", "inf91", [reqCount(2), fanoutResponsesResults(fanoutEcho)]),
+  gatesClear("INF-91", "alpha"),
+  deleteClient("INF-91", "inf-91-alpha"),
+]);
+// fanoutInjected is a folder where the model calls the provider-injected web_search twenty times on one surface.
+const fanoutInjected = (id, title, surface, path, body, results) => {
+  const key = id.toLowerCase().replace("-", "");
+  return folder(`${id} ${title}`, `Setup: ${INJ_TEXT}; a gate ${key} on alpha holds every tools/call; ${surface}, turn 1 of the mock LLM calls web_search twenty times, turn 2 answers "answer".`, [
+    ...injectedSetup(id),
+    llmScript(id, key, { turns: [FANOUT_SEARCH_CALLS, { text: "answer" }] }),
+    gatesSet(id, "alpha", { name: key, method: "tools/call" }),
+    fanoutHeld(id, key, "request while the gate holds the injected calls: at most 16 are in flight at once", path, body(key)),
+    llmCaptured(id, "turn 2 carries every one of the twenty results, in call order", key, [reqCount(2), results(fanoutSearch)]),
+    mockGet(id, "alpha", "alpha ran search twenty times", [callsIs("search", 20)]),
+    gatesClear(id, "alpha"),
+    ...injectedTeardown(id),
+  ]);
+};
+const INF92 = fanoutInjected("INF-92", "Injected tool calls on chat run at most 16 at a time", "on a chat", "/v1/chat/completions", (key) => ({ model: MODEL, messages: [userMsg(key)] }), fanoutChatResults);
+const INF93 = fanoutInjected("INF-93", "Injected tool calls on a streamed chat run at most 16 at a time", "on a streamed chat", "/v1/chat/completions", (key) => ({ model: MODEL, stream: true, messages: [userMsg(key)] }), fanoutChatResults);
+const INF94 = fanoutInjected("INF-94", "Injected tool calls on Responses run at most 16 at a time", "on a Responses request declaring the native web_search tool", "/v1/responses", (key) => ({ model: MODEL, input: `${marker(key)} hi`, tools: [{ type: "web_search" }] }), fanoutResponsesResults);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -15880,12 +16013,12 @@ const collection = {
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, GO34, GO36]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, CONN32, CONN33, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89, INF90, INF91, INF92, INF93, INF94]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),

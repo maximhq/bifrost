@@ -8,6 +8,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/core/internal/toolfanout"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -315,53 +316,47 @@ func (a *AgentModeExecutor) executeAgent(
 			// Add assistant message with auto-executable tool calls to conversation
 			conversationHistory = adapter.addAssistantMessage(conversationHistory, currentResponse)
 
-			// Execute all auto-executable tool calls parallelly
-			wg := sync.WaitGroup{}
-			wg.Add(len(autoExecutableTools))
-			channelToolResults := make(chan *schemas.ChatMessage, len(autoExecutableTools))
+			// Execute the auto-executable tool calls in parallel: at most
+			// toolfanout.MaxConcurrentCalls ordinary calls at once, code mode tools
+			// never waiting, results kept in call order.
 			var authRequiredErr *schemas.MCPAuthRequiredError
 			var authRequiredOnce sync.Once
-			for _, toolCall := range autoExecutableTools {
-				go func(toolCall schemas.ChatAssistantMessageToolCall) {
-					defer wg.Done()
-					// Create a derived context with a unique MCP log ID so that the logging
-					// plugin can create separate log entries for each parallel tool call.
-					toolCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
-					toolCtx.SetValue(schemas.BifrostContextKeyMCPLogID, uuid.New().String())
-					// No human approved this call, so Code Mode must hold every nested
-					// tool invocation to tools_to_auto_execute (see AuthorizeCodeModeToolCall).
-					toolCtx.SetValue(schemas.BifrostContextKeyMCPUnattendedExecution, true)
+			runToolCall := func(toolCall schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+				// Create a derived context with a unique MCP log ID so that the logging
+				// plugin can create separate log entries for each parallel tool call.
+				toolCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+				toolCtx.SetValue(schemas.BifrostContextKeyMCPLogID, uuid.New().String())
+				// No human approved this call, so Code Mode must hold every nested
+				// tool invocation to tools_to_auto_execute (see AuthorizeCodeModeToolCall).
+				toolCtx.SetValue(schemas.BifrostContextKeyMCPUnattendedExecution, true)
 
-					// Create MCP request for this tool call
-					mcpRequest := &schemas.BifrostMCPRequest{
-						RequestType:                  schemas.MCPRequestTypeChatToolCall,
-						ChatAssistantMessageToolCall: &toolCall,
-					}
+				// Create MCP request for this tool call
+				mcpRequest := &schemas.BifrostMCPRequest{
+					RequestType:                  schemas.MCPRequestTypeChatToolCall,
+					ChatAssistantMessageToolCall: &toolCall,
+				}
 
-					mcpResponse, toolErr := executeToolFunc(toolCtx, mcpRequest)
-					if toolErr != nil {
-						// Check if this is a per-user auth-required error
-						var authErr *schemas.MCPAuthRequiredError
-						if errors.As(toolErr, &authErr) {
-							authRequiredOnce.Do(func() {
-								authRequiredErr = authErr
-							})
-							channelToolResults <- createToolResultMessage(toolCall, "", toolErr)
-							return
-						}
-						a.logger.Warn("Tool execution failed: %v", toolErr)
-						channelToolResults <- createToolResultMessage(toolCall, "", toolErr)
-					} else if mcpResponse != nil && mcpResponse.ChatMessage != nil {
-						channelToolResults <- mcpResponse.ChatMessage
-					} else {
-						// Fallback: empty result when mcpResponse is missing the chat message
-						// (either nil mcpResponse, missing execute-tool payload, or nil ChatMessage).
-						channelToolResults <- createToolResultMessage(toolCall, "", nil)
+				mcpResponse, toolErr := executeToolFunc(toolCtx, mcpRequest)
+				if toolErr != nil {
+					// Check if this is a per-user auth-required error
+					var authErr *schemas.MCPAuthRequiredError
+					if errors.As(toolErr, &authErr) {
+						authRequiredOnce.Do(func() {
+							authRequiredErr = authErr
+						})
+						return createToolResultMessage(toolCall, "", toolErr)
 					}
-				}(toolCall)
+					a.logger.Warn("Tool execution failed: %v", toolErr)
+					return createToolResultMessage(toolCall, "", toolErr)
+				}
+				if mcpResponse != nil && mcpResponse.ChatMessage != nil {
+					return mcpResponse.ChatMessage
+				}
+				// Fallback: empty result when mcpResponse is missing the chat message
+				// (either nil mcpResponse, missing execute-tool payload, or nil ChatMessage).
+				return createToolResultMessage(toolCall, "", nil)
 			}
-			wg.Wait()
-			close(channelToolResults)
+			toolResults := toolfanout.Run(ctx, autoExecutableTools, isCodeModeCall, runToolCall, cancelledToolCallResult)
 
 			// If any tool required per-user OAuth, stop the agent loop and return the error
 			if authRequiredErr != nil {
@@ -381,10 +376,8 @@ func (a *AgentModeExecutor) executeAgent(
 			}
 
 			// Collect tool results
-			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools)+len(guidedResults))
-			for toolResult := range channelToolResults {
-				executedToolResults = append(executedToolResults, toolResult)
-			}
+			executedToolResults = make([]*schemas.ChatMessage, 0, len(toolResults)+len(guidedResults))
+			executedToolResults = append(executedToolResults, toolResults...)
 			executedToolResults = append(executedToolResults, guidedResults...)
 
 			// Track executed tool results and calls across all iterations
@@ -620,4 +613,20 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 	}
 
 	return allClientNames, allowedTools
+}
+
+// isCodeModeCall reports whether a tool call runs a code mode tool, which never
+// waits for one of a turn's concurrent call slots.
+func isCodeModeCall(toolCall schemas.ChatAssistantMessageToolCall) bool {
+	return toolCall.Function.Name != nil && IsCodeModeTool(*toolCall.Function.Name)
+}
+
+// errToolCallCancelled is the result of a tool call that was not run because its
+// request ended while the call waited for a slot.
+var errToolCallCancelled = errors.New("tool call cancelled: the request ended before it ran")
+
+// cancelledToolCallResult answers a tool call that was not run because its
+// request ended while it waited for a slot.
+func cancelledToolCallResult(toolCall schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+	return createToolResultMessage(toolCall, "", errToolCallCancelled)
 }

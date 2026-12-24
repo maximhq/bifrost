@@ -506,7 +506,7 @@ func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, pro
 		usage:     func() *schemas.BifrostLLMUsage { return session.usage },
 		advance: func() {
 			assistant, injected := session.endTurn()
-			results := executeInjectedCalls(injected, func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+			results := executeInjectedCalls(ctx, set, injected, func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
 				return bifrost.executeInjectedCall(ctx, set, call)
 			})
 			next := *turn
@@ -546,7 +546,7 @@ func (bifrost *Bifrost) startInjectedResponsesStream(ctx *schemas.BifrostContext
 		usage:     func() *schemas.BifrostLLMUsage { return session.usage },
 		advance: func() {
 			items, injected := session.endTurn()
-			results := executeInjectedCalls(injected, func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+			results := executeInjectedCalls(ctx, set, injected, func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
 				return bifrost.executeInjectedCall(ctx, set, call)
 			})
 			next := *turn

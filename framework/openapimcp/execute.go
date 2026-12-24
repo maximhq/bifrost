@@ -51,7 +51,7 @@ func NewExecutor(opts ServerOptions) (*Executor, error) {
 	// BuildRequest then uses.
 	servedPerOperation := base == "" && !opts.BaseURLExplicit && operationServersCover(opts.Synthesis)
 	if !servedPerOperation && !isAbsoluteHTTPURL(base) {
-		return nil, fmt.Errorf("base URL %q must be an absolute http(s) URL", base)
+		return nil, fmt.Errorf("base URL %q must be an absolute http(s) URL", redactedURL(base))
 	}
 	// The client carries the network policy (SSRF guard, proxy, TLS); there is
 	// no safe default to fall back to.
@@ -87,12 +87,17 @@ func (e *Executor) BuildRequest(ctx context.Context, tool *Tool, args map[string
 	op := tool.Operation
 
 	base := e.baseURL
+	// Request-time errors are returned to the caller as the tool result, so they never
+	// quote a server or base URL, whose query or userinfo can hold a credential.
+	if !e.baseURLExplicit && op.ServersUnresolved {
+		// The operation's own servers are relative and could not be resolved (no
+		// spec_url or $self): it is refused rather than sent to the document's
+		// server, which may be a different endpoint.
+		return nil, errOperationServerUnresolved
+	}
 	if !e.baseURLExplicit && len(op.Servers) > 0 {
-		// The operation names its own server. A relative one that could not be
-		// resolved (no spec_url or $self) is refused rather than replaced by
-		// the document's server, which may be a different endpoint.
 		if !isAbsoluteHTTPURL(op.Servers[0]) {
-			return nil, fmt.Errorf("operation server %q is relative and could not be resolved; set openapi_config.spec_url or base_url", op.Servers[0])
+			return nil, errOperationServerUnresolved
 		}
 		base = strings.TrimSuffix(op.Servers[0], "/")
 	}
@@ -185,9 +190,7 @@ func (e *Executor) BuildRequest(ctx context.Context, tool *Tool, args map[string
 					}
 					concrete := arg
 					concrete.Name = strings.Replace(arg.Name, placeholder, key, 1)
-					before := countQueryValues(query)
-					addQueryValue(query, concrete, entries[key])
-					emitted += countQueryValues(query) - before
+					emitted += addQueryValue(query, concrete, entries[key])
 				}
 				if emitted == 0 && arg.Required && !isConfigured(configured, arg) {
 					return nil, fmt.Errorf("missing required %s parameter %q", arg.Location, arg.Name)
@@ -216,6 +219,12 @@ func (e *Executor) BuildRequest(ctx context.Context, tool *Tool, args map[string
 	if strings.Contains(path, "{") {
 		return nil, fmt.Errorf("path %q has unresolved parameters", path)
 	}
+	// A raw querystring is sent as given, so a control character in it would
+	// make the request URL unparsable once the credentials are merged in. It
+	// is refused here, naming neither the argument's text nor any credential.
+	if hasControlCharacter(rawQuerystring) {
+		return nil, errors.New("querystring argument holds a control character; percent-encode it")
+	}
 
 	bodyReader, contentType, err := e.encodeBody(tool, args)
 	if err != nil {
@@ -227,7 +236,7 @@ func (e *Executor) BuildRequest(ctx context.Context, tool *Tool, args map[string
 	// operation path extends its path.
 	baseURL, err := url.Parse(base)
 	if err != nil || base == "" {
-		return nil, fmt.Errorf("base URL %q is not usable: %v", base, err)
+		return nil, errors.New("the upstream base URL is not usable; check openapi_config.base_url")
 	}
 	// The base URL's own query is configuration, and query credentials are set
 	// over everything: under each of those names the configured value is the
@@ -254,7 +263,9 @@ func (e *Executor) BuildRequest(ctx context.Context, tool *Tool, args map[string
 
 	req, err := http.NewRequestWithContext(ctx, op.Method, target, bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("building request: %w", err)
+		// The target holds the query credentials and the model's arguments, and
+		// the parser's error quotes it, so the error is a fixed text.
+		return nil, errors.New("building request: the request URL is not valid")
 	}
 
 	// Cookies merge by name across the same layers as headers: the resolver's,
@@ -548,15 +559,16 @@ func formatResponse(resp *http.Response, body []byte, truncated bool, limit int)
 	return mcp.NewToolResultText(text)
 }
 
-// addQueryValue serializes one query argument honoring explode/style.
-func addQueryValue(q url.Values, arg ArgBinding, value any) {
+// addQueryValue serializes one query argument honoring explode/style and
+// returns how many name=value pairs it added.
+func addQueryValue(q url.Values, arg ArgBinding, value any) int {
 	switch v := value.(type) {
 	case []any:
 		if arg.Explode {
 			for _, item := range v {
 				q.Add(arg.Name, stringify(item, ","))
 			}
-			return
+			return len(v)
 		}
 		q.Add(arg.Name, stringify(v, delimiterFor(arg.Style)))
 	case map[string]any:
@@ -565,10 +577,12 @@ func addQueryValue(q url.Values, arg ArgBinding, value any) {
 			for _, key := range sortedKeys(v) {
 				q.Add(arg.Name+"["+key+"]", stringify(v[key], ","))
 			}
+			return len(v)
 		case arg.Explode:
 			for _, key := range sortedKeys(v) {
 				q.Add(key, stringify(v[key], ","))
 			}
+			return len(v)
 		case arg.Style == "" || arg.Style == "form":
 			q.Add(arg.Name, strings.Join(objectPairs(v), ","))
 		default:
@@ -578,15 +592,33 @@ func addQueryValue(q url.Values, arg ArgBinding, value any) {
 	default:
 		q.Add(arg.Name, stringify(v, ","))
 	}
+	return 1
 }
 
-// countQueryValues is the number of name=value pairs q encodes.
-func countQueryValues(q url.Values) int {
-	n := 0
-	for _, vals := range q {
-		n += len(vals)
+// hasControlCharacter reports whether s holds an ASCII control character
+// (below 0x20, or DEL), which a URL cannot carry unencoded.
+func hasControlCharacter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return true
+		}
 	}
-	return n
+	return false
+}
+
+// errOperationServerUnresolved refuses an operation whose own server is relative
+// and could not be resolved, without quoting that server.
+var errOperationServerUnresolved = errors.New("the operation's server is relative and could not be resolved; set openapi_config.spec_url or base_url")
+
+// redactedURL returns only the scheme, host and path of raw, so a configuration
+// message can name the endpoint without the userinfo, query, fragment or opaque
+// data that may carry a credential. A value that does not parse is not quoted.
+func redactedURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(unparsable URL)"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
 // objectPairs flattens an object to key,value,key,value in key order, the
