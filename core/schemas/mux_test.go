@@ -3298,3 +3298,68 @@ func TestStopSequenceAndStopDetails_SurviveChatResponsesConversion(t *testing.T)
 		assertStop(t, "terminal chunk", chunk.Choices[0].StopSequence, chunk.Choices[0].StopDetails)
 	})
 }
+
+// Both length finish reasons must reach the Responses API as the same truncated
+// turn, on the non-streaming response and on the stream's terminal event.
+func TestChatToResponses_LengthFinishReasonsAreIncomplete(t *testing.T) {
+	toolCall := ChatAssistantMessageToolCall{
+		ID:   Ptr("call_1"),
+		Type: Ptr("function"),
+		Function: ChatAssistantMessageToolCallFunction{
+			Name:      Ptr("write_file"),
+			Arguments: `{"path": "notes.txt", "content": "line 1`,
+		},
+	}
+	assertTruncated := func(t *testing.T, resp *BifrostResponsesResponse) {
+		t.Helper()
+		if resp == nil || resp.Status == nil || *resp.Status != ResponsesResponseStatusIncomplete {
+			t.Fatalf("expected status incomplete, got %+v", resp)
+		}
+		if resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason != ResponsesResponseIncompleteReasonMaxOutputTokens {
+			t.Fatalf("expected incomplete_details.reason max_output_tokens, got %+v", resp.IncompleteDetails)
+		}
+		if resp.StopReason == nil || *resp.StopReason != string(BifrostFinishReasonLength) {
+			t.Fatalf("expected stop_reason length, got %v", resp.StopReason)
+		}
+	}
+
+	for _, finishReason := range []string{"length", "model_length"} {
+		t.Run(finishReason+"/non-streaming", func(t *testing.T) {
+			assertTruncated(t, (&BifrostChatResponse{
+				Choices: []BifrostResponseChoice{{
+					FinishReason: Ptr(finishReason),
+					ChatNonStreamResponseChoice: &ChatNonStreamResponseChoice{Message: &ChatMessage{
+						Role:                 ChatMessageRoleAssistant,
+						ChatAssistantMessage: &ChatAssistantMessage{ToolCalls: []ChatAssistantMessageToolCall{toolCall}},
+					}},
+				}},
+			}).ToBifrostResponsesResponse())
+		})
+
+		t.Run(finishReason+"/streaming", func(t *testing.T) {
+			state := AcquireChatToResponsesStreamState()
+			defer ReleaseChatToResponsesStreamState(state)
+
+			events := (&BifrostChatResponse{
+				ID:    "chatcmpl-test",
+				Model: "test-model",
+				Choices: []BifrostResponseChoice{{
+					FinishReason: Ptr(finishReason),
+					ChatStreamResponseChoice: &ChatStreamResponseChoice{Delta: &ChatStreamResponseChoiceDelta{
+						Role:      Ptr(string(ChatMessageRoleAssistant)),
+						ToolCalls: []ChatAssistantMessageToolCall{toolCall},
+					}},
+				}},
+			}).ToBifrostResponsesStreamResponse(state)
+
+			if len(events) == 0 {
+				t.Fatal("expected stream events")
+			}
+			terminal := events[len(events)-1]
+			if terminal.Type != ResponsesStreamResponseTypeIncomplete {
+				t.Fatalf("expected terminal event %q, got %q", ResponsesStreamResponseTypeIncomplete, terminal.Type)
+			}
+			assertTruncated(t, terminal.Response)
+		})
+	}
+}

@@ -1710,9 +1710,13 @@ func sanitizeChatToolChoiceForFallback(toolChoice *ChatToolChoice, tools []ChatT
 // RESPONSE CONVERSION METHODS
 // =============================================================================
 
+// finishReasonModelLength is Mistral's finish_reason for a turn cut at the model's
+// length limit. The Responses conversion treats it as "length".
+const finishReasonModelLength = "model_length"
+
 func responsesStatusFromChatFinishReason(finishReason string) (status string, incompleteDetails *ResponsesResponseIncompleteDetails, mapped bool) {
 	switch finishReason {
-	case string(BifrostFinishReasonLength):
+	case string(BifrostFinishReasonLength), finishReasonModelLength:
 		return "incomplete", &ResponsesResponseIncompleteDetails{Reason: ResponsesResponseIncompleteReasonMaxOutputTokens}, true
 	case "content_filter", "guardrail_intervened":
 		return "incomplete", &ResponsesResponseIncompleteDetails{Reason: ResponsesResponseIncompleteReasonContentFilter}, true
@@ -1745,6 +1749,10 @@ func responsesStopReasonFromChatFinishReason(finishReason *string) *string {
 	}
 	if _, _, mapped := responsesStatusFromChatFinishReason(*finishReason); !mapped {
 		return nil
+	}
+	// Converters downstream of stop_reason only know "length".
+	if *finishReason == finishReasonModelLength {
+		return Ptr(string(BifrostFinishReasonLength))
 	}
 	return Ptr(*finishReason)
 }
