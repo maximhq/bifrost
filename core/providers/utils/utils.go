@@ -5493,7 +5493,7 @@ func GetBudgetTokensFromReasoningEffort(
 	}
 
 	if minBudgetTokens > maxTokens {
-		return 0, fmt.Errorf("max_tokens must be greater than %d for reasoning", minBudgetTokens)
+		return 0, InvalidRequestErrorf("max_tokens must be greater than %d for reasoning", minBudgetTokens)
 	}
 
 	// Defensive defaults
