@@ -15595,6 +15595,69 @@
           }
         },
         {
+          "name": "[EXPECT-403] vertex batch create writing output to a bucket the key does not list - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('batch create with an unlisted output exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('batch create with an unlisted output is refused by the key bucket list, before any Google call - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_gcs_config');",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('bifrost-harness-unlisted');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "{{vertexBucketListKeyId}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"vertex/gcs-bucket-list-harness-unused\", \"input_file_id\": \"gs://bifrost-harness-listed/uploads/in.jsonl\", \"endpoint\": \"/v1/chat/completions\", \"completion_window\": \"24h\", \"output_folder\": {\"url\": \"gs://bifrost-harness-unlisted/out/\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/batches",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "batches"
+              ]
+            }
+          }
+        },
+        {
           "name": "[EXPECT-200] vertex bucket list cleanup: delete the key - vertex bucket list",
           "event": [
             {

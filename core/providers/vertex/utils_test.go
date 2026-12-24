@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3657,6 +3658,378 @@ func TestVertexFileOperationsServeListedBuckets(t *testing.T) {
 	}
 }
 
+// BatchCreate refuses an input or output location outside the key's bucket list before a token is
+// attached or a request is sent.
+func TestVertexBatchCreateFollowsTheKeyBucketList(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	key.ID = "listed"
+	key.VertexKeyConfig.BatchGCSConfig = &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files", Prefix: "uploads/"}}}
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	model := "gemini-2.5-flash"
+
+	requireForbidden := func(t *testing.T, bifrostErr *schemas.BifrostError) {
+		t.Helper()
+		if bifrostErr == nil {
+			t.Fatal("expected a refusal, got none")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected status 403, got %v (error: %+v)", bifrostErr.StatusCode, bifrostErr.Error)
+		}
+		if calls := upstreamCalls.Load(); calls != 0 {
+			t.Fatalf("expected no upstream request, got %d", calls)
+		}
+	}
+
+	t.Run("batch output location", func(t *testing.T) {
+		_, bifrostErr := provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
+			Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/uploads/in.jsonl",
+			OutputFolder: &schemas.BatchOutputFolder{URL: "gs://other-bucket/out/"},
+		})
+		requireForbidden(t, bifrostErr)
+	})
+	t.Run("batch input location", func(t *testing.T) {
+		_, bifrostErr := provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
+			Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/private/in.jsonl",
+			OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+		})
+		requireForbidden(t, bifrostErr)
+	})
+}
+
+// BatchCreate refuses an inline batch whose generated input or job body names a location outside
+// the key's list before anything is uploaded, and checks a file batch's job body and the manifest
+// it reads. The manifest read is bounded to 100 MiB.
+func TestVertexBatchCreateInlineAndFileBatchesFollowTheKeyBucketList(t *testing.T) {
+	listed := func() schemas.Key {
+		return schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+			{BucketName: "team-files", Prefix: "uploads/"},
+			{BucketName: "team-open"},
+		}}}}
+	}
+
+	t.Run("an inline batch is refused before its input is uploaded", func(t *testing.T) {
+		model := "gemini-2.5-flash"
+		inlineItem := func(fileURI string) schemas.BatchRequestItem {
+			parts := []any{map[string]any{"text": "hi"}}
+			if fileURI != "" {
+				parts = append(parts, map[string]any{"fileData": map[string]any{"mimeType": "application/pdf", "fileUri": fileURI}})
+			}
+			return schemas.BatchRequestItem{CustomID: "one", Body: map[string]any{"contents": []any{map[string]any{"role": "user", "parts": parts}}}}
+		}
+		cases := map[string]*schemas.BifrostBatchCreateRequest{
+			"extra_params move the output outside the list": {
+				Provider: schemas.Vertex, Model: &model, Requests: []schemas.BatchRequestItem{inlineItem("")},
+				OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+				ExtraParams:  map[string]any{"outputConfig": map[string]any{"gcsDestination": map[string]any{"outputUriPrefix": "gs://other-bucket/x/"}}},
+			},
+			"an inline request names a file outside the list": {
+				Provider: schemas.Vertex, Model: &model,
+				Requests:     []schemas.BatchRequestItem{{CustomID: "zero", Body: map[string]any{"contents": []any{}}}, inlineItem("gs://other-bucket/doc.pdf")},
+				OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+			},
+		}
+		for name, request := range cases {
+			t.Run(name, func(t *testing.T) {
+				var uploads, jobCreates atomic.Int32
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case strings.HasPrefix(r.URL.Path, "/upload/storage/v1"):
+						uploads.Add(1)
+					case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+						jobCreates.Add(1)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"name":"uploads/bifrost-batch-input/job-input.jsonl","bucket":"team-files"}`))
+				}))
+				key.ID = "listed"
+				key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+
+				_, bifrostErr := provider.BatchCreate(ctx, key, request)
+				if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected the bucket list 403, got %+v", bifrostErr)
+				}
+				if got := uploads.Load(); got != 0 {
+					t.Fatalf("the generated input was uploaded %d times before the refusal, want 0", got)
+				}
+				if got := jobCreates.Load(); got != 0 {
+					t.Fatalf("the job was created %d times, want 0", got)
+				}
+			})
+		}
+
+		t.Run("an inline batch inside the list is uploaded and created", func(t *testing.T) {
+			var uploads, jobCreates atomic.Int32
+			// The job must name the object that was uploaded, not only follow an upload.
+			var uploadedURI string
+			var jobInputs []string
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				switch {
+				case strings.HasPrefix(r.URL.Path, "/upload/storage/v1"):
+					uploads.Add(1)
+					bucket := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/upload/storage/v1/b/"), "/o")
+					// The object name is in the multipart metadata part.
+					if _, rest, ok := strings.Cut(string(body), `"name":"`); ok {
+						name, _, _ := strings.Cut(rest, `"`)
+						uploadedURI = "gs://" + bucket + "/" + name
+					}
+				case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+					jobCreates.Add(1)
+					var job struct {
+						InputConfig struct {
+							GCSSource struct {
+								URIs []string `json:"uris"`
+							} `json:"gcsSource"`
+						} `json:"inputConfig"`
+					}
+					_ = json.Unmarshal(body, &job)
+					jobInputs = job.InputConfig.GCSSource.URIs
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_PENDING"}`))
+			}))
+			key.ID = "listed"
+			key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			_, bifrostErr := provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
+				Provider: schemas.Vertex, Model: &model, Requests: []schemas.BatchRequestItem{inlineItem("gs://team-files/uploads/doc.pdf")},
+				OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+			})
+			if bifrostErr != nil {
+				t.Fatalf("unexpected error: %+v", bifrostErr.Error)
+			}
+			if uploads.Load() != 1 || jobCreates.Load() != 1 {
+				t.Fatalf("uploads = %d, job creates = %d; want 1 and 1", uploads.Load(), jobCreates.Load())
+			}
+			if uploadedURI == "" || len(jobInputs) != 1 || jobInputs[0] != uploadedURI {
+				t.Fatalf("the job reads %v, want the uploaded object %q", jobInputs, uploadedURI)
+			}
+		})
+
+		// extra_params can point an inline batch at another manifest. The job then reads that
+		// manifest, so it is checked before anything is written, and the generated input,
+		// which the job would never read, is not uploaded.
+		for name, tc := range map[string]struct {
+			manifestFile string
+			wantStatus   int // 0: created
+		}{
+			"a replacement manifest inside the list is checked and nothing is uploaded":              {manifestFile: "gs://team-files/uploads/doc.pdf"},
+			"a replacement manifest that names a file outside the list is refused before any upload": {manifestFile: "gs://other-bucket/doc.pdf", wantStatus: http.StatusForbidden},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var uploads, jobCreates, reads atomic.Int32
+				manifest := `{"request":{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"` + tc.manifestFile + `"}}]}]}}` + "\n"
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case strings.HasPrefix(r.URL.Path, "/upload/storage/v1"):
+						uploads.Add(1)
+						_, _ = w.Write([]byte(`{"name":"uploads/out-input.jsonl","bucket":"team-files"}`))
+					case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+						jobCreates.Add(1)
+						_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_PENDING"}`))
+					case r.URL.Query().Get("alt") == "media":
+						reads.Add(1)
+						_, _ = w.Write([]byte(manifest))
+					default:
+						_, _ = w.Write([]byte(`{"name":"uploads/replacement.jsonl","bucket":"team-files","generation":"7","size":"` + strconv.Itoa(len(manifest)) + `"}`))
+					}
+				}))
+				key.ID = "listed"
+				key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+
+				_, bifrostErr := provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, Requests: []schemas.BatchRequestItem{inlineItem("gs://team-files/uploads/doc.pdf")},
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+					ExtraParams:  map[string]any{"inputConfig": map[string]any{"gcsSource": map[string]any{"uris": []any{"gs://team-files/uploads/replacement.jsonl"}}}},
+				})
+				if tc.wantStatus == 0 {
+					if bifrostErr != nil {
+						t.Fatalf("unexpected error: %+v", bifrostErr.Error)
+					}
+					if jobCreates.Load() != 1 {
+						t.Fatalf("job creates = %d, want 1", jobCreates.Load())
+					}
+				} else if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tc.wantStatus {
+					t.Fatalf("expected status %d, got %+v", tc.wantStatus, bifrostErr)
+				}
+				if got := uploads.Load(); got != 0 {
+					t.Fatalf("the unused generated input was uploaded %d times, want 0", got)
+				}
+				if got := reads.Load(); got != 1 {
+					t.Fatalf("the replacement manifest was read %d times, want once", got)
+				}
+			})
+		}
+	})
+	t.Run("file batches follow the job body and the manifest that are sent", func(t *testing.T) {
+		model := "gemini-2.5-flash"
+		manifest := func(fileURI string) string {
+			return `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"},{"fileData":{"mimeType":"application/pdf","fileUri":"` + fileURI + `"}}]}]}}` + "\n"
+		}
+		tests := []struct {
+			name       string
+			request    *schemas.BifrostBatchCreateRequest
+			manifest   string
+			size       string
+			wantStatus int // 0: created
+			wantPaths  map[string]string
+			wantReads  int32
+			// readFrom is the manifest the job reads, the only object the test serves; empty
+			// means the request's InputFileID.
+			readFrom string
+		}{
+			{
+				name: "extra_params that move a file batch's output into the list are honored",
+				request: &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/uploads/in.jsonl",
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://other-bucket/out/"},
+					ExtraParams:  map[string]any{"outputConfig": map[string]any{"gcsDestination": map[string]any{"outputUriPrefix": "gs://team-files/uploads/out/"}}},
+				},
+				manifest:  manifest("gs://team-files/uploads/doc.pdf"),
+				wantPaths: map[string]string{"outputConfig.gcsDestination.outputUriPrefix": "gs://team-files/uploads/out/"},
+				wantReads: 1,
+			},
+			{
+				name: "extra_params that move a file batch's input into the list are honored",
+				request: &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, InputFileID: "gs://other-bucket/in.jsonl",
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+					ExtraParams:  map[string]any{"inputConfig": map[string]any{"gcsSource": map[string]any{"uris": []any{"gs://team-files/uploads/in.jsonl"}}}},
+				},
+				manifest:  manifest("gs://team-files/uploads/doc.pdf"),
+				wantPaths: map[string]string{"inputConfig.gcsSource.uris.0": "gs://team-files/uploads/in.jsonl"},
+				wantReads: 1,
+				readFrom:  "gs://team-files/uploads/in.jsonl",
+			},
+			{
+				name: "a manifest inside the list is read and the job is created",
+				request: &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/uploads/in.jsonl",
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+				},
+				manifest:  manifest("gs://team-files/uploads/doc.pdf"),
+				wantReads: 1,
+			},
+			{
+				name: "a manifest line that names a file outside the list is refused",
+				request: &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/uploads/in.jsonl",
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+				},
+				manifest:   manifest("gs://team-files/uploads/doc.pdf") + manifest("gs://other-bucket/doc.pdf"),
+				wantStatus: http.StatusForbidden,
+				wantReads:  1,
+			},
+			{
+				name: "a manifest over the size limit is refused without being read",
+				request: &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/uploads/in.jsonl",
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+				},
+				manifest:   manifest("gs://team-files/uploads/doc.pdf"),
+				size:       "209715200",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name: "a wildcard input cannot be read line by line and is refused",
+				request: &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.Vertex, Model: &model, InputFileID: "gs://team-files/uploads/*.jsonl",
+					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
+				},
+				wantStatus: http.StatusBadRequest,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var reads, jobCreates, strayReads atomic.Int32
+				var jobBody, readRange atomic.Value
+				readFrom := tt.readFrom
+				if readFrom == "" {
+					readFrom = tt.request.InputFileID
+				}
+				manifestPath := "/b/" + strings.Replace(strings.TrimPrefix(readFrom, "gs://"), "/", "/o/", 1)
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case strings.HasPrefix(r.URL.Path, "/storage/v1/") && !strings.HasSuffix(r.URL.Path, manifestPath):
+						// Any object but the manifest the job reads: checking it proves nothing.
+						strayReads.Add(1)
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"error":{"code":404,"message":"not found"}}`))
+					case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+						jobCreates.Add(1)
+						body, _ := io.ReadAll(r.Body)
+						jobBody.Store(string(body))
+						_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_PENDING"}`))
+					case r.URL.Query().Get("alt") == "media":
+						reads.Add(1)
+						readRange.Store(r.Header.Get("Range"))
+						if r.URL.Query().Get("generation") != "7" {
+							// The object was replaced after its size was checked: a read by name
+							// gets the replacement, which names a file outside the list.
+							_, _ = w.Write([]byte(manifest("gs://other-bucket/swapped.pdf")))
+							return
+						}
+						_, _ = w.Write([]byte(tt.manifest))
+					default:
+						size := tt.size
+						if size == "" {
+							size = strconv.Itoa(len(tt.manifest))
+						}
+						_, _ = w.Write([]byte(`{"name":"uploads/in.jsonl","bucket":"team-files","generation":"7","size":"` + size + `"}`))
+					}
+				}))
+				key.ID = "listed"
+				key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+
+				_, bifrostErr := provider.BatchCreate(ctx, key, tt.request)
+				if tt.wantStatus == 0 {
+					if bifrostErr != nil {
+						t.Fatalf("unexpected error: %+v", bifrostErr.Error)
+					}
+					if got := jobCreates.Load(); got != 1 {
+						t.Fatalf("job creates = %d, want 1", got)
+					}
+				} else {
+					if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tt.wantStatus {
+						t.Fatalf("expected status %d, got %+v", tt.wantStatus, bifrostErr)
+					}
+					if got := jobCreates.Load(); got != 0 {
+						t.Fatalf("the job was created %d times, want 0", got)
+					}
+				}
+				if got := reads.Load(); got != tt.wantReads {
+					t.Fatalf("manifest reads = %d, want %d", got, tt.wantReads)
+				}
+				if got, _ := readRange.Load().(string); tt.wantReads > 0 && got != "bytes=0-"+strconv.Itoa(vertexBatchManifestMaxBytes) {
+					t.Fatalf("manifest read Range = %q, want it bounded to the manifest limit", got)
+				}
+				if got := strayReads.Load(); got != 0 {
+					t.Fatalf("%d storage requests named an object other than %s, the manifest the job reads", got, readFrom)
+				}
+				body, _ := jobBody.Load().(string)
+				for path, want := range tt.wantPaths {
+					if got := gjson.Get(body, path).String(); got != want {
+						t.Errorf("sent job body %s = %q, want %q; body: %s", path, got, want, body)
+					}
+				}
+			})
+		}
+	})
+}
+
 // A gs:// value Bifrost sends to Vertex in a request body (a fileUri merged from extra_params,
 // an embedding or Veo input, a Veo or Imagen output folder, a field only extra_params name) is read
 // or written by Vertex with the key's credentials, so it follows the key's bucket list: outside
@@ -4387,4 +4760,137 @@ func BenchmarkKeysAllowingGCSObject(b *testing.B) {
 			}
 		})
 	}
+}
+
+// The bucket list is applied to the job body that is sent, so the locations are read in
+// every spelling Vertex accepts and every time a field appears.
+func TestVertexBatchJobGCSLocations(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		want        []string
+		wantOutputs []string
+	}{
+		{
+			name: "typed body",
+			body: `{"displayName":"job","inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://in/a.jsonl","gs://in/b.jsonl"]}},"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://out/dir/"}}}`,
+			want: []string{"gs://in/a.jsonl", "gs://in/b.jsonl"}, wantOutputs: []string{"gs://out/dir/"},
+		},
+		{
+			name: "snake case fields",
+			body: `{"input_config":{"gcs_source":{"uris":["gs://in/a.jsonl"]}},"output_config":{"gcs_destination":{"output_uri_prefix":"gs://out/dir/"}}}`,
+			want: []string{"gs://in/a.jsonl"}, wantOutputs: []string{"gs://out/dir/"},
+		},
+		{
+			name:        "a repeated field is read every time",
+			body:        `{"outputConfig":{"gcsDestination":{"outputUriPrefix":"gs://one/"}},"outputConfig":{"gcsDestination":{"outputUriPrefix":"gs://two/"}}}`,
+			wantOutputs: []string{"gs://one/", "gs://two/"},
+		},
+		{
+			name: "a job without cloud storage locations",
+			body: `{"inputConfig":{"bigquerySource":{"inputUri":"bq://p.d.t"}},"outputConfig":{"bigqueryDestination":{"outputUri":"bq://p.d"}}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inputs, outputs := vertexBatchJobGCSLocations([]byte(tt.body))
+			if !reflect.DeepEqual(inputs, tt.want) || !reflect.DeepEqual(outputs, tt.wantOutputs) {
+				t.Fatalf("inputs = %v, outputs = %v; want %v and %v", inputs, outputs, tt.want, tt.wantOutputs)
+			}
+		})
+	}
+}
+
+// Batch locations follow the key's bucket list the way file operations do: the results a
+// finished job wrote, the output folder in either spelling, and the input Bifrost generates
+// for an inline batch.
+func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
+	listed := func() schemas.Key {
+		return schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+			{BucketName: "team-files", Prefix: "uploads/"},
+			{BucketName: "team-open"},
+		}}}}
+	}
+	open := schemas.Key{ID: "open", VertexKeyConfig: &schemas.VertexKeyConfig{}}
+
+	t.Run("an output folder is accepted with or without its trailing slash", func(t *testing.T) {
+		for _, uri := range []string{"gs://team-files/uploads", "gs://team-files/uploads/", "gs://team-files/uploads/out"} {
+			if _, bifrostErr := keysAllowingGCSFolderURI([]schemas.Key{listed()}, uri); bifrostErr != nil {
+				t.Errorf("folder %q is inside the listed prefix: %s", uri, bifrostErr.Error.Message)
+			}
+		}
+		for _, uri := range []string{"gs://team-files/uploads-archive", "gs://team-files/private/", "gs://team-files/"} {
+			if _, bifrostErr := keysAllowingGCSFolderURI([]schemas.Key{listed()}, uri); bifrostErr == nil {
+				t.Errorf("folder %q is outside the listed prefix", uri)
+			}
+		}
+	})
+
+	t.Run("generated inline input stays inside the prefix that covers the output", func(t *testing.T) {
+		key := listed()
+		for _, outKey := range []string{"uploads/", "uploads", "uploads/out/"} {
+			inputPrefix := vertexBatchInputPrefix(key, "team-files", outKey)
+			objectKey := gcsObjectKey(inputPrefix, "job-input.jsonl")
+			if !keyAllowsGCSObject(key, "team-files", objectKey) {
+				t.Errorf("output %q put the input at %q, which the key may not write", outKey, objectKey)
+			}
+		}
+		// A prefix with repeated separators is taken as written: "uploads//" is not "uploads/".
+		doubled := schemas.Key{ID: "doubled", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+			{BucketName: "team-files", Prefix: "uploads//"},
+		}}}}
+		for _, outKey := range []string{"uploads//", "uploads//out/"} {
+			inputPrefix := vertexBatchInputPrefix(doubled, "team-files", outKey)
+			objectKey := gcsObjectKey(inputPrefix, "job-input.jsonl")
+			if !keyAllowsGCSObject(doubled, "team-files", objectKey) {
+				t.Errorf("output %q under prefix uploads// put the input at %q, which the key may not write", outKey, objectKey)
+			}
+		}
+		// A sibling of the output is kept wherever the key may write it.
+		if got := vertexBatchInputPrefix(key, "team-files", "uploads/out/"); got != "uploads/input" {
+			t.Errorf("input prefix = %q, want the output's sibling uploads/input", got)
+		}
+		if got := vertexBatchInputPrefix(open, "anything", "out/"); got != "input" {
+			t.Errorf("input prefix for a key with no list = %q, want input", got)
+		}
+		if got := vertexBatchInputPrefix(key, "team-open", "out/"); got != "input" {
+			t.Errorf("input prefix in a listed bucket with no prefix = %q, want input", got)
+		}
+	})
+
+	t.Run("a key that lists no bucket does not have its job body scanned", func(t *testing.T) {
+		body := []byte(`{"inputConfig":{"gcsSource":{"uris":["gs://in/a.jsonl"]}},"outputConfig":{"gcsDestination":{"outputUriPrefix":"gs://out/dir/"}}}`)
+		if bifrostErr := vertexBatchJobLocationsRefusal(open, body); bifrostErr != nil {
+			t.Fatalf("unexpected refusal: %s", bifrostErr.Error.Message)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = vertexBatchJobLocationsRefusal(open, body) }); allocs != 0 {
+			t.Fatalf("an unrestricted key paid %.0f allocations for the body scan", allocs)
+		}
+		if bifrostErr := vertexBatchJobLocationsRefusal(listed(), body); bifrostErr == nil {
+			t.Fatal("a restricted key's job body is still checked")
+		}
+		ok := []byte(`{"inputConfig":{"gcsSource":{"uris":["gs://team-files/uploads/a.jsonl"]}},"outputConfig":{"gcsDestination":{"outputUriPrefix":"gs://team-files/uploads"}}}`)
+		if bifrostErr := vertexBatchJobLocationsRefusal(listed(), ok); bifrostErr != nil {
+			t.Fatalf("a body naming listed locations is accepted: %s", bifrostErr.Error.Message)
+		}
+	})
+}
+
+// The job body check runs on every batch create. A key that lists no buckets pays a nil check.
+func BenchmarkVertexBatchJobLocationsRefusal(b *testing.B) {
+	body := []byte(`{"displayName":"job","inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://team-files/uploads/a.jsonl"]}},"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://team-files/uploads/out/"}}}`)
+	open := schemas.Key{ID: "open", VertexKeyConfig: &schemas.VertexKeyConfig{}}
+	listed := schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files", Prefix: "uploads/"}}}}}
+	b.Run("no bucket list", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = vertexBatchJobLocationsRefusal(open, body)
+		}
+	})
+	b.Run("listed bucket and prefix", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = vertexBatchJobLocationsRefusal(listed, body)
+		}
+	})
 }
