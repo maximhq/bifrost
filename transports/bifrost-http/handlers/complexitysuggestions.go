@@ -15,6 +15,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
@@ -38,9 +39,25 @@ type ComplexitySuggestionManager interface {
 	// ComplexitySuggestionRouter reports whether a router exists and the
 	// phrase bank version it serves.
 	ComplexitySuggestionRouter(routerID string) (version string, ok bool)
+	// ValidateComplexitySuggestionClassifier refuses a router that a call
+	// made for routers of classifier (complexity.ClassifierSemantic or
+	// complexity.ClassifierDecision) cannot serve, before the call reads
+	// anything for it.
+	ValidateComplexitySuggestionClassifier(routerID, classifier string) error
 	StartComplexitySuggestionRun(ctx context.Context, routerID string, window time.Duration) (string, error)
 	EstimateComplexitySuggestionRun(ctx context.Context, routerID string, window time.Duration) (suggestrun.Estimate, error)
 	TestComplexitySuggestionPhrases(ctx context.Context, routerID string, phrases []complexity.SuggestionPhrase, examples []suggestrun.TestExample) (suggestrun.PhraseTest, error)
+	// StartComplexityImpactCheck queues an impact check of a decision-model
+	// router's draft; ComplexityImpactCheck and CancelComplexityImpactCheck
+	// read and stop one of a router's checks.
+	StartComplexityImpactCheck(ctx context.Context, meta routing.ComplexityImpactCheckMeta) (string, error)
+	// ValidateComplexityImpactCheck refuses what StartComplexityImpactCheck
+	// would refuse, without queuing anything.
+	ValidateComplexityImpactCheck(ctx context.Context, meta routing.ComplexityImpactCheckMeta) error
+	ComplexityImpactCheck(ctx context.Context, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error)
+	// CancelComplexityImpactCheck also reports whether it stopped the check;
+	// one that had already ended is left as it was.
+	CancelComplexityImpactCheck(ctx context.Context, routerID, checkID string) (routing.ComplexityImpactCheckRecord, bool, error)
 	// CancelComplexitySuggestionRun stops a queued or running run and returns
 	// its record as it now stands.
 	CancelComplexitySuggestionRun(ctx context.Context, routerID, runID string) (logstore.ComplexitySuggestionRun, error)
@@ -157,6 +174,9 @@ func (h *RoutingHandler) registerComplexitySuggestionRoutes(r *router.Router, mi
 	handle(fasthttp.MethodPost, base+"/runs", h.startComplexitySuggestionRun)
 	handle(fasthttp.MethodPost, base+"/runs/{run_id}/cancel", h.cancelComplexitySuggestionRun)
 	handle(fasthttp.MethodPost, base+"/impact", h.complexitySuggestionImpact)
+	handle(fasthttp.MethodPost, base+"/impact-examples", h.startComplexityImpactCheck)
+	handle(fasthttp.MethodGet, base+"/impact-examples/{check_id}", h.getComplexityImpactCheck)
+	handle(fasthttp.MethodPost, base+"/impact-examples/{check_id}/cancel", h.cancelComplexityImpactCheck)
 	handle(fasthttp.MethodGet, base+"/{suggestion_id}", h.getComplexitySuggestion)
 	handle(fasthttp.MethodPut, base+"/{suggestion_id}/status", h.updateComplexitySuggestionStatus)
 	handle(fasthttp.MethodPost, "/api/routing/model-routers/{router_id}/phrases", h.addModelRouterPhrases)
@@ -210,11 +230,21 @@ func parseSuggestionWindow(raw string) (time.Duration, error) {
 		if err != nil || n <= 0 {
 			return 0, fmt.Errorf("window %q is not a positive number of days", raw)
 		}
+		// A count past what a duration holds would wrap, possibly to zero,
+		// which reads as the whole lookback.
+		if int64(n) > math.MaxInt64/int64(24*time.Hour) {
+			return 0, fmt.Errorf("window %q is too long", raw)
+		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil || d <= 0 {
 		return 0, fmt.Errorf("window %q must look like 24h or 7d", raw)
+	}
+	// Runs and checks keep a window in seconds, so one with a fraction would
+	// be checked against the lookback as one window and read as another.
+	if d%time.Second != 0 {
+		return 0, fmt.Errorf("window %q is not whole seconds", raw)
 	}
 	return d, nil
 }
@@ -378,6 +408,61 @@ func (h *RoutingHandler) updateComplexitySuggestionStatus(ctx *fasthttp.RequestC
 // send, and so the logs it may read looking for readable examples.
 const maxComplexitySuggestionTestLogIDs = 256
 
+// readTestRequests reads the requests a phrase test or an impact check asks
+// about: the caller's log IDs first, then the suggestion's examples, read
+// within the caller's access scope, at most limit of them that can be read.
+// It answers the error itself and returns false when it cannot.
+func (h *RoutingHandler) readTestRequests(ctx *fasthttp.RequestCtx, manager ComplexitySuggestionManager, store logstore.ComplexitySuggestionStore, routerID, suggestionID string, logIDs []string, limit int) ([]suggestrun.TestExample, bool) {
+	if len(logIDs) > maxComplexitySuggestionTestLogIDs {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("send at most %d log IDs", maxComplexitySuggestionTestLogIDs))
+		return nil, false
+	}
+	// The caller's own log IDs come first, then the suggestion's examples.
+	ids := make([]string, 0, len(logIDs))
+	seen := map[string]struct{}{}
+	addID := func(id string) {
+		if _, dup := seen[id]; !dup && id != "" {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range logIDs {
+		addID(id)
+	}
+	if suggestionID != "" {
+		rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{RouterID: routerID, IDs: []string{suggestionID}, OmitCentroids: true})
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read suggestion: %v", err))
+			return nil, false
+		}
+		if len(rows) == 0 {
+			SendError(ctx, fasthttp.StatusNotFound, "suggestion not found")
+			return nil, false
+		}
+		for _, id := range rows[0].ExampleLogIDs() {
+			addID(id)
+		}
+	}
+	// The cap applies to the examples that can be read: logs are read a
+	// batch at a time until it is reached, so a log that is gone or hidden
+	// never takes a readable one's place.
+	examples := make([]suggestrun.TestExample, 0, min(len(ids), limit))
+	for start := 0; start < len(ids) && len(examples) < limit; start += limit {
+		batch := ids[start:min(start+limit, len(ids))]
+		texts, err := manager.ComplexitySuggestionTexts(ctx, routerID, batch)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read examples: %v", err))
+			return nil, false
+		}
+		for _, id := range batch {
+			if text := texts[id]; text != "" && len(examples) < limit {
+				examples = append(examples, suggestrun.TestExample{LogID: id, Text: text})
+			}
+		}
+	}
+	return examples, true
+}
+
 // testComplexitySuggestionPhrases routes examples with and without phrases
 // against the serving bank, so an edited phrase can be tried before it is
 // staged. Examples are a suggestion's, or given log IDs, read within the
@@ -400,52 +485,12 @@ func (h *RoutingHandler) testComplexitySuggestionPhrases(ctx *fasthttp.RequestCt
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("test between 1 and %d phrases", suggestrun.MaxTestPhrases))
 		return
 	}
-	if len(req.LogIDs) > maxComplexitySuggestionTestLogIDs {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("send at most %d log IDs", maxComplexitySuggestionTestLogIDs))
+	if !h.suggestionClassifierServed(ctx, manager, routerID, complexity.ClassifierSemantic) {
 		return
 	}
-	// The caller's own log IDs come first, then the suggestion's examples.
-	ids := make([]string, 0, len(req.LogIDs))
-	seen := map[string]struct{}{}
-	addID := func(id string) {
-		if _, dup := seen[id]; !dup && id != "" {
-			seen[id] = struct{}{}
-			ids = append(ids, id)
-		}
-	}
-	for _, id := range req.LogIDs {
-		addID(id)
-	}
-	if req.SuggestionID != "" {
-		rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{RouterID: routerID, IDs: []string{req.SuggestionID}, OmitCentroids: true})
-		if err != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read suggestion: %v", err))
-			return
-		}
-		if len(rows) == 0 {
-			SendError(ctx, fasthttp.StatusNotFound, "suggestion not found")
-			return
-		}
-		for _, id := range rows[0].ExampleLogIDs() {
-			addID(id)
-		}
-	}
-	// The cap applies to the examples that can be read: logs are read a
-	// batch at a time until it is reached, so a log that is gone or hidden
-	// never takes a readable one's place.
-	examples := make([]suggestrun.TestExample, 0, min(len(ids), suggestrun.MaxTestExamples))
-	for start := 0; start < len(ids) && len(examples) < suggestrun.MaxTestExamples; start += suggestrun.MaxTestExamples {
-		batch := ids[start:min(start+suggestrun.MaxTestExamples, len(ids))]
-		texts, err := manager.ComplexitySuggestionTexts(ctx, routerID, batch)
-		if err != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read examples: %v", err))
-			return
-		}
-		for _, id := range batch {
-			if text := texts[id]; text != "" && len(examples) < suggestrun.MaxTestExamples {
-				examples = append(examples, suggestrun.TestExample{LogID: id, Text: text})
-			}
-		}
+	examples, ok := h.readTestRequests(ctx, manager, store, routerID, req.SuggestionID, req.LogIDs, suggestrun.MaxTestExamples)
+	if !ok {
+		return
 	}
 	phrases := make([]complexity.SuggestionPhrase, len(req.Phrases))
 	for i, p := range req.Phrases {
@@ -460,6 +505,8 @@ func (h *RoutingHandler) testComplexitySuggestionPhrases(ctx *fasthttp.RequestCt
 	switch {
 	case errors.Is(err, routing.ErrUnknownComplexityRouter):
 		h.sendModelRouterNotServed(ctx, routerID)
+	case errors.Is(err, routing.ErrComplexitySuggestionsClassifier):
+		SendError(ctx, fasthttp.StatusConflict, err.Error())
 	case errors.Is(err, complexity.ErrNoServingGeneration):
 		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, suggestrun.ErrInvalidPhraseTest):
@@ -531,10 +578,12 @@ func (h *RoutingHandler) startComplexitySuggestionRun(ctx *fasthttp.RequestCtx) 
 		h.sendModelRouterNotServed(ctx, routerID)
 		return
 	case errors.Is(err, routing.ErrComplexitySuggestionsOff), errors.Is(err, routing.ErrComplexitySuggestionRunInFlight),
-		errors.Is(err, routing.ErrComplexitySuggestionsClassifier):
+		errors.Is(err, routing.ErrComplexitySuggestionsClassifier), errors.Is(err, complexity.ErrNoDecisionEmbedding),
+		errors.Is(err, configstore.ErrComplexitySuggestionsOwnJudge):
 		SendError(ctx, fasthttp.StatusConflict, err.Error())
 		return
-	case errors.Is(err, ErrRoutingPluginUnavailable), errors.Is(err, complexity.ErrNoServingGeneration), errors.Is(err, complexity.ErrNoCaptureStore):
+	case errors.Is(err, ErrRoutingPluginUnavailable), errors.Is(err, complexity.ErrNoServingGeneration), errors.Is(err, complexity.ErrNoCaptureStore),
+		errors.Is(err, routing.ErrEmbeddingRequestExecutorNotConfigured):
 		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
 		return
 	case err != nil:
@@ -569,9 +618,11 @@ func (h *RoutingHandler) estimateComplexitySuggestionRun(ctx *fasthttp.RequestCt
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 	case errors.Is(err, routing.ErrUnknownComplexityRouter):
 		h.sendModelRouterNotServed(ctx, routerID)
-	case errors.Is(err, routing.ErrComplexitySuggestionsOff), errors.Is(err, routing.ErrComplexitySuggestionsClassifier):
+	case errors.Is(err, routing.ErrComplexitySuggestionsOff), errors.Is(err, routing.ErrComplexitySuggestionsClassifier),
+		errors.Is(err, complexity.ErrNoDecisionEmbedding):
 		SendError(ctx, fasthttp.StatusConflict, err.Error())
-	case errors.Is(err, ErrRoutingPluginUnavailable), errors.Is(err, complexity.ErrNoServingGeneration), errors.Is(err, complexity.ErrNoCaptureStore):
+	case errors.Is(err, ErrRoutingPluginUnavailable), errors.Is(err, complexity.ErrNoServingGeneration), errors.Is(err, complexity.ErrNoCaptureStore),
+		errors.Is(err, routing.ErrEmbeddingRequestExecutorNotConfigured):
 		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
 	case err != nil:
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to estimate suggestion run: %v", err))
@@ -657,6 +708,10 @@ func (h *RoutingHandler) complexitySuggestionImpact(ctx *fasthttp.RequestCtx) {
 	if !ok {
 		return
 	}
+	if router.Classifier == complexity.ClassifierDecision {
+		SendError(ctx, fasthttp.StatusConflict, routing.ErrComplexitySuggestionPhrasesOnly.Error())
+		return
+	}
 	keywords, appended, err := complexity.AppendPhrases(router.Keywords, req.Phrases)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -673,7 +728,7 @@ func (h *RoutingHandler) complexitySuggestionImpact(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 	case errors.Is(err, routing.ErrUnknownComplexityRouter):
 		h.sendModelRouterNotServed(ctx, routerID)
-	case errors.Is(err, routing.ErrComplexitySuggestionsOff):
+	case errors.Is(err, routing.ErrComplexitySuggestionsOff), errors.Is(err, routing.ErrComplexitySuggestionsClassifier):
 		SendError(ctx, fasthttp.StatusConflict, err.Error())
 	case errors.Is(err, complexity.ErrNoServingGeneration), errors.Is(err, complexity.ErrNoCaptureStore):
 		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
@@ -759,7 +814,23 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 	var refusal *phraseAppendRefusal
 	edited, err := h.configStore.EditModelRouter(ctx, routerID, func(router *configstore.ModelRouter) (bool, error) {
 		before = *router
-		keywords, result, err := complexity.AppendPhrases(router.Keywords, req.Phrases)
+		// A decision-model router's suggestions are examples for its decision
+		// model's guidance; a semantic router's are phrases for its bank.
+		var result complexity.PhraseAppend
+		var err error
+		if router.Classifier == complexity.ClassifierDecision {
+			var decision *complexity.DecisionConfig
+			decision, result, err = complexity.AppendDecisionExamples(router.Decision, req.Phrases)
+			if err == nil && len(result.Added) > 0 {
+				router.Decision = decision
+			}
+		} else {
+			var keywords complexity.EditableKeywordConfig
+			keywords, result, err = complexity.AppendPhrases(router.Keywords, req.Phrases)
+			if err == nil && len(result.Added) > 0 {
+				router.Keywords = keywords
+			}
+		}
 		if err != nil {
 			refusal = &phraseAppendRefusal{status: fasthttp.StatusBadRequest, err: err}
 			return false, refusal
@@ -768,7 +839,6 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 		if len(result.Added) == 0 {
 			return false, nil
 		}
-		router.Keywords = keywords
 		normalized, err := complexity.ValidateAndNormalize(&router.ComplexityAnalyzerConfig)
 		if err != nil {
 			refusal = &phraseAppendRefusal{status: fasthttp.StatusBadRequest, err: err}
@@ -845,6 +915,26 @@ func uniqueTrimmed(ids []string) []string {
 		out = append(out, id)
 	}
 	return out
+}
+
+// suggestionClassifierServed answers a call made for routers of classifier
+// that the router cannot serve and returns false; it reads no log, so a
+// refused call reads none.
+func (h *RoutingHandler) suggestionClassifierServed(ctx *fasthttp.RequestCtx, manager ComplexitySuggestionManager, routerID, classifier string) bool {
+	err := manager.ValidateComplexitySuggestionClassifier(routerID, classifier)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, routing.ErrUnknownComplexityRouter):
+		h.sendModelRouterNotServed(ctx, routerID)
+	case errors.Is(err, routing.ErrComplexitySuggestionsClassifier):
+		SendError(ctx, fasthttp.StatusConflict, err.Error())
+	case errors.Is(err, ErrRoutingPluginUnavailable):
+		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
+	default:
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read the router: %v", err))
+	}
+	return false
 }
 
 // loadModelRouterForPhrases reads a router's saved config, whose phrases an
@@ -931,10 +1021,7 @@ const maxComplexityImpactChanges = 25
 
 // ComplexityImpactModel is the model a tier is priced at: the router's
 // highest-weighted target for it.
-type ComplexityImpactModel struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-}
+type ComplexityImpactModel = routing.ComplexityImpactPriceModel
 
 // ComplexityImpactChange is one changed request as a report lists it, with
 // its text when the caller may read it.
@@ -1101,4 +1188,292 @@ func MemoizeComplexityImpactPrice(exact ComplexityImpactPrice) ComplexityImpactP
 		}
 		return r.base + float64(promptTokens)*r.prompt + float64(completionTokens)*r.completion, true
 	}
+}
+
+// examplesImpactPerSuggestion is how many of each staged suggestion's
+// requests an impact check asks about, up to suggestrun.MaxExamplesImpactFocus
+// in all, and maxComplexityExamplesImpactSuggestions how many staged
+// suggestions one may name: a draft holds at most the tiers' example room.
+const (
+	examplesImpactPerSuggestion            = 4
+	maxComplexityExamplesImpactSuggestions = 200
+)
+
+// complexityImpactCheckRequest starts an impact check of a decision-model
+// router's whole draft (every staged example): the suggestions it
+// was staged from, whose requests are asked about beside the window's
+// sample; the sample's size (0 is the whole window); and the caller's name
+// for the draft, handed back with the check.
+type complexityImpactCheckRequest struct {
+	Examples      []complexitySuggestionTestPhrase `json:"examples"`
+	SuggestionIDs []string                         `json:"suggestion_ids,omitempty"`
+	MaxRequests   int                              `json:"max_requests,omitempty"`
+	DraftKey      string                           `json:"draft_key,omitempty"`
+}
+
+// ComplexitySuggestionExamplesImpactReport is a decision-model router's
+// impact report: the replay report, priced as one is, over a sample of the
+// window asked about with and without the draft; the staged suggestions' own
+// requests, asked about apart from the sample (Focus); what the
+// decision-model calls of the check cost (TestCost); and how many sampled
+// requests the decision model did not answer, left out of the sample
+// (Unanswered), and how many of the staged suggestions' requests it did not
+// answer, left out of Focus (FocusUnanswered). PricingError says why the
+// changes could not be priced; the comparison still stands, and every change
+// counts as unpriced.
+type ComplexitySuggestionExamplesImpactReport struct {
+	ComplexitySuggestionImpactReport
+	Focus           []suggestrun.TestedRequest `json:"focus"`
+	TestCost        float64                    `json:"test_cost"`
+	Unanswered      int                        `json:"unanswered,omitempty"`
+	FocusUnanswered int                        `json:"focus_unanswered,omitempty"`
+	PricingError    string                     `json:"pricing_error,omitempty"`
+}
+
+// complexityImpactCheckView is an impact check as the API shows it: what it
+// checks, where it stands, and its report once it succeeded. Status is
+// queued, running, succeeded, failed or cancelled, as a suggestion run's.
+type complexityImpactCheckView struct {
+	ID            string                                    `json:"id"`
+	Status        string                                    `json:"status"`
+	Stage         string                                    `json:"stage,omitempty"`
+	MaxRequests   int                                       `json:"max_requests"`
+	WindowSeconds int64                                     `json:"window_seconds,omitempty"`
+	DraftKey      string                                    `json:"draft_key,omitempty"`
+	Total         int                                       `json:"total"`
+	ToAsk         int                                       `json:"to_ask"`
+	Asked         int                                       `json:"asked"`
+	Cost          float64                                   `json:"cost"`
+	Error         string                                    `json:"error,omitempty"`
+	CreatedAt     time.Time                                 `json:"created_at"`
+	CompletedAt   *time.Time                                `json:"completed_at,omitempty"`
+	Report        *ComplexitySuggestionExamplesImpactReport `json:"report,omitempty"`
+}
+
+// complexityImpactCheckStatus names a check's job status as a suggestion
+// run's status is named.
+func complexityImpactCheckStatus(status string) string {
+	switch status {
+	case tables.SidekiqStatusPending:
+		return logstore.ComplexitySuggestionRunQueued
+	case tables.SidekiqStatusCompleted:
+		return logstore.ComplexitySuggestionRunSucceeded
+	default:
+		return status
+	}
+}
+
+// startComplexityImpactCheck starts an impact check of a decision-model
+// router's draft: what its whole draft of examples would do to
+// its recent traffic, with the tier mix, the requests that change and the
+// savings a replay reports, and what it does to the staged suggestions' own
+// requests. Each request asked about costs two decision-model calls, so the
+// check runs as a job and answers 202 with its ID; what the check would
+// refuse is refused here. The staged suggestions' requests are read within
+// the caller's access scope, and named to the check by log ID.
+func (h *RoutingHandler) startComplexityImpactCheck(ctx *fasthttp.RequestCtx) {
+	manager, store, ok := h.suggestionManager(ctx)
+	if !ok {
+		return
+	}
+	routerID, _, ok := h.suggestionRouterID(ctx, manager)
+	if !ok {
+		return
+	}
+	window, err := parseSuggestionWindow(string(ctx.QueryArgs().Peek("window")))
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	var req complexityImpactCheckRequest
+	if err := sonic.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+	if len(req.Examples) == 0 {
+		SendError(ctx, fasthttp.StatusBadRequest, "the draft adds no examples")
+		return
+	}
+	if len(req.SuggestionIDs) > maxComplexityExamplesImpactSuggestions {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("name at most %d staged suggestions", maxComplexityExamplesImpactSuggestions))
+		return
+	}
+	if !h.suggestionClassifierServed(ctx, manager, routerID, complexity.ClassifierDecision) {
+		return
+	}
+	meta := routing.ComplexityImpactCheckMeta{
+		RouterID: routerID, WindowSeconds: int64(window / time.Second), MaxRequests: req.MaxRequests,
+		Examples: impactCheckDraft(req.Examples), DraftKey: req.DraftKey,
+	}
+	// What the check would refuse is refused before anything is read for it,
+	// so a refusal answers as itself rather than as a failed read.
+	if err := manager.ValidateComplexityImpactCheck(ctx, meta); err != nil {
+		h.sendImpactCheckStartError(ctx, routerID, err)
+		return
+	}
+	// Every staged suggestion named must be the router's, whether or not its
+	// requests still fit in the focus.
+	if len(req.SuggestionIDs) > 0 {
+		rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{RouterID: routerID, IDs: req.SuggestionIDs, OmitCentroids: true})
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read suggestions: %v", err))
+			return
+		}
+		found := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			found[row.ID] = true
+		}
+		for _, id := range req.SuggestionIDs {
+			if !found[id] {
+				SendError(ctx, fasthttp.StatusNotFound, "suggestion not found")
+				return
+			}
+		}
+	}
+	// A request two staged suggestions share takes one place in the focus.
+	var focus []string
+	inFocus := map[string]bool{}
+	for _, id := range req.SuggestionIDs {
+		if len(focus) >= suggestrun.MaxExamplesImpactFocus {
+			break
+		}
+		requests, ok := h.readTestRequests(ctx, manager, store, routerID, id, nil, examplesImpactPerSuggestion)
+		if !ok {
+			return
+		}
+		for _, r := range requests {
+			if len(focus) < suggestrun.MaxExamplesImpactFocus && !inFocus[r.LogID] {
+				inFocus[r.LogID] = true
+				focus = append(focus, r.LogID)
+			}
+		}
+	}
+	meta.FocusLogIDs = focus
+	id, err := manager.StartComplexityImpactCheck(ctx, meta)
+	if err != nil {
+		h.sendImpactCheckStartError(ctx, routerID, err)
+		return
+	}
+	lib.RecordAuditChange(ctx, "model_routing_impact_check.started", "model_routing_impact_check", id, id, nil,
+		map[string]any{"check_id": id, "router_id": routerID, "window_seconds": meta.WindowSeconds, "max_requests": meta.MaxRequests})
+	ctx.SetStatusCode(fasthttp.StatusAccepted)
+	SendJSON(ctx, map[string]string{"check_id": id})
+}
+
+// impactCheckDraft is a check's draft as the request gives it, tiers
+// upper-cased and text trimmed.
+func impactCheckDraft(items []complexitySuggestionTestPhrase) []complexity.SuggestionPhrase {
+	out := make([]complexity.SuggestionPhrase, len(items))
+	for i, e := range items {
+		out[i] = complexity.SuggestionPhrase{Tier: strings.ToUpper(strings.TrimSpace(e.Tier)), Text: strings.TrimSpace(e.Text)}
+	}
+	return out
+}
+
+// sendImpactCheckStartError answers an impact check that was refused or
+// could not be queued.
+func (h *RoutingHandler) sendImpactCheckStartError(ctx *fasthttp.RequestCtx, routerID string, err error) {
+	switch {
+	case errors.Is(err, routing.ErrComplexitySuggestionWindow), errors.Is(err, routing.ErrImpactCheckSize), errors.Is(err, suggestrun.ErrInvalidPhraseTest):
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+	case errors.Is(err, routing.ErrUnknownComplexityRouter):
+		h.sendModelRouterNotServed(ctx, routerID)
+	case errors.Is(err, routing.ErrComplexitySuggestionsOff), errors.Is(err, routing.ErrComplexitySuggestionsClassifier),
+		errors.Is(err, complexity.ErrNoDecisionEmbedding):
+		SendError(ctx, fasthttp.StatusConflict, err.Error())
+	case errors.Is(err, routing.ErrImpactCheckJobsUnavailable), errors.Is(err, ErrRoutingPluginUnavailable),
+		errors.Is(err, routing.ErrDecisionRequestExecutorNotConfigured), errors.Is(err, complexity.ErrNoCaptureStore),
+		errors.Is(err, routing.ErrEmbeddingRequestExecutorNotConfigured):
+		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
+	default:
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to start the impact check: %v", err))
+	}
+}
+
+// getComplexityImpactCheck reads one of a router's impact checks: its
+// progress, and its report once it succeeded, with the text of the requests
+// it lists read now, within the caller's access scope.
+func (h *RoutingHandler) getComplexityImpactCheck(ctx *fasthttp.RequestCtx) {
+	h.answerComplexityImpactCheck(ctx, func(manager ComplexitySuggestionManager, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error) {
+		return manager.ComplexityImpactCheck(ctx, routerID, checkID)
+	})
+}
+
+// cancelComplexityImpactCheck stops one of a router's queued or running
+// impact checks and answers the check as it then stands. The cancel is
+// audited only when the manager stopped the check: one that had already ended
+// is answered as it is, and nothing changed.
+func (h *RoutingHandler) cancelComplexityImpactCheck(ctx *fasthttp.RequestCtx) {
+	h.answerComplexityImpactCheck(ctx, func(manager ComplexitySuggestionManager, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error) {
+		record, stopped, err := manager.CancelComplexityImpactCheck(ctx, routerID, checkID)
+		if stopped {
+			lib.RecordAuditChange(ctx, "model_routing_impact_check.cancelled", "model_routing_impact_check", checkID, checkID, nil,
+				map[string]any{"check_id": checkID, "router_id": routerID})
+		}
+		return record, err
+	})
+}
+
+// answerComplexityImpactCheck answers the check read is given: 404 when the
+// router has no such check.
+func (h *RoutingHandler) answerComplexityImpactCheck(ctx *fasthttp.RequestCtx, read func(manager ComplexitySuggestionManager, routerID, checkID string) (routing.ComplexityImpactCheckRecord, error)) {
+	manager, _, ok := h.suggestionManager(ctx)
+	if !ok {
+		return
+	}
+	routerID, _, ok := h.suggestionRouterID(ctx, manager)
+	if !ok {
+		return
+	}
+	record, err := read(manager, routerID, pathID(ctx, "check_id"))
+	switch {
+	case errors.Is(err, routing.ErrImpactCheckNotFound):
+		SendError(ctx, fasthttp.StatusNotFound, err.Error())
+		return
+	case errors.Is(err, routing.ErrImpactCheckJobsUnavailable):
+		SendError(ctx, fasthttp.StatusServiceUnavailable, err.Error())
+		return
+	case err != nil:
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read the impact check: %v", err))
+		return
+	}
+	meta := record.Meta
+	view := complexityImpactCheckView{
+		ID: record.ID, Status: complexityImpactCheckStatus(record.Status), Stage: meta.Stage, MaxRequests: meta.MaxRequests, WindowSeconds: meta.WindowSeconds,
+		DraftKey: meta.DraftKey, Total: meta.Total, ToAsk: meta.ToAsk, Asked: meta.Asked, Cost: meta.Cost, Error: meta.Error,
+		CreatedAt: record.CreatedAt, CompletedAt: record.CompletedAt,
+	}
+	if view.Error == "" && record.Status == tables.SidekiqStatusFailed {
+		view.Error = record.LastError
+	}
+	if record.Status == tables.SidekiqStatusCompleted && len(meta.Report) > 0 {
+		var report ComplexitySuggestionExamplesImpactReport
+		if err := sonic.Unmarshal(meta.Report, &report); err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read the impact check's report: %v", err))
+			return
+		}
+		ids := make([]string, 0, len(report.Changed)+len(report.Focus))
+		for _, c := range report.Changed {
+			ids = append(ids, c.LogID)
+		}
+		for _, f := range report.Focus {
+			ids = append(ids, f.LogID)
+		}
+		texts, err := manager.ComplexitySuggestionTexts(ctx, routerID, ids)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read the requests' text: %v", err))
+			return
+		}
+		for i := range report.Changed {
+			report.Changed[i].Text = texts[report.Changed[i].LogID]
+		}
+		for i := range report.Focus {
+			report.Focus[i].Text = texts[report.Focus[i].LogID]
+		}
+		if report.Focus == nil {
+			report.Focus = []suggestrun.TestedRequest{}
+		}
+		view.Report = &report
+	}
+	SendJSON(ctx, view)
 }

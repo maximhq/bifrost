@@ -2143,8 +2143,8 @@ bifrost:
   #     #   enabled: true                # (not llm), a model (provider and model here, or the llm block's) and a shared vectorStore
   #     #   provider: "openai"
   #     #   model: "gpt-4o-mini"
-  #     #   embedding:                   # Decision classifier only, required there when enabled, refused for semantic; accepted,
-  #     #     provider: "openai"         # but this gateway does not run decision-router suggestions yet
+  #     #   embedding:                   # Decision classifier only, required there when enabled, refused for semantic: the model
+  #     #     provider: "openai"         # its runs embed the router's logged requests and tier examples with
   #     #     model: "text-embedding-3-small"
   #     keywords:                        # Required for a classifier router: reference phrases per tier
   #       simple_keywords: ["how do I reset my password?"]
