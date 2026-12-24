@@ -121113,8 +121113,12 @@
               },
               "batch_gcs_config": {
                 "type": "object",
-                "description": "Cloud Storage buckets this key's Vertex file and batch operations are limited to.",
+                "description": "Cloud Storage buckets this key's Vertex file and batch operations, and the gs:// locations its requests name, are limited to.",
                 "properties": {
+                  "allow_any_bucket": {
+                    "type": "boolean",
+                    "description": "With no buckets listed, let virtual-key callers name any Cloud Storage bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named gs:// location for virtual-key requests. Has no effect on a key that lists buckets."
+                  },
                   "buckets": {
                     "type": "array",
                     "items": {

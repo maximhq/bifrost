@@ -183,6 +183,36 @@ func TestGenerateKeyHash_BedrockAllowAnyBucket(t *testing.T) {
 	assert.Contains(t, string(data), `"allow_any_bucket":true`, "the redacted key dropped allow_any_bucket")
 }
 
+// allow_any_bucket changes which buckets a Vertex key serves, so flipping it in config.json is an
+// edit: the key hash must change and the redacted key the API returns must keep the flag. A key that
+// never sets it keeps the hash it had before the field existed.
+func TestGenerateKeyHash_VertexAllowAnyBucket(t *testing.T) {
+	build := func(batch string) schemas.Key {
+		var cfg schemas.BatchGCSConfig
+		require.NoError(t, sonic.Unmarshal([]byte(batch), &cfg))
+		return schemas.Key{Name: "vertex", Weight: 1, VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("my-project"), Region: *schemas.NewSecretVar("us-central1"),
+			AuthCredentials: *schemas.NewSecretVar("credentials"), BatchGCSConfig: &cfg,
+		}}
+	}
+	off, err := GenerateKeyHash(build(`{"allow_any_bucket":false}`))
+	require.NoError(t, err)
+	on, err := GenerateKeyHash(build(`{"allow_any_bucket":true}`))
+	require.NoError(t, err)
+	assert.NotEqual(t, off, on, "turning allow_any_bucket on left the key hash unchanged, so a config.json edit would be ignored")
+
+	absent, err := GenerateKeyHash(build(`{}`))
+	require.NoError(t, err)
+	assert.Equal(t, off, absent, "allow_any_bucket=false must hash like a key that never set it")
+
+	redacted := (&ProviderConfig{Keys: []schemas.Key{build(`{"allow_any_bucket":true}`)}}).Redacted().Keys[0]
+	require.NotNil(t, redacted.VertexKeyConfig)
+	require.NotNil(t, redacted.VertexKeyConfig.BatchGCSConfig)
+	data, err := sonic.Marshal(redacted.VertexKeyConfig.BatchGCSConfig)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"allow_any_bucket":true`, "the redacted key dropped allow_any_bucket")
+}
+
 // TestGenerateKeyHash_BedrockKeyHashUnchangedOnUpgrade pins the hashes a Bedrock key that never sets
 // allow_any_bucket had before the field existed. Boot compares the stored config_hash with the hash
 // of config.json's key, so a hash that moved on upgrade would rewrite every Bedrock key on the first

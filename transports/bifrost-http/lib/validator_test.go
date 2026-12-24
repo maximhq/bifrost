@@ -5706,3 +5706,25 @@ func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig(t *testing.T) {
 		t.Error("expected an unknown field inside a bucket entry to fail validation")
 	}
 }
+
+// A Vertex key's batch_gcs_config accepts allow_any_bucket beside the list, alone or with it, and
+// only as a boolean, as on Bedrock.
+func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfigAllowAnyBucket(t *testing.T) {
+	optOut := func(batch string) []byte {
+		return []byte(`{"providers": {"vertex": {"keys": [{"name": "vertex-buckets-key", "value": "", "weight": 1.0,
+			"vertex_key_config": {"project_id": "my-gcp-project", "region": "us-central1", "batch_gcs_config": ` + batch + `}}]}}}`)
+	}
+	for name, batch := range map[string]string{
+		"alone":             `{"allow_any_bucket": true}`,
+		"false":             `{"allow_any_bucket": false}`,
+		"beside a list":     `{"buckets": [{"bucket_name": "team-files", "prefix": "uploads/"}], "allow_any_bucket": true}`,
+		"empty bucket list": `{"buckets": [], "allow_any_bucket": true}`,
+	} {
+		if err := ValidateConfigSchema(optOut(batch), loadLocalSchema(t)); err != nil {
+			t.Errorf("%s: batch_gcs_config %s should be valid, got: %v", name, batch, err)
+		}
+	}
+	if err := ValidateConfigSchema(optOut(`{"allow_any_bucket": "yes"}`), loadLocalSchema(t)); err == nil {
+		t.Error("a non-boolean allow_any_bucket should fail schema validation")
+	}
+}

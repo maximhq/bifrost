@@ -982,7 +982,7 @@ The key configuration for Vertex requires Google Cloud credentials:
   - Examples: `us-central1`, `us-west1`, `eu-west1`, `global`
 - `auth_credentials` - Service account JSON credentials (optional if using default credentials)
 - `aws_workload_identity` - AWS → GCP Workload Identity Federation block; takes precedence over `auth_credentials` (see [section 4](#4-aws-workload-identity-federation-eks))
-- `batch_gcs_config` - the Cloud Storage buckets this key serves (see [Cloud Storage bucket list](#cloud-storage-bucket-list))
+- `batch_gcs_config` - the Cloud Storage buckets this key serves, and `allow_any_bucket` for virtual-key requests on a key that lists none (see [Cloud Storage bucket list](#cloud-storage-bucket-list))
 
 ### Cloud Storage bucket list
 
@@ -1005,12 +1005,35 @@ Bifrost reads and writes Cloud Storage with the key's own Google credentials, an
 - File upload, list, retrieve, delete and content on a location outside the list are refused with a `403` before Bifrost calls Cloud Storage. When several keys could serve a file request, only the keys whose list covers the location are tried.
 - A `gs://` file or image in a chat, Responses or count tokens request follows the list whether Bifrost reads it (Claude models) or forwards it for Vertex to read (Gemini models).
 - Every value that starts with `gs://` (in any case) in a body Bifrost sends to Vertex is checked, at any depth and in any field, including fields added through `extra_params` and a raw request body: Gemini chat and Responses, Interactions, embeddings, speech, rerank, cached contents, Veo and Imagen. An output folder (`storageUri`, `outputGcsUri`) is checked as a folder, so `gs://bucket/uploads` is inside a prefix of `uploads/`.
-- A body Bifrost cannot read (not JSON, or nested deeper than 128 levels) that could spell `gs:` is refused with a `403` on a key that lists buckets. Large payload mode streams the body to Vertex without reading it, so a key that lists buckets refuses it with a `403`.
+- A body Bifrost cannot read (not JSON, or nested deeper than 128 levels) that could spell `gs:` is refused with a `403` on a key that checks locations: one that lists buckets, or for a virtual-key request one that lists none and does not set `allow_any_bucket`. Large payload mode streams the body to Vertex without reading it, so such a key refuses it with a `403`.
 - The list covers `gs://` locations only. BigQuery tables (`bq://`) and `https://` URLs are not checked against it.
 - Batch create checks the input files and the output folder named in the job body that is sent, `extra_params` and a raw request body included, before anything is written. For an inline batch, every generated input line is checked before the input is uploaded; when the output is the listed prefix itself, the input goes into `bifrost-batch-input/` inside that prefix. Every line of each input manifest is checked too, since Vertex reads each file a line names with the key's credentials: Bifrost reads a manifest of up to 100 MiB for this, and refuses with a `400` a larger manifest or a wildcard input (`*`, `?`, `[`). Bifrost checks a manifest when the job is submitted, but Vertex reads it by name when the job runs, so a writer of a listed bucket can change it in between. List only buckets whose writers you trust to choose any location the job's identity can read.
 - Batch results are read only when the job's output folder is inside the list, which also covers a job created before the list was set or outside Bifrost, and each listed result file is checked before it is read. When several keys are tried, a key that may read the output but fails to returns its error first, then the `403` from a key whose list does not cover the output.
-- Not checked: the raw `/vertex` passthrough route.
-- A key that lists no buckets accepts whichever bucket the request names, as before.
+- The raw `/vertex` passthrough body is checked the same way.
+- For a request without a virtual key, a key that lists no buckets accepts whichever bucket the request names, as before.
+
+#### Cloud Storage locations a virtual-key request may name
+
+A request made with a virtual key may name only the Cloud Storage locations a key allows. This covers every operation above: file operations, batch input, output and results, `gs://` sources in chat, Responses and count tokens, embeddings, Veo and Imagen output folders, cached contents and the passthrough body (typed or raw).
+
+- A key that lists buckets in `batch_gcs_config.buckets` accepts only those buckets, inside the prefix when one is set.
+- A key that lists no buckets refuses every `gs://` location a virtual-key request names, with a `403` that names the bucket, `batch_gcs_config.buckets` and `allow_any_bucket`. Bifrost logs one warning per provider at startup naming such keys.
+- To keep accepting any bucket on a key that lists none, set `batch_gcs_config.allow_any_bucket`. It has no effect on a key that lists buckets.
+- Upgrading: after the upgrade, a virtual-key request that names a bucket on a key with no list gets a `403` until the key lists the bucket or sets `allow_any_bucket`. Both are set through `config.json` or the API. A virtual-key request in large-payload mode is refused on a key with no list until it sets `allow_any_bucket`, and always on a key that lists buckets, because Bifrost streams that body without reading it.
+- When several keys could serve a request, Bifrost picks only among the keys that allow every `gs://` location it names. A request pinned to one key is checked on that key. If no key allows the request, the request is refused with the `403`.
+- Requests without a virtual key keep the old behavior. In a cluster, upgrade every node before relying on the refusal: a node on an older version accepts any bucket.
+
+```json
+{
+  "vertex_key_config": {
+    "project_id": "my-gcp-project",
+    "region": "us-central1",
+    "batch_gcs_config": {
+      "allow_any_bucket": true
+    }
+  }
+}
+```
 
 ### Authentication Methods
 

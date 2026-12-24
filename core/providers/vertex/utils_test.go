@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -4576,15 +4577,15 @@ func TestVertexBodyWalkIsBounded(t *testing.T) {
 	nest := func(depth int, uri string) []byte {
 		return []byte(strings.Repeat("[", depth-1) + `{"fileUri":"` + uri + `"}` + strings.Repeat("]", depth-1))
 	}
-	if err := refuseRawBodyGCSReferences(listed, nest(127, "gs://team-files/a")); err != nil {
+	if err := refuseRawBodyGCSReferences(listed, nest(127, "gs://team-files/a"), false); err != nil {
 		t.Errorf("a listed location under the depth limit was refused: %v", err)
 	}
-	if err := refuseRawBodyGCSReferences(listed, nest(127, "gs://other/a")); err == nil {
+	if err := refuseRawBodyGCSReferences(listed, nest(127, "gs://other/a"), false); err == nil {
 		t.Error("an unlisted location under the depth limit was not refused")
 	}
 	for _, depth := range []int{129, 40000} {
 		start := time.Now()
-		err := refuseRawBodyGCSReferences(listed, nest(depth, "gs://team-files/a"))
+		err := refuseRawBodyGCSReferences(listed, nest(depth, "gs://team-files/a"), false)
 		if err == nil || !strings.Contains(err.Error(), "deeper than") {
 			t.Errorf("depth %d: want refused as too deep, got %v", depth, err)
 		}
@@ -4610,7 +4611,7 @@ func BenchmarkVertexBodyGCSCheck(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = refuseRawBodyGCSReferences(listed, tc.body)
+				_ = refuseRawBodyGCSReferences(listed, tc.body, false)
 			}
 		})
 	}
@@ -4869,7 +4870,7 @@ func TestKeysAllowingGCSObject(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, bifrostErr := keysAllowingGCSObject(tt.keys, tt.bucket, tt.objectKey)
+			got, bifrostErr := keysAllowingGCSObject(tt.keys, tt.bucket, tt.objectKey, false)
 			if len(tt.wantIDs) == 0 {
 				if bifrostErr == nil {
 					t.Fatalf("expected a refusal, got keys %v", got)
@@ -4901,14 +4902,14 @@ func TestKeysAllowingGCSObject(t *testing.T) {
 // are, with no copy.
 func TestKeysAllowingGCSObjectCostsNothingWithoutBucketLists(t *testing.T) {
 	keys := []schemas.Key{{ID: "a", VertexKeyConfig: &schemas.VertexKeyConfig{}}, {ID: "b"}}
-	got, err := keysAllowingGCSObject(keys, "team-files", "uploads/doc.pdf")
+	got, err := keysAllowingGCSObject(keys, "team-files", "uploads/doc.pdf", false)
 	if err != nil || len(got) != len(keys) || &got[0] != &keys[0] {
 		t.Fatalf("got %v, %v; want the keys passed in, not a copy", got, err)
 	}
-	if allocs := testing.AllocsPerRun(100, func() { _, _ = keysAllowingGCSObject(keys, "team-files", "uploads/doc.pdf") }); allocs != 0 {
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = keysAllowingGCSObject(keys, "team-files", "uploads/doc.pdf", false) }); allocs != 0 {
 		t.Fatalf("allocs = %v, want 0 with no bucket list", allocs)
 	}
-	if _, err := keysAllowingGCSObject(nil, "team-files", "uploads/doc.pdf"); err == nil {
+	if _, err := keysAllowingGCSObject(nil, "team-files", "uploads/doc.pdf", false); err == nil {
 		t.Fatal("no keys at all must still be refused")
 	}
 }
@@ -4922,7 +4923,7 @@ func BenchmarkKeysAllowingGCSObject(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				_, _ = keysAllowingGCSObject(keys, "team-files", "uploads/doc.pdf")
+				_, _ = keysAllowingGCSObject(keys, "team-files", "uploads/doc.pdf", false)
 			}
 		})
 	}
@@ -4981,12 +4982,12 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 
 	t.Run("an output folder is accepted with or without its trailing slash", func(t *testing.T) {
 		for _, uri := range []string{"gs://team-files/uploads", "gs://team-files/uploads/", "gs://team-files/uploads/out"} {
-			if _, bifrostErr := keysAllowingGCSFolderURI([]schemas.Key{listed()}, uri); bifrostErr != nil {
+			if _, bifrostErr := keysAllowingGCSFolderURI([]schemas.Key{listed()}, uri, false); bifrostErr != nil {
 				t.Errorf("folder %q is inside the listed prefix: %s", uri, bifrostErr.Error.Message)
 			}
 		}
 		for _, uri := range []string{"gs://team-files/uploads-archive", "gs://team-files/private/", "gs://team-files/"} {
-			if _, bifrostErr := keysAllowingGCSFolderURI([]schemas.Key{listed()}, uri); bifrostErr == nil {
+			if _, bifrostErr := keysAllowingGCSFolderURI([]schemas.Key{listed()}, uri, false); bifrostErr == nil {
 				t.Errorf("folder %q is outside the listed prefix", uri)
 			}
 		}
@@ -4997,7 +4998,7 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 		for _, outKey := range []string{"uploads/", "uploads", "uploads/out/"} {
 			inputPrefix := vertexBatchInputPrefix(key, "team-files", outKey)
 			objectKey := gcsObjectKey(inputPrefix, "job-input.jsonl")
-			if !keyAllowsGCSObject(key, "team-files", objectKey) {
+			if !keyAllowsGCSObject(key, "team-files", objectKey, false) {
 				t.Errorf("output %q put the input at %q, which the key may not write", outKey, objectKey)
 			}
 		}
@@ -5008,7 +5009,7 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 		for _, outKey := range []string{"uploads//", "uploads//out/"} {
 			inputPrefix := vertexBatchInputPrefix(doubled, "team-files", outKey)
 			objectKey := gcsObjectKey(inputPrefix, "job-input.jsonl")
-			if !keyAllowsGCSObject(doubled, "team-files", objectKey) {
+			if !keyAllowsGCSObject(doubled, "team-files", objectKey, false) {
 				t.Errorf("output %q under prefix uploads// put the input at %q, which the key may not write", outKey, objectKey)
 			}
 		}
@@ -5026,17 +5027,17 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 
 	t.Run("a key that lists no bucket does not have its job body scanned", func(t *testing.T) {
 		body := []byte(`{"inputConfig":{"gcsSource":{"uris":["gs://in/a.jsonl"]}},"outputConfig":{"gcsDestination":{"outputUriPrefix":"gs://out/dir/"}}}`)
-		if bifrostErr := vertexBatchJobLocationsRefusal(open, body); bifrostErr != nil {
+		if bifrostErr := vertexBatchJobLocationsRefusal(open, body, false); bifrostErr != nil {
 			t.Fatalf("unexpected refusal: %s", bifrostErr.Error.Message)
 		}
-		if allocs := testing.AllocsPerRun(100, func() { _ = vertexBatchJobLocationsRefusal(open, body) }); allocs != 0 {
+		if allocs := testing.AllocsPerRun(100, func() { _ = vertexBatchJobLocationsRefusal(open, body, false) }); allocs != 0 {
 			t.Fatalf("an unrestricted key paid %.0f allocations for the body scan", allocs)
 		}
-		if bifrostErr := vertexBatchJobLocationsRefusal(listed(), body); bifrostErr == nil {
+		if bifrostErr := vertexBatchJobLocationsRefusal(listed(), body, false); bifrostErr == nil {
 			t.Fatal("a restricted key's job body is still checked")
 		}
 		ok := []byte(`{"inputConfig":{"gcsSource":{"uris":["gs://team-files/uploads/a.jsonl"]}},"outputConfig":{"gcsDestination":{"outputUriPrefix":"gs://team-files/uploads"}}}`)
-		if bifrostErr := vertexBatchJobLocationsRefusal(listed(), ok); bifrostErr != nil {
+		if bifrostErr := vertexBatchJobLocationsRefusal(listed(), ok, false); bifrostErr != nil {
 			t.Fatalf("a body naming listed locations is accepted: %s", bifrostErr.Error.Message)
 		}
 	})
@@ -5050,13 +5051,729 @@ func BenchmarkVertexBatchJobLocationsRefusal(b *testing.B) {
 	b.Run("no bucket list", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_ = vertexBatchJobLocationsRefusal(open, body)
+			_ = vertexBatchJobLocationsRefusal(open, body, false)
 		}
 	})
 	b.Run("listed bucket and prefix", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_ = vertexBatchJobLocationsRefusal(listed, body)
+			_ = vertexBatchJobLocationsRefusal(listed, body, false)
 		}
 	})
+}
+
+// restrictCallerStorageLocationsKey is the reserved context key governance sets from a settled
+// virtual-key grant to say the caller may not name storage locations a key does not list.
+// It mirrors schemas.BifrostContextKeyRestrictCallerStorageLocations (same string value).
+const restrictCallerStorageLocationsKey = schemas.BifrostContextKey("bifrost-restrict-caller-storage-locations")
+
+// markCallerStorageRestricted marks ctx the way governance marks a virtual-key request. It calls the
+// context's one-way setter when the build has it, and otherwise writes the mark by its key value, which
+// a build without the setter ignores.
+func markCallerStorageRestricted(ctx *schemas.BifrostContext) {
+	if marker, ok := any(ctx).(interface{ RestrictCallerStorageLocations() }); ok {
+		marker.RestrictCallerStorageLocations()
+		return
+	}
+	ctx.SetValue(restrictCallerStorageLocationsKey, true)
+}
+
+// restrictedVertexCtx returns a context carrying the storage restriction a virtual-key caller gets.
+func restrictedVertexCtx(t testing.TB) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	markCallerStorageRestricted(ctx)
+	return ctx
+}
+
+// vertexStorageServer answers every Vertex and Cloud Storage call with 404 and records the key that
+// sent each one (by its bearer token), so a test can prove which key reached Google, or that none
+// did. A batch job read answers with a succeeded job whose output is jobOutput; it names a job ID,
+// not a storage location, and is how BatchResults learns the location, so it is not recorded.
+type vertexStorageServer struct {
+	provider  *VertexProvider
+	mu        sync.Mutex
+	senders   []string
+	requests  []string
+	jobOutput atomic.Value
+}
+
+// newVertexStorageServer starts the recording server and a provider pointed at it.
+func newVertexStorageServer(t *testing.T) *vertexStorageServer {
+	t.Helper()
+	rec := &vertexStorageServer{}
+	rec.jobOutput.Store("")
+	rec.provider, _ = vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		jobRead := r.Method == http.MethodGet && strings.Contains(r.URL.Path, "batchPredictionJobs/")
+		if !jobRead {
+			rec.mu.Lock()
+			sender := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer token-")
+			if sender == "" {
+				sender = "<no token>"
+			}
+			rec.senders = append(rec.senders, sender)
+			rec.requests = append(rec.requests, r.Method+" "+r.URL.Path)
+			rec.mu.Unlock()
+		}
+		if jobRead {
+			_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"` + rec.jobOutput.Load().(string) + `"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":404,"message":"not found","status":"NOT_FOUND"}}`))
+	}))
+	return rec
+}
+
+// calls returns the IDs of the keys that sent each request so far.
+func (r *vertexStorageServer) calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.senders...)
+}
+
+// vertexStorageKey returns a service-account key named id whose token identifies it to the recording
+// server, with a batch_gcs_config decoded from configJSON the way a stored key is, so fields such as
+// allow_any_bucket travel by their wire name. An empty configJSON leaves the key with no config.
+func vertexStorageKey(t *testing.T, rec *vertexStorageServer, id, configJSON string) schemas.Key {
+	t.Helper()
+	key := schemas.Key{ID: id, Value: *schemas.NewSecretVar("must-not-use-api-key"), VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID: *schemas.NewSecretVar("project-123"), Region: *schemas.NewSecretVar("us-west1"),
+		AuthCredentials: *schemas.NewSecretVar("credentials-" + id),
+	}}
+	if configJSON != "" {
+		var cfg schemas.BatchGCSConfig
+		if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		key.VertexKeyConfig.BatchGCSConfig = &cfg
+	}
+	rec.provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token-" + id}))
+	return key
+}
+
+// vertexStorageOp runs one Vertex operation that names a caller location in bucket with keys.
+type vertexStorageOp struct {
+	name string
+	run  func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError
+}
+
+// vertexStorageOps covers every Vertex operation that reads or writes a caller-named Cloud Storage
+// location with the key's credentials: the five file operations, a batch job's input and output, a
+// batch job's results, a gs:// source Bifrost reads for a Claude model, a gs:// reference forwarded to
+// Gemini (chat, Responses, count tokens, embedding), a Veo or Imagen output folder, cached content and
+// a passthrough body. TestVertexStorageOpsCoverEveryOperation keeps it in step with the provider.
+func vertexStorageOps() []vertexStorageOp {
+	text := "hi"
+	role := schemas.ResponsesInputMessageRoleUser
+	gsFileChat := func(model, bucket string) *schemas.BifrostChatRequest {
+		fileURL := "gs://" + bucket + "/uploads/report.pdf"
+		return &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: model, Input: []schemas.ChatMessage{{
+			Role: schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+				{Type: schemas.ChatContentBlockTypeText, Text: &text},
+				{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileURL: &fileURL}},
+			}},
+		}}}
+	}
+	gsFileResponses := func(bucket string) *schemas.BifrostResponsesRequest {
+		fileURL := "gs://" + bucket + "/uploads/report.pdf"
+		return &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash", Input: []schemas.ResponsesMessage{{Role: &role,
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL}}}}}}}
+	}
+	model := "gemini-2.5-flash"
+	return []vertexStorageOp{
+		{"file upload", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.FileUpload(ctx, keys[0], &schemas.BifrostFileUploadRequest{
+				Provider: schemas.Vertex, Filename: "a.jsonl", File: []byte("{}"),
+				StorageConfig: &schemas.FileStorageConfig{GCS: &schemas.GCSStorageConfig{Bucket: bucket, Prefix: "uploads/"}},
+			})
+			return err
+		}},
+		{"file list", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.FileList(ctx, keys, &schemas.BifrostFileListRequest{
+				Provider:      schemas.Vertex,
+				StorageConfig: &schemas.FileStorageConfig{GCS: &schemas.GCSStorageConfig{Bucket: bucket, Prefix: "uploads/"}},
+			})
+			return err
+		}},
+		{"file retrieve", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.FileRetrieve(ctx, keys, &schemas.BifrostFileRetrieveRequest{Provider: schemas.Vertex, FileID: "gs://" + bucket + "/uploads/a.jsonl"})
+			return err
+		}},
+		{"file delete", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.FileDelete(ctx, keys, &schemas.BifrostFileDeleteRequest{Provider: schemas.Vertex, FileID: "gs://" + bucket + "/uploads/a.jsonl"})
+			return err
+		}},
+		{"file content", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.FileContent(ctx, keys, &schemas.BifrostFileContentRequest{Provider: schemas.Vertex, FileID: "gs://" + bucket + "/uploads/a.jsonl"})
+			return err
+		}},
+		{"batch input and output", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.BatchCreate(ctx, keys[0], &schemas.BifrostBatchCreateRequest{
+				Provider: schemas.Vertex, Model: &model, InputFileID: "gs://" + bucket + "/uploads/in.jsonl",
+				OutputFolder: &schemas.BatchOutputFolder{URL: "gs://" + bucket + "/uploads/out/"},
+			})
+			return err
+		}},
+		{"batch results", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			rec.jobOutput.Store("gs://" + bucket + "/uploads/out/prediction-1")
+			_, err := rec.provider.BatchResults(ctx, keys, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"})
+			return err
+		}},
+		{"claude gs source read by Bifrost", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.ChatCompletion(ctx, keys[0], gsFileChat("claude-sonnet-4-5", bucket))
+			return err
+		}},
+		{"gemini chat fileUri", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.ChatCompletion(ctx, keys[0], gsFileChat("gemini-2.5-flash", bucket))
+			return err
+		}},
+		{"gemini responses fileUri", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.Responses(ctx, keys[0], gsFileResponses(bucket))
+			return err
+		}},
+		{"gemini count tokens fileUri", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.CountTokens(ctx, keys[0], gsFileResponses(bucket))
+			return err
+		}},
+		{"multimodal embedding gcsUri", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.Embedding(ctx, keys[0], &schemas.BifrostEmbeddingRequest{Provider: schemas.Vertex, Model: "multimodalembedding@001",
+				Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{
+					{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: new("gs://" + bucket + "/uploads/x.png")}},
+				}}}})
+			return err
+		}},
+		{"veo output folder", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			_, err := rec.provider.VideoGeneration(ctx, keys[0], &schemas.BifrostVideoGenerationRequest{Provider: schemas.Vertex, Model: "veo-3.1-generate-preview",
+				Input:  &schemas.VideoGenerationInput{Prompt: "a cat"},
+				Params: &schemas.VideoGenerationParameters{ExtraParams: map[string]any{"storageURI": "gs://" + bucket + "/uploads/out/"}}})
+			return err
+		}},
+		{"imagen output folder", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			_, err := rec.provider.ImageGeneration(ctx, keys[0], &schemas.BifrostImageGenerationRequest{Provider: schemas.Vertex, Model: "imagen-4.0-generate-001",
+				Input:  &schemas.ImageGenerationInput{Prompt: "a cat"},
+				Params: &schemas.ImageGenerationParameters{ExtraParams: map[string]any{"storageUri": "gs://" + bucket + "/uploads/out/"}}})
+			return err
+		}},
+		{"cached content fileUri", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true) // the raw body is what is sent
+			_, err := rec.provider.CachedContentCreate(ctx, keys[0], &schemas.BifrostCachedContentCreateRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+				RawRequestBody: []byte(`{"model":"gemini-2.5-flash","contents":[{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"gs://` + bucket + `/uploads/report.pdf"}}]}]}`)})
+			return err
+		}},
+		{"passthrough body", func(ctx *schemas.BifrostContext, rec *vertexStorageServer, keys []schemas.Key, bucket string) *schemas.BifrostError {
+			_, err := rec.provider.Passthrough(ctx, keys[0], &schemas.BifrostPassthroughRequest{
+				Method: http.MethodPost, Path: "/projects/project-123/locations/us-west1/publishers/google/models/gemini-2.5-flash:generateContent",
+				Body:        []byte(`{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"gs://` + bucket + `/uploads/report.pdf"}}]}]}`),
+				SafeHeaders: map[string]string{"Content-Type": "application/json"},
+			})
+			return err
+		}},
+	}
+}
+
+// requireVertexStorageRefusal asserts a 403 that names the bucket and both ways an operator can allow it.
+func requireVertexStorageRefusal(t *testing.T, bifrostErr *schemas.BifrostError, bucket string) {
+	t.Helper()
+	if bifrostErr == nil {
+		t.Fatal("a restricted caller reached a bucket the key does not list")
+	}
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected status 403, got %v (error: %+v)", bifrostErr.StatusCode, bifrostErr.Error)
+	}
+	msg := ""
+	if bifrostErr.Error != nil {
+		msg = bifrostErr.Error.Message
+	}
+	for _, want := range []string{bucket, "batch_gcs_config.buckets", "allow_any_bucket"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the refusal %q does not name %q", msg, want)
+		}
+	}
+}
+
+// notVertexStorageRefusal reports whether bifrostErr is anything but the 403 the bucket check returns.
+func notVertexStorageRefusal(bifrostErr *schemas.BifrostError) bool {
+	return bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden
+}
+
+// A virtual-key caller (the restriction flag governance sets from a settled grant) may name only the
+// Cloud Storage locations a Vertex key allows, as on Bedrock. A key with no bucket list allows none of
+// them unless it sets allow_any_bucket; allow_any_bucket never widens a key that lists buckets; a caller
+// with no virtual key keeps today's behavior on a key with no list.
+func TestVertexRestrictedCallerStorageLocations(t *testing.T) {
+	const callerBucket = "caller-bucket"
+	for _, op := range vertexStorageOps() {
+		t.Run(op.name, func(t *testing.T) {
+			t.Run("restricted caller, key lists no bucket, no opt-out: 403 before Google", func(t *testing.T) {
+				for name, cfg := range map[string]string{"no batch_gcs_config": "", "empty bucket list": `{"buckets":[]}`, "opt-out false": `{"allow_any_bucket":false}`} {
+					t.Run(name, func(t *testing.T) {
+						rec := newVertexStorageServer(t)
+						key := vertexStorageKey(t, rec, "open", cfg)
+						requireVertexStorageRefusal(t, op.run(restrictedVertexCtx(t), rec, []schemas.Key{key}, callerBucket), callerBucket)
+						if calls := rec.calls(); len(calls) != 0 {
+							t.Errorf("a refused location was sent to Google by %v", calls)
+						}
+					})
+				}
+			})
+			t.Run("restricted caller, key lists no bucket, allow_any_bucket: allowed", func(t *testing.T) {
+				rec := newVertexStorageServer(t)
+				key := vertexStorageKey(t, rec, "opt-out", `{"allow_any_bucket":true}`)
+				bifrostErr := op.run(restrictedVertexCtx(t), rec, []schemas.Key{key}, callerBucket)
+				if !notVertexStorageRefusal(bifrostErr) {
+					t.Errorf("the opt-out key was refused: %+v", bifrostErr.Error)
+				}
+				if len(rec.calls()) == 0 {
+					t.Error("the opt-out key never reached Google")
+				}
+			})
+			t.Run("restricted caller, listed bucket and prefix must match", func(t *testing.T) {
+				for _, optOut := range []string{"false", "true"} {
+					rec := newVertexStorageServer(t)
+					key := vertexStorageKey(t, rec, "listed", `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}],"allow_any_bucket":`+optOut+`}`)
+					bifrostErr := op.run(restrictedVertexCtx(t), rec, []schemas.Key{key}, callerBucket)
+					if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+						t.Errorf("allow_any_bucket=%s widened a key that lists buckets: %+v", optOut, bifrostErr)
+					}
+					if calls := rec.calls(); len(calls) != 0 {
+						t.Errorf("an unlisted bucket was sent to Google by %v", calls)
+					}
+					bifrostErr = op.run(restrictedVertexCtx(t), rec, []schemas.Key{key}, "team-files")
+					if !notVertexStorageRefusal(bifrostErr) {
+						t.Errorf("the listed bucket and prefix were refused: %+v", bifrostErr.Error)
+					}
+					if len(rec.calls()) == 0 {
+						t.Error("the listed bucket never reached Google")
+					}
+				}
+			})
+			t.Run("unrestricted caller, key lists no bucket: allowed", func(t *testing.T) {
+				for name, ctxFn := range map[string]func() *schemas.BifrostContext{
+					"no flag": func() *schemas.BifrostContext { return schemas.NewBifrostContext(t.Context(), schemas.NoDeadline) },
+					"flag false": func() *schemas.BifrostContext {
+						c := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+						c.SetValue(restrictCallerStorageLocationsKey, false)
+						return c
+					},
+					// The raw x-bf-vk value is not a settled grant: only governance's flag restricts.
+					"raw virtual key header only": func() *schemas.BifrostContext {
+						c := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+						c.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-unresolved")
+						return c
+					},
+				} {
+					t.Run(name, func(t *testing.T) {
+						rec := newVertexStorageServer(t)
+						key := vertexStorageKey(t, rec, "open", "")
+						bifrostErr := op.run(ctxFn(), rec, []schemas.Key{key}, callerBucket)
+						if !notVertexStorageRefusal(bifrostErr) {
+							t.Errorf("an unrestricted caller was refused: %+v", bifrostErr.Error)
+						}
+						if len(rec.calls()) == 0 {
+							t.Error("an unrestricted caller never reached Google")
+						}
+					})
+				}
+			})
+		})
+	}
+}
+
+// When several keys serve a file operation, a restricted caller's location is read only by keys that
+// allow it: a key with no bucket list and no opt-out is skipped, never tried first.
+func TestVertexRestrictedCallerLocationIsReadOnlyByAKeyThatAllowsIt(t *testing.T) {
+	for _, op := range vertexStorageOps() {
+		switch op.name {
+		case "file list", "file retrieve", "file delete", "file content", "batch results":
+		default:
+			continue
+		}
+		t.Run(op.name, func(t *testing.T) {
+			rec := newVertexStorageServer(t)
+			keys := []schemas.Key{
+				vertexStorageKey(t, rec, "open", ""),
+				vertexStorageKey(t, rec, "listed", `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}]}`),
+			}
+			bifrostErr := op.run(restrictedVertexCtx(t), rec, keys, "team-files")
+			if !notVertexStorageRefusal(bifrostErr) {
+				t.Errorf("the listed bucket was refused: %+v", bifrostErr.Error)
+			}
+			for _, sender := range rec.calls() {
+				if sender != "listed" {
+					t.Errorf("key %q, which does not allow the location, sent a request for it (all senders: %v)", sender, rec.calls())
+					break
+				}
+			}
+		})
+	}
+}
+
+// The restriction follows the request into contexts derived from it, so a retry or a fallback attempt
+// built on a child context is held to the same bucket rule.
+func TestVertexRestrictedCallerStorageSurvivesDerivedContexts(t *testing.T) {
+	rec := newVertexStorageServer(t)
+	key := vertexStorageKey(t, rec, "open", "")
+	derived := schemas.NewBifrostContext(restrictedVertexCtx(t), schemas.NoDeadline)
+	t.Cleanup(derived.Cancel)
+	_, bifrostErr := rec.provider.FileContent(derived, []schemas.Key{key}, &schemas.BifrostFileContentRequest{Provider: schemas.Vertex, FileID: "gs://caller-bucket/a.jsonl"})
+	requireVertexStorageRefusal(t, bifrostErr, "caller-bucket")
+	if calls := rec.calls(); len(calls) != 0 {
+		t.Errorf("a derived context's request reached Google by %v", calls)
+	}
+}
+
+// A raw body is sent as written, so every spelling of a gs:// location in it is held to the rule for
+// a restricted caller: any letter case and JSON's escaped slashes.
+func TestVertexRestrictedCallerRawBodySpellingsOfGCSLocation(t *testing.T) {
+	for name, uri := range map[string]string{
+		"plain":           `gs://caller-bucket/uploads/a.pdf`,
+		"upper-case":      `GS://caller-bucket/uploads/a.pdf`,
+		"escaped slashes": `gs:\/\/caller-bucket\/uploads\/a.pdf`,
+		"unicode escapes": `\u0067s://caller-bucket/uploads/a.pdf`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := newVertexStorageServer(t)
+			key := vertexStorageKey(t, rec, "open", "")
+			ctx := restrictedVertexCtx(t)
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			body := `{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"application/pdf","fileUri":"` + uri + `"}}]}]}`
+			_, bifrostErr := rec.provider.ChatCompletion(ctx, key, &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash", RawRequestBody: []byte(body)})
+			requireVertexStorageRefusal(t, bifrostErr, "caller-bucket")
+			if calls := rec.calls(); len(calls) != 0 {
+				t.Errorf("a raw body naming an unlisted bucket was sent to Google by %v", calls)
+			}
+		})
+	}
+}
+
+// A request that names no storage location is never refused and reaches Google as before, for a
+// restricted caller on a key with no bucket list.
+func TestVertexRestrictedCallerWithoutStorageLocationIsUnchanged(t *testing.T) {
+	text := "hi"
+	rec := newVertexStorageServer(t)
+	key := vertexStorageKey(t, rec, "open", "")
+	_, bifrostErr := rec.provider.ChatCompletion(restrictedVertexCtx(t), key, &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}}})
+	if !notVertexStorageRefusal(bifrostErr) {
+		t.Errorf("a request naming no storage location was refused: %+v", bifrostErr.Error)
+	}
+	if len(rec.calls()) != 1 {
+		t.Errorf("want one request to Google, got %v", rec.calls())
+	}
+}
+
+// TestVertexStorageOpsCoverEveryOperation keeps vertexStorageOps in step with the provider: every
+// exported VertexProvider method is either an operation that can name a Cloud Storage location
+// (and so has a row in the table) or is listed here as one that cannot, with the reason. A method
+// added later fails until it is classified.
+func TestVertexStorageOpsCoverEveryOperation(t *testing.T) {
+	covered := map[string]string{
+		"FileUpload": "file upload", "FileList": "file list", "FileRetrieve": "file retrieve", "FileDelete": "file delete", "FileContent": "file content",
+		"BatchCreate": "batch input and output", "BatchResults": "batch results",
+		"ChatCompletion": "gemini chat fileUri", "Responses": "gemini responses fileUri", "CountTokens": "gemini count tokens fileUri",
+		"Embedding": "multimodal embedding gcsUri", "VideoGeneration": "veo output folder", "ImageGeneration": "imagen output folder",
+		"CachedContentCreate": "cached content fileUri", "Passthrough": "passthrough body",
+	}
+	// Methods that send the same body builders as a covered row (streams and edits share them).
+	sameBodyAs := map[string]string{
+		"ChatCompletionStream": "ChatCompletion", "ResponsesStream": "Responses", "ImageGenerationStream": "ImageGeneration",
+		"CachedContentUpdate": "CachedContentCreate", "PassthroughStream": "Passthrough", "TextCompletion": "ChatCompletion",
+		"TextCompletionStream": "ChatCompletion", "ImageEdit": "ImageGeneration", "ImageEditStream": "ImageGeneration",
+		"VideoEdit": "VideoGeneration", "VideoRemix": "VideoGeneration",
+	}
+	// Methods that never take a caller-named location: they address a provider-issued ID or name, or
+	// carry no storage field at all.
+	noLocation := []string{
+		"BatchCancel", "BatchDelete", "BatchList", "BatchRetrieve", "CachedContentDelete", "CachedContentList", "CachedContentRetrieve",
+		"Compaction", "ContainerCreate", "ContainerDelete", "ContainerFileContent", "ContainerFileCreate", "ContainerFileDelete",
+		"ContainerFileList", "ContainerFileRetrieve", "ContainerList", "ContainerRetrieve", "ContinuationKeys", "Decision",
+		"ExchangeRealtimeWebRTCSDP", "ExtractRealtimeInterimUsage", "ExtractRealtimeTurnOutput", "ExtractRealtimeTurnUsage",
+		"GetProviderKey", "ImageVariation", "ListModels", "ModelRetrieve", "NativeRealtimeSetup", "NewRealtimeTranslator", "OCR",
+		"RealtimeHeaders", "RealtimeTurnFinalEvent", "RealtimeWebRTCDataChannelLabel", "RealtimeWebSocketSubprotocol",
+		"RealtimeWebSocketURL", "Rerank", "ResponsesCancel", "ResponsesDelete", "ResponsesInputItems", "ResponsesRetrieve",
+		"ResponsesRetrieveStream", "ShouldAccumulateRealtimeOutput", "ShouldForwardRealtimeEvent", "ShouldStartRealtimeTurn",
+		"Speech", "SpeechStream", "SupportsRealtimeAPI", "SupportsRealtimeWebRTC", "ToBifrostRealtimeEvent", "ToProviderRealtimeEvent",
+		"CallerStorageKeys", // key selection for the rows above, not an operation
+		"Transcription", "TranscriptionStream", "VideoDelete", "VideoDownload", "VideoList", "VideoRetrieve",
+	}
+	rows := map[string]bool{}
+	for _, op := range vertexStorageOps() {
+		rows[op.name] = true
+	}
+	known := map[string]bool{}
+	for method, row := range covered {
+		known[method] = true
+		if !rows[row] {
+			t.Errorf("%s is listed as covered by row %q, which vertexStorageOps does not have", method, row)
+		}
+	}
+	for method, base := range sameBodyAs {
+		known[method] = true
+		if _, ok := covered[base]; !ok {
+			t.Errorf("%s shares its body with %s, which has no row", method, base)
+		}
+	}
+	for _, method := range noLocation {
+		known[method] = true
+	}
+	providerType := reflect.TypeOf(&VertexProvider{})
+	for i := 0; i < providerType.NumMethod(); i++ {
+		if name := providerType.Method(i).Name; !known[name] {
+			t.Errorf("VertexProvider.%s is not classified: add a vertexStorageOps row if it can name a Cloud Storage location, or list it as one that cannot", name)
+		}
+	}
+}
+
+// vertexSelectionKeys returns a pool of three keys that allow a restricted caller different
+// locations: no list and no opt-out (allows none), a list of team-files/uploads/, and the opt-out.
+func vertexSelectionKeys(t testing.TB) []schemas.Key {
+	t.Helper()
+	build := func(id, batch string) schemas.Key {
+		key := schemas.Key{ID: id, VertexKeyConfig: &schemas.VertexKeyConfig{ProjectID: *schemas.NewSecretVar("project-123"), Region: *schemas.NewSecretVar("us-west1")}}
+		if batch != "" {
+			var cfg schemas.BatchGCSConfig
+			if err := json.Unmarshal([]byte(batch), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			key.VertexKeyConfig.BatchGCSConfig = &cfg
+		}
+		return key
+	}
+	return []schemas.Key{
+		build("open", ""),
+		build("listed", `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}]}`),
+		build("opt-out", `{"allow_any_bucket":true}`),
+	}
+}
+
+// keyIDs returns the IDs of keys, in order.
+func keyIDs(keys []schemas.Key) []string {
+	ids := make([]string, 0, len(keys))
+	for _, key := range keys {
+		ids = append(ids, key.ID)
+	}
+	return ids
+}
+
+// Key selection keeps, for a restricted caller, only the keys that allow every Cloud Storage
+// location the request names, read from the typed request, a raw or passthrough body, or a file
+// upload's target. A request that names no location, and a pool whose keys agree, keep every key.
+func TestVertexCallerStorageKeys(t *testing.T) {
+	provider := &VertexProvider{}
+	chat := func(fileURL string) *schemas.BifrostRequest {
+		text := "hi"
+		blocks := []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: &text}}
+		if fileURL != "" {
+			blocks = append(blocks, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileURL: &fileURL}})
+		}
+		return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: blocks}}}}}
+	}
+	passthrough := func(uri string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{PassthroughRequest: &schemas.BifrostPassthroughRequest{Method: http.MethodPost,
+			Body: []byte(`{"contents":[{"parts":[{"fileData":{"fileUri":"` + uri + `"}}]}]}`)}}
+	}
+	upload := func(bucket, prefix string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{FileUploadRequest: &schemas.BifrostFileUploadRequest{Provider: schemas.Vertex, Filename: "a.jsonl",
+			StorageConfig: &schemas.FileStorageConfig{GCS: &schemas.GCSStorageConfig{Bucket: bucket, Prefix: prefix}}}}
+	}
+	withExtra := func(req *schemas.BifrostRequest, extra map[string]any) *schemas.BifrostRequest {
+		req.ChatRequest.Params = &schemas.ChatParameters{ExtraParams: extra}
+		return req
+	}
+	batch := func(output, input string, recordURI string) *schemas.BifrostRequest {
+		model := "gemini-2.5-flash"
+		b := &schemas.BifrostBatchCreateRequest{Provider: schemas.Vertex, Model: &model, InputFileID: input, OutputFolder: &schemas.BatchOutputFolder{URL: output}}
+		if recordURI != "" {
+			b.Requests = []schemas.BatchRequestItem{{CustomID: "r", Body: map[string]any{"contents": []any{map[string]any{"parts": []any{map[string]any{"fileData": map[string]any{"fileUri": recordURI}}}}}}}}
+		}
+		return &schemas.BifrostRequest{BatchCreateRequest: b}
+	}
+	responses := func(messages ...schemas.ResponsesMessage) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash", Input: messages}}
+	}
+	responsesFile := func(fileURL string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeFile, ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: new(fileURL)}}}}}
+	}
+	toolCall := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("c1"), Name: new("read"), Arguments: new(`{"uri":"gs://other-bucket/a.pdf"}`)}}
+	chatToolCall := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{
+			{ID: new("c1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("read"), Arguments: `{"uri":"gs://other-bucket/a.pdf"}`}}}}}}}}
+	prose := "see gs://other-bucket/a.pdf"
+	outside := map[string]any{"labels": map[string]any{"source": "gs://other-bucket/a.pdf"}}
+	chatArgs := func(arguments string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{
+				{ID: new("c1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("read"), Arguments: arguments}}}}}}}}
+	}
+	userText := func(text string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new(text)}}}}}
+	}
+	deep := strings.Repeat(`{"a":`, 200) + `"gs://team-files/uploads/a.pdf"` + strings.Repeat("}", 200)
+	for name, tc := range map[string]struct {
+		req   *schemas.BifrostRequest
+		raw   bool
+		extra bool // extra_params are merged into the sent body
+		large bool // large-payload mode: the body is streamed unread
+		want  []string
+	}{
+		"large payload mode keeps only keys that do not check": {req: chat(""), large: true, want: []string{"opt-out"}},
+		"escaped scheme in tool call arguments":                {req: chatArgs(`{"uri":"\u0067s://team-files/uploads/a.pdf"}`), want: []string{"opt-out"}},
+		"tool call arguments nested above the limit":           {req: chatArgs(deep), want: []string{"opt-out"}},
+		"tool call arguments inside the list":                  {req: chatArgs(`{"uri":"gs://team-files/uploads/a.pdf"}`), want: []string{"listed", "opt-out"}},
+		"escaped scheme in a tool result": {req: &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("c1")},
+				Content: &schemas.ChatMessageContent{ContentStr: new(`{"uri":"\u0067s://team-files/uploads/a.pdf"}`)}}}}}, want: []string{"opt-out"}},
+		"a JSON document quoted in user text keeps the listed key": {req: userText(`{"uri":"gs://other-bucket/a.pdf"}`), want: []string{"open", "listed", "opt-out"}},
+		"extra_params merged into the body":                        {req: withExtra(chat(""), outside), extra: true, want: []string{"opt-out"}},
+		"extra_params that are not sent":                           {req: withExtra(chat(""), outside), want: []string{"open", "listed", "opt-out"}},
+		"batch output equal to the listed prefix":                  {req: batch("gs://team-files/uploads", "gs://team-files/uploads/in.jsonl", ""), want: []string{"listed", "opt-out"}},
+		"batch with an input file ignores records":                 {req: batch("gs://team-files/uploads/out/", "gs://team-files/uploads/in.jsonl", "gs://other-bucket/a.pdf"), want: []string{"listed", "opt-out"}},
+		"inline batch records outside the list":                    {req: batch("gs://team-files/uploads/out/", "", "gs://other-bucket/a.pdf"), want: []string{"opt-out"}},
+		"responses inside the list":                                {req: responses(responsesFile("gs://team-files/uploads/report.pdf")), want: []string{"listed", "opt-out"}},
+		"responses outside the list":                               {req: responses(responsesFile("gs://other-bucket/report.pdf")), want: []string{"opt-out"}},
+		"responses tool call is read as JSON":                      {req: responses(responsesFile("https://example.com/a.pdf"), toolCall), want: []string{"opt-out"}},
+		"chat tool call arguments are read as JSON":                {req: chatToolCall, want: []string{"opt-out"}},
+		"a location inside prose is not sent as one": {req: &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &prose}}}}}, want: []string{"open", "listed", "opt-out"}},
+		"typed chat inside the list":            {req: chat("gs://team-files/uploads/report.pdf"), want: []string{"listed", "opt-out"}},
+		"typed chat outside the list":           {req: chat("gs://other-bucket/uploads/report.pdf"), want: []string{"opt-out"}},
+		"typed chat naming no location":         {req: chat(""), want: []string{"open", "listed", "opt-out"}},
+		"passthrough body inside the list":      {req: passthrough("gs://team-files/uploads/report.pdf"), want: []string{"listed", "opt-out"}},
+		"passthrough body in upper case":        {req: passthrough("GS://other-bucket/x.pdf"), want: []string{"opt-out"}},
+		"file upload inside the list":           {req: upload("team-files", "uploads/"), want: []string{"listed", "opt-out"}},
+		"file upload outside the prefix":        {req: upload("team-files", "archive/"), want: []string{"opt-out"}},
+		"raw chat body outside the list":        {req: &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{RawRequestBody: []byte(`{"x":"gs:\/\/other-bucket\/a"}`)}}, raw: true, want: []string{"opt-out"}},
+		"raw chat body is read, not the struct": {req: &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{RawRequestBody: []byte(`{"contents":[]}`)}}, raw: true, want: []string{"open", "listed", "opt-out"}},
+		"a request with no body keeps the pool": {req: &schemas.BifrostRequest{FileListRequest: &schemas.BifrostFileListRequest{}}, want: []string{"open", "listed", "opt-out"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := restrictedVertexCtx(t)
+			if tc.raw {
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			}
+			if tc.extra {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			}
+			if tc.large {
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, io.Reader(strings.NewReader(`{}`)))
+			}
+			got := provider.CallerStorageKeys(ctx, tc.req, vertexSelectionKeys(t))
+			if !slices.Equal(keyIDs(got), tc.want) {
+				t.Errorf("kept %v, want %v", keyIDs(got), tc.want)
+			}
+		})
+	}
+	t.Run("a batch job moved by extra params is classified as sent", func(t *testing.T) {
+		listing := func(id, bucket string) schemas.Key {
+			return schemas.Key{ID: id, VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: bucket}}}}}
+		}
+		req := batch("gs://bucket-a/out/", "gs://bucket-a/in.jsonl", "")
+		req.BatchCreateRequest.ExtraParams = map[string]any{
+			"inputConfig":  map[string]any{"instancesFormat": "jsonl", "gcsSource": map[string]any{"uris": []any{"gs://bucket-b/in.jsonl"}}},
+			"outputConfig": map[string]any{"predictionsFormat": "jsonl", "gcsDestination": map[string]any{"outputUriPrefix": "gs://bucket-b/out/"}},
+		}
+		ctx := restrictedVertexCtx(t)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		if got := provider.CallerStorageKeys(ctx, req, []schemas.Key{listing("a", "bucket-a"), listing("b", "bucket-b")}); !slices.Equal(keyIDs(got), []string{"b"}) {
+			t.Errorf("kept %v, want only the key that lists the job's buckets", keyIDs(got))
+		}
+	})
+	t.Run("a pool whose keys agree is kept without a read or an allocation", func(t *testing.T) {
+		keys := vertexSelectionKeys(t)
+		pool := []schemas.Key{keys[1], keys[1]}
+		ctx := restrictedVertexCtx(t)
+		req := chat("gs://other-bucket/report.pdf")
+		if got := provider.CallerStorageKeys(ctx, req, pool); len(got) != 2 {
+			t.Fatalf("kept %v, want both keys", keyIDs(got))
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = provider.CallerStorageKeys(ctx, req, pool) }); allocs != 0 {
+			t.Errorf("an agreeing pool allocated %v times, want 0", allocs)
+		}
+	})
+}
+
+// BenchmarkVertexCallerStorageKeys measures key selection for a restricted caller.
+// TestVertexCallerStorageKeysDoesNotCopyInlineMedia checks that picking keys for a Responses request
+// with a 512 KiB inline image reads the image in place instead of marshaling it.
+func TestVertexCallerStorageKeysDoesNotCopyInlineMedia(t *testing.T) {
+	provider := &VertexProvider{}
+	keys := vertexSelectionKeys(t)
+	image, fileURL := "data:image/png;base64,"+strings.Repeat("QUJD", 128<<10), "gs://team-files/uploads/report.pdf"
+	req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: &image}},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeFile, ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL}},
+		}}}}}}
+	ctx := restrictedVertexCtx(t)
+	if got := provider.CallerStorageKeys(ctx, req, keys); len(got) != 2 {
+		t.Fatalf("want the listed and opt-out keys, got %d", len(got))
+	}
+	result := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = provider.CallerStorageKeys(ctx, req, keys)
+		}
+	})
+	if got := result.AllocedBytesPerOp(); got >= 64<<10 {
+		t.Errorf("selection allocated %d B per request, so it copied the inline image", got)
+	}
+}
+
+func BenchmarkVertexCallerStorageKeys(b *testing.B) {
+	provider := &VertexProvider{}
+	keys := vertexSelectionKeys(b)
+	text, fileURL := "hi", "gs://team-files/uploads/report.pdf"
+	plain := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}}}}
+	named := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: &text}, {Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileURL: &fileURL}}}}}}}}
+	image := "data:image/png;base64," + strings.Repeat("QUJD", 128<<10)
+	inlined := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: image}},
+			{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileURL: &fileURL}}}}}}}}
+	responses := func(blocks ...schemas.ResponsesMessageContentBlock) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentBlocks: blocks}}}}}
+	}
+	responsesImage := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeImage,
+		ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: &image}}
+	responsesFile := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeFile,
+		ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL}}
+	unreadPart := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: image}},
+			{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileURL: &fileURL}, GuardContent: &schemas.GuardContent{}}}}}}}}
+	for name, tc := range map[string]struct {
+		req  *schemas.BifrostRequest
+		pool []schemas.Key
+	}{
+		"mixed pool, 512 KiB inline image beside a part the reader does not read": {req: unreadPart, pool: keys},
+		"responses, mixed pool, 512 KiB inline image, no location":                {req: responses(responsesImage), pool: keys},
+		"responses, mixed pool, 512 KiB inline image and a location":              {req: responses(responsesImage, responsesFile), pool: keys},
+		"agreeing pool":                                   {req: named, pool: []schemas.Key{keys[1], keys[1]}},
+		"mixed pool, names no location":                   {req: plain, pool: keys},
+		"mixed pool, names a location":                    {req: named, pool: keys},
+		"mixed pool, 512 KiB inline image and a location": {req: inlined, pool: keys},
+	} {
+		b.Run(name, func(b *testing.B) {
+			ctx := restrictedVertexCtx(b)
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = provider.CallerStorageKeys(ctx, tc.req, tc.pool)
+			}
+		})
+	}
 }

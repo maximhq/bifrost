@@ -27,6 +27,7 @@ import (
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
 	"github.com/stretchr/testify/assert"
@@ -12665,4 +12666,65 @@ func (p *storageKeysProvider) CallerStorageKeys(_ *schemas.BifrostContext, _ *sc
 		}
 	}
 	return kept
+}
+
+// TestNarrowCallerStorageKeysLargePayload pins selection in large-payload mode through the seam and
+// the real Vertex hook: the body is streamed unread, so of a pool [no list, listed, opt-out] only
+// the opt-out key, the one sending accepts, remains.
+func TestNarrowCallerStorageKeysLargePayload(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.RestrictCallerStorageLocations()
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, io.Reader(strings.NewReader(`{}`)))
+	config := &schemas.ProviderConfig{}
+	config.CheckAndSetDefaults()
+	vp, err := vertex.NewVertexProvider(config, nil)
+	require.NoError(t, err)
+	keys := []schemas.Key{{ID: "open"},
+		{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}},
+		{ID: "opt-out", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{AllowAnyBucket: true}}}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{}}
+	if got := narrowCallerStorageKeys(ctx, vp, req, keys); len(got) != 1 || got[0].ID != "opt-out" {
+		t.Errorf("got %v, want only the opt-out key", got)
+	}
+}
+
+// BenchmarkNarrowCallerStorageKeysRealPath measures a restricted chat request with a 512 KiB
+// inline image and no location through the seam and the real provider hooks: a provider without
+// the hook, a pool whose keys agree, and a mixed pool. None of them scans before it must.
+func BenchmarkNarrowCallerStorageKeysRealPath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.RestrictCallerStorageLocations()
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+		Input: []schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Text: new("describe this")},
+			{ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64," + strings.Repeat("QUJD", 128<<10)}},
+		}}}},
+	}}
+	config := &schemas.ProviderConfig{}
+	config.CheckAndSetDefaults()
+	vp, err := vertex.NewVertexProvider(config, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	listed := func(id string) schemas.Key {
+		return schemas.Key{ID: id, VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}}
+	}
+	optOut := schemas.Key{ID: "c", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{AllowAnyBucket: true}}}
+	for _, bc := range []struct {
+		name     string
+		provider schemas.Provider
+		keys     []schemas.Key
+	}{
+		{"provider without the hook", struct{ schemas.Provider }{}, []schemas.Key{{ID: "a"}, {ID: "b"}}},
+		{"vertex, keys agree", vp, []schemas.Key{listed("a"), listed("b")}},
+		{"vertex, mixed pool", vp, []schemas.Key{{ID: "a"}, listed("b"), optOut}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				narrowCallerStorageKeys(ctx, bc.provider, req, bc.keys)
+			}
+		})
+	}
 }

@@ -10042,8 +10042,12 @@
             },
             "batch_gcs_config": {
               "type": "object",
-              "description": "Cloud Storage buckets listed for this key's Vertex file and batch operations. The list is stored and returned with the key; file and batch requests do not consult it yet.",
+              "description": "Cloud Storage buckets this key's Vertex file and batch operations, and the gs:// locations its requests name, are limited to.",
               "properties": {
+                "allow_any_bucket": {
+                  "type": "boolean",
+                  "description": "With no buckets listed, let virtual-key callers name any Cloud Storage bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named gs:// location for virtual-key requests. Has no effect on a key that lists buckets."
+                },
                 "buckets": {
                   "type": "array",
                   "description": "List of GCS bucket configurations",
@@ -12124,8 +12128,12 @@
                   },
                   "batch_gcs_config": {
                     "type": "object",
-                    "description": "Cloud Storage buckets listed for this key's Vertex file and batch operations. The list is stored and returned with the key; file and batch requests do not consult it yet.",
+                    "description": "Cloud Storage buckets this key's Vertex file and batch operations, and the gs:// locations its requests name, are limited to.",
                     "properties": {
+                      "allow_any_bucket": {
+                        "type": "boolean",
+                        "description": "With no buckets listed, let virtual-key callers name any Cloud Storage bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named gs:// location for virtual-key requests. Has no effect on a key that lists buckets."
+                      },
                       "buckets": {
                         "type": "array",
                         "description": "List of GCS bucket configurations",
