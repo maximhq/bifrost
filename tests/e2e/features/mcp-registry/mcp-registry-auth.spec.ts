@@ -237,7 +237,7 @@ test.describe("MCP Registry - Authentication", () => {
       await expect(mcpRegistryPage.sheet).not.toBeVisible({ timeout: 10000 });
     });
 
-    test("should switch to a private key, clearing the secret, and send the key's fields", async ({ mcpRegistryPage }) => {
+    test("should switch to a private key, clearing the secret, and send the key's fields and audience", async ({ mcpRegistryPage }) => {
       const page = mcpRegistryPage.page;
       let sent: Record<string, any> | undefined;
       await page.route("**/api/mcp/client", async (route) => {
@@ -259,6 +259,7 @@ test.describe("MCP Registry - Authentication", () => {
       // The algorithm defaults to "Automatic": the server chooses it from the key.
       await expect(page.getByTestId("client-credentials-signing-algorithm-select")).toContainText("Automatic");
       await page.getByTestId("client-credentials-omit-resource-switch").click();
+      await page.getByTestId("client-credentials-audience-input").fill(" https://api.example.com/mcp ");
       await mcpRegistryPage.saveBtn.click({ force: true });
 
       await expect.poll(() => sent?.client_credentials).toBeDefined();
@@ -269,6 +270,7 @@ test.describe("MCP Registry - Authentication", () => {
       expect(cc.key_id).toBe("key-1");
       expect(cc.signing_algorithm).toBeUndefined();
       expect(cc.resource).toBe("");
+      expect(cc.audience).toBe("https://api.example.com/mcp");
     });
 
     test("should ask for the secret again when the token URL changes, then send the whole block", async ({ mcpRegistryPage }) => {
@@ -795,6 +797,70 @@ test.describe("MCP Registry - Authentication", () => {
       await expect(sheet.getByText("No caller has connected yet")).toBeVisible();
 
       await mcpRegistryPage.closeDetailSheet();
+    });
+  });
+
+  test.describe("MCP Last Signed-In User's Credential", () => {
+    test("should offer the select only for per-user OAuth without per-caller discovery", async ({
+      mcpRegistryPage,
+    }) => {
+      await mcpRegistryPage.createBtn.click();
+      await expect(mcpRegistryPage.sheet).toBeVisible();
+
+      await expect(mcpRegistryPage.lastUserCredentialSelect).toBeHidden();
+      await mcpRegistryPage.selectAuthType("oauth");
+      await expect(mcpRegistryPage.lastUserCredentialSelect).toBeHidden();
+      await mcpRegistryPage.selectAuthType("per_user_oauth");
+      await expect(mcpRegistryPage.lastUserCredentialSelect).toBeVisible();
+      // Per-caller discovery keeps no admin credential, so the setting has nothing to stand in for.
+      await mcpRegistryPage.perUserDiscoverySwitch.click();
+      await expect(mcpRegistryPage.lastUserCredentialSelect).toBeHidden();
+      await mcpRegistryPage.perUserDiscoverySwitch.click();
+      await expect(mcpRegistryPage.lastUserCredentialSelect).toBeVisible();
+      // The per-user scope carries over, so headers here is per-user headers.
+      await mcpRegistryPage.selectAuthType("headers");
+      await expect(mcpRegistryPage.lastUserCredentialSelect).toBeHidden();
+
+      await mcpRegistryPage.cancelCreation();
+    });
+
+    test("should create a per-user OAuth client with the setting enabled and disable it from the edit sheet", async ({
+      mcpRegistryPage,
+      request,
+    }) => {
+      const clientData = createPerUserOAuthClientData({ lastUserCredential: "enabled" });
+      createdClients.push(clientData.name);
+
+      const page = mcpRegistryPage.page;
+      const createRequest = page.waitForRequest(
+        (req) => req.method() === "POST" && new URL(req.url()).pathname.endsWith("/api/mcp/client"),
+      );
+      const flow = await mcpRegistryPage.createOAuthClient(clientData);
+      expect((await createRequest).postDataJSON().last_user_credential).toBe("enabled");
+      await completeOAuthFlow(page, flow);
+      await mcpRegistryPage.goto();
+
+      // It reads back enabled: over the API, in the view sheet and in the edit sheet.
+      expect((await mcpRegistryPage.storedClientConfig(request, clientData.name)).last_user_credential).toBe("enabled");
+      await mcpRegistryPage.viewClientDetails(clientData.name);
+      await expect(mcpRegistryPage.viewSheet.getByTestId("mcpclient-view-row-last_user_credential")).toHaveText("On");
+      await mcpRegistryPage.closeDetailSheet();
+
+      await mcpRegistryPage.openClientEditor(clientData.name);
+      const select = mcpRegistryPage.editSheet.getByTestId("mcpclient-last-user-credential-select");
+      await expect(select).toHaveText("Enabled");
+
+      // Disabling it sends the changed value, and it reads back disabled.
+      await mcpRegistryPage.selectLastUserCredential(select, "disabled");
+      await expect(select).toHaveText("Disabled");
+      const updateRequest = page.waitForRequest(
+        (req) => req.method() === "PUT" && new URL(req.url()).pathname.endsWith(`/api/mcp/client/${flow.mcp_client_id}`),
+      );
+      await mcpRegistryPage.saveDetailSheet();
+      expect((await updateRequest).postDataJSON().last_user_credential).toBe("disabled");
+      await expect
+        .poll(async () => (await mcpRegistryPage.storedClientConfig(request, clientData.name)).last_user_credential)
+        .toBe("disabled");
     });
   });
 });

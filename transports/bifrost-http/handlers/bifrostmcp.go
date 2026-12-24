@@ -626,7 +626,8 @@ type BifrostMCPExecutor struct {
 // over the network is accepted here too. Close stops it.
 func NewBifrostMCPExecutor(handler fasthttp.RequestHandler, maxRequestBodySize, readBufferSize int) *BifrostMCPExecutor {
 	ln := fasthttputil.NewInmemoryListener()
-	srv := &fasthttp.Server{Handler: handler, MaxRequestBodySize: maxRequestBodySize, ReadBufferSize: readBufferSize}
+	// Omit the "Server: fasthttp" header fasthttp adds by default.
+	srv := &fasthttp.Server{Handler: handler, MaxRequestBodySize: maxRequestBodySize, ReadBufferSize: readBufferSize, NoDefaultServerHeader: true}
 	go func() {
 		if err := srv.Serve(ln); err != nil {
 			logger.Warn("[Bifrost MCP] in-process listener stopped: %v", err)
@@ -699,9 +700,12 @@ type BifrostMCPHandler struct {
 	mcp *BifrostMCP
 }
 
-// NewBifrostMCPHandler returns the /v1/mcp handler for m.
-func NewBifrostMCPHandler(m *BifrostMCP) *BifrostMCPHandler {
-	return &BifrostMCPHandler{mcp: m}
+// NewBifrostMCPHandler returns the /v1/mcp handler for m, which is required.
+func NewBifrostMCPHandler(m *BifrostMCP) (*BifrostMCPHandler, error) {
+	if m == nil {
+		return nil, MissingDependency("bifrost mcp", "m")
+	}
+	return &BifrostMCPHandler{mcp: m}, nil
 }
 
 // RegisterRoutes registers /v1/mcp behind middlewares, which a gateway passes as
@@ -838,10 +842,9 @@ func (h *BifrostMCPHandler) handlePost(ctx *fasthttp.RequestCtx) {
 	ctx.SetBody(body)
 }
 
-// bifrostMCPMethod is the JSON-RPC method mcp-go dispatches body as. It is
-// decoded the way HandleMessage decodes it, with encoding/json into a struct, so
-// keys match case-insensitively and the last duplicate wins: a "Method" key is a
-// tools/list to the dispatcher, so it must be one to the tools/list filter too.
+// bifrostMCPMethod is the JSON-RPC method of body. encoding/json matches keys
+// case-insensitively and keeps the last duplicate, so it reads a tools/list in
+// every body mcp-go dispatches as one, and in some mcp-go refuses.
 func bifrostMCPMethod(body []byte) string {
 	var msg struct {
 		Method string `json:"method"`

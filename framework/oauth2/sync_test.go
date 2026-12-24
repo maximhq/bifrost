@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"gorm.io/gorm"
 )
 
@@ -46,9 +47,10 @@ type testConfigStore struct {
 	oauthConfigs map[string]*tables.TableOauthConfig
 	oauthTokens  map[string]*tables.TableMCPOauthToken
 	oauthFlows   map[string]*tables.TableMCPOauthFlow
-	clientConfig *configstore.ClientConfig
 	mcpClients   map[string]*schemas.MCPClientConfig
 	locks        map[string]tables.TableDistributedLock
+
+	standInWrites int // SetOauthStandInToken calls
 }
 
 func newTestConfigStore() *testConfigStore {
@@ -268,15 +270,6 @@ func (s *testConfigStore) MarkTokensNeedsReauthByConfigID(_ context.Context, oau
 		}
 	}
 	return nil
-}
-
-func (s *testConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.clientConfig == nil {
-		return nil, nil
-	}
-	return bifrost.Ptr(*s.clientConfig), nil
 }
 
 func (s *testConfigStore) GetExpiringOauthTokens(_ context.Context, before time.Time, authModes []string) ([]*tables.TableMCPOauthToken, error) {
@@ -586,17 +579,18 @@ func TestTokenRefreshWorker_DefaultAuthModes_ExcludesUserModeTokens(t *testing.T
 	assert.Equal(t, "old-user-access-token", userToken.AccessToken, "user-mode token must not be picked up under the default auth modes")
 }
 
-func TestMCPTempTokenAuthEnabled(t *testing.T) {
-	store := newTestConfigStore()
-	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig = &configstore.ClientConfig{}
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig.MCPEnableTempTokenAuth = true
-	assert.True(t, provider.mcpTempTokenAuthEnabled(context.Background()))
+// TestMCPTempTokenAuthEnabledReadsTheClientSettings checks that the temp-token setting is the live
+// store's client setting, never read from the config store, whose test double has none to read.
+func TestMCPTempTokenAuthEnabledReadsTheClientSettings(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		live := livestoretest.WithClientSettings(t, configstore.ClientConfig{MCPEnableTempTokenAuth: enabled})
+		provider, err := NewOAuth2Provider(newTestConfigStore(), live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		assert.Equal(t, enabled, provider.mcpTempTokenAuthEnabled())
+	}
+	notLoaded, err := NewOAuth2Provider(newTestConfigStore(), livestoretest.New(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	assert.False(t, notLoaded.mcpTempTokenAuthEnabled(), "off until the client settings load")
 }
 
 func TestBuildAuthorizeURLWithPKCE_IncludesResource(t *testing.T) {
@@ -1351,7 +1345,7 @@ func TestInitiateUserOAuthFlow_AdminMode_CreatesFlowWithNoIdentity(t *testing.T)
 	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	initiation, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "")
+	initiation, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, flowID)
 	require.NotNil(t, initiation)
@@ -1381,12 +1375,12 @@ func TestInitiateUserOAuthFlow_AdminMode_ReusesPendingRow(t *testing.T) {
 	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	_, flowID1, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "")
+	_, flowID1, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 	require.Len(t, store.oauthFlows, 1, "exactly one flow row after first initiation")
 	firstState := store.oauthFlows[flowID1].State
 
-	_, flowID2, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "")
+	_, flowID2, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 
 	assert.Equal(t, flowID1, flowID2, "second initiation for the same binding while pending must reuse the same row")
@@ -1395,7 +1389,7 @@ func TestInitiateUserOAuthFlow_AdminMode_ReusesPendingRow(t *testing.T) {
 
 	// A different mcp_client_id is a different binding — it must get its own
 	// row, not reuse mcp-client-1's.
-	_, flowID3, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-2", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "")
+	_, flowID3, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-2", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 	assert.NotEqual(t, flowID1, flowID3, "a different mcp_client_id must not reuse another client's admin flow row")
 	assert.Len(t, store.oauthFlows, 2)
@@ -1414,15 +1408,17 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
 
-	_, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome)
+	_, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome, "https://app.example.com/mcp/done")
 	require.NoError(t, err)
 	assert.Equal(t, tables.MCPOauthFlowOriginHome, store.oauthFlows[flowID].Origin)
+	assert.Equal(t, "https://app.example.com/mcp/done", store.oauthFlows[flowID].ReturnURL)
 
-	_, reusedID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, "")
+	_, reusedID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, "", "")
 	require.NoError(t, err)
 
 	require.Equal(t, flowID, reusedID, "the pending row is reused")
 	assert.Empty(t, store.oauthFlows[reusedID].Origin)
+	assert.Empty(t, store.oauthFlows[reusedID].ReturnURL, "a reused flow forgets the return URL of an earlier sign-in")
 }
 
 // TestPerUserOAuthSweepWorker_SweepsAbandonedSharedInstall reproduces an

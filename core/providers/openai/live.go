@@ -80,7 +80,7 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()
-		if !providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+		if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 			upstreamErr.ExtraFields.RawResponse = nil
 		}
 		return nil, providerUtils.SetErrorLatency(upstreamErr, latency)
@@ -144,7 +144,7 @@ func (provider *OpenAIProvider) LiveSessionContent(ctx *schemas.BifrostContext, 
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()
-		if !providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+		if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 			upstreamErr.ExtraFields.RawResponse = nil
 		}
 		return nil, providerUtils.SetErrorLatency(upstreamErr, latency)

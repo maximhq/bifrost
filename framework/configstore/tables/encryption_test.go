@@ -1,6 +1,7 @@
 package tables
 
 import (
+	"github.com/bytedance/sonic"
 	"os"
 	"testing"
 	"time"
@@ -455,6 +456,39 @@ func TestTableKey_BedrockFieldsEncryptDecrypt(t *testing.T) {
 	assert.Equal(t, "my-batch-bucket", found.BedrockKeyConfig.BatchS3Config.Buckets[0].BucketName)
 	assert.Equal(t, "jobs/", found.BedrockKeyConfig.BatchS3Config.Buckets[0].Prefix)
 	assert.True(t, found.BedrockKeyConfig.BatchS3Config.Buckets[0].IsDefault)
+}
+
+// batch_s3_config is stored as one JSON column, so allow_any_bucket travels in it with the bucket
+// list: written, encrypted, read back, with and without a list.
+func TestTableKey_BedrockAllowAnyBucketRoundTrips(t *testing.T) {
+	for name, batch := range map[string]string{
+		"alone":         `{"allow_any_bucket":true}`,
+		"beside a list": `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}],"allow_any_bucket":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := setupTestDB(t)
+			var cfg schemas.BatchS3Config
+			require.NoError(t, sonic.Unmarshal([]byte(batch), &cfg))
+			key := &TableKey{
+				Name: "bedrock-opt-out", ProviderID: 1, Provider: "bedrock", KeyID: "bedrock-opt-out-" + name,
+				BedrockKeyConfig: &schemas.BedrockKeyConfig{
+					AccessKey:     *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+					SecretKey:     *schemas.NewSecretVar("secret"),
+					Region:        schemas.NewSecretVar("us-east-1"),
+					BatchS3Config: &cfg,
+				},
+			}
+			require.NoError(t, db.Create(key).Error)
+
+			var found TableKey
+			require.NoError(t, db.First(&found, key.ID).Error)
+			require.NotNil(t, found.BedrockKeyConfig)
+			require.NotNil(t, found.BedrockKeyConfig.BatchS3Config, "the batch config was lost on read")
+			data, err := sonic.Marshal(found.BedrockKeyConfig.BatchS3Config)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket did not survive the key JSON column")
+		})
+	}
 }
 
 func TestTableKey_SecretVarNotEncrypted(t *testing.T) {
@@ -2413,6 +2447,44 @@ func TestTableKey_CloudflareUnresolvedSecretVar_RoundTrip(t *testing.T) {
 	require.NotNil(t, found.CloudflareKeyConfig, "CloudflareKeyConfig was wiped on reload")
 	assert.Equal(t, "env.FAKE_CLOUDFLARE_ACCOUNT_ID_FOR_TEST", found.CloudflareKeyConfig.AccountID.GetRawRef())
 	assert.True(t, found.CloudflareKeyConfig.AccountID.IsFromSecret())
+}
+
+func TestTableKey_CoreWeaveForgeProject_PlainTextRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+
+	key := &TableKey{
+		Name:       "coreweave-forge-key",
+		ProviderID: 1,
+		Provider:   "coreweave_forge",
+		KeyID:      "coreweave-forge-uuid-1",
+		Value:      *schemas.NewSecretVar("cw-secret-token"),
+		CoreWeaveForgeKeyConfig: &schemas.CoreWeaveForgeKeyConfig{
+			Project: "acme-team/prod-inference",
+		},
+	}
+
+	require.NoError(t, db.Create(key).Error)
+
+	// Verify stored column is plain text (not encrypted).
+	var rawProject *string
+	require.NoError(t, db.Raw("SELECT coreweave_forge_project FROM config_keys WHERE id = ?", key.ID).Scan(&rawProject).Error)
+	require.NotNil(t, rawProject)
+	assert.Equal(t, "acme-team/prod-inference", *rawProject)
+
+	// Verify AfterFind rebuilds CoreWeaveForgeKeyConfig.
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	require.NotNil(t, found.CoreWeaveForgeKeyConfig)
+	assert.Equal(t, "acme-team/prod-inference", found.CoreWeaveForgeKeyConfig.Project)
+
+	// Clearing the config clears the column and reloads as nil.
+	found.CoreWeaveForgeKeyConfig = nil
+	require.NoError(t, db.Save(&found).Error)
+
+	var cleared TableKey
+	require.NoError(t, db.First(&cleared, key.ID).Error)
+	assert.Nil(t, cleared.CoreWeaveForgeProject)
+	assert.Nil(t, cleared.CoreWeaveForgeKeyConfig)
 }
 
 // TestTableKey_VertexPlainValue_RoundTrip is a sanity check ensuring that plain

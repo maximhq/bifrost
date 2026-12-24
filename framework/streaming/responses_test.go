@@ -475,6 +475,34 @@ func BenchmarkBuildResponsesMessageTextDeltas(b *testing.B) {
 	}
 }
 
+// BenchmarkDeepCopyResponsesMessageFunctionCall measures copying a function call, without and with
+// encrypted_function_args.
+func BenchmarkDeepCopyResponsesMessageFunctionCall(b *testing.B) {
+	call := func(encryptedArgs *[]string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: new(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"Fix the login test"}`), EncryptedFunctionArgs: encryptedArgs,
+			},
+		}
+	}
+	for _, c := range []struct {
+		name string
+		msg  schemas.ResponsesMessage
+	}{
+		{"function_call", call(nil)},
+		{"function_call_plaintext_args", call(new([]string{}))},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = deepCopyResponsesMessage(c.msg)
+			}
+		})
+	}
+}
+
 // TestDeepCopyResponsesStreamResponsePreservesAllFields guards the deep-copy
 // helper against silently dropping fields that survive unmarshal/WithDefaults.
 // Covers the fields introduced in PR #3528 (Phase, SummaryIndex, Obfuscation)
@@ -824,6 +852,37 @@ func TestResponsesStreamRetainsStopReason(t *testing.T) {
 			require.Equal(t, reason, *got.Data.FinishReason)
 		})
 	}
+}
+
+// The accumulated responses response must keep why the model stopped, not only the output.
+func TestResponsesStreamRetainsStopSequenceAndStopDetails(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "stop-sequence")
+	details := &schemas.ResponsesStopDetails{Type: "refusal", Category: schemas.Ptr("cyber")}
+	completed := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{
+			StopReason:   schemas.Ptr("stop"),
+			StopSequence: schemas.Ptr("5"),
+			StopDetails:  details,
+		},
+	}}
+	_, err := acc.processResponsesStreamingResponse(ctx, completed, nil)
+	require.NoError(t, err)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	tail := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+	tail.ResponsesStreamResponse.ExtraFields.ChunkIndex = 1
+	got, err := acc.processResponsesStreamingResponse(ctx, tail, nil)
+	require.NoError(t, err)
+
+	resp := got.ToBifrostResponse()
+	require.NotNil(t, resp.ResponsesResponse)
+	require.NotNil(t, resp.ResponsesResponse.StopReason)
+	require.Equal(t, "stop", *resp.ResponsesResponse.StopReason)
+	require.NotNil(t, resp.ResponsesResponse.StopSequence)
+	require.Equal(t, "5", *resp.ResponsesResponse.StopSequence)
+	require.Equal(t, details, resp.ResponsesResponse.StopDetails)
 }
 
 // TestAccumulatedResponsesStreamKeepsRawResponseFormat verifies the joined raw keeps the format its events declared,

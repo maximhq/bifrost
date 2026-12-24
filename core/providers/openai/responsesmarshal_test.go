@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
@@ -243,6 +244,27 @@ func TestNormalizeReasoningEffortHonorsProviderCapabilityRecord(t *testing.T) {
 	if got := normalizeReasoningEffort(schemas.VLLM, caps, schemas.ReasoningEffortXHigh); got != schemas.ReasoningEffortHigh {
 		t.Fatalf("normalizeReasoningEffort(vllm, xhigh) with record = %q, want high", got)
 	}
+}
+
+// TestOpenAIRequestsOmitReasoningBlockBinding: reasoning.block_binding is Anthropic's
+// thinking.block_binding, so neither OpenAI wire shape may carry it.
+func TestOpenAIRequestsOmitReasoningBlockBinding(t *testing.T) {
+	binding := &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: schemas.Ptr("drop_block")}
+	responses, err := (&OpenAIResponsesRequest{
+		Model: "gpt-5", Input: OpenAIResponsesRequestInput{OpenAIResponsesRequestInputStr: schemas.Ptr("hi")},
+		ResponsesParameters: schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(responses, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(responses, "reasoning.block_binding").Exists(), "responses body: %s", responses)
+
+	chat, err := (&OpenAIChatRequest{
+		Model: "gpt-5", Messages: []OpenAIMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		ChatParameters: schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(chat, "reasoning_effort").String())
+	require.False(t, strings.Contains(string(chat), "block_binding"), "chat body: %s", chat)
 }
 
 func TestOpenAIResponsesRequest_MarshalJSON_InputStringForm(t *testing.T) {
@@ -2777,6 +2799,71 @@ func TestToOpenAIResponsesRequest_CacheBreakpointGateReadsDatasheet(t *testing.T
 	})
 }
 
+// TestToOpenAIResponsesRequest_VertexCacheBreakpointDefaultsOff pins that GPT-6 on Vertex,
+// which rejects prompt_cache_breakpoint and prompt_cache_options, gets neither while its
+// datasheet says nothing: cache_control is stripped and the caller's prompt_cache_options is
+// dropped, while prompt_cache_key and prompt_cache_retention pass through. A datasheet true
+// turns both on.
+func TestToOpenAIResponsesRequest_VertexCacheBreakpointDefaultsOff(t *testing.T) {
+	cacheParams := func() *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{
+			PromptCacheOptions:   &schemas.PromptCacheOptions{Mode: schemas.Ptr("implicit")},
+			PromptCacheKey:       schemas.Ptr("session-1"),
+			PromptCacheRetention: schemas.Ptr("24h"),
+		}
+	}
+
+	// The caller marks the second block with a breakpoint of its own.
+	callerBreakpoint := func(req *schemas.BifrostResponsesRequest) {
+		req.Input[0].Content.ContentBlocks[1].PromptCacheBreakpoint = &schemas.PromptCacheBreakpoint{Mode: schemas.Ptr(PromptCacheBreakpointModeExplicit)}
+	}
+
+	t.Run("no_row", func(t *testing.T) {
+		req := gpt56CacheReq(schemas.Vertex, "gpt-6.2-sol")
+		req.Params = cacheParams()
+		callerBreakpoint(req)
+		m, raw := marshalResponses(t, req)
+		if _, present := firstBlock(t, m, 1, raw)["prompt_cache_breakpoint"]; present {
+			t.Errorf("a caller's own prompt_cache_breakpoint must not reach Vertex; raw=%s", raw)
+		}
+		if req.Input[0].Content.ContentBlocks[1].PromptCacheBreakpoint == nil {
+			t.Errorf("the caller's request must be left as it was")
+		}
+		marked := firstBlock(t, m, 0, raw)
+		if _, present := marked["prompt_cache_breakpoint"]; present {
+			t.Errorf("Vertex must not receive prompt_cache_breakpoint; raw=%s", raw)
+		}
+		if _, present := marked["cache_control"]; present {
+			t.Errorf("cache_control must not reach Vertex; raw=%s", raw)
+		}
+		if _, present := m["prompt_cache_options"]; present {
+			t.Errorf("Vertex must not receive prompt_cache_options; raw=%s", raw)
+		}
+		if m["prompt_cache_key"] != "session-1" || m["prompt_cache_retention"] != "24h" {
+			t.Errorf("prompt_cache_key and prompt_cache_retention must pass through; raw=%s", raw)
+		}
+	})
+
+	t.Run("datasheet_true", func(t *testing.T) {
+		installProviderCapabilityRecords(t, "gpt-6.2-sol", map[schemas.ModelProvider]*schemas.ModelCapabilities{
+			schemas.Vertex: {SupportsPromptCacheBreakpoint: new(true)},
+		})
+		req := gpt56CacheReq(schemas.Vertex, "gpt-6.2-sol")
+		req.Params = cacheParams()
+		callerBreakpoint(req)
+		m, raw := marshalResponses(t, req)
+		if _, present := firstBlock(t, m, 0, raw)["prompt_cache_breakpoint"]; !present {
+			t.Errorf("datasheet true must enable the breakpoint on Vertex; raw=%s", raw)
+		}
+		if _, present := firstBlock(t, m, 1, raw)["prompt_cache_breakpoint"]; !present {
+			t.Errorf("datasheet true must keep the caller's own breakpoint on Vertex; raw=%s", raw)
+		}
+		if _, present := m["prompt_cache_options"]; !present {
+			t.Errorf("datasheet true must keep the caller's prompt_cache_options on Vertex; raw=%s", raw)
+		}
+	})
+}
+
 // TestToOpenAIResponsesRequest_GPT56RespectsCallerCacheOptions verifies Bifrost does
 // not overwrite a caller that already made a caching decision.
 func TestToOpenAIResponsesRequest_GPT56RespectsCallerCacheOptions(t *testing.T) {
@@ -3118,6 +3205,62 @@ func TestOpenAIResponsesRequest_MarshalJSON_StripsMediaResolution(t *testing.T) 
 	// The source request is shared across retries and fallbacks, so sanitizing must copy.
 	if input.OpenAIResponsesRequestInputArray[0].Content.ContentBlocks[0].MediaResolution == nil {
 		t.Error("sanitization must not mutate the caller's request")
+	}
+}
+
+// Gemini's per-part video_metadata rides on the same shared block as media_resolution, so a
+// /genai video request that falls back to OpenAI must have it stripped for the same reason.
+func TestOpenAIResponsesRequest_MarshalJSON_StripsVideoMetadata(t *testing.T) {
+	messageType := schemas.ResponsesMessageTypeMessage
+	role := schemas.ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+	callID := "call_1"
+	videoBlock := func() schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+			VideoMetadata:                         &schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")},
+		}
+	}
+
+	input := OpenAIResponsesRequestInput{
+		OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type:    &messageType,
+				Role:    &role,
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()}},
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()},
+					},
+				},
+			},
+		},
+	}
+
+	data, err := input.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON returned error: %v", err)
+	}
+	if strings.Contains(string(data), "video_metadata") {
+		t.Errorf("video_metadata must not reach OpenAI's wire, got: %s", string(data))
+	}
+	// Each block is checked at its own path, so dropping either one fails.
+	for _, path := range []string{"0.content.0.file_url", "1.output.0.file_url"} {
+		if got := gjson.GetBytes(data, path).String(); got != fileURL {
+			t.Errorf("%s = %q, want %q: stripping video_metadata must not drop the file, got: %s", path, got, fileURL, string(data))
+		}
+	}
+	// The source request is shared across retries and fallbacks, so neither block may be mutated.
+	if input.OpenAIResponsesRequestInputArray[0].Content.ContentBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's message block")
+	}
+	if input.OpenAIResponsesRequestInputArray[1].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's tool-output block")
 	}
 }
 
@@ -3821,5 +3964,69 @@ func TestToOpenAIResponsesRequest_StripsToolSearchSignature(t *testing.T) {
 				t.Errorf("the caller's item lost its signature: %s", kept)
 			}
 		}
+	}
+}
+
+func TestClaudeHistoryLongMessageID(t *testing.T) {
+	long := "msg_" + strings.Repeat("a", 61) + "_item_0"
+	short := "msg_" + strings.Repeat("b", 60)
+	role := schemas.ResponsesInputMessageRoleAssistant
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5", Input: []schemas.ResponsesMessage{
+		{ID: &long, Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Earlier answer")}},
+		{ID: &short, Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Another answer")}},
+	}}
+	out := ToOpenAIResponsesRequest(nil, req)
+	raw, err := schemas.MarshalSorted(out)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), long)
+	require.Contains(t, string(raw), short)
+	require.Contains(t, string(raw), "Earlier answer")
+	require.Equal(t, long, *req.Input[0].ID)
+}
+
+// BenchmarkOpenAIResponsesInputMarshal measures the input marshal, which strips Gemini-only block
+// fields, on a message and a tool output without them and with video_metadata.
+func BenchmarkOpenAIResponsesInputMarshal(b *testing.B) {
+	build := func(vm *schemas.VideoMetadata) OpenAIResponsesRequestInput {
+		fileURL, text, callID := "https://example.com/clip.mp4", "describe", "call_1"
+		file := func() schemas.ResponsesMessageContentBlock {
+			return schemas.ResponsesMessageContentBlock{
+				Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         vm,
+			}
+		}
+		return OpenAIResponsesRequestInput{OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type: new(schemas.ResponsesMessageTypeMessage),
+				Role: new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: &text}, file(),
+				}},
+			},
+			{
+				Type: new(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{file()}},
+				},
+			},
+		}}
+	}
+	for _, c := range []struct {
+		name  string
+		input OpenAIResponsesRequestInput
+	}{
+		{"no_gemini_fields", build(nil)},
+		{"video_metadata", build(&schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")})},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := c.input.MarshalJSON(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

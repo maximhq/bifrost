@@ -119,7 +119,15 @@ export interface RelayJobConfig {
 	reused_id_is_new_job?: boolean;
 }
 
+/** One holder's relay_configs entry: ["*"] allows every route, route IDs only those, and an empty or missing list none. */
+export interface RelayGrant {
+	relay_name: string;
+	routes?: string[];
+}
+
 export interface RelayRouteConfig {
+	/** Stable UUID that relay grants name; the server assigns it and keeps it across edits. */
+	id?: string;
 	method: RelayRouteMethod;
 	path: string;
 	headers?: Record<string, string>;
@@ -315,6 +323,8 @@ export interface RelayLog {
 }
 
 export interface RelayLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	relay_names?: string[];
 	methods?: string[];
 	status?: string[];

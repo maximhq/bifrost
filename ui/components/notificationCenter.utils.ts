@@ -33,6 +33,27 @@ export function shouldHideNotificationTrigger({ open, isLoading }: { open: boole
 }
 
 /** How often the jobs list is refreshed while the tray is open or a job is active. */
+export type NotificationTab = "notifications" | "jobs" | "news";
+
+/**
+ * The tab the tray shows: the chosen one while its panel is available, otherwise notifications, so a
+ * jobs or news panel that becomes unavailable (403/503, news switched off) never leaves the tray
+ * on an empty panel.
+ */
+export function activeNotificationTab({
+	tab,
+	jobsAvailable,
+	newsAvailable,
+}: {
+	tab: NotificationTab;
+	jobsAvailable: boolean;
+	newsAvailable: boolean;
+}): NotificationTab {
+	if (tab === "jobs" && !jobsAvailable) return "notifications";
+	if (tab === "news" && !newsAvailable) return "notifications";
+	return tab;
+}
+
 export const SIDEKIQ_ACTIVE_POLL_MS = 3000;
 /** Slow refresh used otherwise, so a job started elsewhere is still noticed. */
 export const SIDEKIQ_IDLE_POLL_MS = 15000;

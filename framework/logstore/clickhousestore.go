@@ -338,7 +338,7 @@ func (s *ClickHouseLogStore) CreateIfNotExists(ctx context.Context, entry *Log) 
 		return nil
 	}
 	// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
-	return s.db.WithContext(ctx).Omit("inc_number").Create(entry).Error
+	return s.db.WithContext(ctx).Create(entry).Error
 }
 
 // BatchCreateIfNotExists inserts the log entries whose ids are not already
@@ -379,7 +379,7 @@ func (s *ClickHouseLogStore) BatchCreateIfNotExists(ctx context.Context, entries
 			return nil
 		}
 		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
-		return s.db.WithContext(ctx).Omit("inc_number").Create(&missing).Error
+		return s.db.WithContext(ctx).Create(&missing).Error
 	})
 }
 
@@ -415,6 +415,7 @@ func (s *ClickHouseLogStore) BatchCreateAgentLogsIfNotExists(ctx context.Context
 		if len(missing) == 0 {
 			return nil
 		}
+		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
 		if err := s.db.WithContext(ctx).Create(&missing).Error; err != nil {
 			return err
 		}
@@ -613,7 +614,7 @@ func (s *ClickHouseLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Conte
 			return nil
 		}
 		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
-		return s.db.WithContext(ctx).Omit("inc_number").Create(&missing).Error
+		return s.db.WithContext(ctx).Create(&missing).Error
 	})
 }
 
@@ -664,6 +665,13 @@ func (s *ClickHouseLogStore) idLookupContext(ctx context.Context) context.Contex
 		settings["ignore_data_skipping_indices"] = s.idLookupIgnoredIndexes
 	}
 	return clickhouse.Context(ctx, clickhouse.WithSettings(settings))
+}
+
+// ReadUsageRowsByID overrides the RDB read so its bare `WHERE id IN ?` uses the id bloom filters under FINAL
+// (see idLookupContext). Without them each catch-up that settles processing rows reads every granule of the
+// table, and a catch-up can run while counters are frozen.
+func (s *ClickHouseLogStore) ReadUsageRowsByID(ctx context.Context, table string, ids []string) ([]UsageRow, error) {
+	return s.RDBLogStore.ReadUsageRowsByID(s.idLookupContext(ctx), table, ids)
 }
 
 // FindByID overrides the RDB lookup. A bare `WHERE id = ?` cannot use the
@@ -833,6 +841,7 @@ type HasObjectMark struct {
 	ID        string
 	Timestamp time.Time // the row's timestamp; zero when unknown
 	Key       string    // the object written; checked against the row's payload_reference where the table has one
+	StoreID   string    // object store the key was written to; "" leaves object_store_id unset
 }
 
 // HasObjectMarkResult reports the marks MarkHasObject did not apply.
@@ -855,22 +864,26 @@ type HasObjectMarkResult struct {
 func (s *ClickHouseLogStore) MarkHasObject(ctx context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
 	switch table {
 	case "logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *Log) (string, *bool, *string) { return r.ID, &r.HasObject, nil })
+		return chMarkHasObject(ctx, s, table, marks, func(r *Log) (string, *bool, *string, **string) { return r.ID, &r.HasObject, nil, &r.ObjectStoreID })
 	case "mcp_tool_logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *MCPToolLog) (string, *bool, *string) { return r.ID, &r.HasObject, nil })
+		return chMarkHasObject(ctx, s, table, marks, func(r *MCPToolLog) (string, *bool, *string, **string) {
+			return r.ID, &r.HasObject, nil, &r.ObjectStoreID
+		})
 	case "agent_logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *AgentLog) (string, *bool, *string) { return r.ID, &r.HasObject, r.PayloadReference })
+		return chMarkHasObject(ctx, s, table, marks, func(r *AgentLog) (string, *bool, *string, **string) {
+			return r.ID, &r.HasObject, r.PayloadReference, &r.ObjectStoreID
+		})
 	case "relay_logs":
-		return chMarkHasObject(ctx, s, table, marks, func(r *RelayLog) (string, *bool, *string) { return r.ID, &r.HasObject, nil })
+		return chMarkHasObject(ctx, s, table, marks, func(r *RelayLog) (string, *bool, *string, **string) { return r.ID, &r.HasObject, nil, &r.ObjectStoreID })
 	default:
 		return HasObjectMarkResult{}, fmt.Errorf("clickhouse: MarkHasObject: unsupported table %q", table)
 	}
 }
 
 // chMarkHasObject is MarkHasObject for one table. fields returns a row's id,
-// its has_object flag, and the object it references (nil when the table does
-// not track one, so every mark for the row applies).
-func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table string, marks []HasObjectMark, fields func(*T) (string, *bool, *string)) (HasObjectMarkResult, error) {
+// its has_object flag, the object it references (nil when the table does
+// not track one, so every mark for the row applies) and its object_store_id.
+func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table string, marks []HasObjectMark, fields func(*T) (string, *bool, *string, **string)) (HasObjectMarkResult, error) {
 	var result HasObjectMarkResult
 	err := forEachRMWChunk(marks, func(chunk []HasObjectMark) error {
 		ids := make([]string, 0, len(chunk))
@@ -903,7 +916,7 @@ func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table st
 		}
 		found := make(map[string]struct{}, len(rows))
 		for _, r := range rows {
-			id, _, _ := fields(r)
+			id, _, _, _ := fields(r)
 			found[id] = struct{}{}
 		}
 		var rest []string
@@ -918,17 +931,17 @@ func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table st
 				return err
 			}
 			for _, r := range more {
-				id, _, _ := fields(r)
+				id, _, _, _ := fields(r)
 				found[id] = struct{}{}
 			}
 			rows = append(rows, more...)
 		}
 		byID := make(map[string]*T, len(rows))
 		for _, r := range rows {
-			id, _, _ := fields(r)
+			id, _, _, _ := fields(r)
 			byID[id] = r
 		}
-		applies := make(map[string]bool, len(rows))
+		applies := make(map[string]string, len(rows))
 		reported := make(map[string]struct{})
 		for _, m := range chunk {
 			r, ok := byID[m.ID]
@@ -939,19 +952,25 @@ func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table st
 				}
 				continue
 			}
-			if _, _, ref := fields(r); ref != nil && *ref != "" && m.Key != "" && *ref != m.Key {
+			if _, _, ref, _ := fields(r); ref != nil && *ref != "" && m.Key != "" && *ref != m.Key {
 				result.Superseded = append(result.Superseded, m.Key)
 				continue
 			}
-			applies[m.ID] = true
+			applies[m.ID] = m.StoreID
 		}
 		write := make([]*T, 0, len(applies))
-		for id := range applies {
+		for id, storeID := range applies {
 			r := byID[id]
-			if _, flag, _ := fields(r); !*flag {
-				*flag = true
-				write = append(write, r)
+			_, flag, _, rowStore := fields(r)
+			storeChanged := storeID != "" && (*rowStore == nil || **rowStore != storeID)
+			if *flag && !storeChanged {
+				continue
 			}
+			*flag = true
+			if storeChanged {
+				*rowStore = &storeID
+			}
+			write = append(write, r)
 		}
 		if len(write) == 0 {
 			return nil
@@ -2022,6 +2041,7 @@ func (s *ClickHouseLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context
 		if len(missing) == 0 {
 			return nil
 		}
+		// Omit inc_number so ClickHouse's DEFAULT generateSnowflakeID() fires.
 		if err := s.db.WithContext(ctx).Create(&missing).Error; err != nil {
 			return err
 		}

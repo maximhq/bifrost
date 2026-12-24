@@ -18,6 +18,7 @@ import (
 // endpoint's pricing formula, recorded here broken down.
 type RelayLog struct {
 	ID        string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"` // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	Timestamp time.Time `gorm:"index:idx_relay_logs_timestamp;not null" json:"timestamp"`
 	CreatedAt time.Time `gorm:"index:idx_relay_logs_created_at;not null;autoCreateTime:false;default:CURRENT_TIMESTAMP" json:"created_at"`
 
@@ -52,7 +53,7 @@ type RelayLog struct {
 	OutputTokens   int      `json:"output_tokens,omitempty"`
 	TotalTokens    int      `json:"total_tokens,omitempty"`
 
-	JobID       *string `gorm:"type:varchar(255);index:idx_relay_logs_job_id" json:"job_id,omitempty"`
+	JobID       *string `gorm:"type:text;index:idx_relay_logs_job_id" json:"job_id,omitempty"`                       // an upstream job id, of any length
 	JobStatus   *string `gorm:"type:text" json:"job_status,omitempty"`                                               // an upstream's own status string, of any length
 	ParentLogID *string `gorm:"type:varchar(255);index:idx_relay_logs_parent_log_id" json:"parent_log_id,omitempty"` // a job row's start call
 	JobDebug    string  `gorm:"type:text" json:"-"`                                                                  // JSON serialized *RelayJobDebug, on job rows
@@ -95,6 +96,7 @@ type RelayLog struct {
 	ContentHidden           bool                  `gorm:"default:false" json:"content_hidden"`
 	PayloadReference        *string               `gorm:"type:varchar(1024)" json:"-"` // object key of the full bodies in hybrid mode
 	HasObject               bool                  `gorm:"default:false" json:"-"`
+	ObjectStoreID           *string               `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	PluginLogs              string                `gorm:"type:text" json:"plugin_logs,omitempty"`
 	BudgetIDsParsed         []string              `gorm:"-" json:"budget_ids,omitempty"`
 	RateLimitIDsParsed      []string              `gorm:"-" json:"rate_limit_ids,omitempty"`
@@ -161,6 +163,9 @@ const (
 func (RelayLog) TableName() string { return "relay_logs" }
 
 func (l *RelayLog) BeforeCreate(_ *gorm.DB) error {
+	// The database assigns inc_number. A number left on the entry by an insert that rolled back would be
+	// written as is on a retry, below a usage cut that may have passed it, so it is never sent.
+	l.IncNumber = nil
 	if l.Timestamp.IsZero() {
 		l.Timestamp = time.Now().UTC()
 	}
@@ -408,11 +413,19 @@ var relayLogSortColumns = map[string]string{
 
 func (s *RDBLogStore) applyRelayLogFilters(query *gorm.DB, f RelayLogFilters) *gorm.DB {
 	for column, values := range map[string][]string{
-		"relay_name": f.EndpointNames, "method": f.Methods, "status": f.Statuses, "kind": f.Kinds,
-		"virtual_key_id": f.VirtualKeyIDs, "user_id": f.UserIDs, "project_id": f.ProjectIDs, "app": f.Apps,
+		"relay_name": f.EndpointNames, "method": f.Methods, "status": f.Statuses, "kind": f.Kinds, "app": f.Apps,
 	} {
 		if len(values) > 0 {
 			query = query.Where(column+" IN ?", values)
+		}
+	}
+	// Single-owner dimensions, where "unassigned" matches a call with no owner, as on logs.
+	for column, values := range map[string][]string{
+		"virtual_key_id": f.VirtualKeyIDs, "user_id": f.UserIDs, "project_id": f.ProjectIDs,
+	} {
+		if len(values) > 0 {
+			sql, args := scalarDimensionFilterSQL(column, values)
+			query = query.Where(sql, args...)
 		}
 	}
 	// A call settled under several teams, customers or business units matches on any of them, as
@@ -650,7 +663,7 @@ func (s *RDBLogStore) GetRelayHistogram(ctx context.Context, filters RelayLogFil
 			COALESCE(AVG(latency), 0) as avg_latency,
 			COALESCE(SUM(billed_units), 0) as total_units,
 			COALESCE(SUM(bytes_out), 0) as total_bytes_out
-		`, unixBucketExpr(s.db.Dialector.Name(), bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(s.db.Dialector.Name(), "timestamp"))
 	if err := query.Select(selectClause).Group("bucket_timestamp").Order("bucket_timestamp ASC").Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get relay histogram: %w", err)
 	}
@@ -661,7 +674,7 @@ func (s *RDBLogStore) GetRelayHistogram(ctx context.Context, filters RelayLogFil
 			Cost: r.Cost, AvgLatency: r.AvgLatency, Units: r.Units, BytesOut: r.BytesOut,
 		}
 	}
-	all := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	all := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(all) == 0 {
 		buckets := make([]RelayHistogramBucket, 0, len(results))
 		for _, r := range results {

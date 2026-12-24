@@ -22,7 +22,9 @@ func TestCallerRoute(t *testing.T) {
 	}
 	call := func(resolve warp.CallerRestrictionResolver, values map[any]any) CallerResponse {
 		r := router.New()
-		NewCallerHandler(resolve).RegisterRoutes(r)
+		h, err := NewCallerHandler(resolve)
+		require.NoError(t, err)
+		h.RegisterRoutes(r)
 		var req fasthttp.Request
 		req.SetRequestURI("/api/session/me")
 		ctx := initCtx(&req)
@@ -61,7 +63,9 @@ func BenchmarkCallerRoute(b *testing.B) {
 	}{{"oss", nil, ""}, {"restricted", restrict, "u-1"}} {
 		b.Run(tc.name, func(b *testing.B) {
 			r := router.New()
-			NewCallerHandler(tc.resolve).RegisterRoutes(r)
+			h, err := NewCallerHandler(tc.resolve)
+			require.NoError(b, err)
+			h.RegisterRoutes(r)
 			var req fasthttp.Request
 			req.SetRequestURI("/api/session/me")
 			b.ReportAllocs()

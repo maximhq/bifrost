@@ -17,6 +17,17 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// newRealtimeClientSecretsHandler builds the handler over config with a client that no test here
+// calls, failing the test on an error.
+func newRealtimeClientSecretsHandler(t *testing.T, config *lib.Config) *RealtimeClientSecretsHandler {
+	t.Helper()
+	h, err := NewRealtimeClientSecretsHandler(&bifrost.Bifrost{}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
 func TestRealtimeSessionRoutesOnlyExposeGAClientSecrets(t *testing.T) {
 	handler := &RealtimeClientSecretsHandler{}
 	routes := handler.realtimeSessionRoutes()
@@ -644,7 +655,7 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_RequiresAccess(t *testin
 	plugins := []schemas.BasePlugin{plugin}
 	config.BasePlugins.Store(&plugins)
 
-	handler := NewRealtimeClientSecretsHandler(nil, config)
+	handler := newRealtimeClientSecretsHandler(t, config)
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer bifrostCtx.Done()
 
@@ -670,7 +681,7 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_PassesContext(t *testing
 	}
 	config.BasePlugins.Store(&plugins)
 
-	handler := NewRealtimeClientSecretsHandler(nil, config)
+	handler := newRealtimeClientSecretsHandler(t, config)
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer bifrostCtx.Done()
 	bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user_123")
@@ -699,7 +710,7 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_PassesContext(t *testing
 func TestRealtimeClientSecretsEvaluateMintingGovernance_ContinuesWithoutGovernance(t *testing.T) {
 	t.Parallel()
 
-	handler := NewRealtimeClientSecretsHandler(nil, &lib.Config{})
+	handler := newRealtimeClientSecretsHandler(t, &lib.Config{})
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer bifrostCtx.Done()
 

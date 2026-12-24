@@ -37,7 +37,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import Toggle from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
+import { budgetWindowName, isNeverResetDuration, resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
 import { getBusinessUnitPicker } from "@/lib/registries/businessUnitPicker";
 import { getUserPicker } from "@/lib/registries/userPicker";
@@ -59,6 +59,7 @@ import {
 } from "@/lib/store";
 import { AgentGrantsEditor } from "@/components/agents/agentGrantsEditor";
 import { RelayGrantsEditor } from "@/components/relays/relayGrantsEditor";
+import { relayGrantsFormValue, relayGrantsPayload } from "@/lib/utils/relayGrants";
 import { VirtualMcpAssignmentsEditor } from "@/components/mcp/virtualMcpAssignmentsEditor";
 import {
 	createDeleteAfterExpire,
@@ -189,8 +190,8 @@ const formSchema = z
 		allowAllProviders: z.boolean(),
 		mcpConfigs: z.array(mcpConfigSchema).optional(),
 		agentGrants: z.array(z.string()).optional(),
-		// Relay access: the relays named, like agent grants.
-		relayGrants: z.array(z.string()).optional(),
+		// Relay access: the relays named, each with every route or chosen route IDs.
+		relayGrants: z.array(z.object({ relay_name: z.string(), routes: z.array(z.string()).optional() })).optional(),
 		entityType: z.enum(["team", "customer", "business_unit", "user", "none"]),
 		teamId: z.string().optional(),
 		customerId: z.string().optional(),
@@ -384,7 +385,7 @@ function withoutKeyGovernance<T extends CreateVirtualKeyRequest | UpdateVirtualK
 		provider_configs: _providerConfigs,
 		mcp_configs: _mcpConfigs,
 		agent_grants: _agentGrants,
-		relay_grants: _relayGrants,
+		relay_configs: _relayConfigs,
 		budgets: _budgets,
 		rate_limit: _rateLimit,
 		calendar_aligned: _calendarAligned,
@@ -610,7 +611,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 				})) || [],
 			allowAllProviders: virtualKey?.allow_all_providers ?? false,
 			agentGrants: virtualKey?.agent_grants?.map((grant) => grant.agent_name) || [],
-			relayGrants: virtualKey?.relay_grants?.map((grant) => grant.relay_name) || [],
+			relayGrants: relayGrantsFormValue(virtualKey?.relay_configs),
 			mcpConfigs:
 				virtualKey?.mcp_configs?.map((config) => ({
 					id: config.id,
@@ -957,6 +958,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 
 	const parseResetDurationMs = (duration?: string) => {
 		if (!duration) return null;
+		if (isNeverResetDuration(duration)) return Number.POSITIVE_INFINITY;
 		const match = duration.match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d|w|M|Q|Y)$/);
 		if (!match) return null;
 		const amount = Number(match[1]);
@@ -1013,7 +1015,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 						kind: "over-limit" as const,
 						message: t("virtualKeys.budgetOverLimit", {
 							scope: scopeLabel,
-							duration: budget.reset_duration,
+							duration: budgetWindowName(budget.reset_duration),
 							usage: formatBudgetAmount(usage),
 							limit: formatBudgetAmount(budget.max_limit),
 						}),
@@ -1054,7 +1056,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					kind: "over-limit" as const,
 					message: t("virtualKeys.budgetInheritOverLimit", {
 						scope: scopeLabel,
-						duration: budget.reset_duration,
+						duration: budgetWindowName(budget.reset_duration),
 						usage: formatBudgetAmount(inheritedUsage),
 						fromDuration: closestShorter?.reset_duration,
 						limit: formatBudgetAmount(budget.max_limit),
@@ -1151,7 +1153,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 		try {
 			const result = await rotateVirtualKey(virtualKey.id).unwrap();
 			const graceUntil = result.virtual_key?.previous_value_expires_at;
-			if (result.warning) {
+			if (result.loaded === false) {
 				toast.warning(t("virtualKeys.rotatedNotLoaded"));
 			} else {
 				toast.success(
@@ -1236,9 +1238,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 				const agentGrantsPayload = form.formState.dirtyFields.agentGrants
 					? { agent_grants: (data.agentGrants ?? []).map((agent_name) => ({ agent_name })) }
 					: {};
-				const relayGrantsPayload = form.formState.dirtyFields.relayGrants
-					? { relay_grants: (data.relayGrants ?? []).map((relay_name) => ({ relay_name })) }
-					: {};
+				const relayGrantsUpdate = form.formState.dirtyFields.relayGrants ? { relay_configs: relayGrantsPayload(data.relayGrants) } : {};
 
 				const updateData: UpdateVirtualKeyRequest = {
 					name: data.name,
@@ -1256,7 +1256,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					// null apart, so this is always sent.
 					disable_content_logging: contentLoggingValue(data.contentLogging),
 					...agentGrantsPayload,
-					...relayGrantsPayload,
+					...relayGrantsUpdate,
 					// Sent only when edited, since it replaces the stored metadata as a whole ({} clears it);
 					// an untouched form copy may be older than what is stored now.
 					...virtualKeyMetadataUpdate(form.formState.defaultValues?.metadata, data.metadata),
@@ -1345,7 +1345,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					provider_configs: normalizedProviderConfigs,
 					mcp_configs: data.mcpConfigs,
 					agent_grants: (data.agentGrants ?? []).map((agent_name) => ({ agent_name })),
-					relay_grants: (data.relayGrants ?? []).map((relay_name) => ({ relay_name })),
+					relay_configs: relayGrantsPayload(data.relayGrants),
 					team_id: ownerIdFor("team", data.teamId),
 					customer_id: ownerIdFor("customer", data.customerId),
 					business_unit_id: ownerIdFor("business_unit", data.businessUnitId),
@@ -1728,7 +1728,10 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 																<div key={budget.id} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
 																	<div className="min-w-0">
 																		<p className="truncate text-sm font-medium">
-																			{label} · {t("virtualKeys.resetsEvery", { period: parseResetPeriod(budget.reset_duration) })}
+																			{label} ·{" "}
+																			{isNeverResetDuration(budget.reset_duration)
+																				? t("virtualKeys.neverResets")
+																				: t("virtualKeys.resetsEvery", { period: parseResetPeriod(budget.reset_duration) })}
 																		</p>
 																		<p className="text-muted-foreground text-xs">
 																			{t("virtualKeys.baseAmount", { amount: formatCurrency(budget.max_limit) })}

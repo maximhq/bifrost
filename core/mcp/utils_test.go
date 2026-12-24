@@ -1,18 +1,30 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/internal/mcpvouch"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -219,6 +231,114 @@ func TestConvertMCPToolToBifrostSchema_PreservesDefs(t *testing.T) {
 	assert.Contains(t, s, `"$ref"`, "the property $ref must still be present (resolution happens per-provider)")
 }
 
+// A listed tool's legacy "definitions" reach providers as $defs with its refs rewritten, however the
+// schema declares its dialect, so no $ref is left dangling.
+func TestConvertMCPToolToBifrostSchema_FoldsLegacyDefinitions(t *testing.T) {
+	const window = `{"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}`
+	cases := []struct {
+		name, inputSchema string
+		wantDefs          []string
+		wantRefs          []string
+	}{
+		{
+			name:        "undeclared dialect",
+			inputSchema: `{"type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "declared draft-07",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "declared draft-07 with a root union",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {}, "oneOf": [{"type": "object", "properties": {"when": {"$ref": "#/definitions/Window"}}}]}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "$defs wins when both are present",
+			inputSchema: `{"type": "object", "$defs": {"Slot": {"type": "string"}}, "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/$defs/Slot"}}}`,
+			wantDefs:    []string{"Slot"},
+			wantRefs:    []string{"#/$defs/Slot"},
+		},
+		{
+			name:        "a $ref inside an enum value is data",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}, "sample": {"enum": [{"$ref": "#/definitions/Window"}]}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Window"},
+		},
+		{
+			name:        "a $ref inside a default, const or examples value is data",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window", "default": {"$ref": "#/definitions/Window"}, "const": {"$ref": "#/definitions/Window"}, "examples": [{"$ref": "#/definitions/Window"}]}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Window", "#/definitions/Window", "#/definitions/Window"},
+		},
+		{
+			name:        "a property named like a keyword is still a schema",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"enum": {"$ref": "#/definitions/Window"}, "default": {"type": "array", "items": {"$ref": "#/definitions/Window"}}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "a subschema with its own $id keeps its own definitions",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "$id": "https://example.com/root.json", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}, "remote": {"$id": "https://example.com/remote.json", "type": "object", "definitions": {"Local": {"type": "string"}}, "properties": {"zone": {"$ref": "#/definitions/Local"}}}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Local"},
+		},
+		{
+			name:        "a $ref beside an $id still names the root definition",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$id": "https://example.com/child.json", "$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mcpTool mcp.Tool
+			require.NoError(t, json.Unmarshal([]byte(`{"name": "suggest_time", "inputSchema": `+tc.inputSchema+`}`), &mcpTool))
+
+			params := convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters
+			data, err := json.Marshal(params)
+			require.NoError(t, err)
+
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			defs, _ := decoded["$defs"].(map[string]any)
+			names := make([]string, 0, len(defs))
+			for name := range defs {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			assert.Equal(t, tc.wantDefs, names, "definitions offered as $defs: %s", data)
+			assert.NotContains(t, decoded, "definitions", "one definitions container: %s", data)
+			assert.Equal(t, tc.wantRefs, schemaRefs(decoded), "every $ref names a definition that is sent: %s", data)
+		})
+	}
+}
+
+// schemaRefs lists every $ref under node, sorted.
+func schemaRefs(node any) []string {
+	var refs []string
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok {
+			refs = append(refs, ref)
+		}
+		for _, child := range v {
+			refs = append(refs, schemaRefs(child)...)
+		}
+	case []any:
+		for _, child := range v {
+			refs = append(refs, schemaRefs(child)...)
+		}
+	}
+	slices.Sort(refs)
+	return refs
+}
+
 // fetchReportBranches is a tagged union a schema generator emits for one tool's arguments.
 const fetchReportBranches = `[
 	{"type": "object", "properties": {"kind": {"type": "string", "const": "sales"}, "region": {"type": "string"}}, "required": ["kind"]},
@@ -397,6 +517,7 @@ func TestAuthorizeCodeModeToolCall(t *testing.T) {
 
 func injectedToolTestManager(state schemas.MCPConnectionState) *MCPManager {
 	m := &MCPManager{
+		ctx:            context.Background(),
 		logger:         &MockLogger{},
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		account:        newTestAccount(),
@@ -542,11 +663,11 @@ func TestPrepareToolExecution_CodeModeToolFollowsServerTypeOnSlug(t *testing.T) 
 	}
 
 	setServerTypeOnSlug(m, "codey", schemas.MCPServerTypeOnSlugDisabled)
-	_, _, _, err := m.prepareToolExecution(onClientSlug("codey"), request)
+	_, _, _, _, err := m.prepareToolExecution(onClientSlug("codey"), request)
 	assert.ErrorContains(t, err, "not permitted", "slug disabled: the code-mode tools are not served there")
 
 	setServerTypeOnSlug(m, "alpha", schemas.MCPServerTypeOnSlugEnabled)
-	_, _, release, err := m.prepareToolExecution(onClientSlug("alpha"), request)
+	_, _, _, release, err := m.prepareToolExecution(onClientSlug("alpha"), request)
 	require.NoError(t, err, "slug enabled: the code-mode tools are served there")
 	release()
 }
@@ -582,7 +703,7 @@ func TestPrepareToolExecution_CodeModeToolNeedsAReachableCodeModeClient(t *testi
 				delete(m.clientMap, "codey-id")
 				m.mu.Unlock()
 			}
-			_, _, release, err := m.prepareToolExecution(ctx, request)
+			_, _, _, release, err := m.prepareToolExecution(ctx, request)
 			if tc.wantErr {
 				assert.ErrorContains(t, err, "not permitted")
 				return
@@ -728,7 +849,7 @@ func TestValidateMCPClientConfig_OpenAPI(t *testing.T) {
 		}), wantErr: "not supported for openapi"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateMCPClientConfig(tc.cfg)
+			err := ValidateClientConfig(tc.cfg)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -761,13 +882,13 @@ func TestValidateMCPClientConfig_ClientCredentials(t *testing.T) {
 			AuthType:         schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc,
 		}
 	}
-	require.NoError(t, validateMCPClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id"), ClientSecret: schemas.NewSecretVar("s")})))
-	require.ErrorContains(t, validateMCPClientConfig(config(nil)), "client_credentials is required")
-	require.ErrorContains(t, validateMCPClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id")})), "set client_secret or private_key")
+	require.NoError(t, ValidateClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id"), ClientSecret: schemas.NewSecretVar("s")})))
+	require.ErrorContains(t, ValidateClientConfig(config(nil)), "client_credentials is required")
+	require.ErrorContains(t, ValidateClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id")})), "set client_secret or private_key")
 
 	stdio := config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id"), ClientSecret: schemas.NewSecretVar("s")})
 	stdio.ConnectionType, stdio.ConnectionString, stdio.StdioConfig = schemas.MCPConnectionTypeSTDIO, nil, &schemas.MCPStdioConfig{Command: "server"}
-	require.ErrorContains(t, validateMCPClientConfig(stdio), "not supported for STDIO")
+	require.ErrorContains(t, ValidateClientConfig(stdio), "not supported for STDIO")
 }
 
 // TestValidateMCPClientConfig_AWSSigV4: the block is required and checked, the
@@ -785,9 +906,9 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		}
 		return c
 	}
-	require.NoError(t, validateMCPClientConfig(config(nil)))
-	require.NoError(t, validateMCPClientConfig(config(func(c *schemas.MCPClientConfig) { c.ConnectionType = schemas.MCPConnectionTypeSSE })))
-	require.NoError(t, validateMCPClientConfig(config(func(c *schemas.MCPClientConfig) {
+	require.NoError(t, ValidateClientConfig(config(nil)))
+	require.NoError(t, ValidateClientConfig(config(func(c *schemas.MCPClientConfig) { c.ConnectionType = schemas.MCPConnectionTypeSSE })))
+	require.NoError(t, ValidateClientConfig(config(func(c *schemas.MCPClientConfig) {
 		c.Headers = map[string]schemas.SecretVar{"X-Api-Version": *schemas.NewSecretVar("2")}
 		c.AllowedExtraHeaders = schemas.WhiteList{"x-tenant-id"}
 	})))
@@ -812,7 +933,7 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		"forwarded authorization": {func(c *schemas.MCPClientConfig) { c.AllowedExtraHeaders = schemas.WhiteList{"authorization"} }, `allowed_extra_headers cannot include "authorization"`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.ErrorContains(t, validateMCPClientConfig(config(tc.mutate)), tc.want)
+			require.ErrorContains(t, ValidateClientConfig(config(tc.mutate)), tc.want)
 		})
 	}
 }
@@ -826,8 +947,23 @@ func TestValidateMCPClientConfig_STDIONeedsACommand(t *testing.T) {
 			ID: "stdio", Name: "stdio_client", ConnectionType: schemas.MCPConnectionTypeSTDIO,
 			StdioConfig: &schemas.MCPStdioConfig{Command: command},
 		}
-		require.ErrorContains(t, validateMCPClientConfig(cfg), "command is required", "command %q", command)
+		require.ErrorContains(t, ValidateClientConfig(cfg), "command is required", "command %q", command)
 	}
+}
+
+// TestValidateMCPClientConfig_InheritableSettings pins that an unknown server_type_on_slug or
+// last_user_credential is refused.
+func TestValidateMCPClientConfig_InheritableSettings(t *testing.T) {
+	base := func() *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{ID: "c", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp")}
+	}
+	require.NoError(t, ValidateClientConfig(base()))
+	slug := base()
+	slug.ServerTypeOnSlug = "on"
+	require.ErrorContains(t, ValidateClientConfig(slug), `invalid server_type_on_slug "on"`)
+	credential := base()
+	credential.LastUserCredential = "on"
+	require.ErrorContains(t, ValidateClientConfig(credential), `invalid last_user_credential "on"`)
 }
 
 // TestValidateMCPClientConfig_PerUserDiscovery pins where the flag is valid: on
@@ -855,7 +991,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 			schemas.MCPAuthTypeHeaders,
 			schemas.MCPAuthTypeOauth,
 		} {
-			err := validateMCPClientConfig(base(authType))
+			err := ValidateClientConfig(base(authType))
 			if err == nil {
 				t.Errorf("per_user_discovery with auth type %q must be rejected", authType)
 			}
@@ -879,7 +1015,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 			if authType == schemas.MCPAuthTypeTokenExchange {
 				config.TokenExchange = &schemas.MCPTokenExchangeConfig{Audience: "api://pudtest", ClientID: schemas.NewSecretVar("exchange-app")}
 			}
-			assert.NoError(t, validateMCPClientConfig(config), "auth type %q", authType)
+			assert.NoError(t, ValidateClientConfig(config), "auth type %q", authType)
 		}
 	})
 
@@ -887,7 +1023,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 		for _, off := range []*bool{nil, schemas.Ptr(false)} {
 			config := base(schemas.MCPAuthTypePerUserHeaders)
 			config.PerUserDiscovery = off
-			if err := validateMCPClientConfig(config); err != nil {
+			if err := ValidateClientConfig(config); err != nil {
 				t.Errorf("per_user_discovery unset or false must not affect validation, got: %v", err)
 			}
 		}
@@ -951,12 +1087,12 @@ func TestValidateMCPClientConfig_TokenExchangeIDJAG(t *testing.T) {
 			Audience: "https://linear.app", UseIdPCredentials: true, Profile: schemas.TokenExchangeProfileIDJAG,
 		},
 	}
-	require.ErrorContains(t, validateMCPClientConfig(cfg), "resource_client_id")
+	require.ErrorContains(t, ValidateClientConfig(cfg), "resource_client_id")
 	cfg.TokenExchange.ResourceClientID = schemas.NewSecretVar("bifrost-at-linear")
-	require.NoError(t, validateMCPClientConfig(cfg))
+	require.NoError(t, ValidateClientConfig(cfg))
 
 	cfg.TokenExchange.UseIdPCredentials = false
-	require.NoError(t, validateMCPClientConfig(cfg), "an id_jag client needs no use_idp_credentials or client_id")
+	require.NoError(t, ValidateClientConfig(cfg), "an id_jag client needs no use_idp_credentials or client_id")
 }
 
 // mcp-go's error for an input request it had no handler for.
@@ -1107,7 +1243,13 @@ func TestToolMetadata_MCPAppsFields(t *testing.T) {
 
 	plain := mcp.NewTool("plain")
 	got := toolMetadata(&plain)
-	assert.Nil(t, got, "a tool with no metadata keeps none")
+	require.NotNil(t, got, "plain tools still cache HasParamHeaders=false to skip schema walks")
+	assert.Empty(t, got.Title)
+	assert.Empty(t, got.Icons)
+	assert.Nil(t, got.OutputSchema)
+	assert.Nil(t, got.Meta)
+	require.NotNil(t, got.HasParamHeaders)
+	assert.False(t, *got.HasParamHeaders)
 	assert.True(t, got.ModelVisible())
 	assert.True(t, got.AppVisible())
 }
@@ -1312,6 +1454,61 @@ func TestInProcessUpstreamProgressIsRelayed(t *testing.T) {
 	assert.Equal(t, []step{{1, 2}}, reported)
 }
 
+// A per-call HTTP upstream's progress reaches the caller that sent a reporter, and a call without
+// one does not ask the upstream for progress.
+func TestPerCallUpstreamProgressIsRelayed(t *testing.T) {
+	upstream := server.NewMCPServer("percall", "1.0.0", server.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("work"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.Params.Meta == nil || req.Params.Meta.ProgressToken == nil {
+			return mcp.NewToolResultText("no token"), nil
+		}
+		for step := 1; step <= 2; step++ {
+			params := map[string]any{"progressToken": req.Params.Meta.ProgressToken, "progress": float64(step), "total": float64(2)}
+			if err := server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), params); err != nil {
+				return nil, err
+			}
+		}
+		return mcp.NewToolResultText("done"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(upstream))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "percall", Name: "percall", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
+		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
+	}
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.True(t, m.RequiresPerCallConnection(config), "an HTTP client without session stickiness dials per call")
+
+	call := func(ctx context.Context) string {
+		name, callType, id := "percall-work", "function", "call-1"
+		result, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(ctx, schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+			ID: &id, Type: &callType, Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+		})
+		require.Nil(t, bErr)
+		require.NotNil(t, result)
+		require.NotNil(t, result.Content)
+		require.NotNil(t, result.Content.ContentStr)
+		return *result.Content.ContentStr
+	}
+
+	var mu sync.Mutex
+	var reported []float64
+	withReporter := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPProgressReporter,
+		ProgressReporter(func(_ context.Context, progress float64, _ *float64, _ string) {
+			mu.Lock()
+			defer mu.Unlock()
+			reported = append(reported, progress)
+		}))
+	assert.Equal(t, "done", call(withReporter))
+	mu.Lock()
+	assert.Equal(t, []float64{1, 2}, reported)
+	mu.Unlock()
+
+	assert.Equal(t, "no token", call(context.Background()), "a call without a reporter asks for no progress")
+}
+
 // progressNumber reads every Go number an in-process server may send, named types included, as both
 // progress and total, and nothing that is not a number.
 func TestProgressNumber(t *testing.T) {
@@ -1367,4 +1564,634 @@ func TestConvertMCPToolToBifrostSchema_MissingDescription(t *testing.T) {
 	bifrostTool = convertMCPToolToBifrostSchema(mcpTool, defaultLogger)
 	require.NotNil(t, bifrostTool.Function.Description)
 	assert.Equal(t, "Search the web", *bifrostTool.Function.Description)
+}
+
+func TestToolMetadata_HasParamHeaders(t *testing.T) {
+	plain := mcp.NewTool("plain")
+	plainMeta := toolMetadata(&plain)
+	require.NotNil(t, plainMeta)
+	require.NotNil(t, plainMeta.HasParamHeaders)
+	assert.False(t, *plainMeta.HasParamHeaders)
+	assert.Empty(t, plainMeta.ParamHeaderBindings)
+
+	withTitle := mcp.NewTool("with_title")
+	withTitle.Title = "Plain Tool"
+	withTitleMeta := toolMetadata(&withTitle)
+	require.NotNil(t, withTitleMeta)
+	require.NotNil(t, withTitleMeta.HasParamHeaders)
+	assert.False(t, *withTitleMeta.HasParamHeaders)
+	assert.Empty(t, withTitleMeta.ParamHeaderBindings)
+
+	top := mcp.NewTool("top")
+	top.InputSchema.Properties = map[string]any{
+		"action": map[string]any{"type": "string", "x-mcp-header": "Action"},
+	}
+	topMeta := toolMetadata(&top)
+	require.NotNil(t, topMeta)
+	require.NotNil(t, topMeta.HasParamHeaders)
+	assert.True(t, *topMeta.HasParamHeaders)
+	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"action"}, Header: "Action"}}, topMeta.ParamHeaderBindings)
+
+	// Invalid x-mcp-header annotations (non-primitive, invalid HTTP token, duplicate across case)
+	// fail ValidateParamHeaderAnnotations so cached tools never emit invalid headers.
+	invalidToken := mcp.NewTool("invalid_token")
+	invalidToken.InputSchema.Properties = map[string]any{
+		"action": map[string]any{"type": "string", "x-mcp-header": "Bad Header"},
+	}
+	invalidTokenMeta := toolMetadata(&invalidToken)
+	require.NotNil(t, invalidTokenMeta)
+	require.NotNil(t, invalidTokenMeta.HasParamHeaders)
+	assert.False(t, *invalidTokenMeta.HasParamHeaders)
+	assert.Empty(t, invalidTokenMeta.ParamHeaderBindings)
+
+	nonPrimitive := mcp.NewTool("non_primitive")
+	nonPrimitive.InputSchema.Properties = map[string]any{
+		"items": map[string]any{"type": "array", "x-mcp-header": "Items"},
+	}
+	nonPrimitiveMeta := toolMetadata(&nonPrimitive)
+	require.NotNil(t, nonPrimitiveMeta)
+	require.NotNil(t, nonPrimitiveMeta.HasParamHeaders)
+	assert.False(t, *nonPrimitiveMeta.HasParamHeaders)
+	assert.Empty(t, nonPrimitiveMeta.ParamHeaderBindings)
+
+	nested := mcp.NewTool("nested")
+	nested.InputSchema.Properties = map[string]any{
+		"filter": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"},
+			},
+		},
+	}
+	nestedMeta := toolMetadata(&nested)
+	require.NotNil(t, nestedMeta)
+	require.NotNil(t, nestedMeta.HasParamHeaders)
+	assert.True(t, *nestedMeta.HasParamHeaders)
+	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"filter", "tenant"}, Header: "Tenant"}}, nestedMeta.ParamHeaderBindings)
+
+	converted := convertMCPToolToBifrostSchema(&top, defaultLogger)
+	require.NotNil(t, converted.MCP)
+	require.NotNil(t, converted.MCP.HasParamHeaders)
+	assert.True(t, *converted.MCP.HasParamHeaders)
+	copied := schemas.DeepCopyChatTool(converted)
+	require.NotNil(t, copied.MCP)
+	require.NotNil(t, copied.MCP.HasParamHeaders)
+	assert.True(t, *copied.MCP.HasParamHeaders)
+	require.Len(t, copied.MCP.ParamHeaderBindings, 1)
+	copied.MCP.ParamHeaderBindings[0].Path[0] = "mutated"
+	assert.Equal(t, "action", converted.MCP.ParamHeaderBindings[0].Path[0])
+
+	// Upgrade regression: a legacy persisted record with metadata (e.g. Title)
+	// and nil HasParamHeaders still mirrors Mcp-Param-* headers on 2026-07-28,
+	// both when restored via ApplyToolDetails and directly in ApplyParamHeaders.
+	var legacyDetails map[string]schemas.MCPToolDetails
+	require.NoError(t, json.Unmarshal([]byte(`{"srv-top":{"metadata":{"title":"Legacy"}}}`), &legacyDetails))
+	restoredTools := map[string]schemas.ChatTool{
+		"srv-top": {
+			Type:     schemas.ChatToolTypeFunction,
+			Function: converted.Function,
+		},
+	}
+	schemas.ApplyToolDetails(restoredTools, legacyDetails)
+	restored := restoredTools["srv-top"]
+	require.NotNil(t, restored.MCP)
+	require.NotNil(t, restored.MCP.HasParamHeaders)
+	assert.True(t, *restored.MCP.HasParamHeaders)
+
+	srv := server.NewMCPServer("legacy-restore", "1.0.0")
+	cl, err := client.NewInProcessClient(srv)
+	require.NoError(t, err)
+	require.NoError(t, cl.Start(context.Background()))
+	t.Cleanup(func() { _ = cl.Close() })
+	_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: "test", Version: "1.0.0"},
+		},
+	})
+	require.NoError(t, err)
+
+	req := mcp.CallToolRequest{
+		Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+		Params:  mcp.CallToolParams{Name: "top", Arguments: map[string]any{"action": "list"}},
+	}
+	// Simulate direct legacy ChatTool where ApplyToolDetails has not backfilled nil.
+	restoredDirect := restored
+	restoredDirect.MCP = &schemas.MCPToolMetadata{Title: "Legacy"}
+	ApplyParamHeaders(cl, &req, &restoredDirect)
+	assert.Equal(t, "list", req.Header.Get("Mcp-Param-Action"))
+}
+
+func TestApplyParamHeaders_ClearsStaleHeadersOnLegacyRetry(t *testing.T) {
+	newConn := func(version string) *client.Client {
+		srv := server.NewMCPServer("retry-proto", "1.0.0")
+		cl, err := client.NewInProcessClient(srv)
+		require.NoError(t, err)
+		require.NoError(t, cl.Start(context.Background()))
+		t.Cleanup(func() { _ = cl.Close() })
+		_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ProtocolVersion: version,
+				ClientInfo:      mcp.Implementation{Name: "test", Version: "1.0.0"},
+			},
+		})
+		require.NoError(t, err)
+		return cl
+	}
+	modernConn := newConn(mcp.LATEST_PROTOCOL_VERSION)
+	legacyConn := newConn("2025-11-25")
+
+	tool := &schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name: "action_tool",
+			Parameters: &schemas.ToolFunctionParameters{
+				Type: "object",
+				Properties: schemas.OrderedMapFromMap(map[string]any{
+					"action": map[string]any{"type": "string", "x-mcp-header": "Action"},
+				}),
+			},
+		},
+		MCP: &schemas.MCPToolMetadata{HasParamHeaders: schemas.Ptr(true)},
+	}
+
+	req := mcp.CallToolRequest{
+		Request: mcp.Request{
+			Method: string(mcp.MethodToolsCall),
+		},
+		Header: http.Header{"X-Keep": []string{"1"}},
+		Params: mcp.CallToolParams{Name: "action_tool", Arguments: map[string]any{"action": "list"}},
+	}
+
+	ApplyParamHeaders(modernConn, &req, tool)
+	assert.Equal(t, "list", req.Header.Get("Mcp-Param-Action"))
+	assert.Equal(t, "", req.Request.Method)
+
+	ApplyParamHeaders(legacyConn, &req, tool)
+	assert.Empty(t, req.Header.Values("Mcp-Param-Action"))
+	assert.Equal(t, "1", req.Header.Get("X-Keep"))
+	assert.Equal(t, string(mcp.MethodToolsCall), req.Request.Method)
+}
+
+func TestApplyParamHeaders_BooleanSiblingProperty(t *testing.T) {
+	srv := server.NewMCPServer("bool-schema", "1.0.0")
+	cl, err := client.NewInProcessClient(srv)
+	require.NoError(t, err)
+	require.NoError(t, cl.Start(context.Background()))
+	t.Cleanup(func() { _ = cl.Close() })
+	_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: "test", Version: "1.0.0"},
+		},
+	})
+	require.NoError(t, err)
+
+	nestedProps := schemas.OrderedMapFromMap(map[string]any{
+		"mode":    map[string]any{"type": "string", "x-mcp-header": "Mode"},
+		"ignored": false,
+	})
+	tool := &schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name: "action_tool",
+			Parameters: &schemas.ToolFunctionParameters{
+				Type: "object",
+				Properties: schemas.OrderedMapFromMap(map[string]any{
+					"action": map[string]any{"type": "string", "x-mcp-header": "Action"},
+					"extra":  true,
+					"nested": map[string]any{
+						"type":       "object",
+						"properties": nestedProps,
+					},
+				}),
+			},
+		},
+		MCP: &schemas.MCPToolMetadata{HasParamHeaders: schemas.Ptr(true)},
+	}
+
+	req := mcp.CallToolRequest{
+		Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+		Params: mcp.CallToolParams{
+			Name: "action_tool",
+			Arguments: map[string]any{
+				"action": "list",
+				"extra":  "ignored",
+				"nested": map[string]any{"mode": "fast", "ignored": true},
+			},
+		},
+	}
+
+	ApplyParamHeaders(cl, &req, tool)
+	assert.Equal(t, "list", req.Header.Get("Mcp-Param-Action"))
+	assert.Equal(t, "fast", req.Header.Get("Mcp-Param-Mode"))
+
+	extraVal, hasExtra := tool.Function.Parameters.Properties.Get("extra")
+	assert.True(t, hasExtra)
+	assert.Equal(t, true, extraVal)
+	ignoredVal, hasIgnored := nestedProps.Get("ignored")
+	assert.True(t, hasIgnored)
+	assert.Equal(t, false, ignoredVal)
+}
+
+func BenchmarkApplyParamHeaders(b *testing.B) {
+	newBenchClient := func(protocolVersion string) *client.Client {
+		srv := server.NewMCPServer("bench", "1.0.0")
+		cl, err := client.NewInProcessClient(srv)
+		require.NoError(b, err)
+		require.NoError(b, cl.Start(context.Background()))
+		b.Cleanup(func() { _ = cl.Close() })
+		_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ProtocolVersion: protocolVersion,
+				ClientInfo:      mcp.Implementation{Name: "bench", Version: "1.0.0"},
+			},
+		})
+		require.NoError(b, err)
+		return cl
+	}
+	modernConn := newBenchClient(mcp.LATEST_PROTOCOL_VERSION)
+	legacyConn := newBenchClient("2025-11-25")
+
+	unannotatedWithMeta := &schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name: "echo",
+			Parameters: &schemas.ToolFunctionParameters{
+				Type: "object",
+				Properties: schemas.OrderedMapFromMap(map[string]any{
+					"message": map[string]any{"type": "string"},
+					"count":   map[string]any{"type": "integer"},
+				}),
+			},
+		},
+		MCP: &schemas.MCPToolMetadata{Title: "Echo", HasParamHeaders: schemas.Ptr(false)},
+	}
+	unannotatedPlain := &schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name: "echo",
+			Parameters: &schemas.ToolFunctionParameters{
+				Type: "object",
+				Properties: schemas.OrderedMapFromMap(map[string]any{
+					"message": map[string]any{"type": "string"},
+					"count":   map[string]any{"type": "integer"},
+				}),
+			},
+		},
+	}
+	annotated := &schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name: "action_tool",
+			Parameters: &schemas.ToolFunctionParameters{
+				Type: "object",
+				Properties: schemas.OrderedMapFromMap(map[string]any{
+					"action": map[string]any{"type": "string", "x-mcp-header": "Action"},
+				}),
+			},
+		},
+		MCP: &schemas.MCPToolMetadata{HasParamHeaders: schemas.Ptr(true)},
+	}
+
+	b.Run("unannotated_cached_metadata", func(b *testing.B) {
+		req := mcp.CallToolRequest{
+			Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+			Params:  mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"message": "hi", "count": 1}},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ApplyParamHeaders(modernConn, &req, unannotatedWithMeta)
+		}
+	})
+
+	b.Run("unannotated_nil_metadata", func(b *testing.B) {
+		req := mcp.CallToolRequest{
+			Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+			Params:  mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"message": "hi", "count": 1}},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ApplyParamHeaders(modernConn, &req, unannotatedPlain)
+		}
+	})
+
+	b.Run("annotated_legacy", func(b *testing.B) {
+		req := mcp.CallToolRequest{
+			Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+			Params:  mcp.CallToolParams{Name: "action_tool", Arguments: map[string]any{"action": "list"}},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ApplyParamHeaders(legacyConn, &req, annotated)
+		}
+	})
+
+	b.Run("annotated_modern", func(b *testing.B) {
+		annotatedCached := &schemas.ChatTool{
+			Type:     schemas.ChatToolTypeFunction,
+			Function: annotated.Function,
+			MCP: &schemas.MCPToolMetadata{
+				HasParamHeaders:     schemas.Ptr(true),
+				ParamHeaderBindings: []mcp.ParamHeaderBinding{{Path: []string{"action"}, Header: "Action"}},
+			},
+		}
+		largePayload := strings.Repeat("x", 64*1024)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := mcp.CallToolRequest{
+				Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+				Params:  mcp.CallToolParams{Name: "action_tool", Arguments: map[string]any{"action": "list", "payload": largePayload}},
+			}
+			ApplyParamHeaders(modernConn, &req, annotatedCached)
+		}
+	})
+}
+
+func BenchmarkPrepareToolExecution(b *testing.B) {
+	srv := server.NewMCPServer("bench", "1.0.0")
+	cl, err := client.NewInProcessClient(srv)
+	require.NoError(b, err)
+	require.NoError(b, cl.Start(context.Background()))
+	b.Cleanup(func() { _ = cl.Close() })
+	_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: "bench", Version: "1.0.0"},
+		},
+	})
+	require.NoError(b, err)
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	putClient(m, &schemas.MCPClientState{
+		Name:  "bench",
+		State: schemas.MCPConnectionStateHealthy,
+		Conn:  cl,
+		ExecutionConfig: &schemas.MCPClientConfig{
+			ID:             "bench-id",
+			Name:           "bench",
+			ConnectionType: schemas.MCPConnectionTypeInProcess,
+			ToolsToExecute: []string{"*"},
+		},
+	})
+	m.discoveryStore.SetDiscovery(context.Background(), &schemas.MCPClientConfig{ID: "bench-id"}, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"bench-echo": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name: "bench-echo",
+				},
+				MCP: &schemas.MCPToolMetadata{Title: "Echo", HasParamHeaders: schemas.Ptr(false)},
+			},
+		},
+	})
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	toolName := "bench-echo"
+	mcpReq := &schemas.BifrostMCPRequest{
+		RequestType: schemas.MCPRequestTypeChatToolCall,
+		ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName},
+		},
+	}
+	callReq := mcp.CallToolRequest{
+		Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+		Params:  mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"message": "hi"}},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		state, conn, resolvedTool, release, prepErr := m.prepareToolExecution(ctx, mcpReq)
+		if prepErr != nil || state == nil {
+			b.Fatal(prepErr)
+		}
+		ApplyParamHeaders(conn, &callReq, &resolvedTool)
+		release()
+	}
+}
+
+func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
+	srv := server.NewMCPServer("primitives", "1.0.0")
+	cl, err := client.NewInProcessClient(srv)
+	require.NoError(t, err)
+	require.NoError(t, cl.Start(context.Background()))
+	t.Cleanup(func() { _ = cl.Close() })
+	_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: "test", Version: "1.0.0"},
+		},
+	})
+	require.NoError(t, err)
+
+	rawTool := mcp.NewTool("multi",
+		mcp.WithString("action", mcp.Required()),
+	)
+	rawTool.InputSchema.Properties = map[string]any{
+		"action": map[string]any{"type": "string", "x-mcp-header": "Action"},
+		"count":  map[string]any{"type": "integer", "x-mcp-header": "Count"},
+		"dry":    map[string]any{"type": "boolean", "x-mcp-header": "Dry-Run"},
+		"nested": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"},
+			},
+		},
+	}
+	chatTool := convertMCPToolToBifrostSchema(&rawTool, defaultLogger)
+	require.NotNil(t, chatTool.MCP)
+	require.True(t, *chatTool.MCP.HasParamHeaders)
+	require.Len(t, chatTool.MCP.ParamHeaderBindings, 4)
+
+	var args map[string]any
+	require.NoError(t, json.Unmarshal([]byte(`{"action":"create","count":42,"dry":true,"nested":{"tenant":"acme"}}`), &args))
+	req := mcp.CallToolRequest{
+		Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+		Params:  mcp.CallToolParams{Name: "multi", Arguments: args},
+	}
+	ApplyParamHeaders(cl, &req, &chatTool)
+	assert.Equal(t, "create", req.Header.Get("Mcp-Param-Action"))
+	assert.Equal(t, "42", req.Header.Get("Mcp-Param-Count"))
+	assert.Equal(t, "true", req.Header.Get("Mcp-Param-Dry-Run"))
+	assert.Equal(t, "acme", req.Header.Get("Mcp-Param-Tenant"))
+	assert.Equal(t, "", req.Request.Method)
+}
+
+// TestExecuteWithRetry_AWSSigV4CredentialDeadline: a connect whose credential fetch hit its
+// own deadline while the caller's context is live is retried and recovers on the next
+// attempt; a caller that cancels stops the retries at once, whether the cancellation
+// reaches the failed fetch or arrives during the backoff.
+func TestExecuteWithRetry_AWSSigV4CredentialDeadline(t *testing.T) {
+	// connectErr is a credential failure as the connect reports it, through the transport.
+	connectErr := func(ctx context.Context, cause error) error {
+		return fmt.Errorf("transport error: failed to send request: %w", utils.NewAWSSigV4CredentialError(ctx, "us-east-1", cause))
+	}
+	ownDeadline := &smithy.OperationError{ServiceID: "IMDS", OperationName: "GetToken", Err: fmt.Errorf("request canceled: %w", context.DeadlineExceeded)}
+	config := RetryConfig{MaxRetries: 3, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 10 * time.Millisecond}
+
+	t.Run("the fetch's own deadline is retried and recovers", func(t *testing.T) {
+		attempts := 0
+		err := ExecuteWithRetry(context.Background(), func() error {
+			attempts++
+			if attempts == 1 {
+				return connectErr(context.Background(), ownDeadline)
+			}
+			return nil
+		}, config, &MockLogger{})
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
+	})
+	t.Run("a cancellation reaching the fetch stops at once", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		attempts := 0
+		err := ExecuteWithRetry(ctx, func() error {
+			attempts++
+			cancel()
+			return connectErr(ctx, &smithy.CanceledError{Err: context.Canceled})
+		}, config, &MockLogger{})
+		require.Error(t, err)
+		assert.Equal(t, 1, attempts)
+	})
+	t.Run("a fetch its per-attempt context stopped is not retried while the caller is live", func(t *testing.T) {
+		attempt, cancelAttempt := context.WithCancel(context.Background())
+		cancelAttempt()
+		networkErr := &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}}
+		stoppedErr := connectErr(attempt, networkErr)
+		assert.False(t, isTransientError(stoppedErr), "a stopped credential fetch is not transient")
+		attempts := 0
+		err := ExecuteWithRetry(context.Background(), func() error {
+			attempts++
+			return stoppedErr
+		}, config, &MockLogger{})
+		require.Error(t, err)
+		assert.Equal(t, 1, attempts, "no second handshake")
+	})
+	t.Run("a cancellation during the backoff stops at once", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		slow := RetryConfig{MaxRetries: 3, InitialBackoff: time.Minute, MaxBackoff: time.Minute}
+		attempts := 0
+		start := time.Now()
+		err := ExecuteWithRetry(ctx, func() error {
+			attempts++
+			time.AfterFunc(20*time.Millisecond, cancel)
+			return connectErr(context.Background(), ownDeadline)
+		}, slow, &MockLogger{})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, attempts)
+		assert.Less(t, time.Since(start), 5*time.Second, "the backoff ends with the caller's context")
+	})
+}
+
+// TestIsTransientToolCallError_AWSSigV4CredentialFailure: a tool call whose aws_sigv4
+// credential fetch failed never left Bifrost, so the signer's typed decision rules: a
+// fetch a later attempt can get past is retried (and the call then goes through), while a
+// denied or cancelled fetch is not, whatever the wrapping the transport adds.
+func TestIsTransientToolCallError_AWSSigV4CredentialFailure(t *testing.T) {
+	asTransport := func(err error) error {
+		return fmt.Errorf("transport error: failed to send request: %w", err)
+	}
+	unreachable := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
+	denied := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithy.GenericAPIError{Code: "AccessDenied", Fault: smithy.FaultClient})
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled := utils.NewAWSSigV4CredentialError(stopped, "us-east-1", context.Canceled)
+
+	assert.True(t, isTransientToolCallError(asTransport(unreachable)), "an unreachable credential endpoint")
+	assert.False(t, isTransientToolCallError(asTransport(denied)), "a denied credential")
+	assert.False(t, isTransientToolCallError(asTransport(cancelled)), "a cancelled fetch")
+
+	attempts := 0
+	err := ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		if attempts == 1 {
+			return asTransport(unreachable)
+		}
+		return nil
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts, "the call is sent once the credential fetch recovers")
+
+	attempts = 0
+	err = ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		return asTransport(denied)
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.Error(t, err)
+	assert.Equal(t, 1, attempts, "a denied credential is not retried")
+}
+
+// continuationCredentialFailure fails the first send of a tools/call carrying requestState
+// the way the aws_sigv4 signer does when a credential fetch a later attempt can get past
+// fails: before anything reaches the upstream. Every other request goes through.
+type continuationCredentialFailure struct {
+	next   http.RoundTripper
+	failed atomic.Bool
+}
+
+// RoundTrip fails the first continuation once and sends everything else.
+func (t *continuationCredentialFailure) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"requestState"`)) && t.failed.CompareAndSwap(false, true) {
+			return nil, utils.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
+		}
+	}
+	return t.next.RoundTrip(req)
+}
+
+// TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound: when the second
+// round of a tool call fails its credential fetch before it is sent, that round is sent
+// again with its RequestState, and the first round, which the upstream already processed,
+// is not repeated; a credential failure that remains is never retried from the start.
+func TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound(t *testing.T) {
+	var initial, continuation atomic.Int32
+	s := server.NewMCPServer("continuation-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcp.NewTool("busy_once"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.Params.RequestState == "s1" {
+			continuation.Add(1)
+			return mcp.NewToolResultText("done"), nil
+		}
+		initial.Add(1)
+		return server.NewInputRequestBuilder("").RequestState("s1").ToolResult(), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(ts.Close)
+	failing := &continuationCredentialFailure{next: http.DefaultTransport}
+	httpTransport, err := transport.NewStreamableHTTP(ts.URL, transport.WithHTTPBasicClient(&http.Client{Transport: failing}))
+	require.NoError(t, err)
+	conn := client.NewClient(httpTransport, manualInputRoundTrips)
+	require.NoError(t, conn.Start(context.Background()))
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.Initialize(context.Background(), mcp.InitializeRequest{Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "test", Version: "1"}}})
+	require.NoError(t, err)
+
+	var call mcp.CallToolRequest
+	call.Params.Name = "busy_once"
+	attempts := 0
+	var result *mcp.CallToolResult
+	err = ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		var callErr error
+		result, callErr = CallUpstreamTool(context.Background(), conn, call, false)
+		return callErr
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "done", result.Content[0].(mcp.TextContent).Text)
+	assert.True(t, failing.failed.Load(), "the continuation's credential fetch failed once")
+	assert.Equal(t, 1, attempts, "the call is not started over")
+	assert.Equal(t, int32(1), initial.Load(), "the first round reached the upstream once")
+	assert.Equal(t, int32(1), continuation.Load(), "the continuation reached it once")
+
+	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	assert.False(t, isTransientToolCallError(fmt.Errorf("transport error: %w", later)), "a later round's remaining credential failure is not retried from the start")
 }

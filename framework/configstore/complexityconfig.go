@@ -1,7 +1,9 @@
 package configstore
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -13,45 +15,25 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// Default legacy complexity tier boundaries keep omitted pre-semantic config
-// compatible with the dormant lexical analyzer.
+// Default complexity tier boundaries. No classifier reads them: v3.0.0 removed
+// tier_boundaries from a router's settings, and these are the values a router's
+// row keeps for a rolled-back release, which still reads its boundary columns.
 const (
 	DefaultComplexitySimpleMediumBoundary  = 0.20
 	DefaultComplexityMediumComplexBoundary = 0.40
-	// DefaultComplexityComplexReasoningBoundary is the third boundary the
-	// pre-semantic analyzer required. Nothing here reads it: it exists so the
-	// persisted row keeps a value a rolled-back Bifrost will accept, and it
-	// matches what that Bifrost ships as its own default.
-	DefaultComplexityComplexReasoningBoundary = 0.60
 )
 
-// legacyComplexReasoningBoundary returns a third boundary that satisfies the
-// pre-semantic validation rule 0 < simple_medium < medium_complex <
-// complex_reasoning < 1.
-//
-// The released default is used whenever it fits, so a rolled-back Bifrost
-// behaves as it would on a fresh install. It does not fit when an operator has
-// raised medium_complex above it, and a persisted value that fails the old
-// validator is exactly the breakage this exists to prevent, so the midpoint of
-// the remaining range is used instead.
-func legacyComplexReasoningBoundary(mediumComplex float64) float64 {
-	if DefaultComplexityComplexReasoningBoundary > mediumComplex &&
-		DefaultComplexityComplexReasoningBoundary < 1 {
-		return DefaultComplexityComplexReasoningBoundary
-	}
-	return mediumComplex + (1-mediumComplex)/2
-}
-
-// ComplexityTierBoundaries contains deprecated lexical score thresholds.
-// Semantic classification ignores these values, but they remain accepted for
-// compatibility with existing persisted and file-backed configurations.
+// ComplexityTierBoundaries contains score thresholds no classifier reads. They
+// are not part of a router's settings: the type remains for the Complexity
+// Router's saved row, which the upgrade from routing rules reads, and for the
+// boundary columns of a router's row, which a rolled-back release reads.
 type ComplexityTierBoundaries struct {
 	SimpleMedium  float64 `json:"simple_medium"`
 	MediumComplex float64 `json:"medium_complex"`
 }
 
-// DefaultComplexityTierBoundaries returns the legacy lexical thresholds used
-// when an older config omits the now-optional boundary block.
+// DefaultComplexityTierBoundaries returns the thresholds a classifier router's
+// row keeps in its boundary columns.
 func DefaultComplexityTierBoundaries() ComplexityTierBoundaries {
 	return ComplexityTierBoundaries{
 		SimpleMedium:  DefaultComplexitySimpleMediumBoundary,
@@ -78,11 +60,6 @@ func (b *ComplexityTierBoundaries) Validate() error {
 // ComplexityEditableKeywordConfig contains the user-editable per-tier lists.
 // Entries are reference phrases for the semantic classifier, which embeds them
 // as exemplars.
-//
-// These are stored in the semantic row and belong to the semantic classifier
-// alone. The dormant lexical matcher keeps its own keyword lists in the analyzer
-// row and never sees these; the two were the same field once and are not any
-// longer.
 type ComplexityEditableKeywordConfig struct {
 	SimpleKeywords  []string `json:"simple_keywords"`
 	MediumKeywords  []string `json:"medium_keywords"`
@@ -174,8 +151,7 @@ const (
 )
 
 // Semantic message-history bounds. The ceiling keeps one classification
-// embedding cheap and bounded. The dormant lexical analyzer happens to scan a
-// conversation window of the same depth; the two are not wired together.
+// embedding cheap and bounded.
 const (
 	DefaultComplexitySemanticMessageHistoryCount = 1
 	MaxComplexitySemanticMessageHistoryCount     = 10
@@ -766,13 +742,18 @@ func (c *ComplexitySessionConfig) normalized() *ComplexitySessionConfig {
 	return &ComplexitySessionConfig{Enabled: c.Enabled}
 }
 
-// ComplexitySuggestionsConfig controls phrase suggestions for the semantic
-// router. Enabling it samples the vectors the semantic classifier already
-// computes for classified requests and keeps them for LookbackDays, so
-// suggestions can cluster real traffic in the router's own embedding space.
-// Only the vector and routing metadata are kept, under the request's log ID;
-// the text stays in the logs. A run on Schedule clusters that traffic and asks
-// the suggestion model for phrases.
+// ComplexitySuggestionsConfig controls suggestions for a model router: phrases
+// for a semantic router, tier examples for a decision-model router.
+//
+// For a semantic router, enabling it samples the vectors the semantic
+// classifier already computes for classified requests and keeps them for
+// LookbackDays, so suggestions can cluster real traffic in the router's own
+// embedding space. A decision-model router computes no vectors, so a run
+// embeds a sample of the router's logged requests with Embedding instead, and
+// keeps those vectors the same way. Only the vector and routing metadata are
+// kept, under the request's log ID; the text stays in the logs. A run on
+// Schedule clusters that traffic and asks the suggestion model for phrases or
+// examples.
 //
 // The block is persisted as a top-level key of the semantic row, never inside
 // the semantic block: released binaries decode that block strictly, so a new
@@ -805,7 +786,43 @@ type ComplexitySuggestionsConfig struct {
 	Instructions string `json:"instructions,omitempty"`
 	// Tier is how each suggestion's tier is decided. Nil normalizes to the
 	// llm classifier on the phrase model.
-	Tier *ComplexitySuggestionsTierConfig `json:"tier,omitempty"`
+	Tier      *ComplexitySuggestionsTierConfig `json:"tier,omitempty"`
+	Embedding *ComplexitySuggestionsEmbedding  `json:"embedding,omitempty"` // decision classifier only, and required there
+}
+
+// ComplexitySuggestionsEmbedding names the embedding model a decision-model
+// router's suggestion runs embed its requests and examples with, and so
+// cluster them with. A decision-model router's suggestions require it; a
+// semantic router's refuse it, since they cluster in its own embedding space.
+type ComplexitySuggestionsEmbedding struct {
+	Provider schemas.ModelProvider `json:"provider"`
+	Model    string                `json:"model"`
+}
+
+// UnmarshalJSON rejects unknown fields so a misspelled setting cannot be
+// accepted while silently doing nothing.
+func (e *ComplexitySuggestionsEmbedding) UnmarshalJSON(data []byte) error {
+	type plain ComplexitySuggestionsEmbedding
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var decoded plain
+	if err := decoder.Decode(&decoded); err != nil {
+		return fmt.Errorf("complexity suggestions embedding: %w", err)
+	}
+	*e = ComplexitySuggestionsEmbedding(decoded)
+	return nil
+}
+
+// normalized trims the names; a block naming nothing is no block.
+func (e *ComplexitySuggestionsEmbedding) normalized() *ComplexitySuggestionsEmbedding {
+	if e == nil {
+		return nil
+	}
+	out := ComplexitySuggestionsEmbedding{Provider: normalizeComplexityProvider(e.Provider), Model: strings.TrimSpace(e.Model)}
+	if out.Provider == "" && out.Model == "" {
+		return nil
+	}
+	return &out
 }
 
 // Tier classifiers a suggestion run can decide tiers with.
@@ -944,10 +961,10 @@ func (c *ComplexitySuggestionsTierConfig) Validate() error {
 		if n := utf8.RuneCountInString(criteria.Definition); n > MaxComplexityDecisionDefinitionCharacters {
 			return fmt.Errorf("suggestions tier criteria %s definition must be at most %d characters, got %d", tier, MaxComplexityDecisionDefinitionCharacters, n)
 		}
-		if err := validateComplexityDecisionList(tier, "signals", criteria.Signals); err != nil {
+		if err := validateComplexityDecisionList(tier, "signals", criteria.Signals, MaxComplexityDecisionSignals); err != nil {
 			return err
 		}
-		if err := validateComplexityDecisionList(tier, "examples", criteria.Examples); err != nil {
+		if err := validateComplexityDecisionList(tier, "examples", criteria.Examples, MaxComplexityDecisionExamples); err != nil {
 			return err
 		}
 	}
@@ -997,7 +1014,7 @@ func (c *ComplexitySuggestionsConfig) UnmarshalJSON(data []byte) error {
 	for field := range fields {
 		switch field {
 		case "enabled", "sample_rate", "lookback_days", "schedule", "max_clustered_requests",
-			"min_cluster_requests", "provider", "model", "instructions", "tier":
+			"min_cluster_requests", "provider", "model", "instructions", "tier", "embedding":
 		default:
 			return fmt.Errorf("unknown complexity suggestions field %q", field)
 		}
@@ -1013,6 +1030,7 @@ func (c *ComplexitySuggestionsConfig) UnmarshalJSON(data []byte) error {
 		Model                string                           `json:"model"`
 		Instructions         string                           `json:"instructions"`
 		Tier                 *ComplexitySuggestionsTierConfig `json:"tier"`
+		Embedding            *ComplexitySuggestionsEmbedding  `json:"embedding"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
@@ -1039,6 +1057,7 @@ func (c *ComplexitySuggestionsConfig) UnmarshalJSON(data []byte) error {
 	*c = ComplexitySuggestionsConfig{
 		Enabled: *decoded.Enabled, Schedule: decoded.Schedule,
 		Provider: decoded.Provider, Model: decoded.Model, Instructions: decoded.Instructions, Tier: decoded.Tier,
+		Embedding: decoded.Embedding,
 	}
 	if decoded.SampleRate != nil {
 		c.SampleRate = *decoded.SampleRate
@@ -1079,6 +1098,7 @@ func (c *ComplexitySuggestionsConfig) normalized() *ComplexitySuggestionsConfig 
 		out.Instructions = ""
 	}
 	out.Schedule = out.Schedule.normalized()
+	out.Embedding = out.Embedding.normalized()
 	out.Tier = out.Tier.normalized()
 	if out.Tier.Classifier == ComplexitySuggestionsTierLLM && out.Tier.Provider == "" && out.Tier.Model == "" {
 		out.Tier.Provider, out.Tier.Model = out.Provider, out.Model
@@ -1137,6 +1157,9 @@ func (c *ComplexitySuggestionsConfig) Validate() error {
 	if n := utf8.RuneCountInString(c.Instructions); n > MaxComplexitySuggestionsInstructionsChars {
 		return fmt.Errorf("suggestions instructions must be at most %d characters, got %d", MaxComplexitySuggestionsInstructionsChars, n)
 	}
+	if c.Embedding != nil && (c.Embedding.Provider == "" || c.Embedding.Model == "") {
+		return fmt.Errorf("suggestions embedding provider and model must be set together")
+	}
 	if err := c.Tier.Validate(); err != nil {
 		return err
 	}
@@ -1155,7 +1178,6 @@ func (c *ComplexitySuggestionsConfig) EffectiveSchedule() ComplexitySuggestionsS
 // analyzer section. It is persisted with the config row, but not exposed through
 // API responses or config.json.
 type ComplexityAnalyzerConfigHashes struct {
-	TierBoundaries  string `json:"tier_boundaries,omitempty"`
 	SimpleKeywords  string `json:"simple_keywords,omitempty"`
 	MediumKeywords  string `json:"medium_keywords,omitempty"`
 	ComplexKeywords string `json:"complex_keywords,omitempty"`
@@ -1174,7 +1196,6 @@ type ComplexityAnalyzerConfigHashes struct {
 }
 
 type legacyComplexityAnalyzerConfigHashes struct {
-	TierBoundaries     string `json:"tier_boundaries,omitempty"`
 	CodeKeywords       string `json:"code_keywords,omitempty"`
 	ReasoningKeywords  string `json:"reasoning_keywords,omitempty"`
 	TechnicalKeywords  string `json:"technical_keywords,omitempty"`
@@ -1209,7 +1230,6 @@ func (h *ComplexityAnalyzerConfigHashes) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*h = ComplexityAnalyzerConfigHashes{
-			TierBoundaries:     legacy.TierBoundaries,
 			SimpleKeywords:     legacy.SimpleKeywords,
 			MediumKeywords:     mediumHash,
 			ComplexKeywords:    legacy.ReasoningKeywords,
@@ -1243,8 +1263,7 @@ func (h ComplexityAnalyzerConfigHashes) Equal(other ComplexityAnalyzerConfigHash
 
 // ComplexityAnalyzerConfig is the persisted runtime configuration for the complexity analyzer.
 type ComplexityAnalyzerConfig struct {
-	TierBoundaries ComplexityTierBoundaries        `json:"tier_boundaries"`
-	Keywords       ComplexityEditableKeywordConfig `json:"keywords"`
+	Keywords ComplexityEditableKeywordConfig `json:"keywords"`
 	// Classifier selects the primary complexity classifier. An omitted value
 	// defaults to semantic for compatibility with existing configurations.
 	Classifier string                    `json:"classifier,omitempty"`
@@ -1269,41 +1288,16 @@ type ComplexityAnalyzerConfig struct {
 }
 
 // complexityAnalyzerConfigRecord is the shape read back from the
-// ConfigComplexityAnalyzerConfigKey row.
+// ConfigComplexityAnalyzerConfigKey row, which the upgrade from routing rules
+// reads.
 //
-// Only the tier boundaries are read back. The keyword lists in that row are the
+// Only the tier boundaries are read back, and only to check them. The keyword lists in that row are the
 // frozen pre-semantic defaults kept for a rolled-back binary, not the exemplars
 // this version routes with -- those live in the semantic row. The two are no
 // longer the same field in two shapes; they are two different settings for two
 // different classifiers.
 type complexityAnalyzerConfigRecord struct {
-	TierBoundaries ComplexityTierBoundaries    `json:"tier_boundaries"`
-	ConfigHashes   complexityAnalyzerRowHashes `json:"_config_hashes,omitempty"`
-}
-
-// complexityAnalyzerConfigPersistedRecord is the shape written to the
-// ConfigComplexityAnalyzerConfigKey row: exactly what a Bifrost predating the
-// semantic router expects, and nothing else. Everything in it is either a value
-// that version reads or a value it requires in order to validate.
-type complexityAnalyzerConfigPersistedRecord struct {
-	TierBoundaries persistedComplexityTierBoundaries     `json:"tier_boundaries"`
-	Keywords       legacyComplexityEditableKeywordConfig `json:"keywords"`
-	ConfigHashes   complexityAnalyzerRowHashes           `json:"_config_hashes,omitempty"`
-}
-
-// complexityAnalyzerRowHashes is the config.json section-hash bookkeeping that
-// belongs with the analyzer row. The keyword and semantic section hashes travel
-// with the semantic row instead, next to the values they hash.
-type complexityAnalyzerRowHashes struct {
-	TierBoundaries string `json:"tier_boundaries,omitempty"`
-}
-
-// persistedComplexityTierBoundaries adds the third boundary the pre-semantic
-// validator requires. Nothing in this version reads ComplexReasoning.
-type persistedComplexityTierBoundaries struct {
-	SimpleMedium     float64 `json:"simple_medium"`
-	MediumComplex    float64 `json:"medium_complex"`
-	ComplexReasoning float64 `json:"complex_reasoning"`
+	TierBoundaries ComplexityTierBoundaries `json:"tier_boundaries"`
 }
 
 // complexitySemanticConfigRecord is the shape of the
@@ -1370,10 +1364,6 @@ func (c *ComplexityAnalyzerConfig) Validate() error {
 	if c == nil {
 		return nil
 	}
-	if err := c.TierBoundaries.Validate(); err != nil {
-		return err
-	}
-
 	var missing []string
 	if len(c.Keywords.SimpleKeywords) == 0 {
 		missing = append(missing, "simple_keywords")
@@ -1418,11 +1408,26 @@ func (c *ComplexityAnalyzerConfig) Validate() error {
 	if c.SessionRoutingEnabled() && c.Semantic == nil && (c.Classifier == "" || c.Classifier == ComplexityClassifierSemantic) {
 		return fmt.Errorf("complexity session routing requires a semantic config block")
 	}
+	if c.Suggestions != nil {
+		if err := c.validateSuggestionsForClassifier(); err != nil {
+			return err
+		}
+	}
 	if c.SuggestionsEnabled() {
-		// Suggestions capture the semantic classifier's vectors and cluster in
-		// its embedding space, so they need it to be the primary classifier.
-		if c.Semantic == nil || (c.Classifier != "" && c.Classifier != ComplexityClassifierSemantic) {
-			return fmt.Errorf("complexity suggestions require the semantic classifier: a semantic config block, with classifier %q", ComplexityClassifierSemantic)
+		// A semantic router's suggestions capture its classifier's vectors and
+		// cluster in its embedding space; a decision-model router's embed its
+		// logged requests with their own model. The llm classifier has neither.
+		switch c.Classifier {
+		case "", ComplexityClassifierSemantic:
+			if c.Semantic == nil {
+				return fmt.Errorf("complexity suggestions for the semantic classifier require a semantic config block")
+			}
+		case ComplexityClassifierDecision:
+			if c.Suggestions.Embedding == nil {
+				return fmt.Errorf("complexity suggestions for the decision classifier need an embedding model: set suggestions embedding provider and model")
+			}
+		default:
+			return fmt.Errorf("complexity suggestions require the %q or %q classifier, got %q", ComplexityClassifierSemantic, ComplexityClassifierDecision, c.Classifier)
 		}
 		if c.Suggestions.Provider == "" && c.LLM == nil {
 			return fmt.Errorf("complexity suggestions need a model: set suggestions provider and model, or an llm config block")
@@ -1431,14 +1436,62 @@ func (c *ComplexityAnalyzerConfig) Validate() error {
 	return nil
 }
 
+// validateSuggestionsForClassifier refuses suggestion settings that the
+// router's classifier would ignore: embedding is for a decision-model router
+// only, since a semantic router clusters in its own embedding space. It holds
+// whether or not suggestions are enabled, since a run can be started on
+// demand with them off.
+func (c *ComplexityAnalyzerConfig) validateSuggestionsForClassifier() error {
+	if c.Classifier != ComplexityClassifierDecision && c.Suggestions.Embedding != nil {
+		return fmt.Errorf("suggestions embedding is for the %q classifier only; a %q router clusters in its own embedding space", ComplexityClassifierDecision, ComplexityClassifierSemantic)
+	}
+	return nil
+}
+
+// ValidateForSave checks a config about to be saved: everything Validate
+// checks, plus the rules a stored config is not held to because earlier
+// releases saved configs that break them, so a stored router stays readable
+// and runnable while a save asks for the change.
+func (c *ComplexityAnalyzerConfig) ValidateForSave() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	return c.ValidateSuggestionsJudge()
+}
+
+// ValidateSuggestionsJudge refuses a decision-model router whose suggestion
+// tiers are judged by its own decision model: the judge would agree with every
+// tier the router logged, so no cluster would ever read as misrouted. Saves
+// check it through ValidateForSave, and every suggestion run, on demand or
+// scheduled, before it starts, whether or not suggestions are enabled, since
+// a run can be started on demand with them off. Reads do not, since earlier
+// releases saved it.
+// ErrComplexitySuggestionsOwnJudge is a decision-model router whose
+// suggestion tiers are judged by its own decision model.
+var ErrComplexitySuggestionsOwnJudge = errors.New("suggestions tier for a decision router cannot use the router's own decision model")
+
+func (c *ComplexityAnalyzerConfig) ValidateSuggestionsJudge() error {
+	if c == nil || c.Suggestions == nil || c.Classifier != ComplexityClassifierDecision {
+		return nil
+	}
+	s := c.Suggestions
+	if s.Tier == nil || s.Tier.Classifier != ComplexitySuggestionsTierDecision {
+		return nil
+	}
+	provider, model := DefaultComplexityDecisionProvider, DefaultComplexityDecisionModel
+	if c.Decision != nil && c.Decision.Provider != "" && c.Decision.Model != "" {
+		provider, model = c.Decision.Provider, c.Decision.Model
+	}
+	if s.Tier.Provider == provider && s.Tier.Model == model {
+		return fmt.Errorf("%w (%s/%s): its tiers are what the suggestions check, so pick another tier model or the %q classifier", ErrComplexitySuggestionsOwnJudge, provider, model, ComplexitySuggestionsTierLLM)
+	}
+	return nil
+}
+
 // Normalized returns a canonical copy suitable for persistence and runtime use.
 func (c *ComplexityAnalyzerConfig) Normalized() ComplexityAnalyzerConfig {
 	if c == nil {
 		return ComplexityAnalyzerConfig{}
-	}
-	tierBoundaries := c.TierBoundaries
-	if tierBoundaries == (ComplexityTierBoundaries{}) {
-		tierBoundaries = DefaultComplexityTierBoundaries()
 	}
 	classifier := strings.ToLower(strings.TrimSpace(c.Classifier))
 	if classifier == "" {
@@ -1449,7 +1502,6 @@ func (c *ComplexityAnalyzerConfig) Normalized() ComplexityAnalyzerConfig {
 		decision = (&ComplexityDecisionConfig{}).normalized()
 	}
 	return ComplexityAnalyzerConfig{
-		TierBoundaries: tierBoundaries,
 		Keywords: ComplexityEditableKeywordConfig{
 			SimpleKeywords:  normalizeComplexityKeywordList(c.Keywords.SimpleKeywords),
 			MediumKeywords:  normalizeComplexityKeywordList(c.Keywords.MediumKeywords),
@@ -1550,8 +1602,7 @@ func MergeComplexityAnalyzerConfig(base, file *ComplexityAnalyzerConfig) (*Compl
 		mergedClassifier = normalizedFile.Classifier
 	}
 	merged := ComplexityAnalyzerConfig{
-		TierBoundaries: normalizedFile.TierBoundaries,
-		Classifier:     mergedClassifier,
+		Classifier: mergedClassifier,
 		Keywords: ComplexityEditableKeywordConfig{
 			SimpleKeywords:  mergeComplexityKeywordLists(normalizedBase.Keywords.SimpleKeywords, normalizedFile.Keywords.SimpleKeywords),
 			MediumKeywords:  mergeComplexityKeywordLists(normalizedBase.Keywords.MediumKeywords, normalizedFile.Keywords.MediumKeywords),
@@ -1636,10 +1687,6 @@ func MergeComplexityAnalyzerConfigByHashes(base, file *ComplexityAnalyzerConfig)
 		}
 	}
 
-	if merged.ConfigHashes.TierBoundaries != normalizedFile.ConfigHashes.TierBoundaries {
-		merged.TierBoundaries = normalizedFile.TierBoundaries
-		merged.ConfigHashes.TierBoundaries = normalizedFile.ConfigHashes.TierBoundaries
-	}
 	if merged.ConfigHashes.SimpleKeywords != normalizedFile.ConfigHashes.SimpleKeywords {
 		merged.Keywords.SimpleKeywords = mergeComplexityKeywordLists(merged.Keywords.SimpleKeywords, normalizedFile.Keywords.SimpleKeywords)
 		merged.ConfigHashes.SimpleKeywords = normalizedFile.ConfigHashes.SimpleKeywords
@@ -1702,9 +1749,11 @@ func MergeComplexityAnalyzerConfigByHashes(base, file *ComplexityAnalyzerConfig)
 
 // DecodeComplexityAnalyzerConfig decodes the analyzer row.
 //
-// The result carries tier boundaries only. Exemplars, semantic settings and the
-// embedding fingerprint come from the semantic row and are attached by the
-// caller, which then validates the combined config.
+// The row carries only tier boundaries, which no classifier reads: they are
+// checked, so a row that cannot be read is refused as before, and left out of
+// the result. Exemplars, semantic settings and the embedding fingerprint come
+// from the semantic row and are attached by the caller, which then validates the
+// combined config.
 func DecodeComplexityAnalyzerConfig(data []byte) (*ComplexityAnalyzerConfig, error) {
 	if len(data) == 0 {
 		return nil, nil
@@ -1715,46 +1764,17 @@ func DecodeComplexityAnalyzerConfig(data []byte) (*ComplexityAnalyzerConfig, err
 		return nil, fmt.Errorf("%w: failed to unmarshal complexity analyzer config: %w", ErrConfigUnreadable, err)
 	}
 
-	cfg := ComplexityAnalyzerConfig{
-		TierBoundaries: record.TierBoundaries,
-		ConfigHashes:   ComplexityAnalyzerConfigHashes{TierBoundaries: record.ConfigHashes.TierBoundaries},
+	boundaries := record.TierBoundaries
+	if boundaries == (ComplexityTierBoundaries{}) {
+		boundaries = DefaultComplexityTierBoundaries()
 	}
-	normalized := cfg.Normalized()
 	// Only the boundaries: this row no longer carries the keyword lists, so the
 	// full Validate would fail on them being empty.
-	if err := normalized.TierBoundaries.Validate(); err != nil {
+	if err := boundaries.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: invalid complexity analyzer config: %w", ErrConfigUnreadable, err)
 	}
+	normalized := (&ComplexityAnalyzerConfig{}).Normalized()
 	return &normalized, nil
-}
-
-// encodeComplexityAnalyzerConfig writes the analyzer row in the pre-semantic
-// shape. The keyword lists are always the frozen released defaults: an older
-// Bifrost scores lexically against whatever is in them, and this version has no
-// lexical keywords of its own to offer -- what an operator edits here is
-// exemplars, which belong to the semantic row.
-func encodeComplexityAnalyzerConfig(config ComplexityAnalyzerConfig) ([]byte, error) {
-	record := complexityAnalyzerConfigPersistedRecord{
-		TierBoundaries: persistedComplexityTierBoundaries{
-			SimpleMedium:     config.TierBoundaries.SimpleMedium,
-			MediumComplex:    config.TierBoundaries.MediumComplex,
-			ComplexReasoning: legacyComplexReasoningBoundary(config.TierBoundaries.MediumComplex),
-		},
-		Keywords: legacyComplexityEditableKeywordConfig{
-			CodeKeywords:      legacyCodeKeywords,
-			ReasoningKeywords: legacyReasoningKeywords,
-			TechnicalKeywords: legacyTechnicalKeywords,
-			SimpleKeywords:    legacySimpleKeywords,
-		},
-		ConfigHashes: complexityAnalyzerRowHashes{
-			TierBoundaries: config.ConfigHashes.TierBoundaries,
-		},
-	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal complexity analyzer config: %w", err)
-	}
-	return data, nil
 }
 
 // decodeComplexitySemanticConfigRow decodes the semantic row. A missing or empty
@@ -1768,43 +1788,6 @@ func decodeComplexitySemanticConfigRow(data []byte) (*complexitySemanticConfigRe
 		return nil, fmt.Errorf("%w: failed to unmarshal complexity semantic config: %w", ErrConfigUnreadable, err)
 	}
 	return &record, nil
-}
-
-// encodeComplexitySemanticConfigRow writes the semantic row.
-func encodeComplexitySemanticConfigRow(config ComplexityAnalyzerConfig) ([]byte, error) {
-	decision, minConfidence := config.Decision, 0.0
-	if decision != nil {
-		stripped := *decision
-		minConfidence, stripped.MinConfidence = stripped.MinConfidence, 0
-		decision = &stripped
-	}
-	record := complexitySemanticConfigRecord{
-		Keywords:              config.Keywords,
-		Classifier:            config.Classifier,
-		Semantic:              config.Semantic,
-		Decision:              decision,
-		DecisionMinConfidence: minConfidence,
-		LLM:                   config.LLM,
-		Session:               config.Session,
-		Suggestions:           config.Suggestions,
-		ConfigHashes: complexitySemanticRowHashes{
-			SimpleKeywords:      config.ConfigHashes.SimpleKeywords,
-			MediumKeywords:      config.ConfigHashes.MediumKeywords,
-			ComplexKeywords:     config.ConfigHashes.ComplexKeywords,
-			SemanticSettings:    config.ConfigHashes.SemanticSettings,
-			ClassifierSettings:  config.ConfigHashes.ClassifierSettings,
-			DecisionSettings:    config.ConfigHashes.DecisionSettings,
-			LLMSettings:         config.ConfigHashes.LLMSettings,
-			SessionSettings:     config.ConfigHashes.SessionSettings,
-			SuggestionsSettings: config.ConfigHashes.SuggestionsSettings,
-		},
-		EmbeddingFingerprint: config.EmbeddingFingerprint,
-	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal complexity semantic config: %w", err)
-	}
-	return data, nil
 }
 
 // applyComplexitySemanticConfigRow layers the semantic row onto a config decoded

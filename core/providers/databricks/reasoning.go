@@ -162,6 +162,7 @@ func chatResponseHandler(responseBody []byte, response *schemas.BifrostChatRespo
 	if bErr != nil {
 		return nil, nil, bErr
 	}
+	liftThoughtSignatures(response)
 	if sendBackRawResponse {
 		rawResponse = compactJSON(responseBody)
 	}

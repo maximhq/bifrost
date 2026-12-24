@@ -202,7 +202,11 @@ export function WebhookSheet({ open, endpoint, onClose, onSecret }: WebhookSheet
 				onClose();
 			} else {
 				const response = await createWebhookEndpoint(request).unwrap();
-				toast.success(t("webhooks.sheet.created"));
+				if (response.loaded === false) {
+					toast.warning(t("webhooks.sheet.createdNotLoaded"));
+				} else {
+					toast.success(t("webhooks.sheet.created"));
+				}
 				onClose();
 				onSecret({ endpointName: response.endpoint.name, secret: response.secret });
 			}

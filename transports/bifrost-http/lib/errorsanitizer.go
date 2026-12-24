@@ -5,9 +5,47 @@ import (
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
 
 const ClientSafeInternalErrorMessage = "internal server error"
+
+// StampRootSpanError records the failure identity on the root span. A request
+// rejected before dispatch has no llm.call span to carry it.
+func StampRootSpanError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
+	if bifrostErr == nil {
+		return
+	}
+	tracer, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+	if !ok || tracer == nil {
+		return
+	}
+	traceID, _ := ctx.UserValue(schemas.BifrostContextKeyTraceID).(string)
+	if traceID == "" {
+		return
+	}
+	// A nil span ID resolves to the root span.
+	span := tracer.SpanFromHandle(tracer.GetSpanHandleByID(traceID, nil))
+	if span == nil {
+		return
+	}
+	span.SetAttributes(schemas.RootSpanErrorAttributes(bifrostErr,
+		schemas.ClassifyErrorType(bifrostErr, bifrostErr.ExtraFields.RequestType)))
+
+	// A request that reached a provider already propagated its resolved identity up.
+	ef := bifrostErr.ExtraFields
+	if _, exists := span.GetAttribute(schemas.AttrRequestModel); !exists && ef.OriginalModelRequested != "" {
+		span.SetAttribute(schemas.AttrRequestModel, ef.OriginalModelRequested)
+	}
+	if _, exists := span.GetAttribute(schemas.AttrProviderName); !exists && ef.Provider != "" {
+		span.SetAttribute(schemas.AttrProviderName, schemas.OTelProviderName(ef.Provider))
+		span.SetAttribute(schemas.AttrBifrostProviderName, string(ef.Provider))
+	}
+	// Lets metric connectors tag the operation instead of falling back to the route.
+	if _, exists := span.GetAttribute(schemas.AttrLegacyRequestType); !exists && ef.RequestType != "" {
+		span.SetAttribute(schemas.AttrLegacyRequestType, string(ef.RequestType))
+	}
+}
 
 // SanitizeBifrostErrorForClient returns a copy safe to serialize to API clients.
 // Internal errors can contain stack traces or database details; keep those in logs only.

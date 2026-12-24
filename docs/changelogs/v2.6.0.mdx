@@ -17,6 +17,10 @@ description: "v2.6.0 changelog - 2026-11-19"
 </Tabs>
 
 <Update label="Bifrost(HTTP)" description="2.6.0">
+## Upgrade notes
+
+**Bedrock with VPC private DNS** - Before upgrading from v2.5.x, set `network_config.allow_private_network` to `true` on the Bedrock provider if you reach it through an AWS VPC interface endpoint (PrivateLink) with private DNS. The Bedrock HTTP client now blocks private IPs by default, including when the default regional Bedrock hostname resolves to a private IP. Without the setting, inference requests can return HTTP 502 with `connection to private IP ... is not allowed` while `/health` continues to pass.
+
 ## 🔒 Security
 
 - **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.

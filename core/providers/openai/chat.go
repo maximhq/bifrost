@@ -224,7 +224,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.stripReasoningDetailsExceptToolCalls()
 		openaiReq.downgradeJSONSchemaToJSONObject()
 		return openaiReq
-	case schemas.Groq, schemas.Cerebras:
+	case schemas.Groq, schemas.Cerebras, schemas.VLLM:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.renameAssistantReasoningToAlias()
 		return openaiReq
@@ -252,6 +252,14 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	case schemas.Baseten:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.applyBasetenCompatibility()
+		return openaiReq
+	case schemas.Alchemy:
+		promptCacheKey := openaiReq.ChatParameters.PromptCacheKey
+		openaiReq.filterOpenAISpecificParameters(caps)
+		if !caps.FieldUnsupported(schemas.FieldPromptCacheKey, false) {
+			openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
+		}
+		openaiReq.applyAlchemyCompatibility()
 		return openaiReq
 	case schemas.OpencodeGo, schemas.OpencodeZen:
 		openaiReq.filterOpenAISpecificParameters(caps)
@@ -318,8 +326,11 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		if isCustomProvider, ok := ctx.Value(schemas.BifrostContextKeyIsCustomProvider).(bool); ok && isCustomProvider {
 			// A custom provider reports its own name, so a DeepSeek-based one lands here
 			// and still needs the json_schema downgrade DeepSeek's endpoint requires.
-			if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.DeepSeek {
+			switch schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) {
+			case schemas.DeepSeek:
 				openaiReq.downgradeJSONSchemaToJSONObject()
+			case schemas.VLLM:
+				openaiReq.renameAssistantReasoningToAlias()
 			}
 			return openaiReq
 		}
@@ -543,6 +554,46 @@ func (req *OpenAIChatRequest) applyBasetenCompatibility() {
 			req.Messages[i].Role = schemas.ChatMessageRoleSystem
 		}
 	}
+}
+
+// applyAlchemyCompatibility fits the request to Alchemy's /v1/chat/completions schema,
+// which returns 400 on unsupported parameters rather than ignoring them. Alchemy accepts
+// either max_completion_tokens or max_tokens, never both, so any duplicate max_tokens
+// is dropped when max_completion_tokens is present. OpenAI- and Anthropic-only fields
+// outside Alchemy's schema are stripped while prompt_cache_key, developer role,
+// reasoning_effort (none..max), reasoning and chat_template_kwargs remain intact.
+func (req *OpenAIChatRequest) applyAlchemyCompatibility() {
+	if req.MaxCompletionTokens != nil {
+		req.MaxTokens = nil
+		if _, hasMaxTokens := req.ExtraParams["max_tokens"]; hasMaxTokens {
+			extra := maps.Clone(req.ExtraParams)
+			delete(extra, "max_tokens")
+			req.ExtraParams = extra
+			req.ChatParameters.ExtraParams = extra
+		}
+	}
+	p := &req.ChatParameters
+	p.ServiceTier = nil
+	p.Audio = nil
+	p.Metadata = nil
+	p.Modalities = nil
+	p.SafetyIdentifier = nil
+	p.Prediction = nil
+	p.PromptCacheRetention = nil
+	p.PromptCacheOptions = nil
+	p.Store = nil
+	p.Verbosity = nil
+	p.WebSearchOptions = nil
+	p.TopK = nil
+	p.Speed = nil
+	p.InferenceGeo = nil
+	p.MCPServers = nil
+	p.Container = nil
+	p.CacheControl = nil
+	p.TaskBudget = nil
+	p.ContextManagement = nil
+	p.IncludeServerSideToolInvocations = nil
+	req.PromptCacheIsolationKey = nil
 }
 
 // clampBasetenResponsesEffort fits an effort to the minimal..high range Baseten's

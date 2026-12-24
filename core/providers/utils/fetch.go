@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -116,12 +118,20 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 		return "", "", fmt.Errorf("fetch %q returned non-2xx status %d", redacted, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	// A server may apply a content coding even though the request names none. The
+	// caller wants the resource, so the coding is removed as the body is read, with the
+	// same size limit on the encoded body and on the decoded resource.
+	contentEncoding := resp.Header.Get("Content-Encoding")
+	body, err := decodeFetchedReader(resp.Body, contentEncoding, maxBytes)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to read body from %q: %w", redacted, sanitizeFetchError(err, redacted))
-	}
-	if int64(len(body)) > maxBytes {
-		return "", "", fmt.Errorf("resource at %q exceeds %d-byte limit", redacted, maxBytes)
+		if errors.Is(err, errFetchedBodyTooLarge) {
+			return "", "", fmt.Errorf("resource at %q exceeds %d-byte limit", redacted, maxBytes)
+		}
+		enc := strings.ToLower(strings.TrimSpace(contentEncoding))
+		if enc == "" || enc == "identity" {
+			return "", "", fmt.Errorf("failed to read body from %q: %w", redacted, sanitizeFetchError(err, redacted))
+		}
+		return "", "", fmt.Errorf("failed to decode body from %q: %w", redacted, sanitizeFetchError(err, redacted))
 	}
 
 	mediaType = resp.Header.Get("Content-Type")
@@ -130,6 +140,178 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	}
 
 	return mediaType, base64.StdEncoding.EncodeToString(body), nil
+}
+
+// errFetchedBodyTooLarge reports a resource whose decoded form exceeds the fetch limit.
+var errFetchedBodyTooLarge = errors.New("decoded resource exceeds the fetch limit")
+
+// maxFetchedContentCodings is the most codings a fetched body may stack. Each layer may
+// decode up to the fetch limit, so the work a body can cause grows with the number of layers.
+const maxFetchedContentCodings = 4
+
+// limitReader passes through at most limit bytes. The first byte past the limit fails the
+// read with errFetchedBodyTooLarge. It holds the encoded body to the same limit as a plain one
+// while decoders stream over it, and holds every decoding layer to that limit as well.
+type limitReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (w *limitReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.remaining <= 0 {
+		// The limit is reached: one more byte means the body is over it.
+		var probe [1]byte
+		n, err := w.r.Read(probe[:])
+		if n > 0 {
+			w.exceeded = true
+			return 0, errFetchedBodyTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(p)) > w.remaining {
+		p = p[:w.remaining]
+	}
+	n, err := w.r.Read(p)
+	w.remaining -= int64(n)
+	return n, err
+}
+
+// decodeFetchedReader reads the body from r, removes the content codings named by
+// contentEncoding (last applied first) and returns the resource itself. The decoders are
+// stacked over r, so the body is decoded as it is read rather than buffered encoded first.
+//
+// The limit applies to every layer, as errFetchedBodyTooLarge: the encoded body read from r
+// may not exceed maxBytes, and neither may the output of any decoder, so a layer that expands
+// into another one cannot make the work exceed the limit. At most maxFetchedContentCodings
+// codings may be stacked. It accepts the codings
+// CheckAndDecodeBody does (gzip, deflate, br, zstd); an unsupported coding is an error
+// rather than a body returned still encoded.
+func decodeFetchedReader(r io.Reader, contentEncoding string, maxBytes int64) ([]byte, error) {
+	wire := &limitReader{r: r, remaining: maxBytes}
+	readBounded := func(src io.Reader) ([]byte, error) {
+		decoded, err := io.ReadAll(io.LimitReader(src, maxBytes+1))
+		if wire.exceeded {
+			return nil, errFetchedBodyTooLarge
+		}
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(decoded)) > maxBytes {
+			return nil, errFetchedBodyTooLarge
+		}
+		return decoded, nil
+	}
+
+	contentEncoding = strings.ToLower(strings.TrimSpace(contentEncoding))
+	if contentEncoding == "" || contentEncoding == "identity" {
+		return readBounded(wire)
+	}
+
+	// Every coding is checked before any byte is read: an unsupported coding is refused
+	// whether or not the body is empty.
+	encodings := strings.Split(contentEncoding, ",")
+	if len(encodings) > maxFetchedContentCodings {
+		return nil, fmt.Errorf("too many content codings: %d, at most %d", len(encodings), maxFetchedContentCodings)
+	}
+	for i := range encodings {
+		encodings[i] = strings.TrimSpace(encodings[i])
+		switch encodings[i] {
+		case "", "identity", "gzip", "x-gzip", "deflate", "br", "zstd":
+		default:
+			return nil, fmt.Errorf("unsupported Content-Encoding %q", encodings[i])
+		}
+	}
+
+	// An empty body under a known coding is the empty resource. The gzip and deflate
+	// readers fail on zero bytes, so the first byte is peeked before any decoder is built.
+	buffered := bufio.NewReader(wire)
+	if _, err := buffered.Peek(1); err != nil {
+		if wire.exceeded {
+			return nil, errFetchedBodyTooLarge
+		}
+		if errors.Is(err, io.EOF) {
+			return []byte{}, nil
+		}
+		return nil, err
+	}
+
+	var top io.Reader = buffered
+	for i := len(encodings) - 1; i >= 0; i-- {
+		encoding := encodings[i]
+		switch encoding {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip":
+			gz, err := AcquireGzipReader(top)
+			if err != nil {
+				ReleaseGzipReader(gz)
+				return nil, decodeError(wire, buffered, encoding, err)
+			}
+			defer ReleaseGzipReader(gz)
+			top = &limitReader{r: gz, remaining: maxBytes}
+		case "deflate":
+			fr, err := AcquireFlateReader(top)
+			if err != nil {
+				ReleaseFlateReader(fr)
+				return nil, decodeError(wire, buffered, encoding, err)
+			}
+			defer ReleaseFlateReader(fr)
+			top = &limitReader{r: fr, remaining: maxBytes}
+		case "br":
+			br := AcquireBrotliReader(top)
+			defer ReleaseBrotliReader(br)
+			top = &limitReader{r: br, remaining: maxBytes}
+		case "zstd":
+			dec, err := AcquireZstdDecoder(top)
+			if err != nil {
+				ReleaseZstdDecoder(dec)
+				return nil, decodeError(wire, buffered, encoding, err)
+			}
+			defer ReleaseZstdDecoder(dec)
+			top = &limitReader{r: dec, remaining: maxBytes}
+		}
+	}
+
+	body, err := readBounded(top)
+	if err != nil {
+		if errors.Is(err, errFetchedBodyTooLarge) {
+			return nil, err
+		}
+		return nil, decodeError(wire, buffered, contentEncoding, err)
+	}
+	// A decoder may stop before the end of the body (deflate ends at its final block).
+	// The rest is still read, so an encoded body over the limit is refused as before.
+	if _, err := io.Copy(io.Discard, buffered); err != nil {
+		if wire.exceeded {
+			return nil, errFetchedBodyTooLarge
+		}
+		return nil, fmt.Errorf("decode %s: %w", contentEncoding, err)
+	}
+	return body, nil
+}
+
+// decodeError reports a decode failure, unless the encoded body is over the limit. The
+// rest of the body is read first (at most the limit), so an oversized body is refused as
+// too large whichever error the decoder hit first, as it was when the whole body was
+// read before decoding.
+func decodeError(wire *limitReader, rest io.Reader, encoding string, err error) error {
+	if !wire.exceeded {
+		_, _ = io.Copy(io.Discard, rest)
+	}
+	if wire.exceeded {
+		return errFetchedBodyTooLarge
+	}
+	return fmt.Errorf("decode %s: %w", encoding, err)
+}
+
+// decodeFetchedBody removes the content codings named by contentEncoding from an
+// already-read body; see decodeFetchedReader.
+func decodeFetchedBody(body []byte, contentEncoding string, maxBytes int64) ([]byte, error) {
+	return decodeFetchedReader(bytes.NewReader(body), contentEncoding, maxBytes)
 }
 
 // maxFetchBytes caps a fetched resource at 25 MiB.

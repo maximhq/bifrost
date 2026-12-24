@@ -18,10 +18,16 @@ package anthropic
 //	go test ./core/providers/anthropic/ -bench Anthropic -benchmem
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
 
 const benchAnthropicModel = "claude-sonnet-4-5-20250929"
@@ -294,5 +300,162 @@ func BenchmarkToAnthropicChatResponse(b *testing.B) {
 		if out := ToAnthropicChatResponse(bifrostResp); out == nil {
 			b.Fatal("nil Anthropic response")
 		}
+	}
+}
+
+func newBenchAnthropicSSEServer(b *testing.B) *httptest.Server {
+	b.Helper()
+	payload := []byte(anthropicMessageStart + anthropicTextDelta + anthropicMessageStop)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write(payload)
+		flusher.Flush()
+	}))
+	b.Cleanup(srv.Close)
+	return srv
+}
+
+func newBenchAnthropicStreamingClient() *fasthttp.Client {
+	base := &fasthttp.Client{
+		ReadTimeout:         30 * time.Second,
+		WriteTimeout:        30 * time.Second,
+		MaxConnsPerHost:     64,
+		MaxIdleConnDuration: 30 * time.Second,
+		MaxConnWaitTimeout:  30 * time.Second,
+		MaxConnDuration:     300 * time.Second,
+		ConnPoolStrategy:    fasthttp.FIFO,
+	}
+	base = providerUtils.ConfigureDialer(base, true)
+	return providerUtils.BuildStreamingClient(base)
+}
+
+// BenchmarkHandleAnthropicChatCompletionStreaming measures sequential chat SSE
+// streams over a shared streaming client (including pooled connection reuse).
+func BenchmarkHandleAnthropicChatCompletionStreaming(b *testing.B) {
+	srv := newBenchAnthropicSSEServer(b)
+	client := newBenchAnthropicStreamingClient()
+	body := []byte(`{"model":"claude-sonnet-4-5-20250929","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleAnthropicChatCompletionStreaming(
+			ctx, client, srv.URL, body, headers, nil, 30, nil,
+			false, false, schemas.Anthropic, truncationPassthroughPostHook,
+			nil, nil, truncationTestLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
+		}
+	}
+}
+
+// BenchmarkHandleAnthropicResponsesStream measures sequential Responses SSE
+// streams over a shared streaming client (including pooled connection reuse).
+func BenchmarkHandleAnthropicResponsesStream(b *testing.B) {
+	srv := newBenchAnthropicSSEServer(b)
+	client := newBenchAnthropicStreamingClient()
+	body := []byte(`{"model":"claude-sonnet-4-5-20250929","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleAnthropicResponsesStream(
+			ctx, client, srv.URL, body, headers, nil, 30, nil,
+			false, false, schemas.Anthropic, truncationPassthroughPostHook,
+			nil, nil, truncationTestLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
+		}
+	}
+}
+
+// BenchmarkHandleAnthropicResponsesStreamRawCapture is BenchmarkHandleAnthropicResponsesStream with
+// raw responses captured, off the Anthropic routes: the stream's message_delta frame makes no chunk
+// and is held for the closing one.
+func BenchmarkHandleAnthropicResponsesStreamRawCapture(b *testing.B) {
+	srv := newBenchAnthropicSSEServer(b)
+	client := newBenchAnthropicStreamingClient()
+	body := []byte(`{"model":"claude-sonnet-4-5-20250929","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleAnthropicResponsesStream(
+			ctx, client, srv.URL, body, headers, nil, 30, nil,
+			false, true, schemas.Anthropic, truncationPassthroughPostHook,
+			nil, nil, truncationTestLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
+		}
+	}
+}
+
+// BenchmarkStructuredOutputRequestBody measures building a structured-output request body on the
+// synthetic-tool path (Vertex default), the Vertex native opt-in, and Anthropic direct.
+func BenchmarkStructuredOutputRequestBody(b *testing.B) {
+	rf := makeSOResponseFormat("my_schema")
+	chat := &schemas.BifrostChatRequest{
+		Model:  "claude-sonnet-5-5",
+		Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Hello")}}},
+		Params: &schemas.ChatParameters{ResponseFormat: &rf},
+	}
+	responses := &schemas.BifrostResponsesRequest{
+		Model:  "claude-sonnet-5-5",
+		Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("Hello")}}},
+		Params: &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+	}
+	for _, bc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		native   bool
+	}{
+		{"vertex tool", schemas.Vertex, false},
+		{"vertex native", schemas.Vertex, true},
+		{"anthropic", schemas.Anthropic, false},
+	} {
+		cfg := AnthropicRequestBuildConfig{Provider: bc.provider, Model: "claude-sonnet-5-5", NativeStructuredOutput: bc.native}
+		b.Run("chat/"+bc.name, func(b *testing.B) {
+			req := *chat
+			req.Provider = bc.provider
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, bifrostErr := BuildAnthropicChatRequestBody(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &req, cfg); bifrostErr != nil {
+					b.Fatal(bifrostErr.GetErrorString())
+				}
+			}
+		})
+		b.Run("responses/"+bc.name, func(b *testing.B) {
+			req := *responses
+			req.Provider = bc.provider
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, bifrostErr := BuildAnthropicResponsesRequestBody(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &req, cfg); bifrostErr != nil {
+					b.Fatal(bifrostErr.GetErrorString())
+				}
+			}
+		})
 	}
 }

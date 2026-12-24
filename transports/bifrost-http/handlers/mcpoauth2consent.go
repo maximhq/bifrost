@@ -75,15 +75,18 @@ type OAuth2ConsentHandler struct {
 	clientMetadata   *oauth2ClientMetadataResolver // resolves CIMD client_ids
 }
 
-// NewOAuth2ConsentHandler creates a new consent handler. identityResolver may
-// be nil — the handler degrades gracefully to vk + session modes only.
-func NewOAuth2ConsentHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) *OAuth2ConsentHandler {
+// NewOAuth2ConsentHandler creates a new consent handler. store is required. tempTokens may be nil.
+// identityResolver may be nil; the handler then degrades gracefully to vk + session modes only.
+func NewOAuth2ConsentHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) (*OAuth2ConsentHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 consent", "store")
+	}
 	return &OAuth2ConsentHandler{
 		store:            store,
 		tempTokens:       tempTokens,
 		identityResolver: identityResolver,
 		clientMetadata:   defaultClientMetadataResolver,
-	}
+	}, nil
 }
 
 // RegisterRoutes wires the two consent routes with the provided middlewares.
@@ -393,9 +396,7 @@ func (h *OAuth2ConsentHandler) consentIdentityPresent(ctx *fasthttp.RequestCtx) 
 // consenter (see consentIdentityPresent), so the consent page never shows an
 // anonymous visitor a path that flowSubmit would refuse.
 func (h *OAuth2ConsentHandler) availableModes(ctx *fasthttp.RequestCtx) []consentFlowMode {
-	h.store.Mu.RLock()
-	enforceAuth := h.store.ClientConfig.EnforceAuthOnInference
-	h.store.Mu.RUnlock()
+	enforceAuth := h.store.ClientSettings().EnforceAuthOnInference
 	// oauth2ServerCfg is nil-safe: OAuth2ServerConfig is an unset pointer until the
 	// AS is configured, and a raw deref here panics the request worker. It takes its
 	// own read lock, so it's called outside the lock above.

@@ -21,9 +21,12 @@ type UserLimitsHandler struct {
 	reader warp.UserGovernanceReader
 }
 
-// NewUserLimitsHandler returns the handler for reader.
-func NewUserLimitsHandler(reader warp.UserGovernanceReader) *UserLimitsHandler {
-	return &UserLimitsHandler{reader: reader}
+// NewUserLimitsHandler returns the handler for reader, which is required.
+func NewUserLimitsHandler(reader warp.UserGovernanceReader) (*UserLimitsHandler, error) {
+	if reader == nil {
+		return nil, MissingDependency("user limits", "reader")
+	}
+	return &UserLimitsHandler{reader: reader}, nil
 }
 
 // RegisterRoutes registers the user limits routes. The path parameter is named

@@ -6,16 +6,23 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/stretchr/testify/assert"
 )
 
-func policyTestPlugin(disableContentLogging, retainContent *bool, objectStorageEnabled bool) *LoggerPlugin {
+// policyTestPlugin returns a logging plugin over client settings with disableContentLogging and
+// retainContent; a nil one is left unset.
+func policyTestPlugin(t testing.TB, disableContentLogging, retainContent *bool, objectStorageEnabled bool) *LoggerPlugin {
+	t.Helper()
 	return &LoggerPlugin{
-		disableContentLogging:        disableContentLogging,
-		retainContentInObjectStorage: retainContent,
-		objectStorageEnabled:         objectStorageEnabled,
-		logger:                       testLogger{},
+		live: livestoretest.WithClientSettings(t, configstore.ClientConfig{
+			DisableContentLogging:        disableContentLogging != nil && *disableContentLogging,
+			RetainContentInObjectStorage: retainContent != nil && *retainContent,
+		}),
+		objectStorageEnabled: objectStorageEnabled,
+		logger:               testLogger{},
 	}
 }
 
@@ -33,7 +40,7 @@ func policyCtx(overridesAllowed bool, values map[schemas.BifrostContextKey]bool)
 func boolPtr(b bool) *bool { return &b }
 
 func TestResolveContentPolicyDefaults(t *testing.T) {
-	p := policyTestPlugin(nil, nil, true)
+	p := policyTestPlugin(t, nil, nil, true)
 
 	policy := p.resolveContentPolicy(policyCtx(false, nil))
 	assert.True(t, policy.storeContent)
@@ -47,7 +54,7 @@ func TestResolveContentPolicyDefaults(t *testing.T) {
 }
 
 func TestResolveContentPolicyStaticDisable(t *testing.T) {
-	p := policyTestPlugin(boolPtr(true), nil, true)
+	p := policyTestPlugin(t, boolPtr(true), nil, true)
 
 	// Retention off: content is dropped entirely.
 	policy := p.resolveContentPolicy(policyCtx(false, nil))
@@ -68,7 +75,7 @@ func TestResolveContentPolicyStaticDisable(t *testing.T) {
 // deployment allows per-request overrides at all, still has the final word.
 func TestResolveContentPolicyVirtualKeyOverridesClientFlag(t *testing.T) {
 	t.Run("key forces content off while the client flag is on", func(t *testing.T) {
-		p := policyTestPlugin(nil, nil, true)
+		p := policyTestPlugin(t, nil, nil, true)
 		policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{
 			schemas.BifrostContextKeyGovernanceDisableContentLogging: true,
 		}))
@@ -77,7 +84,7 @@ func TestResolveContentPolicyVirtualKeyOverridesClientFlag(t *testing.T) {
 	})
 
 	t.Run("key forces content on while the client flag is off", func(t *testing.T) {
-		p := policyTestPlugin(boolPtr(true), nil, true)
+		p := policyTestPlugin(t, boolPtr(true), nil, true)
 		policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{
 			schemas.BifrostContextKeyGovernanceDisableContentLogging: false,
 		}))
@@ -88,7 +95,7 @@ func TestResolveContentPolicyVirtualKeyOverridesClientFlag(t *testing.T) {
 	t.Run("key decision does not need the per-request override gate", func(t *testing.T) {
 		// The header is caller input and is gated; the key's decision is admin configuration
 		// and applies whether or not callers may override anything.
-		p := policyTestPlugin(nil, nil, true)
+		p := policyTestPlugin(t, nil, nil, true)
 		policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{
 			schemas.BifrostContextKeyGovernanceDisableContentLogging: true,
 		}))
@@ -96,7 +103,7 @@ func TestResolveContentPolicyVirtualKeyOverridesClientFlag(t *testing.T) {
 	})
 
 	t.Run("header still wins over the key when overrides are allowed", func(t *testing.T) {
-		p := policyTestPlugin(nil, nil, true)
+		p := policyTestPlugin(t, nil, nil, true)
 		policy := p.resolveContentPolicy(policyCtx(true, map[schemas.BifrostContextKey]bool{
 			schemas.BifrostContextKeyGovernanceDisableContentLogging: true,
 			schemas.BifrostContextKeyDisableContentLogging:           false,
@@ -111,7 +118,7 @@ func TestResolveContentPolicyVirtualKeyOverridesClientFlag(t *testing.T) {
 	})
 
 	t.Run("header is ignored over the key when overrides are not allowed", func(t *testing.T) {
-		p := policyTestPlugin(nil, nil, true)
+		p := policyTestPlugin(t, nil, nil, true)
 		policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{
 			schemas.BifrostContextKeyGovernanceDisableContentLogging: true,
 			schemas.BifrostContextKeyDisableContentLogging:           false,
@@ -120,7 +127,7 @@ func TestResolveContentPolicyVirtualKeyOverridesClientFlag(t *testing.T) {
 	})
 
 	t.Run("key forcing content off with retention on stores hidden", func(t *testing.T) {
-		p := policyTestPlugin(nil, boolPtr(true), true)
+		p := policyTestPlugin(t, nil, boolPtr(true), true)
 		policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{
 			schemas.BifrostContextKeyGovernanceDisableContentLogging: true,
 		}))
@@ -181,7 +188,7 @@ func TestResolveContentPolicyFollowsLayerTiers(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := policyTestPlugin(boolPtr(tc.clientOff), nil, true)
+			p := policyTestPlugin(t, boolPtr(tc.clientOff), nil, true)
 			ctx := policyCtx(false, nil)
 			for _, s := range tc.stamps {
 				schemas.StampContentLoggingDecision(ctx, s.layer, s.disabled)
@@ -282,7 +289,7 @@ func TestContentDecisionPending(t *testing.T) {
 }
 
 func TestResolveContentPolicyHeaderDisableWithoutGateIgnored(t *testing.T) {
-	p := policyTestPlugin(nil, nil, true)
+	p := policyTestPlugin(t, nil, nil, true)
 
 	// Without the override gate the header key is ignored.
 	policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{
@@ -293,7 +300,7 @@ func TestResolveContentPolicyHeaderDisableWithoutGateIgnored(t *testing.T) {
 }
 
 func TestResolveContentPolicyRetainMakesDisabledHidden(t *testing.T) {
-	p := policyTestPlugin(nil, boolPtr(true), true)
+	p := policyTestPlugin(t, nil, boolPtr(true), true)
 
 	// Header-disabled + retention on → content stored hidden.
 	policy := p.resolveContentPolicy(policyCtx(true, map[schemas.BifrostContextKey]bool{
@@ -305,7 +312,7 @@ func TestResolveContentPolicyRetainMakesDisabledHidden(t *testing.T) {
 }
 
 func TestResolveContentPolicyRetainAppliesToStaticDisable(t *testing.T) {
-	p := policyTestPlugin(boolPtr(true), boolPtr(true), true)
+	p := policyTestPlugin(t, boolPtr(true), boolPtr(true), true)
 
 	// Static disable + retention on → every request stored hidden, no headers needed.
 	policy := p.resolveContentPolicy(policyCtx(false, nil))
@@ -326,7 +333,7 @@ func TestResolveContentPolicyRetainAppliesToAdminLayers(t *testing.T) {
 		schemas.BifrostContextKeyAccessProfileDisableContentLogging,
 	} {
 		t.Run(string(layer), func(t *testing.T) {
-			p := policyTestPlugin(new(false), new(true), true)
+			p := policyTestPlugin(t, new(false), new(true), true)
 			policy := p.resolveContentPolicy(policyCtx(false, map[schemas.BifrostContextKey]bool{layer: true}))
 			assert.True(t, policy.storeContent, "the payload is kept for object storage")
 			assert.True(t, policy.hidden, "the payload is never served back")
@@ -336,7 +343,7 @@ func TestResolveContentPolicyRetainAppliesToAdminLayers(t *testing.T) {
 }
 
 func TestResolveContentPolicyRetainWithoutObjectStorageDrops(t *testing.T) {
-	p := policyTestPlugin(nil, boolPtr(true), false)
+	p := policyTestPlugin(t, nil, boolPtr(true), false)
 
 	// Retention configured but no object storage → degrade to dropped.
 	policy := p.resolveContentPolicy(policyCtx(true, map[schemas.BifrostContextKey]bool{
@@ -347,7 +354,7 @@ func TestResolveContentPolicyRetainWithoutObjectStorageDrops(t *testing.T) {
 }
 
 func TestResolveContentPolicyRetainDoesNotAffectNormalRequests(t *testing.T) {
-	p := policyTestPlugin(nil, boolPtr(true), true)
+	p := policyTestPlugin(t, nil, boolPtr(true), true)
 
 	// Retention on but content logging not disabled → normal visible logging.
 	policy := p.resolveContentPolicy(policyCtx(true, nil))
@@ -357,7 +364,7 @@ func TestResolveContentPolicyRetainDoesNotAffectNormalRequests(t *testing.T) {
 }
 
 func TestResolveContentPolicyRetainOffKeepsCurrentBehaviour(t *testing.T) {
-	p := policyTestPlugin(nil, boolPtr(false), true)
+	p := policyTestPlugin(t, nil, boolPtr(false), true)
 
 	// Explicitly-off retention behaves exactly like nil: disabled means dropped.
 	policy := p.resolveContentPolicy(policyCtx(true, map[schemas.BifrostContextKey]bool{

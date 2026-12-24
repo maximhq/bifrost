@@ -165,14 +165,15 @@ func hoistClientToolSearchOutputTools(ctx *schemas.BifrostContext, request *sche
 	if request == nil || !declaresClientToolSearch(request) || !clientToolSearchNeedsDeclaredTools(ctx, request) {
 		return request, nil
 	}
-	return mergeClientToolSearchOutputTools(request)
+	return mergeClientToolSearchOutputTools(ctx, request, true)
 }
 
 // mergeClientToolSearchOutputTools adds the tools request's client tool_search_output
 // items loaded to its tools, deferred and declared once, merging namespace members into
 // a namespace the request already declares. It returns request itself when no item
 // loaded a tool. The gateway tool search uses it too, so it can catalog those tools.
-func mergeClientToolSearchOutputTools(request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+// withholdDeferred applies the Gemini generateContent withholding; the gateway search passes false.
+func mergeClientToolSearchOutputTools(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, withholdDeferred bool) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
 	var declared []schemas.ResponsesTool
 	if request.Params != nil {
 		declared = request.Params.Tools
@@ -190,12 +191,19 @@ func mergeClientToolSearchOutputTools(request *schemas.BifrostResponsesRequest) 
 		}
 		loaded = append(loaded, tools...)
 	}
-	if len(loaded) == 0 {
+	withhold := withholdDeferred && slices.ContainsFunc(declared, hasDeferredTool) &&
+		schemas.IsGeminiModelFamily(ctx, request.Model) && !gemini.ShouldUseGeminiInteractions(ctx, request)
+	if len(loaded) == 0 && !withhold {
 		return request, nil
 	}
 
-	merged := make([]schemas.ResponsesTool, len(declared), len(declared)+len(loaded))
-	copy(merged, declared)
+	var merged []schemas.ResponsesTool
+	if withhold {
+		merged = withoutDeferredTools(ctx, request, loaded)
+	} else {
+		merged = make([]schemas.ResponsesTool, len(declared), len(declared)+len(loaded))
+		copy(merged, declared)
+	}
 	functions := make(map[string]bool)
 	namespaces := make(map[string]int)
 	for i := range merged {
@@ -273,6 +281,111 @@ func mergeClientToolSearchOutputTools(request *schemas.BifrostResponsesRequest) 
 	params.Tools = merged
 	prepared.Params = &params
 	return &prepared, nil
+}
+
+func isDeferredTool(tool schemas.ResponsesTool) bool {
+	return tool.DeferLoading != nil && *tool.DeferLoading
+}
+
+// hasDeferredTool reports whether tool or one of its namespace members is deferred.
+func hasDeferredTool(tool schemas.ResponsesTool) bool {
+	return isDeferredTool(tool) || (tool.ResponsesToolNamespace != nil && slices.ContainsFunc(tool.ResponsesToolNamespace.Tools, isDeferredTool))
+}
+
+// withoutDeferredTools copies tools without the deferred ones that neither a client search loaded nor the
+// tool_choice names, dropping a namespace left empty. A kept tool keeps the request's current definition.
+func withoutDeferredTools(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, loaded []schemas.ResponsesTool) []schemas.ResponsesTool {
+	tools := request.Params.Tools
+	keep := make(map[string]bool, len(loaded))
+	for _, tool := range loaded {
+		if tool.Name == nil {
+			continue
+		}
+		if tool.ResponsesToolNamespace == nil {
+			keep[*tool.Name] = true
+			continue
+		}
+		for _, member := range tool.ResponsesToolNamespace.Tools {
+			if member.Name != nil {
+				keep[deferredToolKey(*tool.Name, *member.Name)] = true
+			}
+		}
+	}
+	if choice := request.Params.ToolChoice; choice != nil && choice.ResponsesToolChoiceStruct != nil {
+		limit := providerUtils.ResolveToolNameLimit(ctx, schemas.ResolveBaseProvider(ctx, request.Provider), request.Model)
+		markChosenTool(keep, tools, choice.ResponsesToolChoiceStruct.Name, limit)
+		for _, allowed := range choice.ResponsesToolChoiceStruct.Tools {
+			markChosenTool(keep, tools, allowed.Name, limit)
+		}
+	}
+	var out []schemas.ResponsesTool
+	for _, tool := range tools {
+		if tool.ResponsesToolNamespace == nil || tool.Name == nil {
+			if !isWithheldTool(tool, "", false, keep) {
+				out = append(out, tool)
+			}
+			continue
+		}
+		// A namespace is filtered member by member; a member's own defer_loading wins over the namespace's.
+		namespace := *tool.ResponsesToolNamespace
+		namespace.Tools = make([]schemas.ResponsesTool, 0, len(tool.ResponsesToolNamespace.Tools))
+		for _, member := range tool.ResponsesToolNamespace.Tools {
+			if !isWithheldTool(member, *tool.Name, schemas.IsDeferredNamespaceMember(&tool, &member), keep) {
+				namespace.Tools = append(namespace.Tools, member)
+			}
+		}
+		if len(namespace.Tools) == 0 {
+			continue
+		}
+		tool.ResponsesToolNamespace = &namespace
+		out = append(out, tool)
+	}
+	return out
+}
+
+// markChosenTool keeps the tool a tool_choice name resolves to, with realiasToolChoice's precedence: a
+// top-level tool of that name, otherwise the namespace members it names by flat alias or bare name.
+func markChosenTool(keep map[string]bool, tools []schemas.ResponsesTool, name *string, limit providerUtils.ToolNameLimit) {
+	if name == nil || *name == "" {
+		return
+	}
+	for _, tool := range tools {
+		if tool.Name == nil {
+			continue
+		}
+		if tool.ResponsesToolNamespace == nil && *tool.Name == *name {
+			keep[*name] = true
+			return
+		}
+		if *tool.Name == providerUtils.DefaultToolNamespace && tool.ResponsesToolNamespace != nil &&
+			slices.ContainsFunc(tool.ResponsesToolNamespace.Tools, func(member schemas.ResponsesTool) bool { return member.Name != nil && *member.Name == *name }) {
+			keep[*name] = true
+			return
+		}
+	}
+	for _, tool := range tools {
+		if tool.ResponsesToolNamespace == nil || tool.Name == nil {
+			continue
+		}
+		for _, member := range tool.ResponsesToolNamespace.Tools {
+			if member.Name != nil && (*member.Name == *name || providerUtils.NamespaceToolAlias(*tool.Name, *member.Name, limit) == *name) {
+				keep[deferredToolKey(*tool.Name, *member.Name)] = true
+			}
+		}
+	}
+}
+
+// deferredToolKey identifies a tool in a namespace, or a top-level one; default namespace members are plain functions.
+func deferredToolKey(namespace, name string) string {
+	if namespace == "" || namespace == providerUtils.DefaultToolNamespace {
+		return name
+	}
+	return namespace + "/" + name
+}
+
+// isWithheldTool reports whether a deferred tool, or a member of a deferred namespace, is not kept.
+func isWithheldTool(tool schemas.ResponsesTool, namespace string, inherited bool, keep map[string]bool) bool {
+	return (inherited || isDeferredTool(tool)) && tool.Name != nil && !keep[deferredToolKey(namespace, *tool.Name)]
 }
 
 // clientToolSearchNeedsDeclaredTools reports whether request's model can call a tool a client
