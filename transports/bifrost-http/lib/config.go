@@ -1456,6 +1456,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	for _, problem := range unresolvedInjectedTools(config.Providers, config.GetMCPClientNames()) {
 		logger.Warn("%s; requests to this provider are sent without it until the client exists", problem)
 	}
+	for _, line := range keysRefusingCallerBuckets(config.Providers) {
+		logger.Warn("%s", line)
+	}
 	// 7. Webhook endpoints
 	loadWebhooksConfig(ctx, config, &configData)
 	// 7a. Relays (before governance, whose virtual keys may grant them)
@@ -12500,6 +12503,52 @@ func unresolvedInjectedTools(providers map[schemas.ModelProvider]configstore.Pro
 	}
 	sort.Strings(problems)
 	return problems
+}
+
+// callerBucketLists names, per base provider, the key config field that lists the buckets
+// virtual-key requests may name, reports whether a key lists none and does not opt out, and adds
+// any note the provider's warning needs.
+var callerBucketLists = map[schemas.ModelProvider]struct {
+	field string
+	open  func(schemas.Key) bool
+	note  string
+}{
+	schemas.Bedrock: {"batch_s3_config", func(key schemas.Key) bool {
+		cfg := key.BedrockKeyConfig
+		return cfg == nil || cfg.BatchS3Config == nil || (len(cfg.BatchS3Config.Buckets) == 0 && !cfg.BatchS3Config.AllowAnyBucket)
+	}, ""},
+}
+
+// keysRefusingCallerBuckets returns one line per provider (custom providers by their base type)
+// naming its keys that list no buckets and do not set allow_any_bucket. Such a key refuses every
+// storage location a virtual-key request names, so operators who named buckets per request learn
+// at boot which keys changed and the two ways to allow them. Lines and names are sorted.
+func keysRefusingCallerBuckets(providers map[schemas.ModelProvider]configstore.ProviderConfig) []string {
+	var lines []string
+	for provider, config := range providers {
+		base := provider
+		if config.CustomProviderConfig != nil && config.CustomProviderConfig.BaseProviderType != "" {
+			base = config.CustomProviderConfig.BaseProviderType
+		}
+		list, ok := callerBucketLists[base]
+		if !ok {
+			continue
+		}
+		var names []string
+		for _, key := range config.Keys {
+			if list.open(key) {
+				names = append(names, strconv.Quote(key.Name))
+			}
+		}
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
+		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in %s: since this version, virtual-key requests that name a storage location with these keys get a 403 until the key lists the bucket in %s.buckets or sets %s.allow_any_bucket; both are set through config.json or the API%s",
+			provider, strings.Join(names, ", "), list.field, list.field, list.field, list.note))
+	}
+	sort.Strings(lines)
+	return lines
 }
 
 // ValidateCustomProviderUpdate validates that immutable fields in CustomProviderConfig are not changed during updates
