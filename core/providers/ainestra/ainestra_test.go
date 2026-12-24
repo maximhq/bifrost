@@ -171,8 +171,8 @@ func TestAinestraProviderKeyAndDefaultBaseURL(t *testing.T) {
 	if provider.GetProviderKey() != schemas.Ainestra {
 		t.Fatalf("GetProviderKey() = %q, want %q", provider.GetProviderKey(), schemas.Ainestra)
 	}
-	if cfg.NetworkConfig.BaseURL != "https://api.ainestracloud.com" {
-		t.Fatalf("default BaseURL = %q, want %q", cfg.NetworkConfig.BaseURL, "https://api.ainestracloud.com")
+	if cfg.NetworkConfig.BaseURL != "" {
+		t.Fatalf("caller NetworkConfig.BaseURL was mutated to %q; want empty", cfg.NetworkConfig.BaseURL)
 	}
 }
 

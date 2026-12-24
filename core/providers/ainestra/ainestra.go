@@ -64,13 +64,14 @@ func NewAinestraProvider(config *schemas.ProviderConfig, logger schemas.Logger) 
 	client = providerUtils.ConfigureTLS(client, config.NetworkConfig, logger)
 	streamingClient := providerUtils.BuildStreamingClient(client)
 
-	config.NetworkConfig.BaseURL = normalizeBaseURL(config.NetworkConfig.BaseURL)
+	networkConfig := config.NetworkConfig
+	networkConfig.BaseURL = normalizeBaseURL(networkConfig.BaseURL)
 
 	return &AinestraProvider{
 		logger:              logger,
 		client:              client,
 		streamingClient:     streamingClient,
-		networkConfig:       config.NetworkConfig,
+		networkConfig:       networkConfig,
 		sendBackRawRequest:  config.SendBackRawRequest,
 		sendBackRawResponse: config.SendBackRawResponse,
 	}, nil
