@@ -1941,6 +1941,28 @@ const SCENARIOS = [
       { type: "cleanup" },
     ]),
 
+  scenario("classifier-inbound-model-after-chain", "Classifier router: inbound_model after a chained conditional router",
+    "A chained conditional router rewrites the model; a classifier router with target_selection inbound_model keeps the model the request arrived with, not the rewritten one, when a tier at or below the classified one lists it.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "b" },
+      { type: "provider", ref: "md" },
+      { type: "provider", ref: "cx" },
+      { type: "provider", ref: "cls" },
+      { type: "router", ref: "rewrite", cel: h.and(`model == "${h.m("ok", "mid")}"`), priority: 10, chain: true, targets: [h.target("b", h.m("ok", "large"))] },
+      { type: "router", ref: "tiers", cel: h.and(`model == "${h.m("ok", "large")}"`), priority: 20, classifier: { type: "llm" }, targetSelection: ["inbound_model"],
+        targets: [
+          h.tierTarget("MEDIUM", "md", h.m("ok", "mid")),
+          h.tierTarget("COMPLEX", "cx", h.m("ok", "large")),
+        ] },
+      { type: "distribution", n: 10, model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expectAll: ["md"], expectModel: h.m("ok", "mid"), label: "10 COMPLEX requests rewritten to the COMPLEX model stay on the model they arrived with" },
+      { type: "trail", has: ["[chain, continuing]", "tier=MEDIUM,", "inbound_model=applied (classified COMPLEX)"], label: "the trail shows the chain, the tier it served from and the tier the classifier gave" },
+      { type: "routing", ref: "tiers", set: { target_selection: [] }, label: "clear the preferences" },
+      { type: "send", model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expect: { provider: "cx", model: h.m("ok", "large") }, label: "without the preference the rewritten request goes to the COMPLEX model" },
+      { type: "trail", has: ["[chain, continuing]", "tier=COMPLEX"], hasNot: ["inbound_model"], label: "the trail names no preference" },
+      { type: "cleanup" },
+    ]),
+
   scenario("router-validation", "Router validation: modes, tiers and phrases",
     "A classifier router needs phrases for each tier and a tier on each target; a conditional router's targets take no tier. A router's mode is classifier or conditional, a name is held once per scope, and a conditional router has no classifier to reset.",
     (h) => [
