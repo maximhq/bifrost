@@ -51,7 +51,8 @@ const (
 // record created again under the same ID never reuses, as a provider's name or a key's or a
 // client's ID can be. A refresh that reads a record under the same ID with another row ID reads
 // again the records its References links find, since a record naming it by ID alone may already
-// name the new row. rowID returns "" for a record with no row, such as one config.json declares.
+// name the new row; so does one that reads a record memory does not hold, whose earlier row memory
+// may have missed. rowID returns "" for a record with no row, such as one config.json declares.
 func RowID[T any](rowID func(*T) string) Option[T] {
 	return optionFunc[T](func(c *Collection[T]) error {
 		if rowID == nil {
@@ -227,7 +228,8 @@ func ChildIDsOf[T any](parent Kind, parentID func(*T) string, childIDs func(ctx 
 // and with its options, as ChildOf does; a SetNull record whose row is gone is removed, and one
 // whose read fails keeps its record and the refresh returns the error, with the removal already
 // published. Unlike ChildOf, refreshing a parent reads nothing for this link, unless it finds the
-// parent's row replaced (RowID), when it reads the records naming it again, and refreshing a record
+// parent's row replaced or new to memory (RowID), when it reads the records naming it again, and
+// refreshing a record
 // does not lock the parents it names: it suits a parent many records name, whose refresh must not
 // re-read them and whose removal is rare. A refresh that read a record naming a parent removed since
 // it began publishes nothing and reads again. The records naming a parent are found by
@@ -795,6 +797,9 @@ func (c *Collection[T]) heldID(id string) (string, bool) {
 
 // idOf returns the primary key of a record held as any.
 func (c *Collection[T]) idOf(v any) string { return c.loader.ID(v.(*T)) }
+
+// declaresRowID reports whether the kind declares its records' row IDs (RowID).
+func (c *Collection[T]) declaresRowID() bool { return c.rowID != nil }
 
 // rowIDOf returns v's row ID (RowID), "" when the kind declares none.
 func (c *Collection[T]) rowIDOf(v any) string {
