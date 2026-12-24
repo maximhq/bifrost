@@ -343091,7 +343091,7 @@
       ]
     },
     {
-      "name": "390. Bedrock converse-stream keeps guardrail_intervened stop reason (bedrock guardrail stop reason) (#9572)",
+      "name": "407. Bedrock converse-stream keeps guardrail_intervened stop reason (bedrock guardrail stop reason) (#9572)",
       "description": "A Bedrock guardrail block ends a Converse turn with stopReason \"guardrail_intervened\"; \"content_filtered\" is the model's own filter. The ConverseStream finalizer folds both into the same content_filter incomplete details, and the converse-stream egress let those details win over the explicit stop reason, so /bedrock/.../converse-stream reported a guardrail block as \"content_filtered\" while non-streaming /converse reported \"guardrail_intervened\". The non-streaming case is the control (it was already correct); the streaming case is red before the fix and green after. Both send the same prompt the existing guardrailConfig cases use to trip the harness guardrail.",
       "item": [
         {
