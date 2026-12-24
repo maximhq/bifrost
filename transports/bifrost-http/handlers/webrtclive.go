@@ -128,7 +128,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		browserOffer:     create.Transport.SDP,
 		handshakeCtx:     admission.ctx,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
-			created, messages.serverEvents, bifrostErr = createLiveWebRTCSession(admission, body, upstreamOffer)
+			created, messages.serverEvents, bifrostErr = createLiveWebRTCSession(h.gateway.client, h.gateway.config, admission, body, upstreamOffer)
 			if bifrostErr != nil {
 				return "", bifrostErr
 			}
@@ -167,7 +167,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 // createLiveWebRTCSession creates the session at the provider with Bifrost's own SDP offer, since
 // Bifrost, not the browser, is the provider's WebRTC peer. The returned filter preserves the
 // browser's permissions after the controller has processed the gateway's required events.
-func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffer string) (*schemas.LiveCreateResponse, *liveWebRTCEventFilter, *schemas.BifrostError) {
+func createLiveWebRTCSession(client *bifrost.Bifrost, config *lib.Config, admission *liveAdmission, body []byte, upstreamOffer string) (*schemas.LiveCreateResponse, *liveWebRTCEventFilter, *schemas.BifrostError) {
 	upstreamBody, filter, bifrostErr := prepareLiveWebRTCEvents(body)
 	if bifrostErr != nil {
 		return nil, nil, bifrostErr
@@ -180,7 +180,10 @@ func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffe
 	if err != nil {
 		return nil, nil, newRealtimeWireBifrostError(500, "server_error", "failed to prepare the session: "+err.Error())
 	}
-	created, bifrostErr := admission.provider.CreateLiveWebRTCSession(admission.ctx, admission.key, upstreamBody)
+	// Setup only: the relay lives on admission.ctx, so the selection rides on a delivery scope
+	// used for the create request alone.
+	setupCtx := forwardSetupContext(admission.ctx, sessionMatcher(client, config, admission.provider, admission.providerKey))
+	created, bifrostErr := admission.provider.CreateLiveWebRTCSession(setupCtx, admission.key, upstreamBody)
 	if bifrostErr != nil {
 		return nil, nil, bifrostErr
 	}

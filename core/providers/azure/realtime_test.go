@@ -419,3 +419,54 @@ func TestAzureVoiceLiveAvatarPassThrough(t *testing.T) {
 		}
 	}
 }
+
+// azureForwardTestContext selects x-team-id from client candidates that also carry an unlisted
+// header, the way the gateway does for a provider whose forward_headers list names x-team-id.
+func azureForwardTestContext(t *testing.T) *schemas.BifrostContext {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	c := schemas.NewForwardCandidates(2)
+	c.Add("x-team-id", "client")
+	c.Add("x-unlisted", "u")
+	ctx.SetForwardCandidates(c)
+	matcher, err := schemas.NewForwardHeaderMatcher([]string{"x-team-id"}, schemas.Azure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = ctx.ForDelivery()
+	ctx.SelectForwardedHeaders(matcher)
+	return ctx
+}
+
+// TestAzureRealtimeWebRTCSDPCarriesForwardedHeaders pins that the Azure SDP exchange carries the
+// client header the provider's forward_headers list selected, replacing the static value once,
+// with auth intact and the unlisted header absent.
+func TestAzureRealtimeWebRTCSDPCarriesForwardedHeaders(t *testing.T) {
+	t.Parallel()
+	seen := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/sdp")
+		_, _ = w.Write([]byte("v=0\r\nanswer"))
+	}))
+	defer server.Close()
+	provider, err := NewAzureProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{
+		DefaultRequestTimeoutInSeconds: 10,
+		AllowPrivateNetwork:            true,
+		ExtraHeaders:                   schemas.NewSecretVarMap(map[string]string{"x-team-id": "static"}),
+	}}, &authTestLogger{})
+	if err != nil {
+		t.Fatalf("NewAzureProvider() error = %v", err)
+	}
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-api-key"), AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar(server.URL)}}
+	if _, bifrostErr := provider.ExchangeRealtimeWebRTCSDP(azureForwardTestContext(t), key, "gpt-realtime", "v=0\r\n", nil); bifrostErr != nil {
+		t.Fatalf("ExchangeRealtimeWebRTCSDP() error = %v", bifrostErr)
+	}
+	got := <-seen
+	if v := got.Values("X-Team-Id"); len(v) != 1 || v[0] != "client" {
+		t.Fatalf("x-team-id = %v, want the forwarded value once", v)
+	}
+	if got.Get("X-Unlisted") != "" || got.Get("api-key") != "test-api-key" {
+		t.Fatalf("SDP exchange headers %v", got)
+	}
+}

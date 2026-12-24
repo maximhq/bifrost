@@ -1803,6 +1803,57 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 	}
 }
 
+// SetForwardedHeaders applies the client headers this provider's forward_headers list selected
+// to a request a provider builds by hand (realtime SDP exchange, Live WebRTC setup, client
+// secrets), after its static headers, with the precedence resolved once: static < forwarded <
+// context extra headers. A listed name replaces the static value, and when the context extra
+// headers also hold it (any letter case) their values are written instead, since nothing else
+// applies them to these requests. Presence decides, as on SetExtraHeaders: a name held with no
+// values suppresses the forwarded value and leaves the static one. Content negotiation names
+// never reach a selection (they are in the provider-level refused set); hop-by-hop names are
+// skipped. No-op, with no allocation, when nothing is selected.
+func SetForwardedHeaders(ctx context.Context, req *fasthttp.Request) {
+	forwarded := schemas.ForwardedHeadersFromContext(ctx)
+	if forwarded == nil {
+		return
+	}
+	ctxExtraHeaders, _ := ctx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	for _, name := range forwarded.Names() {
+		if schemas.IsForwardRefusedHeader(name) { // selection refuses these too; the refused set holds every hop-by-hop name
+			continue
+		}
+		values := forwarded.Values(name)
+		if override, ok := extraHeaderValuesFold(ctxExtraHeaders, name); ok {
+			if len(override) == 0 {
+				continue
+			}
+			values = override
+		}
+		for i, v := range values {
+			if i == 0 {
+				req.Header.Set(name, v)
+			} else {
+				req.Header.Add(name, v)
+			}
+		}
+	}
+}
+
+// extraHeaderValuesFold returns the context extra header values held for name under any letter
+// case, and whether the name is present at all. A direct lookup first, then O(E) EqualFold
+// comparisons; no allocation.
+func extraHeaderValuesFold(ctxExtraHeaders map[string][]string, name string) ([]string, bool) {
+	if v, ok := ctxExtraHeaders[name]; ok {
+		return v, true
+	}
+	for k, v := range ctxExtraHeaders {
+		if strings.EqualFold(k, name) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 // skipForwardedHeader reports whether a provider-forwarded client header is left off the request:
 // refused for forwarding (hop-by-hop names included), in the provider's skip list, or also present in the context extra headers, which
 // win and are applied after it. O(S + E) for S skip entries and E context names in the rare case

@@ -159,7 +159,7 @@ func (h *RealtimeClientSecretsHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	resp, bifrostErr := sessionProvider.CreateRealtimeClientSecret(bifrostCtx, key, normalizedBody)
+	resp, bifrostErr := h.mintClientSecret(bifrostCtx, provider, providerKey, sessionProvider, key, normalizedBody)
 	if bifrostErr != nil {
 		logger.Error("[realtime-client-secrets] upstream error: provider=%s model=%s error=%s",
 			providerKey, model, bifrostErr.Error)
@@ -191,6 +191,16 @@ func (h *RealtimeClientSecretsHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 	}
 
 	writeRealtimeClientSecretResponse(ctx, resp)
+}
+
+// mintClientSecret makes the one upstream call that mints a realtime client secret. Setup only:
+// the minted credential does not carry the forwarded headers, so the provider's forward_headers
+// selection lives on a delivery scope used for this call alone and bifrostCtx never holds it.
+// O(C) for the C captured client headers.
+func (h *RealtimeClientSecretsHandler) mintClientSecret(bifrostCtx *schemas.BifrostContext, provider schemas.Provider, providerKey schemas.ModelProvider,
+	sessionProvider schemas.RealtimeSessionProvider, key schemas.Key, body []byte) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
+	secretCtx := selectSessionForwardHeaders(bifrostCtx, sessionMatcher(h.client, h.config, provider, providerKey))
+	return sessionProvider.CreateRealtimeClientSecret(secretCtx, key, body)
 }
 
 func (h *RealtimeClientSecretsHandler) evaluateMintingGovernance(
