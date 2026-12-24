@@ -142,6 +142,7 @@
 	},
 	"failedToLoadMoreEntities": "Failed to load more {{entity}}",
 	"validation": {
+		"forwardHeadersInvalid": "\"{{name}}\" cannot be forwarded. Use a header name or a prefix ending in *, and not a credential, connection or x-bf- header.",
 		"modeIsRequired": "Mode is required",
 		"valueMustBeAPositiveWholeNumber": "Must be a positive whole number",
 		"mustBeAJsonObject": "Must be a JSON object",

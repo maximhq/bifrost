@@ -372,6 +372,7 @@
 		"removeAria": "Rimuovi {{label}}"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "\"{{name}}\" non può essere inoltrata. Usa un nome di intestazione o un prefisso che termina con *, e non un'intestazione di credenziali, di connessione o x-bf-.",
 		"modeIsRequired": "La modalità è obbligatoria",
 		"valueMustBeAPositiveWholeNumber": "Deve essere un numero intero positivo",
 		"mustBeAJsonObject": "Deve essere un oggetto JSON",

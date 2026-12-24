@@ -390,6 +390,7 @@
 		"removeAria": "Удалить {{label}}"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "«{{name}}» нельзя пересылать. Укажите имя заголовка или префикс, оканчивающийся на *, но не заголовок учётных данных, соединения или x-bf-.",
 		"modeIsRequired": "Режим обязателен",
 		"valueMustBeAPositiveWholeNumber": "Должно быть целым положительным числом",
 		"mustBeAJsonObject": "Должен быть объект JSON",

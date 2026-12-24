@@ -10,7 +10,7 @@ import { DefaultNetworkConfig } from "@/lib/constants/config";
 import { getErrorMessage, setProviderFormDirtyState, useAppDispatch } from "@/lib/store";
 import { useUpdateProviderMutation } from "@/lib/store/apis/providersApi";
 import { ModelProvider, NetworkConfig, isKnownProvider } from "@/lib/types/config";
-import { networkOnlyFormSchema, type SecretVar, type NetworkOnlyFormSchema } from "@/lib/types/schemas";
+import { networkOnlyFormSchema, parseForwardHeaders, type SecretVar, type NetworkOnlyFormSchema } from "@/lib/types/schemas";
 import {
 	clearUnrestorableMaskedHeaders,
 	headerSecretVarsEqual,
@@ -109,6 +109,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				http2_ping_interval_in_seconds:
 					provider.network_config?.http2_ping_interval_in_seconds ?? DefaultNetworkConfig.http2_ping_interval_in_seconds,
 				allow_private_network: provider.network_config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
+				forward_headers: (provider.network_config?.forward_headers ?? []).join(", "),
 			},
 		},
 	});
@@ -138,6 +139,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 			toast.error(t("providers.extraHeaderValueRequired", { names: extraHeaders.missingValues.join(", ") }));
 			return;
 		}
+		const forwardHeaders = parseForwardHeaders(data.network_config?.forward_headers);
 		// extra_headers_secret_vars is response-only, so it is not sent back
 		const { extra_headers_secret_vars: _headerSecretVars, ...storedNetworkConfig }: Partial<NetworkConfig> = provider.network_config ?? {};
 		// Create updated provider configuration
@@ -162,6 +164,8 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				http2_ping_interval_in_seconds:
 					data.network_config?.http2_ping_interval_in_seconds ?? DefaultNetworkConfig.http2_ping_interval_in_seconds,
 				allow_private_network: data.network_config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
+				// An empty list is omitted, which clears the stored one.
+				forward_headers: forwardHeaders.length > 0 ? forwardHeaders : undefined,
 			},
 		});
 		updateProvider(updatedProvider)
@@ -201,6 +205,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				http2_ping_interval_in_seconds:
 					provider.network_config?.http2_ping_interval_in_seconds ?? DefaultNetworkConfig.http2_ping_interval_in_seconds,
 				allow_private_network: provider.network_config?.allow_private_network ?? DefaultNetworkConfig.allow_private_network,
+				forward_headers: (provider.network_config?.forward_headers ?? []).join(", "),
 			},
 		});
 	}, [form, provider.name, provider.network_config]);
@@ -254,6 +259,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 												{...field}
 												value={field.value === undefined || Number.isNaN(field.value) ? "" : field.value}
 												disabled={!hasUpdateProviderAccess}
+												data-testid="network-config-timeout-input"
 												onChange={(e) => {
 													const value = e.target.value;
 													if (value === "") {
@@ -524,6 +530,31 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 						/>
 						<FormField
 							control={form.control}
+							name="network_config.forward_headers"
+							render={({ field }) => (
+								<FormItem>
+									<FormLabel>{t("providers.network.forwardHeaders")}</FormLabel>
+									<FormControl>
+										<Input
+											placeholder={t("providers.network.forwardHeadersPlaceholder")}
+											{...field}
+											value={field.value ?? ""}
+											disabled={!hasUpdateProviderAccess}
+											data-testid="network-config-forward-headers-input"
+										/>
+									</FormControl>
+									<FormDescription>
+										{t("providers.network.forwardHeadersHelp")}{" "}
+										<span data-testid="network-config-forward-headers-pooling-note">
+											{t("providers.network.forwardHeadersPoolingNote")}
+										</span>
+									</FormDescription>
+									<FormMessage data-testid="network-config-forward-headers-error" />
+								</FormItem>
+							)}
+						/>
+						<FormField
+							control={form.control}
 							name="network_config.allow_private_network"
 							render={({ field }) => (
 								<FormItem className="flex flex-row items-center justify-between">
@@ -558,6 +589,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 											label={t("providers.extraHeaders")}
 											disabled={!hasUpdateProviderAccess}
 											useSecretVarInput
+											testIdPrefix="provider-extra-headers"
 										/>
 									</FormControl>
 									<FormDescription>

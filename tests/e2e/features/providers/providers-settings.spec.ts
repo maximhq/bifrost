@@ -2,6 +2,18 @@ import { expect, test } from "../../core/fixtures/base.fixture";
 import type { Page } from "@playwright/test";
 import { createHTTPClientData } from "../mcp-registry/mcp-registry.data";
 
+/** A provider GET returns every stored extra header value fully redacted (NetworkConfig.Redacted). */
+const REDACTED_HEADER_VALUE = "<REDACTED>";
+
+/** Returns the value of an extra header as the API carries it: a plain string or a { value } secret. */
+function secretValue(header: unknown): string | undefined {
+  if (typeof header === "string") return header;
+  if (header && typeof header === "object" && typeof (header as { value?: unknown }).value === "string") {
+    return (header as { value: string }).value;
+  }
+  return undefined;
+}
+
 // All describes below mutate config fields on the same shared singleton
 // "openai" provider row (concurrency, buffer size, timeouts, proxy/network
 // settings, governance budgets, debugging toggles). They must stay serialized
@@ -345,6 +357,158 @@ test.describe("Provider Settings", () => {
       // Restore original value to avoid leaving form dirty
       await providerSettingsPage.fillNumberInput(retriesInput, originalValue);
       await providerSettingsPage.saveNetworkConfig();
+    });
+
+    test("should refuse a credential header in forward headers inline", async ({ providerSettingsPage }) => {
+      await providerSettingsPage.selectConfigTab("network");
+      const input = providerSettingsPage.getForwardHeadersInput();
+      await input.fill("x-team-id, authorization");
+      await expect(providerSettingsPage.getForwardHeadersError()).toContainText("authorization");
+      await input.fill("x-team-id");
+      await expect(providerSettingsPage.getForwardHeadersError()).toHaveCount(0);
+      await input.fill("");
+    });
+
+    test.describe("Forward headers saved to a provider", () => {
+      // The providers these cases edit, snapshotted before each case and put back after it, so a
+      // case that fails part way never leaves a list or a static header behind.
+      const touched = ["openai", "anthropic"];
+      let snapshots: { name: string; body: unknown }[] = [];
+
+      test.beforeEach(async ({ page }) => {
+        snapshots = [];
+        for (const name of touched) {
+          const response = await page.request.get(`/api/providers/${name}`);
+          expect(response.status(), await response.text()).toBe(200);
+          snapshots.push({ name, body: await response.json() });
+        }
+      });
+
+      test.afterEach(async ({ page }) => {
+        // Restore every provider even when one restore fails, so one failure does not leave the
+        // other provider edited for the next case. Cleanup logs failures and never throws.
+        for (const { name, body } of snapshots) {
+          try {
+            const response = await page.request.put(`/api/providers/${name}`, { data: body });
+            if (response.status() !== 200) {
+              throw new Error(`status ${response.status()}: ${await response.text()}`);
+            }
+          } catch (error) {
+            console.error(`[CLEANUP] failed to restore provider ${name}:`, error);
+          }
+        }
+      });
+
+      test("should save, reload and clear forward headers", async ({ providersPage, providerSettingsPage }) => {
+        await providerSettingsPage.selectConfigTab("network");
+        const input = providerSettingsPage.getForwardHeadersInput();
+        await expect(input).toHaveValue("");
+        const timeout = await providerSettingsPage.networkTimeoutInput.inputValue();
+
+        await input.fill("X-Team-Id, x-tenant-*");
+        const saved = await providerSettingsPage.saveNetworkConfigCapturingBody("openai");
+        expect(saved.network_config?.forward_headers).toEqual(["x-team-id", "x-tenant-*"]);
+        // Regression: the rest of the network config is sent back unchanged.
+        expect(String(saved.network_config?.default_request_timeout_in_seconds)).toBe(timeout);
+
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("network");
+        await expect(providerSettingsPage.getForwardHeadersInput()).toHaveValue("x-team-id, x-tenant-*");
+
+        await providerSettingsPage.getForwardHeadersInput().fill("");
+        const cleared = await providerSettingsPage.saveNetworkConfigCapturingBody("openai");
+        expect(cleared.network_config?.forward_headers).toBeUndefined();
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("network");
+        await expect(providerSettingsPage.getForwardHeadersInput()).toHaveValue("");
+      });
+
+      test("should keep the list and static secret headers on an unrelated network save", async ({
+        providersPage,
+        providerSettingsPage,
+      }) => {
+        const page = providerSettingsPage.page;
+        await providerSettingsPage.selectConfigTab("network");
+        const headerName = `x-static-secret-${Date.now()}`;
+        await providerSettingsPage.getForwardHeadersInput().fill("x-team-id");
+        // The table keeps one empty row at the end and appends another once a name is typed, so the
+        // value goes in the row of the same index as the name, not the last row.
+        const nameInputs = page.getByTestId(/^provider-extra-headers-name-\d+$/);
+        const row = (await nameInputs.count()) - 1;
+        await page.getByTestId(`provider-extra-headers-name-${row}`).fill(headerName);
+        await page.getByTestId(`provider-extra-headers-value-${row}`).fill("static-value");
+        const first = (await providerSettingsPage.saveNetworkConfigCapturingBody("openai")) as {
+          network_config?: { forward_headers?: string[]; extra_headers?: Record<string, unknown> };
+        };
+        expect(first.network_config?.forward_headers).toEqual(["x-team-id"]);
+        expect(secretValue(first.network_config?.extra_headers?.[headerName])).toBe("static-value");
+        const storedStatic = async () => {
+          const response = await page.request.get("/api/providers/openai");
+          expect(response.status(), await response.text()).toBe(200);
+          const body = (await response.json()) as { network_config?: { extra_headers?: Record<string, unknown> } };
+          return secretValue(body.network_config?.extra_headers?.[headerName]);
+        };
+        expect(await storedStatic()).toBe(REDACTED_HEADER_VALUE);
+
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("network");
+        const timeoutInput = providerSettingsPage.networkTimeoutInput;
+        const timeout = await timeoutInput.inputValue();
+        await providerSettingsPage.fillNumberInput(timeoutInput, timeout === "30" ? "60" : "30");
+        const unrelated = (await providerSettingsPage.saveNetworkConfigCapturingBody("openai")) as {
+          network_config?: { forward_headers?: string[]; extra_headers?: Record<string, unknown> };
+        };
+        expect(unrelated.network_config?.forward_headers).toEqual(["x-team-id"]);
+        // The form echoes the redacted value it loaded; the gateway keeps the stored value for it.
+        expect(secretValue(unrelated.network_config?.extra_headers?.[headerName])).toBe(REDACTED_HEADER_VALUE);
+        // Regression: the header is still stored after the unrelated save.
+        expect(await storedStatic()).toBe(REDACTED_HEADER_VALUE);
+
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("network");
+        await expect(providerSettingsPage.getForwardHeadersInput()).toHaveValue("x-team-id");
+        const names = await page.getByTestId(/^provider-extra-headers-name-\d+$/).evaluateAll((inputs) =>
+          inputs.map((input) => (input as HTMLInputElement).value),
+        );
+        expect(names).toContain(headerName);
+      });
+
+      test("should show each provider's own list when switching providers", async ({
+        providersPage,
+        providerSettingsPage,
+      }) => {
+        await providerSettingsPage.selectConfigTab("network");
+        await providerSettingsPage.getForwardHeadersInput().fill("x-team-id");
+        await providerSettingsPage.saveNetworkConfigCapturingBody("openai");
+
+        await providersPage.selectProvider("anthropic");
+        await providerSettingsPage.selectConfigTab("network");
+        await expect(providerSettingsPage.getForwardHeadersInput()).toHaveValue("");
+        await providerSettingsPage.getForwardHeadersInput().fill("x-org-*");
+        await providerSettingsPage.saveNetworkConfigCapturingBody("anthropic");
+
+        for (const [name, list] of [
+          ["openai", "x-team-id"],
+          ["anthropic", "x-org-*"],
+          ["openai", "x-team-id"],
+        ]) {
+          await providersPage.selectProvider(name);
+          await providerSettingsPage.selectConfigTab("network");
+          await expect(providerSettingsPage.getForwardHeadersInput()).toHaveValue(list);
+        }
+      });
+
+      test("should show the session pooling note next to the list", async ({ providerSettingsPage }) => {
+        await providerSettingsPage.selectConfigTab("network");
+        await expect(providerSettingsPage.getForwardHeadersInput()).toBeVisible();
+        await expect(providerSettingsPage.forwardHeadersPoolingNote).toHaveText(
+          "Setting this gives every realtime and WebSocket session of this provider its own upstream connection.",
+        );
+      });
     });
   });
 

@@ -372,6 +372,7 @@
 		"removeAria": "Quitar {{label}}"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "\"{{name}}\" no se puede reenviar. Usa un nombre de encabezado o un prefijo que termine en *, y no un encabezado de credenciales, de conexión o x-bf-.",
 		"modeIsRequired": "El modo es obligatorio",
 		"valueMustBeAPositiveWholeNumber": "Debe ser un número entero positivo",
 		"mustBeAJsonObject": "Debe ser un objeto JSON",

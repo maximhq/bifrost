@@ -372,6 +372,7 @@
 		"removeAria": "{{label}}を削除"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "「{{name}}」は転送できません。ヘッダー名または * で終わるプレフィックスを指定してください。認証情報、接続、x-bf- のヘッダーは指定できません。",
 		"modeIsRequired": "モードは必須です",
 		"valueMustBeAPositiveWholeNumber": "正の整数である必要があります",
 		"mustBeAJsonObject": "JSON オブジェクトである必要があります",

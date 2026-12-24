@@ -276,6 +276,7 @@ const buildProviderSettings = (source: ModelProvider, warnings: MigrationMessage
 			network_config.http2_ping_interval_in_seconds = net.http2_ping_interval_in_seconds;
 		if (net.beta_header_overrides !== undefined) network_config.beta_header_overrides = net.beta_header_overrides;
 		if (net.allow_private_network !== undefined) network_config.allow_private_network = net.allow_private_network;
+		if (net.forward_headers !== undefined) network_config.forward_headers = net.forward_headers;
 		const caCert = portableSecret(net.ca_cert_pem, message("providerCertificate"), warnings);
 		if (caCert) network_config.ca_cert_pem = caCert;
 	}

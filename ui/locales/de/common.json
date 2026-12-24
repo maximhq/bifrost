@@ -372,6 +372,7 @@
 		"removeAria": "{{label}} entfernen"
 	},
 	"validation": {
+		"forwardHeadersInvalid": "\"{{name}}\" kann nicht weitergeleitet werden. Verwenden Sie einen Header-Namen oder ein Präfix, das auf * endet, und keinen Anmelde-, Verbindungs- oder x-bf-Header.",
 		"modeIsRequired": "Modus ist erforderlich",
 		"valueMustBeAPositiveWholeNumber": "Muss eine positive ganze Zahl sein",
 		"mustBeAJsonObject": "Muss ein JSON-Objekt sein",
