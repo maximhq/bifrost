@@ -2,9 +2,12 @@ package governance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -1434,10 +1437,22 @@ func BenchmarkPreLLMHookProviderObjectChecks(b *testing.B) {
 			return &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Method: "POST", Path: "/v1/responses",
 				Body: []byte(`{"model":"gpt-4o","input":[{"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_file","file_id":"file-bench"}]}]}`)}}
 		},
+		// A Responses create that continues from nothing names no object: no lookup.
+		"responses_create_no_reference": func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}}
+		},
+		// One that continues from a stored response looks that response up.
+		"responses_continue_previous": func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o",
+				Params: &schemas.ResponsesParameters{PreviousResponseID: new("resp_bench")}}}
+		},
+		"responses_retrieve": func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.ResponsesRetrieveRequest, ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: "resp_bench"}}
+		},
 	}
 	// "on" is the default and runs every check; "off" is client.enforce_vk_object_ownership: false.
 	for _, mode := range []string{"off", "on"} {
-		for _, name := range []string{"chat_no_references", "file_retrieve", "passthrough_no_references", "passthrough_responses_body"} {
+		for _, name := range []string{"chat_no_references", "file_retrieve", "passthrough_no_references", "passthrough_responses_body", "responses_create_no_reference", "responses_continue_previous", "responses_retrieve"} {
 			build := cases[name]
 			b.Run(mode+"/"+name, func(b *testing.B) {
 				enforced = mode == "on"
@@ -1450,6 +1465,75 @@ func BenchmarkPreLLMHookProviderObjectChecks(b *testing.B) {
 			})
 		}
 	}
+}
+
+// BenchmarkPostLLMHookRecordsStoredResponse measures what recording a stored response adds to
+// the post-hook. A create writes one ownership row. A stream names its response on several
+// events; only the first writes, and the rest cost a context read. A response the request asked
+// not to store writes nothing.
+func BenchmarkPostLLMHookRecordsStoredResponse(b *testing.B) {
+	store, err := configstore.NewConfigStore(context.Background(), &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: b.TempDir() + "/bench.db"},
+	}, NewMockLogger())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close(context.Background())
+	plugin := newAccessTestPlugin(b, buildVKForMCPStamping(nil), nil)
+	plugin.configStore = store
+	extra := func(requestType schemas.RequestType) schemas.BifrostResponseExtraFields {
+		return schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: schemas.OpenAI}
+	}
+	create := func(requestType schemas.RequestType, params *schemas.ResponsesParameters) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: requestType, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Params: params}}
+	}
+	whole := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: new("resp_bench_whole"), ExtraFields: extra(schemas.ResponsesRequest)}}
+	event := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeInProgress, ExtraFields: extra(schemas.ResponsesStreamRequest),
+		Response: &schemas.BifrostResponsesResponse{ID: new("resp_bench_stream")},
+	}}
+	started := func(b *testing.B, req *schemas.BifrostRequest) *schemas.BifrostContext {
+		ctx := presentCtx(mcpTestVKValue)
+		if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+		return ctx
+	}
+
+	b.Run("create_writes_one_row", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			ctx := started(b, create(schemas.ResponsesRequest, nil))
+			b.StartTimer()
+			if _, _, err := plugin.PostLLMHook(ctx, whole, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("later_stream_event_writes_nothing", func(b *testing.B) {
+		ctx := started(b, create(schemas.ResponsesStreamRequest, nil))
+		if _, _, err := plugin.PostLLMHook(ctx, event, nil); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := plugin.PostLLMHook(ctx, event, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("store_false_writes_nothing", func(b *testing.B) {
+		ctx := started(b, create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)}))
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := plugin.PostLLMHook(ctx, whole, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 // newResourceNameTestPlugin is newProviderJobTestPlugin with the key also allowed on Gemini and
@@ -1844,5 +1928,570 @@ func BenchmarkPreLLMHookResourceNameLookup(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// storedResponseRequests builds, by name, every request that reaches a stored response by id on
+// OpenAI: the four lifecycle requests, a streamed retrieve, and the create and compaction requests
+// that continue from it through previous_response_id.
+func storedResponseRequests(responseID string) map[string]*schemas.BifrostRequest {
+	return map[string]*schemas.BifrostRequest{
+		"retrieve":        {RequestType: schemas.ResponsesRetrieveRequest, ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: responseID}},
+		"retrieve stream": {RequestType: schemas.ResponsesRetrieveStreamRequest, ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: responseID, Stream: new(true)}},
+		"delete":          {RequestType: schemas.ResponsesDeleteRequest, ResponsesDeleteRequest: &schemas.BifrostResponsesDeleteRequest{Provider: schemas.OpenAI, ResponseID: responseID}},
+		"cancel":          {RequestType: schemas.ResponsesCancelRequest, ResponsesCancelRequest: &schemas.BifrostResponsesCancelRequest{Provider: schemas.OpenAI, ResponseID: responseID}},
+		"input items":     {RequestType: schemas.ResponsesInputItemsRequest, ResponsesInputItemsRequest: &schemas.BifrostResponsesInputItemsRequest{Provider: schemas.OpenAI, ResponseID: responseID}},
+		"previous_response_id": {RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m",
+			Params: &schemas.ResponsesParameters{PreviousResponseID: new(responseID)}}},
+		"previous_response_id stream": {RequestType: schemas.ResponsesStreamRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m",
+			Params: &schemas.ResponsesParameters{PreviousResponseID: new(responseID)}}},
+		// Counting the input tokens of a continuation reads the stored response too.
+		"input_tokens previous_response_id": {RequestType: schemas.CountTokensRequest, CountTokensRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m",
+			Params: &schemas.ResponsesParameters{PreviousResponseID: new(responseID)}}},
+		"compaction previous_response_id": {RequestType: schemas.CompactionRequest, CompactionRequest: &schemas.BifrostCompactionRequest{Provider: schemas.OpenAI, Model: "m", PreviousResponseID: new(responseID)}},
+	}
+}
+
+// A Responses create records the virtual key it ran under against the id of the response it
+// stored, whether the answer came whole or as a stream, and whether or not the ownership setting is
+// on. A response the provider did not store (store: false) has nothing to reach later and is not
+// recorded, a read of a response nobody recorded does not claim it, and a successful delete forgets
+// the response.
+func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
+	plugin, store := newProviderJobTestPlugin(t)
+	owner := func(id string) string {
+		rows, err := store.GetProviderObjectsByIDs(context.Background(), []string{configstoreTables.ProviderObjectID(configstoreTables.ProviderObjectKindResponse, "openai", id)})
+		require.NoError(t, err)
+		if len(rows) == 0 {
+			return ""
+		}
+		assert.Equal(t, configstoreTables.ProviderObjectKindResponse, rows[0].Kind)
+		assert.Equal(t, "openai", rows[0].Provider)
+		assert.Equal(t, id, rows[0].ObjectID)
+		return rows[0].VirtualKeyID
+	}
+	create := func(requestType schemas.RequestType, params *schemas.ResponsesParameters) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: requestType, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m", Params: params}}
+	}
+	extra := func(requestType schemas.RequestType) schemas.BifrostResponseExtraFields {
+		return schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: schemas.OpenAI}
+	}
+	whole := func(id string, stored *bool) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: new(id), Store: stored, ExtraFields: extra(schemas.ResponsesRequest)}}
+	}
+	chunk := func(eventType schemas.ResponsesStreamResponseType, id string, stored *bool) *schemas.BifrostResponse {
+		streamed := &schemas.BifrostResponsesStreamResponse{Type: eventType, ExtraFields: extra(schemas.ResponsesStreamRequest)}
+		if id != "" {
+			streamed.Response = &schemas.BifrostResponsesResponse{ID: new(id), Store: stored}
+		}
+		return &schemas.BifrostResponse{ResponsesStreamResponse: streamed}
+	}
+	run := func(t *testing.T, ctx *schemas.BifrostContext, req *schemas.BifrostRequest, results ...*schemas.BifrostResponse) {
+		t.Helper()
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit)
+		for _, result := range results {
+			_, _, err = plugin.PostLLMHook(ctx, result, nil)
+			require.NoError(t, err)
+		}
+	}
+
+	t.Run("create", func(t *testing.T) {
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, nil), whole("resp_whole", new(true)))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_whole"))
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, nil), whole("resp_no_echo", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_no_echo"), "a response is stored unless store is false")
+	})
+	// Only the create in hand decides whether its response is stored: a context that carried an
+	// earlier store: false create into a later one does not leave the later response unbound.
+	t.Run("a reused context records the later stored create", func(t *testing.T) {
+		ctx := presentCtx(mcpTestVKValue)
+		run(t, ctx, create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)}), whole("resp_reused_unstored", nil))
+		require.Empty(t, owner("resp_reused_unstored"))
+		run(t, ctx, create(schemas.ResponsesRequest, nil), whole("resp_reused_stored", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_reused_stored"), "the earlier store: false create left the later response unbound")
+	})
+	t.Run("background create", func(t *testing.T) {
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Background: new(true)}), whole("resp_background", new(true)))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_background"))
+	})
+	t.Run("streamed create", func(t *testing.T) {
+		// The first event that names the response records it, before the stream has finished: a
+		// background stream can be dropped and the response read later.
+		ctx := presentCtx(mcpTestVKValue)
+		run(t, ctx, create(schemas.ResponsesStreamRequest, nil), chunk(schemas.ResponsesStreamResponseTypeCreated, "resp_stream", new(true)))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_stream"), "response.created records the response")
+		for _, result := range []*schemas.BifrostResponse{
+			chunk(schemas.ResponsesStreamResponseTypeInProgress, "resp_stream", new(true)),
+			chunk(schemas.ResponsesStreamResponseTypeOutputTextDelta, "", nil),
+			chunk(schemas.ResponsesStreamResponseTypeCompleted, "resp_stream", new(true)),
+		} {
+			_, _, err := plugin.PostLLMHook(ctx, result, nil)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_stream"))
+
+		// The row is written once for the whole stream, however many events name the response.
+		counting := &recordingObjectStore{ConfigStore: store}
+		plugin.configStore = counting
+		once := presentCtx(mcpTestVKValue)
+		run(t, once, create(schemas.ResponsesStreamRequest, nil),
+			chunk(schemas.ResponsesStreamResponseTypeCreated, "resp_stream_once", new(true)),
+			chunk(schemas.ResponsesStreamResponseTypeInProgress, "resp_stream_once", new(true)),
+			chunk(schemas.ResponsesStreamResponseTypeCompleted, "resp_stream_once", new(true)))
+		plugin.configStore = store
+		assert.Equal(t, 1, counting.upserts, "only the first event that names the response writes its row")
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_stream_once"))
+
+		// A stream whose first events name no response is recorded from the one that does.
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesStreamRequest, nil),
+			chunk(schemas.ResponsesStreamResponseTypeOutputTextDelta, "", nil),
+			chunk(schemas.ResponsesStreamResponseTypeCompleted, "resp_stream_late", new(true)))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_stream_late"), "response.completed records the response")
+	})
+	t.Run("not stored", func(t *testing.T) {
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)}), whole("resp_unstored_echo", new(false)))
+		assert.Empty(t, owner("resp_unstored_echo"), "the provider says the response was not stored")
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)}), whole("resp_unstored_request", nil))
+		assert.Empty(t, owner("resp_unstored_request"), "the request asked for the response not to be stored")
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesStreamRequest, &schemas.ResponsesParameters{Store: new(false)}),
+			chunk(schemas.ResponsesStreamResponseTypeCreated, "resp_unstored_stream", new(false)),
+			chunk(schemas.ResponsesStreamResponseTypeCompleted, "resp_unstored_stream", new(false)))
+		assert.Empty(t, owner("resp_unstored_stream"))
+	})
+	// With passthrough extra params on, extra_params are merged into the body that is sent, over
+	// the typed field. A request whose typed store is false can therefore still store its
+	// response, and that response is recorded.
+	t.Run("store turned back on in extra params", func(t *testing.T) {
+		params := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": true}}
+		run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, params), whole("resp_extra_stored", new(true)))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_extra_stored"))
+		run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, params), whole("resp_extra_stored_no_echo", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_extra_stored_no_echo"), "with no echo from the provider the response is taken as stored")
+		// A *bool is marshalled as the same true a plain bool gives.
+		pointer := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": new(true)}}
+		run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, pointer), whole("resp_extra_stored_pointer", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_extra_stored_pointer"), "a store of true given as a pointer counts")
+		// Both places say false: nothing is stored and nothing is recorded.
+		off := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": false}}
+		run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, off), whole("resp_extra_unstored", nil))
+		assert.Empty(t, owner("resp_extra_unstored"))
+	})
+	// extra_params reach the provider only when the request has them merged
+	// (BifrostContextKeyPassthroughExtraParams). Their store then wins over the typed field either
+	// way; without the merge the typed field is what is sent.
+	t.Run("extra params decide store only when they are sent", func(t *testing.T) {
+		off := &schemas.ResponsesParameters{Store: new(true), ExtraParams: map[string]any{"store": false}}
+		run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, off), whole("resp_extra_off_sent", nil))
+		assert.Empty(t, owner("resp_extra_off_sent"), "a sent store of false over a typed true stores nothing")
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, off), whole("resp_extra_off_unsent", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_extra_off_unsent"), "extra params that are not sent leave the typed true in force")
+		on := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": true}}
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, on), whole("resp_extra_on_unsent", nil))
+		assert.Empty(t, owner("resp_extra_on_unsent"), "extra params that are not sent leave the typed false in force")
+	})
+	// A json.RawMessage is marshalled as the JSON it holds, so raw true in extra_params stores the
+	// response over a typed false like a plain true does.
+	t.Run("raw JSON store true in extra_params records the response", func(t *testing.T) {
+		params := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": json.RawMessage("true")}}
+		run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, params), whole("resp_raw_store", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_store"), "raw JSON true in extra_params stores the response")
+	})
+	// A Go SDK caller can hand over the body to send as raw bytes, and that body is what the
+	// provider stores by. A typed store of false does not speak for it: a raw body that says true,
+	// or says nothing (the provider's default is to store), still stores the response.
+	// A request that sends its raw body (BifrostContextKeyUseRawRequestBody) is read by that body
+	// alone; one that does not is read by its typed fields, whatever a raw body beside them says.
+	rawCtx := func() *schemas.BifrostContext {
+		ctx := presentCtx(mcpTestVKValue)
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		return ctx
+	}
+	t.Run("store decided by a raw request body", func(t *testing.T) {
+		raw := func(body string) *schemas.BifrostRequest {
+			req := create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)})
+			req.ResponsesRequest.RawRequestBody = []byte(body)
+			return req
+		}
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":true}`), whole("resp_raw_stored", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_stored"), "the raw body stores the response")
+		run(t, rawCtx(), raw(`{"model":"m","input":"x"}`), whole("resp_raw_default", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_default"), "a raw body with no store is stored by default")
+		// The raw body agrees that nothing is stored.
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":false}`), whole("resp_raw_unstored", nil))
+		assert.Empty(t, owner("resp_raw_unstored"))
+		// A raw-only request: no typed Params, a raw body with store false, a response that does
+		// not say. The raw body is what was sent, so nothing was stored.
+		rawOnly := create(schemas.ResponsesRequest, nil)
+		rawOnly.ResponsesRequest.RawRequestBody = []byte(`{"model":"m","input":"x","store":false}`)
+		run(t, rawCtx(), rawOnly, whole("resp_raw_only_unstored", nil))
+		assert.Empty(t, owner("resp_raw_only_unstored"), "the sent raw body asked not to store")
+		// The same raw body beside a typed request that is sent instead: the typed fields decide.
+		typedSent := create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(true)})
+		typedSent.ResponsesRequest.RawRequestBody = []byte(`{"model":"m","input":"x","store":false}`)
+		run(t, presentCtx(mcpTestVKValue), typedSent, whole("resp_typed_sent_stored", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_typed_sent_stored"), "the typed request was sent and stores")
+	})
+	// Only a literal false turns storing off. A raw body that names store twice follows the last
+	// one, and an extra_params store that is sent but is not a boolean stores the response.
+	t.Run("store is on unless it is one literal false", func(t *testing.T) {
+		raw := func(body string) *schemas.BifrostRequest {
+			req := create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)})
+			req.ResponsesRequest.RawRequestBody = []byte(body)
+			return req
+		}
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":false,"store":true}`), whole("resp_raw_dup_stored", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_dup_stored"), "the last store in the raw body is true")
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":true,"store":false}`), whole("resp_raw_dup_unstored", nil))
+		assert.Empty(t, owner("resp_raw_dup_unstored"), "the last store in the raw body is false")
+		run(t, rawCtx(), raw(`{"model":"m","input":"x","store":"false"}`), whole("resp_raw_string", nil))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_raw_string"), "a string store is not false")
+
+		for name, value := range map[string]any{"string": "false", "null": nil, "number": 0} {
+			id := "resp_extra_nonbool_" + name
+			params := &schemas.ResponsesParameters{Store: new(false), ExtraParams: map[string]any{"store": value}}
+			run(t, mergedExtraParamsCtx(mcpTestVKValue), create(schemas.ResponsesRequest, params), whole(id, nil))
+			assert.Equal(t, "vk-mcp-stamp", owner(id), "a sent extra_params store of %s is not false", name)
+		}
+	})
+	// The provider's own word is enough: a response it reports as not stored is not recorded even
+	// when the request said nothing about store.
+	t.Run("not stored, by the provider's report alone", func(t *testing.T) {
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, nil), whole("resp_provider_unstored", new(false)))
+		assert.Empty(t, owner("resp_provider_unstored"))
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesStreamRequest, nil),
+			chunk(schemas.ResponsesStreamResponseTypeCreated, "resp_provider_unstored_stream", new(false)),
+			chunk(schemas.ResponsesStreamResponseTypeCompleted, "resp_provider_unstored_stream", new(false)))
+		assert.Empty(t, owner("resp_provider_unstored_stream"))
+	})
+	t.Run("no key presented", func(t *testing.T) {
+		run(t, emptyCtx(), create(schemas.ResponsesRequest, nil), whole("resp_anonymous", new(true)))
+		assert.Empty(t, owner("resp_anonymous"), "an anonymous create binds to nobody")
+	})
+	t.Run("a read claims nothing", func(t *testing.T) {
+		requests := storedResponseRequests("resp_outside")
+		read := whole("resp_outside", new(true))
+		read.ResponsesResponse.ExtraFields = extra(schemas.ResponsesRetrieveRequest)
+		run(t, presentCtx(mcpTestVKValue), requests["retrieve"], read)
+		cancelled := whole("resp_outside", new(true))
+		cancelled.ResponsesResponse.ExtraFields = extra(schemas.ResponsesCancelRequest)
+		run(t, presentCtx(mcpTestVKValue), requests["cancel"], cancelled)
+		replay := chunk(schemas.ResponsesStreamResponseTypeCreated, "resp_outside", new(true))
+		replay.ResponsesStreamResponse.ExtraFields = extra(schemas.ResponsesRetrieveStreamRequest)
+		run(t, presentCtx(mcpTestVKValue), requests["retrieve stream"], replay)
+		assert.Empty(t, owner("resp_outside"), "a response created outside the gateway is not claimed by reading it")
+	})
+	// A create sent through the raw provider route stores a response too. It answers with the
+	// provider's own body, so the id is read from that body.
+	t.Run("passthrough create", func(t *testing.T) {
+		pass := func(requestType schemas.RequestType, method, path, body string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: requestType, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Method: method, Path: path, Body: []byte(body)}}
+		}
+		answer := func(requestType schemas.RequestType, status int, body string) *schemas.BifrostResponse {
+			return &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: status, Body: []byte(body), ExtraFields: extra(requestType)}}
+		}
+		const createBody = `{"model":"gpt-4o-mini","input":"x"}`
+
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", createBody),
+			answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass","object":"response","status":"completed","store":true}`))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_pass"))
+
+		// A streamed create is recorded from the first event that names the response.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_stream\",\"object\":\"response\",\"store\":true}}\n\n"),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_stream"))
+
+		// The stream is relayed in fixed-size reads, so the first event can arrive cut short. The
+		// id comes first in the response object and is read from what has arrived.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_pass_cut\",\"object\":\"response\",\"created_at\":1,\"instructions\":\"a long instruc"))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_cut"))
+
+		// A cut event has not reached the store field yet, so the request's own store: false decides.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true,"store":false}`),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_cut_unstored\",\"object\":\"response\",\"instructions\":\"a long instruc"))
+		assert.Empty(t, owner("resp_pass_cut_unstored"), "the request asked for the response not to be stored")
+
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","store":false}`),
+			answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_unstored","object":"response","store":false}`))
+		assert.Empty(t, owner("resp_pass_unstored"), "a response the provider did not store is not recorded")
+
+		// The provider's report alone, with no store in the request body.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", createBody),
+			answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_provider_unstored","object":"response","store":false}`))
+		assert.Empty(t, owner("resp_pass_provider_unstored"))
+
+		// A read can end right after "data: ", so the event's JSON opens the next read with no
+		// prefix of its own. The id is still found there.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: "),
+			answer(schemas.PassthroughStreamRequest, 200, "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_split\",\"object\":\"response\",\"store\":true}}\n\n"))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_split"))
+
+		// A read can end between the response's id and its object field. The event's type names a
+		// response event, so the id that arrived whole is recorded from the first read alone: a
+		// client that disconnects before the next event must not leave the response unbound.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_pass_split_object\""))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_split_object"), "an id that arrived whole is recorded before its object field arrives")
+
+		// A read that ends inside the id records nothing: a cut id names no response.
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+			answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_pass_split_i"))
+		assert.Empty(t, owner("resp_pass_split_i"), "a cut id is never recorded")
+
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", createBody),
+			answer(schemas.PassthroughRequest, 400, `{"error":{"message":"bad request"},"id":"resp_pass_failed"}`))
+		assert.Empty(t, owner("resp_pass_failed"), "a refused create stored nothing")
+
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "GET", "/v1/responses/resp_pass_outside", ""),
+			answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_outside","object":"response","store":true}`))
+		assert.Empty(t, owner("resp_pass_outside"), "a read through the raw route claims nothing")
+
+		run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses/compact", createBody),
+			answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_compact","object":"response.compaction"}`))
+		assert.Empty(t, owner("resp_pass_compact"), "compaction is an operation, not a stored response")
+
+		// One raw create stores one response. Once it is recorded, later chunks of the stream are not
+		// read for a response id, so a later event naming another id records nothing.
+		t.Run("chunks after the recorded response are not read", func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			run(t, ctx, pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+				answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_first\",\"object\":\"response\",\"store\":true}}\n\n"),
+				answer(schemas.PassthroughStreamRequest, 200, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_pass_later\",\"object\":\"response\",\"store\":true}}\n\n"))
+			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_first"))
+			assert.Empty(t, owner("resp_pass_later"), "a chunk after the recorded response was read")
+			// The next request on the same context starts over: its own create is recorded.
+			run(t, ctx, pass(schemas.PassthroughStreamRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","stream":true}`),
+				answer(schemas.PassthroughStreamRequest, 200, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_pass_next\",\"object\":\"response\",\"store\":true}}\n\n"))
+			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_next"), "a reused context kept the earlier request's recorded marker")
+		})
+		// A raw body that names store twice is read by its last store, as JSON decoders read it.
+		t.Run("a raw body with store twice follows the last one", func(t *testing.T) {
+			run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","store":false,"store":true}`),
+				answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_dup_stored","object":"response"}`))
+			assert.Equal(t, "vk-mcp-stamp", owner("resp_pass_dup_stored"), "the last store is true")
+			run(t, presentCtx(mcpTestVKValue), pass(schemas.PassthroughRequest, "POST", "/v1/responses", `{"model":"gpt-4o-mini","input":"x","store":true,"store":false}`),
+				answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_dup_unstored","object":"response"}`))
+			assert.Empty(t, owner("resp_pass_dup_unstored"), "the last store is false")
+		})
+		// Only the request in hand is a create: a context reused from an earlier passthrough
+		// create does not make a later raw read claim the response it returns.
+		t.Run("a reused context does not claim a passthrough retrieve", func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			run(t, ctx, pass(schemas.PassthroughRequest, "POST", "/v1/responses", createBody),
+				answer(schemas.PassthroughRequest, 200, `{"id":"resp_pass_reuse","object":"response","store":true}`))
+			require.Equal(t, "vk-mcp-stamp", owner("resp_pass_reuse"))
+			run(t, ctx, pass(schemas.PassthroughRequest, "GET", "/v1/responses/resp_other", ""),
+				answer(schemas.PassthroughRequest, 200, `{"id":"resp_other","object":"response","store":true}`))
+			assert.Empty(t, owner("resp_other"), "the earlier create's marker made a later read claim the response")
+		})
+	})
+	// A write that fails leaves the response open to a later event of the same stream: the
+	// response is marked as recorded only once it is.
+	t.Run("a failed write is tried again on the next event", func(t *testing.T) {
+		flaky := &recordingObjectStore{ConfigStore: store, failUpserts: 2}
+		plugin.configStore = flaky
+		t.Cleanup(func() { plugin.configStore = store })
+		ctx := presentCtx(mcpTestVKValue)
+		run(t, ctx, create(schemas.ResponsesStreamRequest, nil), chunk(schemas.ResponsesStreamResponseTypeCreated, "resp_flaky", new(true)))
+		assert.Empty(t, owner("resp_flaky"), "both attempts of the first event failed")
+		assert.Equal(t, 2, flaky.upserts, "the first event wrote once and retried once")
+		_, _, err := plugin.PostLLMHook(ctx, chunk(schemas.ResponsesStreamResponseTypeCompleted, "resp_flaky", new(true)), nil)
+		require.NoError(t, err)
+		assert.Equal(t, 3, flaky.upserts, "the later event wrote once more")
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_flaky"), "the store recovered and a later event recorded the response")
+	})
+	t.Run("the first creator is kept", func(t *testing.T) {
+		seedProviderObject(t, store, configstoreTables.ProviderObjectKindResponse, "openai", "resp_taken", "vk-someone-else")
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, nil), whole("resp_taken", new(true)))
+		assert.Equal(t, "vk-someone-else", owner("resp_taken"))
+	})
+	t.Run("recorded while the setting is off", func(t *testing.T) {
+		prev := plugin.objectOwnershipEnforcedFn
+		defer func() { plugin.objectOwnershipEnforcedFn = prev }() // later subtests run with the setting as it was
+		plugin.objectOwnershipEnforcedFn = func() bool { return false }
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, nil), whole("resp_while_off", new(true)))
+		assert.Equal(t, "vk-mcp-stamp", owner("resp_while_off"))
+		run(t, presentCtx(mcpTestVKValue), create(schemas.ResponsesRequest, &schemas.ResponsesParameters{Store: new(false)}), whole("resp_unstored_while_off", nil))
+		assert.Empty(t, owner("resp_unstored_while_off"))
+	})
+
+	// A successful delete forgets the response; one the provider did not confirm keeps it.
+	deleted := func(id string, gone bool) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesDeleteResponse: &schemas.BifrostResponsesDeleteResponse{ID: id, Deleted: gone, ExtraFields: extra(schemas.ResponsesDeleteRequest)}}
+	}
+	run(t, presentCtx(mcpTestVKValue), storedResponseRequests("resp_whole")["delete"], deleted("resp_whole", false))
+	assert.Equal(t, "vk-mcp-stamp", owner("resp_whole"), "an unconfirmed delete keeps the row")
+	run(t, presentCtx(mcpTestVKValue), storedResponseRequests("resp_whole")["delete"], deleted("resp_whole", true))
+	assert.Empty(t, owner("resp_whole"), "a deleted response is forgotten")
+}
+
+// A stored response is recorded only on providers whose Responses API stores it: OpenAI, Azure
+// and custom providers built on either. On Anthropic, Gemini, Bedrock and custom providers built on
+// them the Responses API is served by converting to the provider's own API, which keeps nothing the
+// id can reach, so their creates, whole, streamed or raw, write no row.
+func TestPostLLMHookRecordsStoredResponsesOnlyWhereTheProviderStoresThem(t *testing.T) {
+	store := newProviderObjectConfigStore(t)
+	providers := []string{"openai", "azure", "my-openai", "my-azure", "anthropic", "gemini", "bedrock", "my-anthropic"}
+	configs := make([]configstoreTables.TableVirtualKeyProviderConfig, 0, len(providers))
+	for _, name := range providers {
+		configs = append(configs, buildProviderConfig(name, []string{"*"}))
+	}
+	plugin := newAccessTestPlugin(t, buildVirtualKeyWithProviders("vk-mcp-stamp", mcpTestVKValue, "stored-response-providers", configs), nil)
+	plugin.configStore = store
+	plugin.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI:    {},
+		schemas.Azure:     {},
+		schemas.Anthropic: {},
+		schemas.Gemini:    {},
+		schemas.Bedrock:   {},
+		"my-openai":       {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+		"my-azure":        {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Azure}},
+		"my-anthropic":    {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}},
+	}}
+	owner := func(provider, id string) string {
+		rows, err := store.GetProviderObjectsByIDs(context.Background(), []string{configstoreTables.ProviderObjectID(configstoreTables.ProviderObjectKindResponse, provider, id)})
+		require.NoError(t, err)
+		if len(rows) == 0 {
+			return ""
+		}
+		return rows[0].VirtualKeyID
+	}
+	run := func(t *testing.T, req *schemas.BifrostRequest, results ...*schemas.BifrostResponse) {
+		t.Helper()
+		ctx := presentCtx(mcpTestVKValue)
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit)
+		for _, result := range results {
+			_, _, err = plugin.PostLLMHook(ctx, result, nil)
+			require.NoError(t, err)
+		}
+	}
+	stores := map[string]bool{"openai": true, "azure": true, "my-openai": true, "my-azure": true}
+	for _, provider := range providers {
+		t.Run(provider, func(t *testing.T) {
+			name := schemas.ModelProvider(provider)
+			extra := func(requestType schemas.RequestType) schemas.BifrostResponseExtraFields {
+				return schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: name}
+			}
+			wholeID, streamID, rawID := "resp_whole_"+provider, "resp_stream_"+provider, "resp_raw_"+provider
+			run(t, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: name, Model: "m"}},
+				&schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: new(wholeID), ExtraFields: extra(schemas.ResponsesRequest)}})
+			run(t, &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: name, Model: "m"}},
+				&schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCreated,
+					Response: &schemas.BifrostResponsesResponse{ID: new(streamID)}, ExtraFields: extra(schemas.ResponsesStreamRequest)}})
+			run(t, &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: name, Method: "POST", Path: "/v1/responses", Body: []byte(`{"model":"m","input":"x"}`)}},
+				&schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte(`{"id":"` + rawID + `","object":"response"}`), ExtraFields: extra(schemas.PassthroughRequest)}})
+			want := ""
+			if stores[provider] {
+				want = "vk-mcp-stamp"
+			}
+			assert.Equal(t, want, owner(provider, wholeID), "whole create")
+			assert.Equal(t, want, owner(provider, streamID), "streamed create")
+			assert.Equal(t, want, owner(provider, rawID), "raw create")
+		})
+	}
+}
+
+// Requests that cannot record a stored response (chat, embeddings and the rest) leave the
+// stored-response markers off the context; Responses and raw provider requests set them.
+func TestPreLLMHookSetsStoredResponseMarkersOnlyForResponsesAndPassthrough(t *testing.T) {
+	plugin, _ := newProviderJobTestPlugin(t)
+	markers := []schemas.BifrostContextKey{governanceUnstoredResponseContextKey, governanceRecordedResponseContextKey, governancePassthroughResponseCreateContextKey}
+	cases := []struct {
+		name string
+		req  *schemas.BifrostRequest
+		set  bool
+	}{
+		{name: "chat", req: &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "m"}}},
+		{name: "embedding", req: &schemas.BifrostRequest{RequestType: schemas.EmbeddingRequest, EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Provider: schemas.OpenAI, Model: "m"}}},
+		{name: "responses", req: &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m"}}, set: true},
+		{name: "passthrough", req: &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Method: "GET", Path: "/v1/models"}}, set: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			_, _, err := plugin.PreLLMHook(ctx, tc.req)
+			require.NoError(t, err)
+			for _, key := range markers {
+				if tc.set {
+					assert.NotNil(t, ctx.Value(key), "marker %s is not set", key)
+				} else {
+					assert.Nil(t, ctx.Value(key), "marker %s was written for a %s request", key, tc.name)
+				}
+			}
+		})
+	}
+}
+
+// mergedExtraParamsCtx is presentCtx for a request whose extra_params are merged into the body
+// sent to the provider.
+func mergedExtraParamsCtx(virtualKeyValue string) *schemas.BifrostContext {
+	ctx := presentCtx(virtualKeyValue)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	return ctx
+}
+
+// A Go caller can hand extra_params a value whose pointers lead back to themselves. JSON cannot
+// build one, but the check must still return, naming nothing, rather than follow it forever.
+func TestExtraParamValueStopsOnAPointerCycle(t *testing.T) {
+	cyclic := new(any)
+	*cyclic = cyclic
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, ok := extraParamString(cyclic)
+		assert.False(t, ok, "a cyclic value names no string")
+		_, ok = extraParamBool(cyclic)
+		assert.False(t, ok, "a cyclic value names no bool")
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("extraParamValue did not return on a pointer cycle")
+	}
+	// Ordinary pointers still resolve.
+	got, ok := extraParamString(new(new("resp_x")))
+	assert.True(t, ok)
+	assert.Equal(t, "resp_x", got)
+}
+
+// A Go caller can hand extra_params raw JSON. The body is built by marshalling the map, which
+// writes a json.RawMessage as the JSON it holds, so the check reads that JSON too.
+func TestExtraParamsReadRawJSON(t *testing.T) {
+	got, ok := extraParamString(json.RawMessage(`"resp_x"`))
+	assert.True(t, ok, "a raw JSON string names a string")
+	assert.Equal(t, "resp_x", got)
+	got, ok = extraParamString(new(json.RawMessage(`"resp_x"`)))
+	assert.True(t, ok, "a pointer to raw JSON names a string")
+	assert.Equal(t, "resp_x", got)
+	_, ok = extraParamString(json.RawMessage(`42`))
+	assert.False(t, ok, "a raw JSON number names no string")
+	stored, ok := extraParamBool(json.RawMessage(`true`))
+	assert.True(t, ok, "raw JSON true names a bool")
+	assert.True(t, stored)
+	stored, ok = extraParamBool(json.RawMessage(` false `))
+	assert.True(t, ok, "raw JSON false names a bool")
+	assert.False(t, stored)
+	_, ok = extraParamBool(json.RawMessage(`"true"`))
+	assert.False(t, ok, "a raw JSON string names no bool")
+	_, ok = extraParamBool(json.RawMessage(nil))
+	assert.False(t, ok, "an empty raw message marshals as null and names nothing")
+}
+
+// BenchmarkRawBodyStoresResponse measures reading the store setting of a raw Responses body with a
+// 1 MiB input and an explicit store field. The fields are read in place: 0 B/op.
+func BenchmarkRawBodyStoresResponse(b *testing.B) {
+	body := []byte(`{"model":"gpt-4o","input":"` + strings.Repeat("a", 1<<20) + `","store":false}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if rawBodyStoresResponse(body) {
+			b.Fatal("store:false read as stored")
+		}
 	}
 }

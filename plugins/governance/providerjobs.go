@@ -2,22 +2,27 @@ package governance
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/tidwall/gjson"
 )
 
-// Provider objects (batches, videos, files, containers and the files inside them, cached contents) are created through the
-// operator's provider key, which every virtual key allowed on the provider shares, and are then
+// Provider objects (batches, videos, files, containers and the files inside them, cached contents,
+// stored responses) are created through the operator's provider key, which every virtual key
+// allowed on the provider shares, and are then
 // addressed by the provider-side id alone. This file makes them belong to the virtual key that
 // created them: the create response records the key, the read, download, delete, remix and
 // container-file paths honour it, and list pages are narrowed to what the key may see.
@@ -50,6 +55,21 @@ type providerObjectRef struct {
 // for an automatic container, so the container named in its response is recorded for the key. Its
 // value is the ids of the containers the same request named outright, which are never claimed.
 const governanceAutoContainerContextKey schemas.BifrostContextKey = "bf-governance-auto-container"
+
+// governanceUnstoredResponseContextKey marks a Responses request that asked the provider not to
+// store its response (store: false), so the response it returns is not recorded: there is nothing
+// to reach by its id afterwards.
+const governanceUnstoredResponseContextKey schemas.BifrostContextKey = "bf-governance-unstored-response"
+
+// governanceRecordedResponseContextKey holds the id of the stored response already recorded for a
+// request. A stream names its response on several events (response.created, response.in_progress,
+// the terminal event), and only the first one writes the row.
+const governanceRecordedResponseContextKey schemas.BifrostContextKey = "bf-governance-recorded-response"
+
+// governancePassthroughResponseCreateContextKey marks a raw provider request that creates a
+// Responses response (POST .../responses), so the post-hook reads the stored response's id from
+// the provider's own body. The answer alone does not say whether it was a create or a read.
+const governancePassthroughResponseCreateContextKey schemas.BifrostContextKey = "bf-governance-passthrough-response-create"
 
 // providerObjectLabel is the noun a kind goes by in client-facing messages.
 func providerObjectLabel(kind string) string {
@@ -234,6 +254,124 @@ func providerObjectReference(req *schemas.BifrostRequest) (providerObjectRef, bo
 		return listRef(cached, req.CachedContentListRequest.Provider)
 	}
 	return providerObjectRef{}, false
+}
+
+// extraParamString reads an extra_params value the way the body is built from it. The body is
+// made by marshalling the map, which writes a *string or a named string type as the same JSON
+// string a plain one gives, and a json.Marshaler such as json.RawMessage as the JSON it returns,
+// so a check that took only a plain string would miss an id a Go SDK caller passed any other way.
+func extraParamString(value any) (string, bool) {
+	rv, marshalled, ok := extraParamValue(value)
+	if !ok {
+		return "", false
+	}
+	if marshalled != nil {
+		if result := gjson.ParseBytes(marshalled); result.Type == gjson.String {
+			return result.String(), true
+		}
+		return "", false
+	}
+	if rv.Kind() != reflect.String {
+		return "", false
+	}
+	return rv.String(), true
+}
+
+// extraParamBool is extraParamString for a boolean: a *bool, a named bool type or a json.Marshaler
+// that gives true or false is marshalled as the same true or false.
+func extraParamBool(value any) (bool, bool) {
+	rv, marshalled, ok := extraParamValue(value)
+	if !ok {
+		return false, false
+	}
+	if marshalled != nil {
+		switch gjson.ParseBytes(marshalled).Type {
+		case gjson.True:
+			return true, true
+		case gjson.False:
+			return false, true
+		}
+		return false, false
+	}
+	if rv.Kind() != reflect.Bool {
+		return false, false
+	}
+	return rv.Bool(), true
+}
+
+// extraParamValue follows pointers and interfaces down to the value that is marshalled. A nil
+// anywhere on the way marshals as null, which names nothing, and so does a pointer the walk has
+// already passed: a cycle has no value at its end and cannot be marshalled. A value on the way
+// that is a json.Marshaler (json.RawMessage is one) is marshalled the way the body is built, and
+// its JSON is returned in place of a value: what it holds, not its Go kind, is what is sent. JSON
+// that does not marshal or is not valid names nothing, since no body can be built from it.
+func extraParamValue(value any) (reflect.Value, []byte, bool) {
+	rv := reflect.ValueOf(value)
+	var seen map[uintptr]struct{}
+	for rv.IsValid() {
+		if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && rv.IsNil() {
+			return reflect.Value{}, nil, false
+		}
+		if rv.Kind() != reflect.Interface && rv.CanInterface() {
+			if marshaler, ok := rv.Interface().(json.Marshaler); ok {
+				marshalled, err := providerUtils.MarshalSorted(marshaler)
+				if err != nil || !gjson.ValidBytes(marshalled) {
+					return reflect.Value{}, nil, false
+				}
+				return reflect.Value{}, marshalled, true
+			}
+		}
+		if rv.Kind() != reflect.Pointer && rv.Kind() != reflect.Interface {
+			break
+		}
+		if rv.Kind() == reflect.Pointer {
+			if seen == nil {
+				seen = make(map[uintptr]struct{})
+			}
+			if _, cycle := seen[rv.Pointer()]; cycle {
+				return reflect.Value{}, nil, false
+			}
+			seen[rv.Pointer()] = struct{}{}
+		}
+		rv = rv.Elem()
+	}
+	return rv, nil, rv.IsValid()
+}
+
+// responsesCreateStore reports the store setting of a Responses create as it is sent: nil when the
+// request is not one or left it unset, which the provider reads as true.
+//
+// extra_params are merged into the body that is sent, over the typed field, only when the request
+// has passthrough extra params on (BifrostContextKeyPassthroughExtraParams), as
+// marshalConvertedRequestBody does. Then a store in extra_params wins either way; otherwise the
+// typed field is what the provider sees; an extra_params store that is present but not a boolean
+// counts as stored. When the request sends its raw body (BifrostContextKeyUseRawRequestBody, as
+// CheckAndGetRawRequestBody reads it), that body is what the provider sees: it stores the response
+// unless its store is the literal false (see rawBodyStoresResponse), whatever the typed fields say.
+func responsesCreateStore(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *bool {
+	if req == nil || req.ResponsesRequest == nil {
+		return nil
+	}
+	// The raw body is what is sent when the request asks for it; then its store decides alone.
+	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 {
+		if useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); useRaw {
+			return new(rawBodyStoresResponse(raw))
+		}
+	}
+	if req.ResponsesRequest.Params == nil {
+		return nil
+	}
+	if merged, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); merged {
+		if value, present := req.ResponsesRequest.Params.ExtraParams["store"]; present {
+			// A store the provider will not read as false (null, a string, a number) stores the
+			// response: only a literal false turns storing off.
+			if stored, ok := extraParamBool(value); ok {
+				return &stored
+			}
+			return new(true)
+		}
+	}
+	return req.ResponsesRequest.Params.Store
 }
 
 // providerObjectReferences returns every provider object a request names. Most requests address
@@ -705,6 +843,28 @@ func inferenceFileIDs(req *schemas.BifrostRequest) []string {
 	return ids
 }
 
+// storedResponseProviders are the base providers whose Responses API keeps a created response at
+// the upstream, reachable afterwards by its id (retrieve, delete, cancel, input_items and
+// previous_response_id). Bifrost serves the Responses API on every other provider by converting to
+// that provider's own API, which keeps nothing the id can reach, so recording a creator there would
+// only write rows nobody reads.
+var storedResponseProviders = map[schemas.ModelProvider]struct{}{
+	schemas.OpenAI: {},
+	schemas.Azure:  {},
+}
+
+// providerStoresResponses reports whether provider, or the base a custom provider is built on, is
+// one of storedResponseProviders. Time O(1): no read for OpenAI or Azure, one configuration read
+// for any other name; it runs only when a create produced a response id.
+func (p *GovernancePlugin) providerStoresResponses(provider string) bool {
+	name := schemas.ModelProvider(provider)
+	if _, ok := storedResponseProviders[name]; ok {
+		return true
+	}
+	_, ok := storedResponseProviders[configuredBaseProvider(p.inMemoryStore, name)]
+	return ok
+}
+
 // equivalentProviders returns the provider names under which an object on provider may have been
 // recorded: provider itself, and every configured provider that reaches the same upstream, a
 // custom provider and the base it is built on, or two custom providers on one base, when they
@@ -1058,6 +1218,11 @@ func (p *GovernancePlugin) enforceProviderObjectOwnership(ctx *schemas.BifrostCo
 	if vkID == "" {
 		return nil
 	}
+	// Only Responses and raw provider requests can record a stored response, so only they touch
+	// the markers; every other request (chat, embeddings, ...) writes nothing to the context here.
+	if req.ResponsesRequest != nil || req.PassthroughRequest != nil {
+		resetStoredResponseMarkers(ctx, req)
+	}
 	// With client.enforce_vk_object_ownership turned off nothing is refused, but an automatic
 	// container still needs its marker so the post-hook records its creator.
 	enforced := p.objectOwnershipEnforced()
@@ -1342,7 +1507,8 @@ func (p *GovernancePlugin) filterProviderObjectList(ctx *schemas.BifrostContext,
 
 // recordProviderObjectLifecycle remembers the virtual key a create response was produced under,
 // and forgets an object a delete response confirms gone. A video create is told apart from a
-// retrieve, which answers with the same shape, by the request type. An id is recorded only as the
+// retrieve, which answers with the same shape, by the request type, and so is a stored response
+// (see createdStoredResponseID). An id is recorded only as the
 // create returned it; short forms of a full resource name are resolved by suffix at lookup time
 // (see resolveShortResourceNames). A delete forgets every form of the id it names, and a delete in
 // short form also forgets the deleting key's own full name that ends in it. A write that fails is
@@ -1360,7 +1526,18 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	}
 	var createdKind, createdID string
 	var deletedKind, deletedID string
+	storedResponseID := createdStoredResponseID(ctx, requestType, result)
+	if storedResponseID == "" {
+		storedResponseID = passthroughCreatedStoredResponseID(ctx, result)
+	}
+	if storedResponseID != "" && !p.providerStoresResponses(provider) {
+		storedResponseID = ""
+	}
 	switch {
+	case storedResponseID != "":
+		createdKind, createdID = configstoreTables.ProviderObjectKindResponse, storedResponseID
+	case result.ResponsesDeleteResponse != nil && result.ResponsesDeleteResponse.Deleted:
+		deletedKind, deletedID = configstoreTables.ProviderObjectKindResponse, result.ResponsesDeleteResponse.ID
 	case result.FileUploadResponse != nil && requestType == schemas.FileUploadRequest:
 		createdKind, createdID = configstoreTables.ProviderObjectKindFile, result.FileUploadResponse.ID
 	case result.VideoGenerationResponse != nil && (requestType == schemas.VideoGenerationRequest || requestType == schemas.VideoEditRequest || requestType == schemas.VideoRemixRequest):
@@ -1395,7 +1572,12 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 		// Recorded as the provider named it, and under no short form: a Vertex job number is one
 		// project's, so a row keyed by it would be shared by every project's job of that number.
 		// Short forms are resolved against the full names when they are asked for instead.
-		p.recordProviderObjectCreator(ctx, createdKind, provider, createdID, vkID)
+		recorded := p.recordProviderObjectCreator(ctx, createdKind, provider, createdID, vkID)
+		// A stream names its response on several events. It is marked as recorded only once the
+		// row is written, so a write that failed is tried again on the next event.
+		if recorded && createdKind == configstoreTables.ProviderObjectKindResponse {
+			ctx.SetValue(governanceRecordedResponseContextKey, createdID)
+		}
 		return
 	}
 	// The object is forgotten under every provider name that reaches the same upstream: the delete
@@ -1411,6 +1593,194 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	if suffix, short := resourceNameSuffix(deletedKind, deletedID); short && p.builtOnVertex(provider) {
 		p.forgetShortFormDelete(ctx, deletedKind, aliases, suffix, vkID)
 	}
+}
+
+// resetStoredResponseMarkers sets the stored-response markers for the request in hand. Only that
+// request decides them: a context reused from an earlier request (a store: false create, a raw
+// create, or a stream that already recorded its response) must not leave this one unrecorded or
+// make a raw read record what it returns. A response the request asked not to store is marked so
+// the post-hook does not record it, whether or not anything is refused.
+func resetStoredResponseMarkers(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+	ctx.SetValue(governanceRecordedResponseContextKey, "")
+	unstored := false
+	if store := responsesCreateStore(ctx, req); store != nil && !*store {
+		unstored = true
+	}
+	passthroughCreate := isPassthroughResponseCreate(req)
+	ctx.SetValue(governancePassthroughResponseCreateContextKey, passthroughCreate)
+	// The raw body carries store where the typed request has a field for it.
+	if passthroughCreate && !rawBodyStoresResponse(req.PassthroughRequest.Body) {
+		unstored = true
+	}
+	ctx.SetValue(governanceUnstoredResponseContextKey, unstored)
+}
+
+// rawBodyStoresResponse reports whether a raw Responses create body stores its response: it does
+// unless its top-level store is the literal false. A body that names store more than once is read
+// as JSON decoders read it, by the last one, and a store of any other value (null, a string) is
+// not false. A body that never mentions store returns before it is parsed. Time O(len(body));
+// no allocation.
+func rawBodyStoresResponse(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"store"`)) {
+		return true
+	}
+	// gjson.ParseBytes copies the body; a string view of the bytes reads the fields in place.
+	last := gjson.Result{}
+	gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body))).ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "store" {
+			last = value
+		}
+		return true
+	})
+	return last.Type != gjson.False
+}
+
+// createdStoredResponseID returns the id of the stored response a Responses create just produced,
+// or empty when the result is not one that needs recording. A create answers whole, or as a stream
+// whose response.created event (and every later event that carries the response) names it; the
+// first event that does is the one recorded, so a stream the caller drops, or a background
+// response read later, is already bound. A retrieve, a streamed retrieve and a cancel answer with
+// the same shapes and are told apart by the request type: reading a response nobody recorded does
+// not make it the reader's. A response the provider reports as not stored (store: false), or that
+// the request asked not to store, cannot be reached by id and is not recorded.
+func createdStoredResponseID(ctx *schemas.BifrostContext, requestType schemas.RequestType, result *schemas.BifrostResponse) string {
+	var resp *schemas.BifrostResponsesResponse
+	switch requestType {
+	case schemas.ResponsesRequest:
+		resp = result.ResponsesResponse
+	case schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
+		if result.ResponsesStreamResponse != nil {
+			resp = result.ResponsesStreamResponse.Response
+		}
+	}
+	if resp == nil || resp.ID == nil || *resp.ID == "" {
+		return ""
+	}
+	if resp.Store != nil && !*resp.Store {
+		return ""
+	}
+	if unstored, _ := ctx.Value(governanceUnstoredResponseContextKey).(bool); unstored {
+		return ""
+	}
+	if recorded, _ := ctx.Value(governanceRecordedResponseContextKey).(string); recorded == *resp.ID {
+		return ""
+	}
+	return *resp.ID
+}
+
+// isPassthroughResponseCreate reports whether a raw provider request creates a Responses response:
+// a POST whose path, as it will be sent, ends on the responses collection. responses/compact,
+// responses/input_tokens and responses/{id}/cancel end elsewhere and are not creates.
+func isPassthroughResponseCreate(req *schemas.BifrostRequest) bool {
+	if req == nil || req.PassthroughRequest == nil || !strings.EqualFold(req.PassthroughRequest.Method, "POST") {
+		return false
+	}
+	sent := req.PassthroughRequest.Path
+	if i := strings.IndexAny(sent, "?#"); i >= 0 {
+		sent = sent[:i]
+	}
+	// Clean returns a path that is already clean as it is, so the common case allocates nothing.
+	if !strings.HasPrefix(sent, "/") {
+		sent = "/" + sent
+	}
+	sent = path.Clean(sent)
+	return sent == "/responses" || strings.HasSuffix(sent, "/responses")
+}
+
+// passthroughCreatedStoredResponseID returns the id of the stored response a raw provider create
+// just produced, read from the provider's own body: the response object of a whole answer, or the
+// response carried by a stream event. The rules match createdStoredResponseID: a failed create, a
+// response the provider says it did not store, one the request asked not to store, and any chunk
+// after this request recorded its response all return "", the last without parsing the chunk.
+func passthroughCreatedStoredResponseID(ctx *schemas.BifrostContext, result *schemas.BifrostResponse) string {
+	resp := result.PassthroughResponse
+	if resp == nil || len(resp.Body) == 0 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	if create, _ := ctx.Value(governancePassthroughResponseCreateContextKey).(bool); !create {
+		return ""
+	}
+	if unstored, _ := ctx.Value(governanceUnstoredResponseContextKey).(bool); unstored {
+		return ""
+	}
+	// One raw create stores one response: once it is recorded, later stream chunks are not parsed.
+	if recorded, _ := ctx.Value(governanceRecordedResponseContextKey).(string); recorded != "" {
+		return ""
+	}
+	return storedResponseIDFromBody(resp.Body)
+}
+
+// storedResponseIDFromBody reads a stored response's id from a provider body. A whole answer is
+// the response object itself; a stream chunk holds server-sent events whose data lines carry it
+// under "response". Anything else, and a response with store set to false, yields "".
+func storedResponseIDFromBody(body []byte) string {
+	if !bytes.Contains(body, []byte(`"response"`)) {
+		return ""
+	}
+	fromObject := func(obj gjson.Result) string {
+		if obj.Get("object").String() != "response" {
+			return ""
+		}
+		if store := obj.Get("store"); store.Exists() && !store.Bool() {
+			return ""
+		}
+		return obj.Get("id").String()
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		// A whole answer is the response object. A stream read can also open on an event's JSON,
+		// when the read before it ended right after "data: "; that object carries the response
+		// under "response" and may itself be cut short, so it is read leniently like a data line.
+		if gjson.GetBytes(trimmed, "object").String() == "response" {
+			if !gjson.ValidBytes(trimmed) {
+				return ""
+			}
+			return fromObject(gjson.ParseBytes(trimmed))
+		}
+		id, _ := streamEventResponseID(trimmed)
+		return id
+	}
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if !ok {
+			continue
+		}
+		data = bytes.TrimSpace(data)
+		if len(data) == 0 || data[0] != '{' {
+			continue
+		}
+		if id, named := streamEventResponseID(data); named {
+			return id
+		}
+	}
+	return ""
+}
+
+// streamEventResponseID reads the response a stream event's JSON carries under "response",
+// reporting whether the event names one: named with an empty id means a response the provider
+// says it did not store.
+//
+// The stream is relayed in fixed-size reads, so an event can arrive cut short anywhere, even
+// between the response's id and its object field. The id counts once it has arrived whole (a cut
+// string does not parse as one), and the response is known to be one either by its object field
+// or, before that arrives, by a response event type. A store field that has not arrived yet is
+// covered by the request's own setting.
+func streamEventResponseID(event []byte) (string, bool) {
+	if object := gjson.GetBytes(event, "response.object"); object.Exists() {
+		if object.String() != "response" {
+			return "", false
+		}
+	} else if !strings.HasPrefix(gjson.GetBytes(event, "type").String(), "response.") {
+		return "", false
+	}
+	id := gjson.GetBytes(event, "response.id")
+	if id.Type != gjson.String || id.String() == "" {
+		return "", false
+	}
+	if store := gjson.GetBytes(event, "response.store"); store.Type == gjson.False {
+		return "", true
+	}
+	return id.String(), true
 }
 
 // forgetShortFormDelete forgets the deleting key's own full name that a delete by a short form
@@ -1481,8 +1851,9 @@ func (p *GovernancePlugin) recordAutomaticContainers(ctx *schemas.BifrostContext
 
 // recordProviderObjectCreator writes the ownership row of an object, trying once more when the
 // write fails: the object exists at the provider either way, and a bound object beats an unbound
-// one. A second failure is logged and the object follows the unbound-object rule.
-func (p *GovernancePlugin) recordProviderObjectCreator(ctx *schemas.BifrostContext, kind, provider, objectID, vkID string) {
+// one. A second failure is logged and the object follows the unbound-object rule. It reports whether
+// the row was written.
+func (p *GovernancePlugin) recordProviderObjectCreator(ctx *schemas.BifrostContext, kind, provider, objectID, vkID string) bool {
 	row := &configstoreTables.TableProviderObject{
 		ID:           configstoreTables.ProviderObjectID(kind, provider, objectID),
 		Kind:         kind,
@@ -1496,7 +1867,9 @@ func (p *GovernancePlugin) recordProviderObjectCreator(ctx *schemas.BifrostConte
 	}
 	if err != nil {
 		p.logger.Warn("failed to record the creating virtual key of %s %s on %s (after a retry): %v", providerObjectLabel(kind), objectID, provider, err)
+		return false
 	}
+	return true
 }
 
 // recordBatchFiles binds the output and error files a batch retrieve names to the batch's
