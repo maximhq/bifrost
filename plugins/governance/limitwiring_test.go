@@ -10,6 +10,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/usageticket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -288,9 +289,16 @@ func TestEveryPathRecordsTheCountersItCharged(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			plugin, store := newWindowPlugin(t, held("a"), held("b"))
 			putWindow(t, store.LocalGovernanceStore, "l", nil, nil, schemas.Ptr(int64(100)))
+			plugin.Tickets().Enable()
+			t.Cleanup(plugin.Tickets().Disable)
 			ctx := presentCtx("sk-bf-w")
 			call(t, plugin, ctx)
 			require.Equal(t, want, recorded(ctx))
+			plugin.wg.Wait()
+			require.Error(t, drainOf(t, plugin, held("a").Ref()), "a freeze waits until the call's row is logged")
+			require.NoError(t, drainOf(t, plugin, held("c").Ref()), "another consumer's freeze does not")
+			usageticket.End(ctx)
+			require.NoError(t, drainOf(t, plugin, held("a").Ref()))
 
 			store.byModel = nil
 			ctx = presentCtx("sk-bf-w")
@@ -303,6 +311,16 @@ func TestEveryPathRecordsTheCountersItCharged(t *testing.T) {
 			plugin.wg.Wait()
 		})
 	}
+}
+
+// drainOf freezes one counter of a limit and says whether the requests charging it finished shortly after.
+func drainOf(t *testing.T, p *GovernancePlugin, ref schemas.LimitRef) error {
+	t.Helper()
+	require.NoError(t, p.Tickets().Freeze([]schemas.LimitRef{ref}, time.Minute, 0))
+	defer p.Tickets().Thaw()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	return p.Tickets().WaitDrained(ctx)
 }
 
 // A settled job charges each counter its start call named once, however often the settlement is

@@ -2571,7 +2571,7 @@ func TestRowHeldAfterShutdownReleaseIsWritten(t *testing.T) {
 	book.Enable()
 	defer book.Disable()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ticket := book.Enter(nil, []string{"b1"}, nil)
+	ticket := book.Enter(nil, []string{"b1"}, nil, nil)
 	usageticket.Attach(ctx, ticket)
 	ticket.Charged()
 	claim := usageticket.ClaimOf(ctx)
@@ -2601,7 +2601,7 @@ func TestFailedEnqueueReleasesTheClaimOnce(t *testing.T) {
 	book.Enable()
 	defer book.Disable()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ticket := book.Enter(nil, []string{"b1"}, nil)
+	ticket := book.Enter(nil, []string{"b1"}, nil, nil)
 	usageticket.Attach(ctx, ticket)
 	ticket.Charged()
 	claim := usageticket.ClaimOf(ctx)
@@ -2628,7 +2628,7 @@ func TestRefusedRowIsCountedBeforeItsClaimIsReleased(t *testing.T) {
 	book.Enable()
 	defer book.Disable()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ticket := book.Enter(nil, []string{"b1"}, nil)
+	ticket := book.Enter(nil, []string{"b1"}, nil, nil)
 	usageticket.Attach(ctx, ticket)
 	ticket.Charged()
 	claim := usageticket.ClaimOf(ctx)
@@ -3162,7 +3162,7 @@ func TestStalePendingInjectSweepMarksContainersDrained(t *testing.T) {
 	// parkedClaim is a request that charged, whose logging hook returned with its row still parked.
 	parkedClaim := func() *usageticket.Claim {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ticket := book.Enter(nil, []string{"b1"}, nil)
+		ticket := book.Enter(nil, []string{"b1"}, nil, nil)
 		usageticket.Attach(ctx, ticket)
 		ticket.Charged()
 		claim := usageticket.ClaimOf(ctx)
@@ -3218,7 +3218,7 @@ func TestCleanupReleasesParkedRowClaims(t *testing.T) {
 	// parkedClaim is a request that charged, whose logging hook returned with its row still parked.
 	parkedClaim := func() *usageticket.Claim {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ticket := book.Enter(nil, []string{"b1"}, nil)
+		ticket := book.Enter(nil, []string{"b1"}, nil, nil)
 		usageticket.Attach(ctx, ticket)
 		ticket.Charged()
 		claim := usageticket.ClaimOf(ctx)
@@ -3242,7 +3242,7 @@ func TestCleanupReleasesParkedRowClaims(t *testing.T) {
 	lateCtx := func(traceID string) *schemas.BifrostContext {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
-		ticket := book.Enter(nil, []string{"b1"}, nil)
+		ticket := book.Enter(nil, []string{"b1"}, nil, nil)
 		usageticket.Attach(ctx, ticket)
 		ticket.Charged()
 		return ctx

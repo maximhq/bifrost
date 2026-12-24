@@ -26,6 +26,7 @@ type gatedUsageReporter struct {
 	ended        int
 	budgetIDs    []string
 	rateLimitIDs []string
+	limits       []schemas.LimitRef
 	logsAtBegin  int
 	// Per report: whether the context carried the hold, whether the hold was still open, and how many rows the
 	// store had.
@@ -35,10 +36,11 @@ type gatedUsageReporter struct {
 }
 
 // BeginUsage opens a hold, records the counters it covers, and returns a context that carries it.
-func (r *gatedUsageReporter) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func()) {
+func (r *gatedUsageReporter) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func()) {
 	r.begun++
 	r.budgetIDs = budgetIDs
 	r.rateLimitIDs = rateLimitIDs
+	r.limits = limits
 	r.logsAtBegin = len(r.store.logs)
 	return context.WithValue(ctx, usageHoldKey{}, true), func() { r.ended++ }
 }
@@ -80,6 +82,7 @@ func TestAccountJob_HoldsCountersAcrossTheRowAndItsCharge(t *testing.T) {
 					ID:                 "base",
 					BudgetIDsParsed:    []string{"budget-1"},
 					RateLimitIDsParsed: []string{"rate-1"},
+					LimitRefs:          testLimitRefs,
 				},
 				Payload: BatchPayload{
 					Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
@@ -95,6 +98,7 @@ func TestAccountJob_HoldsCountersAcrossTheRowAndItsCharge(t *testing.T) {
 			assert.Equal(t, 1, reporter.ended, "the hold ends however the charge went")
 			assert.Equal(t, []string{"budget-1"}, reporter.budgetIDs)
 			assert.Equal(t, []string{"rate-1"}, reporter.rateLimitIDs)
+			assert.EqualValues(t, testLimitRefs, reporter.limits)
 			assert.Equal(t, 0, reporter.logsAtBegin, "the hold starts before the row is written")
 			assert.Equal(t, []bool{true}, reporter.reportCarriedHold, "the charge gets the hold's context")
 			assert.Equal(t, []bool{true}, reporter.reportHeldOpen, "the charge runs inside the hold")
@@ -160,15 +164,17 @@ func TestBuildAggregateLog_MarkerMatchesSkipRequestCount(t *testing.T) {
 type relayGate struct {
 	budgetIDs    []string
 	rateLimitIDs []string
+	limits       []schemas.LimitRef
 }
 
 // ReportRelayUsage accepts every report.
 func (g *relayGate) ReportRelayUsage(ctx context.Context, report RelayUsageReport) error { return nil }
 
 // BeginUsage records the counters and returns a no-op release.
-func (g *relayGate) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func()) {
+func (g *relayGate) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func()) {
 	g.budgetIDs = budgetIDs
 	g.rateLimitIDs = rateLimitIDs
+	g.limits = limits
 	return ctx, func() {}
 }
 
@@ -176,13 +182,14 @@ func (g *relayGate) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []st
 // UsageGate or there is no reporter.
 func TestRelayLogsRecord_BeginUsage(t *testing.T) {
 	budgets, rateLimits := `["budget-1"]`, `["rate-1"]`
-	job := &cstables.TableProviderJob{BudgetIDs: &budgets, RateLimitIDs: &rateLimits}
+	job := &cstables.TableProviderJob{BudgetIDs: &budgets, RateLimitIDs: &rateLimits, LimitRefs: testLimitRefs}
 
 	gate := &relayGate{}
 	_, end := (&relayLogsRecord{reporter: gate, job: job}).BeginUsage(context.Background())
 	end()
 	assert.Equal(t, []string{"budget-1"}, gate.budgetIDs)
 	assert.Equal(t, []string{"rate-1"}, gate.rateLimitIDs)
+	assert.EqualValues(t, testLimitRefs, gate.limits)
 
 	for _, reporter := range []RelayUsageReporter{nil, relayReporterWithoutGate{}} {
 		ctx := context.Background()

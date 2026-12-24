@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // UsageRow is what one log row adds to the counters it names, with the table's usage rules already applied
 // (see usageSources and usageSourceRow): cost goes to the budgets, tokens to the token windows of the rate
-// limits, requests to their request windows. CachedReads is the part of Tokens the provider served from its
+// limits, requests to their request windows, and all three to the windows of the limits in LimitRefs. CachedReads is the part of Tokens the provider served from its
 // prompt cache, which a counter with ExcludeCachedReads leaves out. A row still processing carries nothing
 // yet; it is read again by id, and by then its usage is final.
 //
@@ -32,8 +33,9 @@ type UsageRow struct {
 	Requests     int64
 	BudgetIDs    []string
 	RateLimitIDs []string
-	Number       int64 // insert-order number
-	End          int64 // request end time, in snowflake milliseconds
+	LimitRefs    schemas.LimitRefs // counters of limits with windows
+	Number       int64             // insert-order number
+	End          int64             // request end time, in snowflake milliseconds
 }
 
 // UsageRowKey is a row's place in the order the unnumbered rows are read in: by timestamp, then id, which is
@@ -55,7 +57,7 @@ type UsageCutReader interface {
 	// WaitUsageCut returns once every writer noted by GetUsageCut has finished, or ctx ends.
 	WaitUsageCut(ctx context.Context, cut *UsageCut) error
 	// ReadUsageRows reads the rows of table numbered above after, up to a chunk of at most UsageChunkSpan
-	// numbers and never past upTo, that carry budget or rate limit ids and are not older than since (the
+	// numbers and never past upTo, that carry budget or rate limit ids or limit refs and are not older than since (the
 	// zero time reads all). It returns the number the read reached: the caller continues from there until it
 	// equals upTo. A chunk with no rows may reach past its span, to just below the next number in use, so a
 	// gap in the numbers costs one read. Only the columns the usage rules need are read.
@@ -68,7 +70,7 @@ type UsageCutReader interface {
 	ReadUnnumberedUsageRows(ctx context.Context, table string, since time.Time, after UsageRowKey) ([]UsageRow, error)
 	// ReadUsageRowsByID reads the rows with the given ids, which were processing when they were first read.
 	ReadUsageRowsByID(ctx context.Context, table string, ids []string) ([]UsageRow, error)
-	// CountUsageRows counts the rows of table the reads return, those that carry budget or rate limit ids and,
+	// CountUsageRows counts the rows of table the reads return, those that carry budget or rate limit ids or limit refs and,
 	// on logs, the processing ones too, that are not older than since (the zero time counts all). It is a total
 	// to show progress against, taken once before a read starts, so rows logged after it are not in it.
 	CountUsageRows(ctx context.Context, table string, since time.Time) (int64, error)
@@ -113,6 +115,7 @@ type usageRecord struct {
 	CachedReadTokens int64
 	BudgetIDs        string
 	RateLimitIDs     string
+	LimitRefs        string
 	IsRequest        int
 	SkipRequests     int
 	SkipTokens       int
@@ -136,7 +139,7 @@ func (s *RDBLogStore) usageSelect(source usageSource) string {
 		skipRequests = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipRequests)
 		skipTokens = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipTokens)
 	}
-	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, %s AS cached_read_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
+	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, %s AS cached_read_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, COALESCE(limit_refs, '') AS limit_refs, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
 		tokens, cachedReads, source.requestColumn, source.requestValue, skipRequests, skipTokens)
 }
 
@@ -168,7 +171,7 @@ func metadataMarkerSet(dialect, key string) string {
 }
 
 // usageAttributed is the row condition for rows that name at least one counter.
-const usageAttributed = "(COALESCE(budget_ids, '') NOT IN ('', '[]') OR COALESCE(rate_limit_ids, '') NOT IN ('', '[]'))"
+const usageAttributed = "(COALESCE(budget_ids, '') NOT IN ('', '[]') OR COALESCE(rate_limit_ids, '') NOT IN ('', '[]') OR COALESCE(limit_refs, '') NOT IN ('', '[]'))"
 
 // usageRowCondition is the row condition of a source's reads: the rows that name a counter, and, where the
 // source says so, every row still processing. The logging plugin writes a request idle past its pending TTL
@@ -543,6 +546,7 @@ func usageSourceRow(source usageSource, record usageRecord) UsageRow {
 		Number:       record.IncNumber,
 		BudgetIDs:    distinctIDs(record.BudgetIDs),
 		RateLimitIDs: distinctIDs(record.RateLimitIDs),
+		LimitRefs:    distinctRefs(record.LimitRefs),
 	}
 	if row.Processing {
 		return row

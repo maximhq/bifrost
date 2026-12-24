@@ -285,7 +285,8 @@ func (e *llmLogsRecord) BeginUsage(ctx context.Context) (context.Context, func()
 	}
 	return gate.BeginUsage(ctx,
 		stringSliceFromParsedOrJSON(e.log.BudgetIDsParsed, e.log.BudgetIDs),
-		stringSliceFromParsedOrJSON(e.log.RateLimitIDsParsed, e.log.RateLimitIDs))
+		stringSliceFromParsedOrJSON(e.log.RateLimitIDsParsed, e.log.RateLimitIDs),
+		e.log.LimitRefs)
 }
 
 func (e *llmLogsRecord) Report(ctx context.Context) error {

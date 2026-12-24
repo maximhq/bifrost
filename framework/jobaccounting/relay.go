@@ -756,7 +756,7 @@ func (e *relayLogsRecord) BeginUsage(ctx context.Context) (context.Context, func
 	if !ok {
 		return ctx, func() {}
 	}
-	return gate.BeginUsage(ctx, decodeIDs(e.job.BudgetIDs), decodeIDs(e.job.RateLimitIDs))
+	return gate.BeginUsage(ctx, decodeIDs(e.job.BudgetIDs), decodeIDs(e.job.RateLimitIDs), e.job.LimitRefs)
 }
 
 // Report charges what the row records, so an attempt resuming after a failure bills the same cost.

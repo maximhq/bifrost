@@ -1206,7 +1206,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		if len(rateLimitIDs) > 0 {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 		}
-		recordLimitRefs(ctx, accountedLimits)
+		limitRefs := recordLimitRefs(ctx, accountedLimits)
 
 		// Attempt number distinguishes physical provider calls within one
 		// logical request so each token-consuming attempt bills exactly once.
@@ -1223,7 +1223,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		// A streamed request charges only on its final chunk, so only that chunk takes a ticket.
 		var ticket *usageticket.Ticket
 		if !bifrost.IsStreamRequestType(requestType) || isFinalChunk {
-			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs, limitRefs)
 			usageticket.Attach(ctx, ticket)
 		}
 		p.wg.Add(1)
@@ -1405,9 +1405,9 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	if len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
-	recordLimitRefs(ctx, windowed)
+	limitRefs := recordLimitRefs(ctx, windowed)
 	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyMCPRequestStartTime).(time.Time)
-	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs, limitRefs)
 	usageticket.Attach(ctx, ticket)
 	usageUpdate := &UsageUpdate{
 		RequestStartedAt: requestStartedAt,
@@ -1753,8 +1753,8 @@ func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 
 // BeginUsage implements jobaccounting.UsageGate: a job settlement holds its counters through the aggregate
 // row's write and its charge. Both bypass the log writer queue, so the ticket has no log part.
-func (p *GovernancePlugin) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func()) {
-	ticket := p.tickets.Enter(nil, budgetIDs, rateLimitIDs)
+func (p *GovernancePlugin) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func()) {
+	ticket := p.tickets.Enter(nil, budgetIDs, rateLimitIDs, limits)
 	ticket.Logged()
 	return usageticket.ContextWith(ctx, ticket), ticket.Charged
 }
@@ -1864,9 +1864,10 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 	ctx = context.WithValue(ctx, literalLimitsContextKey, true)
 	for _, modelUsage := range usage.ModelUsage {
 		budgetIDs, rateLimitIDs := p.store.CollectModelScopedGovernanceIDs(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
+		limitRefs := p.store.CollectModelScopedLimits(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
 		// These limits are known only now, so the ticket takes them in before they are charged. A job
 		// settlement runs outside any request, so it has no claim.
-		usageticket.From(ctx).Extend(nil, append(append([]string(nil), budgetIDs...), rateLimitIDs...))
+		usageticket.From(ctx).Extend(nil, append(append([]string(nil), budgetIDs...), rateLimitIDs...), limitRefs)
 		if modelUsage.Cost > 0 {
 			for _, budgetID := range budgetIDs {
 				if alreadyCharged["budget:"+budgetID] {
@@ -1884,7 +1885,7 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 			}
 		}
 		modelCtx := withCachedReadTokens(ctx, modelUsage.CachedReadTokens)
-		for _, ref := range p.store.CollectModelScopedLimits(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model) {
+		for _, ref := range limitRefs {
 			// Keyed per model, as the budgets are.
 			if chargedLimits[ref] || !p.tracker.tryClaimBatchBilling(settlementClaim{requestID: usage.RequestID, target: "limit", model: modelUsage.Model, ref: ref}) {
 				continue

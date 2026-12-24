@@ -29,11 +29,15 @@ type lateSweep struct {
 }
 
 // LateUsage is usage from a row that became readable after its counter was retired: the caller charges it.
+// Window names a counter of a limit with windows, whose usage is WindowUsage; Kind, ID and Value are unset then.
 type LateUsage struct {
 	Kind  UsageKind
 	ID    string
 	Since time.Time
 	Value float64
+
+	Window UsageWindowKey
+	WindowUsage
 }
 
 // lateSpan is how far below a cut the late sweep reaches, ClickHouseLateWindow plus ClickHouseMaxClockSkew,
@@ -214,6 +218,7 @@ func (t *UsageTotals) retiredUsage(rows []UsageRow) []LateUsage {
 		if row.Requests != 0 {
 			charge(UsageRateLimitRequests, row.RateLimitIDs)
 		}
+		out = append(out, t.windows.retired(&row)...)
 	}
 	return out
 }

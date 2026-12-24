@@ -2,7 +2,7 @@
 // pausing the gateway.
 //
 // A request that is about to charge counters takes a Ticket from the node's Book. The ticket names the
-// counters and has two parts: the charge (governance finished adding to the counters or decided not to)
+// counters (budgets and rate limits by ID, and limits by ID and consumer) and has two parts: the charge (governance finished adding to the counters or decided not to)
 // and the log row (logging queued the row that records the charge, or will never write one). The Book keeps
 // outstanding tickets in one set. To commit a batch of counters the sync freezes their IDs: requests that
 // touch a frozen ID wait before they take a ticket. Freeze only notes the tickets that already touch the
@@ -64,7 +64,7 @@ const (
 // book's lock), which is how Extend and later attempts know the freeze already waits for it.
 type Ticket struct {
 	book      *Book
-	ids       []string
+	refs      []schemas.LimitRef // the counters it charges; a budget or rate limit is its ID alone
 	pending   atomic.Int32
 	started   time.Time             // when the book registered it; read and written under the book's mu
 	drainedBy chan struct{}         // thawed channel of the freeze draining it, if any
@@ -100,13 +100,14 @@ func (t *Ticket) release(part int32) {
 // job settlement. It waits while any of them is frozen, so the ticket never touches a counter that is being
 // committed. It admits the same way Enter does: when the current freeze drains this ticket, or a ticket of
 // claim, that is still held, it adds them at once and the ticket joins the drain, since the drain waits for
-// that held ticket and a wait here would only stall the drain until the lease ends. claim is the request's
-// claim (ClaimOf), or nil for work outside a request. It does nothing on a nil ticket.
-func (t *Ticket) Extend(claim *Claim, ids []string) {
-	if t == nil || len(ids) == 0 {
+// that held ticket and a wait here would only stall the drain until the lease ends. ids are the
+// budgets and rate limits and limits the counters of limits with windows. claim is the request's claim (ClaimOf),
+// or nil for work outside a request. It does nothing on a nil ticket.
+func (t *Ticket) Extend(claim *Claim, ids []string, limits schemas.LimitRefs) {
+	if t == nil || len(ids)+len(limits) == 0 {
 		return
 	}
-	t.book.extend(claim, t, ids)
+	t.book.extend(claim, t, append(CounterRefs(ids...), limits...))
 }
 
 // Stats is what a freeze saw from its start to its thaw.
@@ -123,8 +124,8 @@ type Book struct {
 	mu      sync.Mutex
 	tickets map[*Ticket]struct{}
 
-	frozen        map[string]struct{} // IDs of the batch being committed, nil when idle
-	thawed        chan struct{}       // closed when the current freeze ends
+	frozen        map[schemas.LimitRef]struct{} // counters of the batch being committed, nil when idle
+	thawed        chan struct{}                 // closed when the current freeze ends
 	lease         *time.Timer
 	leaseArm      uint64 // numbers each arming of the lease (see armLease)
 	maxWaiters    int
@@ -184,10 +185,21 @@ func (b *Book) Disable() {
 // Enabled reports whether tickets are being taken. A book disabled during a freeze stays enabled until the thaw.
 func (b *Book) Enabled() bool { return b != nil && b.enabled.Load() }
 
-// Enter takes a ticket for the budgets and rate limits a request charges. While any of them is frozen it
+// CounterRefs names budgets and rate limits the way a ticket and a freeze hold them: a budget or rate limit has
+// one counter, so its ID names it, with no consumer. IDs of different kinds are not told apart: a freeze
+// that names one also holds the requests of the other, which only makes them wait.
+func CounterRefs(ids ...string) []schemas.LimitRef {
+	refs := make([]schemas.LimitRef, len(ids))
+	for i, id := range ids {
+		refs[i].ID = id
+	}
+	return refs
+}
+
+// Enter takes a ticket for the budgets, rate limits and limits with windows a request charges. While any of them is frozen it
 // waits for the thaw. The lease bounds each freeze, not the wait: a sync that renews its lease keeps the freeze
 // longer, and a freeze that follows the thaw can hold the request again. It returns nil when the book is disabled or there are no
-// counters, so callers hold the result without checking. The two slices are joined only when the book is
+// counters, so callers hold the result without checking. The slices are joined only when the book is
 // enabled, so a node that never syncs allocates nothing here. The wait is not cancellable on purpose: the
 // caller is a post-hook that must go on to charge. A waiting request takes its ticket against the book as it
 // finds it when it wakes: one disabled meanwhile returns nil, since nothing would release a ticket registered in
@@ -199,18 +211,18 @@ func (b *Book) Enabled() bool { return b != nil && b.enabled.Load() }
 // once. A fallback attempt is the case this covers. The failed attempt's ticket stays held until the request's
 // one log row is written at the end of its trace, which comes only after the fallback charges, so a fallback
 // that waited for the thaw would hold up the very drain the thaw waits on.
-func (b *Book) Enter(claim *Claim, budgetIDs, rateLimitIDs []string) *Ticket {
-	if !b.Enabled() || len(budgetIDs)+len(rateLimitIDs) == 0 {
+func (b *Book) Enter(claim *Claim, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) *Ticket {
+	if !b.Enabled() || len(budgetIDs)+len(rateLimitIDs)+len(limits) == 0 {
 		return nil
 	}
-	ids := append(append(make([]string, 0, len(budgetIDs)+len(rateLimitIDs)), budgetIDs...), rateLimitIDs...)
-	t := &Ticket{book: b, ids: ids}
+	refs := append(append(CounterRefs(budgetIDs...), CounterRefs(rateLimitIDs...)...), limits...)
+	t := &Ticket{book: b, refs: refs}
 	t.pending.Store(partCharge | partLog)
 	// The claim's tickets only grow, and every earlier attempt attached its ticket before this one entered.
 	held := claim.ticketsSnapshot()
 	// Disable clears enabled under mu, so checking it where the ticket is registered is exact.
 	registered := false
-	b.waitUntilClear(ids, func() bool { return b.drainsHeldLocked(held) }, func() {
+	b.waitUntilClear(refs, func() bool { return b.drainsHeldLocked(held) }, func() {
 		if b.enabled.Load() {
 			t.started = time.Now()
 			b.tickets[t] = struct{}{}
@@ -229,14 +241,14 @@ func (b *Book) Enter(claim *Claim, budgetIDs, rateLimitIDs []string) *Ticket {
 	return t
 }
 
-// extend adds ids to t once none of them is frozen, or at once when the current freeze still waits for t or
+// extend adds refs to t once none of them is frozen, or at once when the current freeze still waits for t or
 // for a ticket of claim. A released ticket waits like a new charge, even when its claim holds another ticket in
 // the drain: its own drain may have completed, and nothing would add it to the current one, so its new counters
 // would charge unseen.
-func (b *Book) extend(claim *Claim, t *Ticket, ids []string) {
+func (b *Book) extend(claim *Claim, t *Ticket, refs []schemas.LimitRef) {
 	held := append(claim.ticketsSnapshot(), t)
-	b.waitUntilClear(ids, func() bool { return t.pending.Load() != 0 && b.drainsHeldLocked(held) }, func() {
-		t.ids = append(t.ids, ids...)
+	b.waitUntilClear(refs, func() bool { return t.pending.Load() != 0 && b.drainsHeldLocked(held) }, func() {
+		t.refs = append(t.refs, refs...)
 		// The ticket starts a new leak window, since the work on its new counters just began. Disable forgets
 		// every ticket, so one held across a Disable and Enable also goes back in the book here, where a later
 		// freeze sees the counters it now charges. A released ticket stays out: release clears pending before
@@ -254,12 +266,12 @@ func (b *Book) extend(claim *Claim, t *Ticket, ids []string) {
 	})
 }
 
-// waitUntilClear runs register under the lock at a moment when none of ids is frozen. Checking and
+// waitUntilClear runs register under the lock at a moment when none of refs is frozen. Checking and
 // registering under one lock is what makes the freeze exact: a request is either registered before the
 // freeze, and the freeze drains it, or it sees the freeze and waits. A request the current freeze already
 // drains (drained reports it, under the lock) does not wait: the freeze waits for its release anyway, and
 // waiting for the thaw here would hold up the very drain the thaw waits on.
-func (b *Book) waitUntilClear(ids []string, drained func() bool, register func()) {
+func (b *Book) waitUntilClear(refs []schemas.LimitRef, drained func() bool, register func()) {
 	// counted is the freeze this request is counted as a waiter of. Freeze resets the count, so a request
 	// still counted in an earlier freeze is counted again, and uncounted, only in the one that holds it now.
 	var counted chan struct{}
@@ -268,7 +280,7 @@ func (b *Book) waitUntilClear(ids []string, drained func() bool, register func()
 		if counted != nil && counted != b.thawed {
 			counted = nil
 		}
-		if !b.touchesFrozen(ids) || drained() {
+		if !b.touchesFrozen(refs) || drained() {
 			register()
 			if counted != nil {
 				b.waiters--
@@ -293,13 +305,13 @@ func (b *Book) waitUntilClear(ids []string, drained func() bool, register func()
 	}
 }
 
-// touchesFrozen reports whether any of ids is frozen. The caller holds mu.
-func (b *Book) touchesFrozen(ids []string) bool {
+// touchesFrozen reports whether any of refs is frozen. The caller holds mu.
+func (b *Book) touchesFrozen(refs []schemas.LimitRef) bool {
 	if b.frozen == nil {
 		return false
 	}
-	for _, id := range ids {
-		if _, ok := b.frozen[id]; ok {
+	for _, ref := range refs {
+		if _, ok := b.frozen[ref]; ok {
 			return true
 		}
 	}
@@ -361,12 +373,12 @@ func (b *Book) Outstanding() int {
 	return len(b.tickets)
 }
 
-// Freeze makes requests that touch ids wait, and notes the tickets that already do. Call WaitDrained next.
+// Freeze makes requests that touch refs wait (see CounterRefs for budgets and rate limits), and notes the tickets that already do. Call WaitDrained next.
 // The freeze thaws on its own when lease passes without a Renew, so a coordinator that dies leaves nothing
 // frozen. maxWaiters is the number of waiting requests after which Stats reports an overflow; zero uses the default.
 // It fails when a freeze is already in place: one batch is committed at a time.
-func (b *Book) Freeze(ids []string, lease time.Duration, maxWaiters int) error {
-	if len(ids) == 0 {
+func (b *Book) Freeze(refs []schemas.LimitRef, lease time.Duration, maxWaiters int) error {
+	if len(refs) == 0 {
 		return fmt.Errorf("a freeze needs at least one counter")
 	}
 	if maxWaiters <= 0 {
@@ -374,20 +386,20 @@ func (b *Book) Freeze(ids []string, lease time.Duration, maxWaiters int) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.freezeLocked(ids, lease, maxWaiters)
+	return b.freezeLocked(refs, lease, maxWaiters)
 }
 
 // freezeLocked is Freeze with mu held and maxWaiters already defaulted.
-func (b *Book) freezeLocked(ids []string, lease time.Duration, maxWaiters int) error {
+func (b *Book) freezeLocked(refs []schemas.LimitRef, lease time.Duration, maxWaiters int) error {
 	if b.frozen != nil {
 		return fmt.Errorf("a batch is already frozen on this node")
 	}
 	if !b.enabled.Load() || b.disableAtThaw {
 		return fmt.Errorf("the book is disabled, so it tracks no charges to drain")
 	}
-	b.frozen = make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		b.frozen[id] = struct{}{}
+	b.frozen = make(map[schemas.LimitRef]struct{}, len(refs))
+	for _, ref := range refs {
+		b.frozen[ref] = struct{}{}
 	}
 	b.thawed = make(chan struct{})
 	b.maxWaiters = maxWaiters
@@ -430,10 +442,10 @@ func (b *Book) leaseExpired(arm uint64) {
 }
 
 // touches reports whether any counter of the ticket is in set. The caller holds the book's lock, which
-// also guards ids against Extend.
-func (t *Ticket) touches(set map[string]struct{}) bool {
-	for _, id := range t.ids {
-		if _, ok := set[id]; ok {
+// also guards refs against Extend.
+func (t *Ticket) touches(set map[schemas.LimitRef]struct{}) bool {
+	for _, ref := range t.refs {
+		if _, ok := set[ref]; ok {
 			return true
 		}
 	}

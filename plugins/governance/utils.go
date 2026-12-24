@@ -800,15 +800,16 @@ func resolveLimitsWith(ctx *schemas.BifrostContext, store GovernanceStore, acces
 // recordLimitRefs names on ctx the counters of the limits with windows an attempt is charged to, for the
 // log row and an async job's settlement. An attempt charged to none leaves what an earlier one recorded,
 // as the budget and rate limit ID keys do.
-func recordLimitRefs(ctx *schemas.BifrostContext, limits []schemas.Limit) {
+func recordLimitRefs(ctx *schemas.BifrostContext, limits []schemas.Limit) schemas.LimitRefs {
 	if len(limits) == 0 {
-		return
+		return nil
 	}
 	refs := make(schemas.LimitRefs, len(limits))
 	for i, limit := range limits {
 		refs[i] = limit.Ref()
 	}
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, refs)
+	return refs
 }
 
 // settledLimits is every limit of every kind settled on ctx's grant, nil when none was.

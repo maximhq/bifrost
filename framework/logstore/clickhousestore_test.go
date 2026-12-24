@@ -3049,6 +3049,36 @@ func TestClickHouseUsageReadsTheCachedReads(t *testing.T) {
 	require.EqualValues(t, 60, rows[0].CachedReads)
 }
 
+// TestClickHouseUsageReadsTheLimitRefs checks that the ClickHouse reads return and count a row that names nothing but
+// limits with windows, and that a retired counter's late row comes back in every unit.
+func TestClickHouseUsageReadsTheLimitRefs(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	ctx, now := context.Background(), time.Now().UTC()
+	row := chTestLog("refs", now.Add(-time.Minute))
+	row.Status, row.TotalTokens, row.CachedReadTokens, row.LimitRefs = "success", 100, 60, schemas.LimitRefs{consumerRef("ana"), consumerRef("bo")}
+	row.BudgetIDsParsed, row.RateLimitIDsParsed = nil, nil
+	require.NoError(t, ch.CreateIfNotExists(ctx, row))
+	ana, bo := consumerWindow("day", "ana", now.Add(-24*time.Hour)), consumerWindow("day", "bo", now.Add(-24*time.Hour))
+	bo.ExcludeCachedReads = true
+	totals := NewUsageTotals(ch, nil)
+	totals.Follow(ana, bo)
+	rows, _, err := totals.ExpectedRows(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, rows)
+	_, err = totals.CatchUp(ctx)
+	require.NoError(t, err)
+	got, _, _ := totals.WindowValue(ana.UsageWindowKey)
+	require.EqualValues(t, 100, got.Tokens)
+	require.EqualValues(t, 1, got.Requests)
+	got, _, _ = totals.WindowValue(bo.UsageWindowKey)
+	require.EqualValues(t, 40, got.Tokens)
+	byID, err := ch.ReadUsageRowsByID(ctx, "logs", []string{"refs"})
+	require.NoError(t, err)
+	require.Len(t, byID, 1)
+	require.Equal(t, row.LimitRefs, byID[0].LimitRefs)
+}
+
 // failingSweepReader fails one read of the logs table once armed, so a test can stop a sweep partway.
 type failingSweepReader struct {
 	UsageCutReader

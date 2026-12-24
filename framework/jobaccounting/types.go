@@ -270,7 +270,7 @@ type LogsRecord interface {
 // of the counters is frozen, then holds them until the returned function runs. The returned context carries the
 // hold, so the report can add the counters it only learns about while it charges.
 type UsageGate interface {
-	BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func())
+	BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func())
 }
 
 // ErrPricingInputsUnavailable marks a row that could not be priced because no rate
