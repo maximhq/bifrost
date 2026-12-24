@@ -388,6 +388,9 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 		h, _ := newLocked()
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.Header.SetMethod("POST")
+		// The dashboard's logout carries the setup session cookie it ends; a logout with no
+		// cookie at all has nothing to expire.
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
 		h.logout(ctx)
 		cookie := fasthttp.AcquireCookie()
 		defer fasthttp.ReleaseCookie(cookie)

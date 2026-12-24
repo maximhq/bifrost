@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { renderBuiltUrl } from "./lib/utils/builtUrl";
+import { devServerProxy } from "./viteDevProxy";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isEnterpriseBuild = fs.existsSync(path.join(__dirname, "app", "enterprise"));
@@ -62,12 +63,7 @@ export default defineConfig({
 		port: uiDevPort(process.env.BIFROST_UI_PORT),
 		// Fail on a busy port instead of drifting to another one the Go proxy does not know about.
 		strictPort: true,
-		proxy: {
-			"/api": {
-				target: `http://localhost:${process.env.BIFROST_PORT || "8080"}`,
-				changeOrigin: true,
-			},
-		},
+		proxy: devServerProxy(process.env.BIFROST_PORT || "8080"),
 	},
 	build: {
 		outDir: "out",
