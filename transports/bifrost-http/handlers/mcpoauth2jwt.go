@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -140,7 +141,8 @@ func verifyBifrostJWTIgnoringExpiry(ctx *fasthttp.RequestCtx, rawToken string, s
 }
 
 // verifyBifrostJWTFor is the shared body of verifyBifrostJWT and
-// verifyBifrostJWTIgnoringExpiry; ignoreExpiry skips the time-claim checks.
+// verifyBifrostJWTIgnoringExpiry; ignoreExpiry permits a past exp and checks every
+// other time claim as usual.
 func verifyBifrostJWTFor(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string, ignoreExpiry bool) (*jwtMCPClaims, error) {
 	if signingKey == nil {
 		return nil, fmt.Errorf("signing key unavailable")
@@ -162,6 +164,8 @@ func verifyBifrostJWTFor(ctx *fasthttp.RequestCtx, rawToken string, store *lib.C
 	// verification matches issuance.
 	options := []jwt.ParserOption{jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()})}
 	if ignoreExpiry {
+		// The parser cannot skip exp alone, so its time checks are off here and
+		// checkTimeClaimsExceptExpiry runs them below, past exp permitted.
 		options = append(options, jwt.WithoutClaimsValidation())
 	} else {
 		options = append(options, jwt.WithExpirationRequired(), jwt.WithIssuedAt())
@@ -184,8 +188,13 @@ func verifyBifrostJWTFor(ctx *fasthttp.RequestCtx, rawToken string, store *lib.C
 	}
 	// WithIssuedAt only validates iat when present; require it, since every
 	// token we issue stamps one.
-	if claims.IssuedAt == nil && !ignoreExpiry {
+	if claims.IssuedAt == nil {
 		return nil, oauth2TokenRejection{fmt.Errorf("token missing iat claim")}
+	}
+	if ignoreExpiry {
+		if err := checkTimeClaimsExceptExpiry(claims, time.Now()); err != nil {
+			return nil, oauth2TokenRejection{fmt.Errorf("invalid token: %w", err)}
+		}
 	}
 
 	if !oauth2IssuerAccepted(store, selected, claims.Issuer) {
@@ -205,6 +214,23 @@ func verifyBifrostJWTFor(ctx *fasthttp.RequestCtx, rawToken string, store *lib.C
 	}
 
 	return claims, nil
+}
+
+// checkTimeClaimsExceptExpiry runs the time checks the parser runs on a normal
+// verification, except that a past exp is permitted: exp must be present, and the
+// token must not be used before nbf or carry an iat later than now. iat presence
+// is checked by the caller.
+func checkTimeClaimsExceptExpiry(claims *jwtMCPClaims, now time.Time) error {
+	if claims.ExpiresAt == nil {
+		return fmt.Errorf("token missing exp claim")
+	}
+	if claims.NotBefore != nil && now.Before(claims.NotBefore.Time) {
+		return fmt.Errorf("token is not valid yet")
+	}
+	if claims.IssuedAt != nil && now.Before(claims.IssuedAt.Time) {
+		return fmt.Errorf("token used before issued")
+	}
+	return nil
 }
 
 // injectJWTContext sets the identity context keys from verified JWT claims,

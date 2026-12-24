@@ -1299,6 +1299,118 @@ func TestGrantFamilyCache(t *testing.T) {
 		assert.Less(t, time.Since(start), c.timeout)
 	})
 
+	t.Run("a confirmation in flight during a sign-out does not revive the family after its ended entry is evicted", func(t *testing.T) {
+		var reads atomic.Int32
+		entered, release := make(chan struct{}), make(chan struct{})
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) {
+			if reads.Add(1) == 1 {
+				close(entered)
+				<-release
+				return true, nil // what the store said before the sign-out
+			}
+			return false, nil // the sign-out has revoked the family in the store
+		}}
+		c := newGrantFamilyCache(1, time.Minute)
+		result := make(chan bool, 1)
+		go func() {
+			live, err := c.check(bgCtx(), checker, "racing")
+			assert.NoError(t, err)
+			result <- live
+		}()
+		<-entered
+		c.drop("racing")
+		c.drop("other") // the one-entry cache evicts racing's ended entry
+		require.NotContains(t, c.entries, "racing")
+		close(release)
+		assert.False(t, <-result, "the read began before the sign-out, so its live answer is not handed out")
+		live, err := c.check(bgCtx(), checker, "racing")
+		require.NoError(t, err)
+		assert.False(t, live, "the family is not cached live")
+	})
+
+	t.Run("a read that returns live after its deadline is not published, also after a failed retry", func(t *testing.T) {
+		var calls atomic.Int32
+		release, returned := make(chan struct{}), make(chan struct{})
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) {
+			switch calls.Add(1) {
+			case 1:
+				<-release // ignores its deadline
+				defer close(returned)
+				return true, nil
+			default:
+				return false, errors.New("store unavailable")
+			}
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		c.timeout = 100 * time.Millisecond
+		_, err := c.check(bgCtx(), checker, "late")
+		require.Error(t, err, "the first read stalls past the deadline")
+		_, err = c.check(bgCtx(), checker, "late")
+		require.Error(t, err, "the retry fails")
+		close(release)
+		<-returned
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			live, known := c.known("late", c.now())
+			require.False(t, live && known, "the late live answer was cached")
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+
+	t.Run("the shared read keeps nothing of the request that started it", func(t *testing.T) {
+		seen := make(chan any, 1)
+		release, returned := make(chan struct{}), make(chan struct{})
+		checker := &familyCheckStore{active: func(ctx context.Context, _ string) (bool, error) {
+			seen <- ctx.Value("probe")
+			<-release
+			_ = ctx.Value("probe") // what a store or its tracing callbacks do after the request is gone
+			close(returned)
+			return true, nil
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		c.timeout = 50 * time.Millisecond
+		req := &fasthttp.RequestCtx{}
+		req.Init(&fasthttp.Request{}, nil, nil)
+		req.SetUserValue("probe", "request value")
+		_, err := c.check(req, checker, "stalled")
+		require.Error(t, err, "the handler returns while the read is stalled")
+		assert.Nil(t, <-seen, "the read's context carries no value of the request")
+		// fasthttp recycles the request once its handler returns.
+		req.ResetUserValues()
+		req.SetUserValue("probe", "next request")
+		close(release)
+		<-returned
+	})
+
+	t.Run("a late timeout of an old read does not detach a newer read of the same family", func(t *testing.T) {
+		var reads atomic.Int32
+		release := make(chan struct{})
+		checker := &familyCheckStore{active: func(context.Context, string) (bool, error) {
+			reads.Add(1)
+			<-release
+			return true, nil
+		}}
+		c := newGrantFamilyCache(10, time.Minute)
+		c.timeout = 200 * time.Millisecond
+		check := func() chan error {
+			done := make(chan error, 1)
+			go func() { _, err := c.check(bgCtx(), checker, "f"); done <- err }()
+			return done
+		}
+		first := check() // starts the first read
+		time.Sleep(100 * time.Millisecond)
+		joiner := check() // joins the first read; its own timer ends 100ms after first's
+		require.Error(t, <-first)
+		third := check() // the first read was left, so this starts a second read
+		require.Error(t, <-joiner)
+		fourth := check() // must join the second read, not start a third
+		time.Sleep(30 * time.Millisecond)
+		assert.Equal(t, int32(2), reads.Load(), "the joiner's late timeout detached the second read")
+		close(release)
+		<-third
+		<-fourth
+	})
+
 	t.Run("concurrent checks share one read", func(t *testing.T) {
 		var reads atomic.Int32
 		release := make(chan struct{})
@@ -1384,12 +1496,13 @@ func BenchmarkGrantFamilyCacheCheck(b *testing.B) {
 	_, _ = c.check(bgCtx(), checker, "live")
 	c.drop("ended")
 	_, _ = c.check(bgCtx(), checker, "ended")
+	ctx := bgCtx()
 	for _, family := range []string{"live", "ended"} {
 		b.Run(family, func(b *testing.B) {
 			reads.Store(0)
 			b.ReportAllocs()
 			for b.Loop() {
-				_, _ = c.check(bgCtx(), checker, family)
+				_, _ = c.check(ctx, checker, family)
 			}
 			b.ReportMetric(float64(reads.Load())/float64(b.N), "reads/op")
 		})
