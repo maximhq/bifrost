@@ -4030,6 +4030,172 @@ func TestVertexBatchCreateInlineAndFileBatchesFollowTheKeyBucketList(t *testing.
 	})
 }
 
+// BatchResults reads a job's output only from a location the key lists, and keeps the bucket
+// refusal's 403 when another key in the pool cannot find the job.
+func TestVertexBatchResultsFollowTheKeyBucketList(t *testing.T) {
+	listed := func() schemas.Key {
+		return schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+			{BucketName: "team-files", Prefix: "uploads/"},
+			{BucketName: "team-open"},
+		}}}}
+	}
+
+	t.Run("results are read only from an output the key lists", func(t *testing.T) {
+		var storageCalls atomic.Int32
+		jobOutput := atomic.Value{}
+		jobOutput.Store("gs://other-bucket/out/prediction-1")
+		provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "batchPredictionJobs") {
+				_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"` + jobOutput.Load().(string) + `"}}`))
+				return
+			}
+			storageCalls.Add(1)
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}))
+		key.ID = "listed"
+		key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+
+		_, bifrostErr := provider.BatchResults(ctx, []schemas.Key{key}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"})
+		if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected a 403 for a job whose output is outside the bucket list, got %+v", bifrostErr)
+		}
+		if calls := storageCalls.Load(); calls != 0 {
+			t.Fatalf("the output outside the bucket list was read with the key's credentials (%d storage requests)", calls)
+		}
+
+		jobOutput.Store("gs://team-files/uploads/out/prediction-1")
+		if _, bifrostErr := provider.BatchResults(ctx, []schemas.Key{key}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"}); bifrostErr != nil {
+			t.Fatalf("results inside the bucket list are still read: %+v", bifrostErr.Error)
+		}
+		if calls := storageCalls.Load(); calls == 0 {
+			t.Fatal("expected the listed output to be read")
+		}
+	})
+	t.Run("a listed object outside the key's prefix is not read", func(t *testing.T) {
+		var downloads atomic.Int32
+		var listedPrefix atomic.Value
+		provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+				_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"gs://team-files/uploads//"}}`))
+			case r.URL.Query().Get("alt") == "media":
+				downloads.Add(1)
+				_, _ = w.Write([]byte(`{"response":{"candidates":[]}}`))
+			default:
+				listedPrefix.Store(r.URL.Query().Get("prefix"))
+				_, _ = w.Write([]byte(`{"items":[{"name":"uploads/other/predictions-0.jsonl"}]}`))
+			}
+		}))
+		key.ID = "listed"
+		key.VertexKeyConfig.BatchGCSConfig = &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files", Prefix: "uploads//"}}}
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+
+		resp, bifrostErr := provider.BatchResults(ctx, []schemas.Key{key}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"})
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %+v", bifrostErr.Error)
+		}
+		if got, _ := listedPrefix.Load().(string); got != "uploads//" {
+			t.Fatalf("the listing was asked for under %q, want the job's own directory %q", got, "uploads//")
+		}
+		if got := downloads.Load(); got != 0 {
+			t.Fatalf("an object outside the key's prefix was downloaded (%d reads)", got)
+		}
+		if len(resp.Results) != 0 {
+			t.Fatalf("results from outside the key's prefix were returned: %+v", resp.Results)
+		}
+	})
+	// A GCS object name may begin with a slash, so a job directory of "/jobs/7" is listed under
+	// "/jobs/7/", never "jobs/7/" (another directory). A whole-bucket output lists from the root.
+	t.Run("the listing keeps the job directory as Vertex reports it", func(t *testing.T) {
+		for output, want := range map[string]string{
+			"gs://team-open//jobs/7":  "/jobs/7/",
+			"gs://team-open//jobs/7/": "/jobs/7/",
+			"gs://team-open/jobs/7":   "jobs/7/",
+			"gs://team-open/":         "",
+		} {
+			var listedPrefix atomic.Value
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+					_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"` + output + `"}}`))
+				default:
+					listedPrefix.Store(r.URL.Query().Get("prefix"))
+					_, _ = w.Write([]byte(`{"items":[]}`))
+				}
+			}))
+			key.ID = "listed"
+			key.VertexKeyConfig.BatchGCSConfig = &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-open"}}}
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			if _, bifrostErr := provider.BatchResults(ctx, []schemas.Key{key}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"}); bifrostErr != nil {
+				t.Fatalf("%s: unexpected error: %+v", output, bifrostErr.Error)
+			}
+			if got, _ := listedPrefix.Load().(string); got != want {
+				t.Errorf("%s: the listing was asked for under %q, want %q", output, got, want)
+			}
+		}
+	})
+	t.Run("the bucket refusal is kept when a later key cannot find the job", func(t *testing.T) {
+		var otherLookups atomic.Int32
+		provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "project-other") {
+				otherLookups.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"message":"job not found","status":"NOT_FOUND"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"gs://other-bucket/out/prediction-1"}}`))
+		}))
+		key.ID = "listed"
+		key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+		other := schemas.Key{ID: "other-project", Value: key.Value, VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("project-other"), Region: key.VertexKeyConfig.Region, AuthCredentials: *schemas.NewSecretVar("other-credentials"),
+		}}
+		provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(other)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+
+		_, bifrostErr := provider.BatchResults(ctx, []schemas.Key{key, other}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"})
+		if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected the bucket list 403, got %+v", bifrostErr)
+		}
+		// The 403 alone would also come from stopping at the first key's refusal.
+		if got := otherLookups.Load(); got != 1 {
+			t.Fatalf("the second key looked the job up %d times, want 1: every key is tried before the refusal is returned", got)
+		}
+	})
+	t.Run("a later key's read failure is returned ahead of the bucket refusal", func(t *testing.T) {
+		provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(r.URL.Path, "project-other"):
+				_, _ = w.Write([]byte(`{"name":"projects/project-other/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"gs://team-files/uploads/out/prediction-1"}}`))
+			case strings.Contains(r.URL.Path, "batchPredictionJobs"):
+				_, _ = w.Write([]byte(`{"name":"projects/project-123/locations/us-west1/batchPredictionJobs/1","state":"JOB_STATE_SUCCEEDED","outputInfo":{"gcsOutputDirectory":"gs://other-bucket/out/prediction-1"}}`))
+			default:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":503,"message":"backend unavailable"}}`))
+			}
+		}))
+		key.ID = "listed"
+		key.VertexKeyConfig.BatchGCSConfig = listed().VertexKeyConfig.BatchGCSConfig
+		other := schemas.Key{ID: "other-project", Value: key.Value, VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("project-other"), Region: key.VertexKeyConfig.Region, AuthCredentials: *schemas.NewSecretVar("other-credentials"),
+			BatchGCSConfig: listed().VertexKeyConfig.BatchGCSConfig,
+		}}
+		provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(other)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+
+		_, bifrostErr := provider.BatchResults(ctx, []schemas.Key{key, other}, &schemas.BifrostBatchResultsRequest{Provider: schemas.Vertex, BatchID: "1"})
+		if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected the storage 503 from the key that may read the output, got %+v", bifrostErr)
+		}
+	})
+}
+
 // A gs:// value Bifrost sends to Vertex in a request body (a fileUri merged from extra_params,
 // an embedding or Veo input, a Veo or Imagen output folder, a field only extra_params name) is read
 // or written by Vertex with the key's credentials, so it follows the key's bucket list: outside

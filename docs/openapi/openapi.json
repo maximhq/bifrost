@@ -157322,6 +157322,33 @@
                 "default": false,
                 "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool, and keep strict on tools. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy."
               },
+              "batch_gcs_config": {
+                "type": "object",
+                "description": "Cloud Storage buckets this key's Vertex file and batch operations are limited to.",
+                "properties": {
+                  "buckets": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "bucket_name": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "prefix": {
+                          "type": "string",
+                          "description": "GCS object name prefix. Names a folder, so \"jobs\" and \"jobs/\" both mean objects under \"jobs/\"."
+                        }
+                      },
+                      "required": [
+                        "bucket_name"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "aws_workload_identity": {
                 "type": "object",
                 "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Takes precedence over auth_credentials; the two must not be combined. aws_role_arn is redacted in GET responses; the other fields are identifiers and are returned in clear.",
