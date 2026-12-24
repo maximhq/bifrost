@@ -327,7 +327,8 @@ func overrideAmount(limit *registry.Limit, w *registry.LimitWindow, o *configsto
 // read once, in the order given, on its consumer's counter with what remote returns for it added, and
 // refused in its owner's name. The first limit over a token or request cap is reported at once, naming
 // every such cap it has reached. A spent cost cap is reported, the first found, only when no limit is over
-// a token or request cap. A window whose period has ended is skipped until the reset sweep or a charge
+// a token or request cap. Of a limit's own caps the token ones are named before the request ones, each in
+// the order of its windows. A window whose period has ended is skipped until the reset sweep or a charge
 // starts the next one, and a live session's continuation is not held to request caps.
 func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schemas.Limit, remote RemoteUsage) (Decision, error) {
 	if len(limits) == 0 {
@@ -341,8 +342,7 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 		if !ok {
 			continue
 		}
-		var tokens, requests bool
-		var violations []string
+		var tokens, requests []string // the caps reached, in words
 		for i := range limit.Windows {
 			w := &limit.Windows[i]
 			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
@@ -362,25 +362,23 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, limitTo)
 			}
 			if w.MaxTokens != nil && used.TotalUsage.Tokens >= *w.MaxTokens {
-				tokens = true
-				violations = append(violations, fmt.Sprintf("token limit exceeded (%d/%d, %s)", used.TotalUsage.Tokens, *w.MaxTokens, rateLimitResetCadence(&w.ResetPeriod)))
+				tokens = append(tokens, fmt.Sprintf("token limit exceeded (%d/%d, %s)", used.TotalUsage.Tokens, *w.MaxTokens, rateLimitResetCadence(&w.ResetPeriod)))
 			}
 			if !continuation && w.MaxRequests != nil && used.TotalUsage.Requests >= *w.MaxRequests {
-				requests = true
-				violations = append(violations, fmt.Sprintf("request limit exceeded (%d/%d, %s)", used.TotalUsage.Requests, *w.MaxRequests, rateLimitResetCadence(&w.ResetPeriod)))
+				requests = append(requests, fmt.Sprintf("request limit exceeded (%d/%d, %s)", used.TotalUsage.Requests, *w.MaxRequests, rateLimitResetCadence(&w.ResetPeriod)))
 			}
 		}
-		if len(violations) == 0 {
+		if len(tokens) == 0 && len(requests) == 0 {
 			continue
 		}
 		decision := DecisionRateLimited
 		switch {
-		case !requests:
+		case len(requests) == 0:
 			decision = DecisionTokenLimited
-		case !tokens:
+		case len(tokens) == 0:
 			decision = DecisionRequestLimited
 		}
-		return decision, fmt.Errorf("rate limit violated for %s: %s", limitLabel(held), violations)
+		return decision, fmt.Errorf("rate limit violated for %s: %s", limitLabel(held), append(tokens, requests...))
 	}
 	if costSpent != nil {
 		return DecisionBudgetExceeded, costSpent

@@ -393,8 +393,9 @@ func readRateLimits(ctx context.Context, db *gorm.DB, extra []LimitOwner, where 
 }
 
 // Limit is the record of one limit as its rows store it: the governance_limits row's columns,
-// embedded, and the limit's windows (its governance_limit_windows rows) in ID order, none for a
-// limit with no window. The record is shared: readers never change it.
+// embedded, and the limit's windows (its governance_limit_windows rows) in the order they were made, then in
+// ID order, none for a limit with no window. A refusal names the first spent window, so the oldest of
+// several. The record is shared: readers never change it.
 type Limit struct {
 	tables.TableLimit
 	Windows []LimitWindow
@@ -479,7 +480,7 @@ func LimitProviders(l *Limit) []string {
 }
 
 // readLimits reads the limit rows where selects, then the windows of all of them in one query, in
-// limit and ID order, each with its reset period's length, then the owners' overrides of those windows. A window whose stored quarter definition
+// the order Limit gives them, each with its reset period's length, then the owners' overrides of those windows. A window whose stored quarter definition
 // does not decode fails the read naming its limit, with configstore.ErrConfigUnreadable, rather than
 // with the bare error the read gives.
 func readLimits(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Limit, error) {
@@ -500,7 +501,7 @@ func readLimits(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB)
 	}
 	var windows []tables.TableLimitWindow
 	q := db.WithContext(ctx)
-	if err := q.Where(queryscope.InStrings(q, "limit_id", ids)).Order("limit_id").Order("id").Find(&windows).Error; err != nil {
+	if err := q.Where(queryscope.InStrings(q, "limit_id", ids)).Order("limit_id").Order("created_at").Order("id").Find(&windows).Error; err != nil {
 		return nil, undecodableLimit(ctx, db, ids, err)
 	}
 	if len(windows) == 0 {

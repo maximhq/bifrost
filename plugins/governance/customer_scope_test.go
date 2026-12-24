@@ -57,7 +57,8 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 		return false
 	}
 	ownerLimits := func(ctx *schemas.BifrostContext) ([]schemas.Limit, []schemas.Limit) {
-		return store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
+		budgets, rateLimits, _ := store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
+		return budgets, rateLimits
 	}
 	hasCustomerBudget := func(ctx *schemas.BifrostContext) bool {
 		budgets, _ := ownerLimits(ctx)

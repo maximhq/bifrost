@@ -2,6 +2,7 @@
 package governance
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -221,44 +222,23 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 	// No filtering by owner kind, which is what makes an owner this package has never heard of
 	// enforced by construction rather than by being registered somewhere. Which credential a request
 	// is governed as is settled before governance sees it, by whoever resolves its access.
-	var budgets, rateLimits, windowed []schemas.Limit
+	var held GatheredLimits
 	if limits != nil {
-		budgets, rateLimits, windowed = limits.Budgets(), limits.RateLimits(), limits.Limits()
+		held = GatheredLimits{Budgets: limits.Budgets(), RateLimits: limits.RateLimits(), Limits: limits.Limits()}
 	} else {
-		budgets, rateLimits = r.store.GlobalProviderLimits(ctx, evaluationRequest.Provider)
-		modelBudgets, modelRateLimits := r.store.GlobalModelLimits(ctx, evaluationRequest.Provider, evaluationRequest.Model)
-		budgets = append(budgets, modelBudgets...)
-		rateLimits = append(rateLimits, modelRateLimits...)
+		held.Add(r.store.GlobalProviderLimits(ctx, evaluationRequest.Provider))
+		held.Add(r.store.GlobalModelLimits(ctx, evaluationRequest.Provider, evaluationRequest.Model))
 	}
 
-	// Rate limits before budgets, as they always have been: a rate limit refuses a request that
-	// would otherwise have been affordable, and reporting the cheaper refusal first keeps the
-	// message stable for a caller that is both throttled and out of money. The limits with windows
-	// follow the same order, their token and request caps with the rate limits and their cost caps
-	// with the budgets. One check reads both, so a spent cost cap it reports waits for the budgets.
-	decision, err := r.store.CheckRateLimits(ctx, rateLimits, nil, nil)
-	windowDecision, windowErr := DecisionAllow, error(nil)
-	if err == nil && !isRateLimitViolation(decision) {
-		windowDecision, windowErr = r.store.CheckLimits(ctx, windowed, nil)
-		if !isBudgetViolation(windowDecision) {
-			decision, err = windowDecision, windowErr
+	decision, err := CheckGatheredLimits(ctx, r.store, held)
+	if err != nil || decision != DecisionAllow {
+		spent := "Rate limit"
+		if isBudgetViolation(decision) {
+			spent = "Budget"
 		}
-	}
-	if err != nil || isRateLimitViolation(decision) {
 		return &EvaluationResult{
 			Decision: decision,
-			Reason:   fmt.Sprintf("Rate limit exceeded: %s", reasonFromErr(err, decision)),
-		}
-	}
-
-	decision, err = r.store.CheckBudgets(ctx, budgets, nil)
-	if err == nil && !isBudgetViolation(decision) {
-		decision, err = windowDecision, windowErr
-	}
-	if err != nil || isBudgetViolation(decision) {
-		return &EvaluationResult{
-			Decision: decision,
-			Reason:   fmt.Sprintf("Budget exceeded: %s", reasonFromErr(err, decision)),
+			Reason:   fmt.Sprintf("%s exceeded: %s", spent, reasonFromErr(err, decision)),
 		}
 	}
 
@@ -266,6 +246,98 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 		Decision: DecisionAllow,
 		Reason:   "Request allowed by governance policy (spending checks passed)",
 	}
+}
+
+// GatheredLimits is what an attempt, or one of its payers, answers to: its budgets, its rate limits and its
+// limits with windows, each list in the order refusals report in. Gather with Add, which also keeps the
+// order between the lists.
+type GatheredLimits struct {
+	Budgets, RateLimits, Limits []schemas.Limit
+
+	places int // how many places of the order the lists fill
+}
+
+// Add appends limits gathered after the ones already held: it numbers their places on from there, keeping
+// the order they have among themselves. It writes to the slices it is given, so they must be the caller's own.
+func (g *GatheredLimits) Add(budgets, rateLimits, limits []schemas.Limit) {
+	next := g.places
+	for _, list := range [...][]schemas.Limit{budgets, rateLimits, limits} {
+		for i := range list {
+			list[i].Place += next
+			g.places = max(g.places, list[i].Place+1)
+		}
+	}
+	g.Budgets = append(g.Budgets, budgets...)
+	g.RateLimits = append(g.RateLimits, rateLimits...)
+	g.Limits = append(g.Limits, limits...)
+}
+
+// at returns the limits held at one place of the order.
+func (g GatheredLimits) at(place int) GatheredLimits {
+	only := func(list []schemas.Limit) []schemas.Limit {
+		var out []schemas.Limit
+		for _, limit := range list {
+			if limit.Place == place {
+				out = append(out, limit)
+			}
+		}
+		return out
+	}
+	return GatheredLimits{Budgets: only(g.Budgets), RateLimits: only(g.RateLimits), Limits: only(g.Limits)}
+}
+
+// lastPlace returns the highest place any limit is held at.
+func (g GatheredLimits) lastPlace() int {
+	last := 0
+	for _, list := range [...][]schemas.Limit{g.Budgets, g.RateLimits, g.Limits} {
+		for _, limit := range list {
+			last = max(last, limit.Place)
+		}
+	}
+	return last
+}
+
+// CheckGatheredLimits reports whether every one of these limits admits a request now, by store's checks. A
+// refusal names the first spent limit in the order of their places, whichever list it is in; only a refused
+// request pays for finding it.
+func CheckGatheredLimits(ctx context.Context, store GovernanceStore, held GatheredLimits) (Decision, error) {
+	decision, err := checkLists(ctx, store, held)
+	if err == nil && decision == DecisionAllow {
+		return decision, nil
+	}
+	if len(held.Limits) == 0 || len(held.Budgets)+len(held.RateLimits) == 0 {
+		return decision, err // each cap was looked for in one list, which is in order
+	}
+	// One list was read after the other, so a limit of another list that comes earlier may be spent too. Each
+	// place is checked again for a cap of the same kind: tokens and requests, or cost.
+	for place := range held.lastPlace() + 1 {
+		first, firstErr := checkLists(ctx, store, held.at(place))
+		if first != DecisionAllow && isBudgetViolation(first) == isBudgetViolation(decision) {
+			return first, firstErr
+		}
+	}
+	return decision, err // none is found any more when a reset freed the limit in between
+}
+
+// checkLists checks one list of limits after the other and returns the first refusal.
+//
+// Rate limits come before budgets: a rate limit refuses a request that would otherwise have been
+// affordable, and reporting the cheaper refusal first keeps the message stable for a caller that is both
+// throttled and out of money. The limits with windows follow the same order, their token and request caps
+// with the rate limits and their cost caps with the budgets. One check reads both, so a spent cost cap it
+// reports waits for the budgets.
+func checkLists(ctx context.Context, store GovernanceStore, held GatheredLimits) (Decision, error) {
+	if decision, err := store.CheckRateLimits(ctx, held.RateLimits, nil, nil); err != nil || isRateLimitViolation(decision) {
+		return decision, err
+	}
+	windowDecision, windowErr := store.CheckLimits(ctx, held.Limits, nil)
+	if !isBudgetViolation(windowDecision) && (windowErr != nil || windowDecision != DecisionAllow) {
+		return windowDecision, windowErr
+	}
+	if decision, err := store.CheckBudgets(ctx, held.Budgets, nil); err != nil || isBudgetViolation(decision) {
+		return decision, err
+	}
+	return windowDecision, windowErr
 }
 
 // untrackedOwnerKinds are the kinds still billed when a caller has asked for its owners' usage not

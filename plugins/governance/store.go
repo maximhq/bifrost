@@ -208,14 +208,15 @@ type GovernanceStore interface {
 	// OwnerLimits for what funds the owner whichever provider serves. GatherLimits composes them;
 	// nothing else decides who is charged. All are resolved per attempt because a request can fail
 	// over to another provider or have its model rewritten, so none of them are facts about the
-	// permit.
+	// permit. Each returns an owner's limits in every form it holds them, limits being those with
+	// windows, in slices of the caller's own; GatheredLimits.Add takes them as they come.
 
 	// GlobalProviderLimits reports the deployment's own limits on a provider, spent by every
 	// request that provider serves whatever granted it.
-	GlobalProviderLimits(ctx context.Context, provider schemas.ModelProvider) (budgets []schemas.Limit, rateLimits []schemas.Limit)
+	GlobalProviderLimits(ctx context.Context, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit)
 	// GlobalModelLimits reports the deployment's own model-config limits covering the pair,
 	// wildcard tiers included.
-	GlobalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit)
+	GlobalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit)
 	// OwnerLimits reports what funds a permit's owner whichever provider serves the request: for a
 	// virtual key, its own limits plus its team's and customer's. Not on the permit because these
 	// cannot tell one provider from another, so load balancing has no use for them and asking once
@@ -223,18 +224,18 @@ type GovernanceStore interface {
 	//
 	// This is the seam a deployment reimplements to fund requests from something other than a key.
 	// Nothing downstream asks what kind of owner answered.
-	OwnerLimits(ctx context.Context, permit schemas.Permit) (budgets []schemas.Limit, rateLimits []schemas.Limit)
+	OwnerLimits(ctx context.Context, permit schemas.Permit) (budgets, rateLimits, limits []schemas.Limit)
 	// PermitProviderLimits reports what funds a permit's use of one provider: the limits configured
 	// against that provider on the owner, and no other. These are the limits that can tell one
 	// provider from another, which is what load balancing asks about, and they are gathered again
 	// with the rest once the attempt's provider is settled. A permit describes what may be reached;
 	// what that costs is the store's to know, keyed by the permit's identity.
-	PermitProviderLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider) (budgets []schemas.Limit, rateLimits []schemas.Limit)
+	PermitProviderLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit)
 	// PermitModelLimits reports the permit owner's own model-config limits covering the pair,
 	// keyed by the permit's identity the way PermitProviderLimits is. The deployment's are not
 	// folded in, so a caller composing several owners can ask about each without gathering the
 	// same deployment rows once per owner.
-	PermitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit)
+	PermitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit)
 	// CheckBudgets reports whether any of the given budgets is exhausted, and CheckRateLimits the
 	// same for rate limits. What to check is the caller's to assemble; these only evaluate, so
 	// neither knows what kind of owner is paying.
@@ -320,8 +321,8 @@ type GovernanceStore interface {
 	// value, so a caller settling long after the request — batch accounting, which has
 	// only a stored row — can still reach the same configs.
 	CollectModelScopedGovernanceIDs(ctx context.Context, virtualKeyID string, userID string, provider schemas.ModelProvider, model string) (budgetIDs []string, rateLimitIDs []string)
-	// CollectModelScopedLimits is CollectModelScopedGovernanceIDs for limits with windows: the
-	// counters of the limits that name the model.
+	// CollectModelScopedLimits is CollectModelScopedGovernanceIDs for limits with windows, as the
+	// counters they charge. Of a limit several consumers share, only one naming the model is returned.
 	CollectModelScopedLimits(ctx context.Context, virtualKeyID string, userID string, provider schemas.ModelProvider, model string) schemas.LimitRefs
 }
 
@@ -1854,28 +1855,16 @@ func (gs *LocalGovernanceStore) CheckProviderCandidateExclusion(ctx *schemas.Bif
 	}
 
 	provider := schemas.ModelProvider(candidate.Provider)
-	budgets, rateLimits := gs.GlobalProviderLimits(ctx, provider)
-	modelBudgets, modelRateLimits := gs.ProviderScopedModelLimits(ctx, nil, provider, model)
-	budgets = append(budgets, modelBudgets...)
-	rateLimits = append(rateLimits, modelRateLimits...)
+	var held GatheredLimits
+	held.Add(gs.GlobalProviderLimits(ctx, provider))
+	held.Add(gs.ProviderScopedModelLimits(ctx, nil, provider, model))
 	if access != nil {
 		for _, permit := range access.PermitsForModel(candidate.Provider, model) {
-			permitBudgets, permitRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
-			budgets = append(budgets, permitBudgets...)
-			rateLimits = append(rateLimits, permitRateLimits...)
-			permitModelBudgets, permitModelRateLimits := gs.ProviderScopedModelLimits(ctx, permit, provider, model)
-			budgets = append(budgets, permitModelBudgets...)
-			rateLimits = append(rateLimits, permitModelRateLimits...)
+			held.Add(gs.PermitProviderLimits(ctx, permit, provider))
+			held.Add(gs.ProviderScopedModelLimits(ctx, permit, provider, model))
 		}
 	}
-
-	if decision, err := gs.CheckRateLimits(ctx, rateLimits, nil, nil); err != nil || isRateLimitViolation(decision) {
-		return decision, err
-	}
-	if decision, err := gs.CheckBudgets(ctx, budgets, nil); err != nil || isBudgetViolation(decision) {
-		return decision, err
-	}
-	return DecisionAllow, nil
+	return CheckGatheredLimits(ctx, gs, held)
 }
 
 // virtualMCPByID returns the virtual MCP definition with this row ID, nil when there is none.
@@ -2010,11 +1999,12 @@ func (gs *LocalGovernanceStore) virtualKeyOf(ctx context.Context, permit schemas
 // PermitProviderLimits reports what funds a key's use of one provider: the limits of every provider config
 // the key holds for it. Every config, not the first: two configs for one provider are funded
 // separately, and a request served by that provider draws on both. A config keeps its own row
-// identity as owner, because nothing makes a provider unique within a key.
-func (gs *LocalGovernanceStore) PermitProviderLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
+// identity as owner, because nothing makes a provider unique within a key. A key's limit with windows on a
+// provider is one of its model limits, on every model, which PermitModelLimits returns.
+func (gs *LocalGovernanceStore) PermitProviderLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit) {
 	vk := gs.virtualKeyOf(ctx, permit)
 	if vk == nil || provider == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	for i := range vk.ProviderLimits {
 		limit := &vk.ProviderLimits[i]
@@ -2025,7 +2015,7 @@ func (gs *LocalGovernanceStore) PermitProviderLimits(ctx context.Context, permit
 		budgets = append(budgets, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyProviderConfig, ownerID, vk.Name, limit.Provider, "", limit.BudgetIDs...)...)
 		rateLimits = append(rateLimits, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyProviderConfig, ownerID, vk.Name, limit.Provider, "", idList(limit.RateLimitID)...)...)
 	}
-	return budgets, rateLimits
+	return budgets, rateLimits, nil
 }
 
 // OwnerLimits reports what funds a permit's owner whichever provider serves the request: for a
@@ -2040,17 +2030,20 @@ func (gs *LocalGovernanceStore) PermitProviderLimits(ctx context.Context, permit
 // This is the seam a deployment reimplements to fund requests from something other than a key.
 // Nothing downstream asks what kind of owner came back, so answering with a project's limits, or a
 // user's, or both according to how that deployment is configured, needs no other path to change.
-func (gs *LocalGovernanceStore) OwnerLimits(ctx context.Context, permit schemas.Permit) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
+//
+// A key's own limits with windows are model limits on everything, which PermitModelLimits returns, and
+// teams and customers hold none.
+func (gs *LocalGovernanceStore) OwnerLimits(ctx context.Context, permit schemas.Permit) (budgets, rateLimits, limits []schemas.Limit) {
 	vk := gs.virtualKeyOf(ctx, permit)
 	if vk == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	budgets = grant.LimitsOwnedBy(grant.LimitOwnerVirtualKey, vk.ID, vk.Name, "", "", vk.BudgetIDs...)
 	rateLimits = grant.LimitsOwnedBy(grant.LimitOwnerVirtualKey, vk.ID, vk.Name, "", "", idList(vk.RateLimitID)...)
 
 	orgBudgets, orgRateLimits := gs.organizationLimitsForVirtualKey(ctx, vk)
-	return append(budgets, orgBudgets...), append(rateLimits, orgRateLimits...)
+	return append(budgets, orgBudgets...), append(rateLimits, orgRateLimits...), nil
 }
 
 // The team and customer rows an owner sits under, read straight from the in-memory maps.
@@ -2488,29 +2481,34 @@ func (gs *LocalGovernanceStore) OwnerLimitsFor(ctx context.Context, scope, scope
 func (gs *LocalGovernanceStore) ownerLimitsFor(scope, scopeID string, provider *string, model string, targets []string) []*registry.Limit {
 	var out []*registry.Limit
 	gs.eachPlaceFor(model, provider, targets, func(modelKey string, prov *string) {
-		key := limitIndexKey{scope: scope, scopeID: scopeID, model: modelKey}
-		if prov != nil {
-			key.provider = *prov
-		}
-		id, ok := gs.limitIndex.Get(key)
-		if !ok {
-			return
-		}
-		for _, l := range out {
-			if l.ID == id {
-				return
-			}
-		}
-		if l, ok := gs.live.Collections.Limits.Get(id); ok {
+		l := gs.limitAt(scope, scopeID, modelKey, prov)
+		if l != nil && !slices.ContainsFunc(out, func(held *registry.Limit) bool { return held.ID == l.ID }) {
 			out = append(out, l)
 		}
 	})
 	return out
 }
 
+// limitAt returns the limit with windows the owner (scope, scopeID) has at one place eachPlaceFor visits,
+// nil when there is none.
+func (gs *LocalGovernanceStore) limitAt(scope, scopeID, modelKey string, provider *string) *registry.Limit {
+	key := limitIndexKey{scope: scope, scopeID: scopeID, model: modelKey}
+	if provider != nil {
+		key.provider = *provider
+	}
+	id, ok := gs.limitIndex.Get(key)
+	if !ok {
+		return nil
+	}
+	l, _ := gs.live.Collections.Limits.Get(id)
+	return l
+}
+
 // CollectModelScopedLimits returns the counters of the limits with windows that name the model, over the
-// scopes CollectModelScopedGovernanceIDs walks. A limit on every model is left out: it was charged when
-// the job was created, by the owners that paid for it, which is not for settlement to decide again.
+// scopes CollectModelScopedGovernanceIDs walks, and of its owner's limits the ones on every model too, as
+// that does for model configs: the caller leaves out what the job's create was charged to. A limit on every
+// model that counts one of several consumers is left out here: it was charged when the job was created, by
+// the consumer that paid for it, which is not for settlement to decide again.
 func (gs *LocalGovernanceStore) CollectModelScopedLimits(ctx context.Context, virtualKeyID string, userID string, provider schemas.ModelProvider, model string) schemas.LimitRefs {
 	providerName := providerPtrFor(provider)
 	targets := gs.aliasTargets(ctx, providerName, model)
@@ -2519,7 +2517,7 @@ func (gs *LocalGovernanceStore) CollectModelScopedLimits(ctx context.Context, vi
 	collect := func(scope, scopeID, consumerType, consumerID string) {
 		for _, l := range gs.ownerLimitsFor(scope, scopeID, providerName, model, targets) {
 			ref := schemas.LimitRef{ID: l.ID, ConsumerType: consumerType, ConsumerID: consumerID}
-			if l.Model != modelConfigWildcard && !seen[ref] {
+			if (l.Model != modelConfigWildcard || schemas.CountsForOwner(consumerType, consumerID)) && !seen[ref] {
 				seen[ref] = true
 				refs = append(refs, ref)
 			}
@@ -4301,7 +4299,7 @@ type ScopedID struct {
 // virtual_key set without this package needing to know their scope semantics.
 // Must be fast and non-blocking (in-memory only) — called on every request.
 //
-// modelConfigScopesFor does not consult these resolvers: a caller wanting one of these scopes
+// modelConfigScopeOf does not consult these resolvers: a caller wanting one of these scopes
 // enforced passes it to ScopedModelLimits / ProviderScopedModelLimitsInScope, where the ScopedID's
 // Kind is what a refusal names as the owner of the limit that ran out; see ScopedID.
 type ExtraScopedIDsResolver func(ctx context.Context, virtualKeyID, userID string) []ScopedID
@@ -4363,46 +4361,39 @@ func (gs *LocalGovernanceStore) ScopedModelConfigs(scope, scopeID string) []*reg
 // store resolves one permit per credential, so there is nothing to pick between, and one limit
 // reached twice is still one limit once the list is settled.
 //
-// No owner this store knows holds a limit with windows, so limits is nil.
+// Each owner's limits are added in that order, which Add records on them: a refusal names the first spent
+// one whichever list it is in.
 func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit, err error) {
 	// A request naming no provider and no model (a relay call, an MCP tool execution) still walks
 	// the model-config scopes: only the all-models, all-providers tier can match then, and that
 	// tier is where a key's own budget and rate limit live since the model-config migration.
 	// Provider- and model-specific tiers cannot match an empty pair, so they never reach it.
-	budgets, rateLimits = gs.GlobalProviderLimits(ctx, provider)
+	var held GatheredLimits
+	held.Add(gs.GlobalProviderLimits(ctx, provider))
 	targets := gs.aliasTargets(ctx, providerPtrFor(provider), model)
 	// Recorded for limitsForKeyThatRan, but not by its own charge-time walk: the record is what the
 	// check answered to.
 	if len(targets) > 0 && ctx != nil && ctx.Value(chargedKeyContext) == nil {
 		ctx.SetValue(aliasLimitTargetsContext, settledAliasTargets{provider: provider, model: model, targets: targets})
 	}
-	globalModelBudgets, globalModelRateLimits := gs.globalModelLimits(ctx, provider, model, targets)
-	budgets = append(budgets, globalModelBudgets...)
-	rateLimits = append(rateLimits, globalModelRateLimits...)
+	held.Add(gs.globalModelLimits(ctx, provider, model, targets))
 	if access == nil {
-		return budgets, rateLimits, nil, nil
+		return held.Budgets, held.RateLimits, held.Limits, nil
 	}
 	carried := access.Bases()
 	if scoping := access.Scoping(); scoping != nil {
 		carried = append(carried, scoping)
 	}
 	for _, permit := range carried {
-		ownedBudgets, ownedRateLimits := gs.OwnerLimits(ctx, permit)
-		budgets = append(budgets, ownedBudgets...)
-		rateLimits = append(rateLimits, ownedRateLimits...)
-
+		held.Add(gs.OwnerLimits(ctx, permit))
 		// The owner's own model limits, gathered per permit because they are keyed by the
 		// permit's identity.
-		modelBudgets, modelRateLimits := gs.permitModelLimits(ctx, permit, provider, model, targets)
-		budgets = append(budgets, modelBudgets...)
-		rateLimits = append(rateLimits, modelRateLimits...)
+		held.Add(gs.permitModelLimits(ctx, permit, provider, model, targets))
 	}
 	for _, permit := range access.PermitsForModel(string(provider), model) {
-		providerBudgets, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
-		budgets = append(budgets, providerBudgets...)
-		rateLimits = append(rateLimits, providerRateLimits...)
+		held.Add(gs.PermitProviderLimits(ctx, permit, provider))
 	}
-	return budgets, rateLimits, nil, nil
+	return held.Budgets, held.RateLimits, held.Limits, nil
 }
 
 // GetBudgetAndRateLimitStatus implements GovernanceStore. It gathers what the request would answer to
@@ -4461,19 +4452,20 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.Bifrost
 // something other than a key can ask the same narrow question over its own baseline-aware checks,
 // which this package's cannot answer for it. GlobalModelLimits answers with every model-config
 // tier, including the ones that cover every provider, and those cannot tell one candidate from
-// another; the model-config limits that can are ProviderScopedModelLimits's to report.
-func (gs *LocalGovernanceStore) GlobalProviderLimits(ctx context.Context, provider schemas.ModelProvider) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
+// another; the model-config limits that can are ProviderScopedModelLimits's to report. That includes a
+// limit with windows on everything a provider serves, so none is reported here.
+func (gs *LocalGovernanceStore) GlobalProviderLimits(ctx context.Context, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit) {
 	providerName := string(provider)
 	p, ok := gs.live.Collections.Providers.Get(providerName)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	return grant.LimitsOwnedBy(grant.LimitOwnerProvider, providerName, providerName, providerName, "", idList(p.BudgetID)...),
-		grant.LimitsOwnedBy(grant.LimitOwnerProvider, providerName, providerName, providerName, "", idList(p.RateLimitID)...)
+		grant.LimitsOwnedBy(grant.LimitOwnerProvider, providerName, providerName, providerName, "", idList(p.RateLimitID)...), nil
 }
 
-// ProviderScopedModelLimits reports the model-config limits that can tell one
-// load-balancing candidate from another for this model: the configs scoped to the candidate's
+// ProviderScopedModelLimits reports the model limits that can tell one
+// load-balancing candidate from another for this model: the ones scoped to the candidate's
 // provider, exact pair and all-models-on-the-provider, in the scope the permit selects (the
 // deployment's own for nil, the owner's otherwise).
 //
@@ -4482,8 +4474,8 @@ func (gs *LocalGovernanceStore) GlobalProviderLimits(ctx context.Context, provid
 // answers the same for every candidate, so it can only exclude all of them at once, which is a
 // refusal for the funnel to state with a reason rather than load balancing quietly running out of
 // options.
-func (gs *LocalGovernanceStore) ProviderScopedModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
-	return gs.providerScopedModelLimitsInScopes(ctx, modelConfigScopesFor(permit), provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model))
+func (gs *LocalGovernanceStore) ProviderScopedModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit) {
+	return gs.modelLimitsInScope(modelConfigScopeOf(permit), provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model), true)
 }
 
 // ProviderScopedModelLimitsInScope is ProviderScopedModelLimits over one named scope, attributed to
@@ -4492,55 +4484,56 @@ func (gs *LocalGovernanceStore) ProviderScopedModelLimits(ctx context.Context, p
 // a scope no permit stands for, and a provider-scoped one of those prices the caller out of that
 // provider exactly as a permit's would. Load balancing has to ask about it the same way, or it
 // routes to a provider the funnel then refuses.
-func (gs *LocalGovernanceStore) ProviderScopedModelLimitsInScope(ctx context.Context, scope, scopeID string, kind grant.LimitOwnerKind, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
+func (gs *LocalGovernanceStore) ProviderScopedModelLimitsInScope(ctx context.Context, scope, scopeID string, kind grant.LimitOwnerKind, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit) {
 	if scope == "" || scopeID == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return gs.providerScopedModelLimitsInScopes(ctx, []limitScope{{name: scope, id: scopeID, kind: kind}}, provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model))
+	return gs.modelLimitsInScope(limitScope{name: scope, id: scopeID, kind: kind}, provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model), true)
 }
 
-// providerScopedModelLimitsInScopes is modelLimitsInScopes narrowed to the configs that name the
-// provider. The walk is collectModelConfigsFor's, filtered rather than reimplemented, so which
-// configs cover a pair has exactly one answer and routing's subset of it cannot drift from the
-// funnel's.
-func (gs *LocalGovernanceStore) providerScopedModelLimitsInScopes(ctx context.Context, scopes []limitScope, provider schemas.ModelProvider, model string, targets []string) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
-	providerName := string(provider)
-	for _, scope := range scopes {
-		for _, mc := range gs.collectModelConfigsFor(ctx, scope.name, scope.id, model, &providerName, targets) {
-			if mc == nil || mc.Provider == nil {
-				continue
-			}
-			budgets = append(budgets, grant.LimitsOwnedBy(scope.kind, mc.ID, modelConfigDisplayName(mc), providerName, model, mc.BudgetIDs...)...)
-			rateLimits = append(rateLimits, grant.LimitsOwnedBy(scope.kind, mc.ID, modelConfigDisplayName(mc), providerName, model, idList(mc.RateLimitID)...)...)
-		}
-	}
-	return budgets, rateLimits
-}
-
-// modelLimitsInScopes names the model-config limits covering the pair in the given scopes.
-// collectModelConfigsFor walks the four tiers, most specific first: exact pair, exact model on any
-// provider, any model on this provider, any model anywhere.
+// modelLimitsInScope names the limits of one scope covering the pair, its model configs' budgets and rate
+// limits and its limits with windows, each list most specific first as eachPlaceFor walks the places: exact
+// pair, exact model on any provider, any model on this provider, any model anywhere. onProviderOnly keeps
+// the ones that name the provider, so routing's subset cannot drift from what a request is held to. Each
+// limit's Place is the visit that found it, since the lists alone do not say which came first.
 //
-// A request with no model still walks the scopes: only the wildcard tiers can match then, and an
+// A request with no model still walks the scope: only the wildcard places can match then, and an
 // all-models budget covers a request whatever it runs. Batch creation is the case that carries no
 // top-level model, and skipping the walk there left the unscoped budget a key was created with
 // unchecked and never bumped.
-func (gs *LocalGovernanceStore) modelLimitsInScopes(ctx context.Context, scopes []limitScope, provider schemas.ModelProvider, model string, targets []string) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
+func (gs *LocalGovernanceStore) modelLimitsInScope(scope limitScope, provider schemas.ModelProvider, model string, targets []string, onProviderOnly bool) (budgets, rateLimits, limits []schemas.Limit) {
 	providerName := string(provider)
-	var providerArg *string
-	if providerName != "" {
-		providerArg = &providerName
-	}
-	for _, scope := range scopes {
-		for _, mc := range gs.collectModelConfigsFor(ctx, scope.name, scope.id, model, providerArg, targets) {
-			if mc == nil {
-				continue
-			}
-			budgets = append(budgets, grant.LimitsOwnedBy(scope.kind, mc.ID, modelConfigDisplayName(mc), providerName, model, mc.BudgetIDs...)...)
-			rateLimits = append(rateLimits, grant.LimitsOwnedBy(scope.kind, mc.ID, modelConfigDisplayName(mc), providerName, model, idList(mc.RateLimitID)...)...)
+	var configs []string // the model configs already named
+	place := -1
+	gs.eachPlaceFor(model, providerPtrFor(provider), targets, func(modelKey string, prov *string) {
+		place++
+		if onProviderOnly && prov == nil {
+			return
 		}
-	}
-	return budgets, rateLimits
+		if mc := gs.modelConfigAt(modelConfigStoreKey(scope.name, scope.id, modelKey, prov)); mc != nil && !slices.Contains(configs, mc.ID) {
+			configs = append(configs, mc.ID)
+			found := schemas.Limit{OwnerKind: string(scope.kind), OwnerID: mc.ID, OwnerName: modelConfigDisplayName(mc), Provider: providerName, Model: model, Place: place}
+			for _, found.ID = range mc.BudgetIDs {
+				if found.ID != "" {
+					budgets = append(budgets, found)
+				}
+			}
+			if found.ID = mc.RateLimitID; found.ID != "" {
+				rateLimits = append(rateLimits, found)
+			}
+		}
+		if scope.profile {
+			return
+		}
+		l := gs.limitAt(scope.name, scope.id, modelKey, prov)
+		if l == nil || slices.ContainsFunc(limits, func(held schemas.Limit) bool { return held.ID == l.ID }) {
+			return
+		}
+		limits = append(limits, schemas.Limit{
+			ID: l.ID, OwnerKind: string(scope.kind), OwnerID: l.ID, OwnerName: modelLimitName(l.Model, l.Provider), Provider: providerName, Model: model, Place: place,
+		})
+	})
+	return budgets, rateLimits, limits
 }
 
 // GlobalModelLimits reports the deployment's own model-config limits covering the pair.
@@ -4551,14 +4544,14 @@ func (gs *LocalGovernanceStore) modelLimitsInScopes(ctx context.Context, scopes 
 // per scope instead of a scan over every model config the deployment has. The caller gathers these
 // into the attempt's settled limits rather than storing them anywhere longer-lived, so one
 // attempt's limits are never charged to the next.
-func (gs *LocalGovernanceStore) GlobalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string) ([]schemas.Limit, []schemas.Limit) {
+func (gs *LocalGovernanceStore) GlobalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit) {
 	return gs.globalModelLimits(ctx, provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model))
 }
 
 // globalModelLimits is GlobalModelLimits with the alias targets already resolved, so a caller
 // gathering several scopes for one attempt resolves them once.
-func (gs *LocalGovernanceStore) globalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string, targets []string) ([]schemas.Limit, []schemas.Limit) {
-	return gs.modelLimitsInScopes(ctx, modelConfigScopesFor(nil), provider, model, targets)
+func (gs *LocalGovernanceStore) globalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string, targets []string) (budgets, rateLimits, limits []schemas.Limit) {
+	return gs.modelLimitsInScope(modelConfigScopeOf(nil), provider, model, targets, false)
 }
 
 // providerPtrFor is the provider argument of a model-config lookup: nil when no provider is named.
@@ -4574,21 +4567,21 @@ func providerPtrFor(provider schemas.ModelProvider) *string {
 // scope the permit's identity selects and no other: the deployment's rows are GlobalModelLimits's
 // to report, so a caller composing several owners never gathers them once per owner. Per attempt
 // for the reasons on GlobalModelLimits.
-func (gs *LocalGovernanceStore) PermitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) ([]schemas.Limit, []schemas.Limit) {
+func (gs *LocalGovernanceStore) PermitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit) {
 	if permit == nil || permit.ID() == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	return gs.permitModelLimits(ctx, permit, provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model))
 }
 
 // permitModelLimits is PermitModelLimits with the alias targets already resolved.
-func (gs *LocalGovernanceStore) permitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string, targets []string) ([]schemas.Limit, []schemas.Limit) {
+func (gs *LocalGovernanceStore) permitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string, targets []string) (budgets, rateLimits, limits []schemas.Limit) {
 	if permit == nil || permit.ID() == "" {
 		// A permit selects the scope, so no permit selects nothing: falling through would answer
 		// with the deployment's rows under a method that promised one owner's.
-		return nil, nil
+		return nil, nil, nil
 	}
-	return gs.modelLimitsInScopes(ctx, modelConfigScopesFor(permit), provider, model, targets)
+	return gs.modelLimitsInScope(modelConfigScopeOf(permit), provider, model, targets, false)
 }
 
 // ScopedModelLimits reports the model-config limits covering the pair in one named scope, attributed
@@ -4597,12 +4590,12 @@ func (gs *LocalGovernanceStore) permitModelLimits(ctx context.Context, permit sc
 // The scope is named directly rather than derived from a permit, because a scope can belong to an
 // identity no permit stands for: a store layered on this one may impose per-model limits on the
 // caller themselves, whose rows are keyed by a scope this package has no permit type for. What
-// covers a pair stays modelLimitsInScopes's single answer.
-func (gs *LocalGovernanceStore) ScopedModelLimits(ctx context.Context, scope, scopeID string, kind grant.LimitOwnerKind, provider schemas.ModelProvider, model string) ([]schemas.Limit, []schemas.Limit) {
+// covers a pair stays modelLimitsInScope's single answer.
+func (gs *LocalGovernanceStore) ScopedModelLimits(ctx context.Context, scope, scopeID string, kind grant.LimitOwnerKind, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit) {
 	if scope == "" || scopeID == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return gs.modelLimitsInScopes(ctx, []limitScope{{name: scope, id: scopeID, kind: kind}}, provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model))
+	return gs.modelLimitsInScope(limitScope{name: scope, id: scopeID, kind: kind}, provider, model, gs.aliasTargets(ctx, providerPtrFor(provider), model), false)
 }
 
 // limitScope is one model-config scope to resolve limits from, with the owner kind its limits are
@@ -4611,27 +4604,26 @@ type limitScope struct {
 	name string
 	id   string
 	kind grant.LimitOwnerKind
+	// profile marks the scope of an access profile's permit. Its limits with windows belong to the profile and
+	// count under each holder, neither of which the permit's ID names, so the store that knows the holders
+	// gathers them.
+	profile bool
 }
 
-// modelConfigScopesFor lists the model-config scopes one permit selects: the deployment's global
+// modelConfigScopeOf is the model-config scope one permit selects: the deployment's global
 // scope for a nil permit, and the permit owner's own scope otherwise.
 //
 // The owner's scope is keyed by the permit's identity rather than by a virtual key, so a permit
 // from any other kind of owner is looked up the same way without this needing to know what it is.
 // One permit, one owner's scope: whoever gathers an attempt's limits asks once per permit it means
 // to charge, which is what lets it charge one owner among several without collecting the others.
-func modelConfigScopesFor(permit schemas.Permit) []limitScope {
+func modelConfigScopeOf(permit schemas.Permit) limitScope {
 	if permit == nil || permit.ID() == "" {
-		return []limitScope{{
-			name: configstoreTables.ModelConfigScopeGlobal,
-			kind: grant.LimitOwnerModelConfig,
-		}}
+		return limitScope{name: configstoreTables.ModelConfigScopeGlobal, kind: grant.LimitOwnerModelConfig}
 	}
-	return []limitScope{{
-		name: modelConfigScopeFor(permit.Type()),
-		id:   permit.ID(),
-		kind: scopedModelConfigKind(permit.Type()),
-	}}
+	scope := limitScope{name: modelConfigScopeFor(permit.Type()), id: permit.ID(), kind: scopedModelConfigKind(permit.Type())}
+	scope.profile = scope.name == configstoreTables.ModelConfigScopeAccessProfile || scope.name == configstoreTables.ModelConfigScopeEntityAccessProfile
+	return scope
 }
 
 // modelConfigScopeFor is the scope a permit owner's own model configs are stored under.
@@ -4686,10 +4678,15 @@ func scopedModelConfigKind(permitType string) grant.LimitOwnerKind {
 
 // modelConfigDisplayName is what a refusal calls a model config's limit.
 func modelConfigDisplayName(mc *registry.ModelConfig) string {
-	if mc.Provider != nil && *mc.Provider != "" {
-		return fmt.Sprintf("%s on %s", mc.ModelName, *mc.Provider)
+	return modelLimitName(mc.ModelName, mc.Provider)
+}
+
+// modelLimitName is what a refusal calls a limit on model, on provider when it names one.
+func modelLimitName(model string, provider *string) string {
+	if provider != nil && *provider != "" {
+		return model + " on " + *provider
 	}
-	return mc.ModelName
+	return model
 }
 
 // CheckBudgets reports whether any of the given budgets is exhausted.

@@ -364,6 +364,11 @@ type Limit struct {
 	// recorded on a log row or named in a refusal can say what it was scoped to.
 	Provider string
 	Model    string
+
+	// Place is where the limit comes in the order refusals report in, lowest first. An attempt's limits are
+	// held in one list per kind, which says nothing of the order between kinds. Limits gathered together
+	// share a place, and there the kinds keep the order they are checked in.
+	Place int
 }
 
 // Ref names the counter the limit charges: its ID and its consumer.
