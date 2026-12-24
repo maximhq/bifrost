@@ -89,6 +89,30 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 		return conn, nil
 	}
 
+	return p.reserveAndDial(key, headers, proxyConfig)
+}
+
+// GetFresh dials a new connection for key and never borrows an idle one. It reserves pool capacity
+// like Get, unwinds the reservation when the dial fails, and marks the connection so that Return
+// discards it instead of idling it: a connection dialed with one caller's headers is never handed
+// to another caller. Release it exactly once with Return or Discard.
+func (p *Pool) GetFresh(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("pool is closed")
+	}
+	conn, err := p.reserveAndDial(key, headers, proxyConfig)
+	if err != nil {
+		return nil, err
+	}
+	conn.freshOnly = true
+	return conn, nil
+}
+
+// reserveAndDial checks capacity, reserves an in-flight slot and dials. It must be called with
+// p.mu held and returns with it released.
+func (p *Pool) reserveAndDial(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
 	// Check total capacity (idle + in-flight) before dialing
 	totalIdle := 0
 	for _, c := range p.idle {
@@ -119,7 +143,7 @@ func (p *Pool) Return(conn *UpstreamConn) {
 	if conn == nil || conn.IsClosed() {
 		return
 	}
-	if p.isExpired(conn) {
+	if conn.freshOnly || p.isExpired(conn) {
 		conn.Close()
 		p.mu.Lock()
 		p.inFlight--

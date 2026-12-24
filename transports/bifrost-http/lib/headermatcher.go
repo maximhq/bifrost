@@ -204,6 +204,31 @@ func CaptureForwardCandidates(m *ProviderForwardMatcher, global *HeaderMatcher, 
 	return fc.finish()
 }
 
+// CaptureSessionForwardCandidates captures provider-level forwarding candidates from the headers a
+// realtime or WebSocket session presented at setup, keyed by lowercased name with each name's
+// values in wire order, using the store's capture matcher and global filter. Nil when no provider
+// has a list or nothing matches. The capture matcher is checked first, an atomic load, so with no
+// list anywhere it takes no lock and allocates nothing. Names are visited in map order: the order
+// of distinct names carries no meaning on the wire, and Connection nominations are applied after
+// the walk. O(H * (1 + U) * L) for H header values.
+func CaptureSessionForwardCandidates(store HandlerStore, headers map[string][]string) *schemas.ForwardCandidates {
+	if store == nil || len(headers) == 0 {
+		return nil
+	}
+	matcher := store.GetProviderForwardMatcher()
+	if matcher == nil {
+		return nil
+	}
+	fc := newForwardCapture(matcher, store.GetHeaderMatcher(), store.GetMCPHeaderCombinedAllowlist())
+	for name, values := range headers {
+		lower := strings.ToLower(name)
+		for _, v := range values {
+			fc.observe(lower, []byte(v))
+		}
+	}
+	return fc.finish()
+}
+
 // MatchesDenyNil reports whether a lowercased name matches the global denylist; false for a nil
 // matcher.
 func (m *HeaderMatcher) MatchesDenyNil(headerName string) bool {
