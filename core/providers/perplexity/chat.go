@@ -1,6 +1,8 @@
 package perplexity
 
 import (
+	"maps"
+
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -52,7 +54,7 @@ func ToPerplexityChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) *
 
 		// Handle extra parameters for Perplexity-specific fields
 		if bifrostReq.Params.ExtraParams != nil {
-			perplexityReq.ExtraParams = bifrostReq.Params.ExtraParams
+			perplexityReq.ExtraParams = maps.Clone(bifrostReq.Params.ExtraParams)
 			// Search-related parameters
 			if searchMode, ok := schemas.SafeExtractStringPointer(bifrostReq.Params.ExtraParams["search_mode"]); ok {
 				delete(perplexityReq.ExtraParams, "search_mode")
@@ -166,7 +168,8 @@ func ToPerplexityChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) *
 					var webSearchOptions []WebSearchOption
 					updatedWebSearchOptionsSlice := make([]interface{}, 0, len(webSearchOptionsSlice))
 					for _, optionInterface := range webSearchOptionsSlice {
-						if optionMap, ok := optionInterface.(map[string]interface{}); ok {
+						if sourceOptionMap, ok := optionInterface.(map[string]interface{}); ok {
+							optionMap := maps.Clone(sourceOptionMap)
 							option := WebSearchOption{}
 
 							if searchContextSize, ok := schemas.SafeExtractStringPointer(optionMap["search_context_size"]); ok {
@@ -186,7 +189,8 @@ func ToPerplexityChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) *
 
 							// Handle user_location
 							if userLocationParam, ok := schemas.SafeExtractFromMap(optionMap, "user_location"); ok {
-								if userLocationMap, ok := userLocationParam.(map[string]interface{}); ok {
+								if sourceUserLocationMap, ok := userLocationParam.(map[string]interface{}); ok {
+									userLocationMap := maps.Clone(sourceUserLocationMap)
 									userLocation := &WebSearchOptionUserLocation{}
 
 									if latitude, ok := schemas.SafeExtractFloat64Pointer(userLocationMap["latitude"]); ok {
@@ -239,11 +243,13 @@ func ToPerplexityChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) *
 
 			// Handle media_response
 			if mediaResponseParam, ok := schemas.SafeExtractFromMap(bifrostReq.Params.ExtraParams, "media_response"); ok {
-				if mediaResponseMap, ok := mediaResponseParam.(map[string]interface{}); ok {
+				if sourceMediaResponseMap, ok := mediaResponseParam.(map[string]interface{}); ok {
+					mediaResponseMap := maps.Clone(sourceMediaResponseMap)
 					mediaResponse := &MediaResponse{}
 
 					if overridesParam, ok := schemas.SafeExtractFromMap(mediaResponseMap, "overrides"); ok {
-						if overridesMap, ok := overridesParam.(map[string]interface{}); ok {
+						if sourceOverridesMap, ok := overridesParam.(map[string]interface{}); ok {
+							overridesMap := maps.Clone(sourceOverridesMap)
 							overrides := MediaResponseOverrides{}
 
 							if returnVideos, ok := schemas.SafeExtractBoolPointer(overridesMap["return_videos"]); ok {
