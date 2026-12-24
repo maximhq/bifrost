@@ -856,7 +856,7 @@ func (m *MCPManager) refreshServerInstructions(ctx context.Context, config *sche
 	}
 	// Discovery also lists tools; only the instructions are taken, since the caller's
 	// own path is authoritative for tools and two writers could disagree.
-	discovery, err := m.discoverWithHeaders(attemptCtx, config, headers, 0)
+	discovery, err := m.discoverWithHeaders(attemptCtx, config, headers, 0, skipWarnPartial)
 	if err != nil {
 		m.logger.Debug("%s Instructions refresh failed for %s: %v — keeping the installed text", MCPLogPrefix, config.Name, err)
 		return false
@@ -1009,7 +1009,7 @@ func (m *MCPManager) RefreshClientTools(ctx context.Context, clientID string) (i
 		bfCtx := schemas.NewBifrostContext(attemptCtx, schemas.NoDeadline)
 		bfCtx.SetValue(schemas.BifrostContextKeyMCPHealthCheckRequest, true)
 
-		tools, err := m.runListToolsWithHooks(bfCtx, conn, config.Name)
+		tools, err := m.runListToolsWithHooks(bfCtx, conn, config.Name, skipWarnSync)
 		if err != nil {
 			return 0, fmt.Errorf("failed to list tools for MCP client %s: %w", config.Name, err)
 		}
@@ -1354,7 +1354,7 @@ func (m *MCPManager) VerifyClient(ctx context.Context, config *schemas.MCPClient
 	for k := range authHeaders {
 		headers[k] = authHeaders.Get(k)
 	}
-	return m.verifyHeadersConnection(ctx, config, headers, 0, true)
+	return m.verifyHeadersConnection(ctx, config, headers, 0, verificationSkipWarnMode(ctx), true)
 }
 
 // stdioCommandError reports, without starting the process or running any hook, whether a stdio
@@ -1382,12 +1382,21 @@ func stdioCommandError(config *schemas.MCPClientConfig) error {
 //   - map[string]schemas.ChatTool: discovered tools keyed by prefixed name
 //   - error: any error during verification
 func (m *MCPManager) VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error) {
-	return m.verifyPerUserOAuthConnection(ctx, config, accessToken, 0)
+	return m.verifyPerUserOAuthConnection(ctx, config, accessToken, 0, verificationSkipWarnMode(ctx))
+}
+
+// verificationSkipWarnMode records warnings for saved caller sessions without pruning
+// names seen by other callers. Pre-save verification leaves the record untouched.
+func verificationSkipWarnMode(ctx context.Context) skipWarnMode {
+	if ctx.Value(schemas.BifrostContextKeyMCPSavedSessionRefresh) == true {
+		return skipWarnPartial
+	}
+	return skipWarnUnsaved
 }
 
 // verifyPerUserOAuthConnection is VerifyPerUserOAuthConnection; eachList > 0 gives each resources and
 // prompts list its own budget (see listResourcesAndPrompts).
-func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string, eachList time.Duration) (*schemas.MCPDiscovery, error) {
+func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string, eachList time.Duration, mode skipWarnMode) (*schemas.MCPDiscovery, error) {
 	if config.ConnectionString == nil || config.ConnectionString.GetValue() == "" {
 		return nil, fmt.Errorf("connection URL is required for per-user OAuth verification")
 	}
@@ -1513,7 +1522,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 
 	// Discover tools through the list_tools plugin gate. PostHook may filter or augment
 	// the discovered set.
-	tools, err := m.runListToolsWithHooks(verifyCtx, tempClient, config.Name)
+	tools, err := m.runListToolsWithHooks(verifyCtx, tempClient, config.Name, mode)
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover tools during verification: %w", err)
 	}
@@ -1562,14 +1571,14 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 //   - map[string]schemas.ChatTool: discovered tools keyed by prefixed name
 //   - error: any error during verification
 func (m *MCPManager) VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string) (*schemas.MCPDiscovery, error) {
-	return m.verifyHeadersConnection(ctx, config, userHeaders, 0, false)
+	return m.verifyHeadersConnection(ctx, config, userHeaders, 0, verificationSkipWarnMode(ctx), false)
 }
 
 // verifyHeadersConnection is VerifyHeadersConnection; eachList as in verifyPerUserOAuthConnection.
 // keepSignerRefusal keeps an aws_sigv4 signer refusal behind a failed gate's error, as
 // connectGateFailure does for a connect, for the check a client gets before it is saved; the
 // per-user and discovery callers get the gate's text alone, which their retry classifiers read.
-func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string, eachList time.Duration, keepSignerRefusal bool) (*schemas.MCPDiscovery, error) {
+func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string, eachList time.Duration, mode skipWarnMode, keepSignerRefusal bool) (*schemas.MCPDiscovery, error) {
 	if config.ConnectionString == nil || config.ConnectionString.GetValue() == "" {
 		return nil, fmt.Errorf("connection URL is required for per-user headers verification")
 	}
@@ -1700,7 +1709,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 		return nil, fmt.Errorf("headers verification was short-circuited by plugin; cannot discover tools without a live connection")
 	}
 
-	tools, err := m.runListToolsWithHooks(verifyCtx, tempClient, config.Name)
+	tools, err := m.runListToolsWithHooks(verifyCtx, tempClient, config.Name, mode)
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover tools during verification: %w", err)
 	}
@@ -1751,7 +1760,7 @@ func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *sche
 	err := m.credStore.TryAdminConnectionHeaders(ctx, config, func(headers http.Header) (bool, error) {
 		tried = true
 		var discErr error
-		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList)
+		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList, skipWarnSync)
 		return discErr != nil && isAuthFailureErrorText(discErr.Error()), discErr
 	})
 	if err != nil && !tried {
@@ -1766,7 +1775,7 @@ func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *sche
 // discoverWithHeaders runs the one-shot connect-discover-close cycle with a
 // credential already resolved by the caller: the bearer it carries for the
 // OAuth-shaped auth types, the headers themselves for the rest.
-func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MCPClientConfig, headers http.Header, eachList time.Duration) (*schemas.MCPDiscovery, error) {
+func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MCPClientConfig, headers http.Header, eachList time.Duration, mode skipWarnMode) (*schemas.MCPDiscovery, error) {
 	// Empty AuthType is "headers" everywhere else (see UpdateClient); without this it
 	// fell to the default below and refused discovery for any client that never set one.
 	authType := config.AuthType
@@ -1783,14 +1792,14 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 		if accessToken == "" {
 			return nil, fmt.Errorf("admin credential resolved no access token")
 		}
-		return m.verifyPerUserOAuthConnection(ctx, config, accessToken, eachList)
+		return m.verifyPerUserOAuthConnection(ctx, config, accessToken, eachList, mode)
 	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
 		// aws_sigv4 resolves no headers: the HTTP client signs each request.
 		userHeaders := make(map[string]string, len(headers))
 		for k := range headers {
 			userHeaders[k] = headers.Get(k)
 		}
-		return m.verifyHeadersConnection(ctx, config, userHeaders, eachList, false)
+		return m.verifyHeadersConnection(ctx, config, userHeaders, eachList, mode, false)
 	default:
 		return nil, fmt.Errorf("admin tool discovery not supported for auth_type %q", authType)
 	}
@@ -1955,6 +1964,7 @@ func (m *MCPManager) removeClientUnsafe(id string) error {
 	m.logger.Debug("%s Closed client transport connection for MCP server '%s'", MCPLogPrefix, client.Name)
 	// Drop the client's discovery from the store
 	m.discoveryStore.DeleteDiscovery(m.ctx, m.configOrDialed(id, client))
+	m.skippedToolWarned.forget(client.Name)
 
 	delete(m.clientMap, id)
 	m.dropPerCallConn(id)
@@ -2400,6 +2410,11 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		if oldMax, newMax := m.maxProtocolVersionFor(oldConfig), m.maxProtocolVersionFor(newConfig); oldMax != newMax {
 			m.dropPerCallConn(id)
 			renegotiate = client.Conn != nil && !wasDisabled && needsRenegotiation(client.Conn.ProtocolVersion(), oldMax, newMax)
+		}
+
+		// Warnings are recorded under the client name: drop the old name's on a rename.
+		if oldName := client.Name; oldName != newConfig.Name {
+			m.skippedToolWarned.forget(oldName)
 		}
 
 		// The entry now reflects the new record.
@@ -3484,7 +3499,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		m.logger.Debug("%s [%s] Retrieving tools...", MCPLogPrefix, config.Name)
 		toolRetrievalCtx, toolRetrievalCancel := context.WithTimeout(dialCtx, MCPClientConnectionEstablishTimeout)
 		defer toolRetrievalCancel()
-		t, err := m.runListToolsWithHooks(toolRetrievalCtx, externalClient, config.Name)
+		t, err := m.runListToolsWithHooks(toolRetrievalCtx, externalClient, config.Name, skipWarnSync)
 		if err != nil {
 			listToolsErr = err
 			// Debug, not Warn: every reconnect attempt during an outage lands
