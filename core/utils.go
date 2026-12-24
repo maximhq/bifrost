@@ -29,6 +29,7 @@ const (
 // dynamicallyConfigurableProviders is the list of providers that can be dynamically configured.
 // Excluding providers that require extra configuration (e.g. Ollama, SGL, vLLM).
 var dynamicallyConfigurableProviders = []schemas.ModelProvider{
+	schemas.Ainestra,
 	schemas.Alchemy,
 	schemas.Anthropic,
 	schemas.Azure,
