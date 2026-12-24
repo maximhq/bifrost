@@ -54,10 +54,28 @@ func RedactURLForError(resourceURL string) string {
 func sanitizeFetchError(err error, redacted string) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return &url.Error{Op: urlErr.Op, URL: redacted, Err: urlErr.Err}
+		cause := urlErr.Err
+		// net/http quotes a Location header it cannot parse, credentials included.
+		if cause != nil && strings.HasPrefix(cause.Error(), "failed to parse Location header") {
+			cause = errors.New("redirect to an invalid URL")
+		}
+		return &url.Error{Op: urlErr.Op, URL: redacted, Err: cause}
 	}
 	return err
 }
+
+// resourceFetchError marks a resource named by the request that could not be fetched.
+// AsBifrostBadRequestError answers it with a 400, because sending the same request again
+// cannot help. IsInvalidRequestError does not report it, so a converter that may leave an
+// unreachable resource out (an image in a Bedrock tool result) still can.
+type resourceFetchError struct{ err error }
+
+func (e *resourceFetchError) Error() string { return e.err.Error() }
+func (e *resourceFetchError) Unwrap() error { return e.err }
+
+// errFetchProxyDial marks a tunnel the configured proxy did not open. The proxy is operator
+// configuration, so this failure is not reported as the caller's.
+var errFetchProxyDial = errors.New("proxy dial failed")
 
 // FetchAndEncodeURL downloads a remote resource (image, document, etc.) and
 // returns its base64 encoding plus the response Content-Type. Used by providers
@@ -79,7 +97,24 @@ func sanitizeFetchError(err error, redacted string) error {
 // traffic. The target host is still refused if it resolves to a non-public address,
 // and the tunnel is opened to the checked address rather than the hostname; see
 // newFetchClient. With no proxy configured the fetch connects directly, as before.
+//
+// Errors: a failed fetch is the caller's input, so inside a request converter it becomes a
+// 400 (see resourceFetchError). A canceled or expired ctx, a proxy that could not be dialed
+// and a timeout behind a proxy are not, and keep the default.
 func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType string, encoded string, err error) {
+	defer func() {
+		if err == nil || ctx.Err() != nil || errors.Is(err, errFetchProxyDial) {
+			return
+		}
+		// Behind a proxy, a timeout does not say whether the proxy or the resource stalled.
+		var netErr net.Error
+		proxyConfig, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig)
+		if namesProxy(proxyConfig) && errors.As(err, &netErr) && netErr.Timeout() {
+			return
+		}
+		err = &resourceFetchError{err: err}
+	}()
+
 	const maxBytes = maxFetchBytes
 
 	// Every error below names the resource by its redacted form only; see
@@ -419,6 +454,8 @@ func newFetchClient(proxyConfig *schemas.ProxyConfig) *http.Client {
 						// no_proxy names the address (a CIDR entry): connect directly,
 						// still through the SSRF dialer.
 						conn, err = direct(pinned)
+					} else if err != nil {
+						err = fmt.Errorf("%w: %w", errFetchProxyDial, err)
 					}
 					if err == nil {
 						return conn, nil

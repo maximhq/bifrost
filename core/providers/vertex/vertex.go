@@ -4471,11 +4471,15 @@ func (e *gcsLocationRefusedError) Error() string {
 }
 
 // inlineURLSourcesError turns a URL inlining failure into the operation's error. A bucket
-// list refusal keeps its 403; anything else is reported as an operation error.
+// list refusal keeps its 403 and a caller mistake, such as a URL that cannot be fetched, is a
+// 400; anything else is reported as an operation error.
 func inlineURLSourcesError(message string, err error) *schemas.BifrostError {
 	var refused *gcsLocationRefusedError
 	if errors.As(err, &refused) {
 		return refused.refusal
+	}
+	if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+		return badRequest
 	}
 	return providerUtils.NewBifrostOperationError(message, err)
 }
