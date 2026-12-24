@@ -500,6 +500,10 @@ func materializeBedrockDocument(
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		if skipsRemoteMedia(ctx) {
+			document.Source.Bytes = new(string)
+			return document, nil
+		}
 		fetchedMediaType, fetchedBase64, err := providerUtils.FetchAndEncodeURL(ctx, *fileURL)
 		if err != nil {
 			return nil, err
@@ -2087,10 +2091,20 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
-// withoutTopLevelCacheControl returns extraParams minus "cache_control", cloning only when the key
-// is present. The map belongs to the Bifrost request, which fallbacks reuse, so it is never written.
+// converseLiftedParams are the extra params the Converse converters move into typed request
+// fields (stop, applyBedrockExtraParams) and then delete from the extra params they merge.
+var converseLiftedParams = [...]string{"cache_control", "stop", "guardrailConfig", "additionalModelRequestFieldPaths",
+	"additionalModelResponseFieldPaths", "performanceConfig", "promptVariables", "requestMetadata"}
+
+// withoutTopLevelCacheControl returns extraParams minus "cache_control", cloning only when it or a
+// key the converters lift and delete (converseLiftedParams) is present. The map belongs to the
+// Bifrost request, which retries, fallbacks and key selection convert again, so it is never written.
 func withoutTopLevelCacheControl(extraParams map[string]interface{}) map[string]interface{} {
-	if _, ok := extraParams["cache_control"]; !ok {
+	lifted := false
+	for i := 0; !lifted && i < len(converseLiftedParams); i++ {
+		_, lifted = extraParams[converseLiftedParams[i]]
+	}
+	if !lifted {
 		return extraParams
 	}
 	out := maps.Clone(extraParams)
@@ -2754,6 +2768,15 @@ func bedrockImageFormatFromPath(rawURL string) (string, error) {
 	}
 }
 
+// skipsRemoteMedia reports whether ctx is a key-selection conversion (bedrockSkipRemoteMedia), which
+// reads no media: http(s) and inline sources never name a storage location. Cost: one ctx read.
+func skipsRemoteMedia(ctx context.Context) bool {
+	if bc, ok := ctx.(*schemas.BifrostContext); ctx == nil || ok && bc == nil {
+		return false
+	}
+	return ctx.Value(bedrockSkipRemoteMedia) != nil
+}
+
 // convertImageToBedrockSource converts a Bifrost image URL to Bedrock image source.
 // Converse has no url member on ImageSource, so an http(s) reference must travel as
 // bytes: data: URLs are used directly, http(s) URLs are fetched and inlined. s3:// is
@@ -2783,6 +2806,9 @@ func convertImageToBedrockSource(ctx context.Context, model, imageURL string) (*
 		return nil, providerUtils.InvalidRequestErrorf("invalid s3:// image reference %q: expected s3://bucket/key", imageURL)
 	}
 
+	if skipsRemoteMedia(ctx) { // only an s3:// source names a location, so nothing else is read
+		return &BedrockImageSource{Format: "png", Source: BedrockImageSourceData{Bytes: new(string)}}, nil
+	}
 	sanitizedURL, err := schemas.SanitizeImageURL(imageURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sanitize image URL: %w", err)
