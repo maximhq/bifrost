@@ -776,6 +776,9 @@ false
 {{- if hasKey $providerConfig.network_config "allow_private_network" }}
 {{- $_ := set $networkConfig "allow_private_network" $providerConfig.network_config.allow_private_network }}
 {{- end }}
+{{- if $providerConfig.network_config.forward_headers }}
+{{- $_ := set $networkConfig "forward_headers" $providerConfig.network_config.forward_headers }}
+{{- end }}
 {{- $_ := set $providerCopy "network_config" $networkConfig }}
 {{- end }}
 {{- if $providerConfig.keys }}

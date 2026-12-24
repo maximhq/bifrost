@@ -126,6 +126,10 @@ bifrost:
           weight: 1 # 25%
           models: ["*"]
           use_for_batch_api: true # Allow Batch API with this key
+      network_config:
+        # Client request headers this provider passes upstream: exact names, or a prefix
+        # ending in "*". Credential, gateway (x-bf-*) and protocol headers are never forwarded.
+        forward_headers: ["x-team-id", "x-tenant-*"]
 
     # Anthropic — 2 keys, equal weight
     anthropic:

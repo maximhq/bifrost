@@ -294,6 +294,7 @@ func TestPublishedSchemasRefuseEveryForwardRefusedHeader(t *testing.T) {
 		"transports/config.schema.json",
 		"docs/openapi/openapi.json",
 		"docs/openapi/openapi-oss.json",
+		"helm-charts/bifrost/values.schema.json",
 	} {
 		data, err := os.ReadFile(filepath.Join("..", "..", file))
 		if err != nil {
