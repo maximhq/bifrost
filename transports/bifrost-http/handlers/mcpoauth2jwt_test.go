@@ -453,6 +453,41 @@ func TestVerifyMCPJWT_Rejections(t *testing.T) {
 	}
 }
 
+// TestVerifyBifrostJWTIgnoringExpiry_ChecksTheOtherTimeClaims pins the sign-out verifier: it
+// accepts a token whose exp has passed, and only that. exp and iat are still required, and a
+// token not yet valid (nbf ahead) or issued in the future (iat ahead) is refused.
+func TestVerifyBifrostJWTIgnoringExpiry_ChecksTheOtherTimeClaims(t *testing.T) {
+	key, priv := newTestSigningKey(t)
+	cfg := newTestOAuth2Config(&mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
+	verify := func(raw string) (*jwtMCPClaims, error) {
+		return verifyBifrostJWTIgnoringExpiry(&fasthttp.RequestCtx{}, raw, cfg, key, testMCPResource)
+	}
+
+	expired := mintTestToken(t, priv, key.KID, func(c jwt.MapClaims) {
+		c["iat"] = time.Now().Add(-time.Hour).Unix()
+		c["nbf"] = time.Now().Add(-time.Hour).Unix()
+		c["exp"] = time.Now().Add(-time.Minute).Unix()
+	})
+	claims, err := verify(expired)
+	require.NoError(t, err, "an expired token is accepted on this path")
+	assert.Equal(t, "vk-123", claims.Subject)
+
+	refused := map[string]func(jwt.MapClaims){
+		"nbf in the future": func(c jwt.MapClaims) { c["nbf"] = time.Now().Add(time.Hour).Unix() },
+		"iat in the future": func(c jwt.MapClaims) { c["iat"] = time.Now().Add(time.Hour).Unix() },
+		"missing exp":       func(c jwt.MapClaims) { delete(c, "exp") },
+		"missing iat":       func(c jwt.MapClaims) { delete(c, "iat") },
+	}
+	for name, mutate := range refused {
+		t.Run(name, func(t *testing.T) {
+			claims, err := verify(mintTestToken(t, priv, key.KID, mutate))
+			require.Error(t, err)
+			assert.Nil(t, claims)
+			assert.ErrorIs(t, err, errOAuth2TokenRejected)
+		})
+	}
+}
+
 // TestVerifyMCPJWT_NilSigningKeyNotLabeledInvalidToken pins that a nil signing
 // key — the caller's signal that loading the key failed (no config store,
 // missing key) — surfaces as a config fault, never as the caller's token being

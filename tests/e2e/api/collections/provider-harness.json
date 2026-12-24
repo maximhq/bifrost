@@ -341728,6 +341728,39 @@
           ]
         },
         {
+          "name": "[EXPECT-401] anthropic claude-code-gateway access token is refused after sign-out",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cc_gateway_access_token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/gateway/claude-code/managed/settings"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('after sign-out the access token of that sign-in is refused too, not only its refresh token', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(401);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "[EXPECT-400] anthropic claude-code-gateway revoked refresh token is refused - #7963",
           "protocolProfileBehavior": {
             "followRedirects": false,
