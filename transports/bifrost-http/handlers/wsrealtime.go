@@ -646,7 +646,12 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 	native *nativeUpstream,
 ) (schemas.RealtimeUpstream, func(), *schemas.BifrostError) {
 	if connector, ok := rtProvider.(schemas.RealtimeConnector); ok {
-		upstream, bifrostErr := connector.ConnectRealtime(bifrostCtx, key, model, intent)
+		// A provider-owned transport (Bedrock Nova Sonic) opens its request stream from the context
+		// it is given, so the serving generation's selection goes on a delivery scope of the session
+		// context, as a WebSocket handshake's does, and the session context never holds it.
+		matcher, _ := sessionForwardMatcher(h.client, h.handlerStore, rtProvider, providerKey)
+		connectCtx := forwardSetupContext(bifrostCtx, matcher)
+		upstream, bifrostErr := connector.ConnectRealtime(connectCtx, key, model, intent)
 		if bifrostErr != nil {
 			return nil, nil, bifrostErr
 		}
@@ -684,11 +689,11 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
 		proxyConfig = providerCfg.ProxyConfig
 	}
-	upstream, err := h.pool.Get(bfws.PoolKey{
+	upstream, err := getSessionUpstream(h.pool, h.client, h.config, rtProvider, bifrostCtx, bfws.PoolKey{
 		Provider: providerKey,
 		KeyID:    key.ID,
 		Endpoint: wsURL,
-	}, mapToHTTPHeader(realtimeHeaders), proxyConfig)
+	}, realtimeHeaders, proxyConfig)
 	if err != nil {
 		return nil, nil, newRealtimeWireBifrostError(502, "server_error", err.Error())
 	}
@@ -1498,6 +1503,60 @@ func (c *realtimeClientConn) writeRealtimeError(bifrostErr *schemas.BifrostError
 func (c *realtimeClientConn) Close() error {
 	c.closeDone()
 	return c.conn.Close()
+}
+
+// getSessionUpstream checks out the upstream WebSocket of a realtime, Live or speech session served
+// by provider (the instance whose URL and headers the caller used). When that instance's config
+// has a forward_headers list, the captured client headers it names are written to the handshake
+// once, with the precedence of addForwardedSessionHeaders, and the connection is a fresh-only
+// checkout: it never borrows an idle socket, so one caller's headers never reach another caller's
+// session. Otherwise it is the pool's usual Get.
+func getSessionUpstream(pool *bfws.Pool, client *bifrost.Bifrost, store lib.HandlerStore, provider any, ctx *schemas.BifrostContext, key bfws.PoolKey, providerHeaders map[string]string, proxyConfig *schemas.ProxyConfig) (*bfws.UpstreamConn, error) {
+	headers := mapToHTTPHeader(providerHeaders)
+	if ctx != nil {
+		if matcher, fresh := sessionForwardMatcher(client, store, provider, key.Provider); fresh {
+			// The selection is written into the handshake headers here and never stays on the
+			// session context the relay lives on.
+			addForwardedSessionHeaders(forwardSetupContext(ctx, matcher), headers)
+			return pool.GetFresh(key, headers, proxyConfig)
+		}
+	}
+	return pool.Get(key, headers, proxyConfig)
+}
+
+// forwardSetupContext returns the context a session's setup request (handshake, SDP exchange,
+// create call, signed connection) reads its forwarded headers from. With a matcher, the selection
+// is made on a delivery scope of ctx, so ctx, which the session's relay turns derive from, never
+// holds it; the scope reads every other value from ctx. A scope starts no watcher and shares ctx's
+// cancellation, so there is nothing to release, and it must not be cancelled (that would end the
+// session). With no matcher it returns ctx itself, which holds no selection. Setup only; O(C) for
+// C candidates.
+func forwardSetupContext(ctx *schemas.BifrostContext, matcher *schemas.ForwardHeaderMatcher) *schemas.BifrostContext {
+	if matcher == nil {
+		return ctx
+	}
+	setup := ctx.ForDelivery()
+	setup.SelectForwardedHeaders(matcher)
+	return setup
+}
+
+// sessionForwardMatcher returns the forward_headers matcher compiled for the provider instance a
+// session already resolved, and whether the session must use a fresh-only upstream. The policy
+// comes from the serving generation's own matcher, never from the store's capture union, which a
+// reload rebuilds separately: while the union lags, a forwarding provider still dials fresh. When
+// core has published a newer instance since (the config changed mid-session), it forwards nothing
+// and dials fresh if either generation may carry a list (the new one has one, or the union still
+// names one), so one generation's list never meets another's endpoint and nothing it dialed reaches
+// the shared pool. One sync.Map load, plus one atomic load on a mid-session change; no lock.
+func sessionForwardMatcher(client *bifrost.Bifrost, store lib.HandlerStore, provider any, providerKey schemas.ModelProvider) (*schemas.ForwardHeaderMatcher, bool) {
+	if client == nil {
+		return nil, false
+	}
+	current, matcher := client.GetProviderForSession(providerKey)
+	if current != nil && any(current) == provider {
+		return matcher, matcher != nil
+	}
+	return nil, matcher != nil || (store != nil && store.GetProviderForwardMatcher() != nil)
 }
 
 // mapToHTTPHeader converts provider headers for the upstream WebSocket dial.

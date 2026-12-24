@@ -884,3 +884,45 @@ func TestLiveRelayClosesEveryLaneWhenABackendPostHookPanicsAtSessionEnd(t *testi
 	}
 	assert.True(t, ended, "the voice unit still records the session end")
 }
+
+// TestLiveDialWithForwardListNeverBorrowsTheIdleSocket pins the Live WebSocket dial for a provider
+// with a forward_headers list: with an idle socket seeded in the pool for the same key and
+// endpoint, the session dials fresh, never borrows it, and the handshake carries the listed client
+// header.
+func TestLiveDialWithForwardListNeverBorrowsTheIdleSocket(t *testing.T) {
+	server, seen, mu := startHeaderRecordingWSServer(t)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsForwardTestAccount{wsSpanTestAccount: wsSpanTestAccount{baseURL: server.URL}, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+	}}
+	config.RebuildProviderForwardMatcher()
+	pool := bfws.NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 10, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+	defer pool.Close()
+	h := &WSLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}, config: config, pool: pool}
+
+	provider, ok := client.GetProviderByKey(schemas.OpenAI).(schemas.LiveProvider)
+	require.True(t, ok)
+	key := schemas.Key{ID: "test-key-1", Value: *schemas.NewSecretVar("sk-test")}
+	wsURL, bifrostErr := provider.LiveWebSocketURL(key, schemas.LiveConnectionPrimary, "")
+	require.Nil(t, bifrostErr)
+	seeded, err := pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: key.ID, Endpoint: wsURL}, nil, nil)
+	require.NoError(t, err)
+	pool.Return(seeded)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	candidates := schemas.NewForwardCandidates(1)
+	candidates.Add("x-team-id", "client")
+	ctx.SetForwardCandidates(candidates)
+	upstream, bifrostErr := h.dial(ctx, provider, schemas.OpenAI, key, schemas.LiveConnectionPrimary, "")
+	require.Nil(t, bifrostErr)
+	defer pool.Discard(upstream)
+	require.NotSame(t, seeded, upstream, "a provider with a list never borrows the seeded idle socket")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"client"}, (*seen)[len(*seen)-1].Values("X-Team-Id"))
+}

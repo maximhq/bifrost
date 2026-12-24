@@ -12,6 +12,9 @@ import (
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -715,4 +718,78 @@ func TestSendElevenlabsHandshakeError(t *testing.T) {
 	if got, want := string(ctx.Response.Body()), `{"detail":{"status":"invalid_api_key","message":"a virtual key is required"}}`; got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
+}
+
+// wsElevenlabsForwardAccount configures ElevenLabs at a fake upstream with a forward_headers list.
+type wsElevenlabsForwardAccount struct {
+	baseURL string
+	forward []string
+}
+
+func (wsElevenlabsForwardAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.Elevenlabs}, nil
+}
+
+func (wsElevenlabsForwardAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	if p != schemas.Elevenlabs {
+		return nil, nil
+	}
+	return []schemas.Key{{ID: "el-key", Value: *schemas.NewSecretVar("xi-test"), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
+}
+
+func (a wsElevenlabsForwardAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	if p != schemas.Elevenlabs {
+		return nil, errors.New("unsupported provider " + string(p))
+	}
+	networkConfig := schemas.DefaultNetworkConfig
+	networkConfig.BaseURL = a.baseURL
+	networkConfig.ForwardHeaders = a.forward
+	return &schemas.ProviderConfig{NetworkConfig: networkConfig, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}, nil
+}
+
+// TestElevenlabsDialWithForwardListNeverBorrowsTheIdleSocket pins the ElevenLabs speech session
+// dial for a provider with a forward_headers list: with an idle socket seeded in the pool for the
+// same key and endpoint, the session dials fresh, never borrows it, and the handshake carries the
+// listed client header.
+func TestElevenlabsDialWithForwardListNeverBorrowsTheIdleSocket(t *testing.T) {
+	server, seen, mu := startHeaderRecordingWSServer(t)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsElevenlabsForwardAccount{baseURL: server.URL, forward: []string{"x-team-id"}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	config := &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Elevenlabs: {NetworkConfig: &schemas.NetworkConfig{ForwardHeaders: []string{"x-team-id"}}},
+	}}
+	config.RebuildProviderForwardMatcher()
+	pool := bfws.NewPool(&schemas.WSPoolConfig{MaxIdlePerKey: 5, MaxTotalConnections: 10, IdleTimeoutSeconds: 300, MaxConnectionLifetimeSeconds: 3600})
+	defer pool.Close()
+	h := &WSSpeechSessionHandler{client: client, config: config, pool: pool}
+
+	provider := client.GetProviderByKey(schemas.Elevenlabs)
+	dialer, ok := provider.(interface {
+		NativeRealtimeDial(*schemas.BifrostContext, schemas.Key, string, string, string) (string, map[string]string, *schemas.BifrostError)
+	})
+	require.True(t, ok)
+	key := schemas.Key{ID: "el-key", Value: *schemas.NewSecretVar("xi-test")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	url, headers, bifrostErr := dialer.NativeRealtimeDial(ctx, key, "/v1/text-to-dialogue/stream-input", "", "eleven_v3")
+	require.Nil(t, bifrostErr)
+	seeded, err := pool.Get(bfws.PoolKey{Provider: schemas.Elevenlabs, KeyID: key.ID, Endpoint: url}, nil, nil)
+	require.NoError(t, err)
+	pool.Return(seeded)
+
+	candidates := schemas.NewForwardCandidates(1)
+	candidates.Add("x-team-id", "client")
+	ctx.SetForwardCandidates(candidates)
+	upstream, bifrostErr := h.dialer(provider, schemas.Elevenlabs, key)(ctx, url, headers)
+	require.Nil(t, bifrostErr)
+	defer upstream.Close()
+	conn, ok := upstream.(*speechSessionUpstream)
+	require.True(t, ok)
+	require.NotSame(t, seeded, conn.UpstreamConn, "a provider with a list never borrows the seeded idle socket")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"client"}, (*seen)[len(*seen)-1].Values("X-Team-Id"))
 }
