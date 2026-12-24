@@ -86,6 +86,49 @@ func (r *BifrostResponsesRequest) GetRawRequestBody() []byte {
 	return r.RawRequestBody
 }
 
+// MayNameStorageLocation is BifrostChatRequest.MayNameStorageLocation for Responses requests.
+func (r *BifrostResponsesRequest) MayNameStorageLocation() bool {
+	return !r.RangeStrings(func(s string) bool { return !SpellsStorageScheme(s) })
+}
+
+// RangeStrings is BifrostChatRequest.RangeStrings for Responses requests: it reads message text,
+// ids and input media, plain output text, refusals and the plain string parameters, and reports
+// incomplete for every other part (tools, formats, tool or reasoning items, other block fields).
+// O(messages + blocks), no allocation.
+func (r *BifrostResponsesRequest) RangeStrings(visit func(string) bool) (complete bool) {
+	if p := r.Params; len(r.RawRequestBody) > 0 || len(r.NamespaceToolAliases) > 0 || len(r.CustomToolNames) > 0 || p != nil && (len(p.ExtraParams) > 0 ||
+		len(p.Tools) > 0 || p.ToolChoice != nil || p.Text != nil && p.Text.Format != nil || p.Metadata != nil || p.Conversation != nil ||
+		len(p.ContextManagement) > 0 || p.AccessPrograms != nil || p.BackgroundOptions != nil || p.PromptCacheOptions != nil ||
+		!visitStrings(visit, p.Instructions, p.User, p.SafetyIdentifier, p.PromptCacheKey, p.PreviousResponseID)) {
+		return false
+	}
+	for i := range r.Input {
+		m := &r.Input[i]
+		if m.ResponsesToolMessage != nil || m.ResponsesReasoning != nil || m.OutputConfig != nil || len(m.Author) > 0 || len(m.Recipient) > 0 ||
+			len(m.ToolSearchOutputTools) > 0 || len(m.AdditionalTools) > 0 || len(m.ProviderNativeParts) > 0 || len(m.rawPreserved) > 0 || !visitStrings(visit, m.ID) {
+			return false
+		}
+		if m.Content == nil {
+			continue
+		} else if !visitStrings(visit, m.Content.ContentStr) {
+			return false
+		}
+		for j := range m.Content.ContentBlocks {
+			b := &m.Content.ContentBlocks[j]
+			if b.Signature != nil || b.ToolName != nil || b.EncryptedContent != nil || b.VideoID != nil || b.Execution != nil || b.ToolChange != nil ||
+				b.Citations != nil || b.VideoMetadata != nil || b.GuardContent != nil || b.ResponsesOutputMessageContentRenderedContent != nil ||
+				b.ResponsesOutputMessageContentCompaction != nil || b.ResponsesOutputMessageContentFallback != nil || !visitStrings(visit, b.FileID, b.Text, b.AudioURL) ||
+				b.ResponsesOutputMessageContentText != nil && (len(b.Annotations) > 0 || len(b.LogProbs) > 0) ||
+				b.ResponsesInputMessageContentBlockImage != nil && !visitStrings(visit, b.ImageURL) || b.Audio != nil && !visit(b.Audio.Data) ||
+				b.ResponsesInputMessageContentBlockFile != nil && !visitStrings(visit, b.FileData, b.FileURL, b.Filename) ||
+				b.ResponsesOutputMessageContentRefusal != nil && !visit(b.Refusal) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // BifrostResponsesRetrieveRequest retrieves a stored response by ID (OpenAI GET /v1/responses/{id}).
 //
 // Multi-key note: when multiple API keys are configured for the same provider, pin

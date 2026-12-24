@@ -873,3 +873,194 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 		}
 	})
 }
+
+// TestRestrictCallerStorageLocations_PublicWritersNeverSetTheMark pins the storage restriction mark
+// as written only by governance's one-way setter. It is a reserved key, and no public writer sets
+// it, with reserved writes blocked or not. The key is named by its string value so this pin runs on
+// any build.
+func TestRestrictCallerStorageLocations_PublicWritersNeverSetTheMark(t *testing.T) {
+	key := BifrostContextKey("bifrost-restrict-caller-storage-locations")
+	if !isReservedKey(key) {
+		t.Error("the restrict-caller-storage-locations key must be a reserved key")
+	}
+	writers := map[string]func(*BifrostContext){
+		"SetValue":                 func(c *BifrostContext) { c.SetValue(key, true) },
+		"WithValue":                func(c *BifrostContext) { c.WithValue(key, true) },
+		"GetAndSetValue":           func(c *BifrostContext) { c.GetAndSetValue(key, true) },
+		"SetValueForRealtimeTurns": func(c *BifrostContext) { c.SetValueForRealtimeTurns(key, true) },
+		"updateValue":              func(c *BifrostContext) { c.updateValue(key, func(any) any { return true }) },
+	}
+	for _, blocked := range []bool{false, true} {
+		for name, write := range writers {
+			ctx := NewBifrostContext(context.Background(), NoDeadline)
+			if blocked {
+				ctx.BlockRestrictedWrites()
+			}
+			write(ctx)
+			if v := ctx.Value(key); v != nil {
+				t.Errorf("%s (reserved writes blocked: %v) wrote the storage restriction: got %v, want nil", name, blocked, v)
+			}
+			ctx.Cancel()
+		}
+	}
+}
+
+// TestReservedKey_RestrictCallerStorageLocationsIsProtected pins the storage restriction flag as
+// reserved. Governance sets it from the settled virtual-key grant and providers trust it to refuse
+// caller-named buckets, so a restricted (plugin) write must neither clear it nor set it.
+func TestReservedKey_RestrictCallerStorageLocationsIsProtected(t *testing.T) {
+	// Mirrors BifrostContextKeyRestrictCallerStorageLocations (same string value).
+	key := BifrostContextKey("bifrost-restrict-caller-storage-locations")
+	if !isReservedKey(key) {
+		t.Fatal("the restrict-caller-storage-locations key must be a reserved key")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	ctx.RestrictCallerStorageLocations()
+	ctx.BlockRestrictedWrites()
+	ctx.SetValue(key, false)
+	if v := ctx.Value(key); v != true {
+		t.Fatalf("reserved key cleared under BlockRestrictedWrites: got %v, want true", v)
+	}
+
+	unset := NewBifrostContext(context.Background(), NoDeadline)
+	defer unset.Cancel()
+	unset.BlockRestrictedWrites()
+	unset.SetValue(key, true)
+	if v := unset.Value(key); v != nil {
+		t.Fatalf("a restricted write set the reserved key: got %v, want nil", v)
+	}
+}
+
+// TestRestrictCallerStorageLocations_OneWaySetterTouchesOnlyItsKey pins the governance setter for
+// the storage restriction. It runs inside the pre-request hooks, from a plugin-scoped context, while
+// reserved writes are blocked. It must reach the root, write true and nothing else (every other
+// reserved key keeps its value), stay visible to scoped and derived contexts, and stay set when a
+// restricted write tries to clear it.
+func TestRestrictCallerStorageLocations_OneWaySetterTouchesOnlyItsKey(t *testing.T) {
+	if RestrictsCallerStorageLocations(nil) {
+		t.Fatal("a nil context must not be restricted")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	if RestrictsCallerStorageLocations(ctx) {
+		t.Fatal("a fresh context must not be restricted")
+	}
+
+	// Give every other reserved key a distinct value before the hooks run.
+	before := make(map[BifrostContextKey]any, len(reservedKeys))
+	for key := range reservedKeys {
+		if key == BifrostContextKeyRestrictCallerStorageLocations {
+			continue
+		}
+		value := "value-of-" + string(key)
+		ctx.SetValue(key, value)
+		before[key] = value
+	}
+	ctx.BlockRestrictedWrites()
+
+	name := "governance"
+	scoped := ctx.WithPluginScope(&name)
+	scoped.RestrictCallerStorageLocations()
+	scoped.RestrictCallerStorageLocations()
+	scoped.ReleasePluginScope()
+
+	if v := ctx.Value(BifrostContextKeyRestrictCallerStorageLocations); v != true {
+		t.Fatalf("the setter did not reach the root while reserved writes were blocked: got %v, want true", v)
+	}
+	for key, want := range before {
+		if got := ctx.Value(key); got != want {
+			t.Fatalf("the setter changed reserved key %q: got %v, want %v", key, got, want)
+		}
+	}
+
+	derived := NewBifrostContext(ctx, NoDeadline)
+	defer derived.Cancel()
+	if !RestrictsCallerStorageLocations(derived) {
+		t.Fatal("a context derived from a restricted request is not restricted")
+	}
+
+	plugin := "other-plugin"
+	other := ctx.WithPluginScope(&plugin)
+	other.ClearValue(BifrostContextKeyRestrictCallerStorageLocations)
+	other.SetValue(BifrostContextKeyRestrictCallerStorageLocations, false)
+	if !RestrictsCallerStorageLocations(other) {
+		t.Fatal("a plugin-scoped context does not see the restriction")
+	}
+	other.ReleasePluginScope()
+	if !RestrictsCallerStorageLocations(ctx) {
+		t.Fatal("a restricted write cleared the storage restriction")
+	}
+
+	// A value that is not the bool true never counts as restricted.
+	notBool := NewBifrostContext(context.Background(), NoDeadline)
+	defer notBool.Cancel()
+	notBool.setReservedValue(BifrostContextKeyRestrictCallerStorageLocations, "true")
+	if RestrictsCallerStorageLocations(notBool) {
+		t.Fatal("a non-bool value was read as restricted")
+	}
+}
+
+// TestRestrictCallerStorageLocations_StaysSetAfterWritesAreUnblocked pins the restriction as one
+// way for the whole request. A plugin can keep the root past its hook, when reserved writes are
+// unblocked again, so no public writer may set, clear or replace the mark at any time.
+func TestRestrictCallerStorageLocations_StaysSetAfterWritesAreUnblocked(t *testing.T) {
+	key := BifrostContextKeyRestrictCallerStorageLocations
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	ctx.BlockRestrictedWrites()
+	ctx.RestrictCallerStorageLocations()
+	ctx.UnblockRestrictedWrites()
+
+	writes := func(value bool) map[string]func(*BifrostContext) {
+		return map[string]func(*BifrostContext){
+			"SetValue":                 func(c *BifrostContext) { c.SetValue(key, value) },
+			"WithValue":                func(c *BifrostContext) { c.WithValue(key, value) },
+			"ClearValue":               func(c *BifrostContext) { c.ClearValue(key) },
+			"GetAndSetValue":           func(c *BifrostContext) { c.GetAndSetValue(key, value) },
+			"SetValueForRealtimeTurns": func(c *BifrostContext) { c.SetValueForRealtimeTurns(key, value) },
+			"updateValue":              func(c *BifrostContext) { c.updateValue(key, func(any) any { return value }) },
+		}
+	}
+	for name, write := range writes(false) {
+		write(ctx)
+		if !RestrictsCallerStorageLocations(ctx) {
+			t.Fatalf("%s cleared the storage restriction after reserved writes were unblocked", name)
+		}
+	}
+
+	// Public writers cannot turn it on either: only governance's setter does.
+	fresh := NewBifrostContext(context.Background(), NoDeadline)
+	defer fresh.Cancel()
+	for name, write := range writes(true) {
+		write(fresh)
+		if v := fresh.Value(key); v != nil {
+			t.Fatalf("%s wrote the storage restriction: got %v, want nil", name, v)
+		}
+	}
+}
+
+// BenchmarkSetValue measures the public write path, which checks every key against the storage
+// restriction mark and, while reserved writes are blocked, the reserved key set.
+func BenchmarkSetValue(b *testing.B) {
+	key := BifrostContextKey("bench-plain-key")
+	for _, blocked := range []bool{false, true} {
+		name := "writes open"
+		if blocked {
+			name = "reserved writes blocked"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := NewBifrostContext(context.Background(), NoDeadline)
+			defer ctx.Cancel()
+			if blocked {
+				ctx.BlockRestrictedWrites()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.SetValue(key, true)
+			}
+		})
+	}
+}

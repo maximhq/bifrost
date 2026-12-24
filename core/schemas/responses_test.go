@@ -3494,3 +3494,113 @@ func TestWithDefaultsOmitsStopSequenceAndStopDetails(t *testing.T) {
 	assert.False(t, gjson.GetBytes(stream, "response.stop_sequence").Exists(), string(stream))
 	assert.False(t, gjson.GetBytes(stream, "response.stop_details").Exists(), string(stream))
 }
+
+// responsesRequestWithBlocks builds a Responses request with one user message holding blocks.
+func responsesRequestWithBlocks(blocks ...ResponsesMessageContentBlock) *BifrostResponsesRequest {
+	return &BifrostResponsesRequest{Input: []ResponsesMessage{{Role: new(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentBlocks: blocks}}}}
+}
+
+func TestResponsesRequestRangeStrings(t *testing.T) {
+	req := &BifrostResponsesRequest{
+		Input: []ResponsesMessage{
+			{ID: new("msg-1"), Role: new(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: new("hello")}},
+			{Role: new(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+				{Type: ResponsesInputMessageContentBlockTypeText, Text: new("look")},
+				{Type: ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &ResponsesInputMessageContentBlockImage{ImageURL: new("gs://b/i.png"), Detail: new("high")}},
+				{Type: ResponsesInputMessageContentBlockTypeFile, FileID: new("file-1"), ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: new("s3://b/d.pdf"), Filename: new("d.pdf")}},
+				{Type: ResponsesInputMessageContentBlockTypeAudio, Audio: &ResponsesInputMessageContentBlockAudio{Format: "wav", Data: "QUJD"}},
+			}}},
+			{Role: new(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+				{Type: ResponsesOutputMessageContentTypeText, Text: new("earlier answer"), ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{}},
+				{ResponsesOutputMessageContentRefusal: &ResponsesOutputMessageContentRefusal{Refusal: "no"}},
+			}}},
+		},
+		Params: &ResponsesParameters{Instructions: new("be brief"), User: new("u-1"), Temperature: new(0.5)},
+	}
+	var got []string
+	complete := req.RangeStrings(func(s string) bool { got = append(got, s); return true })
+	assert.True(t, complete)
+	assert.Equal(t, []string{"be brief", "u-1", "msg-1", "hello", "look", "gs://b/i.png", "file-1", "s3://b/d.pdf", "d.pdf", "QUJD", "earlier answer", "no"}, got)
+
+	stops := 0
+	assert.False(t, req.RangeStrings(func(string) bool { stops++; return false }), "an early stop is incomplete")
+	assert.Equal(t, 1, stops)
+
+	unread := map[string]*BifrostResponsesRequest{
+		"raw body":          {RawRequestBody: []byte(`{}`)},
+		"extra params":      {Params: &ResponsesParameters{ExtraParams: map[string]any{"x": 1}}},
+		"tools":             {Params: &ResponsesParameters{Tools: []ResponsesTool{{}}}},
+		"tool choice":       {Params: &ResponsesParameters{ToolChoice: &ResponsesToolChoice{}}},
+		"text format":       {Params: &ResponsesParameters{Text: &ResponsesTextConfig{Format: &ResponsesTextConfigFormat{Type: "json_schema"}}}},
+		"metadata":          {Params: &ResponsesParameters{Metadata: &map[string]any{"k": "v"}}},
+		"context mgmt":      {Params: &ResponsesParameters{ContextManagement: json.RawMessage(`[]`)}},
+		"function call":     {Input: []ResponsesMessage{{Type: new(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{Arguments: new(`{"uri":"gs://b/o"}`)}}}},
+		"reasoning item":    {Input: []ResponsesMessage{{ResponsesReasoning: &ResponsesReasoning{}}}},
+		"native parts":      {Input: []ResponsesMessage{{ProviderNativeParts: json.RawMessage(`[{}]`)}}},
+		"annotated output":  responsesRequestWithBlocks(ResponsesMessageContentBlock{Text: new("a"), ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{Annotations: []ResponsesOutputMessageContentTextAnnotation{{Type: "url_citation"}}}}),
+		"encrypted content": responsesRequestWithBlocks(ResponsesMessageContentBlock{EncryptedContent: new("x")}),
+		"signature":         responsesRequestWithBlocks(ResponsesMessageContentBlock{Signature: new("x")}),
+		"video id":          responsesRequestWithBlocks(ResponsesMessageContentBlock{VideoID: new("v")}),
+	}
+	for name, r := range unread {
+		assert.False(t, r.RangeStrings(func(string) bool { return true }), name)
+		assert.True(t, r.MayNameStorageLocation(), name+": a part the reader skips may name a location")
+	}
+}
+
+func TestResponsesRequestMayNameStorageLocation(t *testing.T) {
+	image := func(url string) *BifrostResponsesRequest {
+		return responsesRequestWithBlocks(ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &ResponsesInputMessageContentBlockImage{ImageURL: new(url)}})
+	}
+	assert.False(t, image("https://example.com/i.png").MayNameStorageLocation())
+	assert.False(t, image("data:image/png;base64,QUJD").MayNameStorageLocation())
+	assert.True(t, image("gs://team/i.png").MayNameStorageLocation())
+	assert.True(t, image("S3://team/i.png").MayNameStorageLocation())
+	assert.True(t, (&BifrostResponsesRequest{Params: &ResponsesParameters{Instructions: new("read gs://team/notes")}}).MayNameStorageLocation())
+	assert.False(t, (&BifrostResponsesRequest{Params: &ResponsesParameters{Instructions: new("be brief")}}).MayNameStorageLocation())
+	assert.False(t, (&BifrostResponsesRequest{}).MayNameStorageLocation())
+}
+
+func TestResponsesRequestMayNameStorageLocationDoesNotAllocate(t *testing.T) {
+	req := responsesRequestWithBlocks(
+		ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeText, Text: new("describe this")},
+		ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &ResponsesInputMessageContentBlockImage{ImageURL: new("data:image/png;base64," + strings.Repeat("QUJD", 128<<10))}},
+	)
+	allocs := testing.AllocsPerRun(20, func() {
+		if req.MayNameStorageLocation() {
+			t.Fatal("an inline image cannot name a location")
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
+// TestResponsesRangeStringsClassifiesEveryField fails when a field is added to a type the Responses
+// reader walks, so the new field is either read or reported as incomplete before it ships.
+func TestResponsesRangeStringsClassifiesEveryField(t *testing.T) {
+	classified := map[reflect.Type][]string{
+		reflect.TypeOf(BifrostResponsesRequest{}): {"GatewaySafeguardLog", "GatewaySafeguardReview", "Provider", "Model", "Input", "Params", "Fallbacks",
+			"RawRequestBody", "NamespaceToolAliases", "PlaintextToolArgs", "CustomToolNames", "anthropicBillingHeader"},
+		reflect.TypeOf(ResponsesParameters{}): {"AccessPrograms", "Background", "BackgroundOptions", "Conversation", "Include", "Instructions",
+			"MaxOutputTokens", "MaxToolCalls", "Metadata", "ParallelToolCalls", "PreviousResponseID", "PromptCacheKey", "PromptCacheRetention",
+			"PromptCacheOptions", "Reasoning", "SafetyIdentifier", "ServiceTier", "StreamOptions", "Store", "Temperature", "Text", "TopLogProbs",
+			"TopP", "ToolChoice", "Tools", "Truncation", "User", "IncludeServerSideToolInvocations", "ContextManagement", "ExtraParams"},
+		reflect.TypeOf(ResponsesMessage{}): {"ID", "Type", "Status", "Phase", "Role", "Content", "OutputConfig", "Author", "Recipient",
+			"ToolSearchOutputTools", "AdditionalTools", "ProviderNativeParts", "RecoveredID", "ResponsesToolMessage", "CacheControl",
+			"ResponsesReasoning", "rawPreserved"},
+		reflect.TypeOf(ResponsesMessageContentBlock{}): {"Type", "FileID", "Text", "Signature", "ToolName", "EncryptedContent",
+			"ResponsesInputMessageContentBlockImage", "ResponsesInputMessageContentBlockFile", "Audio", "AudioURL", "AudioFormat", "VideoID",
+			"Execution", "ResponsesOutputMessageContentText", "ResponsesOutputMessageContentRefusal", "ResponsesOutputMessageContentRenderedContent",
+			"ResponsesOutputMessageContentCompaction", "ResponsesOutputMessageContentFallback", "ToolChange", "CacheControl", "Citations",
+			"MediaResolution", "VideoMetadata", "PromptCacheBreakpoint", "GuardContent"},
+		reflect.TypeOf(ResponsesInputMessageContentBlockImage{}): {"ImageURL", "Detail"},
+		reflect.TypeOf(ResponsesInputMessageContentBlockFile{}):  {"FileData", "FileURL", "Filename", "FileType"},
+		reflect.TypeOf(ResponsesOutputMessageContentText{}):      {"Annotations", "LogProbs"},
+	}
+	for rt, names := range classified {
+		var fields []string
+		for i := range rt.NumField() {
+			fields = append(fields, rt.Field(i).Name)
+		}
+		assert.ElementsMatch(t, names, fields, "%s changed: decide whether BifrostResponsesRequest.RangeStrings reads each new field or reports it as incomplete, then list it here", rt.Name())
+	}
+}
