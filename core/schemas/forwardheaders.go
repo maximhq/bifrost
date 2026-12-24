@@ -178,8 +178,9 @@ func (f *ForwardedHeaders) Has(name string) bool {
 }
 
 // forwardState is what one BifrostContext holds for provider-level forwarding: the captured
-// candidates and the selection for the provider serving the current delivery. Immutable; a change
-// stores a new state. A state with no candidates shadows every ancestor's.
+// candidates and, on a delivery scope (ForDelivery) or a context derived from one, the selection
+// for the provider serving that delivery. A request context's own state never holds a selection.
+// Immutable; a change stores a new state. A state with no candidates shadows every ancestor's.
 type forwardState struct {
 	candidates *ForwardCandidates
 	selected   *ForwardedHeaders
@@ -189,16 +190,20 @@ type forwardState struct {
 // the caller's headers.
 var shadowForwardState = &forwardState{}
 
-// reachableForwardState returns the nearest forward state: this context's own, else the first an
-// ancestor holds. BifrostContext parents are walked directly; a foreign parent is asked for the
-// BifrostContext it wraps. Nothing found is cached. Cost with no state anywhere: one pointer load
-// per BifrostContext level, no lock and no allocation.
+// reachableForwardState returns the nearest forward state: this context's own, else the first a
+// scope's delegate holds (a plugin scope holds none, a delivery scope holds its delivery's), else
+// the first an ancestor holds. BifrostContext parents are walked directly; a foreign parent is
+// asked for the BifrostContext it wraps. Nothing found is cached. Cost with no state anywhere: one
+// pointer load per BifrostContext level, no lock and no allocation.
 func (bc *BifrostContext) reachableForwardState() *forwardState {
 	cur := bc
 	for cur != nil {
-		cur = cur.Root()
 		if st := cur.forward.Load(); st != nil {
 			return st
+		}
+		if cur.valueDelegate != nil {
+			cur = cur.valueDelegate
+			continue
 		}
 		parent := cur.parent
 		if parent == nil || isNonCancellingContext(parent) {
@@ -216,8 +221,9 @@ func (bc *BifrostContext) reachableForwardState() *forwardState {
 	return nil
 }
 
-// SetForwardCandidates stores the client headers captured for provider-level forwarding on this
-// request's root context, clearing any selection. Nil removes this context's own state.
+// SetForwardCandidates stores the client headers captured for provider-level forwarding on the
+// state this context reads first (forwardOwner: the request or delivery context, never a plugin
+// scope), clearing any selection. Nil removes that state.
 //
 // Writing candidates adds no authority: only the list of the provider that serves a delivery
 // selects from them, and selection drops every refused name and the provider's protocol-owned
@@ -228,10 +234,20 @@ func (bc *BifrostContext) SetForwardCandidates(c *ForwardCandidates) {
 		return
 	}
 	if c == nil {
-		bc.Root().forward.Store(nil)
+		bc.forwardOwner().forward.Store(nil)
 		return
 	}
-	bc.Root().forward.Store(&forwardState{candidates: c})
+	bc.forwardOwner().forward.Store(&forwardState{candidates: c})
+}
+
+// forwardOwner returns the context whose forward state bc reads first, which is the one a write
+// through bc must change: bc itself, unless bc is a plugin scope, whose state is the nearest
+// delivery scope's or request context's.
+func (bc *BifrostContext) forwardOwner() *BifrostContext {
+	for bc.valueDelegate != nil && !bc.isDeliveryScope() {
+		bc = bc.valueDelegate
+	}
+	return bc
 }
 
 // ForwardCandidates returns the nearest captured candidates, or nil. Read-only.
@@ -245,42 +261,76 @@ func (bc *BifrostContext) ForwardCandidates() *ForwardCandidates {
 	return nil
 }
 
-// ShadowForwardState stores an explicit empty state on this context so that it, and every context
-// derived from it, sees no candidates and no selection from any ancestor. Used for internal
-// sub-requests.
+// ShadowForwardState stores an explicit empty state on the state this context reads first
+// (forwardOwner), so that it and every context derived from it see no candidates and no
+// selection from any ancestor. Used for internal sub-requests.
 func (bc *BifrostContext) ShadowForwardState() {
 	if bc == nil {
 		return
 	}
-	bc.Root().forward.Store(shadowForwardState)
+	bc.forwardOwner().forward.Store(shadowForwardState)
 }
 
-// SelectForwardedHeaders selects, from the nearest candidates, the headers matcher forwards and
-// stores that selection on this context (nil matcher clears it). With no state reachable it does
-// nothing. A context with no state of its own gets a new state carrying the inherited candidates
-// (shared, not copied), so a later delivery on the same context still selects from them.
-// Invariant: every egress selects for the provider it is about to call before it builds the
-// request. Core's requestWorker does it once per delivery; any egress outside requestWorker
-// (realtime, Live and WebSocket sessions, setup requests) calls this first, so a selection made
-// for one provider is never read by a request to another.
-func (bc *BifrostContext) SelectForwardedHeaders(matcher *ForwardHeaderMatcher) {
+// isDeliveryScope reports whether bc is a delivery scope made by ForDelivery: a scoped context
+// that is not a plugin scope.
+func (bc *BifrostContext) isDeliveryScope() bool {
+	return bc != nil && bc.valueDelegate != nil && bc.pluginScope == nil
+}
+
+// ForDelivery returns the context one delivery's egress uses. With captured candidates reachable
+// it returns a new delivery scope: values, cancellation and deadline are its request context's,
+// and it alone holds the selection SelectForwardedHeaders makes for that delivery, so deliveries
+// that share one request context (concurrent SDK calls, parallel tool turns) never read each
+// other's. With no candidates it returns bc itself, after the pointer loads of the state walk
+// and with no allocation. Call it once per delivery, before the delivery is handed to anything
+// that runs concurrently with the caller.
+func (bc *BifrostContext) ForDelivery() *BifrostContext {
 	if bc == nil {
+		return nil
+	}
+	st := bc.reachableForwardState()
+	if st == nil || st.candidates == nil {
+		return bc
+	}
+	// The scope stands in for the receiver, so a delivery made from a plugin scope keeps that
+	// scope's span override and plugin name. A delivery made from a delivery replaces it rather
+	// than nesting, so a long session that takes one per turn never builds a chain.
+	base := bc
+	if base.isDeliveryScope() {
+		base = base.valueDelegate
+	}
+	scope := &BifrostContext{parent: base.parent, done: base.done, valueDelegate: base}
+	scope.forward.Store(&forwardState{candidates: st.candidates})
+	return scope
+}
+
+// SelectForwardedHeaders selects, from the delivery scope's candidates, the headers matcher
+// forwards and stores that selection on the scope (nil matcher clears it). On any context that is
+// not a delivery scope it does nothing: the request context (ForDelivery returned it because
+// nothing was captured), and a plugin scope made from a delivery, so a plugin can never change the
+// selection the provider call reads.
+// Invariant: every egress selects for the provider it is about to call before it builds the
+// request. Core's requestWorker does it once per delivery on the scope the caller made at enqueue;
+// any egress outside requestWorker (realtime, Live and WebSocket sessions, setup requests) takes
+// its own scope with ForDelivery and selects on it, so a selection made for one provider is never
+// read by a request to another.
+func (bc *BifrostContext) SelectForwardedHeaders(matcher *ForwardHeaderMatcher) {
+	if !bc.isDeliveryScope() {
 		return
 	}
-	root := bc.Root()
-	st := root.reachableForwardState()
+	st := bc.forward.Load()
 	if st == nil {
 		return
 	}
 	selected := matcher.Select(st.candidates)
-	if selected == nil && st.selected == nil && root.forward.Load() == st {
+	if selected == nil && st.selected == nil {
 		return
 	}
-	root.forward.Store(&forwardState{candidates: st.candidates, selected: selected})
+	bc.forward.Store(&forwardState{candidates: st.candidates, selected: selected})
 }
 
-// ForwardedHeaders returns the selection for the provider serving the current delivery, from this
-// context or the nearest ancestor holding a state. Nil when nothing is selected. Read-only.
+// ForwardedHeaders returns the selection for the provider serving the current delivery, from the
+// nearest delivery scope or context derived from one. Nil when nothing is selected. Read-only.
 // It is valid only after the egress selected for its provider; see the invariant on
 // SelectForwardedHeaders.
 func (bc *BifrostContext) ForwardedHeaders() *ForwardedHeaders {

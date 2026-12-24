@@ -3,10 +3,14 @@ package schemas
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -104,8 +108,9 @@ func TestForwardSelectionDropsWebSocketOriginAndGatewayTokens(t *testing.T) {
 type foreignCtx struct{ context.Context }
 
 // TestForwardStateParentRule pins that accessors walk BifrostContext and foreign parents, never
-// cache an inherited state, and that a selection on a derived context carries the inherited
-// candidates for a later delivery.
+// cache an inherited state, that a selection lands only on the delivery scope it was made on, and
+// that every context a provider derives from that scope (directly, through a foreign wrapper or a
+// plugin scope) reaches the same selection.
 func TestForwardStateParentRule(t *testing.T) {
 	root := NewBifrostContext(context.Background(), NoDeadline)
 	defer root.Cancel() // ends the watchers of the contexts derived from root
@@ -127,26 +132,118 @@ func TestForwardStateParentRule(t *testing.T) {
 		t.Fatal("an inherited state must not be cached on the derived context")
 	}
 	derived.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-team-id"))
-	if !derived.ForwardedHeaders().Has("x-team-id") || root.ForwardedHeaders() != nil {
-		t.Fatal("the selection lands on the derived context only")
+	if derived.forward.Load() != nil || derived.ForwardedHeaders() != nil {
+		t.Fatal("selecting on a request context that is not a delivery scope writes nothing")
 	}
-	grandchild := NewBifrostContext(derived, NoDeadline)
+	delivery := derived.ForDelivery()
+	delivery.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-team-id"))
+	if !delivery.ForwardedHeaders().Has("x-team-id") || derived.ForwardedHeaders() != nil || root.ForwardedHeaders() != nil {
+		t.Fatal("the selection lands on the delivery scope only")
+	}
+	if delivery.ForwardCandidates() != c {
+		t.Fatal("a delivery scope reads the candidates of its request context")
+	}
+	grandchild := NewBifrostContext(delivery, NoDeadline)
 	if !grandchild.ForwardedHeaders().Has("x-team-id") {
-		t.Fatal("a context a provider derives must reach the selection")
+		t.Fatal("a context a provider derives from the delivery must reach the selection")
 	}
-	derived.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-unlisted"))
-	if sel := derived.ForwardedHeaders(); sel.Has("x-team-id") || !sel.Has("x-unlisted") {
-		t.Fatalf("a fallback on the derived context selects from the inherited candidates, got %v", sel.Names())
+	if !ForwardedHeadersFromContext(foreignCtx{delivery}).Has("x-team-id") {
+		t.Fatal("a foreign wrapper around the delivery must reach the selection")
 	}
-	derived.SelectForwardedHeaders(nil)
-	if derived.ForwardedHeaders() != nil || derived.ForwardCandidates() != c {
-		t.Fatal("a nil matcher clears the selection and keeps the candidates")
-	}
-	scoped := derived.WithPluginScope(new("p"))
-	if scoped.ForwardCandidates() != c {
-		t.Fatal("a plugin-scoped context reads its root's state")
+	scoped := delivery.WithPluginScope(new("p"))
+	if scoped.ForwardCandidates() != c || !scoped.ForwardedHeaders().Has("x-team-id") {
+		t.Fatal("a plugin scope of the delivery reads the delivery's state")
 	}
 	scoped.ReleasePluginScope()
+	fallback := derived.ForDelivery()
+	fallback.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-unlisted"))
+	if sel := fallback.ForwardedHeaders(); sel.Has("x-team-id") || !sel.Has("x-unlisted") {
+		t.Fatalf("a fallback delivery selects from the same candidates, got %v", sel.Names())
+	}
+	if sel := delivery.ForwardedHeaders(); !sel.Has("x-team-id") || sel.Has("x-unlisted") {
+		t.Fatalf("the fallback must not change the first delivery's selection, got %v", sel.Names())
+	}
+	delivery.SelectForwardedHeaders(nil)
+	if delivery.ForwardedHeaders() != nil || delivery.ForwardCandidates() != c {
+		t.Fatal("a nil matcher clears the selection and keeps the candidates")
+	}
+}
+
+// TestForwardSelectionIsPerDelivery pins that deliveries sharing one request context each read
+// only their own selection, even when they select at the same time, and that a delivery scope is
+// a full stand-in for its request context: values, restricted writes, cancellation and plugin logs
+// all reach the request context, and nothing is allocated when nothing was captured.
+func TestForwardSelectionIsPerDelivery(t *testing.T) {
+	if size := unsafe.Sizeof(BifrostContext{}); size != 224 {
+		t.Fatalf("BifrostContext is %d bytes, want 224", size)
+	}
+	plain := NewBifrostContext(context.Background(), NoDeadline)
+	defer plain.Cancel()
+	if plain.ForDelivery() != plain {
+		t.Fatal("with nothing captured a delivery uses the request context itself")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { plain.ForDelivery().SelectForwardedHeaders(nil) }); allocs != 0 {
+		t.Fatalf("a delivery with nothing captured allocated %v times", allocs)
+	}
+
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	candidates := NewForwardCandidates(2)
+	candidates.Add("x-one", "1")
+	candidates.Add("x-two", "2")
+	root.SetForwardCandidates(candidates)
+	one := mustForwardMatcher(t, OpenAI, "x-one")
+	two := mustForwardMatcher(t, OpenAI, "x-two")
+	var wg sync.WaitGroup
+	errs := make(chan string, 400)
+	for i := range 400 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			want, other, matcher := "x-one", "x-two", one
+			if i%2 == 1 {
+				want, other, matcher = "x-two", "x-one", two
+			}
+			d := root.ForDelivery()
+			d.SelectForwardedHeaders(matcher)
+			runtime.Gosched()
+			if sel := d.ForwardedHeaders(); !sel.Has(want) || sel.Has(other) {
+				errs <- fmt.Sprintf("delivery for %s read %v", want, sel.Names())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if root.ForwardedHeaders() != nil {
+		t.Fatal("the request context never holds a selection")
+	}
+
+	d := root.ForDelivery()
+	d.SetValue(BifrostContextKeyRequestID, "r1")
+	if root.Value(BifrostContextKeyRequestID) != "r1" || d.GetUserValues()[BifrostContextKeyRequestID] != "r1" {
+		t.Fatal("values written through a delivery scope belong to its request context")
+	}
+	d.BlockRestrictedWrites()
+	root.SetValue(BifrostContextKeySelectedKeyID, "k")
+	d.UnblockRestrictedWrites()
+	if root.Value(BifrostContextKeySelectedKeyID) != nil {
+		t.Fatal("blocking restricted writes through a delivery scope blocks them on its request context")
+	}
+	scoped := d.WithPluginScope(new("p"))
+	scoped.Log(LogLevelInfo, "hello")
+	scoped.ReleasePluginScope()
+	if !d.HasPluginLogs() || len(d.DrainPluginLogs()) != 1 {
+		t.Fatal("plugin logs written under a delivery scope drain through it")
+	}
+	d.Cancel()
+	select {
+	case <-root.Done():
+	default:
+		t.Fatal("cancelling a delivery scope cancels its request context")
+	}
+	root.Cancel() // must not close the done channel a second time
 }
 
 // TestForwardStateShadowRule pins that a shadowed context, and everything derived from it, sees no
@@ -162,6 +259,106 @@ func TestForwardStateShadowRule(t *testing.T) {
 	if internal.ForwardCandidates() != nil || internal.ForwardedHeaders() != nil || child.ForwardedHeaders() != nil {
 		t.Fatal("a shadowed context must see no candidates and no selection")
 	}
+}
+
+// TestDeliveryScopeKeepsThePluginScopeItWasMadeFrom pins that a delivery made from a plugin scope
+// answers like that plugin scope did before delivery scopes existed: its span override, its plugin
+// name on logs, and its values, while the selection stays on the delivery.
+func TestDeliveryScopeKeepsThePluginScopeItWasMadeFrom(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	defer root.Cancel()
+	root.SetForwardCandidates(sampleCandidates())
+	root.SetValue(BifrostContextKeySpanID, "root-span")
+	scope := root.WithPluginScopeSpan(new("plug"), "plugin-span")
+	delivery := scope.ForDelivery()
+	if delivery == scope || !delivery.isDeliveryScope() {
+		t.Fatal("with candidates a delivery scope is made")
+	}
+	if got := delivery.Value(BifrostContextKeySpanID); got != "plugin-span" {
+		t.Fatalf("span: got %v, want the plugin scope's override", got)
+	}
+	delivery.Log(LogLevelInfo, "from the provider")
+	scope.ReleasePluginScope()
+	logs := root.DrainPluginLogs()
+	if len(logs) != 1 || logs[0].PluginName != "plug" {
+		t.Fatalf("logs: got %v, want one entry under the plugin's name", logs)
+	}
+	delivery.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-team-id"))
+	if !delivery.ForwardedHeaders().Has("x-team-id") || scope.ForwardedHeaders() != nil || root.ForwardedHeaders() != nil {
+		t.Fatal("only the delivery holds the selection")
+	}
+	again := delivery.ForDelivery()
+	if again.valueDelegate != scope {
+		t.Fatal("a delivery made from a delivery replaces it instead of nesting")
+	}
+}
+
+// TestPluginScopeCannotReselectItsDelivery pins that a plugin scope made from a delivery scope (a
+// streaming post-hook, or a tool loop that reuses the delivery for later turns) cannot change the
+// delivery's selection: SelectForwardedHeaders on it does nothing, so a plugin can neither clear
+// the serving provider's headers nor select names outside its list.
+func TestPluginScopeCannotReselectItsDelivery(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	defer root.Cancel()
+	root.SetForwardCandidates(sampleCandidates())
+	delivery := root.ForDelivery()
+	delivery.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-team-id"))
+	scope := delivery.WithPluginScope(new("post-hook"))
+	defer scope.ReleasePluginScope()
+	scope.SelectForwardedHeaders(nil)
+	if !delivery.ForwardedHeaders().Has("x-team-id") {
+		t.Fatal("a plugin scope cleared its delivery's selection")
+	}
+	scope.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-unlisted"))
+	if sel := delivery.ForwardedHeaders(); sel.Has("x-unlisted") || !sel.Has("x-team-id") {
+		t.Fatalf("a plugin scope replaced its delivery's selection: %v", sel.Names())
+	}
+}
+
+// TestShadowForwardStateShadowsTheEffectiveReceiver pins that ShadowForwardState and
+// SetForwardCandidates write the state the receiver reads first: a delivery scope's own state, the
+// delivery's state from one of its plugin scopes, and a derived context's own state, never the
+// request context's when the receiver reads a nearer one.
+func TestShadowForwardStateShadowsTheEffectiveReceiver(t *testing.T) {
+	newDelivery := func(t *testing.T) (*BifrostContext, *BifrostContext) {
+		root := NewBifrostContext(context.Background(), NoDeadline)
+		t.Cleanup(root.Cancel)
+		root.SetForwardCandidates(sampleCandidates())
+		d := root.ForDelivery()
+		d.SelectForwardedHeaders(mustForwardMatcher(t, OpenAI, "x-team-id"))
+		return root, d
+	}
+	t.Run("a delivery scope", func(t *testing.T) {
+		root, d := newDelivery(t)
+		d.ShadowForwardState()
+		if d.ForwardCandidates() != nil || d.ForwardedHeaders() != nil || root.ForwardCandidates() == nil {
+			t.Fatal("the delivery is shadowed and the request context keeps its candidates")
+		}
+	})
+	t.Run("a plugin scope of a delivery", func(t *testing.T) {
+		root, d := newDelivery(t)
+		d.WithPluginScope(new("p")).ShadowForwardState()
+		if d.ForwardCandidates() != nil || d.ForwardedHeaders() != nil || root.ForwardCandidates() == nil {
+			t.Fatal("the delivery is shadowed and the request context keeps its candidates")
+		}
+	})
+	t.Run("a context derived from a delivery", func(t *testing.T) {
+		_, d := newDelivery(t)
+		derived := NewBifrostContext(d, NoDeadline)
+		derived.ShadowForwardState()
+		if derived.ForwardCandidates() != nil || derived.ForwardedHeaders() != nil || !d.ForwardedHeaders().Has("x-team-id") {
+			t.Fatal("the derived context is shadowed and the delivery keeps its selection")
+		}
+	})
+	t.Run("SetForwardCandidates on a delivery scope", func(t *testing.T) {
+		root, d := newDelivery(t)
+		fresh := NewForwardCandidates(1)
+		fresh.Add("x-new", "1")
+		d.SetForwardCandidates(fresh)
+		if d.ForwardCandidates() != fresh || d.ForwardedHeaders() != nil || root.ForwardCandidates() == fresh {
+			t.Fatal("candidates written on a delivery replace the delivery's state only")
+		}
+	})
 }
 
 // TestWithCompiledForwardHeaders pins that compiling never writes the shared config, returns the
@@ -236,12 +433,19 @@ func BenchmarkSelectForwardedHeaders(b *testing.B) {
 			ctx.SelectForwardedHeaders(matcher)
 		}
 	})
+	b.Run("off_delivery", func(b *testing.B) {
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			ctx.ForDelivery().SelectForwardedHeaders(matcher)
+		}
+	})
 	b.Run("on_root", func(b *testing.B) {
 		ctx := NewBifrostContext(context.Background(), NoDeadline)
 		ctx.SetForwardCandidates(sampleCandidates())
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			ctx.SelectForwardedHeaders(matcher)
+			ctx.ForDelivery().SelectForwardedHeaders(matcher)
 		}
 	})
 	b.Run("on_derived", func(b *testing.B) {
@@ -251,7 +455,7 @@ func BenchmarkSelectForwardedHeaders(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			ctx := NewBifrostContext(root, NoDeadline)
-			ctx.SelectForwardedHeaders(matcher)
+			ctx.ForDelivery().SelectForwardedHeaders(matcher)
 			// Cancel each child so its cancellation watcher exits before the next iteration;
 			// the cancel is not part of the measured selection.
 			b.StopTimer()
