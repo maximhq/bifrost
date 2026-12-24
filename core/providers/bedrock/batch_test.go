@@ -126,7 +126,7 @@ func TestBatchRetrievePartiallyCompletedJob(t *testing.T) {
 		case strings.HasPrefix(r.URL.Path, "/model-invocation-job/"):
 			_, _ = w.Write([]byte(`{"jobArn":"` + jobARN + `","status":"PartiallyCompleted",` +
 				`"outputDataConfig":{"s3OutputDataConfig":{"s3Uri":"s3://job-output/out/"}}}`))
-		case strings.HasSuffix(r.URL.Path, "/out/manifest.json.out"):
+		case strings.HasSuffix(r.URL.Path, "/out/partial/manifest.json.out"):
 			manifestReads.Add(1)
 			_, _ = w.Write([]byte(`{"totalRecordCount":1000,"processedRecordCount":700,"errorRecordCount":20}`))
 		default:
@@ -146,4 +146,31 @@ func TestBatchRetrievePartiallyCompletedJob(t *testing.T) {
 
 	assert.Equal(t, schemas.BatchStatusCompleted, resp.Status)
 	assert.Equal(t, schemas.BatchRequestCounts{Total: 1000, Completed: 680, Failed: 320}, resp.RequestCounts)
+}
+
+// TestFetchBatchManifestReadsJobFolder verifies that the manifest is read from the folder
+// Bedrock names after the job ID, whatever the shape of the job's output URI.
+func TestFetchBatchManifestReadsJobFolder(t *testing.T) {
+	for outputURI, wantKey := range map[string]string{
+		"s3://job-output/team/out/": "team/out/job1/manifest.json.out",
+		"s3://job-output/team/out":  "team/out/job1/manifest.json.out",
+		"s3://job-output/":          "job1/manifest.json.out",
+	} {
+		t.Run(outputURI, func(t *testing.T) {
+			var gotPath atomic.Value
+			ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath.Store(r.URL.Path)
+				_, _ = w.Write([]byte(`{"totalRecordCount":100,"processedRecordCount":100}`))
+			}))
+			t.Cleanup(ts.Close)
+			provider := newTestProviderWithServer(t, ts)
+
+			manifest := provider.fetchBatchManifest(testBedrockCtx(), s3KeyWithBatchConfig(t, "open", "AKIAOPEN", ""), "us-east-1",
+				outputURI, "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/job1")
+
+			require.NotNil(t, manifest)
+			assert.Equal(t, 100, manifest.TotalRecordCount)
+			assert.Equal(t, "/"+wantKey, gotPath.Load())
+		})
+	}
 }
