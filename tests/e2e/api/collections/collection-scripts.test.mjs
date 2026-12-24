@@ -1210,6 +1210,145 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// Each models route names the alias's row and its output limit its own way: /v1/models lists
+// bedrock/<alias> with max_output_tokens and the profile ARN as alias, /anthropic/v1/models lists the
+// bare alias with max_tokens. A check reading the other route's field would pass on neither or both.
+test("catalog-wiring: the Bedrock alias limit checks read each route's own row and fields", () => {
+  const folder = catalogWiring.item.find((item) => item.name.startsWith("Model listings report the limits of a Bedrock key alias"));
+  assert.ok(folder, "no catalog-wiring Bedrock alias scenario");
+  const checks = folder.item.filter((item) => !item.item && / lists the alias /.test(item.name));
+  assert.strictEqual(checks.length, 2);
+  const arn = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/catwiring0000";
+  const assertNow = (item, model) => {
+    const src = listenScript(item, "test");
+    const body = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+    const responseBody = JSON.stringify({ data: [model] });
+    const pm = {
+      response: { code: 200, text: () => responseBody, json: () => JSON.parse(responseBody) },
+      variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+    };
+    new Function("pm", body)(pm);
+  };
+  const [v1, anthropic] = checks;
+  assert.match(v1.request.url.raw, /\/v1\/models\?provider=bedrock$/);
+  assert.match(anthropic.request.url.raw, /\/anthropic\/v1\/models$/);
+  const v1Row = { id: "bedrock/catwiring-bedrock-profile-run7", alias: arn, context_length: 200000, max_input_tokens: 200000, max_output_tokens: 64000 };
+  assertNow(v1, v1Row);
+  assert.throws(() => assertNow(v1, { ...v1Row, context_length: undefined }), /no context_length/);
+  assert.throws(() => assertNow(v1, { ...v1Row, max_input_tokens: undefined, max_output_tokens: undefined }), /no max_input_tokens/);
+  assert.throws(() => assertNow(v1, { ...v1Row, max_output_tokens: undefined, max_tokens: 64000 }), /no max_output_tokens/);
+  assert.throws(() => assertNow(v1, { ...v1Row, alias: "anthropic.claude-haiku-4-5-20251001-v1:0" }), /alias/);
+  assert.throws(() => assertNow(v1, { ...v1Row, id: "catwiring-bedrock-profile-run7" }), /is not listed/);
+  const anthropicRow = { id: "catwiring-bedrock-profile-run7", max_input_tokens: 200000, max_tokens: 64000 };
+  assertNow(anthropic, anthropicRow);
+  assert.throws(() => assertNow(anthropic, { ...anthropicRow, max_tokens: undefined, max_output_tokens: 64000 }), /no max_tokens/);
+  assert.throws(() => assertNow(anthropic, { ...anthropicRow, max_input_tokens: 0 }), /no max_input_tokens/);
+});
+
+// Runs the Bedrock alias scenario as Newman would (skipped requests, jumps, then the next item)
+// against an in-memory gateway holding `providers`. `vars` outlives the run, as collection variables
+// kept from an earlier run would. Scripts get a clock that jumps, so the poll delays do not wait.
+function runBedrockAliasScenario({ providers, vars = {}, addProviderStatus = null, addKeyStatus = 200, cleanupOnly = false }) {
+  const folder = catalogWiring.item.find((item) => item.name.startsWith("Model listings report the limits of a Bedrock key alias"));
+  const flatten = (items) => items.flatMap((item) => (item.item ? flatten(item.item) : [item]));
+  const steps = flatten(cleanupOnly ? folder.item.filter((item) => item.name === "Cleanup") : folder.item);
+  const result = { sent: [], failures: [] };
+  vars.run_id = "run7";
+  let now = 0;
+  const clock = { now: () => (now += 60000) };
+  const alias = "catwiring-bedrock-profile-run7";
+  const limits = { context_length: 200000, max_input_tokens: 200000, max_output_tokens: 64000, max_tokens: 64000 };
+  const respond = ({ method, url }) => {
+    const path = url.raw.replace("{{base_url}}", "");
+    result.sent.push(`${method} ${path}`);
+    if (method === "POST" && path === "/api/providers") {
+      if (addProviderStatus) return [addProviderStatus, {}];
+      if (providers.bedrock) return [409, {}];
+      providers.bedrock = { keys: [] };
+      return [200, {}];
+    }
+    if (method === "POST" && path === "/api/providers/bedrock/keys") {
+      if (addKeyStatus === 200) providers.bedrock.keys.push("run key");
+      return [addKeyStatus, {}];
+    }
+    if (method === "DELETE" && path === "/api/providers/bedrock") {
+      const existed = delete providers.bedrock;
+      return [existed ? 200 : 404, {}];
+    }
+    const id = path.startsWith("/anthropic/") ? alias : `bedrock/${alias}`;
+    return [200, { data: [{ id, alias: "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/catwiring0000", ...limits }] }];
+  };
+  for (let i = 0; i < steps.length; ) {
+    let next = i + 1;
+    const { pm, state } = sandbox();
+    pm.expect = (actual, message) => ({ to: { include: (want) => assert.ok(actual.includes(want), message), be: {} } });
+    pm.collectionVariables = { get: (k) => vars[k], set: (k, v) => { vars[k] = v; }, unset: (k) => { delete vars[k]; } };
+    pm.variables = { get: (k) => vars[k], replaceIn: (v) => v.split("{{run_id}}").join(vars.run_id) };
+    pm.info = { requestName: steps[i].name };
+    pm.execution.setNextRequest = (name) => {
+      next = steps.findIndex((step) => step.name === name);
+      assert.ok(next >= 0, `jump to an unknown request: ${name}`);
+    };
+    const script = (listen) => new Function("pm", "Date", "console", listenScript(steps[i], listen))(pm, clock, { log() {} });
+    script("prerequest");
+    if (!state.skipped) {
+      const [code, body] = respond(steps[i].request);
+      pm.response = { code, text: () => JSON.stringify(body), json: () => body };
+      script("test");
+      result.failures.push(...state.tests.filter((t) => !t.passed).map((t) => t.name));
+    }
+    i = next;
+  }
+  return result;
+}
+
+test("catalog-wiring: the Bedrock alias scenario deletes the bedrock provider it created", () => {
+  const providers = {};
+  const run = runBedrockAliasScenario({ providers });
+  assert.deepStrictEqual(run.failures, []);
+  assert.strictEqual(run.sent.length, 5);
+  assert.strictEqual(run.sent.at(-1), "DELETE /api/providers/bedrock");
+  assert.deepStrictEqual(providers, {});
+});
+
+test("catalog-wiring: the Bedrock alias scenario deletes its provider when a later step fails", () => {
+  const providers = {};
+  const run = runBedrockAliasScenario({ providers, addKeyStatus: 500 });
+  assert.strictEqual(run.failures.length, 1);
+  assert.deepStrictEqual(providers, {});
+});
+
+test("catalog-wiring: the Bedrock alias scenario leaves an existing bedrock provider in place", () => {
+  const providers = { bedrock: { keys: ["user key"] } };
+  const run = runBedrockAliasScenario({ providers });
+  assert.strictEqual(run.failures.length, 1, "the refused add must be reported");
+  assert.deepStrictEqual(run.sent, ["POST /api/providers"]);
+  assert.deepStrictEqual(providers, { bedrock: { keys: ["user key"] } });
+});
+
+test("catalog-wiring: the Bedrock alias scenario ignores a created flag kept from an earlier run", () => {
+  // A completed run, then the user configures Bedrock, then more runs with the same variables: one
+  // whose add is refused and one whose add fails outright.
+  const createdFlag = "created_provider_bedrock-alias-model-name";
+  const vars = {};
+  const providers = {};
+  runBedrockAliasScenario({ providers, vars });
+  providers.bedrock = { keys: ["user key"] };
+  // Sending only the Cleanup folder after a completed run must not delete the user's provider.
+  assert.deepStrictEqual(runBedrockAliasScenario({ providers, vars, cleanupOnly: true }).sent, []);
+  // The flag set by hand below is the one cleanup reads: with it, cleanup alone does delete.
+  assert.deepStrictEqual(
+    runBedrockAliasScenario({ providers: { bedrock: { keys: [] } }, vars: { [createdFlag]: "true" }, cleanupOnly: true }).sent,
+    ["DELETE /api/providers/bedrock"],
+  );
+  for (const addProviderStatus of [null, 500]) {
+    vars[createdFlag] = "true";
+    const run = runBedrockAliasScenario({ providers, vars, addProviderStatus });
+    assert.deepStrictEqual(run.sent, ["POST /api/providers"]);
+    assert.deepStrictEqual(providers, { bedrock: { keys: ["user key"] } });
+  }
+});
+
 // ── Model catalog wiring / list-models-timeout aggregate assertion ────────────
 const modelCatalogWiring = JSON.parse(
   readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),

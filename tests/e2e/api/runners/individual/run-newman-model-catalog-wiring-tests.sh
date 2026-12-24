@@ -2,11 +2,15 @@
 
 # Bifrost Model Catalog Wiring Test Runner
 # Drives the model-catalog wiring collection against a running Bifrost instance.
-# Each scenario stands up an isolated, run-namespaced custom provider backed by a
-# real upstream, mutates its providers/keys, and asserts the catalog read
+# Most scenarios stand up an isolated, run-namespaced custom provider backed by a
+# real upstream, mutate its providers/keys, and assert the catalog read
 # endpoints reflect every mutation. With --binary the runner boots a clean server
 # for the run (CI does this); without it, it runs against BIFROST_BASE_URL, else
-# the environment file's base_url, and skips the vLLM fixture scenario.
+# the environment file's base_url, and skips the vLLM fixture scenarios.
+#
+# The bedrock-alias-model-name scenario touches the server's global `bedrock`
+# provider: it creates that provider and deletes it afterwards. On a server that
+# already has one the scenario fails and leaves the provider and its keys alone.
 #
 # Usage: run-newman-model-catalog-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
 # SILENT_UPSTREAM_URL overrides the loopback upstream the runner otherwise serves for the
