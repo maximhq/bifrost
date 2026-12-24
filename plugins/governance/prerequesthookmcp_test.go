@@ -55,7 +55,7 @@ func buildVKForMCPStamping(tools []string) *configstoreTables.TableVirtualKey {
 
 // newPluginForMCPStamping builds a governance plugin around a single VK with the
 // given DisableAutoToolInject setting.
-func newPluginForMCPStamping(t *testing.T, vk *configstoreTables.TableVirtualKey, disableAutoToolInject bool) *GovernancePlugin {
+func newPluginForMCPStamping(t testing.TB, vk *configstoreTables.TableVirtualKey, disableAutoToolInject bool) *GovernancePlugin {
 	t.Helper()
 	logger := NewMockLogger()
 	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
@@ -679,6 +679,108 @@ func TestPreMCPHookEvaluatesPromptAndResourceReads(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, shortCircuit, "an unresolvable credential is refused by evaluation")
 			assert.Equal(t, string(DecisionAccessNotFound), *shortCircuit.Error.Type)
+		})
+	}
+}
+
+// newDirectKeyStampingPlugin is newPluginForMCPStamping with a credential required on every
+// request when mandatory is true.
+func newDirectKeyStampingPlugin(t testing.TB, mandatory bool) *GovernancePlugin {
+	t.Helper()
+	plugin := newPluginForMCPStamping(t, buildVKForMCPStamping([]string{"read_file"}), false)
+	plugin.cfgMutex.Lock()
+	plugin.isVkMandatory = new(mandatory)
+	plugin.cfgMutex.Unlock()
+	return plugin
+}
+
+// directKeyRequestCtx is a request context whose only credential is a direct provider key.
+func directKeyRequestCtx() *schemas.BifrostContext {
+	ctx := emptyCtx()
+	ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct", Value: *schemas.NewSecretVar("sk-provider")})
+	return ctx
+}
+
+// A model call admitted on a direct key alone, where a credential is required, would
+// have every tool its loop attaches refused when it runs, because a tool call needs a
+// virtual key or a signed-in caller. So no tool is attached to it: the hook stamps an
+// empty include-tools list.
+func TestPreRequestHook_DirectKeyOnlyModelCallGetsNoTools(t *testing.T) {
+	p := newDirectKeyStampingPlugin(t, true)
+	ctx := directKeyRequestCtx()
+	require.NoError(t, p.PreRequestHook(ctx, newChatRequest()))
+	tools, ok := ctx.Value(schemas.MCPContextKeyIncludeTools).([]string)
+	require.True(t, ok, "an include-tools list must be stamped for a direct-key-only model call")
+	assert.Empty(t, tools)
+}
+
+// Where no credential is required, a direct-key model call is stamped nothing, as any
+// key-less request; and a virtual key still gets its own tool grant.
+func TestPreRequestHook_DirectKeyStampingUnchangedElsewhere(t *testing.T) {
+	t.Run("auth optional", func(t *testing.T) {
+		p := newDirectKeyStampingPlugin(t, false)
+		ctx := directKeyRequestCtx()
+		require.NoError(t, p.PreRequestHook(ctx, newChatRequest()))
+		assert.Nil(t, ctx.Value(schemas.MCPContextKeyIncludeTools))
+	})
+	t.Run("virtual key with auth required", func(t *testing.T) {
+		p := newDirectKeyStampingPlugin(t, true)
+		ctx := newPreRequestCtx(nil, nil)
+		require.NoError(t, p.PreRequestHook(ctx, newChatRequest()))
+		tools, ok := ctx.Value(schemas.MCPContextKeyIncludeTools).([]string)
+		require.True(t, ok)
+		assert.NotEmpty(t, tools)
+	})
+}
+
+// An MCP tool call runs on the credentials stored for the MCP client, never on a direct
+// key, so where a credential is required a direct key alone is refused with 401 before
+// the tool runs. A virtual key is still served, and with auth optional the direct-key
+// call is unrestricted as before.
+func TestPreMCPHook_DirectKeyIsNotACallerCredential(t *testing.T) {
+	t.Run("direct key alone with auth required", func(t *testing.T) {
+		p := newDirectKeyStampingPlugin(t, true)
+		_, short, err := p.PreMCPHook(directKeyRequestCtx(), mcpToolCallRequest("local", "local-read"))
+		require.NoError(t, err)
+		require.NotNil(t, short, "a direct key alone must not run a tool when a credential is required")
+		require.NotNil(t, short.Error)
+		require.NotNil(t, short.Error.StatusCode)
+		assert.Equal(t, 401, *short.Error.StatusCode)
+	})
+	t.Run("direct key alone with auth optional", func(t *testing.T) {
+		p := newDirectKeyStampingPlugin(t, false)
+		_, short, err := p.PreMCPHook(directKeyRequestCtx(), mcpToolCallRequest("local", "local-read"))
+		require.NoError(t, err)
+		assert.Nil(t, short)
+	})
+}
+
+// BenchmarkPreRequestHookCallerCredential measures PreRequestHook on the paths the caller
+// credential rule touches: a direct key where a credential is required (stamps the empty
+// include-tools list), a direct key where none is required, and a virtual key.
+func BenchmarkPreRequestHookCallerCredential(b *testing.B) {
+	cases := []struct {
+		name      string
+		mandatory bool
+		ctx       func() *schemas.BifrostContext
+	}{
+		{"direct key, auth required", true, directKeyRequestCtx},
+		{"direct key, auth optional", false, directKeyRequestCtx},
+		{"virtual key, auth required", true, func() *schemas.BifrostContext { return newPreRequestCtx(nil, nil) }},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			p := newDirectKeyStampingPlugin(b, tc.mandatory)
+			req := newChatRequest()
+			b.ReportAllocs()
+			// The context is built in the loop because the hook writes to it; that cost is the same
+			// with and without the rule, so a difference between two runs is the hook's.
+			for b.Loop() {
+				ctx := tc.ctx()
+				if err := p.PreRequestHook(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }

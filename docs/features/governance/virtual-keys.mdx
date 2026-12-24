@@ -551,6 +551,8 @@ A key without access is refused before the API is called, with `403` and the typ
 
 Every call that reaches the API counts as one request against the rate limit, whether or not it is charged. Only [charged calls](/relays/routes#which-calls-are-charged) add their [price](/relays/pricing) to the budgets.
 
+**Job status checks belong to the starting key.** A free status check on an [async job](/relays/async-jobs) is answered only for the virtual key that started the job; another key, even one granted the same relay and routes, gets `404` and the API is not called. The rule follows **Restrict Provider Objects to the Creating Virtual Key** (`client.enforce_vk_object_ownership` in `config.json`), on by default; turned off, every key granted the route reads the job. A status check made without a virtual key is not restricted, and neither is a job started without one: these stay readable to every caller granted the route.
+
 <Note>
 On Bifrost Enterprise, a key whose team, customer or user holds an [access profile](/enterprise/access-profiles#configure-relay-access) takes its relays from that profile, and the key's own `relay_configs` are not used. Grant the relay on the profile instead.
 </Note>

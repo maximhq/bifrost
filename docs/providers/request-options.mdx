@@ -187,7 +187,7 @@ Both conditions must hold; neither alone takes effect. Virtual keys (`sk-bf-*`) 
 In the **Go SDK** there is no flag: set `BifrostContextKeyDirectKey` to a `schemas.Key` and it is used as-is.
 
 <Note>
-A direct key is **not** authentication. If [`enforce_auth_on_inference`](../deployment-guides/config-json/client) is enabled, a request with *only* a raw provider key is rejected with `401` — send a virtual key (`x-bf-vk`) or user token alongside it.
+If [`enforce_auth_on_inference`](../deployment-guides/config-json/client) is enabled, a direct key counts as the caller's credential only for a model call, because that call runs on the key. MCP tool calls (including the `/mcp` endpoint) and relay calls run on credentials stored in Bifrost and never use the direct key, so a request carrying *only* a direct key is refused with `401` there: send a virtual key (`x-bf-vk`) or user token. A model call made with only a direct key gets no MCP tools attached, since a tool call for it would be refused.
 </Note>
 
 <Warning>
