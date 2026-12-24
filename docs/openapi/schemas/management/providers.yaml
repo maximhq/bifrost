@@ -154,8 +154,7 @@ VertexKeyConfig:
     batch_gcs_config:
       type: object
       description: >-
-        Cloud Storage buckets listed for this key's Vertex file and batch operations. The list is
-        stored and returned with the key; file and batch requests do not consult it yet.
+        Cloud Storage buckets this key's Vertex file and batch operations are limited to.
       properties:
         buckets:
           type: array

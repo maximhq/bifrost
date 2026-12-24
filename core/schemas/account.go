@@ -995,7 +995,7 @@ type GCSBucketConfig struct {
 }
 
 // BatchGCSConfig holds Cloud Storage bucket configurations for Vertex file and batch operations.
-// The list is stored and returned with the key; file and batch requests do not consult it yet.
+// A key that lists buckets serves only those (inside a bucket's prefix when one is set).
 type BatchGCSConfig struct {
 	Buckets []GCSBucketConfig `json:"buckets,omitempty"` // List of GCS bucket configurations
 }

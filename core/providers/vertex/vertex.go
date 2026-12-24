@@ -4018,42 +4018,86 @@ func (provider *VertexProvider) BatchResults(ctx *schemas.BifrostContext, keys [
 	}
 
 	// A job ID is scoped to the project/region of the key that created it, so try each key
-	// until one resolves the job and reads its results; return the last error if all fail.
-	var lastErr *schemas.BifrostError
+	// until one resolves the job and reads its results. When no key succeeds, the error from the
+	// furthest stage wins: a key that may read the output but failed to says the most, then a
+	// key that found the job but may not read its output, then the last key that could not find
+	// the job at all. Within a stage the first key's error is kept.
+	var lastErr, refusal, readErr *schemas.BifrostError
 	for _, key := range keys {
-		resp, bifrostErr := provider.batchResultsByKey(ctx, key, request)
+		resp, bifrostErr, stage := provider.batchResultsByKey(ctx, key, request)
 		if bifrostErr == nil {
 			return resp, nil
 		}
+		switch {
+		case stage == vertexBatchResultsReadFailed && readErr == nil:
+			readErr = bifrostErr
+		case stage == vertexBatchResultsOutsideBucketList && refusal == nil:
+			refusal = bifrostErr
+		}
 		lastErr = bifrostErr
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if refusal != nil {
+		return nil, refusal
 	}
 	return nil, lastErr
 }
 
-// batchResultsByKey reads a finished job's GCS output using a single Vertex key.
-func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostBatchResultsRequest) (*schemas.BifrostBatchResultsResponse, *schemas.BifrostError) {
+// vertexBatchResultsStage is how far batchResultsByKey got with one key before it failed.
+type vertexBatchResultsStage int
+
+const (
+	// vertexBatchResultsLookupFailed: the key did not find the job or its output location.
+	vertexBatchResultsLookupFailed vertexBatchResultsStage = iota
+	// vertexBatchResultsOutsideBucketList: the key found the job, but its bucket list does not
+	// cover the output.
+	vertexBatchResultsOutsideBucketList
+	// vertexBatchResultsReadFailed: the key may read the output, but reading it failed.
+	vertexBatchResultsReadFailed
+)
+
+// batchResultsByKey reads a finished job's GCS output using a single Vertex key. The last
+// value reports how far the key got when it fails.
+func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostBatchResultsRequest) (*schemas.BifrostBatchResultsResponse, *schemas.BifrostError, vertexBatchResultsStage) {
 	startTime := time.Now()
 	job, _, bifrostErr := provider.vertexGetBatchJob(ctx, key, request.BatchID)
 	if bifrostErr != nil {
-		return nil, bifrostErr
+		return nil, bifrostErr, vertexBatchResultsLookupFailed
 	}
 	if job.OutputInfo == nil || job.OutputInfo.GcsOutputDirectory == "" {
-		return nil, providerUtils.NewBifrostOperationError(fmt.Sprintf("batch output is not available yet (job state: %s)", job.State), nil)
+		return nil, providerUtils.NewBifrostOperationError(fmt.Sprintf("batch output is not available yet (job state: %s)", job.State), nil), vertexBatchResultsLookupFailed
 	}
 
 	bucket, dirKey, parseErr := parseGCSURI(job.OutputInfo.GcsOutputDirectory)
 	if parseErr != nil {
-		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
+		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil), vertexBatchResultsLookupFailed
+	}
+	// The results are read with the key's credentials, so the job's output follows the key's
+	// bucket list like any other read. This covers a job created before the list was set, or
+	// outside Bifrost.
+	if keyListsGCSBuckets(key) {
+		if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, job.OutputInfo.GcsOutputDirectory); bucketErr != nil {
+			return nil, bucketErr, vertexBatchResultsOutsideBucketList
+		}
 	}
 
 	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
-		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
+		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil), vertexBatchResultsReadFailed
 	}
 
-	objects, listErr := provider.gcsListAllObjects(ctx, authHeader, bucket, strings.Trim(dirKey, "/")+"/")
+	// The listing is asked for under the directory the job reports, as written: an object name
+	// may begin with a slash, and trimming trailing separators would widen uploads// to uploads/
+	// and bring in other jobs' output. Only the separator a directory needs is added.
+	listPrefix := dirKey
+	if listPrefix != "" && !strings.HasSuffix(listPrefix, "/") {
+		listPrefix += "/"
+	}
+	objects, listErr := provider.gcsListAllObjects(ctx, authHeader, bucket, listPrefix)
 	if listErr != nil {
-		return nil, listErr
+		return nil, listErr, vertexBatchResultsReadFailed
 	}
 
 	results := []schemas.BatchResultItem{}
@@ -4062,13 +4106,15 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 		if idx := strings.LastIndexByte(name, '/'); idx >= 0 {
 			name = name[idx+1:]
 		}
-		if !strings.HasPrefix(name, "predictions") {
+		// The folder check above covered the directory, not what a listing returns under it. Each
+		// object is checked before it is read.
+		if !strings.HasPrefix(name, "predictions") || !keyAllowsGCSObject(key, bucket, obj.Name) {
 			continue
 		}
 
 		content, downloadErr := provider.gcsDownloadObject(ctx, authHeader, bucket, obj.Name)
 		if downloadErr != nil {
-			return nil, downloadErr
+			return nil, downloadErr, vertexBatchResultsReadFailed
 		}
 
 		for _, rawLine := range bytes.Split(content, []byte("\n")) {
@@ -4110,7 +4156,8 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
 		batchResultsResp.ExtraFields.RawResponse = results
 	}
-	return batchResultsResp, nil
+	// The stage is read only when the key fails.
+	return batchResultsResp, nil, vertexBatchResultsLookupFailed
 }
 
 // vertexNormalizeBatchUsage normalizes Vertex usageMetadata into OpenAI-compatible
