@@ -74,7 +74,6 @@ test.describe("Provider Settings", () => {
       const concurrencyInput = providerSettingsPage.getConcurrencyInput();
       const originalValue = await concurrencyInput.inputValue();
 
-      // Use a small value that is always <= buffer size
       const newValue = "5";
 
       await providerSettingsPage.fillNumberInput(concurrencyInput, newValue);
@@ -91,12 +90,6 @@ test.describe("Provider Settings", () => {
       await expect(
         providerSettingsPage.page.getByText("Concurrency must be greater than 0"),
       ).not.toBeVisible();
-      await expect(
-        providerSettingsPage.page.getByText(
-          "Concurrency must be less than or equal to buffer size",
-        ),
-      ).not.toBeVisible();
-
       // Save and verify success
       const saveBtn = providerSettingsPage.getConfigSaveBtn("performance");
       await expect(saveBtn).toBeEnabled();
@@ -119,7 +112,6 @@ test.describe("Provider Settings", () => {
       const bufferSizeInput = providerSettingsPage.getBufferSizeInput();
       const originalValue = await bufferSizeInput.inputValue();
 
-      // Use a large value that is always >= concurrency
       const newValue = "6000";
 
       await providerSettingsPage.fillNumberInput(bufferSizeInput, newValue);
@@ -138,12 +130,6 @@ test.describe("Provider Settings", () => {
       await expect(
         providerSettingsPage.page.getByText("Buffer size must be greater than 0"),
       ).not.toBeVisible();
-      await expect(
-        providerSettingsPage.page.getByText(
-          "Concurrency must be less than or equal to buffer size",
-        ),
-      ).not.toBeVisible();
-
       // Save and verify success
       const saveBtn = providerSettingsPage.getConfigSaveBtn("performance");
       await expect(saveBtn).toBeEnabled();
@@ -154,6 +140,64 @@ test.describe("Provider Settings", () => {
       // Blur the input
       await bufferSizeInput.blur();
       await providerSettingsPage.savePerformanceConfig();
+    });
+
+    test("should persist a buffer smaller than concurrency", async ({
+      providerSettingsPage,
+      providersPage,
+    }) => {
+      await providerSettingsPage.selectConfigTab("performance");
+      const concurrency = providerSettingsPage.getConcurrencyInput();
+      const buffer = providerSettingsPage.getBufferSizeInput();
+      const originalConcurrency = await concurrency.inputValue();
+      const originalBuffer = await buffer.inputValue();
+      const save = providerSettingsPage.getConfigSaveBtn("performance");
+
+      try {
+        await providerSettingsPage.fillNumberInput(concurrency, "7");
+        await providerSettingsPage.fillNumberInput(buffer, "1");
+        await expect(save).toBeEnabled();
+        await providerSettingsPage.savePerformanceConfig();
+        await providerSettingsPage.page.reload();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("performance");
+        await expect(concurrency).toHaveValue("7");
+        await expect(buffer).toHaveValue("1");
+      } finally {
+        await providerSettingsPage.fillNumberInput(concurrency, originalConcurrency);
+        await providerSettingsPage.fillNumberInput(buffer, originalBuffer);
+        if (await save.isEnabled()) {
+          await providerSettingsPage.savePerformanceConfig();
+        }
+      }
+    });
+
+    test("should reject zero concurrency and zero buffer size", async ({
+      providerSettingsPage,
+      providersPage,
+    }) => {
+      await providerSettingsPage.selectConfigTab("performance");
+      const concurrency = providerSettingsPage.getConcurrencyInput();
+      const buffer = providerSettingsPage.getBufferSizeInput();
+      const save = providerSettingsPage.getConfigSaveBtn("performance");
+      const originalConcurrency = await concurrency.inputValue();
+      const originalBuffer = await buffer.inputValue();
+
+      await providerSettingsPage.fillNumberInput(concurrency, "0");
+      await providerSettingsPage.fillNumberInput(buffer, "0");
+      await save.click();
+
+      await expect(
+        providerSettingsPage.page.getByText("Concurrency must be greater than 0"),
+      ).toBeVisible();
+      await expect(
+        providerSettingsPage.page.getByText("Buffer size must be greater than 0"),
+      ).toBeVisible();
+      await providerSettingsPage.page.reload();
+      await providersPage.selectProvider("openai");
+      await providerSettingsPage.selectConfigTab("performance");
+      await expect(concurrency).toHaveValue(originalConcurrency);
+      await expect(buffer).toHaveValue(originalBuffer);
     });
 
     test("should toggle and save raw request/response", async ({
