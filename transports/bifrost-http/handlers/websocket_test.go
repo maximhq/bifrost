@@ -16,6 +16,8 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -748,6 +750,86 @@ func TestDashboardSocketsCloseWithinOneDeadline(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
+}
+
+// TestDashboardSocketWriteQueuedAtSignOutDoesNotWrite checks a broadcast already waiting on a
+// socket's write lock when sign-out marks the socket closing does not write once it gets the
+// lock: the closing mark is checked again under the lock, so nothing reaches the peer after the
+// sign-out returns.
+func TestDashboardSocketWriteQueuedAtSignOutDoesNotWrite(t *testing.T) {
+	SetLogger(&mockLogger{})
+	h, addr, stop := startWebSocketTestServer(t, sessionFromQuery)
+	defer stop()
+
+	conn := dialWebSocketPath(t, addr, "/ws?session=s1")
+	defer conn.Close()
+	waitForClientCount(t, h, 1)
+	client := snapshotClients(h)[0]
+
+	client.mu.Lock()
+	unlock := sync.OnceFunc(client.mu.Unlock)
+	defer unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.BroadcastMarshaledMessage([]byte(`{"type":"queued before sign-out"}`))
+	}()
+	waitForWriteLockWaiter(t)
+	// What closeClients does first for every socket of the ended session.
+	client.closing.Store(true)
+	unlock()
+	<-done
+
+	if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, payload, err := conn.ReadMessage(); err == nil {
+		t.Fatalf("a write queued before sign-out reached the peer after it: %s", payload)
+	}
+}
+
+// TestDashboardSocketRegisteredAfterItsSessionEndedIsEnded checks a socket whose upgrade passed
+// the session check before a sign-out, but registered only after the sign-out deleted the
+// session and closed that session's sockets, does not stay open: the upgrade reads the session
+// once more after registering and ends the socket when the session is gone. The same holds for a
+// flush of every session followed by CloseAllClients. A socket of a live session stays open.
+func TestDashboardSocketRegisteredAfterItsSessionEndedIsEnded(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	for _, token := range []string{"s1", "s2"} {
+		require.NoError(t, store.CreateSession(context.Background(), &tables.SessionsTable{Token: token, ExpiresAt: time.Now().Add(time.Hour)}))
+	}
+	h, addr, stop := startWebSocketTestServer(t, sessionFromQuery)
+	defer stop()
+	h.CheckSessionsWith(store)
+
+	// The sign-out of s1 has finished: session deleted, its sockets closed (none were registered).
+	require.NoError(t, store.DeleteSession(context.Background(), "s1"))
+	h.CloseSessionClients("s1")
+
+	late := dialWebSocketPath(t, addr, "/ws?session=s1")
+	defer late.Close()
+	requireSocketClosed(t, late, "s1 socket registered after its sign-out")
+
+	live := dialWebSocketPath(t, addr, "/ws?session=s2")
+	defer live.Close()
+	waitForClientCount(t, h, 1)
+	h.BroadcastMarshaledMessage([]byte(`{"type":"live"}`))
+	if err := live.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, payload, err := live.ReadMessage(); err != nil || string(payload) != `{"type":"live"}` {
+		t.Fatalf("a socket of a live session should stay open and receive: %s %v", payload, err)
+	}
+
+	// Every session flushed, every socket closed; an upgrade that registers afterwards is ended.
+	require.NoError(t, store.FlushSessions(context.Background()))
+	h.CloseAllClients()
+	requireSocketClosed(t, live, "s2 socket at the flush")
+	lateAfterFlush := dialWebSocketPath(t, addr, "/ws?session=s2")
+	defer lateAfterFlush.Close()
+	requireSocketClosed(t, lateAfterFlush, "s2 socket registered after the flush")
+	waitForClientCount(t, h, 0)
 }
 
 // BenchmarkCloseSessionClients measures ending a session that has 100 open sockets among 1000,

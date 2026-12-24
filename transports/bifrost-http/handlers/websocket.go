@@ -16,6 +16,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -100,6 +101,8 @@ type WebSocketHandler struct {
 	mu             sync.RWMutex
 	stopChan       chan struct{} // Channel to signal heartbeat goroutine to stop
 	done           chan struct{} // Channel to signal when heartbeat goroutine has stopped
+
+	sessions atomic.Pointer[configstore.ConfigStore] // where an upgrade re-reads its session after registering; nil skips the read
 }
 
 // NewWebSocketHandler creates a new WebSocket handler instance
@@ -111,6 +114,31 @@ func NewWebSocketHandler(ctx context.Context, allowedOrigins []string) *WebSocke
 		stopChan:       make(chan struct{}),
 		done:           make(chan struct{}),
 	}
+}
+
+// CheckSessionsWith sets the store an upgrade re-reads its dashboard session from once the
+// socket is registered. A nil store turns the read off.
+func (h *WebSocketHandler) CheckSessionsWith(store configstore.ConfigStore) {
+	if store == nil {
+		h.sessions.Store(nil)
+		return
+	}
+	h.sessions.Store(&store)
+}
+
+// sessionStillActive reports whether the dashboard session a socket was opened under still
+// exists and has not expired. A socket with no session token, or a handler with no session store,
+// needs no read. A failed read counts as ended: the dashboard reconnects with a live session. One
+// store read per upgrade that carries a session token.
+func (h *WebSocketHandler) sessionStillActive(token string) bool {
+	if token == "" {
+		return true
+	}
+	store := h.sessions.Load()
+	if store == nil {
+		return true
+	}
+	return validateSession(nil, *store, token)
 }
 
 // RegisterRoutes registers all WebSocket-related routes
@@ -204,6 +232,16 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 			client.close()
 		}()
 
+		// The session was checked before the upgrade, but a sign-out can delete it and close its
+		// sockets before this socket is in h.clients. Reading it once more now that the socket is
+		// registered closes that gap: either the sign-out's close sees the socket, or this read
+		// sees the session gone.
+		if !h.sessionStillActive(client.sessionToken) {
+			client.closing.Store(true)
+			client.end(websocket.ClosePolicyViolation, "session ended")
+			return
+		}
+
 		// Keep connection alive and handle client messages
 		// This loop continuously reads and discards incoming WebSocket messages to:
 		// 1. Keep the connection alive by processing client pings and control frames
@@ -248,7 +286,9 @@ func (h *WebSocketHandler) writeSafely(client *WebSocketClient, write func(conn 
 	client.mu.Lock()
 	defer client.mu.Unlock()
 
-	if client.closed || client.conn == nil {
+	// closing is read again under the lock: a write that passed the check above and then waited
+	// here while the session ended must not write after the sign-out returns.
+	if client.closed || client.conn == nil || client.closing.Load() {
 		return errWebSocketClientClosed
 	}
 	conn := client.conn
