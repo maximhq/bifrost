@@ -12517,6 +12517,10 @@ var callerBucketLists = map[schemas.ModelProvider]struct {
 		cfg := key.BedrockKeyConfig
 		return cfg == nil || cfg.BatchS3Config == nil || (len(cfg.BatchS3Config.Buckets) == 0 && !cfg.BatchS3Config.AllowAnyBucket)
 	}, ""},
+	schemas.Vertex: {"batch_gcs_config", func(key schemas.Key) bool {
+		cfg := key.VertexKeyConfig
+		return cfg == nil || cfg.BatchGCSConfig == nil || (len(cfg.BatchGCSConfig.Buckets) == 0 && !cfg.BatchGCSConfig.AllowAnyBucket)
+	}, "; large-payload virtual-key requests are refused on these keys until they set allow_any_bucket, and always on a key that lists buckets"},
 }
 
 // keysRefusingCallerBuckets returns one line per provider (custom providers by their base type)

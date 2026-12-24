@@ -995,9 +995,13 @@ type GCSBucketConfig struct {
 }
 
 // BatchGCSConfig holds Cloud Storage bucket configurations for Vertex file and batch operations.
-// A key that lists buckets serves only those (inside a bucket's prefix when one is set).
+//
+// A key that lists buckets serves only those (inside a bucket's prefix when one is set). A
+// virtual-key caller may name only the locations a key allows: a key that lists no buckets allows
+// none of them unless AllowAnyBucket is set. AllowAnyBucket never widens a key that lists buckets.
 type BatchGCSConfig struct {
-	Buckets []GCSBucketConfig `json:"buckets,omitempty"` // List of GCS bucket configurations
+	Buckets        []GCSBucketConfig `json:"buckets,omitempty"`          // List of GCS bucket configurations
+	AllowAnyBucket bool              `json:"allow_any_bucket,omitempty"` // With no buckets listed, let virtual-key callers name any bucket
 }
 
 // VertexAWSWorkloadIdentityConfig configures GCP Workload Identity Federation from an AWS identity.

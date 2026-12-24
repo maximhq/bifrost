@@ -575,7 +575,7 @@ func (provider *VertexProvider) resolveURLSource(ctx *schemas.BifrostContext, ke
 		// Vertex instead of by Bifrost, so it follows the key's bucket list like the one Bifrost
 		// reads itself. Any other scheme, and a gs:// URI that does not parse, is not a location
 		// the list speaks for and is left to the provider.
-		if _, refusal := keysAllowingGCSURI([]schemas.Key{key}, rawURL); refusal != nil {
+		if _, refusal := keysAllowingGCSURI([]schemas.Key{key}, rawURL, schemas.RestrictsCallerStorageLocations(ctx)); refusal != nil {
 			return "", "", false, &gcsLocationRefusedError{refusal: refusal}
 		}
 		forward = true
@@ -596,7 +596,7 @@ func (provider *VertexProvider) fetchGCSObjectEncoded(ctx *schemas.BifrostContex
 		return "", fmt.Errorf("invalid GCS URI %q: expected gs://bucket/object", providerUtils.RedactURLForError(rawURL))
 	}
 	// The object is read with the key's own credentials, so it follows the key's bucket list.
-	if _, refusal := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey); refusal != nil {
+	if _, refusal := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey, schemas.RestrictsCallerStorageLocations(ctx)); refusal != nil {
 		return "", &gcsLocationRefusedError{refusal: refusal}
 	}
 	authHeader, err := provider.gcsGetAuthHeader(key)
@@ -629,7 +629,7 @@ func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostConte
 	// the request struct isn't what gets sent: skip the fetch, but hold the
 	// body's gs:// references to the key's bucket list.
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
-		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody())
+		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody(), schemas.RestrictsCallerStorageLocations(ctx))
 	}
 	if request.Input == nil {
 		return nil
@@ -695,7 +695,7 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 		return nil
 	}
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
-		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody())
+		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody(), schemas.RestrictsCallerStorageLocations(ctx))
 	}
 	if request.Input == nil {
 		return nil
@@ -3465,6 +3465,7 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 	// manifest is checked before the upload would have happened, and nothing is uploaded.
 	// manifestsChecked is set once every manifest the job reads was checked before any write.
 	replacedInput, manifestsChecked := false, false
+	restricted := schemas.RestrictsCallerStorageLocations(ctx)
 
 	inputFileID := request.InputFileID
 	jobName := ""
@@ -3519,7 +3520,7 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 			// Nothing is written to Cloud Storage for a job that would be refused: the job body,
 			// built the way it is sent (extra_params included) with the input's planned location,
 			// and every generated input line are checked before the upload.
-			if keyListsGCSBuckets(key) {
+			if keyChecksGCS(key, restricted) {
 				plannedInputURI := "gs://" + outBucket + "/" + gcsObjectKey(inputPrefix, inputFilename)
 				plannedBody, bodyErr := providerUtils.CheckContextAndGetRequestBody(
 					ctx,
@@ -3531,7 +3532,7 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 				if bodyErr != nil {
 					return nil, bodyErr
 				}
-				if bucketErr := vertexBatchJobLocationsRefusal(key, plannedBody); bucketErr != nil {
+				if bucketErr := vertexBatchJobLocationsRefusal(key, plannedBody, restricted); bucketErr != nil {
 					return nil, bucketErr
 				}
 				if inputs, _ := vertexBatchJobGCSLocations(plannedBody); !slices.Contains(inputs, plannedInputURI) {
@@ -3581,7 +3582,7 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 		return nil, bodyErr
 	}
 
-	if bucketErr := vertexBatchJobLocationsRefusal(key, jsonData); bucketErr != nil {
+	if bucketErr := vertexBatchJobLocationsRefusal(key, jsonData, restricted); bucketErr != nil {
 		return nil, bucketErr
 	}
 	// For an inline batch on a key that lists buckets, every manifest the job reads (the generated
@@ -4077,8 +4078,9 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 	// The results are read with the key's credentials, so the job's output follows the key's
 	// bucket list like any other read. This covers a job created before the list was set, or
 	// outside Bifrost.
-	if keyListsGCSBuckets(key) {
-		if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, job.OutputInfo.GcsOutputDirectory); bucketErr != nil {
+	restricted := schemas.RestrictsCallerStorageLocations(ctx)
+	if keyChecksGCS(key, restricted) {
+		if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, job.OutputInfo.GcsOutputDirectory, restricted); bucketErr != nil {
 			return nil, bucketErr, vertexBatchResultsOutsideBucketList
 		}
 	}
@@ -4108,7 +4110,7 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 		}
 		// The folder check above covered the directory, not what a listing returns under it. Each
 		// object is checked before it is read.
-		if !strings.HasPrefix(name, "predictions") || !keyAllowsGCSObject(key, bucket, obj.Name) {
+		if !strings.HasPrefix(name, "predictions") || !keyAllowsGCSObject(key, bucket, obj.Name, restricted) {
 			continue
 		}
 
@@ -4314,14 +4316,16 @@ func parseGCSURI(uri string) (bucket, objectKey string, err error) {
 // keyAllowsGCSObject reports whether key may be used for objectKey in bucket. A key that
 // lists buckets in batch_gcs_config is limited to them: the bucket must be listed, and when
 // the entry carries a prefix the object key must sit inside it. A key that lists no buckets
-// is not limited, which keeps deployments that name the bucket per request working.
+// is not limited for other callers, which keeps deployments that name the bucket per request
+// working; for a restricted (virtual-key) caller it allows nothing unless it sets
+// allow_any_bucket.
 //
 // The Cloud Storage request carries the key's own Google credentials, so the list is what
 // ties a file or batch operation to the buckets the key was set up for.
 // O(buckets x len(objectKey)) time, no allocation.
-func keyAllowsGCSObject(key schemas.Key, bucket, objectKey string) bool {
+func keyAllowsGCSObject(key schemas.Key, bucket, objectKey string, restricted bool) bool {
 	if !keyListsGCSBuckets(key) {
-		return true
+		return !keyChecksGCS(key, restricted)
 	}
 	for _, allowed := range key.VertexKeyConfig.BatchGCSConfig.Buckets {
 		if allowed.BucketName != bucket {
@@ -4350,39 +4354,34 @@ func keyAllowsGCSObject(key schemas.Key, bucket, objectKey string) bool {
 
 // keysAllowingGCSObject returns the keys that may be used for objectKey in bucket, in their
 // original order. When no key may be used the operation is refused with a 403.
-// O(keys x buckets); with no key listing buckets it returns keys as they are, with no allocation.
-func keysAllowingGCSObject(keys []schemas.Key, bucket, objectKey string) ([]schemas.Key, *schemas.BifrostError) {
-	// A key with no bucket list allows every object, so with none listed the keys are
+// O(keys x buckets); when no key is checked (keyChecksGCS) it returns keys as they are, with no
+// allocation.
+func keysAllowingGCSObject(keys []schemas.Key, bucket, objectKey string, restricted bool) ([]schemas.Key, *schemas.BifrostError) {
+	// A key that is not checked allows every object, so with none checked the keys are
 	// returned as they are: the filter costs nothing while the feature is off.
-	if len(keys) > 0 && !slices.ContainsFunc(keys, keyListsGCSBuckets) {
+	if len(keys) > 0 && !slices.ContainsFunc(keys, func(key schemas.Key) bool { return keyChecksGCS(key, restricted) }) {
 		return keys, nil
 	}
 	allowed := make([]schemas.Key, 0, len(keys))
 	for _, key := range keys {
-		if keyAllowsGCSObject(key, bucket, objectKey) {
+		if keyAllowsGCSObject(key, bucket, objectKey, restricted) {
 			allowed = append(allowed, key)
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, &schemas.BifrostError{
-			IsBifrostError: true,
-			StatusCode:     new(http.StatusForbidden),
-			Error: &schemas.ErrorField{
-				Message: fmt.Sprintf("gcs location %q is not in the bucket list (batch_gcs_config) of any key available for this request", "gs://"+bucket+"/"+objectKey),
-			},
-		}
+		return nil, providerUtils.StorageLocationNotAllowedError("gs://"+bucket+"/"+objectKey, bucket, "batch_gcs_config.buckets", "batch_gcs_config.allow_any_bucket")
 	}
 	return allowed, nil
 }
 
 // keysAllowingGCSURI is keysAllowingGCSObject for a gs:// URI. A URI that does not parse is
 // left to the operation, which reports it as malformed.
-func keysAllowingGCSURI(keys []schemas.Key, uri string) ([]schemas.Key, *schemas.BifrostError) {
+func keysAllowingGCSURI(keys []schemas.Key, uri string, restricted bool) ([]schemas.Key, *schemas.BifrostError) {
 	bucket, objectKey, parseErr := parseGCSURI(uri)
 	if parseErr != nil {
 		return keys, nil
 	}
-	return keysAllowingGCSObject(keys, bucket, objectKey)
+	return keysAllowingGCSObject(keys, bucket, objectKey, restricted)
 }
 
 // keyListsGCSBuckets reports whether key is limited to a list of buckets.
@@ -4390,11 +4389,197 @@ func keyListsGCSBuckets(key schemas.Key) bool {
 	return key.VertexKeyConfig != nil && key.VertexKeyConfig.BatchGCSConfig != nil && len(key.VertexKeyConfig.BatchGCSConfig.Buckets) > 0
 }
 
+// keyChecksGCS reports whether the Cloud Storage locations a request names are checked against
+// key: it lists buckets, or a restricted (virtual-key) caller uses it without allow_any_bucket.
+// Restricted is schemas.RestrictsCallerStorageLocations of the request. O(1), no allocation.
+func keyChecksGCS(key schemas.Key, restricted bool) bool {
+	if keyListsGCSBuckets(key) {
+		return true
+	}
+	return restricted && (key.VertexKeyConfig == nil || key.VertexKeyConfig.BatchGCSConfig == nil || !key.VertexKeyConfig.BatchGCSConfig.AllowAnyBucket)
+}
+
+// CallerStorageKeys keeps, for a restricted (virtual-key) caller, the keys that allow every
+// Cloud Storage location the request names, so the pick does not land on a key that refuses it
+// while another key would serve it. Locations are read the way the request is sent
+// (vertexCallerStorageLocations), and a key must allow each object and every gs://
+// value in each body (refuseRawBodyGCSReferences). Operations that take every key narrow them on
+// their own. In large-payload mode the body is streamed unread, so only keys that do not check it
+// stay. Sending still checks the body that is sent. Cost: O(keys) and no allocation when every key
+// has the same list and opt-out, or a chat or Responses request names no location (read only after
+// that check); otherwise the typed read, marshals only of the parts it does not read, and
+// O(keys x locations x buckets) checks.
+func (provider *VertexProvider) CallerStorageKeys(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	if !slices.ContainsFunc(keys, func(key schemas.Key) bool { return !sameGCSRule(key, keys[0]) }) || !providerUtils.MayNameStorageLocation(ctx, req) {
+		return keys
+	} else if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return slices.DeleteFunc(slices.Clone(keys), func(key schemas.Key) bool { return keyChecksGCS(key, true) })
+	}
+	objects, bodies := vertexCallerStorageLocations(ctx, req)
+	if len(objects) == 0 && !slices.ContainsFunc(bodies, mayNameGCSLocation) {
+		return keys
+	}
+	kept := make([]schemas.Key, 0, len(keys))
+	for _, key := range keys {
+		allowed := true
+		for _, uri := range objects {
+			_, refusal := keysAllowingGCSURI([]schemas.Key{key}, uri, true)
+			allowed = allowed && refusal == nil
+		}
+		for _, body := range bodies {
+			allowed = allowed && refuseRawBodyGCSReferences(key, body, true) == nil
+		}
+		if allowed {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
+
+// sameGCSRule reports whether a and b allow a restricted caller the same Cloud Storage locations:
+// the same bucket list and, with none listed, the same allow_any_bucket. O(buckets), no allocation.
+func sameGCSRule(a, b schemas.Key) bool {
+	rule := func(key schemas.Key) (bool, []schemas.GCSBucketConfig) {
+		if key.VertexKeyConfig == nil || key.VertexKeyConfig.BatchGCSConfig == nil {
+			return false, nil
+		}
+		cfg := key.VertexKeyConfig.BatchGCSConfig
+		return cfg.AllowAnyBucket && len(cfg.Buckets) == 0, cfg.Buckets
+	}
+	anyA, bucketsA := rule(a)
+	anyB, bucketsB := rule(b)
+	return anyA == anyB && slices.Equal(bucketsA, bucketsB)
+}
+
+// vertexCallerStorageLocations returns what req sends with a key: gs:// objects read
+// from typed fields, and JSON bodies whose every gs:// value is checked like a sent body (a
+// passthrough or raw body as written, extra_params when they are merged into the sent body, and
+// typed parts no reader covers, as JSON). Chat and Responses messages go through the typed
+// readers; one with parts the reader does not cover is marshaled on its own. Tool calls and tool
+// results are sent as structured JSON, so a JSON string there that can spell "gs:" is checked as a
+// body, and an unread tool message whose JSON can is checked as a body that cannot be read. A
+// batch job is the body BatchCreate sends (extra params applied), with inline records next to it.
+func vertexCallerStorageLocations(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (objects []string, bodies [][]byte) {
+	merged, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
+	marshal := func(value any, structured bool) {
+		if body, err := sonic.Marshal(value); err == nil {
+			if structured && mayNameGCSLocation(body) {
+				body = []byte("gs:") // nested JSON the walk does not decode: refused as unreadable by a checked key
+			}
+			bodies = append(bodies, body)
+		}
+	}
+	extra := func(params map[string]any) {
+		if !merged || len(params) == 0 {
+			return
+		}
+		if body, err := providerUtils.MarshalSorted(params); err == nil {
+			bodies = append(bodies, body)
+		}
+	}
+	visit := func(value string) bool {
+		if uri, ok := vertexGCSURIValue(value); ok {
+			objects = append(objects, uri)
+		}
+		return true
+	}
+	structured := func(value string) bool {
+		if t := strings.TrimLeft(value, " \t\r\n"); t != "" && (t[0] == '{' || t[0] == '[') && mayNameGCSLocation([]byte(t)) {
+			bodies = append(bodies, []byte(t))
+		}
+		return visit(value)
+	}
+	var typed providerUtils.RequestBodyGetter
+	switch {
+	case req.PassthroughRequest != nil:
+		return nil, [][]byte{req.PassthroughRequest.Body}
+	case req.FileUploadRequest != nil:
+		if gcs := req.FileUploadRequest.StorageConfig; gcs != nil && gcs.GCS != nil && gcs.GCS.Bucket != "" {
+			objects = append(objects, "gs://"+gcs.GCS.Bucket+"/"+gcsObjectKey(gcs.GCS.Prefix, req.FileUploadRequest.Filename))
+		}
+		return objects, nil
+	case req.ChatRequest != nil:
+		if raw, ok := providerUtils.CheckAndGetRawRequestBody(ctx, req.ChatRequest); ok {
+			return nil, [][]byte{raw}
+		}
+		for i := range req.ChatRequest.Input {
+			m, read := &req.ChatRequest.Input[i], visit
+			tool := m.ChatToolMessage != nil || m.ChatAssistantMessage != nil && len(m.ChatAssistantMessage.ToolCalls) > 0
+			if tool {
+				read = structured
+			}
+			if !(&schemas.BifrostChatRequest{Input: req.ChatRequest.Input[i : i+1]}).RangeStrings(read) {
+				marshal(m, tool)
+			}
+		}
+		if params := req.ChatRequest.Params; params != nil {
+			marshal(params, false)
+			extra(params.ExtraParams)
+		}
+		return objects, bodies
+	case req.BatchCreateRequest != nil:
+		batch, output := req.BatchCreateRequest, ""
+		if batch.OutputFolder != nil {
+			output = strings.TrimSpace(batch.OutputFolder.URL)
+		}
+		body, err := providerUtils.CheckContextAndGetRequestBody(ctx, batch, func() (*VertexBatchCreateRequest, error) {
+			return ToVertexBatchCreateRequest(ctx, batch, "", batch.InputFileID, output), nil
+		})
+		if err != nil {
+			return nil, nil
+		}
+		if _, raw := providerUtils.CheckAndGetRawRequestBody(ctx, batch); !raw && batch.InputFileID == "" && len(batch.Requests) > 0 {
+			marshal(batch.Requests, false)
+		}
+		return nil, append(bodies, body)
+	case req.TextCompletionRequest != nil:
+		typed = req.TextCompletionRequest
+	case req.ResponsesRequest != nil:
+		if raw, ok := providerUtils.CheckAndGetRawRequestBody(ctx, req.ResponsesRequest); ok {
+			return nil, [][]byte{raw}
+		}
+		for i := range req.ResponsesRequest.Input {
+			if msg := &req.ResponsesRequest.Input[i]; !(&schemas.BifrostResponsesRequest{Input: req.ResponsesRequest.Input[i : i+1]}).RangeStrings(visit) {
+				marshal(msg, msg.ResponsesToolMessage != nil)
+			}
+		}
+		if params := req.ResponsesRequest.Params; params != nil {
+			marshal(params, false)
+			extra(params.ExtraParams)
+		}
+		return objects, bodies
+	case req.CountTokensRequest != nil:
+		typed = req.CountTokensRequest
+	case req.EmbeddingRequest != nil:
+		typed = req.EmbeddingRequest
+	case req.ImageGenerationRequest != nil:
+		typed = req.ImageGenerationRequest
+	case req.ImageEditRequest != nil:
+		typed = req.ImageEditRequest
+	case req.VideoGenerationRequest != nil:
+		typed = req.VideoGenerationRequest
+	case req.CachedContentCreateRequest != nil:
+		typed = req.CachedContentCreateRequest
+	case req.CachedContentUpdateRequest != nil:
+		typed = req.CachedContentUpdateRequest
+	default:
+		return nil, nil
+	}
+	if raw, ok := providerUtils.CheckAndGetRawRequestBody(ctx, typed); ok {
+		return nil, [][]byte{raw}
+	}
+	marshal(typed, false)
+	if withExtra, ok := typed.(interface{ GetExtraParams() map[string]any }); ok {
+		extra(withExtra.GetExtraParams())
+	}
+	return nil, bodies
+}
+
 // keysAllowingGCSFolderURI is keysAllowingGCSURI for a location that names a folder, such as
 // a Veo or Imagen output folder. "uploads" and "uploads/" name the same folder, so it is
 // checked with its trailing slash: a key limited to "uploads/" accepts both spellings and
 // still refuses "uploads-archive". The bucket root stays the empty key.
-func keysAllowingGCSFolderURI(keys []schemas.Key, uri string) ([]schemas.Key, *schemas.BifrostError) {
+func keysAllowingGCSFolderURI(keys []schemas.Key, uri string, restricted bool) ([]schemas.Key, *schemas.BifrostError) {
 	bucket, folderKey, parseErr := parseGCSURI(uri)
 	if parseErr != nil {
 		return keys, nil
@@ -4402,7 +4587,7 @@ func keysAllowingGCSFolderURI(keys []schemas.Key, uri string) ([]schemas.Key, *s
 	if folderKey != "" && !strings.HasSuffix(folderKey, "/") {
 		folderKey += "/"
 	}
-	return keysAllowingGCSObject(keys, bucket, folderKey)
+	return keysAllowingGCSObject(keys, bucket, folderKey, restricted)
 }
 
 // vertexBatchInputFolder holds the input generated for an inline batch when the output's
@@ -4425,7 +4610,7 @@ func vertexBatchInputPrefix(key schemas.Key, outBucket, outKey string) string {
 			inputPrefix = "input"
 		}
 	}
-	if !keyListsGCSBuckets(key) || keyAllowsGCSObject(key, outBucket, inputPrefix+"/") {
+	if !keyListsGCSBuckets(key) || keyAllowsGCSObject(key, outBucket, inputPrefix+"/", false) {
 		return inputPrefix
 	}
 	// The output folder and the prefix are compared the way keyAllowsGCSObject and
@@ -4453,20 +4638,20 @@ func vertexBatchInputPrefix(key schemas.Key, outBucket, outKey string) string {
 // vertexBatchJobLocationsRefusal checks the locations the job body names against key's bucket
 // list and returns the 403 for the first one outside it. The body that is sent is checked
 // because a raw request body or extra_params can name locations the typed fields never see.
-// A key that lists no buckets is not limited, so its body is not read at all.
-// O(body + locations x buckets) time for a key that lists buckets.
-func vertexBatchJobLocationsRefusal(key schemas.Key, body []byte) *schemas.BifrostError {
-	if !keyListsGCSBuckets(key) {
+// A key that is not checked (keyChecksGCS) is not limited, so its body is not read at all.
+// O(body + locations x buckets) time for a checked key.
+func vertexBatchJobLocationsRefusal(key schemas.Key, body []byte, restricted bool) *schemas.BifrostError {
+	if !keyChecksGCS(key, restricted) {
 		return nil
 	}
 	inputs, outputs := vertexBatchJobGCSLocations(body)
 	for _, location := range inputs {
-		if _, bucketErr := keysAllowingGCSURI([]schemas.Key{key}, location); bucketErr != nil {
+		if _, bucketErr := keysAllowingGCSURI([]schemas.Key{key}, location, restricted); bucketErr != nil {
 			return bucketErr
 		}
 	}
 	for _, location := range outputs {
-		if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, location); bucketErr != nil {
+		if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, location, restricted); bucketErr != nil {
 			return bucketErr
 		}
 	}
@@ -4521,7 +4706,7 @@ func vertexBatchInputLinesRefusal(key schemas.Key, jsonl []byte) *schemas.Bifros
 		return nil
 	}
 	for line := range bytes.SplitSeq(jsonl, []byte("\n")) {
-		if err := refuseRawBodyGCSReferences(key, line); err != nil {
+		if err := refuseRawBodyGCSReferences(key, line, false); err != nil {
 			return inlineURLSourcesError("failed to check the Cloud Storage references in a vertex batch input line", err)
 		}
 	}
@@ -4704,11 +4889,11 @@ func vertexGCSURIValue(value string) (string, bool) {
 // a Veo or Imagen output folder, or a field only extra_params name. A folder field (see
 // vertexGCSFolderFields) is checked as a folder, anything else as an object. A value that is
 // not a gs:// URI is left to the provider. A body that can spell "gs:" but is not one JSON value,
-// or nests deeper than the shared walker reads, cannot be checked and is refused. A key that
-// lists no buckets, and a body that cannot spell "gs:", are not read at all. O(body) time and
-// bounded depth (providerUtils.CheckJSONStrings) when the key lists buckets.
-func refuseRawBodyGCSReferences(key schemas.Key, body []byte) error {
-	if !keyListsGCSBuckets(key) || !mayNameGCSLocation(body) {
+// or nests deeper than the shared walker reads, cannot be checked and is refused. A key that is
+// not checked (keyChecksGCS), and a body that cannot spell "gs:", are not read at all. O(body)
+// time and bounded depth (providerUtils.CheckJSONStrings) for a checked key.
+func refuseRawBodyGCSReferences(key schemas.Key, body []byte, restricted bool) error {
+	if !keyChecksGCS(key, restricted) || !mayNameGCSLocation(body) {
 		return nil
 	}
 	refusal := providerUtils.CheckJSONStrings(body, func(field, value string) *schemas.BifrostError {
@@ -4718,9 +4903,9 @@ func refuseRawBodyGCSReferences(key schemas.Key, body []byte) error {
 		}
 		var refusal *schemas.BifrostError
 		if _, folder := vertexGCSFolderFields[strings.ToLower(strings.ReplaceAll(field, "_", ""))]; folder {
-			_, refusal = keysAllowingGCSFolderURI([]schemas.Key{key}, uri)
+			_, refusal = keysAllowingGCSFolderURI([]schemas.Key{key}, uri, restricted)
 		} else {
-			_, refusal = keysAllowingGCSURI([]schemas.Key{key}, uri)
+			_, refusal = keysAllowingGCSURI([]schemas.Key{key}, uri, restricted)
 		}
 		return refusal
 	})
@@ -4749,26 +4934,26 @@ func mayNameGCSLocation(body []byte) bool {
 	return false
 }
 
-// largePayloadGCSRefusal refuses large-payload mode on a key that lists buckets, since the body
-// is streamed to Vertex unread. Send methods call it before they branch on endpoint or model
-// family, so a path that delegates the send is covered too.
+// largePayloadGCSRefusal refuses large-payload mode on a key that checks locations
+// (keyChecksGCS), since the body is streamed to Vertex unread. Send methods call it before they
+// branch on endpoint or model family, so a path that delegates the send is covered too.
 func largePayloadGCSRefusal(ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
-	if keyListsGCSBuckets(key) && providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
-		return providerUtils.StorageLocationUncheckableError("large payload mode streams the body unread, and this key lists Cloud Storage buckets")
+	if keyChecksGCS(key, schemas.RestrictsCallerStorageLocations(ctx)) && providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return providerUtils.StorageLocationUncheckableError("large payload mode streams the body unread, and this key checks Cloud Storage locations")
 	}
 	return nil
 }
 
-// sentBodyGCSRefusal holds the body Bifrost is about to send to the key's bucket list. It runs
-// after extra_params are merged and the body is normalized, so a gs:// URI that only the merge
-// adds is checked too. In large-payload mode the caller's body is streamed to Vertex from a
-// reader Bifrost never reads, so a key that lists buckets refuses it. A key that lists no
-// buckets is not limited, and its body is not read.
+// sentBodyGCSRefusal holds the body Bifrost is about to send to the key's bucket list, and for a
+// restricted (virtual-key) caller to the key's allow_any_bucket. It runs after extra_params are
+// merged and the body is normalized, so a gs:// URI that only the merge adds is checked too. A
+// key that is not checked (keyChecksGCS) is not limited, and its body is not read.
 func sentBodyGCSRefusal(ctx *schemas.BifrostContext, key schemas.Key, body []byte) *schemas.BifrostError {
 	if refusal := largePayloadGCSRefusal(ctx, key); refusal != nil {
 		return refusal
 	}
-	if err := refuseRawBodyGCSReferences(key, body); err != nil {
+	restricted := schemas.RestrictsCallerStorageLocations(ctx)
+	if err := refuseRawBodyGCSReferences(key, body, restricted); err != nil {
 		return inlineURLSourcesError("failed to check the Cloud Storage references in the vertex request body", err)
 	}
 	return nil
@@ -4860,7 +5045,7 @@ func (provider *VertexProvider) FileUpload(ctx *schemas.BifrostContext, key sche
 	objectKey := gcsObjectKey(prefix, filename)
 	gcsURI := "gs://" + bucket + "/" + objectKey
 
-	if _, bucketErr := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey); bucketErr != nil {
+	if _, bucketErr := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey, schemas.RestrictsCallerStorageLocations(ctx)); bucketErr != nil {
 		return nil, bucketErr
 	}
 
@@ -5073,7 +5258,7 @@ func (provider *VertexProvider) FileList(ctx *schemas.BifrostContext, keys []sch
 	if bucket == "" {
 		return nil, providerUtils.NewBifrostOperationError("gcs_bucket is required for Vertex FileList (provide in storage_config.gcs)", nil)
 	}
-	keys, bucketErr := keysAllowingGCSObject(keys, bucket, prefix)
+	keys, bucketErr := keysAllowingGCSObject(keys, bucket, prefix, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -5170,7 +5355,7 @@ func (provider *VertexProvider) FileRetrieve(ctx *schemas.BifrostContext, keys [
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileRetrieve", nil)
 	}
-	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -5261,7 +5446,7 @@ func (provider *VertexProvider) FileDelete(ctx *schemas.BifrostContext, keys []s
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileDelete", nil)
 	}
-	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -5331,7 +5516,7 @@ func (provider *VertexProvider) FileContent(ctx *schemas.BifrostContext, keys []
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileContent", nil)
 	}
-	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -5721,6 +5906,10 @@ func (provider *VertexProvider) passthroughOnce(
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,
 ) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
+	// The body is sent as written, and Vertex reads every gs:// URI in it with the key's credentials.
+	if refusal := sentBodyGCSRefusal(ctx, key, req.Body); refusal != nil {
+		return nil, refusal
+	}
 	projectID := strings.TrimSpace(resolveVertexProjectID(ctx, key))
 	if projectID == "" {
 		return nil, providerUtils.NewConfigurationError("project ID is not set")
@@ -5888,6 +6077,9 @@ func (provider *VertexProvider) PassthroughStream(
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,
 ) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if refusal := sentBodyGCSRefusal(ctx, key, req.Body); refusal != nil {
+		return nil, refusal
+	}
 	projectID := strings.TrimSpace(resolveVertexProjectID(ctx, key))
 	if projectID == "" {
 		return nil, providerUtils.NewConfigurationError("project ID is not set")

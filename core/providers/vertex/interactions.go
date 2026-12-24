@@ -294,8 +294,8 @@ func (provider *VertexProvider) interactionsTarget(ctx *schemas.BifrostContext, 
 		PollAPIVersion:             vertexInteractionsAPIVersion,
 	}
 	// Vertex reads every gs:// URI in a create with the key's credentials. The check is set only
-	// for a key that lists buckets, so a key without a list pays nothing.
-	if keyListsGCSBuckets(key) {
+	// for a key that is checked (keyChecksGCS), so any other key pays nothing.
+	if keyChecksGCS(key, schemas.RestrictsCallerStorageLocations(ctx)) {
 		listed := key
 		target.CheckBody = func(body []byte) *schemas.BifrostError { return sentBodyGCSRefusal(ctx, listed, body) }
 	}

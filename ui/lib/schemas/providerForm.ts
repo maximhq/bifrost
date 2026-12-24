@@ -110,6 +110,7 @@ const GCSBucketConfigSchema = z.object({
 
 const BatchGCSConfigSchema = z.object({
 	buckets: z.array(GCSBucketConfigSchema).optional(),
+	allow_any_bucket: z.boolean().optional(),
 });
 
 const VertexKeyConfigSchema = z.object({

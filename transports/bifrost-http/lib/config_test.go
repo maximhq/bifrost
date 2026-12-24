@@ -25474,6 +25474,83 @@ func TestLoadConfig_WarnsAboutBedrockKeysThatListNoBuckets(t *testing.T) {
 	}
 }
 
+// A Vertex key's allow_any_bucket survives boot from config.json, with no store (file-only) and with
+// the default SQLite store, where it is written to the key row and read back from it.
+func TestLoadConfig_VertexAllowAnyBucketSurvivesBoot(t *testing.T) {
+	initTestLogger()
+	const keys = `{"vertex": {"keys": [{"name": "vertex-opt-out", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1", "batch_gcs_config": {"allow_any_bucket": true}}}]}}`
+	allowAnyBucket := func(t *testing.T, keys []schemas.Key) {
+		t.Helper()
+		require.Len(t, keys, 1)
+		require.NotNil(t, keys[0].VertexKeyConfig)
+		require.NotNil(t, keys[0].VertexKeyConfig.BatchGCSConfig, "the batch config was lost on boot")
+		data, err := sonic.Marshal(keys[0].VertexKeyConfig.BatchGCSConfig)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket was dropped on boot")
+	}
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			allowAnyBucket(t, config.Providers[schemas.Vertex].Keys)
+			if config.ConfigStore == nil {
+				return
+			}
+			stored, err := config.ConfigStore.GetProviderKeys(ctx, schemas.Vertex)
+			require.NoError(t, err)
+			allowAnyBucket(t, stored)
+		})
+	}
+}
+
+// Boot warns once per Vertex provider, naming every key that lists no buckets and does not opt out,
+// since such a key refuses every Cloud Storage location a virtual-key caller names. A key with a list
+// or the opt-out is not named.
+func TestLoadConfig_WarnsAboutVertexKeysThatListNoBuckets(t *testing.T) {
+	const keys = `{"vertex": {"keys": [{"name": "vertex-open", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1"}},
+		{"name": "vertex-listed", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1", "batch_gcs_config": {"buckets": [{"bucket_name": "team"}]}}},
+		{"name": "vertex-opt-out", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1", "batch_gcs_config": {"allow_any_bucket": true}}}]}}`
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &bootWarnLogger{}
+			SetLogger(recorder)
+			t.Cleanup(func() { initTestLogger() })
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			var found []string
+			for _, warning := range recorder.warnings {
+				if strings.Contains(warning, "list no buckets in batch_gcs_config") {
+					found = append(found, warning)
+				}
+			}
+			require.Len(t, found, 1, "boot did not warn once about the Vertex key that lists no buckets: %v", recorder.warnings)
+			assert.Contains(t, found[0], `provider vertex keys "vertex-open" list no buckets`)
+			assert.NotContains(t, found[0], "vertex-listed")
+			assert.NotContains(t, found[0], "vertex-opt-out")
+		})
+	}
+}
+
 // TestLoadConfig_ConfigFile_ConfigStoreDisabled tests config.json with config_store explicitly disabled
 func TestLoadConfig_ConfigFile_ConfigStoreDisabled(t *testing.T) {
 	initTestLogger()
@@ -32030,15 +32107,24 @@ func TestKeysRefusingCallerBuckets(t *testing.T) {
 		"my-bedrock": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Bedrock},
 			Keys: []schemas.Key{bedrockKey("custom-open", nil)}},
 		schemas.OpenAI: {Keys: []schemas.Key{{Name: "openai-key"}}},
+		schemas.Vertex: {Keys: []schemas.Key{
+			{Name: "vertex-no-config", VertexKeyConfig: &schemas.VertexKeyConfig{}},
+			{Name: "vertex-empty-list", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{}}},
+			{Name: "vertex-listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team"}}}}},
+			{Name: "vertex-opt-out", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{AllowAnyBucket: true}}},
+		}},
 	}
 	lines := keysRefusingCallerBuckets(providers)
-	require.Len(t, lines, 2, "%v", lines)
+	require.Len(t, lines, 3, "%v", lines)
 	assert.Contains(t, lines[0], `provider bedrock keys "empty-list", "no-config" list no buckets in batch_s3_config`)
 	assert.Contains(t, lines[1], `provider my-bedrock keys "custom-open" list no buckets in batch_s3_config`)
-	for _, line := range lines {
-		assert.Contains(t, line, "batch_s3_config.buckets")
-		assert.Contains(t, line, "batch_s3_config.allow_any_bucket")
-		assert.Contains(t, line, "get a 403 until the key lists the bucket", "the warning names the upgrade change")
-		assert.Contains(t, line, "set through config.json or the API", "the warning names where the opt-out is set")
+	assert.Contains(t, lines[2], `provider vertex keys "vertex-empty-list", "vertex-no-config" list no buckets in batch_gcs_config`)
+	assert.Contains(t, lines[2], "large-payload virtual-key requests are refused on these keys until they set allow_any_bucket")
+	assert.NotContains(t, lines[0], "large-payload", "the large-payload rule is Vertex only")
+	for i, field := range []string{"batch_s3_config", "batch_s3_config", "batch_gcs_config"} {
+		assert.Contains(t, lines[i], field+".buckets")
+		assert.Contains(t, lines[i], field+".allow_any_bucket")
+		assert.Contains(t, lines[i], "get a 403 until the key lists the bucket", "the warning names the upgrade change")
+		assert.Contains(t, lines[i], "set through config.json or the API", "the warning names where the opt-out is set")
 	}
 }

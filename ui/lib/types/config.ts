@@ -135,6 +135,8 @@ export interface GCSBucketConfig {
 // Vertex key's file and batch operations.
 export interface BatchGCSConfig {
 	buckets?: GCSBucketConfig[];
+	// With no buckets listed, lets virtual-key callers name any bucket the key's credentials reach.
+	allow_any_bucket?: boolean;
 }
 
 // VertexKeyConfig matching Go's schemas.VertexKeyConfig

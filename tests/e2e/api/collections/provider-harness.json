@@ -406774,6 +406774,529 @@
           }
         }
       ]
+    },
+    {
+      "name": "606. A virtual key cannot name a bucket a Vertex key does not list (vertex storage, vertex-vk-bucket-restriction) [SERIAL]",
+      "description": "A virtual-key caller may name only the Cloud Storage locations a Vertex key allows, the same rule as folder 605 for Bedrock. A key with no bucket list in vertex_key_config.batch_gcs_config allows none of them unless it sets batch_gcs_config.allow_any_bucket: the Cloud Storage request would carry the key's own Google credentials. Direct keys and callers with no virtual key keep reaching any bucket (folder 11b and the vertex bucket list folder cover them). The folder adds one key to the vertex provider that lists no buckets, with placeholder credentials and a model list no request names, and a virtual key limited to that key alone. Cases, each sent with the virtual key: file retrieve, file content, file delete, a batch create, and a /v1/chat/completions request carrying a gs:// file, each naming gs://bifrost-harness-unlisted/, all answer 403 naming the bucket, batch_gcs_config.buckets and allow_any_bucket. A /genai_passthrough generateContent body that names the same location but is not JSON (a byte order mark before it) answers 403 saying the locations cannot be checked. The refusal is decided before a token is requested, so nothing reaches Google. The last steps delete the virtual key and the key. No provider spend, no Google call.",
+      "item": [
+        {
+          "name": "[EXPECT-200] vertex vk bucket restriction setup: add a vertex key that lists no buckets - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('vertexVkBucketKeyId');",
+                  "// Key names are unique on the gateway, so each run names its own key.",
+                  "pm.collectionVariables.set('vertexVkBucketKeyName', 'gcs-vk-bucket-harness-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key create exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// The id is saved before anything else is checked, so the cleanup step still deletes the key when a later check fails.",
+                  "var createdKey = {}; try { createdKey = pm.response.json() || {}; } catch (e) { createdKey = {}; }",
+                  "if (createdKey.id) { pm.collectionVariables.set('vertexVkBucketKeyId', createdKey.id); }",
+                  "pm.test('the key lists no buckets and does not opt out - vertex vk bucket restriction', function () {",
+                  "  var batch = ((createdKey.vertex_key_config || {}).batch_gcs_config) || {};",
+                  "  pm.expect(createdKey.id, 'failed: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect((batch.buckets || []).length, 'failed: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(batch.allow_any_bucket === true, 'failed: ' + pm.response.text()).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/vertex/keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"{{vertexVkBucketKeyName}}\", \"weight\": 1, \"models\": [\"gcs-vk-bucket-harness-unused\"], \"vertex_key_config\": {\"project_id\": \"harness-project\", \"region\": \"us-central1\", \"auth_credentials\": \"harness-placeholder-credentials\"}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] vertex vk bucket restriction setup: create a virtual key limited to that key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketKeyId');",
+                  "pm.test('prerequisite vertexVkBucketKeyId exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "pm.collectionVariables.unset('vertexVkBucketVkId');",
+                  "pm.collectionVariables.unset('vertexVkBucketVkValue');",
+                  "// The run id keeps parallel runs against one server from colliding on the key name.",
+                  "pm.collectionVariables.set('vertexVkBucketVkName', 'harness-vertex-vk-bucket-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key create exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {}; try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "if (vk.id) { pm.collectionVariables.set('vertexVkBucketVkId', vk.id); }",
+                  "if (vk.value) { pm.collectionVariables.set('vertexVkBucketVkValue', vk.value); }",
+                  "pm.test('the virtual key has an id and a value - vertex vk bucket restriction', function () {",
+                  "  pm.expect(vk.id, 'no id: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
+                  "  pm.expect(vk.value, 'no value: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{vertexVkBucketVkName}}\",\"provider_configs\":[{\"provider\":\"vertex\",\"allowed_models\":[\"*\"],\"key_ids\":[\"{{vertexVkBucketKeyId}}\"],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex vk bucket restriction: file retrieve of an unlisted bucket with a virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketVkValue');",
+                  "pm.test('prerequisite vertexVkBucketVkValue exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the virtual key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('file retrieve of an unlisted bucket exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('file retrieve of an unlisted bucket is refused by the storage rule before any Google call - vertex vk bucket restriction', function () {",
+                  "  var text = pm.response.text();",
+                  "  // Only Bifrost's refusal names these; an answer from Google (placeholder credentials) would not.",
+                  "  pm.expect(text, 'failed: ' + text).to.include('bifrost-harness-unlisted');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('batch_gcs_config.buckets');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('allow_any_bucket');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{vertexVkBucketVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex vk bucket restriction: file content of an unlisted bucket with a virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketVkValue');",
+                  "pm.test('prerequisite vertexVkBucketVkValue exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the virtual key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('file content of an unlisted bucket exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('file content of an unlisted bucket is refused by the storage rule before any Google call - vertex vk bucket restriction', function () {",
+                  "  var text = pm.response.text();",
+                  "  // Only Bifrost's refusal names these; an answer from Google (placeholder credentials) would not.",
+                  "  pm.expect(text, 'failed: ' + text).to.include('bifrost-harness-unlisted');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('batch_gcs_config.buckets');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('allow_any_bucket');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{vertexVkBucketVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl/content?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl",
+                "content"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex vk bucket restriction: file delete in an unlisted bucket with a virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketVkValue');",
+                  "pm.test('prerequisite vertexVkBucketVkValue exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the virtual key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('file delete in an unlisted bucket exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('file delete in an unlisted bucket is refused by the storage rule before any Google call - vertex vk bucket restriction', function () {",
+                  "  var text = pm.response.text();",
+                  "  // Only Bifrost's refusal names these; an answer from Google (placeholder credentials) would not.",
+                  "  pm.expect(text, 'failed: ' + text).to.include('bifrost-harness-unlisted');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('batch_gcs_config.buckets');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('allow_any_bucket');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{vertexVkBucketVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex vk bucket restriction: batch create naming an unlisted bucket with a virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketVkValue');",
+                  "pm.test('prerequisite vertexVkBucketVkValue exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the virtual key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('batch create naming an unlisted bucket exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('batch create naming an unlisted bucket is refused by the storage rule before any Google call - vertex vk bucket restriction', function () {",
+                  "  var text = pm.response.text();",
+                  "  // Only Bifrost's refusal names these; an answer from Google (placeholder credentials) would not.",
+                  "  pm.expect(text, 'failed: ' + text).to.include('bifrost-harness-unlisted');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('batch_gcs_config.buckets');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('allow_any_bucket');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{vertexVkBucketVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/batches",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gcs-vk-bucket-harness-unused\",\n  \"input_file_id\": \"gs://bifrost-harness-unlisted/uploads/in.jsonl\",\n  \"endpoint\": \"/v1/chat/completions\",\n  \"completion_window\": \"24h\",\n  \"output_folder\": {\"url\": \"gs://bifrost-harness-unlisted/uploads/out/\"}\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex vk bucket restriction: /v1/chat/completions with a gs:// file in an unlisted bucket with a virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketVkValue');",
+                  "pm.test('prerequisite vertexVkBucketVkValue exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the virtual key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat with a gs:// file in an unlisted bucket exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('chat with a gs:// file in an unlisted bucket is refused by the storage rule before any Google call - vertex vk bucket restriction', function () {",
+                  "  var text = pm.response.text();",
+                  "  // Only Bifrost's refusal names these; an answer from Google (placeholder credentials) would not.",
+                  "  pm.expect(text, 'failed: ' + text).to.include('bifrost-harness-unlisted');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('batch_gcs_config.buckets');",
+                  "  pm.expect(text, 'failed: ' + text).to.include('allow_any_bucket');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{vertexVkBucketVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gcs-vk-bucket-harness-unused\",\n  \"max_tokens\": 16,\n  \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Summarize the file.\"}, {\"type\": \"file\", \"file\": {\"file_url\": \"gs://bifrost-harness-unlisted/uploads/report.pdf\"}}]}]\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex vk bucket restriction: /genai_passthrough generateContent body that is not JSON (a byte order mark before it) with a virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketVkValue');",
+                  "pm.test('prerequisite vertexVkBucketVkValue exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the virtual key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough body that is not JSON exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('passthrough body that is not JSON is refused as unreadable before any Google call - vertex vk bucket restriction', function () {",
+                  "  var text = pm.response.text();",
+                  "  // The byte order mark makes the body one value no JSON reader accepts, so the gs:// location in it cannot be checked. If the mark were dropped on the way, the body would be read and refused for the bucket instead, and this check fails.",
+                  "  pm.expect(text, 'failed: ' + text).to.include('cannot be checked');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{vertexVkBucketVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/genai_passthrough/v1/projects/harness-project/locations/us-central1/publishers/google/models/gcs-vk-bucket-harness-unused:generateContent",
+            "body": {
+              "mode": "raw",
+              "raw": "\ufeff{\"contents\": [{\"role\": \"user\", \"parts\": [{\"text\": \"Summarize the file.\"}, {\"fileData\": {\"mimeType\": \"application/pdf\", \"fileUri\": \"gs://bifrost-harness-unlisted/uploads/report.pdf\"}}]}]}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] vertex vk bucket restriction cleanup: delete the virtual key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key delete exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('vertexVkBucketVkId');",
+                  "pm.collectionVariables.unset('vertexVkBucketVkValue');",
+                  "pm.collectionVariables.unset('vertexVkBucketVkName');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vertexVkBucketVkId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-200] vertex vk bucket restriction cleanup: delete the key - vertex vk bucket restriction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexVkBucketKeyId');",
+                  "pm.test('prerequisite vertexVkBucketKeyId exists - vertex vk bucket restriction', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key delete exact response status - vertex vk bucket restriction', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('vertexVkBucketKeyId');",
+                  "pm.collectionVariables.unset('vertexVkBucketKeyName');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/vertex/keys/{{vertexVkBucketKeyId}}"
+          }
+        }
+      ]
     }
   ]
 }
