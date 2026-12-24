@@ -1385,6 +1385,10 @@ paths:
     $ref: "./paths/management/skills.yaml#/claude-code-skills-marketplace"
   /api/skills/serve/codex/.agents/plugins/marketplace.json:
     $ref: "./paths/management/skills.yaml#/codex-skills-marketplace"
+  /api/skills/serve/opencode/index.json:
+    $ref: "./paths/management/skills.yaml#/opencode-skills-catalog"
+  /api/skills/serve/opencode/{skill-name}/{filepath}:
+    $ref: "./paths/management/skills.yaml#/opencode-skill-file"
   /api/skills/serve/all/download.zip:
     $ref: "./paths/management/skills.yaml#/all-skills-download"
   /api/skills/serve/{skill-name}/download.zip:

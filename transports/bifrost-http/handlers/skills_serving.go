@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -197,6 +198,11 @@ func (h *SkillsServingHandler) RegisterRoutes(r *router.Router, middlewares ...s
 		logger.Warn("git binary not found — Claude Code / Codex marketplace routes disabled")
 	}
 
+	// OpenCode skills catalog. OpenCode downloads skills over plain HTTP, so unlike the
+	// Claude Code and Codex marketplaces it does not need the git binary.
+	r.GET(openCodeCatalogBase+"/index.json", lib.ChainMiddlewares(h.openCodeCatalog, guard, h.requireMarketplaceURL))
+	r.GET(openCodeCatalogBase+"/{skill-name}/{filepath:*}", lib.ChainMiddlewares(h.openCodeSkillFile, guard, h.requireMarketplaceURL))
+
 	// Generic download (always available, no git required)
 	r.GET("/api/skills/serve/all/download.zip", lib.ChainMiddlewares(h.allSkillsZipDownload, guard))
 	r.GET("/api/skills/serve/{skill-name}/download.zip", lib.ChainMiddlewares(h.genericZipDownload, guard))
@@ -231,7 +237,7 @@ func (h *SkillsServingHandler) buildClaudeCodeMarketplaceJSON(ctx *fasthttp.Requ
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "skills marketplace disabled: configure skills_external_client_url")
 		return nil, errors.New("skills marketplace disabled")
 	}
-	skills, err := h.listAllSkills(ctx)
+	skills, err := h.listAllSkills(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +309,7 @@ func (h *SkillsServingHandler) buildCodexMarketplaceJSON(ctx *fasthttp.RequestCt
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "skills marketplace disabled: configure skills_external_client_url")
 		return nil, errors.New("skills marketplace disabled")
 	}
-	skills, err := h.listAllSkills(ctx)
+	skills, err := h.listAllSkills(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -364,6 +370,112 @@ func (h *SkillsServingHandler) buildCodexMarketplaceJSON(ctx *fasthttp.RequestCt
 	}
 
 	return json.MarshalIndent(result, "", "  ")
+}
+
+// ============================================================================
+// OpenCode skills catalog
+// ============================================================================
+
+// openCodeCatalogBase is the skills source URL path OpenCode is configured with. OpenCode reads
+// <base>/index.json and downloads each listed file from <base>/<skill-name>/<file>
+// (https://opencode.ai/docs/skills/).
+const openCodeCatalogBase = "/api/skills/serve/opencode"
+
+// openCodeCatalog is the index.json of an OpenCode skills catalog.
+type openCodeCatalog struct {
+	Skills []openCodeCatalogSkill `json:"skills"`
+}
+
+// openCodeCatalogSkill is one catalog entry. OpenCode caches a skill's files and downloads them
+// again only when Version changes.
+type openCodeCatalogSkill struct {
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	Files   []string `json:"files"`
+}
+
+// openCodeURLSchemePattern matches a path that a URL parser reads as an absolute URL
+// ("notes:v2.md"), which OpenCode refuses to download.
+var openCodeURLSchemePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
+
+// openCodeCatalog serves GET /api/skills/serve/opencode/index.json.
+func (h *SkillsServingHandler) openCodeCatalog(ctx *fasthttp.RequestCtx) {
+	skills, err := h.listAllSkills(ctx, true)
+	if err != nil {
+		return // error already sent
+	}
+	catalogJSON, err := json.MarshalIndent(buildOpenCodeCatalog(skills), "", "  ")
+	if err != nil {
+		logger.Error("opencode catalog: failed to marshal index: %v", err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to build skills catalog")
+		return
+	}
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	ctx.SetBody(catalogJSON)
+}
+
+// buildOpenCodeCatalog lists every served skill under its own name with its composed SKILL.md
+// and attached files. OpenCode skips a whole skill when one of its files cannot be downloaded,
+// so a file OpenCode could not fetch under its own path is left out and logged instead.
+func buildOpenCodeCatalog(skills []tables.TableSkill) openCodeCatalog {
+	catalog := openCodeCatalog{Skills: make([]openCodeCatalogSkill, 0, len(skills))}
+	for i := range skills {
+		skill := &skills[i]
+		files := make([]string, 0, len(skill.Files)+1)
+		files = append(files, "SKILL.md")
+		for j := range skill.Files {
+			filePath := skill.Files[j].NormalizedPath()
+			if filePath == "SKILL.md" {
+				// The composed SKILL.md is served under this path.
+				continue
+			}
+			if !isOpenCodeCatalogPath(filePath) {
+				logger.Warn("opencode catalog: skill %s: leaving out file %q, which OpenCode cannot download under its own path", skill.Name, filePath)
+				continue
+			}
+			files = append(files, filePath)
+		}
+		catalog.Skills = append(catalog.Skills, openCodeCatalogSkill{Name: skill.Name, Version: skill.LatestVersion, Files: files})
+	}
+	return catalog
+}
+
+// isOpenCodeCatalogPath reports whether OpenCode can download a stored skill file path from the
+// catalog and save it under the same path. OpenCode resolves each listed path as a URL relative
+// to the skill's catalog URL: it refuses a path with "?" or "#" or one that parses as an absolute
+// URL, a URL parser drops tabs and newlines, and a "%" escape reaches Bifrost decoded, naming a
+// different file. Stored paths are already relative, with no empty, "." or ".." segments.
+func isOpenCodeCatalogPath(filePath string) bool {
+	if strings.ContainsAny(filePath, "%?#") || openCodeURLSchemePattern.MatchString(filePath) {
+		return false
+	}
+	for _, r := range filePath {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// openCodeSkillFile serves GET /api/skills/serve/opencode/{skill-name}/{filepath:*}: the composed
+// SKILL.md, or a file attached to the skill's served version.
+func (h *SkillsServingHandler) openCodeSkillFile(ctx *fasthttp.RequestCtx) {
+	skill, ok := h.lookupSkillByPathParam(ctx)
+	if !ok {
+		return
+	}
+	filePath, ok := decodeStringPathParam(ctx, "filepath", "file path")
+	if !ok {
+		return
+	}
+	if filePath == "SKILL.md" {
+		ctx.SetContentType("text/markdown; charset=utf-8")
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBodyString(composeSkillMD(skill))
+		return
+	}
+	h.serveSkillFileAtPath(ctx, skill, filePath)
 }
 
 // ============================================================================
@@ -1336,22 +1448,18 @@ func (h *SkillsServingHandler) doServeFileContent(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Find matching file
-	var matchedFile *tables.TableSkillFile
+	h.serveSkillFileAtPath(ctx, skill, filePath)
+}
+
+// serveSkillFileAtPath serves the file attached at filePath to the skill's served version.
+func (h *SkillsServingHandler) serveSkillFileAtPath(ctx *fasthttp.RequestCtx, skill *tables.TableSkill, filePath string) {
 	for i := range skill.Files {
-		f := &skill.Files[i]
-		if f.NormalizedPath() == filePath {
-			matchedFile = f
-			break
+		if skill.Files[i].NormalizedPath() == filePath {
+			serveSkillFile(ctx, &skill.Files[i], h.objectStore, skill.Name)
+			return
 		}
 	}
-
-	if matchedFile == nil {
-		SendError(ctx, fasthttp.StatusNotFound, "file not found")
-		return
-	}
-
-	serveSkillFile(ctx, matchedFile, h.objectStore, skill.Name)
+	SendError(ctx, fasthttp.StatusNotFound, "file not found")
 }
 
 // serveSkillFile streams file content based on source type.
@@ -1477,7 +1585,7 @@ func (h *SkillsServingHandler) allSkillsZipDownload(ctx *fasthttp.RequestCtx) {
 	if !ok {
 		return
 	}
-	skills, err := h.listAllSkills(ctx)
+	skills, err := h.listAllSkills(ctx, false)
 	if err != nil {
 		releaseSlot()
 		logger.Error("all-skills zip: failed to list skills: %v", err)
@@ -1683,12 +1791,13 @@ func decodeStringPathParam(ctx *fasthttp.RequestCtx, paramName, displayName stri
 	return decoded, true
 }
 
-// listAllSkills fetches all skills for marketplace generation.
-func (h *SkillsServingHandler) listAllSkills(ctx *fasthttp.RequestCtx) ([]tables.TableSkill, error) {
+// listAllSkills fetches all skills for marketplace generation. With includeFiles, each skill's
+// Files holds its served version's file rows, without blob data.
+func (h *SkillsServingHandler) listAllSkills(ctx *fasthttp.RequestCtx, includeFiles bool) ([]tables.TableSkill, error) {
 	listCtx, cancel := skillsServingWorkContext()
 	defer cancel()
 	// Use a large limit to get all skills for the marketplace catalog
-	skills, _, err := h.store.ListSkills(listCtx, configstore.SkillListQueryParams{Limit: 10000, SortBy: "name", Order: "asc"})
+	skills, _, err := h.store.ListSkills(listCtx, configstore.SkillListQueryParams{Limit: 10000, SortBy: "name", Order: "asc", IncludeFiles: includeFiles})
 	if err != nil {
 		logger.Error("failed to list skills for marketplace: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list skills")

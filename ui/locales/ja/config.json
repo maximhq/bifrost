@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "Claude Desktop と Cowork の marketplace Git URL をコピー",
 		"copyClaudeCode": "Claude Code コマンドをコピー",
 		"copyCodex": "Codex コマンドをコピー",
+		"copyOpenCode": "OpenCode のスキルカタログ URL をコピー",
 		"deleteConfirmation": "この操作は取り消せません。スキル、ファイル、バージョン履歴は完全に削除されます。",
 		"loadFailed": "スキルの読み込みに失敗しました",
 		"readMoreAria": "スキルの詳細を読む（新しいタブで開きます）",
