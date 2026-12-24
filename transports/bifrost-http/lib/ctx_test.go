@@ -1255,6 +1255,11 @@ func TestConvertToBifrostContext_HarnessSessionHeaderFallback(t *testing.T) {
 			want:    "cx-4",
 		},
 		{
+			name:    "github copilot cli",
+			headers: map[string]string{"x-client-session-id": "copilot-1"},
+			want:    "copilot-1",
+		},
+		{
 			name:    "header name is case insensitive",
 			headers: map[string]string{"X-Claude-Code-Session-Id": "cc-2"},
 			want:    "cc-2",
@@ -1300,6 +1305,7 @@ func TestConvertToBifrostContext_ExplicitSessionIDBeatsHarnessHeader(t *testing.
 	// against resolving the fallback inline instead of after the loop.
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("x-claude-code-session-id", "harness")
+	ctx.Request.Header.Set("x-client-session-id", "copilot")
 	ctx.Request.Header.Set("session-id", "codex")
 	ctx.Request.Header.Set("x-bf-session-id", "explicit")
 
@@ -1388,6 +1394,11 @@ func TestResolveSessionIDFromRequest(t *testing.T) {
 		{
 			name:    "explicit wins",
 			headers: map[string]string{"x-claude-code-session-id": "cc-1", "x-bf-session-id": "explicit"},
+			want:    "explicit",
+		},
+		{
+			name:    "explicit wins over copilot header",
+			headers: map[string]string{"x-client-session-id": "copilot-1", "x-bf-session-id": "explicit"},
 			want:    "explicit",
 		},
 		{
