@@ -738,6 +738,12 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 		return
 	}
+	// Verification dials the stored connection string, so it carries the same rule
+	// as creating the client: a caller that reached this endpoint with no credential
+	// check may only have Bifrost dial a public address.
+	if rejectPrivateMCPTargetIfAuthBypassed(ctx, string(clientConfig.ConnectionType), clientConfig.ConnectionString) {
+		return
+	}
 	if clientConfig.AuthType != schemas.MCPAuthTypePerUserHeaders {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("verify-headers only applies to auth_type='per_user_headers' clients, got %q", clientConfig.AuthType))
 		return
@@ -778,7 +784,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	discovery, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, clientConfig, canonUserHeaders)
+	discovery, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, verificationConfigFor(ctx, clientConfig), canonUserHeaders)
 	if verifyErr != nil {
 		SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 		return
@@ -992,6 +998,12 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 		return
 	}
+	// Verification dials the stored connection string, so it carries the same rule
+	// as creating the client: a caller that reached this endpoint with no credential
+	// check may only have Bifrost dial a public address.
+	if rejectPrivateMCPTargetIfAuthBypassed(ctx, string(clientConfig.ConnectionType), clientConfig.ConnectionString) {
+		return
+	}
 	if clientConfig.AuthType != schemas.MCPAuthTypeTokenExchange {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("verify-exchange only applies to auth_type='token_exchange' clients, got %q", clientConfig.AuthType))
 		return
@@ -1029,7 +1041,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	discovery, verifyErr := h.mcpManager.VerifyPerUserOAuthConnection(bifrostCtx, clientConfig, adminResponse.AccessToken)
+	discovery, verifyErr := h.mcpManager.VerifyPerUserOAuthConnection(bifrostCtx, verificationConfigFor(ctx, clientConfig), adminResponse.AccessToken)
 	if verifyErr != nil {
 		SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 		return
@@ -1158,10 +1170,11 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 // reference metadata passes through intact.
 // oauthBootstrapErrorStatus is the status for a failed OAuth bootstrap: 400 for a request the caller
 // must change, such as discovery refused because the target is a private address the private
-// allowlist does not permit, or endpoints discovery could not find, and 500 otherwise.
+// allowlist does not permit, endpoints discovery could not find, or an authorize URL that is not
+// an absolute http(s) URL, and 500 otherwise.
 func oauthBootstrapErrorStatus(err error) int {
 	var blocked *network.PrivateTargetNotAllowedError
-	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.As(err, &blocked) {
+	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.As(err, &blocked) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
@@ -2485,6 +2498,22 @@ func rejectPrivateMCPTargetIfAuthBypassed(ctx *fasthttp.RequestCtx, connType str
 	return rejectPrivateURLIfAuthBypassed(ctx, connectionString.GetValue())
 }
 
+// verificationConfigFor returns the client config a verification dials with. The gate
+// above resolves the hostname once, before verification, and the verification transport
+// resolves it again when it connects. For a caller that reached the endpoint with no
+// credential check, the dial therefore follows the public-address rule as well: the
+// config handed to verification is a copy with RequirePublicTarget set, which selects the
+// dialer that checks every resolved address as it connects. The stored client is not
+// modified, so an authenticated admin still verifies a private client as before.
+func verificationConfigFor(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig) *schemas.MCPClientConfig {
+	if clientConfig == nil || clientConfig.RequirePublicTarget || !isAuthBypassed(ctx) {
+		return clientConfig
+	}
+	publicOnly := *clientConfig
+	publicOnly.RequirePublicTarget = true
+	return &publicOnly
+}
+
 // rejectPrivateURLIfAuthBypassed is the URL-shaped form of the gate above,
 // shared with the openapi paths (spec_url and the upstream base_url carry the
 // same SSRF exposure as an MCP connection_string). Returns true if the request
@@ -2527,11 +2556,15 @@ func privateTargetRefusal(rawURL string) (string, bool) {
 	}
 	for _, ip := range ips {
 		if !network.IsPublicIP(ip) {
-			return "unauthenticated callers cannot register MCP clients that connect to loopback, private-network, or link-local addresses; set an admin password to allow this", true
+			return privateMCPTargetRefusal, true
 		}
 	}
 	return "", false
 }
+
+// privateMCPTargetRefusal is the refusal for a caller that passed no credential check and names an
+// MCP target that resolves to a loopback, private-network or link-local address.
+const privateMCPTargetRefusal = "unauthenticated callers cannot register MCP clients that connect to loopback, private-network, or link-local addresses; set an admin password to allow this"
 
 // rejectStdioMCPClientIfAuthBypassed refuses to register a stdio MCP client for
 // a caller that was let through because dashboard auth is unconfigured or
@@ -4170,6 +4203,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			resolvedOauthFields.ClientSecret = req.OauthConfig.ClientSecret
 		}
 		if trimmed := strings.TrimSpace(req.OauthConfig.AuthorizeURL); trimmed != "" {
+			// The authorize URL is opened in the user's browser: refuse anything but
+			// an absolute http(s) URL, as the create path does.
+			if err := oauth2.ValidateAuthorizeURL(trimmed); err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%v: %v", oauth2.ErrInvalidAuthorizeURL, err))
+				return
+			}
 			resolvedOauthFields.AuthorizeURL = trimmed
 		}
 		if trimmed := strings.TrimSpace(req.OauthConfig.TokenURL); trimmed != "" {

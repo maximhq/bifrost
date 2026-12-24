@@ -958,6 +958,7 @@ func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", &network.PrivateTargetNotAllowedError{Host: "127.0.0.1", IP: net.ParseIP("127.0.0.1")})))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrOAuthDiscoveryFailed)), "endpoints the caller has to provide")
 	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(errors.New("discovery failed")))
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrInvalidAuthorizeURL)), "an authorize_url the caller typed that is not a web address")
 }
 
 // capturingAddMCPManager records the config the add handler hands the manager, then stops the add.
@@ -1342,6 +1343,62 @@ func TestUpdateMCPClient_EndpointChangeNeedsStoredSecretResent(t *testing.T) {
 			assert.Equal(t, "https://new-as.example.com/token", stored.TokenURL)
 			assert.Equal(t, "new-client", stored.GetResolvedClientID())
 			assert.Equal(t, tc.sentSecret, stored.ClientSecret.GetValue(), "a public client stays without a secret")
+		})
+	}
+}
+
+// The authorize URL is opened in the user's browser, so an update cannot store
+// one that is not an absolute http(s) URL; the stored config is left as it was.
+func TestUpdateMCPClient_RefusesNonWebAuthorizeURL(t *testing.T) {
+	for _, authorizeURL := range []string{"javascript:alert(1)", "data:text/html,x", "/relative/authorize", "https:///authorize"} {
+		t.Run(authorizeURL, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := newRealOAuth2Store(t)
+			bg := context.Background()
+			oauthRow := &configtables.TableOauthConfig{
+				ID:           "oauth-1",
+				ClientID:     schemas.NewSecretVar("client"),
+				ClientSecret: schemas.NewSecretVar("old-secret"),
+				AuthorizeURL: "https://as.example.com/authorize",
+				TokenURL:     "https://as.example.com/token",
+				RedirectURI:  "http://localhost:8080/api/oauth/callback",
+				Status:       "authorized",
+				ServerURL:    "https://mcp.example.com/mcp",
+			}
+			require.NoError(t, store.CreateOauthConfig(bg, oauthRow))
+			existing := &schemas.MCPClientConfig{
+				ID: "client-1", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("https://mcp.example.com/mcp"),
+				AuthType:         schemas.MCPAuthTypeOauth,
+				OauthConfigID:    new(oauthRow.ID),
+			}
+			require.NoError(t, store.CreateMCPClientConfig(bg, existing))
+			cfg := &lib.Config{
+				MCPConfig:     &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{existing}},
+				ClientConfig:  &configstore.ClientConfig{},
+				ConfigStore:   store,
+				OAuthProvider: oauth2.NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError)),
+			}
+			manager := &capturingUpdateMCPManager{}
+			h := &MCPHandler{store: cfg, mcpManager: manager, mcpCredentialCacheManager: &recordingCredentialCache{}}
+
+			body, err := json.Marshal(map[string]any{"oauth_config": map[string]any{"authorize_url": authorizeURL, "client_secret": "new-secret"}})
+			require.NoError(t, err)
+			var req fasthttp.Request
+			req.SetBody(body)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, nil, nil)
+			ctx.SetUserValue("id", existing.ID)
+			h.updateMCPClient(ctx)
+
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Contains(t, string(ctx.Response.Body()), "invalid authorize_url")
+			assert.Nil(t, manager.got, "nothing applied")
+			stored, err := store.GetOauthConfigByID(bg, oauthRow.ID)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			assert.Equal(t, "https://as.example.com/authorize", stored.AuthorizeURL, "a refused edit changes nothing")
+			assert.Equal(t, "old-secret", stored.ClientSecret.GetValue())
 		})
 	}
 }
@@ -3198,6 +3255,69 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 	}
 }
 
+// Verification dials the client's stored connection string, so it follows the
+// rule client creation already has: a caller that reached the API with no
+// credential check may only point Bifrost at a public address. An authenticated
+// admin keeps the documented ability to verify a client on a private network.
+func TestVerifyMCPClient_PrivateTargetNeedsAnAuthenticatedCaller(t *testing.T) {
+	ctx := context.Background()
+	headersClient := &schemas.MCPClientConfig{
+		ID: "client-private-notes", Name: "private_notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:3001/mcp"), AuthType: schemas.MCPAuthTypePerUserHeaders,
+		PerUserHeaderKeys: []string{"x-api-key"}, ToolsToExecute: []string{"*"}, PendingVerification: true,
+	}
+	exchangeClient := &schemas.MCPClientConfig{
+		ID: "client-private-jira", Name: "private_jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:3002/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
+		TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+		ToolsToExecute: []string{"*"}, PendingVerification: true,
+	}
+
+	t.Run("verify-headers without a credential check is refused", func(t *testing.T) {
+		h, recorder := newVerificationHandler(t, newVerificationRuntime(t, headersClient))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient))
+
+		status, body := doMCPRequest(t, h.verifyMCPClientHeaders, fasthttp.MethodPost, `{"user_headers":{"x-api-key":"sample"}}`, headersClient.ID, true)
+		require.Equal(t, fasthttp.StatusForbidden, status, body)
+		assert.Equal(t, "unauthenticated callers cannot register MCP clients that connect to loopback, private-network, or link-local addresses; set an admin password to allow this", errorMessageOf(t, body))
+
+		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, headersClient.ID)
+		require.NoError(t, err)
+		assert.True(t, stored.PendingVerification, "nothing was verified")
+		assert.Empty(t, recorder.activated)
+	})
+
+	t.Run("verify-headers from an authenticated admin still works", func(t *testing.T) {
+		h, _ := newVerificationHandler(t, newVerificationRuntime(t, headersClient))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient))
+
+		status, body := doMCPRequest(t, h.verifyMCPClientHeaders, fasthttp.MethodPost, `{"user_headers":{"x-api-key":"sample"}}`, headersClient.ID, false)
+		require.Equal(t, fasthttp.StatusOK, status, body)
+	})
+
+	t.Run("verify-exchange without a credential check is refused", func(t *testing.T) {
+		h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, exchangeClient))
+
+		status, body := doMCPRequest(t, h.verifyMCPClientExchange, fasthttp.MethodPost, ``, exchangeClient.ID, true)
+		require.Equal(t, fasthttp.StatusForbidden, status, body)
+		assert.Equal(t, "unauthenticated callers cannot register MCP clients that connect to loopback, private-network, or link-local addresses; set an admin password to allow this", errorMessageOf(t, body))
+		assert.Empty(t, recorder.activated)
+	})
+}
+
+// errorMessageOf returns error.message from a SendError body.
+func errorMessageOf(t *testing.T, body string) string {
+	t.Helper()
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &e), body)
+	return e.Error.Message
+}
+
 // TestReauthorizeMCPClient_RefusesAClientStillPendingVerification: a client
 // still needing its first sign-in (a config.json client with its bootstrap
 // stash) is sent to initiate-verification by both routes, and nothing is
@@ -3885,4 +4005,36 @@ func TestAddMCPClient_RefusesLastUserCredentialOffPerUserOAuth(t *testing.T) {
 		require.Equal(t, fasthttp.StatusBadRequest, status, authType+": "+body)
 		assert.Contains(t, body, "last_user_credential can only be enabled for the per_user_oauth auth type", authType)
 	}
+}
+
+// The address check before verification resolves the hostname once, and the
+// verification then dials it again. So the dial itself follows the public-address
+// rule for a caller that passed no credential check: verification runs on a copy of
+// the client config with RequirePublicTarget set. The stored config is not changed,
+// and an authenticated caller verifies with the config as stored.
+func TestVerificationConfigFor_UnauthenticatedCallerDialsPublicOnly(t *testing.T) {
+	stored := &schemas.MCPClientConfig{
+		ID: "client-notes", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://mcp.example.com/mcp"),
+	}
+	newCtx := func(authSkipped bool) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		ctx := initCtx(&req)
+		if authSkipped {
+			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		}
+		return ctx
+	}
+
+	forUnauthenticated := verificationConfigFor(newCtx(true), stored)
+	require.NotSame(t, stored, forUnauthenticated)
+	assert.True(t, forUnauthenticated.RequirePublicTarget)
+	assert.False(t, stored.RequirePublicTarget, "the stored config is left as it was")
+	assert.Equal(t, stored.ID, forUnauthenticated.ID)
+	assert.Same(t, stored.ConnectionString, forUnauthenticated.ConnectionString)
+
+	assert.Same(t, stored, verificationConfigFor(newCtx(false), stored), "an authenticated caller verifies with the stored config")
+
+	alreadyPublic := &schemas.MCPClientConfig{ID: "p", RequirePublicTarget: true}
+	assert.Same(t, alreadyPublic, verificationConfigFor(newCtx(true), alreadyPublic))
 }
