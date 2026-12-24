@@ -2018,6 +2018,37 @@ func (h *HybridLogStore) CountUsageRows(ctx context.Context, table string, since
 	return 0, ErrUsageCutUnsupported
 }
 
+// The governance diagnostics dump's log queries go to the inner store too: the counter columns they
+// read stay in the database when payloads move to object storage.
+
+// errHybridGovernanceDiagnosticsUnsupported is returned when the inner store cannot answer diagnostics queries.
+var errHybridGovernanceDiagnosticsUnsupported = errors.New("log store does not support governance diagnostics queries")
+
+// GovernanceCounterUsage forwards to the inner store.
+func (h *HybridLogStore) GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure) {
+	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
+		return inner.GovernanceCounterUsage(ctx, counters, limits)
+	}
+	return nil, []GovernanceUsageFailure{{Table: "*", Kind: "*", Err: errHybridGovernanceDiagnosticsUnsupported.Error(), Cause: errHybridGovernanceDiagnosticsUnsupported}}
+}
+
+// GovernanceRootUsage forwards to the inner store.
+func (h *HybridLogStore) GovernanceRootUsage(ctx context.Context, root GovernanceLogRoot, counterIDs []string, maxGroups int, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, bool, error) {
+	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
+		return inner.GovernanceRootUsage(ctx, root, counterIDs, maxGroups, limits)
+	}
+	return nil, false, errHybridGovernanceDiagnosticsUnsupported
+}
+
+// GovernanceUsageRows forwards to the inner store. Its rows are stripped of payloads, so none are fetched from
+// object storage.
+func (h *HybridLogStore) GovernanceUsageRows(ctx context.Context, root GovernanceLogRoot, budgetIDs, rateLimitIDs []string, uncharged bool, since time.Time, limit int, limits GovernanceQueryLimits, emit func(GovernanceUsageRow) error) (bool, error) {
+	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
+		return inner.GovernanceUsageRows(ctx, root, budgetIDs, rateLimitIDs, uncharged, since, limit, limits, emit)
+	}
+	return false, errHybridGovernanceDiagnosticsUnsupported
+}
+
 // RetentionInterval forwards to the inner store.
 func (h *HybridLogStore) RetentionInterval() time.Duration {
 	return h.inner.RetentionInterval()
