@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -65,6 +66,10 @@ const governanceUnstoredResponseContextKey schemas.BifrostContextKey = "bf-gover
 // request. A stream names its response on several events (response.created, response.in_progress,
 // the terminal event), and only the first one writes the row.
 const governanceRecordedResponseContextKey schemas.BifrostContextKey = "bf-governance-recorded-response"
+
+// governanceInteractionsResponseContextKey marks a Responses request that runs on the Gemini
+// Interactions API, which stores the response it returns on Gemini and Vertex.
+const governanceInteractionsResponseContextKey schemas.BifrostContextKey = "bf-governance-interactions-response"
 
 // governancePassthroughResponseCreateContextKey marks a raw provider request that creates a
 // Responses response (POST .../responses), so the post-hook reads the stored response's id from
@@ -845,24 +850,40 @@ func inferenceFileIDs(req *schemas.BifrostRequest) []string {
 
 // storedResponseProviders are the base providers whose Responses API keeps a created response at
 // the upstream, reachable afterwards by its id (retrieve, delete, cancel, input_items and
-// previous_response_id). Bifrost serves the Responses API on every other provider by converting to
-// that provider's own API, which keeps nothing the id can reach, so recording a creator there would
-// only write rows nobody reads.
+// previous_response_id) on every request. Gemini and Vertex do so for requests that run on the
+// Interactions API (interactionsResponseProviders); other requests to them, and every other
+// provider, are not recorded.
 var storedResponseProviders = map[schemas.ModelProvider]struct{}{
 	schemas.OpenAI: {},
 	schemas.Azure:  {},
 }
 
+// interactionsResponseProviders are the base providers whose Responses API stores the response when
+// the request runs on the Interactions API (gemini.ShouldUseGeminiInteractions).
+var interactionsResponseProviders = map[schemas.ModelProvider]struct{}{
+	schemas.Gemini: {},
+	schemas.Vertex: {},
+}
+
 // providerStoresResponses reports whether provider, or the base a custom provider is built on, is
-// one of storedResponseProviders. Time O(1): no read for OpenAI or Azure, one configuration read
+// one of storedResponseProviders, or one of interactionsResponseProviders for a request marked as
+// running on the Interactions API. Time O(1): no read for OpenAI or Azure, one configuration read
 // for any other name; it runs only when a create produced a response id.
-func (p *GovernancePlugin) providerStoresResponses(provider string) bool {
+func (p *GovernancePlugin) providerStoresResponses(ctx *schemas.BifrostContext, provider string) bool {
 	name := schemas.ModelProvider(provider)
 	if _, ok := storedResponseProviders[name]; ok {
 		return true
 	}
-	_, ok := storedResponseProviders[configuredBaseProvider(p.inMemoryStore, name)]
-	return ok
+	base := configuredBaseProvider(p.inMemoryStore, name)
+	if _, ok := storedResponseProviders[base]; ok {
+		return true
+	}
+	if interactions, _ := ctx.Value(governanceInteractionsResponseContextKey).(bool); !interactions {
+		return false
+	}
+	_, onGemini := interactionsResponseProviders[name]
+	_, baseOnGemini := interactionsResponseProviders[base]
+	return onGemini || baseOnGemini
 }
 
 // equivalentProviders returns the provider names under which an object on provider may have been
@@ -1530,7 +1551,7 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	if storedResponseID == "" {
 		storedResponseID = passthroughCreatedStoredResponseID(ctx, result)
 	}
-	if storedResponseID != "" && !p.providerStoresResponses(provider) {
+	if storedResponseID != "" && !p.providerStoresResponses(ctx, provider) {
 		storedResponseID = ""
 	}
 	switch {
@@ -1613,6 +1634,8 @@ func resetStoredResponseMarkers(ctx *schemas.BifrostContext, req *schemas.Bifros
 		unstored = true
 	}
 	ctx.SetValue(governanceUnstoredResponseContextKey, unstored)
+	// The same rule the Gemini and Vertex providers use to send a Responses create to Interactions.
+	ctx.SetValue(governanceInteractionsResponseContextKey, req.ResponsesRequest != nil && gemini.ShouldUseGeminiInteractions(ctx, req.ResponsesRequest))
 }
 
 // rawBodyStoresResponse reports whether a raw Responses create body stores its response: it does
