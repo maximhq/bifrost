@@ -44,6 +44,9 @@ func (s testWSHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher {
 	return s.matcher
 }
 
+// GetProviderForwardMatcher returns nil: no provider has a forward_headers list.
+func (s testWSHandlerStore) GetProviderForwardMatcher() *lib.ProviderForwardMatcher { return nil }
+
 func (s testWSHandlerStore) GetStreamChunkInterceptor() lib.StreamChunkInterceptor {
 	return nil
 }

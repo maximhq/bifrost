@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -44,7 +45,10 @@ type testHandlerStore struct {
 	mcpHeaderAllowlist   schemas.WhiteList
 }
 
-func (s testHandlerStore) GetHeaderMatcher() *HeaderMatcher                      { return s.matcher }
+func (s testHandlerStore) GetHeaderMatcher() *HeaderMatcher { return s.matcher }
+
+// GetProviderForwardMatcher returns nil: no provider has a forward_headers list.
+func (s testHandlerStore) GetProviderForwardMatcher() *ProviderForwardMatcher    { return nil }
 func (s testHandlerStore) GetProvidersForModel(_ string) []schemas.ModelProvider { return nil }
 func (s testHandlerStore) GetStreamChunkInterceptor() StreamChunkInterceptor     { return nil }
 func (s testHandlerStore) GetAsyncJobExecutor() *logstore.AsyncJobExecutor       { return nil }
@@ -1151,6 +1155,79 @@ func TestConvertToBifrostContext_VirtualKeyFromXiAPIKeyHeader(t *testing.T) {
 
 // BenchmarkConvertToBifrostContextVirtualKeyHeader measures the header walk on a request that names
 // its virtual key in x-bf-vk, the common case the Ocp-Apim-Subscription-Key branch must not slow down.
+// forwardHandlerStore is a testHandlerStore that also keeps a provider forward capture matcher.
+type forwardHandlerStore struct {
+	testHandlerStore
+	forward *ProviderForwardMatcher
+}
+
+// GetProviderForwardMatcher returns the store's capture matcher.
+func (s forwardHandlerStore) GetProviderForwardMatcher() *ProviderForwardMatcher { return s.forward }
+
+// TestConvertToBifrostContextCapturesForwardCandidates pins that the HTTP path captures listed
+// client headers in wire order and nothing when no provider has a list.
+func TestConvertToBifrostContextCapturesForwardCandidates(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Add("X-Team-Id", "t1")
+	ctx.Request.Header.Add("X-Team-Id", "t2")
+	ctx.Request.Header.Add("Authorization", "Bearer client")
+	ctx.Request.Header.Add("Connection", "x-team-hop")
+	ctx.Request.Header.Add("X-Team-Hop", "h")
+	store := forwardHandlerStore{forward: NewProviderForwardMatcher([]string{"x-team-*", "auth*"})}
+	bctx, cancel := ConvertToBifrostContext(ctx, store)
+	defer cancel()
+	c := bctx.ForwardCandidates()
+	if strings.Join(c.Names(), ",") != "x-team-id" || strings.Join(c.Values("x-team-id"), ",") != "t1,t2" {
+		t.Fatalf("got %v %v", c.Names(), c.Values("x-team-id"))
+	}
+	// A fresh request: ConvertToBifrostContext reuses the context already stored on ctx.
+	offReq := &fasthttp.RequestCtx{}
+	offReq.Request.Header.Add("X-Team-Id", "t1")
+	off, cancelOff := ConvertToBifrostContext(offReq, forwardHandlerStore{})
+	defer cancelOff()
+	if off.ForwardCandidates() != nil {
+		t.Fatal("no provider list: nothing captured")
+	}
+}
+
+// BenchmarkConvertToBifrostContextForwardCapture measures the HTTP header walk with provider
+// forwarding off, on with no matching header, on with a match, with hundreds of provider
+// prefixes, and with repeated values.
+func BenchmarkConvertToBifrostContextForwardCapture(b *testing.B) {
+	many := []string{"x-team-id"}
+	for i := 0; i < 300; i++ {
+		many = append(many, "x-p"+strconv.Itoa(i)+"-*")
+	}
+	cases := []struct {
+		name    string
+		forward *ProviderForwardMatcher
+		extra   []string
+	}{
+		{"off", nil, []string{"X-Team-Id", "t1"}},
+		{"no_match", NewProviderForwardMatcher([]string{"x-team-id"}), nil},
+		{"match", NewProviderForwardMatcher([]string{"x-team-id"}), []string{"X-Team-Id", "t1"}},
+		{"many_providers", NewProviderForwardMatcher(many), []string{"X-Team-Id", "t1"}},
+		{"repeated_values", NewProviderForwardMatcher([]string{"x-team-id"}), []string{"X-Team-Id", "t1", "X-Team-Id", "t2", "X-Team-Id", "t3"}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			ctx.Request.Header.Set("User-Agent", "OpenAI/Python 2.8.1")
+			ctx.Request.Header.Set("x-bf-vk", "sk-bf-benchmark-vk")
+			for i := 0; i+1 < len(tc.extra); i += 2 {
+				ctx.Request.Header.Add(tc.extra[i], tc.extra[i+1])
+			}
+			store := forwardHandlerStore{forward: tc.forward}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, cancel := ConvertToBifrostContext(ctx, store)
+				cancel()
+			}
+		})
+	}
+}
+
 func BenchmarkConvertToBifrostContextVirtualKeyHeader(b *testing.B) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Content-Type", "application/json")

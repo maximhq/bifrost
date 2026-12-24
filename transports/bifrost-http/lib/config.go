@@ -83,6 +83,9 @@ type StreamChunkInterceptor interface {
 type HandlerStore interface {
 	// GetHeaderMatcher returns the precompiled header matcher for header filtering
 	GetHeaderMatcher() *HeaderMatcher
+	// GetProviderForwardMatcher returns the capture matcher for provider-level header
+	// forwarding, or nil when no provider has a forward_headers list.
+	GetProviderForwardMatcher() *ProviderForwardMatcher
 	// GetStreamChunkInterceptor returns the interceptor for streaming chunks.
 	// Returns nil if no plugins are loaded or streaming interception is not needed.
 	GetStreamChunkInterceptor() StreamChunkInterceptor
@@ -892,7 +895,17 @@ type Config struct {
 
 	// Precompiled header matcher for header filtering. Rebuilt on config change.
 	headerMatcher atomic.Pointer[HeaderMatcher]
+	// Union of every provider's forward_headers list, for capture; nil when none has one.
+	providerForwardMatcher   atomic.Pointer[ProviderForwardMatcher]
+	providerForwardMatcherMu sync.Mutex                              // serializes rebuilds so an older build never replaces a newer one
+	providerForwardServing   map[schemas.ModelProvider][]string      // serving lists of providers whose inventory core has not published; guarded by Mu
+	providerLocks            map[schemas.ModelProvider]*providerLock // per-provider create/update/delete locks in use; guarded by providerLocksMu
+	providerLocksMu          sync.Mutex
 }
+
+// testHookProviderInventoryWritten runs in UpdateProviderConfig right after the new provider config
+// became visible to other readers, so a test can interleave a rebuild at that exact point.
+var testHookProviderInventoryWritten func()
 
 // DefaultClientConfig is the default client config used when no config is provided.
 var DefaultClientConfig = configstore.ClientConfig{
@@ -1451,6 +1464,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := loadProviders(ctx, config, &configData); err != nil {
 		return nil, err
 	}
+	// 5a. Capture matcher for provider-level header forwarding, from the reconciled inventory, so a
+	// stored list forwards on the first request after a restart.
+	config.RebuildProviderForwardMatcher()
 	// 6. MCP config
 	loadMCPConfig(ctx, config, &configData)
 	for _, problem := range unresolvedInjectedTools(config.Providers, config.GetMCPClientNames()) {
@@ -10106,6 +10122,120 @@ func (c *Config) GetModelCatalog() *modelcatalog.ModelCatalog {
 	return c.ModelCatalog
 }
 
+// GetProviderForwardMatcher returns the capture matcher for provider-level header forwarding, or
+// nil when no provider has a forward_headers list. Lock-free.
+func (c *Config) GetProviderForwardMatcher() *ProviderForwardMatcher {
+	if c == nil {
+		return nil
+	}
+	return c.providerForwardMatcher.Load()
+}
+
+// RebuildProviderForwardMatcher recompiles the capture matcher from every provider's
+// forward_headers list and the held serving lists of updates core has not published
+// (providerForwardServing). Rebuilds are serialized and read both under the config read lock, so
+// the last one reflects the latest inventory and no rebuild drops a list still being served. A
+// list that does not validate is skipped; the write paths refuse such lists before storing them.
+func (c *Config) RebuildProviderForwardMatcher() {
+	if c == nil {
+		return
+	}
+	c.providerForwardMatcherMu.Lock()
+	defer c.providerForwardMatcherMu.Unlock()
+	var patterns []string
+	c.Mu.RLock()
+	for _, list := range c.providerForwardServing {
+		patterns = append(patterns, list...)
+	}
+	for provider, pc := range c.Providers {
+		if pc.NetworkConfig == nil || len(pc.NetworkConfig.ForwardHeaders) == 0 {
+			continue
+		}
+		normalized, err := schemas.ValidateForwardHeaderPatterns(pc.NetworkConfig.ForwardHeaders)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("provider %s: ignoring network_config.forward_headers: %v", provider, err)
+			}
+			continue
+		}
+		patterns = append(patterns, normalized...)
+	}
+	c.Mu.RUnlock()
+	c.providerForwardMatcher.Store(NewProviderForwardMatcher(patterns))
+}
+
+// holdServingForwardListLocked records the forward_headers list of the generation core is serving
+// for provider, taken from serving (the config being replaced), so every rebuild keeps it until
+// core publishes the new config. A hold left by an earlier update that core never published
+// already names the serving list and is kept. The caller holds c.Mu for writing and makes this
+// one step with the inventory write, so no reader sees the new config without the hold.
+func (c *Config) holdServingForwardListLocked(provider schemas.ModelProvider, serving configstore.ProviderConfig) {
+	if _, held := c.providerForwardServing[provider]; held {
+		return
+	}
+	var list []string
+	if serving.NetworkConfig != nil {
+		list, _ = schemas.ValidateForwardHeaderPatterns(serving.NetworkConfig.ForwardHeaders)
+	}
+	if c.providerForwardServing == nil {
+		c.providerForwardServing = make(map[schemas.ModelProvider][]string)
+	}
+	c.providerForwardServing[provider] = list
+}
+
+// releaseServingForwardListLocked ends provider's serving-list hold once core serves what the
+// inventory says: after core published the new config, or when the inventory's list is the held
+// list again (the update rolled back). Otherwise the hold stays, so the list core still serves is
+// never dropped; the next published update ends it. The caller holds c.Mu for writing.
+func (c *Config) releaseServingForwardListLocked(provider schemas.ModelProvider, published bool) {
+	held, ok := c.providerForwardServing[provider]
+	if !ok {
+		return
+	}
+	if !published {
+		var current []string
+		if pc, exists := c.Providers[provider]; exists && pc.NetworkConfig != nil {
+			current, _ = schemas.ValidateForwardHeaderPatterns(pc.NetworkConfig.ForwardHeaders)
+		}
+		if !slices.Equal(current, held) {
+			return
+		}
+	}
+	delete(c.providerForwardServing, provider)
+}
+
+// providerLock is one provider name's lock and the count of calls holding or waiting for it.
+type providerLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockProvider serializes create, update and delete of one provider name, so nothing changes the
+// inventory an in-flight update rolls back to. An entry lives only while a call holds or waits for
+// it, so request input cannot grow the map. Returns the unlock.
+func (c *Config) lockProvider(provider schemas.ModelProvider) func() {
+	c.providerLocksMu.Lock()
+	if c.providerLocks == nil {
+		c.providerLocks = make(map[schemas.ModelProvider]*providerLock)
+	}
+	l := c.providerLocks[provider]
+	if l == nil {
+		l = &providerLock{}
+		c.providerLocks[provider] = l
+	}
+	l.refs++
+	c.providerLocksMu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		c.providerLocksMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(c.providerLocks, provider)
+		}
+		c.providerLocksMu.Unlock()
+	}
+}
+
 // SetHeaderMatcher atomically stores a new precompiled header matcher.
 // Called when header filter config changes.
 func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
@@ -11079,6 +11209,7 @@ func (c *Config) GetAllProviders() ([]schemas.ModelProvider, error) {
 //   - Stores the processed configuration in memory
 //   - Updates metadata and timestamps
 func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	defer c.lockProvider(provider)()
 	c.Mu.Lock()
 	defer c.Mu.Unlock()
 	// Check if provider already exists
@@ -11119,6 +11250,7 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 		}
 	}
 	c.Providers[provider] = config
+	delete(c.providerForwardServing, provider) // a new provider serves no earlier list
 	logger.Info("added provider: %s", provider)
 	return nil
 }
@@ -11140,23 +11272,58 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 //   - provider: The provider to update
 //   - config: The new configuration
 func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
+	defer c.lockProvider(provider)()
+	existingConfig, err := c.writeProviderConfig(ctx, provider, &config)
+	if err != nil {
+		return err
+	}
+	if testHookProviderInventoryWritten != nil {
+		testHookProviderInventoryWritten()
+	}
+
+	// The capture matcher is published before the provider that needs it: it covers the new list
+	// and the serving list held with the inventory write, so a session that reads either
+	// generation finds its headers captured. The deferred step runs on every exit, a panic in
+	// core included: it rolls the config back unless core published it, ends the hold, and
+	// rebuilds, which drops a removed list.
+	published := false
+	defer c.finishProviderUpdate(provider, config, existingConfig, &published)
+	c.RebuildProviderForwardMatcher()
+
+	// Update client provider - this may acquire its own locks and reads the config under RLock,
+	// so c.Mu is not held here.
+	if clientErr := c.client.UpdateProvider(provider); clientErr != nil {
+		// If database was updated, we can't rollback the transaction here
+		// but the in-memory state will be consistent
+		return fmt.Errorf("failed to update provider: %w", clientErr)
+	}
+	published = true
+	logger.Info("Updated configuration for provider: %s", provider)
+	return nil
+}
+
+// writeProviderConfig validates config against the stored one, stores it in memory and in the
+// config store, and records the serving forward_headers list in the same step under c.Mu, so the
+// new config is never visible without the hold. It returns the config it replaced. On a store
+// failure the in-memory change is undone and nothing is held.
+func (c *Config) writeProviderConfig(ctx context.Context, provider schemas.ModelProvider, config *configstore.ProviderConfig) (configstore.ProviderConfig, error) {
 	c.Mu.Lock()
 	defer c.Mu.Unlock()
 	// Get existing configuration for validation
 	existingConfig, exists := c.Providers[provider]
 	if !exists {
-		return ErrNotFound
+		return configstore.ProviderConfig{}, ErrNotFound
 	}
 	// Validate CustomProviderConfig if present, ensuring immutable fields are not changed
-	if err := ValidateCustomProviderUpdate(config, existingConfig, provider); err != nil {
-		return err
+	if err := ValidateCustomProviderUpdate(*config, existingConfig, provider); err != nil {
+		return configstore.ProviderConfig{}, err
 	}
 	// Preserve the existing ConfigHash - this is the original hash from config.json
 	// and must be retained so that on server restart, the hash comparison works correctly
 	// and user's key value changes are preserved (not overwritten by config.json)
 	config.ConfigHash = existingConfig.ConfigHash
 	// Update in-memory configuration first (so client can read updated config)
-	c.Providers[provider] = config
+	c.Providers[provider] = *config
 	for i, key := range config.Keys {
 		if key.ID == "" {
 			config.Keys[i].ID = uuid.NewString()
@@ -11172,7 +11339,7 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 		// Process environment variables in keys (including key-level configs)
 		// Update provider in database within a transaction
 		dbErr := c.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			if err := c.ConfigStore.UpdateProvider(ctx, provider, config, tx); err != nil {
+			if err := c.ConfigStore.UpdateProvider(ctx, provider, *config, tx); err != nil {
 				if errors.Is(err, configstore.ErrNotFound) {
 					return ErrNotFound
 				}
@@ -11183,31 +11350,25 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 		if dbErr != nil {
 			// Rollback in-memory changes if database transaction failed
 			c.Providers[provider] = existingConfig
-			return dbErr
+			return configstore.ProviderConfig{}, dbErr
 		}
 	}
-	// Release lock before calling client.UpdateProvider to avoid deadlock
-	// client.UpdateProvider will call GetConfigForProvider which needs RLock
-	c.Mu.Unlock()
+	c.holdServingForwardListLocked(provider, existingConfig)
+	return existingConfig, nil
+}
 
-	// Update client provider - this may acquire its own locks
-	clientErr := c.client.UpdateProvider(provider)
-
-	// Re-acquire lock for cleanup (defer will unlock at function return)
+// finishProviderUpdate ends a provider update on every exit, a panic in core included: unless
+// core published the new config, it restores the replaced one (when the inventory still holds
+// what this update wrote), then ends the serving-list hold and rebuilds the capture matcher from
+// the final state. The rebuild takes c.Mu.RLock, so it runs after the unlock.
+func (c *Config) finishProviderUpdate(provider schemas.ModelProvider, applied, replaced configstore.ProviderConfig, published *bool) {
 	c.Mu.Lock()
-
-	if clientErr != nil {
-		// Rollback in-memory changes if client update failed and the current config is still the one this call applied to
-		if reflect.DeepEqual(c.Providers[provider], config) {
-			c.Providers[provider] = existingConfig
-		}
-		// If database was updated, we can't rollback the transaction here
-		// but the in-memory state will be consistent
-		return fmt.Errorf("failed to update provider: %w", clientErr)
+	if !*published && reflect.DeepEqual(c.Providers[provider], applied) {
+		c.Providers[provider] = replaced
 	}
-
-	logger.Info("Updated configuration for provider: %s", provider)
-	return nil
+	c.releaseServingForwardListLocked(provider, *published)
+	c.Mu.Unlock()
+	c.RebuildProviderForwardMatcher()
 }
 
 // AddProviderKey adds a new key to an existing provider configuration.
@@ -11408,6 +11569,7 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 
 // RemoveProvider removes a provider configuration from memory.
 func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
+	defer c.lockProvider(provider)()
 	c.Mu.Lock()
 	defer c.Mu.Unlock()
 	// Delete from DB first to avoid memory/DB inconsistency if DB delete fails
@@ -11422,6 +11584,7 @@ func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvi
 			return fmt.Errorf("failed to delete provider config from store: %w", err)
 		}
 	}
+	delete(c.providerForwardServing, provider) // core retired the provider before this runs
 	if _, exists := c.Providers[provider]; !exists {
 		return nil
 	}

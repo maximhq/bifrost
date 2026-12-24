@@ -573,7 +573,11 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 
 	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
 		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
-		if rollbackErr := h.inMemoryStore.RemoveProvider(context.Background(), payload.Provider); rollbackErr != nil {
+		rollbackErr := h.inMemoryStore.RemoveProvider(context.Background(), payload.Provider)
+		// The reload may have rebuilt the capture matcher with this provider's list; rebuild it
+		// again from the inventory the rollback left.
+		h.inMemoryStore.RebuildProviderForwardMatcher()
+		if rollbackErr != nil {
 			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
 			return
