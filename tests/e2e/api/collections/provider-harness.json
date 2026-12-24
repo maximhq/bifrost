@@ -15202,6 +15202,102 @@
       ]
     },
     {
+      "name": "Vertex key bucket list is kept on save and read (vertex-bucket-list-config) [SERIAL]",
+      "description": "A Vertex key may list the Cloud Storage buckets it serves in vertex_key_config.batch_gcs_config. This folder pins the config surface only: the gateway accepts the list on key create and returns it unchanged, so a client that saves a key and reads it back does not lose the list. Each bucket entry needs bucket_name and may carry a prefix. The key uses placeholder credentials and a model list no request names, so inference never selects it, and the last step deletes it. No provider spend, no Google call.",
+      "item": [
+        {
+          "name": "[EXPECT-200] vertex bucket list config: create a key with a bucket list and read the list back - vertex bucket list config",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('vertexBucketListKeyId');",
+                  "// Key names are unique on the gateway, so each run names its own key: a second run, or a key an interrupted run left behind, cannot make this create fail with 409.",
+                  "pm.collectionVariables.set('vertexBucketListKeyName', 'gcs-bucket-list-harness-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key create exact response status - vertex bucket list config', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// The id is saved before anything else is checked, so the cleanup step still deletes the key when a later check fails.",
+                  "var createdKey = {}; try { createdKey = pm.response.json() || {}; } catch (e) { createdKey = {}; }",
+                  "if (createdKey.id) { pm.collectionVariables.set('vertexBucketListKeyId', createdKey.id); }",
+                  "pm.test('the key has an id - vertex bucket list config', function () {",
+                  "  pm.expect(createdKey.id, 'failed: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('the key keeps its bucket list - vertex bucket list config', function () {",
+                  "  var buckets = (((createdKey.vertex_key_config || {}).batch_gcs_config || {}).buckets) || [];",
+                  "  pm.expect(buckets.length, 'failed: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(buckets[0].bucket_name, 'failed: ' + pm.response.text()).to.equal('bifrost-harness-listed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/vertex/keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"{{vertexBucketListKeyName}}\", \"weight\": 1, \"models\": [\"gcs-bucket-list-harness-unused\"], \"vertex_key_config\": {\"project_id\": \"harness-project\", \"region\": \"us-central1\", \"auth_credentials\": \"harness-placeholder-credentials\", \"batch_gcs_config\": {\"buckets\": [{\"bucket_name\": \"bifrost-harness-listed\", \"prefix\": \"uploads/\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] vertex bucket list config cleanup: delete the key - vertex bucket list config",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list config', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key delete exact response status - vertex bucket list config', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('vertexBucketListKeyId');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/vertex/keys/{{vertexBucketListKeyId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "11c. Vertex Batches (/openai + native passthrough)",
       "description": "Vertex batch prediction is GCS-backed. CRUD (create/list/retrieve/cancel) runs via the OpenAI drop-in (/openai/v1/batches, routed by provider=vertex); the base64 batch ids round-trip through every endpoint. The last two rows exercise the native genai surface raw passthrough: a verbatim Vertex BatchPredictionJob body POSTed to .../batchPredictionJobs is forwarded as-is and the native job resource is returned. All [PREVIEW]-tagged: needs a gateway Vertex provider key + a GCS bucket, plus vertexProject/vertexLocation for the native rows. Set vertexGcsBucket, vertexProject and run with --env-var include_preview=1.",
       "item": [

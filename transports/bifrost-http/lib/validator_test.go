@@ -5644,3 +5644,42 @@ func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig checks the bucket list a Vertex key may
+// carry: entries with a name and an optional prefix pass, and an entry with no name, an empty
+// name, or an unknown field fails.
+func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig(t *testing.T) {
+	config := func(bucketEntry string) []byte {
+		return []byte(`{
+			"providers": {
+				"vertex": {
+					"keys": [
+						{
+							"name": "vertex-buckets-key",
+							"value": "",
+							"weight": 1.0,
+							"vertex_key_config": {
+								"project_id": "my-gcp-project",
+								"region": "us-central1",
+								"batch_gcs_config": {"buckets": [` + bucketEntry + `]}
+							}
+						}
+					]
+				}
+			}
+		}`)
+	}
+
+	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "prefix": "jobs/"}, {"bucket_name": "team-files"}`), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected Vertex key with batch_gcs_config to pass validation, got: %v", err)
+	}
+	if err := ValidateConfigSchema(config(`{"prefix": "jobs/"}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected a bucket entry without 'bucket_name' to fail validation")
+	}
+	if err := ValidateConfigSchema(config(`{"bucket_name": ""}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected a bucket entry with an empty 'bucket_name' to fail validation")
+	}
+	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "is_default": true}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected an unknown field inside a bucket entry to fail validation")
+	}
+}

@@ -1004,6 +1004,8 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 			vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
 			vertexConfig.UseNativeStructuredOutput = key.VertexKeyConfig.UseNativeStructuredOutput
 			vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
+			// Bucket names are plain identifiers: returned as stored, so a read and save keeps the list.
+			vertexConfig.BatchGCSConfig = key.VertexKeyConfig.BatchGCSConfig
 			redactedConfig.Keys[i].VertexKeyConfig = vertexConfig
 		}
 

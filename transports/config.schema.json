@@ -10047,6 +10047,33 @@
                   "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool, and keep strict on tools. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.",
                   "default": false
                 },
+                "batch_gcs_config": {
+                  "type": "object",
+                  "description": "Cloud Storage buckets listed for this key's Vertex file and batch operations. The list is stored and returned with the key; file and batch requests do not consult it yet.",
+                  "properties": {
+                    "buckets": {
+                      "type": "array",
+                      "description": "List of GCS bucket configurations",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "bucket_name": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "GCS bucket name"
+                          },
+                          "prefix": {
+                            "type": "string",
+                            "description": "GCS object name prefix. Names a folder: \"jobs\" and \"jobs/\" both mean objects under \"jobs/\""
+                          }
+                        },
+                        "required": ["bucket_name"],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                },
                 "aws_workload_identity": {
                   "type": "object",
                   "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Bifrost signs an STS GetCallerIdentity request with the AWS SDK default chain and exchanges it at GCP STS, so no service-account key or static AWS key is needed. Takes precedence over auth_credentials; the two must not be combined.",
