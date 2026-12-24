@@ -1879,6 +1879,29 @@ func TestHybridMigrationInProgressForwardsToInner(t *testing.T) {
 	var _ MaintenanceGate = hybrid
 }
 
+// TestHybridGovernanceDiagnosticsForwardsToInner pins that the hybrid wrapper passes the governance dump's log
+// queries to its inner store, so a log store with object storage configured still answers them, and that an
+// inner store without them is reported as unsupported rather than as zero usage.
+func TestHybridGovernanceDiagnosticsForwardsToInner(t *testing.T) {
+	ctx := context.Background()
+	hybrid, _, _ := newTestHybrid(t)
+	t.Cleanup(func() { _ = hybrid.Close(ctx) })
+	var _ GovernanceDiagnosticsReader = hybrid
+
+	counters := []UsageCounter{{Kind: UsageBudget, ID: "b1", Since: time.Now().Add(-time.Hour)}}
+	groups, failures := hybrid.GovernanceCounterUsage(ctx, counters, GovernanceQueryLimits{})
+	assert.Empty(t, failures, "the SQLite inner store answers the counter totals")
+	assert.Empty(t, groups)
+
+	bare := newHybridLogStore(&gateOnlyStore{}, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, nil, nil)
+	t.Cleanup(func() { _ = bare.Close(ctx) })
+	_, failures = bare.GovernanceCounterUsage(ctx, counters, GovernanceQueryLimits{})
+	require.Len(t, failures, 1)
+	assert.Contains(t, failures[0].Err, "does not support governance diagnostics")
+	_, _, err := bare.GovernanceRootUsage(ctx, GovernanceLogRoot{}, nil, 10, GovernanceQueryLimits{})
+	assert.Error(t, err)
+}
+
 // TestHybrid_BatchUpdateKeepsDBRowContentFree covers a reconcile onto a row that
 // has no stored object yet (its partial insert never offloaded anything): the
 // scalar columns land on the DB row, the output is offloaded like an insert's
