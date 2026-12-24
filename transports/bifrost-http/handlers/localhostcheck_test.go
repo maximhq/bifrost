@@ -53,10 +53,24 @@ func TestIsLocalhostOrigin(t *testing.T) {
 		{"ftp://localhost:3000", false},
 		{"not-a-url", false},
 		{"", false},
+		{"HTTP://localhost:3000", true},
+		{"http://localhost:3000/path?q=1", true},
+		{"http://user@localhost:3000", true},
+		{"http://[::ffff:127.0.0.1]:3000", true},
+		{"http://localhost.example.com", false},
+		{"http://127.0.0.1.example.com", false},
+		{"http://localhost:port", false},
+		{"http://", false},
 	}
 	for _, tt := range tests {
 		if got := isLocalhostOrigin(tt.origin); got != tt.want {
 			t.Errorf("isLocalhostOrigin(%q) = %v, want %v", tt.origin, got, tt.want)
+		}
+	}
+	// The check runs on every browser request to an open route.
+	for _, origin := range []string{"http://localhost:3000", "http://[::1]:3000", "https://gateway.example.com"} {
+		if n := testing.AllocsPerRun(100, func() { isLocalhostOrigin(origin) }); n != 0 {
+			t.Errorf("isLocalhostOrigin(%q) allocates %v times, want 0", origin, n)
 		}
 	}
 }

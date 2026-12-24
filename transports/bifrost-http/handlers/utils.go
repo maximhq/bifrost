@@ -7,8 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -420,18 +419,34 @@ func IsOriginAllowed(origin string, allowedOrigins []string) bool {
 
 // isLocalhostOrigin checks if the given origin is a localhost origin.
 // Covers hostname "localhost" plus IPv4/IPv6 loopback and unspecified
-// literals (127.0.0.1, ::1, 0.0.0.0, ::), bracketed or not.
+// literals (127.0.0.1, ::1, 0.0.0.0, ::), bracketed or not. It runs on every
+// browser request to an open route, so it splits the string in place, as
+// isSameOrigin does, rather than parsing a URL: no allocation, O(len(origin)).
 func isLocalhostOrigin(origin string) bool {
-	parsed, err := url.Parse(origin)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	scheme, rest, ok := strings.Cut(origin, "://")
+	if !ok || !(strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")) {
 		return false
 	}
-	host := parsed.Hostname() // unwraps IPv6 brackets
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	host, _, ok := splitOriginHostPort(rest, "80")
+	if !ok {
+		return false
+	}
 	if host == "localhost" {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+	// Only an IP literal can be loopback; skipping the parse for a hostname also
+	// skips the error value a failed parse allocates.
+	if c := host[0]; (c < '0' || c > '9') && strings.IndexByte(host, ':') < 0 {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 // wildcardRegexpCache caches compiled regexps for wildcard origin patterns.

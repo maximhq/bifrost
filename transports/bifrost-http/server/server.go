@@ -3344,6 +3344,8 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	// Going ahead with API handlers
 	oauth2DiscoveryHandler := handlers.NewOAuth2DiscoveryHandler(s.Config)
 	oauth2IssuanceHandler := handlers.NewOAuth2IssuanceHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)
+	// This is the handler that serves /oauth2/register, so it carries the registration limit.
+	oauth2IssuanceHandler.LimitRegistrations()
 	if s.OAuth2Extensions != nil {
 		oauth2DiscoveryHandler.SetExtensions(s.OAuth2Extensions)
 		oauth2IssuanceHandler.SetExtensions(s.OAuth2Extensions)
@@ -3732,7 +3734,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	handlers.SetVersion(s.Version)
 	configDir := GetDefaultConfigDir(s.AppDir)
 	// Ensure app directory exists
-	if err := os.MkdirAll(configDir, 0o755); err != nil {
+	if err := ensureConfigDir(configDir); err != nil {
 		return fmt.Errorf("failed to create app directory %s: %v", configDir, err)
 	}
 	// Initialize high-performance configuration store with dedicated database
@@ -4062,6 +4064,9 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// supply or translate the credentials they read (see schemas.HTTPTransportPreAuthHook).
 	// Skipped entirely when no transport plugin is loaded.
 	authStart := len(inferenceMiddlewares) // the gateway bearer check runs here: after tracing and metrics, before auth
+	// A browser request from another site is turned away here, before any plugin or credential
+	// check, when inference requires no credential. See RefuseCrossOriginOnOpenInference.
+	inferenceMiddlewares = append(inferenceMiddlewares, handlers.RefuseCrossOriginOnOpenInference(s.Config))
 	inferenceMiddlewares = append(inferenceMiddlewares, handlers.TransportPreAuthInterceptorMiddleware(s.Config))
 	if ctx.Value(schemas.BifrostContextKeyIsEnterprise) == nil && s.AuthMiddleware != nil {
 		inferenceMiddlewares = append(inferenceMiddlewares, s.AuthMiddleware.InferenceMiddleware())

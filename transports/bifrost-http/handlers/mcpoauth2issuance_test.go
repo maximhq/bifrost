@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"path/filepath"
@@ -1846,4 +1847,114 @@ func TestConsentFlowSubmit_ConcurrentSubmitsMintOneCode(t *testing.T) {
 	}.Encode())
 	h.handleToken(exchange)
 	assert.Equal(t, fasthttp.StatusOK, exchange.Response.StatusCode(), string(exchange.Response.Body()))
+}
+
+// A handler with no registration limit attached registers every valid request and stores it, and
+// a request that is not a valid registration is answered 400 and stores nothing. A handler built
+// only to issue tokens keeps this behavior.
+func TestHandleRegister_HandlerWithNoLimitStoresEveryValidRegistration(t *testing.T) {
+	h, store, _ := newIssuanceHandler(t)
+	register := func(body string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.Header.SetContentType("application/json")
+		req.SetBodyString(body)
+		ctx := initCtx(&req)
+		h.handleRegister(ctx)
+		return ctx
+	}
+	storedClients := func() int64 {
+		var n int64
+		require.NoError(t, store.DB().Model(&configtables.TableOAuth2Client{}).Count(&n).Error)
+		return n
+	}
+	for range 3 {
+		require.Equal(t, fasthttp.StatusBadRequest, register(`{"client_name":"no redirect uris"}`).Response.StatusCode())
+	}
+	require.EqualValues(t, 0, storedClients())
+	for i := range 5 {
+		ctx := register(`{"client_name":"unlimited","redirect_uris":["http://127.0.0.1:1234/cb"]}`)
+		require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "registration %d: %s", i+1, ctx.Response.Body())
+	}
+	require.EqualValues(t, 5, storedClients())
+}
+
+// The registration limit is attached to the one handler that serves /oauth2/register rather than
+// made by every handler. A new handler carries no limit until it is attached.
+func TestLimitRegistrationsAttachesTheLimit(t *testing.T) {
+	h, _, _ := newIssuanceHandler(t)
+	require.Nil(t, h.registerLimiter, "a new handler carries no limit until it is attached")
+	h.LimitRegistrations()
+	require.NotNil(t, h.registerLimiter)
+	require.Equal(t, oauth2RegisterLimit, h.registerLimiter.limit)
+	require.Equal(t, oauth2RegisterLimitWindow, h.registerLimiter.window)
+}
+
+// Dynamic client registration is open by design (RFC 7591), and every accepted
+// registration is a stored row. One address can register oauth2RegisterLimit (60)
+// clients per window, each answered 201; the next is told to retry later and
+// nothing is stored. The limiter is the one LimitRegistrations attaches, so the
+// boundary is the shipped one; the wire harness cannot pin it because every
+// harness folder registers from the same runner address.
+func TestHandleRegister_BoundsRegistrationsPerAddress(t *testing.T) {
+	h, store, _ := newIssuanceHandler(t)
+	h.LimitRegistrations()
+
+	const valid = `{"client_name":"limited","redirect_uris":["http://127.0.0.1:1234/cb"]}`
+	register := func(body string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.Header.SetContentType("application/json")
+		req.SetBodyString(body)
+		ctx := initCtx(&req)
+		h.handleRegister(ctx)
+		return ctx
+	}
+	storedClients := func() int64 {
+		var n int64
+		require.NoError(t, store.DB().Model(&configtables.TableOAuth2Client{}).Count(&n).Error)
+		return n
+	}
+
+	// A request that is not a valid registration is answered 400 and does not count.
+	for range 5 {
+		require.Equal(t, fasthttp.StatusBadRequest, register(`{"client_name":"no redirect uris"}`).Response.StatusCode())
+	}
+	for i := range oauth2RegisterLimit {
+		ctx := register(valid)
+		require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "registration %d: %s", i+1, ctx.Response.Body())
+	}
+	require.EqualValues(t, oauth2RegisterLimit, storedClients())
+
+	refused := register(valid)
+	require.Equal(t, fasthttp.StatusTooManyRequests, refused.Response.StatusCode(), "registration %d: %s", oauth2RegisterLimit+1, refused.Response.Body())
+	assert.Equal(t, "3600", string(refused.Response.Header.Peek("Retry-After")))
+	assert.Contains(t, string(refused.Response.Body()), "temporarily_unavailable")
+	assert.NotContains(t, string(refused.Response.Body()), "client_id")
+	assert.EqualValues(t, oauth2RegisterLimit, storedClients(), "a refused registration stores nothing")
+}
+
+// The registration limiter runs on every valid registration. The benchmark covers an address
+// inside its allowance and one past it; both are a map lookup under one mutex.
+func BenchmarkRegisterLimiterAllow(b *testing.B) {
+	now := time.Now()
+	b.Run("within the limit", func(b *testing.B) {
+		l := newIPRateLimiter(math.MaxInt, time.Hour)
+		b.ReportAllocs()
+		for b.Loop() {
+			if !l.allow("203.0.113.10", now) {
+				b.Fatal("a call inside the allowance was refused")
+			}
+		}
+	})
+	b.Run("past the limit", func(b *testing.B) {
+		l := newIPRateLimiter(1, time.Hour)
+		l.allow("203.0.113.10", now)
+		b.ReportAllocs()
+		for b.Loop() {
+			if l.allow("203.0.113.10", now) {
+				b.Fatal("a call past the allowance was allowed")
+			}
+		}
+	})
 }

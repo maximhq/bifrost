@@ -85,6 +85,8 @@ The flow follows current OAuth standards so off-the-shelf MCP clients work witho
 - **PKCE** (S256) — public clients authenticate without a shared secret.
 - **Resource indicators** (RFC 8707) — tokens are bound to the `/mcp` resource via the `aud` claim.
 
+Dynamic Client Registration is limited to 60 valid registrations per hour from one address, where the address is the peer that opened the connection to Bifrost. Behind a proxy or load balancer that peer is the proxy, so every client behind it shares one allowance. The count is kept in memory by each replica and starts over when the replica restarts. A registration past the limit is answered `429` with `error: temporarily_unavailable` and a `Retry-After` header; no client is stored. A request that is not a valid registration (for example one with no `redirect_uris`) is answered `400` and is not counted.
+
 ---
 
 ## Client ID Metadata Documents
