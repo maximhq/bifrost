@@ -2,8 +2,12 @@ package schemas
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // ChatParameters' reasoning union accepts clients that mirror the same
@@ -589,5 +593,157 @@ func TestChatToolRoundTripPreservesExplicitEmptyRequired(t *testing.T) {
 	}
 	if string(out) != in {
 		t.Fatalf("got  %s\nwant %s", out, in)
+	}
+}
+
+// RangeStrings visits every string a chat message carries into a provider body, and reports
+// complete=false for any part it does not read, so key selection never skips a request whose
+// location sits where the scan does not look.
+func TestChatRequestRangeStrings(t *testing.T) {
+	str := func(s string) *string { return new(s) }
+	req := &BifrostChatRequest{
+		Input: []ChatMessage{
+			{Name: str("n"), Content: &ChatMessageContent{ContentStr: str("plain")}},
+			{Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+				{Text: str("t")},
+				{ImageURLStruct: &ChatInputImage{URL: "img", FileID: str("imgid")}},
+				{File: &ChatInputFile{FileData: str("fd"), FileURL: str("fu"), FileID: str("fid"), Filename: str("fn")}},
+				{InputAudio: &ChatInputAudio{Data: "audio"}},
+			}}},
+			{ChatAssistantMessage: &ChatAssistantMessage{Refusal: str("ref"), Reasoning: str("why"), ToolCalls: []ChatAssistantMessageToolCall{
+				{ID: str("cid"), Function: ChatAssistantMessageToolCallFunction{Name: str("fn1"), Arguments: `{"a":1}`}},
+			}}},
+			{ChatToolMessage: &ChatToolMessage{ToolCallID: str("tcid")}, Content: &ChatMessageContent{ContentStr: str("result")}},
+		},
+		Params: &ChatParameters{Stop: []string{"stop"}},
+	}
+	var seen []string
+	require.True(t, req.RangeStrings(func(s string) bool { seen = append(seen, s); return true }))
+	assert.Equal(t, []string{"n", "plain", "t", "img", "imgid", "fd", "fu", "fid", "fn", "audio", "ref", "why", "cid", "fn1", `{"a":1}`, "tcid", "result", "stop"}, seen)
+
+	calls := 0
+	assert.False(t, req.RangeStrings(func(string) bool { calls++; return false }), "a stopped scan is not complete")
+	assert.Equal(t, 1, calls)
+
+	var responseFormat any = map[string]any{"type": "json_object"}
+	unread := map[string]*BifrostChatRequest{
+		"raw body":          {RawRequestBody: []byte(`{}`)},
+		"extra params":      {Params: &ChatParameters{ExtraParams: map[string]any{"x": "gs://b/o"}}},
+		"tools":             {Params: &ChatParameters{Tools: []ChatTool{{}}}},
+		"response format":   {Params: &ChatParameters{ResponseFormat: &responseFormat}},
+		"prediction":        {Params: &ChatParameters{Prediction: &ChatPrediction{}}},
+		"metadata":          {Params: &ChatParameters{Metadata: &map[string]any{}}},
+		"mcp servers":       {Params: &ChatParameters{MCPServers: []ChatMCPServer{{}}}},
+		"container":         {Params: &ChatParameters{Container: &ChatContainer{}}},
+		"web search":        {Params: &ChatParameters{WebSearchOptions: &ChatWebSearchOptions{}}},
+		"assistant audio":   {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{Audio: &ChatAudioMessageAudio{}}}}},
+		"assistant images":  {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{Images: []ChatAssistantMessageImage{{}}}}}},
+		"reasoning details": {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{ReasoningDetails: []ChatReasoningDetails{{}}}}}},
+		"annotations":       {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{Annotations: []ChatAssistantMessageAnnotation{{}}}}}},
+		"context":           {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{Context: []byte(`{}`)}}}},
+		"custom tool call":  {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{ToolCalls: []ChatAssistantMessageToolCall{{Custom: &ChatAssistantMessageToolCallCustom{}}}}}}},
+		"tool extra":        {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{ToolCalls: []ChatAssistantMessageToolCall{{ExtraContent: []byte(`{}`)}}}}}},
+		"tool choice":       {Params: &ChatParameters{ToolChoice: &ChatToolChoice{}}},
+		"logit bias":        {Params: &ChatParameters{LogitBias: &map[string]float64{}}},
+		"context mgmt":      {Params: &ChatParameters{ContextManagement: []byte(`{}`)}},
+		"cache options":     {Params: &ChatParameters{PromptCacheOptions: &PromptCacheOptions{}}},
+		"block binding":     {Params: &ChatParameters{Reasoning: &ChatReasoning{BlockBinding: &ReasoningBlockBinding{}}}},
+		"custom tool names": {CustomToolNames: map[string]struct{}{"x": {}}},
+		"guard content":     {Input: []ChatMessage{{Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{GuardContent: &GuardContent{}}}}}}},
+		"escaped arguments": {Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{ToolCalls: []ChatAssistantMessageToolCall{
+			{Function: ChatAssistantMessageToolCallFunction{Arguments: `{"uri":"\u0067s://other/x"}`}}}}}}},
+		"escaped tool result": {Input: []ChatMessage{{ChatToolMessage: &ChatToolMessage{}, Content: &ChatMessageContent{ContentStr: new(`{"uri":"\u0067s://other/x"}`)}}}},
+		"escaped tool block": {Input: []ChatMessage{{ChatToolMessage: &ChatToolMessage{}, Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+			{Text: new(`{"uri":"\u0067s://other/x"}`)}}}}}},
+	}
+	for name, r := range unread {
+		assert.False(t, r.RangeStrings(func(string) bool { return true }), name)
+		assert.True(t, r.MayNameStorageLocation(), name)
+	}
+}
+
+// MayNameStorageLocation is false only for a request none of whose strings spells "s3:" or "gs:"
+// in any case: inline base64 media, data and https URLs and ordinary text name no location.
+func TestChatRequestMayNameStorageLocation(t *testing.T) {
+	text := func(s string) *BifrostChatRequest {
+		return &BifrostChatRequest{Input: []ChatMessage{{Content: &ChatMessageContent{ContentStr: new(s)}}}}
+	}
+	image := func(url string) *BifrostChatRequest {
+		return &BifrostChatRequest{Input: []ChatMessage{{Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{ImageURLStruct: &ChatInputImage{URL: url}}}}}}}
+	}
+	for name, tc := range map[string]struct {
+		req  *BifrostChatRequest
+		want bool
+	}{
+		"plain text":          {text("hello: world"), false},
+		"https image":         {image("https://example.com/a.png"), false},
+		"data image":          {image("data:image/png;base64," + strings.Repeat("QUJD", 64)), false},
+		"gs image":            {image("gs://bucket/a.png"), true},
+		"GS upper":            {image("GS://bucket/a.png"), true},
+		"s3 file text":        {text("read s3://bucket/key"), true},
+		"no messages":         {&BifrostChatRequest{}, false},
+		"user param":          {&BifrostChatRequest{Params: &ChatParameters{User: new("gs://other/x")}}, true},
+		"reasoning":           {&BifrostChatRequest{Params: &ChatParameters{Reasoning: &ChatReasoning{Summary: new("gs://other/x")}}}, true},
+		"modalities":          {&BifrostChatRequest{Params: &ChatParameters{Modalities: []string{"text", "gs://other/x"}}}, true},
+		"thought sig":         {&BifrostChatRequest{Input: []ChatMessage{{ChatAssistantMessage: &ChatAssistantMessage{ToolCalls: []ChatAssistantMessageToolCall{{ThoughtSignature: new("gs://o/x")}}}}}}, true},
+		"escape in user text": {text(`{"uri":"\u0067s://other/x"}`), false},
+	} {
+		assert.Equal(t, tc.want, tc.req.MayNameStorageLocation(), name)
+	}
+}
+
+// The scan reads typed strings in place: a request with a 512 KiB inline image allocates nothing.
+func TestChatRequestMayNameStorageLocationDoesNotAllocate(t *testing.T) {
+	req := &BifrostChatRequest{Input: []ChatMessage{{Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+		{Text: new("describe this")},
+		{ImageURLStruct: &ChatInputImage{URL: "data:image/png;base64," + strings.Repeat("QUJD", 128<<10)}},
+	}}}}, Params: &ChatParameters{Temperature: new(0.2)}}
+	assert.Zero(t, testing.AllocsPerRun(50, func() { _ = req.MayNameStorageLocation() }))
+}
+
+// TestChatRangeStringsClassifiesEveryField fails when a field is added to a type the chat reader
+// walks, until someone decides whether BifrostChatRequest.RangeStrings reads it or reports it as
+// incomplete. Fields that hold no string (numbers, bools, Citations) are listed as classified too.
+func TestChatRangeStringsClassifiesEveryField(t *testing.T) {
+	classified := map[reflect.Type][]string{
+		reflect.TypeOf(BifrostChatRequest{}): {"SafeguardStage", "Provider", "Model", "Input", "Params", "Fallbacks", "RawRequestBody", "CustomToolNames"},
+		reflect.TypeOf(ChatParameters{}): {"Audio", "FrequencyPenalty", "LogitBias", "LogProbs", "MaxCompletionTokens", "Metadata", "Modalities", "N",
+			"ParallelToolCalls", "Prediction", "PresencePenalty", "PromptCacheKey", "PromptCacheRetention", "PromptCacheOptions", "Reasoning",
+			"ResponseFormat", "SafetyIdentifier", "Seed", "ServiceTier", "StreamOptions", "Stop", "Store", "Temperature", "TopLogProbs", "TopP",
+			"ToolChoice", "Tools", "User", "Verbosity", "WebSearchOptions", "TopK", "Speed", "InferenceGeo", "MCPServers", "Container",
+			"CacheControl", "TaskBudget", "ContextManagement", "IncludeServerSideToolInvocations", "ExtraParams"},
+		reflect.TypeOf(ChatReasoning{}):        {"Enabled", "Effort", "MaxTokens", "Display", "Type", "Mode", "Summary", "BlockBinding"},
+		reflect.TypeOf(ChatAudioParameters{}):  {"Format", "Voice"},
+		reflect.TypeOf(ChatTaskBudget{}):       {"Type", "Total", "Remaining"},
+		reflect.TypeOf(CacheControl{}):         {"Type", "TTL", "Scope"},
+		reflect.TypeOf(ChatStreamOptions{}):    {"IncludeObfuscation", "IncludeUsage"},
+		reflect.TypeOf(ChatMessage{}):          {"Name", "Role", "Content", "ChatToolMessage", "ChatAssistantMessage"},
+		reflect.TypeOf(ChatToolMessage{}):      {"ToolCallID", "IsError", "mcpResult", "mcpResultIsText", "mcpResultText", "mcpResultContent"},
+		reflect.TypeOf(ChatAssistantMessage{}): {"Refusal", "Audio", "Images", "Reasoning", "ReasoningDetails", "Annotations", "ToolCalls", "Context"},
+		reflect.TypeOf(ChatAssistantMessageToolCall{}): {"Index", "Type", "ID", "Function", "Custom", "ExtraContent", "CacheControl",
+			"ThoughtSignature"},
+		reflect.TypeOf(ChatAssistantMessageToolCallFunction{}): {"Name", "Arguments"},
+		reflect.TypeOf(ChatMessageContent{}):                   {"ContentStr", "ContentBlocks"},
+		reflect.TypeOf(ChatContentBlock{}): {"Type", "Text", "Refusal", "ImageURLStruct", "InputAudio", "File", "CacheControl", "Citations",
+			"PromptCacheBreakpoint", "CachePoint", "GuardContent"},
+		reflect.TypeOf(CachePoint{}):            {"Type", "TTL"},
+		reflect.TypeOf(PromptCacheBreakpoint{}): {"Mode", "TTL"},
+		reflect.TypeOf(Citations{}):             {"Enabled"},
+		reflect.TypeOf(ChatInputImage{}):        {"URL", "FileID", "Detail"},
+		reflect.TypeOf(ChatInputFile{}):         {"FileData", "FileURL", "FileID", "Filename", "FileType"},
+		reflect.TypeOf(ChatInputAudio{}):        {"Data", "Format"},
+	}
+	for rt, names := range classified {
+		var fields []string
+		for i := range rt.NumField() {
+			fields = append(fields, rt.Field(i).Name)
+		}
+		assert.ElementsMatch(t, names, fields, "%s changed: decide whether BifrostChatRequest.RangeStrings reads each new field or reports it as incomplete, then list it here", rt.Name())
+	}
+}
+
+func TestSpellsStorageScheme(t *testing.T) {
+	for s, want := range map[string]bool{"s3://b": true, "S3:": true, "x gs:y": true, "gS:": true, "s3": false, ":": false, "as:x": false, "": false, "https://x": false} {
+		assert.Equal(t, want, SpellsStorageScheme(s), s)
 	}
 }

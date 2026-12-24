@@ -1675,6 +1675,8 @@ func StampVirtualKeyScope(ctx *schemas.BifrostContext, virtualKey *configstoreTa
 	recordVirtualKeyIdentity(ctx, virtualKey)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, virtualKey.ID)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, virtualKey.Name)
+	// A key's holder may name only the storage locations a provider key allows (operator credentials).
+	ctx.RestrictCallerStorageLocations()
 	stampVirtualKeyContentLogging(ctx, virtualKey)
 	stampVirtualKeyMetadata(ctx, virtualKey)
 	if virtualKey.Team != nil {

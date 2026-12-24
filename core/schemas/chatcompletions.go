@@ -40,6 +40,100 @@ func (cr *BifrostChatRequest) GetExtraParams() map[string]interface{} {
 	return cr.Params.ExtraParams
 }
 
+// MayNameStorageLocation reports whether the request could name an s3:// or gs:// location in a
+// body a provider builds from it: one of its strings (RangeStrings) spells such a scheme, or it
+// holds a part RangeStrings does not read. Key selection skips a request that cannot. O(total
+// string length), no allocation.
+func (cr *BifrostChatRequest) MayNameStorageLocation() bool {
+	return !cr.RangeStrings(func(s string) bool { return !SpellsStorageScheme(s) })
+}
+
+// visitStrings calls visit with each non-nil value and reports false as soon as visit does.
+func visitStrings(visit func(string) bool, values ...*string) bool {
+	for _, v := range values {
+		if v != nil && !visit(*v) {
+			return false
+		}
+	}
+	return true
+}
+
+// RangeStrings calls visit with each string the request carries into a provider body, and stops
+// when visit returns false. complete is false when it stopped or the request holds a part it does
+// not read (see TestChatRangeStringsClassifiesEveryField), including a JSON escape in a tool call
+// or tool result, which are sent as structured JSON where "\u0067s:" spells "gs:". No allocation.
+func (cr *BifrostChatRequest) RangeStrings(visit func(string) bool) (complete bool) {
+	if p := cr.Params; len(cr.RawRequestBody) > 0 || len(cr.CustomToolNames) > 0 || p != nil && (len(p.ExtraParams) > 0 || len(p.Tools) > 0 || p.ToolChoice != nil || p.ResponseFormat != nil ||
+		p.Prediction != nil || p.Metadata != nil || p.LogitBias != nil || len(p.ContextManagement) > 0 || p.PromptCacheOptions != nil || len(p.MCPServers) > 0 || p.Container != nil || p.WebSearchOptions != nil) {
+		return false
+	}
+	for _, m := range cr.Input {
+		if !visitStrings(visit, m.Name) || m.ChatToolMessage != nil && !visitStrings(visit, m.ToolCallID) {
+			return false
+		}
+		if a := m.ChatAssistantMessage; a != nil {
+			if a.Audio != nil || len(a.Images) > 0 || len(a.ReasoningDetails) > 0 || len(a.Annotations) > 0 || len(a.Context) > 0 || !visitStrings(visit, a.Refusal, a.Reasoning) {
+				return false
+			}
+			for i := range a.ToolCalls {
+				if c := &a.ToolCalls[i]; c.Custom != nil || len(c.ExtraContent) > 0 || strings.Contains(c.Function.Arguments, `\u`) || !visitCache(visit, c.CacheControl) ||
+					!visitStrings(visit, c.ID, c.Type, c.ThoughtSignature, c.Function.Name, &c.Function.Arguments) {
+					return false
+				}
+			}
+		}
+		if m.Content == nil {
+			continue
+		}
+		if !visitStrings(visit, m.Content.ContentStr) || m.ChatToolMessage != nil && m.Content.ContentStr != nil && strings.Contains(*m.Content.ContentStr, `\u`) {
+			return false
+		}
+		for i := range m.Content.ContentBlocks {
+			b := &m.Content.ContentBlocks[i]
+			if b.GuardContent != nil || m.ChatToolMessage != nil && b.Text != nil && strings.Contains(*b.Text, `\u`) || !visitStrings(visit, b.Text, b.Refusal) || !visitCache(visit, b.CacheControl) || b.CachePoint != nil && !visitStrings(visit, &b.CachePoint.Type, b.CachePoint.TTL) ||
+				b.PromptCacheBreakpoint != nil && !visitStrings(visit, b.PromptCacheBreakpoint.Mode, b.PromptCacheBreakpoint.TTL) || b.ImageURLStruct != nil && !visitStrings(visit, &b.ImageURLStruct.URL, b.ImageURLStruct.FileID, b.ImageURLStruct.Detail) ||
+				b.File != nil && !visitStrings(visit, b.File.FileData, b.File.FileURL, b.File.FileID, b.File.Filename, b.File.FileType) || b.InputAudio != nil && !visitStrings(visit, &b.InputAudio.Data, b.InputAudio.Format) {
+				return false
+			}
+		}
+	}
+	if p := cr.Params; p != nil {
+		if r, au, t := p.Reasoning, p.Audio, p.TaskBudget; !visitStrings(visit, p.User, p.PromptCacheKey, p.PromptCacheRetention, p.SafetyIdentifier, (*string)(p.ServiceTier), p.Verbosity, p.Speed, p.InferenceGeo) ||
+			r != nil && (r.BlockBinding != nil || !visitStrings(visit, r.Effort, r.Display, r.Type, r.Mode, r.Summary)) || au != nil && !visitStrings(visit, &au.Format, &au.Voice) || t != nil && !visitStrings(visit, &t.Type) || !visitCache(visit, p.CacheControl) {
+			return false
+		}
+		for _, list := range [2][]string{p.Stop, p.Modalities} {
+			for i := range list {
+				if !visit(list[i]) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// visitCache visits a cache control's strings.
+func visitCache(visit func(string) bool, c *CacheControl) bool {
+	return c == nil || visitStrings(visit, (*string)(&c.Type), c.TTL, c.Scope)
+}
+
+// SpellsStorageScheme reports whether s holds "s3:" or "gs:" in any ASCII case, the start of every
+// storage location URI a provider reads. O(len(s)), no allocation.
+func SpellsStorageScheme(s string) bool {
+	for i := 2; i < len(s); i++ {
+		at := strings.IndexByte(s[i:], ':')
+		if at < 0 {
+			return false
+		}
+		i += at
+		if c1, c2 := s[i-2]|0x20, s[i-1]|0x20; c1 == 's' && c2 == '3' || c1 == 'g' && c2 == 's' {
+			return true
+		}
+	}
+	return false
+}
+
 // BifrostChatResponse represents the complete result from a chat completion request.
 type BifrostChatResponse struct {
 	ID                  string                     `json:"id"`
