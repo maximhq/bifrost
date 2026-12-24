@@ -6443,3 +6443,26 @@ func TestMigrationAddVertexBatchGCSConfigColumn_UpgradeCases(t *testing.T) {
 			}
 		})
 }
+
+// The add_mcp_oauth_flow_browser_binding_column step gives mcp_oauth_flows the column that ties a
+// per-user sign-in to the browser that started it. A flow pending across the upgrade is kept as it
+// was and has no binding.
+func TestMigrationAddMCPOauthFlowBrowserBindingColumn_UpgradeCases(t *testing.T) {
+	requireColumnMigration(t, "add_mcp_oauth_flow_browser_binding_column", "mcp_oauth_flows", []string{"browser_binding_hash"},
+		func(t *testing.T, db *gorm.DB) func(t *testing.T, db *gorm.DB) {
+			now := time.Now().UTC()
+			require.NoError(t, db.Exec(`INSERT INTO mcp_oauth_flows (id, mcp_client_id, oauth_config_id, state, code_verifier, redirect_uri, flow_mode, status, expires_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				"flow-before-upgrade", "mcp-1", "cfg-1", "state-before-upgrade", "verifier", "http://localhost:8080/api/oauth/callback", "vk", "pending",
+				now.Add(time.Minute), now, now).Error)
+			return func(t *testing.T, db *gorm.DB) {
+				var row struct {
+					State  string
+					Status string
+				}
+				require.NoError(t, db.Raw("SELECT state, status FROM mcp_oauth_flows WHERE id = ?", "flow-before-upgrade").Scan(&row).Error)
+				assert.Equal(t, "state-before-upgrade", row.State)
+				assert.Equal(t, "pending", row.Status)
+			}
+		})
+}

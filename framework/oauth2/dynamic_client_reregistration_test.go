@@ -1867,3 +1867,16 @@ func TestBuildUpstreamAuthorizeURL_RefusesStoredNonWebAuthorizeURL(t *testing.T)
 		assert.True(t, strings.HasPrefix(authorizeURL, "https://as.example.com/authorize?"), authorizeURL)
 	})
 }
+
+// RecordOAuthFlowBrowserBinding mirrors RDBConfigStore's.
+func (s *dcrConfigStore) RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (time.Time, bool, error) {
+	result := s.db.WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Update("browser_binding_hash", bindingHash)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return time.Time{}, false, result.Error
+	}
+	var flow tables.TableMCPOauthFlow
+	err := s.db.WithContext(ctx).Select("expires_at").Where("id = ?", id).Take(&flow).Error
+	return flow.ExpiresAt, err == nil, err
+}

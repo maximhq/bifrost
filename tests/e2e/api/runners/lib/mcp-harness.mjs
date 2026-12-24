@@ -249,7 +249,14 @@ export const consentAs = (id, title, p, identity, asserts = [A.status(302)]) => 
   base: `{{${p}_au}}`, noAuth: true, noRedirect: true, noCookies: true, asserts,
   extraTests: [`pm.collectionVariables.set('${p}_cb', pm.response.headers.get('Location'));`],
 });
-export const followCallback = (id, title, p, asserts) => request(id, title, "GET", "", { base: `{{${p}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, asserts });
+// flowCookie adds flow p's browser cookie, kept in <p>_bc by flowStart, to the request's Cookie header. A per-user
+// callback is accepted only from the browser that started the flow; a flow nothing started has no <p>_bc.
+export const flowCookie = (p) => [
+  `var bc = pm.collectionVariables.get(${lit(p + "_bc")});`,
+  "if (bc) { var c = pm.request.headers.get('Cookie'); pm.request.headers.upsert({ key: 'Cookie', value: c ? c + '; ' + bc : bc }); }",
+];
+// followCallback follows <p>_cb as the browser that started flow p, carrying its flow cookie when flowStart kept one.
+export const followCallback = (id, title, p, asserts) => request(id, title, "GET", "", { base: `{{${p}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, pre: flowCookie(p), asserts });
 export const completeOAuth = (id, title, p, asserts) => request(id, title, "POST", `/api/mcp/client/{{${p}_oc}}/complete-oauth`, { asserts });
 export const oauthStatus = (id, title, p, query, asserts, extraTests = []) => request(id, title, "GET", `/api/oauth/config/{{${p}_oc}}/status${query}`, { asserts: [A.status(200), ...asserts], extraTests });
 export const locationEnds = (s) => A.custom(`Location ends ${lit(s)}`, [
@@ -286,9 +293,15 @@ export const puConnect = (id, p, cfg = {}, over = {}, tools) => [
 export const PU_FLOWS = "/api/oauth/per-user/flows/";
 export const PU_SUCCESS = "/workspace/mcp-sessions/auth-success";
 export const flowDetail = (id, title, v, asserts, opts = {}) => request(id, title, "GET", `${PU_FLOWS}{{${v}}}`, { ...opts, asserts });
-// flowStart keeps the authorize_url it returns in <v>_au, which consentAs follows.
+// flowStart keeps the authorize_url it returns in <v>_au, which consentAs follows, and the flow cookie it sets, as
+// "name=value", in <v>_bc, which followCallback sends back.
 export const flowStart = (id, title, v, asserts = [A.status(200)], opts = {}) => request(id, title, "GET", `${PU_FLOWS}{{${v}}}/start`, {
-  ...opts, asserts, extraTests: [`pm.collectionVariables.set('${v}_au', pm.response.json().authorize_url || '');`],
+  ...opts, asserts, extraTests: [
+    `pm.collectionVariables.set('${v}_au', pm.response.json().authorize_url || '');`,
+    "var bc = pm.response.headers.all().filter(function (h) { return h.key.toLowerCase() === 'set-cookie' && h.value.indexOf('bf_oauth_flow_') === 0; }).map(function (h) { return h.value.split(';')[0]; });",
+    `pm.collectionVariables.set('${v}_bc', bc[0] || '');`,
+    ...(opts.extraTests || []),
+  ],
 });
 // puFinish takes flow v through start, consent as identity and the callback, which lands on the public success page.
 export const puFinish = (id, v, identity, label) => [

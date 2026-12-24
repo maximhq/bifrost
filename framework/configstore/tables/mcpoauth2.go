@@ -344,6 +344,10 @@ type TableMCPOauthFlow struct {
 	IssParameterSupported bool   `gorm:"default:false" json:"-"` // The response must carry iss (RFC 9207)
 
 	Origin string `gorm:"type:varchar(32);not null;default:''" json:"-"` // Dashboard page the sign-in started on (MCPOauthFlowOrigin*); "" returns to the default page
+	// BrowserBindingHash is the SHA-256 (hex) of the random value given, as a cookie, to the
+	// browser that started a per-user sign-in. The callback redeems the code only when that
+	// value comes back with it. Only the hash is stored; "" means no browser has started the flow.
+	BrowserBindingHash string `gorm:"type:varchar(64)" json:"-"`
 
 	ReturnURL string `gorm:"type:text;not null;default:''" json:"-"` // Caller's page the callback redirects to, on mcp_oauth_return_url_allowlist; "" keeps the Bifrost page
 

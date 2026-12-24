@@ -2,6 +2,7 @@ package configstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // seedRotateOauthConfig inserts an oauth_configs row with the given
@@ -605,4 +607,102 @@ func TestOAuthIssuerClaims_MatchMigratedNullIssuer(t *testing.T) {
 	fields.Issuer, fields.ExpectedIssuer = "https://moved.example.com", &unbound
 	_, err = s.RotateMCPOAuthConfig(ctx, stored, fields)
 	require.NoError(t, err, "a rebind from an unbound config applies to a NULL issuer")
+}
+
+// RecordOAuthFlowBrowserBinding writes only the binding hash, and only while the flow is still
+// pending with the state the caller read. Starting the flow again replaces the hash.
+func TestRecordOAuthFlowBrowserBinding(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
+	require.NoError(t, s.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}))
+
+	expiresAt, recorded, err := s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-1")
+	require.NoError(t, err)
+	assert.True(t, recorded)
+	flow, err := s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.True(t, flow.ExpiresAt.Equal(expiresAt), "the expiry returned is the bound row's")
+	_, recorded, err = s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-2")
+	require.NoError(t, err)
+	assert.True(t, recorded)
+	stored, err := s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "hash-2", stored.BrowserBindingHash)
+	assert.Equal(t, "verifier-1", stored.CodeVerifier, "nothing else on the row changes")
+
+	// A renewal gave the row a new state after the caller read it.
+	_, recorded, err = s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-0", "hash-3")
+	require.NoError(t, err)
+	assert.False(t, recorded)
+
+	stored.Status = "authorized"
+	require.NoError(t, s.UpdateOauthUserSession(ctx, stored))
+	_, recorded, err = s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-4")
+	require.NoError(t, err)
+	assert.False(t, recorded, "a finished flow is left alone")
+	stored, err = s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "hash-2", stored.BrowserBindingHash)
+}
+
+// TestRecordOAuthFlowBrowserBindingFailedReadKeepsTheEarlierBinding: the binding and the row's
+// expiry come from one transaction, so when reading the expiry fails the new hash is rolled back
+// and the browser that bound the flow earlier can still finish it.
+func TestRecordOAuthFlowBrowserBindingFailedReadKeepsTheEarlierBinding(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
+	require.NoError(t, s.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute), BrowserBindingHash: "hash-earlier",
+	}))
+	failing := true
+	require.NoError(t, s.DB().Callback().Query().Before("gorm:query").Register("fail-flow-expiry-read", func(db *gorm.DB) {
+		if failing && db.Statement.Table == "mcp_oauth_flows" {
+			_ = db.AddError(errors.New("read failed"))
+		}
+	}))
+	t.Cleanup(func() { _ = s.DB().Callback().Query().Remove("fail-flow-expiry-read") })
+
+	_, recorded, err := s.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", "hash-new")
+	require.Error(t, err)
+	assert.False(t, recorded)
+
+	failing = false
+	stored, err := s.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "hash-earlier", stored.BrowserBindingHash, "the failed binding was rolled back")
+}
+
+// A per-user callback checks the browser's cookie against the flow's binding hash, then claims the
+// flow. A start from another browser between the two rewrites the hash and keeps the state, so the
+// claim carries the hash the callback accepted and succeeds only while the flow still holds it.
+func TestClaimOauthUserSessionByStateHoldsTheCheckedBrowserBinding(t *testing.T) {
+	s := setupRDBTestStore(t)
+	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
+	require.NoError(t, s.CreateOauthUserSession(context.Background(), &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute), BrowserBindingHash: "hash-a",
+	}))
+	checked := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPOAuthFlowBrowserBinding, "hash-a")
+
+	// Browser B starts the flow again after browser A's cookie passed the check.
+	_, recorded, err := s.RecordOAuthFlowBrowserBinding(context.Background(), "flow-1", "state-1", "hash-b")
+	require.NoError(t, err)
+	require.True(t, recorded)
+	claimed, err := s.ClaimOauthUserSessionByState(checked, "state-1")
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "the hash browser A was checked against is no longer the flow's")
+	stored, err := s.GetOauthUserSessionByState(context.Background(), "state-1")
+	require.NoError(t, err)
+	assert.Equal(t, "pending", stored.Status, "the flow stays pending for browser B")
+
+	claimed, err = s.ClaimOauthUserSessionByState(context.WithValue(context.Background(), schemas.BifrostContextKeyMCPOAuthFlowBrowserBinding, "hash-b"), "state-1")
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "the browser that holds the binding claims the flow")
+	assert.Equal(t, "claiming", claimed.Status)
 }

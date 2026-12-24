@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -197,6 +200,9 @@ func callOAuthCallbackAs(t *testing.T, h *OAuthHandler, query, cookie string) st
 	if cookie != "" {
 		req.Header.SetCookie("token", cookie)
 	}
+	// The callback comes back to the browser that started the flow, so it carries the
+	// flow cookie that flow-start set there (see refuseCallbackFromAnotherBrowser).
+	bindCallbackToStartingBrowser(t, h, &req)
 	var ctx fasthttp.RequestCtx
 	ctx.Init(&req, nil, nil)
 	h.handleOAuthCallback(&ctx)
@@ -339,6 +345,8 @@ func callOAuthCallbackLocation(t *testing.T, h *OAuthHandler, query string) (str
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodGet)
 	req.SetRequestURI("/api/oauth/callback?" + query)
+	// The callback comes back to the browser that started the flow (see callOAuthCallbackAs).
+	bindCallbackToStartingBrowser(t, h, &req)
 	var ctx fasthttp.RequestCtx
 	ctx.Init(&req, nil, nil)
 	h.handleOAuthCallback(&ctx)
@@ -527,6 +535,353 @@ func TestOAuthCallback_IgnoresAReturnURLNoLongerAllowed(t *testing.T) {
 			// The test request has no Host, so fasthttp resolves the path against an empty one.
 			assert.Equal(t, "http:///workspace/mcp-sessions/auth-success", location)
 			assert.False(t, external)
+		})
+	}
+}
+
+// newPerUserCallbackFixture stores an OAuth config and one pending flow of flowMode under state
+// "state-1" whose token endpoint is unreachable, and returns a callback handler for them. A
+// callback that redeems the code therefore ends with "OAuth authentication failed".
+func newPerUserCallbackFixture(t *testing.T, store configstore.ConfigStore, flowMode string) *OAuthHandler {
+	t.Helper()
+	SetLogger(&mockLogger{})
+	if store == nil {
+		store = newRealOAuth2Store(t)
+	}
+	provider := oauth2.NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	h := NewOAuthHandler(provider, nil, &lib.Config{ConfigStore: store, OAuthProvider: provider, ClientConfig: &configstore.ClientConfig{}}, nil)
+	ctx := bgCtx()
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+		ID: "cfg-1", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "http://127.0.0.1:1/token",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending",
+	}))
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: flowMode, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}))
+	return h
+}
+
+// runPerUserCallback sends the callback for state-1 with no flow cookie and returns the unescaped
+// Location the browser is sent to.
+func runPerUserCallback(t *testing.T, h *OAuthHandler) string {
+	t.Helper()
+	var req fasthttp.Request
+	req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+	ctx := initCtx(&req)
+	h.handleOAuthCallback(ctx)
+	require.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode())
+	location, err := url.QueryUnescape(string(ctx.Response.Header.Peek("Location")))
+	require.NoError(t, err)
+	return location
+}
+
+// A per-user sign-in is finished in the browser that started it. A callback that arrives
+// without the flow's cookie, as it does in any other browser, leaves the flow pending, does not
+// send the code to the token endpoint, and tells the user the sign-in was started in a different
+// browser. An admin flow is driven through the API as well as the dashboard, so
+// it is not tied to a browser.
+func TestHandleOAuthCallback_PerUserFlowNeedsTheStartingBrowser(t *testing.T) {
+	const (
+		otherBrowser = "different browser"
+		redeemed     = "OAuth authentication failed" // the code reached the (unreachable) token endpoint
+	)
+	for _, mode := range []string{"vk", "user", "session"} {
+		t.Run(mode+" flow from another browser stays pending", func(t *testing.T) {
+			store := newRealOAuth2Store(t)
+			h := newPerUserCallbackFixture(t, store, mode)
+			location := runPerUserCallback(t, h)
+			assert.Contains(t, location, otherBrowser)
+			assert.NotContains(t, location, redeemed, "the code must not reach the token endpoint")
+			flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+			require.NoError(t, err)
+			require.NotNil(t, flow)
+			assert.Equal(t, "pending", flow.Status)
+		})
+	}
+	t.Run("an admin flow is not tied to a browser", func(t *testing.T) {
+		h := newPerUserCallbackFixture(t, nil, "admin")
+		location := runPerUserCallback(t, h)
+		assert.NotContains(t, location, otherBrowser)
+		assert.Contains(t, location, redeemed)
+	})
+}
+
+// failingFlowLookupStore fails the lookup the browser check makes, as a database fault would.
+type failingFlowLookupStore struct {
+	configstore.ConfigStore
+}
+
+// GetOauthUserSessionByState always fails, standing in for a database that cannot be read.
+func (s failingFlowLookupStore) GetOauthUserSessionByState(context.Context, string) (*tables.TableMCPOauthFlow, error) {
+	return nil, errors.New("database unavailable")
+}
+
+// When the browser check cannot read the flow it cannot tell whose browser this is, so the
+// callback stops there. The code is not redeemed and the flow stays pending for a retry.
+func TestHandleOAuthCallback_BrowserBindingLookupErrorDoesNotRedeem(t *testing.T) {
+	store := newRealOAuth2Store(t)
+	h := newPerUserCallbackFixture(t, failingFlowLookupStore{store}, "vk")
+	location := runPerUserCallback(t, h)
+	assert.NotContains(t, location, "OAuth authentication failed", "the code was sent to the token endpoint")
+	flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	assert.Equal(t, "pending", flow.Status, "the flow was claimed although the browser was never checked")
+}
+
+// bindCallbackToStartingBrowser records a browser binding on the per-user flow named by req's
+// state and sets the matching flow cookie on req. Admin flows and unknown states are left alone.
+func bindCallbackToStartingBrowser(t *testing.T, h *OAuthHandler, req *fasthttp.Request) {
+	t.Helper()
+	state := string(req.URI().QueryArgs().Peek("state"))
+	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(context.Background(), state)
+	require.NoError(t, err)
+	if flow == nil || flow.FlowMode == string(schemas.MCPAuthModeAdmin) {
+		return
+	}
+	const value = "the-browser-that-started-this-flow"
+	_, recorded, err := h.store.ConfigStore.RecordOAuthFlowBrowserBinding(context.Background(), flow.ID, state, oauthFlowBindingHash([]byte(value)))
+	require.NoError(t, err)
+	require.True(t, recorded)
+	req.Header.SetCookie(oauthFlowCookieName(state), value)
+}
+
+// A per-user sign-in is finished in the browser that started it. Starting a flow
+// from the authentication page leaves a cookie tied to that flow, and the callback
+// only redeems the code when the cookie comes back with it. A callback arriving in
+// any other browser leaves the flow pending and tells the user to start again.
+// Admin flows are driven through the API as well as the dashboard, so they are
+// not tied to a browser.
+func TestHandleOAuthCallback_PerUserFlowFinishesInTheBrowserThatStartedIt(t *testing.T) {
+	const (
+		otherBrowser = "different browser"
+		redeemed     = "OAuth authentication failed" // the code reached the (unreachable) token endpoint
+	)
+	setup := func(t *testing.T, flowMode string) (*OAuthHandler, configstore.ConfigStore) {
+		SetLogger(&mockLogger{})
+		store := newRealOAuth2Store(t)
+		provider := oauth2.NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		h := &OAuthHandler{store: &lib.Config{ConfigStore: store, OAuthProvider: provider, ClientConfig: &configstore.ClientConfig{}}, oauthProvider: provider}
+		ctx := bgCtx()
+		require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+			ID: "cfg-1", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "http://127.0.0.1:1/token",
+			RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending",
+		}))
+		require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+			ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
+			RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: flowMode, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+		}))
+		return h, store
+	}
+	callback := func(h *OAuthHandler, cookieFrom *fasthttp.RequestCtx) string {
+		var req fasthttp.Request
+		req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+		if cookieFrom != nil {
+			cookieFrom.Response.Header.VisitAllCookie(func(key, value []byte) {
+				var c fasthttp.Cookie
+				require.NoError(t, c.ParseBytes(value))
+				req.Header.SetCookieBytesKV(c.Key(), c.Value())
+			})
+		}
+		ctx := initCtx(&req)
+		h.handleOAuthCallback(ctx)
+		require.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode())
+		location, err := url.QueryUnescape(string(ctx.Response.Header.Peek("Location")))
+		require.NoError(t, err)
+		return location
+	}
+	started := func(t *testing.T, store configstore.ConfigStore, upstreamURL string) *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		ctx := initCtx(&req)
+		require.NoError(t, bindOAuthFlowToBrowser(ctx, store, "flow-1", upstreamURL))
+		return ctx
+	}
+
+	t.Run("a start from another browser after the cookie check leaves the flow pending", func(t *testing.T) {
+		h, store := setup(t, "vk")
+		const upstream = "https://auth.example.com/authorize?state=state-1"
+		browserA := started(t, store, upstream)
+		var req fasthttp.Request
+		req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+		browserA.Response.Header.VisitAllCookie(func(key, value []byte) {
+			var c fasthttp.Cookie
+			require.NoError(t, c.ParseBytes(value))
+			req.Header.SetCookieBytesKV(c.Key(), c.Value())
+		})
+		ctx := initCtx(&req)
+		require.False(t, h.refuseCallbackFromAnotherBrowser(ctx, "state-1"), "browser A's cookie passes the check")
+
+		started(t, store, upstream) // browser B
+		_, err := h.oauthProvider.CompleteUserOAuthFlow(ctx, "state-1", "c")
+		assert.ErrorIs(t, err, schemas.ErrOAuth2NotPerUserSession, "browser A no longer holds the binding")
+		flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+		require.NoError(t, err)
+		require.NotNil(t, flow)
+		assert.Equal(t, "pending", flow.Status, "the flow stays pending for browser B")
+	})
+	t.Run("a cookie for another flow does not count", func(t *testing.T) {
+		h, store := setup(t, "user")
+		require.NoError(t, store.CreateOauthUserSession(bgCtx(), &tables.TableMCPOauthFlow{
+			ID: "flow-2", MCPClientID: "mcp-2", OauthConfigID: "cfg-1", State: "some-other-state", CodeVerifier: "verifier",
+			RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: "user", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+		}))
+		var req fasthttp.Request
+		other := initCtx(&req)
+		require.NoError(t, bindOAuthFlowToBrowser(other, store, "flow-2", "https://auth.example.com/authorize?state=some-other-state"))
+		assert.Contains(t, callback(h, other), otherBrowser)
+	})
+	t.Run("a flow that is no longer pending is not bound", func(t *testing.T) {
+		_, store := setup(t, "vk")
+		var req fasthttp.Request
+		ctx := initCtx(&req)
+		err := bindOAuthFlowToBrowser(ctx, store, "flow-1", "https://auth.example.com/authorize?state=a-renewed-state")
+		require.ErrorIs(t, err, schemas.ErrOAuth2FlowNotPending)
+		assert.Empty(t, ctx.Response.Header.Peek("Set-Cookie"), "no cookie is set for a flow that was not bound")
+	})
+	// The state is in the authorize URL and in the callback URL, so anything worked out from it
+	// is known to whoever holds either URL. Only the value the starting browser was given counts.
+	t.Run("a cookie computed from the state does not count", func(t *testing.T) {
+		h, store := setup(t, "vk")
+		sum := sha256.Sum256([]byte("state-1"))
+		digest := hex.EncodeToString(sum[:])
+		var req fasthttp.Request
+		req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+		req.Header.SetCookie(oauthFlowCookiePrefix+digest[:12], digest[12:])
+		ctx := initCtx(&req)
+		h.handleOAuthCallback(ctx)
+		location, err := url.QueryUnescape(string(ctx.Response.Header.Peek("Location")))
+		require.NoError(t, err)
+		assert.Contains(t, location, otherBrowser)
+		flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+		require.NoError(t, err)
+		assert.Equal(t, "pending", flow.Status)
+	})
+	// The flow is bound, and the callback carries the flow's own cookie name with another value.
+	// This is the comparison itself: the name alone opens nothing.
+	t.Run("the flow's cookie with a wrong value does not count", func(t *testing.T) {
+		h, store := setup(t, "vk")
+		started(t, store, "https://auth.example.com/authorize?client_id=client&state=state-1")
+		var req fasthttp.Request
+		req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+		req.Header.SetCookie(oauthFlowCookieName("state-1"), "not-the-value-this-browser-was-given")
+		ctx := initCtx(&req)
+		h.handleOAuthCallback(ctx)
+		location, err := url.QueryUnescape(string(ctx.Response.Header.Peek("Location")))
+		require.NoError(t, err)
+		assert.Contains(t, location, otherBrowser)
+		flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+		require.NoError(t, err)
+		require.NotNil(t, flow)
+		assert.Equal(t, "pending", flow.Status)
+	})
+	t.Run("the browser that started the flow completes it", func(t *testing.T) {
+		h, store := setup(t, "vk")
+		location := callback(h, started(t, store, "https://auth.example.com/authorize?client_id=client&state=state-1"))
+		assert.NotContains(t, location, otherBrowser)
+		assert.Contains(t, location, redeemed)
+	})
+	t.Run("the cookie is HttpOnly and expires with the flow", func(t *testing.T) {
+		_, store := setup(t, "vk")
+		ctx := started(t, store, "https://auth.example.com/authorize?state=state-1")
+		var seen int
+		ctx.Response.Header.VisitAllCookie(func(_, value []byte) {
+			var c fasthttp.Cookie
+			require.NoError(t, c.ParseBytes(value))
+			seen++
+			assert.True(t, c.HTTPOnly())
+			assert.Equal(t, fasthttp.CookieSameSiteLaxMode, c.SameSite())
+			assert.NotContains(t, string(c.Key())+string(c.Value()), "state-1", "the state itself is not stored in the cookie")
+			flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+			require.NoError(t, err)
+			assert.Equal(t, oauthFlowBindingHash(c.Value()), flow.BrowserBindingHash, "the flow stores the hash of the value")
+			assert.NotEqual(t, string(c.Value()), flow.BrowserBindingHash, "the value itself is not stored")
+		})
+		assert.Equal(t, 1, seen)
+	})
+}
+
+// failingFlowClaimStore fails the claim that completing a flow makes, as a database fault would.
+type failingFlowClaimStore struct {
+	configstore.ConfigStore
+}
+
+// ClaimOauthUserSessionByState fails as a database fault would.
+func (s failingFlowClaimStore) ClaimOauthUserSessionByState(context.Context, string) (*tables.TableMCPOauthFlow, error) {
+	return nil, errors.New("database unavailable")
+}
+
+// When completing the flow fails before it is claimed, the flow stays pending, so the browser
+// keeps its cookie: the same browser coming back is the one the retry must accept.
+func TestHandleOAuthCallback_ClaimErrorKeepsTheBrowserCookie(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	claimFails := failingFlowClaimStore{store}
+	provider := oauth2.NewOAuth2Provider(claimFails, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	h := &OAuthHandler{store: &lib.Config{ConfigStore: claimFails, OAuthProvider: provider, ClientConfig: &configstore.ClientConfig{}}, oauthProvider: provider}
+	ctx := bgCtx()
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+		ID: "cfg-1", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "http://127.0.0.1:1/token",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "pending",
+	}))
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}))
+	const browserValue = "starting-browser"
+	_, recorded, err := store.RecordOAuthFlowBrowserBinding(ctx, "flow-1", "state-1", oauthFlowBindingHash([]byte(browserValue)))
+	require.NoError(t, err)
+	require.True(t, recorded)
+
+	var req fasthttp.Request
+	req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+	req.Header.SetCookie(oauthFlowCookieName("state-1"), browserValue)
+	callback := initCtx(&req)
+	h.handleOAuthCallback(callback)
+
+	callback.Response.Header.VisitAllCookie(func(key, _ []byte) {
+		if strings.HasPrefix(string(key), oauthFlowCookiePrefix) {
+			t.Errorf("the flow cookie %s was changed although the flow is still pending", key)
+		}
+	})
+	flow, err := store.GetOauthUserSessionByState(ctx, "state-1")
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	assert.Equal(t, "pending", flow.Status)
+}
+
+// The browser check runs once per OAuth callback, which is one request per sign-in and not on
+// the inference path. It adds one indexed read of the flow by its state, a SHA-256 of the cookie
+// and a constant-time compare. Both outcomes are measured against a real SQLite config store.
+func BenchmarkOAuthCallbackBrowserCheck(b *testing.B) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(b)
+	provider := oauth2.NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	h := &OAuthHandler{store: &lib.Config{ConfigStore: store, OAuthProvider: provider, ClientConfig: &configstore.ClientConfig{}}, oauthProvider: provider}
+	require.NoError(b, store.CreateOauthUserSession(bgCtx(), &tables.TableMCPOauthFlow{
+		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-1", CodeVerifier: "verifier",
+		RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: "vk", Status: "pending", ExpiresAt: time.Now().Add(time.Hour),
+	}))
+	const browserValue = "benchmark-browser-value"
+	_, recorded, err := store.RecordOAuthFlowBrowserBinding(bgCtx(), "flow-1", "state-1", oauthFlowBindingHash([]byte(browserValue)))
+	require.NoError(b, err)
+	require.True(b, recorded)
+
+	for name, cookie := range map[string]string{"the starting browser": browserValue, "another browser": ""} {
+		b.Run(name, func(b *testing.B) {
+			var req fasthttp.Request
+			req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+			if cookie != "" {
+				req.Header.SetCookie(oauthFlowCookieName("state-1"), cookie)
+			}
+			ctx := initCtx(&req)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				if refused := h.refuseCallbackFromAnotherBrowser(ctx, "state-1"); refused != (cookie == "") {
+					b.Fatalf("refused = %v", refused)
+				}
+			}
 		})
 	}
 }
