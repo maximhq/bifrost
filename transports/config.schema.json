@@ -7928,6 +7928,17 @@
           ],
           "default": "original_model",
           "description": "Classifier routers only: what happens to a request the router has no target for, because it produced no tier or the tier has no target. next_router passes the request to the next router. original_model, the default, keeps the request's provider and model and ends the walk. A conditional router with no target always passes the request on."
+        },
+        "target_selection": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "inbound_model"
+            ]
+          },
+          "uniqueItems": true,
+          "description": "Preferences, read by classifier routers only, that narrow the targets of the tier the router chose before it picks one by weight, applied in order. inbound_model keeps the targets that leave the request on the model it arrived with, before any chained router changed it (a dated, provider-prefixed or cloud host name of the same model counts), and makes the requested model a ceiling. A request classified at or above the lowest tier that lists the model stays on it, served from the highest such tier at or below the classified one, and one classified below every such tier goes to the tier it was classified as. A preference no target meets is skipped, and the router picks by weight as usual. A conditional router ignores it. Empty, the default, picks by weight alone."
         }
       },
       "allOf": [

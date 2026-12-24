@@ -59,11 +59,23 @@ type Config struct {
 	// Warm is the table exemplar warming is coordinated through (see
 	// ComplexityWarmTable). Runtime only; never serialized.
 	Warm *livestore.Table[string, string] `json:"-"`
+	// ModelNames tells model names that name the same model apart from ones that
+	// do not, for a router's inbound_model preference; nil compares base names
+	// without a catalog. Runtime only; never serialized.
+	ModelNames ModelNameMatcher `json:"-"`
+}
+
+// ModelNameMatcher reports whether two model names name the same model, such
+// as a dated or provider-prefixed name and its base name, or a cloud host's
+// model ID and the model it serves. The model catalog is one.
+type ModelNameMatcher interface {
+	IsSameModel(model1, model2 string) bool
 }
 
 // RoutingPlugin walks the model routers for every request.
 type RoutingPlugin struct {
-	sessions *livestore.Table[string, string] // session tiers and continuation tiers
+	sessions   *livestore.Table[string, string] // session tiers and continuation tiers
+	modelNames ModelNameMatcher                 // compares model names for inbound_model; nil compares base names
 	// capture samples classified requests' vectors for phrase suggestions;
 	// see complexitycapture.go.
 	capture *complexityCapture
@@ -155,6 +167,7 @@ func Init(
 	}
 	if config != nil {
 		plugin.sessions = config.Sessions
+		plugin.modelNames = config.ModelNames
 	}
 	if config != nil && config.Warm != nil {
 		// Peers sharing a vector store otherwise embed the same phrases against

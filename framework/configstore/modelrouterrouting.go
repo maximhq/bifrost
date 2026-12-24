@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -44,6 +45,9 @@ type ModelRouterRouting struct {
 	Priority      int            `json:"priority"`                 // lower is tried first within a scope
 	Chain         bool           `json:"chain,omitempty"`          // walk the routers again after this one applies a target
 	EmptyTarget   string         `json:"empty_target,omitempty"`   // classifier routers: "next_router" passes on a request with no target; empty is "original_model"
+	// TargetSelection narrows the targets the router may choose from, in order, before it picks one by weight
+	// (see NormalizeModelRouterTargetSelection); empty picks by weight alone.
+	TargetSelection []string `json:"target_selection,omitempty"`
 	// PriorityUnset marks routing a create names no priority for: the router goes after every
 	// router in its scope (see CreateModelRouter). It is never stored or sent.
 	PriorityUnset bool `json:"-"`
@@ -78,6 +82,11 @@ func ValidateModelRouterRouting(routing *ModelRouterRouting) error {
 		return err
 	}
 	routing.EmptyTarget = emptyTarget
+	selection, err := NormalizeModelRouterTargetSelection(routing.TargetSelection)
+	if err != nil {
+		return err
+	}
+	routing.TargetSelection = selection
 	if routing.Scope == "" {
 		routing.Scope = "global"
 	}
@@ -113,11 +122,38 @@ func normalizeModelRouterEmptyTarget(value string) (string, error) {
 	return "", fmt.Errorf("invalid empty_target %q: must be one of: next_router, original_model", value)
 }
 
+// NormalizeModelRouterTargetSelection reads a router's target preferences in
+// any letter case and checks them: each must be one this version applies
+// (tables.ModelRouterTargetSelectionInboundModel), and none may repeat. The
+// order is kept, since the preferences apply in it. An empty list is nil:
+// the router picks a target by weight alone, as every router did before the
+// setting existed.
+func NormalizeModelRouterTargetSelection(values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		v := strings.ToLower(strings.TrimSpace(value))
+		switch v {
+		case tables.ModelRouterTargetSelectionInboundModel:
+		default:
+			return nil, fmt.Errorf("invalid target_selection value %q: must be one of: %s", value, tables.ModelRouterTargetSelectionInboundModel)
+		}
+		if slices.Contains(out, v) {
+			return nil, fmt.Errorf("target_selection lists %q more than once", v)
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
 // writeModelRouterRoutingHash writes a router's routing into its config.json
 // hash. The condition builder state is left out: it is the dashboard's, and
 // never evaluated. Chain and EmptyTarget are written only when they differ
 // from what a routing without them means, so the hash of an entry written
-// before they existed is unchanged.
+// before they existed is unchanged; so is TargetSelection, written only when it
+// lists a preference.
 func writeModelRouterRoutingHash(h hash.Hash, routing ModelRouterRouting) {
 	writeHashField(h, "routing.enabled", strconv.FormatBool(routing.Enabled))
 	writeHashField(h, "routing.scope", routing.Scope)
@@ -130,12 +166,15 @@ func writeModelRouterRoutingHash(h hash.Hash, routing ModelRouterRouting) {
 	if routing.EmptyTarget == tables.ModelRouterEmptyTargetNextRouter {
 		writeHashField(h, "routing.empty_target", routing.EmptyTarget)
 	}
+	if len(routing.TargetSelection) > 0 {
+		writeHashField(h, "routing.target_selection", strings.Join(routing.TargetSelection, ","))
+	}
 }
 
 // modelRouterRoutingColumns are the columns a routing write selects by name:
 // gorm's Updates skips zero values, and false, global and priority 0 are real
 // settings.
-var modelRouterRoutingColumns = []string{"enabled", "scope", "scope_id", "cel_expression", "query", "priority", "chain_router", "empty_target", "updated_at"}
+var modelRouterRoutingColumns = []string{"enabled", "scope", "scope_id", "cel_expression", "query", "priority", "chain_router", "empty_target", "target_selection", "updated_at"}
 
 // setModelRouterRoutingColumns lays routing out on a router's row.
 func setModelRouterRoutingColumns(row *tables.TableModelRouter, routing ModelRouterRouting) error {
@@ -157,6 +196,7 @@ func setModelRouterRoutingColumns(row *tables.TableModelRouter, routing ModelRou
 	if row.EmptyTarget == tables.ModelRouterEmptyTargetOriginalModel {
 		row.EmptyTarget = ""
 	}
+	row.TargetSelection = strings.Join(routing.TargetSelection, ",")
 	return nil
 }
 
@@ -172,6 +212,9 @@ func modelRouterRoutingFromRow(row *tables.TableModelRouter) *ModelRouterRouting
 		Priority:      row.Priority,
 		Chain:         row.ChainRouter,
 		EmptyTarget:   row.EmptyTarget,
+	}
+	if strings.TrimSpace(row.TargetSelection) != "" {
+		routing.TargetSelection = strings.Split(row.TargetSelection, ",")
 	}
 	if routing.Scope == "" {
 		routing.Scope = "global"

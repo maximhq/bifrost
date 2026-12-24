@@ -647,6 +647,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_deferred_tier_pricing_columns"}, run: migrationAddDeferredTierPricingColumns},
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
+	{IDs: []string{"add_model_router_target_selection_column"}, run: migrationAddModelRouterTargetSelectionColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -19540,6 +19541,34 @@ func migrationAddMCPLastUserCredentialColumns(ctx context.Context, db *gorm.DB, 
 				return fmt.Errorf("drop last_user_credential column from config_mcp_clients: %w", err)
 			}
 			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddModelRouterTargetSelectionColumn adds the target preferences a
+// router applies before it picks a target by weight. The column defaults to
+// empty, which picks by weight alone, as every router did before it existed,
+// so no router that routes today changes. Older binaries ignore the column.
+func migrationAddModelRouterTargetSelectionColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_target_selection_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, "TargetSelection")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return dropColumnIfExists(tx, logger, &tables.TableModelRouter{}, "TargetSelection")
 		},
 	}})
 	if err := m.Migrate(); err != nil {

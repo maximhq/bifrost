@@ -357,7 +357,7 @@ func TestModelRouterConfigConditionalRouters(t *testing.T) {
 		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.75,"ttft_timeout_ms":1500},{"weight":0.25,"fallbacks":["anthropic/claude-sonnet"]}],`+
 		`"routing":{"enabled":true,"scope":"global","cel_expression":"model == \"gpt-4o\"","priority":0,"chain":true}},`+
 		routerJSON("support", "Support", `"targets":[{"tier":"SIMPLE","model":"gpt-4o-mini","weight":1,"ttft_timeout_ms":900}],`+
-			`"routing":{"enabled":true,"scope":"global","priority":1,"empty_target":"next_router"}`, "s", "m", "c")+","+
+			`"routing":{"enabled":true,"scope":"global","priority":1,"empty_target":"next_router","target_selection":["inbound_model"]}`, "s", "m", "c")+","+
 		`{"id":"tiered","name":"Tiered","mode":"conditional","targets":[{"tier":"SIMPLE","model":"m","weight":1}]}`+
 		`]}`)
 
@@ -375,12 +375,14 @@ func TestModelRouterConfigConditionalRouters(t *testing.T) {
 	require.NotNil(t, fast.Routing)
 	assert.True(t, fast.Routing.Chain)
 	assert.Empty(t, fast.Routing.EmptyTarget)
+	assert.Nil(t, fast.Routing.TargetSelection, "an entry without target_selection picks by weight alone")
 
 	support, err := store.GetModelRouter(ctx, "support")
 	require.NoError(t, err)
 	assert.Equal(t, tables.ModelRouterModeClassifier, support.Mode, "an entry without a mode is a classifier")
 	require.NotNil(t, support.Routing)
 	assert.Equal(t, tables.ModelRouterEmptyTargetNextRouter, support.Routing.EmptyTarget)
+	assert.Equal(t, []string{tables.ModelRouterTargetSelectionInboundModel}, support.Routing.TargetSelection)
 	require.Len(t, support.Targets, 1)
 	require.NotNil(t, support.Targets[0].TTFTTimeoutMs)
 	assert.Equal(t, 900, *support.Targets[0].TTFTTimeoutMs)
@@ -515,7 +517,7 @@ func TestModelRouterConfigSchema(t *testing.T) {
 		routerJSON("suggested", "Suggested", semantic+`,"suggestions":{"enabled":true,"provider":"openai","model":"gpt-4.1-mini","lookback_days":7}`, "s", "m", "c") + "," +
 		// An id may carry any character, as a routing rule's may.
 		routerJSON("support desk/eu", "Support EU", `"mode":"classifier","targets":[{"tier":"SIMPLE","weight":1,"ttft_timeout_ms":1500}],`+
-			`"routing":{"scope":"global","priority":3,"chain":true,"empty_target":"next_router"}`, "s", "m", "c") + "," +
+			`"routing":{"scope":"global","priority":3,"chain":true,"empty_target":"next_router","target_selection":["inbound_model"]}`, "s", "m", "c") + "," +
 		// A conditional router needs no classifier settings, its targets name no tier, and each
 		// target carries its own fallbacks.
 		`{"id":"fast-lane","name":"Fast lane","mode":"conditional",` +
@@ -530,6 +532,8 @@ func TestModelRouterConfigSchema(t *testing.T) {
 		"id longer than 255 characters":           `{"model_routers":[` + routerJSON(strings.Repeat("a", 256), "Support", "", "s", "m", "c") + `]}`,
 		"unknown mode":                            `{"model_routers":[` + routerJSON("support", "Support", `"mode":"weighted"`, "s", "m", "c") + `]}`,
 		"unknown empty_target":                    `{"model_routers":[` + routerJSON("support", "Support", `"routing":{"scope":"global","empty_target":"skip"}`, "s", "m", "c") + `]}`,
+		"unknown target_selection":                `{"model_routers":[` + routerJSON("support", "Support", `"routing":{"scope":"global","target_selection":["cheapest"]}`, "s", "m", "c") + `]}`,
+		"repeated target_selection":               `{"model_routers":[` + routerJSON("support", "Support", `"routing":{"scope":"global","target_selection":["inbound_model","inbound_model"]}`, "s", "m", "c") + `]}`,
 		"classifier router without phrases":       `{"model_routers":[{"id":"support","name":"Support"}]}`,
 		"classifier target without a tier":        `{"model_routers":[` + routerJSON("support", "Support", `"targets":[{"model":"m","weight":1}]`, "s", "m", "c") + `]}`,
 		"conditional target with a tier":          `{"model_routers":[{"id":"fast-lane","name":"Fast lane","mode":"conditional","targets":[{"tier":"SIMPLE","model":"m","weight":1}]}]}`,

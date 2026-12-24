@@ -3310,6 +3310,7 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 		enabled: z.boolean(),
 		chain: z.boolean(),
 		empty_target: z.enum(["original_model", "next_router"]),
+		target_selection: z.array(z.enum(["inbound_model"])),
 		scope: z.string(),
 		scope_id: z.string(),
 		priority: z.string(),

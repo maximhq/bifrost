@@ -185,6 +185,7 @@ function routingBody(sid, step) {
   if (step.scopeRef) out.scope_id = `{{scopeid_${sid}_${step.scopeRef}}}`;
   if (step.chain) out.chain = true;
   if (step.emptyTarget) out.empty_target = step.emptyTarget;
+  if (step.targetSelection) out.target_selection = step.targetSelection;
   // enabled: null leaves the field out, so the router gets the default its mode gives it.
   if (step.enabled === null) delete out.enabled;
   return out;
@@ -1832,6 +1833,47 @@ const SCENARIOS = [
       { type: "cleanup" },
     ]),
 
+  scenario("classifier-inbound-model", "Classifier router: inbound_model makes the requested model a ceiling",
+    "With target_selection inbound_model a classifier router never routes a request up past the model it asked for: classified at or above the lowest tier that lists the model, it stays on it, served from the highest such tier at or below the classified one; classified below every such tier, it goes down and picks by weight there. A model no tier lists is split by weight.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "s" },
+      { type: "provider", ref: "md" },
+      { type: "provider", ref: "cx" },
+      { type: "provider", ref: "cls" },
+      { type: "router", ref: "r", cel: h.gate(), priority: 10, classifier: { type: "llm" }, targetSelection: ["inbound_model"],
+        targets: [
+          h.tierTarget("SIMPLE", "s", h.m("ok", "small")),
+          h.tierTarget("MEDIUM", "md", h.m("ok", "mid"), { weight: 0.5 }),
+          h.tierTarget("MEDIUM", "cx", h.m("ok", "large"), { weight: 0.5 }),
+          h.tierTarget("COMPLEX", "cx", h.m("ok", "large")),
+        ] },
+      { type: "distribution", n: 20, model: h.route("a", h.m("ok", "large")), text: "TIER=MEDIUM", expectAll: ["cx"], expectModel: h.m("ok", "large"), label: "20 MEDIUM requests for a model in the MEDIUM pool: it is kept every time" },
+      { type: "trail", has: ["tier=MEDIUM", "inbound_model=applied"], label: "the trail names the tier and the preference" },
+      { type: "send", model: h.route("a", h.m("ok", "large")), text: "TIER=SIMPLE", expect: { provider: "s", model: h.m("ok", "small") }, label: "a SIMPLE request still goes to the SIMPLE model" },
+      { type: "trail", has: ["inbound_model=no matching target"], label: "the trail says the SIMPLE pool does not serve the requested model" },
+      { type: "distribution", n: 20, model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expectAll: ["md"], expectModel: h.m("ok", "mid"), label: "20 COMPLEX requests for a MEDIUM-only model: never routed up, it is kept every time" },
+      { type: "trail", has: ["tier=MEDIUM,", "inbound_model=applied (classified COMPLEX)"], label: "the trail names the tier it served from and the tier the classifier gave" },
+      { type: "distribution", n: 10, endpoint: "responses", model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expectAll: ["md"], expectModel: h.m("ok", "mid"), label: "Responses: 10 COMPLEX requests for a MEDIUM-only model are kept every time" },
+      { type: "trail", has: ["tier=MEDIUM,", "inbound_model=applied (classified COMPLEX)"], label: "Responses: the trail names the tier it served from and the tier the classifier gave" },
+      { type: "distribution", n: 10, stream: true, model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expectAll: ["md"], expectModel: h.m("ok", "mid"), label: "streamed: 10 COMPLEX requests for a MEDIUM-only model are kept every time" },
+      { type: "trail", has: ["tier=MEDIUM,", "inbound_model=applied (classified COMPLEX)"], label: "streamed: the trail names the tier it served from and the tier the classifier gave" },
+      { type: "send", endpoint: "responses", model: h.route("a", h.m("ok", "large")), text: "TIER=SIMPLE", expect: { provider: "s", model: h.m("ok", "small") }, label: "Responses: a SIMPLE request still goes to the SIMPLE model" },
+      { type: "trail", has: ["tier=SIMPLE", "inbound_model=no matching target"], label: "Responses: the trail says the SIMPLE pool does not serve the requested model" },
+      { type: "send", stream: true, model: h.route("a", h.m("ok", "large")), text: "TIER=SIMPLE", expect: { provider: "s", model: h.m("ok", "small") }, label: "streamed: a SIMPLE request still goes to the SIMPLE model" },
+      { type: "trail", has: ["tier=SIMPLE", "inbound_model=no matching target"], label: "streamed: the trail says the SIMPLE pool does not serve the requested model" },
+      { type: "send", model: h.route("a", h.m("ok", "small")), text: "TIER=MEDIUM", expect: { provider: "s", model: h.m("ok", "small") }, label: "a MEDIUM request for the SIMPLE model stays on it" },
+      { type: "trail", has: ["tier=SIMPLE,", "inbound_model=applied (classified MEDIUM)"], label: "the trail says it was held at SIMPLE" },
+      { type: "distribution", n: 40, model: h.route("a", h.m("ok", "a")), text: "TIER=MEDIUM", expectAll: ["md", "cx"], label: "40 MEDIUM requests for a model no tier lists: split by weight" },
+      { type: "trail", has: ["inbound_model=no matching target"], label: "the trail says no target serves the requested model" },
+      { type: "routing", ref: "r", set: { target_selection: ["cheapest"] }, expectStatus: 400, expectSubstr: "invalid target_selection value", label: "an unknown preference is refused" },
+      { type: "routing", ref: "r", set: { target_selection: ["inbound_model", "inbound_model"] }, expectStatus: 400, expectSubstr: "more than once", label: "a repeated preference is refused" },
+      { type: "routing", ref: "r", set: { target_selection: [] }, label: "clear the preferences" },
+      { type: "distribution", n: 40, model: h.route("a", h.m("ok", "large")), text: "TIER=MEDIUM", expectAll: ["md", "cx"], label: "40 MEDIUM requests for the pooled model: without the preference both targets serve" },
+      { type: "trail", hasNot: ["inbound_model"], label: "the trail names no preference" },
+      { type: "cleanup" },
+    ]),
+
   scenario("classifier-tier-fallbacks", "Classifier router: a tier's fallbacks and first-token cutoff",
     "When a tier's target fails, that target's fallbacks serve. A tier target's first-token cutoff ends a late stream and hands it to its fallback.",
     (h) => [
@@ -1896,6 +1938,28 @@ const SCENARIOS = [
       { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "cx" }, label: "the rewritten request is classified and routed" },
       { type: "trail", has: ["[chain, continuing]", "tier=COMPLEX"], hasNot: [`Model router '${h.routerName("later")}' [`], label: "the trail shows the chain and the tier, and the later router was never tried" },
       { type: "log", expect: { router: "tiers", tier: "COMPLEX" }, label: "the classifier router is recorded" },
+      { type: "cleanup" },
+    ]),
+
+  scenario("classifier-inbound-model-after-chain", "Classifier router: inbound_model after a chained conditional router",
+    "A chained conditional router rewrites the model; a classifier router with target_selection inbound_model keeps the model the request arrived with, not the rewritten one, when a tier at or below the classified one lists it.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "b" },
+      { type: "provider", ref: "md" },
+      { type: "provider", ref: "cx" },
+      { type: "provider", ref: "cls" },
+      { type: "router", ref: "rewrite", cel: h.and(`model == "${h.m("ok", "mid")}"`), priority: 10, chain: true, targets: [h.target("b", h.m("ok", "large"))] },
+      { type: "router", ref: "tiers", cel: h.and(`model == "${h.m("ok", "large")}"`), priority: 20, classifier: { type: "llm" }, targetSelection: ["inbound_model"],
+        targets: [
+          h.tierTarget("MEDIUM", "md", h.m("ok", "mid")),
+          h.tierTarget("COMPLEX", "cx", h.m("ok", "large")),
+        ] },
+      { type: "distribution", n: 10, model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expectAll: ["md"], expectModel: h.m("ok", "mid"), label: "10 COMPLEX requests rewritten to the COMPLEX model stay on the model they arrived with" },
+      { type: "trail", has: ["[chain, continuing]", "tier=MEDIUM,", "inbound_model=applied (classified COMPLEX)"], label: "the trail shows the chain, the tier it served from and the tier the classifier gave" },
+      { type: "routing", ref: "tiers", set: { target_selection: [] }, label: "clear the preferences" },
+      { type: "send", model: h.route("a", h.m("ok", "mid")), text: "TIER=COMPLEX", expect: { provider: "cx", model: h.m("ok", "large") }, label: "without the preference the rewritten request goes to the COMPLEX model" },
+      { type: "trail", has: ["[chain, continuing]", "tier=COMPLEX"], hasNot: ["inbound_model"], label: "the trail names no preference" },
       { type: "cleanup" },
     ]),
 

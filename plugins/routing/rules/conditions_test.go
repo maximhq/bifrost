@@ -783,7 +783,7 @@ func countTargetPicks(t *testing.T, targets []configstoreTables.TableModelRouter
 	t.Helper()
 	counts := map[string]int{}
 	for range n {
-		target, ok := SelectModelRouterTarget(targets, "")
+		target, _, ok := SelectModelRouterTarget(targets, "", TargetPreferences{})
 		if !ok {
 			t.Fatalf("no target selected from %d targets", len(targets))
 		}

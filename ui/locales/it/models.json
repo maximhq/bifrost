@@ -2614,6 +2614,8 @@
 				"enabledHelp": "Il router sarà attivo e applicato alle richieste corrispondenti",
 				"chainLabel": "Concatena router",
 				"chainHelp": "Dopo il match, rivaluta i router usando il provider/modello risolto come nuovo contesto. Utile per comporre router, es. normalizza prima un alias di modello, poi instrada in base al nome canonico.",
+				"keepInboundModelLabel": "Mantieni il modello richiesto",
+				"keepInboundModelHelp": "Il modello richiesto fa da tetto. Una richiesta classificata al di sotto scende comunque a un livello più economico, ma una classificata al di sopra resta sul modello richiesto. Se nessun target serve quel modello, il router sceglie in base al peso come di consueto.",
 				"priorityPlaceholder": "Dopo gli altri nel suo ambito",
 				"priorityHelp": "Numeri più bassi = priorità più alta (0 è la massima)",
 				"conditionHelp": "Costruisci condizioni per determinare quando applicare questo router. Lascia vuoto per applicarlo a tutte le richieste.",

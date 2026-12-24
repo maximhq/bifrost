@@ -175,6 +175,10 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		// configuration.
 		routingConfig.Sessions = bifrostConfig.SharedTables.Sessions
 		routingConfig.Warm = bifrostConfig.SharedTables.Warm
+		// A nil catalog stays a nil interface, so the plugin compares base names without one.
+		if bifrostConfig.ModelCatalog != nil {
+			routingConfig.ModelNames = bifrostConfig.ModelCatalog
+		}
 		// Model router conditions read the virtual key and its live budget/rate-limit usage, so the
 		// governance plugin must already be registered when this runs.
 		governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](bifrostConfig, governancePluginNameFromContext(ctx))

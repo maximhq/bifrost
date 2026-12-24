@@ -10,6 +10,7 @@ describe("model router sheet validation", () => {
 		enabled: true,
 		chain: false,
 		empty_target: "original_model" as const,
+		target_selection: [] as "inbound_model"[],
 		scope: "global",
 		scope_id: "",
 		priority: "3",

@@ -830,6 +830,33 @@ export interface ModelRouterRouting {
 	chain?: boolean;
 	/** A classifier router's choice for a request it has no target for; omitted keeps the request's model. */
 	empty_target?: ModelRouterEmptyTarget;
+	/** Preferences that narrow the targets before the weighted pick, in order; omitted picks by weight alone. */
+	target_selection?: ModelRouterTargetSelection[];
+}
+
+// Preferences a router can narrow its targets with before it picks one by weight.
+export const MODEL_ROUTER_TARGET_SELECTIONS = ["inbound_model"] as const;
+export type ModelRouterTargetSelection = (typeof MODEL_ROUTER_TARGET_SELECTIONS)[number];
+
+// keepsInboundModel reports whether a router's target preferences keep the model a request asked for.
+export function keepsInboundModel(selection: readonly ModelRouterTargetSelection[] | undefined): boolean {
+	return selection?.includes("inbound_model") ?? false;
+}
+
+// withInboundModel is selection with inbound_model turned on or off, every other preference kept in its place.
+export function withInboundModel(selection: readonly ModelRouterTargetSelection[] | undefined, on: boolean): ModelRouterTargetSelection[] {
+	const others = (selection ?? []).filter((preference) => preference !== "inbound_model");
+	return on ? ["inbound_model", ...others] : others;
+}
+
+// sameTargetSelection reports whether two preference lists are the same, in the same order; omitted reads as empty.
+export function sameTargetSelection(
+	a: readonly ModelRouterTargetSelection[] | undefined,
+	b: readonly ModelRouterTargetSelection[] | undefined,
+): boolean {
+	const left = a ?? [];
+	const right = b ?? [];
+	return left.length === right.length && left.every((preference, i) => preference === right[i]);
 }
 
 // What a classifier router does with a request it has no target for.

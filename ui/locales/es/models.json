@@ -2614,6 +2614,8 @@
 				"enabledHelp": "El router estará activo y se aplicará a las solicitudes que coincidan",
 				"chainLabel": "Encadenar router",
 				"chainHelp": "Después de que este router coincida, reevaluar los routers usando el proveedor/modelo resuelto como el nuevo contexto. Útil para componer routers, por ejemplo, normalizar primero un alias de modelo y luego enrutar según el nombre canónico.",
+				"keepInboundModelLabel": "Mantener el modelo solicitado",
+				"keepInboundModelHelp": "El modelo solicitado es un techo. Una solicitud clasificada por debajo sigue bajando a un nivel más barato, pero una clasificada por encima se queda en el modelo que pidió. Si ningún objetivo sirve ese modelo, el router elige por peso como de costumbre.",
 				"priorityPlaceholder": "Después de los demás de su ámbito",
 				"priorityHelp": "Números más bajos = mayor prioridad (0 es la más alta)",
 				"conditionHelp": "Construye condiciones para determinar cuándo debe aplicarse este router. Déjalo vacío para aplicar este router a todas las solicitudes.",

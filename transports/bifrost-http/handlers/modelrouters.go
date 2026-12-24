@@ -841,12 +841,15 @@ type modelRouterRoutingUpdate struct {
 	Priority      *int           `json:"priority"`
 	Chain         *bool          `json:"chain"`
 	EmptyTarget   *string        `json:"empty_target"`
+	// TargetSelection replaces the stored preferences when sent; an empty list clears them.
+	TargetSelection *[]string `json:"target_selection"`
 }
 
 // setModelRouterRouting changes which requests a router takes, and what the
 // walk does once it has: whether it is on, its scope, its condition, its
 // priority within the scope, whether it is chained, and what a classifier
-// router does with a request it has no target for (empty_target). Only the fields the body
+// router does with a request it has no target for (empty_target), and the
+// preferences it narrows its targets with (target_selection). Only the fields the body
 // sends change, so a switch that sends {"enabled": ...} never writes back a
 // scope, condition or priority it read earlier. The builder state describes
 // the condition, so a condition sent without one clears the stored state.
@@ -888,6 +891,9 @@ func (h *RoutingHandler) setModelRouterRouting(ctx *fasthttp.RequestCtx) {
 	}
 	if update.EmptyTarget != nil {
 		routing.EmptyTarget = *update.EmptyTarget
+	}
+	if update.TargetSelection != nil {
+		routing.TargetSelection = *update.TargetSelection
 	}
 	// The scope's entity is looked up only when this update names the scope.
 	if !h.prepareModelRouterRouting(ctx, &routing, update.Scope != nil || update.ScopeID != nil) {

@@ -54,6 +54,7 @@ type modelRouterRoute struct {
 	// with, so a walk reads all of a router's routing from one save.
 	chain      bool
 	nextRouter bool
+	selection  []string // target_selection; never written once stored, so a walk shares it
 }
 
 // MatchedRouter is a router whose condition held on a request, with the
@@ -65,6 +66,9 @@ type MatchedRouter struct {
 	// NextRouter is whether the router passes on a request it cannot place
 	// (ModelRouterRouting.EmptyTarget "next_router") instead of keeping it.
 	NextRouter bool
+	// TargetSelection is the router's target_selection: the preferences that
+	// narrow its targets before it picks one by weight. Read-only.
+	TargetSelection []string
 }
 
 // modelRouterTrailLimit is how many "no match" lines one walk writes to a
@@ -175,6 +179,7 @@ func (m *ModelRouterMatcher) Set(routerID, name string, routing configstore.Mode
 		mapKeys:    celMapKeysOf(routing.CelExpression),
 		chain:      routing.Chain,
 		nextRouter: routing.EmptyTarget == configstoreTables.ModelRouterEmptyTargetNextRouter,
+		selection:  slices.Clone(routing.TargetSelection),
 	})
 	sort.SliceStable(updated, func(i, j int) bool { return updated[i].priority < updated[j].priority })
 	m.storeGroupLocked(key, updated)
@@ -317,7 +322,7 @@ walk:
 					continue
 				}
 			}
-			if visit(MatchedRouter{ID: route.routerID, Chain: route.chain, NextRouter: route.nextRouter}) {
+			if visit(MatchedRouter{ID: route.routerID, Chain: route.chain, NextRouter: route.nextRouter, TargetSelection: route.selection}) {
 				break walk
 			}
 		}
@@ -329,47 +334,103 @@ walk:
 	return nil
 }
 
+// TargetPreferences narrow the targets a router may choose from before it
+// picks one by weight.
+type TargetPreferences struct {
+	// Selection is the router's target_selection, applied in order. A value
+	// this version does not know is skipped.
+	Selection []string
+	// KeepsInboundModel reports whether a target leaves the request on the
+	// model it arrived with; nil skips inbound_model.
+	KeepsInboundModel func(configstoreTables.TableModelRouterTarget) bool
+}
+
 // SelectModelRouterTarget picks a router's target for tier, splitting by
 // weight when the tier has several. ok is false when the router has no target
 // for the tier. A conditional router's targets carry no tier, so its pick is
 // the one for the empty tier.
-func SelectModelRouterTarget(targets []configstoreTables.TableModelRouterTarget, tier string) (configstoreTables.TableModelRouterTarget, bool) {
+//
+// Before the weighted pick, each of prefs.Selection keeps only the targets
+// that meet it, and is skipped when none does, so a preference never leaves
+// the router without a target. applied lists the preferences that narrowed
+// the targets, in order, and is nil when none did.
+func SelectModelRouterTarget(targets []configstoreTables.TableModelRouterTarget, tier string, prefs TargetPreferences) (target configstoreTables.TableModelRouterTarget, applied []string, ok bool) {
 	// Filter by tier and weight together. A negative weight can only come
 	// from malformed stored data. Zero weights participate in the uniform
 	// pick when the whole tier has weight zero.
 	valid := make([]configstoreTables.TableModelRouterTarget, 0, len(targets))
-	for _, t := range targets {
-		if t.Tier == tier && t.Weight >= 0 {
-			valid = append(valid, t)
+	for i := range targets {
+		if targets[i].Tier == tier && targets[i].Weight >= 0 {
+			valid = append(valid, targets[i])
 		}
 	}
+	for _, preference := range prefs.Selection {
+		var keep func(configstoreTables.TableModelRouterTarget) bool
+		switch preference {
+		case configstoreTables.ModelRouterTargetSelectionInboundModel:
+			keep = prefs.KeepsInboundModel
+		}
+		if keep == nil {
+			continue
+		}
+		if narrowed := keepTargets(valid, keep); len(narrowed) > 0 {
+			valid = narrowed
+			applied = append(applied, preference)
+		}
+	}
+	i := pickTargetByWeight(valid)
+	if i < 0 {
+		return configstoreTables.TableModelRouterTarget{}, applied, false
+	}
+	return valid[i], applied, true
+}
+
+// keepTargets moves the targets keep accepts to the front of targets, in
+// their order, and returns them. When it accepts none, targets is left as it
+// was.
+func keepTargets(targets []configstoreTables.TableModelRouterTarget, keep func(configstoreTables.TableModelRouterTarget) bool) []configstoreTables.TableModelRouterTarget {
+	n := 0
+	for i := range targets {
+		if keep(targets[i]) {
+			targets[n] = targets[i]
+			n++
+		}
+	}
+	return targets[:n]
+}
+
+// pickTargetByWeight returns the index of one of valid, each picked in
+// proportion to its weight, or uniformly when every weight is zero; -1 when
+// valid is empty. It returns an index so the target is copied once, by the
+// caller.
+func pickTargetByWeight(valid []configstoreTables.TableModelRouterTarget) int {
 	if len(valid) == 0 {
-		return configstoreTables.TableModelRouterTarget{}, false
+		return -1
 	}
 
 	total := 0.0
-	for _, t := range valid {
-		total += t.Weight
+	for i := range valid {
+		total += valid[i].Weight
 	}
 
 	// All weights are 0 — select uniformly at random among valid targets.
 	if total == 0 {
-		return valid[rand.IntN(len(valid))], true
+		return rand.IntN(len(valid))
 	}
 
 	if len(valid) == 1 {
-		return valid[0], true
+		return 0
 	}
 
 	r := rand.Float64() * total
 	cumulative := 0.0
-	for _, t := range valid {
-		cumulative += t.Weight
+	for i := range valid {
+		cumulative += valid[i].Weight
 		if r < cumulative {
-			return t, true
+			return i
 		}
 	}
-	return valid[len(valid)-1], true
+	return len(valid) - 1
 }
 
 // valueOrEmpty dereferences an optional scope ID.

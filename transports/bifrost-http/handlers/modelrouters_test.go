@@ -895,6 +895,38 @@ func TestModelRouterIDsAreDecodedFromThePath(t *testing.T) {
 	require.ErrorIs(t, err, configstore.ErrNotFound)
 }
 
+// TestModelRouterTargetSelectionEndpoints pins target_selection over the API:
+// a create can set it, a routing update replaces it only when it sends it, an
+// empty list clears it, and a value this version does not apply, or one listed
+// twice, is refused and changes nothing.
+func TestModelRouterTargetSelectionEndpoints(t *testing.T) {
+	h, _, store := modelRouterHandler(t)
+	body := modelRouterOK(t, h.createModelRouter, `{"id":"keeper","name":"Keeper","keywords":{"simple_keywords":["s"],"medium_keywords":["m"],"complex_keywords":["c"]},"routing":{"enabled":true,"scope":"global","target_selection":["Inbound_Model"]}}`, nil)
+	routingOf := func(body map[string]any) map[string]any {
+		routing, _ := body["routing"].(map[string]any)
+		return routing
+	}
+	assert.Equal(t, []any{"inbound_model"}, routingOf(body)["target_selection"], "a create stores the preferences, in lower case")
+	path := modelRouterPath("keeper")
+
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"priority":3}`, path)
+	assert.Equal(t, []any{"inbound_model"}, routingOf(body)["target_selection"], "an update that does not send target_selection keeps it")
+
+	for _, refused := range []string{`{"target_selection":["cheapest"]}`, `{"target_selection":["inbound_model","inbound_model"]}`} {
+		status, _ := call(t, h.setModelRouterRouting, refused, path)
+		assert.Equal(t, fasthttp.StatusBadRequest, status, refused)
+	}
+	stored, err := store.GetModelRouter(context.Background(), "keeper")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"inbound_model"}, stored.Routing.TargetSelection, "a refused update changed nothing")
+
+	body = modelRouterOK(t, h.setModelRouterRouting, `{"target_selection":[]}`, path)
+	assert.NotContains(t, routingOf(body), "target_selection", "an empty list clears the preferences")
+	stored, err = store.GetModelRouter(context.Background(), "keeper")
+	require.NoError(t, err)
+	assert.Nil(t, stored.Routing.TargetSelection)
+}
+
 // TestConditionalModelRouterEndpoints pins a conditional router over the API.
 // It is created with a mode and no classifier settings, and any sent are
 // dropped; its targets name no tier; its routing can chain; its mode is set
