@@ -1,10 +1,21 @@
 package bedrock
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -654,40 +665,403 @@ func TestBedrockRestrictedCallerStorageSurvivesRetriesAndDerivedContexts(t *test
 // so the SDK's S3 endpoint is pinned to a closed local port: nothing leaves the machine, and an
 // operation that got past the location check fails with "failed to upload to s3" instead.
 func TestBedrockRestrictedCallerInlineBatchInput(t *testing.T) {
-	t.Setenv("AWS_ENDPOINT_URL_S3", "http://localhost:1")
-	t.Setenv("AWS_ENDPOINT_URL", "http://localhost:1")
-	run := func(ctx *schemas.BifrostContext, key schemas.Key, bucket string) *schemas.BifrostError {
+	run := func(ctx *schemas.BifrostContext, key schemas.Key, bucket string, records ...schemas.BatchRequestItem) (*s3RecordingServer, *schemas.BifrostError) {
 		rec := newS3RecordingServer(t)
 		req := storageBatchRequest("", "s3://"+bucket+"/uploads/out/")
-		req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+		req.Requests = records
+		if len(records) == 0 {
+			req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+		}
 		_, bifrostErr := rec.provider.BatchCreate(ctx, key, req)
-		assert.Empty(t, rec.calls(), "the job was created although its input upload cannot succeed")
-		return bifrostErr
+		return rec, bifrostErr
 	}
-	pastTheCheck := func(t *testing.T, bifrostErr *schemas.BifrostError) {
+	// The recording server answers the generated input's PUT with 404, so a request that passed
+	// every check stops there: exactly one PUT, into the output's bucket, and no job.
+	reachesTheUpload := func(t *testing.T, rec *s3RecordingServer, bifrostErr *schemas.BifrostError) {
 		t.Helper()
 		require.NotNil(t, bifrostErr)
 		require.NotNil(t, bifrostErr.Error)
-		assert.Contains(t, bifrostErr.Error.Message, "failed to upload to s3", "the location check refused an allowed output: %+v", bifrostErr.Error)
+		assert.Contains(t, bifrostErr.Error.Message, "S3 upload failed", "the location check refused an allowed output: %+v", bifrostErr.Error)
+		sent := rec.sent()
+		require.Len(t, sent, 1, "want only the input upload, got %v", sent)
+		assert.True(t, strings.HasPrefix(sent[0], "PUT /"), "got %v", sent)
+	}
+	refusedBeforeAnyCall := func(t *testing.T, rec *s3RecordingServer, bifrostErr *schemas.BifrostError, bucket string) {
+		t.Helper()
+		requireStorageRefusal(t, bifrostErr, bucket)
+		assert.Empty(t, rec.sent(), "a refused batch uploaded its input or created a job")
+	}
+	// mediaRecord is a Nova record whose image AWS reads from bucket with the batch role.
+	mediaRecord := func(id, bucket string) schemas.BatchRequestItem {
+		return schemas.BatchRequestItem{CustomID: id, Body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"image": map[string]any{"format": "png", "source": map[string]any{"s3Location": map[string]any{"uri": "s3://" + bucket + "/uploads/img.png"}}}},
+		}}}}}
+	}
+	listed := func(t *testing.T) schemas.Key {
+		return s3KeyWithBatchConfig(t, "listed", "AKIALISTED", `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}]}`)
 	}
 
 	t.Run("restricted caller, key lists no bucket, no opt-out: 403 before the upload", func(t *testing.T) {
-		requireStorageRefusal(t, run(restrictedStorageCtx(), s3KeyWithBatchConfig(t, "open", "AKIAOPEN", ""), "caller-bucket"), "caller-bucket")
+		rec, bifrostErr := run(restrictedStorageCtx(), s3KeyWithBatchConfig(t, "open", "AKIAOPEN", ""), "caller-bucket")
+		refusedBeforeAnyCall(t, rec, bifrostErr, "caller-bucket")
 	})
 	t.Run("restricted caller, allow_any_bucket: reaches the upload", func(t *testing.T) {
-		pastTheCheck(t, run(restrictedStorageCtx(), s3KeyWithBatchConfig(t, "opt-out", "AKIAOPTOUT", `{"allow_any_bucket":true}`), "caller-bucket"))
+		rec, bifrostErr := run(restrictedStorageCtx(), s3KeyWithBatchConfig(t, "opt-out", "AKIAOPTOUT", `{"allow_any_bucket":true}`), "caller-bucket", mediaRecord("r1", "anywhere"))
+		reachesTheUpload(t, rec, bifrostErr)
 	})
 	t.Run("restricted caller, listed bucket and prefix", func(t *testing.T) {
-		listed := s3KeyWithBatchConfig(t, "listed", "AKIALISTED", `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}]}`)
-		bifrostErr := run(restrictedStorageCtx(), listed, "caller-bucket")
-		require.NotNil(t, bifrostErr)
-		require.NotNil(t, bifrostErr.StatusCode)
-		assert.Equal(t, http.StatusForbidden, *bifrostErr.StatusCode)
-		pastTheCheck(t, run(restrictedStorageCtx(), listed, "team-files"))
+		rec, bifrostErr := run(restrictedStorageCtx(), listed(t), "caller-bucket")
+		refusedBeforeAnyCall(t, rec, bifrostErr, "caller-bucket")
+		rec, bifrostErr = run(restrictedStorageCtx(), listed(t), "team-files")
+		reachesTheUpload(t, rec, bifrostErr)
+	})
+	// The records' own model inputs are read by the batch job with the job's role, so a location
+	// in any record follows the same rule. A disallowed record after an allowed one refuses the
+	// whole batch before anything is uploaded or submitted.
+	t.Run("restricted caller, a record names an unlisted bucket: 403, nothing uploaded", func(t *testing.T) {
+		rec, bifrostErr := run(restrictedStorageCtx(), listed(t), "team-files", mediaRecord("ok", "team-files"), mediaRecord("bad", "secret-bucket"))
+		refusedBeforeAnyCall(t, rec, bifrostErr, "secret-bucket")
+	})
+	t.Run("restricted caller, every record inside the list: reaches the upload", func(t *testing.T) {
+		rec, bifrostErr := run(restrictedStorageCtx(), listed(t), "team-files", mediaRecord("a", "team-files"), mediaRecord("b", "team-files"))
+		reachesTheUpload(t, rec, bifrostErr)
 	})
 	t.Run("unrestricted caller, key lists no bucket: reaches the upload", func(t *testing.T) {
-		pastTheCheck(t, run(testBedrockCtx(), s3KeyWithBatchConfig(t, "open", "AKIAOPEN", ""), "caller-bucket"))
+		rec, bifrostErr := run(testBedrockCtx(), s3KeyWithBatchConfig(t, "open", "AKIAOPEN", ""), "caller-bucket", mediaRecord("r1", "anywhere"))
+		reachesTheUpload(t, rec, bifrostErr)
 	})
+}
+
+// The generated input of an inline batch is uploaded with the selected key's own credentials,
+// as every other S3 call is: a key that assumes a role signs the upload with the role's session,
+// not the process's default credentials, and the upload goes to the key's S3 endpoint.
+func TestBedrockInlineBatchUploadSignsWithTheKeysRole(t *testing.T) {
+	fakeContainerCredentials(t)
+	stsCalls, _ := fakeSTS(t)
+	t.Setenv("AWS_ENDPOINT_URL_S3", "http://localhost:1")
+	rec := newS3RecordingServer(t)
+	key := schemas.Key{ID: "role", BedrockKeyConfig: &schemas.BedrockKeyConfig{
+		Region:  schemas.NewSecretVar(testRegion("inline-batch-role")),
+		RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/bedrock"),
+	}}
+	req := storageBatchRequest("", "s3://team-files/out/")
+	req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+	_, bifrostErr := rec.provider.BatchCreate(testBedrockCtx(), key, req)
+	require.NotNil(t, bifrostErr, "the recording server refuses the upload")
+	assert.Equal(t, []string{"ASIAASSUMED"}, rec.calls(), "the input must be uploaded once, signed with the key's assumed role")
+	assert.NotZero(t, stsCalls.Load())
+}
+
+// The inline batch input goes to the bucket of the caller's output_s3_uri. A bucket that is not
+// an S3 bucket name (URL delimiters, userinfo, a port, an IP, empty or doubled dots) could move
+// the signed PUT and the records to another host, so it is refused before any credential is
+// resolved or any request is sent: for every caller, opt-out keys and role keys included.
+func TestBedrockInlineBatchUploadRefusesBucketsThatAreNotS3Names(t *testing.T) {
+	fakeContainerCredentials(t)
+	stsCalls, _ := fakeSTS(t)
+	t.Setenv("AWS_ENDPOINT_URL_S3", "http://localhost:1")
+	keys := map[string]schemas.Key{
+		"static":  s3KeyWithBatchConfig(t, "static", "AKIASTATIC", ""),
+		"opt-out": s3KeyWithBatchConfig(t, "opt-out", "AKIAOPTOUT", `{"allow_any_bucket":true}`),
+		"role": {ID: "role", BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region:       schemas.NewSecretVar(testRegion("inline-batch-bucket")),
+			RoleARN:      schemas.NewSecretVar("arn:aws:iam::123456789012:role/bedrock"),
+			BatchRoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/batch"),
+		}},
+	}
+	for _, bucket := range []string{"user@evil.example", "evil.example:8443", "evil.example#", "evil.example?a=1",
+		"evil.example\\x", "", "ab", "Upper-Case", "1.2.3.4", "team..files", "-team", "team-", "team files"} {
+		for name, key := range keys {
+			for _, ctx := range []*schemas.BifrostContext{testBedrockCtx(), restrictedStorageCtx()} {
+				rec := newS3RecordingServer(t)
+				req := storageBatchRequest("", "s3://"+bucket+"/out/")
+				req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+				_, bifrostErr := rec.provider.BatchCreate(ctx, key, req)
+				require.NotNil(t, bifrostErr, "%s %q", name, bucket)
+				assert.Empty(t, rec.sent(), "%s %q: nothing may be sent", name, bucket)
+			}
+		}
+	}
+	assert.Zero(t, stsCalls.Load(), "no credential may be resolved for a bucket that is not an S3 name")
+}
+
+// scriptedTransport records the method and URL of each request and answers from answer (called
+// with the request and how many requests with the same method came before it), with no network.
+type scriptedTransport struct {
+	mu     sync.Mutex
+	seen   []string
+	counts map[string]int
+	answer func(r *http.Request, n int) (int, string)
+}
+
+// RoundTrip records r and returns the scripted answer.
+func (s *scriptedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	if s.counts == nil {
+		s.counts = map[string]int{}
+	}
+	n := s.counts[r.Method]
+	s.counts[r.Method]++
+	s.seen = append(s.seen, r.Method+" "+r.URL.String())
+	s.mu.Unlock()
+	status, body := s.answer(r, n)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: r}, nil
+}
+
+// requests returns the recorded "METHOD URL" lines.
+func (s *scriptedTransport) requests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.seen)
+}
+
+// scriptedProvider returns a Bedrock provider whose every request goes to transport.
+func scriptedProvider(t *testing.T, transport *scriptedTransport) *BedrockProvider {
+	t.Helper()
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 5}}
+	config.CheckAndSetDefaults()
+	provider, err := NewBedrockProvider(config, noopLogger{})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: transport}
+	return provider
+}
+
+// The inline batch input used to go through the AWS SDK, which resolves the S3 endpoint from
+// the environment. The key's own S3 endpoint still wins; without one, AWS_ENDPOINT_URL_S3 and
+// then AWS_ENDPOINT_URL are used (an IP host or a dotted bucket path-style, as the SDK does), and
+// AWS_IGNORE_CONFIGURED_ENDPOINT_URLS turns both off.
+func TestBedrockInlineBatchUploadFollowsTheEnvironmentEndpoint(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env      map[string]string
+		endpoint string
+		want     string
+	}{
+		"AWS_ENDPOINT_URL_S3 with an IP host": {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9", "AWS_ENDPOINT_URL": "https://other.example"}, want: "http://127.0.0.1:9/team-files/"},
+		"AWS_ENDPOINT_URL with a host name":   {env: map[string]string{"AWS_ENDPOINT_URL": "https://s3.internal.example/"}, want: "https://team-files.s3.internal.example/"},
+		"the key's S3 endpoint wins":          {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9"}, endpoint: "s3.vpce.example", want: "https://team-files.s3.vpce.example/"},
+		"configured endpoints ignored":        {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"}, want: "https://team-files.s3.us-east-1.amazonaws.com/"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, v := range []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"} {
+				t.Setenv(v, tc.env[v])
+			}
+			transport := &scriptedTransport{answer: func(*http.Request, int) (int, string) {
+				return http.StatusForbidden, "<Error><Code>AccessDenied</Code></Error>"
+			}}
+			key := s3KeyWithBatchConfig(t, "k", "AKIASTATIC", "")
+			if tc.endpoint != "" {
+				key.BedrockKeyConfig.Endpoints = &schemas.BedrockEndpoints{S3: schemas.NewSecretVar(tc.endpoint)}
+			}
+			req := storageBatchRequest("", "s3://team-files/out/")
+			req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+			_, bifrostErr := scriptedProvider(t, transport).BatchCreate(testBedrockCtx(), key, req)
+			require.NotNil(t, bifrostErr)
+			sent := transport.requests()
+			require.Len(t, sent, 1, "a 403 is not retried")
+			assert.True(t, strings.HasPrefix(sent[0], "PUT "+tc.want), "upload went to %s, want %s...", sent[0], tc.want)
+		})
+	}
+}
+
+// The AWS SDK retried a temporary S3 failure; the inline batch input keeps that: a 503 then a 200
+// uploads the same object twice and creates exactly one job. A failure that is not temporary is
+// not retried, and three temporary failures stop before any job is created.
+func TestBedrockInlineBatchUploadRetriesATemporaryFailure(t *testing.T) {
+	delay := s3UploadRetryDelay
+	s3UploadRetryDelay = time.Millisecond
+	t.Cleanup(func() { s3UploadRetryDelay = delay })
+	t.Setenv("AWS_ENDPOINT_URL_S3", "")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	run := func(putStatuses ...int) ([]string, *schemas.BifrostError) {
+		transport := &scriptedTransport{answer: func(r *http.Request, n int) (int, string) {
+			if r.Method == http.MethodPut {
+				return putStatuses[min(n, len(putStatuses)-1)], ""
+			}
+			return http.StatusOK, `{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/abc"}`
+		}}
+		req := storageBatchRequest("", "s3://team-files/out/")
+		req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+		_, bifrostErr := scriptedProvider(t, transport).BatchCreate(testBedrockCtx(), s3KeyWithBatchConfig(t, "k", "AKIASTATIC", ""), req)
+		return transport.requests(), bifrostErr
+	}
+	count := func(sent []string, prefix string) int {
+		n := 0
+		for _, line := range sent {
+			if strings.HasPrefix(line, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+	sent, bifrostErr := run(http.StatusServiceUnavailable, http.StatusOK)
+	require.Nil(t, bifrostErr, "%+v", bifrostErr)
+	assert.Equal(t, 2, count(sent, "PUT "), "%v", sent)
+	assert.Equal(t, 1, count(sent, "POST "), "exactly one job: %v", sent)
+
+	sent, bifrostErr = run(http.StatusForbidden)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{1, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+
+	sent, bifrostErr = run(http.StatusInternalServerError)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{s3UploadAttempts, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+}
+
+// newS3TLSServer serves a certificate for the public S3 host and its one-label wildcard, as AWS
+// does, and returns a client that dials it for every host while still checking the certificate
+// against the host in the URL. It records the host and path of each request and answers 200.
+func newS3TLSServer(t *testing.T, s3Host string) (*http.Client, func() []string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test ca"}, IsCA: true,
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	ca, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(2), DNSNames: []string{s3Host, "*." + s3Host},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, ca, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var seen []string
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.Host+r.URL.Path)
+		mu.Unlock()
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("{}"))
+		}
+	}))
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}}}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
+		},
+	}}
+	return client, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+// A bucket name with a dot cannot be a virtual-hosted label over HTTPS: the S3 certificate covers
+// one label under the S3 host, so "my.bucket.s3..." fails verification. Such buckets are addressed
+// path-style, as the AWS SDK does; other buckets stay virtual-hosted. Verification stays on.
+func TestBedrockS3AddressingKeepsTLSValidForDottedBuckets(t *testing.T) {
+	for _, tc := range []struct{ bucket, host, path string }{
+		{"team.files", "s3.us-east-1.amazonaws.com", "/team.files/"},
+		{"team-files", "team-files.s3.us-east-1.amazonaws.com", "/"},
+	} {
+		client, seen := newS3TLSServer(t, "s3.us-east-1.amazonaws.com")
+		provider := &BedrockProvider{client: client, logger: noopLogger{}}
+		key := s3KeyWithBatchConfig(t, "k", "AKIASTATIC", "")
+		_, bifrostErr := provider.FileUpload(testBedrockCtx(), key, &schemas.BifrostFileUploadRequest{
+			Provider: schemas.Bedrock, Filename: "a.jsonl", File: []byte("{}"),
+			StorageConfig: &schemas.FileStorageConfig{S3: &schemas.S3StorageConfig{Bucket: tc.bucket, Prefix: "uploads/"}},
+		})
+		require.Nil(t, bifrostErr, "%s: %+v", tc.bucket, bifrostErr)
+		_, bifrostErr = provider.FileContent(testBedrockCtx(), []schemas.Key{key}, &schemas.BifrostFileContentRequest{
+			Provider: schemas.Bedrock, FileID: "s3://" + tc.bucket + "/uploads/a.jsonl"})
+		require.Nil(t, bifrostErr, "%s: %+v", tc.bucket, bifrostErr)
+		got := seen()
+		require.Len(t, got, 2, "%s", tc.bucket)
+		assert.Equal(t, "PUT "+tc.host+tc.path+"uploads/a.jsonl", got[0])
+		assert.Equal(t, "GET "+tc.host+tc.path+"uploads/a.jsonl", got[1])
+	}
+}
+
+// BenchmarkS3URL measures the URL every S3 file and batch call builds for its request.
+func BenchmarkS3URL(b *testing.B) {
+	key := s3TestKey("us-east-1")
+	for _, bucket := range []string{"team-files", "team.files"} {
+		b.Run(bucket, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = s3URL(key, "us-east-1", bucket, "uploads/a.jsonl")
+			}
+		})
+	}
+}
+
+// The batch input is stored as JSON Lines, and a plain file upload as an opaque object.
+func TestBedrockS3UploadsKeepTheirContentType(t *testing.T) {
+	var types []string
+	var mu sync.Mutex
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			mu.Lock()
+			types = append(types, r.Header.Get("Content-Type"))
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(ts.Close)
+	provider := newTestProviderWithServer(t, ts)
+	key := s3KeyWithBatchConfig(t, "k", "AKIASTATIC", "")
+	_, _ = provider.FileUpload(testBedrockCtx(), key, &schemas.BifrostFileUploadRequest{Provider: schemas.Bedrock, Filename: "a.bin", File: []byte("x"),
+		StorageConfig: &schemas.FileStorageConfig{S3: &schemas.S3StorageConfig{Bucket: "team-files"}}})
+	req := storageBatchRequest("", "s3://team-files/out/")
+	req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+	_, _ = provider.BatchCreate(testBedrockCtx(), key, req)
+	assert.Equal(t, []string{"application/octet-stream", "application/jsonl"}, types)
+}
+
+// The role a batch job runs as reads and writes S3 with its own permissions, so a restricted
+// caller may not pick it: a role_arn in extra_params must equal the key's batch_role_arn, and a
+// key without one refuses any caller role with a 403 naming batch_role_arn. A caller who sends
+// none gets the key's role as before. Unrestricted callers keep choosing the role as before.
+func TestBedrockBatchRoleIsTheKeysForRestrictedCallers(t *testing.T) {
+	const keyRole, callerRole = "arn:aws:iam::123456789012:role/key-batch", "arn:aws:iam::123456789012:role/caller"
+	listed := `{"buckets":[{"bucket_name":"team-files"}]}`
+	withBatchRole := s3KeyWithBatchConfig(t, "with", "AKIAWITH", listed)
+	withBatchRole.BedrockKeyConfig.BatchRoleARN = schemas.NewSecretVar(keyRole)
+	withoutBatchRole := s3KeyWithBatchConfig(t, "without", "AKIAWITHOUT", listed)
+	withoutBatchRole.BedrockKeyConfig.BatchRoleARN = nil
+	run := func(ctx *schemas.BifrostContext, key schemas.Key, role string) (*s3RecordingServer, *schemas.BifrostError) {
+		rec := newS3RecordingServer(t)
+		req := storageBatchRequest("s3://team-files/in/a.jsonl", "s3://team-files/out/")
+		delete(req.ExtraParams, "role_arn")
+		if role != "" {
+			req.ExtraParams["role_arn"] = role
+		}
+		_, bifrostErr := rec.provider.BatchCreate(ctx, key, req)
+		return rec, bifrostErr
+	}
+	for name, tc := range map[string]struct {
+		key  schemas.Key
+		role string
+	}{
+		"other role on a key with batch_role_arn":  {withBatchRole, callerRole},
+		"any role on a key without batch_role_arn": {withoutBatchRole, callerRole},
+	} {
+		rec, bifrostErr := run(restrictedStorageCtx(), tc.key, tc.role)
+		require.NotNil(t, bifrostErr, name)
+		require.NotNil(t, bifrostErr.StatusCode, name)
+		assert.Equal(t, http.StatusForbidden, *bifrostErr.StatusCode, name)
+		assert.Contains(t, bifrostErr.Error.Message, "batch_role_arn", name)
+		assert.Empty(t, rec.sent(), name)
+	}
+	for name, tc := range map[string]struct {
+		ctx  *schemas.BifrostContext
+		key  schemas.Key
+		role string
+	}{
+		"restricted, the key's own batch role": {restrictedStorageCtx(), withBatchRole, keyRole},
+		"restricted, no caller role":           {restrictedStorageCtx(), withBatchRole, ""},
+		"unrestricted, a caller role":          {testBedrockCtx(), withoutBatchRole, callerRole},
+	} {
+		rec, _ := run(tc.ctx, tc.key, tc.role)
+		assert.NotEmpty(t, rec.sent(), "%s: the job reaches AWS", name)
+	}
 }
 
 // converseRecordingServer answers Converse with a one-word reply and counts the requests it got.

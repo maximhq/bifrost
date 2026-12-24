@@ -511,7 +511,7 @@ This applies whenever the host resolves to a private address, not only when you 
 }
 ```
 
-Bifrost does not read the AWS SDK's `AWS_ENDPOINT_URL*` environment variables. Reference them explicitly with the `env.` prefix as above.
+Bifrost does not read the AWS SDK's `AWS_ENDPOINT_URL*` environment variables, except for the inline batch input upload (see [Batch API](#8-batch-api)). Reference them explicitly with the `env.` prefix as above.
 
 ---
 
@@ -1791,7 +1791,10 @@ Bedrock reads and writes S3 with the key's own AWS credentials, so a request mad
 - A key that lists no buckets refuses every S3 location a virtual-key request names, with a 403 that names the bucket. Bifrost logs one warning per provider at startup naming such keys.
 - To keep accepting any bucket on a key that lists none, set `batch_s3_config.allow_any_bucket`. It has no effect on a key that lists buckets.
 - Upgrading: after the upgrade, a virtual-key request that names a bucket on a key with no list gets a 403 until the key lists the bucket or sets `allow_any_bucket`. Both are set through `config.json` or the API.
-- A batch job's input and output must both pass on the key that signs the job. Batch results and job counts are read from the output of the job the caller names, so that output must pass on the key that reads it.
+- A batch job's input and output must both pass on the key that signs the job, and so must every location the inline records name. One record that names a location the key does not allow refuses the whole job before anything is uploaded. Batch results and job counts are read from the output of the job the caller names, so that output must pass on the key that reads it.
+- Records inside an input file (`input_file_id`) are not read by Bifrost: AWS reads their media from the input's location.
+- The role a batch job runs as comes from the key: a virtual-key request may set `role_arn` in `extra_params` only to the key's `batch_role_arn`, and a key without one refuses a caller role with a 403 naming `batch_role_arn`. Requests without a virtual key keep the old order (the key's `batch_role_arn`, then `role_arn` from `extra_params`, then the key's `role_arn`).
+- The inline batch input is uploaded with the key's own credentials (static keys, its assumed `role_arn`, or the default chain), the same identity that creates the batch job, so that identity needs `s3:PutObject` on the output bucket. Upgrading: earlier versions uploaded it with the key's static keys or the default chain and never assumed `role_arn`, so a key with a `role_arn` needs that role to allow the upload. The upload goes to the key's S3 endpoint when one is set, then `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, then the public S3 host, and a temporary S3 failure is retried up to 3 times. An S3 endpoint set only in an AWS shared config profile is not read: set it on the key or through `AWS_ENDPOINT_URL_S3`. A bucket name with a dot is addressed path-style so TLS verification holds.
 - A raw request body that names an S3 location but cannot be read (not JSON, or nested deeper than 128 levels) is refused with a 403, unless the key lists no buckets and sets `allow_any_bucket`.
 - Tool schemas and arguments, tool-result JSON, inline rerank documents and maps keyed by names the caller picks (`requestMetadata`, `promptVariables`, agent session attributes) are data, so an entry in them named like `s3Uri` is not checked.
 - Who is limited: on a key that lists buckets, file and batch operations are limited for every caller. S3 locations inside a request body (Converse, Nova embeddings, rerank, the InvokeAgent passthrough) are checked only for virtual-key requests; a request without a virtual key (direct keys, no governance) keeps the old behavior for them.
