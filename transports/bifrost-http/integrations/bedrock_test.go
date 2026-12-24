@@ -37,6 +37,7 @@ type mockHandlerStore struct {
 	customProviders            map[schemas.ModelProvider]mockCustomProvider
 	// chatGPTPassthroughExcludedFromLimits is what IsChatGPTPassthroughExcludedFromLimits reports.
 	chatGPTPassthroughExcludedFromLimits bool
+	asyncJobExecutor                     *logstore.AsyncJobExecutor // what GetAsyncJobExecutor returns
 }
 
 // mockCustomProvider is what GetCustomProviderPassthrough reports for one custom provider.
@@ -54,7 +55,7 @@ func (m *mockHandlerStore) GetStreamChunkInterceptor() lib.StreamChunkIntercepto
 }
 
 func (m *mockHandlerStore) GetAsyncJobExecutor() *logstore.AsyncJobExecutor {
-	return nil
+	return m.asyncJobExecutor
 }
 
 func (m *mockHandlerStore) GetAsyncJobResultTTL() int {

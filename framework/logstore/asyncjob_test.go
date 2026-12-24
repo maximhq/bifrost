@@ -3,6 +3,7 @@ package logstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -622,6 +623,188 @@ func BenchmarkAsyncCompletionUsage(b *testing.B) {
 				if _, err := schemas.MarshalSorted(job.ToResponse()); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// newKeyStateExecutor returns an executor whose key lookup answers for one active
+// key, sk-bf-owner (vk-owner), and the store it reads, so a test can change the
+// key's state between a submit and a read.
+func newKeyStateExecutor(t *testing.T) (*AsyncJobExecutor, *testGovernanceStore) {
+	t.Helper()
+	executor := newTestAsyncExecutor(t)
+	govStore := &testGovernanceStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{
+		"sk-bf-owner": {ID: "vk-owner", Value: *schemas.NewSecretVar("sk-bf-owner"), IsActive: new(true)},
+	}}
+	executor.governanceStore = govStore
+	return executor, govStore
+}
+
+// submitAsOwner submits a job with the owner key on the context and waits for
+// its operation to run.
+func submitAsOwner(t *testing.T, executor *AsyncJobExecutor) *AsyncJob {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-owner")
+	var done atomic.Bool
+	job, err := executor.SubmitJob(ctx, 3600, func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+		done.Store(true)
+		return map[string]string{"status": "ok"}, nil
+	}, schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	waitForJobCompletion(t, &done)
+	return job
+}
+
+// A stored job result is read with the key that submitted it. Job reads run no
+// governance hook, so the executor's key lookup is the one place that can tell
+// the key is no longer usable: an inactive or expired key is refused the result,
+// and cannot submit a new job either.
+func TestAsyncJobExecutor_InactiveOrExpiredVirtualKeyIsRefused(t *testing.T) {
+	expired := time.Now().Add(-time.Minute)
+	for name, change := range map[string]func(vk *configstoreTables.TableVirtualKey){
+		"inactive": func(vk *configstoreTables.TableVirtualKey) { vk.IsActive = new(false) },
+		"expired":  func(vk *configstoreTables.TableVirtualKey) { vk.ExpiresAt = &expired },
+	} {
+		t.Run(name+" key cannot read its stored result", func(t *testing.T) {
+			executor, govStore := newKeyStateExecutor(t)
+			job := submitAsOwner(t, executor)
+			change(govStore.virtualKeys["sk-bf-owner"])
+
+			got, err := executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
+			require.ErrorIs(t, err, ErrAsyncJobVirtualKeyNotUsable, "the %s key must not be served the stored result", name)
+			assert.Nil(t, got)
+		})
+		t.Run(name+" key cannot submit", func(t *testing.T) {
+			executor, govStore := newKeyStateExecutor(t)
+			change(govStore.virtualKeys["sk-bf-owner"])
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-owner")
+			var ran atomic.Bool
+			job, err := executor.SubmitJob(ctx, 3600, func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+				ran.Store(true)
+				return nil, nil
+			}, schemas.ChatCompletionRequest)
+			require.ErrorIs(t, err, ErrAsyncJobVirtualKeyNotUsable, "the %s key must not create a job", name)
+			assert.Nil(t, job)
+			time.Sleep(50 * time.Millisecond)
+			assert.False(t, ran.Load(), "a refused submit runs nothing")
+		})
+	}
+}
+
+// An active key keeps reading its own result, including a key whose expiry is
+// still ahead; a different key is still refused, as before.
+func TestAsyncJobExecutor_ActiveVirtualKeyKeepsReadingItsResult(t *testing.T) {
+	executor, govStore := newKeyStateExecutor(t)
+	job := submitAsOwner(t, executor)
+
+	got, err := executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, job.ID, got.ID)
+
+	future := time.Now().Add(time.Hour)
+	govStore.virtualKeys["sk-bf-owner"].ExpiresAt = &future
+	got, err = executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-owner"), schemas.ChatCompletionRequest)
+	require.NoError(t, err, "a key whose expiry is ahead still reads its result")
+	require.NotNil(t, got)
+
+	govStore.virtualKeys["sk-bf-other"] = &configstoreTables.TableVirtualKey{ID: "vk-other", Value: *schemas.NewSecretVar("sk-bf-other"), IsActive: new(true)}
+	_, err = executor.RetrieveJob(context.Background(), job.ID, new("sk-bf-other"), schemas.ChatCompletionRequest)
+	require.Error(t, err, "another key is refused")
+	assert.Contains(t, err.Error(), "virtual key mismatch")
+}
+
+// A submit is admitted before anything is written. When the admission check
+// refuses, no job row exists and no webhook endpoint is resolved, so a refused
+// caller learns nothing about which endpoint names are configured.
+func TestSubmitJob_AdmissionRunsBeforeAnyWork(t *testing.T) {
+	dispatcher := &recordingWebhookDispatcher{}
+	executor := newWebhookTestExecutor(t, dispatcher)
+	refusal := errors.New("virtual key is required")
+	executor.SetAdmission(func(*schemas.BifrostContext) error { return refusal })
+
+	// The store is read directly: the returned error and nil job would look the same if the row
+	// had been written before the check.
+	store, ok := executor.logstore.(*RDBLogStore)
+	require.True(t, ok, "the test executor writes to a real SQLite store")
+	jobRows := func() int64 {
+		var n int64
+		require.NoError(t, store.db.Model(&AsyncJob{}).Count(&n).Error)
+		return n
+	}
+
+	var ran atomic.Bool
+	operation := func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+		ran.Store(true)
+		return map[string]string{"status": "ok"}, nil
+	}
+	for name, reference := range map[string]string{"no webhook": "", "unknown webhook": "no-such-endpoint"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if reference != "" {
+				ctx.SetValue(schemas.BifrostContextKeyAsyncWebhookEndpoint, reference)
+			}
+			job, err := executor.SubmitJob(ctx, 3600, operation, schemas.ChatCompletionRequest)
+			require.Error(t, err)
+			assert.Nil(t, job)
+			assert.ErrorIs(t, err, ErrAsyncJobNotAdmitted)
+			assert.ErrorIs(t, err, refusal)
+			assert.NotErrorIs(t, err, ErrInvalidWebhookReference)
+			assert.Zero(t, jobRows(), "a refused submit must leave no job row")
+		})
+	}
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, ran.Load(), "a refused submit must not run the operation")
+	assert.Zero(t, jobRows(), "a refused submit must leave no job row")
+
+	executor.SetAdmission(func(*schemas.BifrostContext) error { return nil })
+	job, err := executor.SubmitJob(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), 3600, operation, schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	assert.EqualValues(t, 1, jobRows(), "an admitted submit writes its job row")
+}
+
+// TestResolveAsyncJobResultTTL pins how a requested result TTL is resolved: absent, malformed or
+// negative values fall back to the default, values above 30 days are clamped to it, and a configured
+// default longer than 30 days raises the ceiling to itself.
+func TestResolveAsyncJobResultTTL(t *testing.T) {
+	const day = 24 * 60 * 60
+	tests := []struct {
+		name       string
+		requested  string
+		defaultTTL int
+		want       int
+	}{
+		{name: "absent uses the default", requested: "", defaultTTL: 3600, want: 3600},
+		{name: "malformed uses the default", requested: "soon", defaultTTL: 3600, want: 3600},
+		{name: "negative uses the default", requested: "-5", defaultTTL: 3600, want: 3600},
+		{name: "in range is kept", requested: "7200", defaultTTL: 3600, want: 7200},
+		{name: "at the ceiling is kept", requested: "2592000", defaultTTL: 3600, want: MaxAsyncJobResultTTL},
+		{name: "above the ceiling is clamped", requested: "3153600000", defaultTTL: 3600, want: MaxAsyncJobResultTTL},
+		{name: "overflow is clamped via the default path", requested: "99999999999999999999", defaultTTL: 3600, want: 3600},
+		{name: "a larger configured default raises the ceiling", requested: "3153600000", defaultTTL: 90 * day, want: 90 * day},
+		{name: "a larger configured default is itself honored", requested: "", defaultTTL: 90 * day, want: 90 * day},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ResolveAsyncJobResultTTL(tt.requested, tt.defaultTTL))
+		})
+	}
+}
+
+// BenchmarkResolveAsyncJobResultTTL measures resolving the result TTL header on an async submit for an
+// absent, an in-range and an over-long value; it runs once per submit and must not allocate.
+func BenchmarkResolveAsyncJobResultTTL(b *testing.B) {
+	for name, requested := range map[string]string{"absent": "", "in range": "7200", "above the ceiling": "3153600000"} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = ResolveAsyncJobResultTTL(requested, 3600)
 			}
 		})
 	}
