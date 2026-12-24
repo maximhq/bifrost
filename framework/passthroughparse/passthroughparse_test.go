@@ -1045,6 +1045,27 @@ func TestParseGeminiCloudCode(t *testing.T) {
 	require.Equal(t, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"mail "}]}}]}}`+"\n\ndata: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"[EMAIL-1] now"}]}}]},"traceId":"t"}`+"\n\n", string(redacted))
 }
 
+// TestClassifyOpenCode verifies an OpenCode call is read as the API its path speaks, and that a path of
+// the other OpenCode service, or one that runs no model, is not read at all.
+func TestClassifyOpenCode(t *testing.T) {
+	for _, tc := range []struct {
+		provider     schemas.ModelProvider
+		method, path string
+		want         Route
+	}{
+		{schemas.OpencodeGo, "POST", "/inference/go/openai/v1/chat/completions", Route{schemas.OpenAI, schemas.ChatCompletionRequest}},
+		{schemas.OpencodeZen, "POST", "/inference/openai/v1/responses", Route{schemas.OpenAI, schemas.ResponsesRequest}},
+		{schemas.OpencodeGo, "POST", "/inference/go/anthropic/v1/messages", Route{schemas.Anthropic, schemas.ResponsesRequest}},
+		{schemas.OpencodeZen, "POST", "/zen/v1/messages", Route{schemas.Anthropic, schemas.ResponsesRequest}},
+		{schemas.OpencodeZen, "POST", "/inference/google/v1beta/models/m:streamGenerateContent", Route{schemas.Gemini, schemas.ResponsesRequest}},
+		{schemas.OpencodeGo, "POST", "/inference/openai/v1/chat/completions", Route{}},
+		{schemas.OpencodeGo, "POST", "/zen/go/v1/models", Route{}},
+		{schemas.OpencodeGo, "GET", "/inference/go/openai/v1/chat/completions", Route{}},
+	} {
+		require.Equal(t, tc.want, Classify(tc.provider, "", tc.method, tc.path), "%s %s %s", tc.provider, tc.method, tc.path)
+	}
+}
+
 // TestRouteStreamFormat verifies a route has a stream format exactly when Parse can assemble its stream.
 func TestRouteStreamFormat(t *testing.T) {
 	wires := map[schemas.ModelProvider]wireFormat{schemas.OpenAI: wireOpenAI, schemas.Anthropic: wireAnthropic, schemas.Gemini: wireGemini}

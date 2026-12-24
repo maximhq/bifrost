@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -1132,4 +1133,168 @@ func BenchmarkOpencodeInferenceAuthHeaders(b *testing.B) {
 			_ = provider.inferenceAuthHeaders(ctx, key)
 		}
 	})
+}
+
+// TestParsePassthroughPath verifies which opencode.ai paths are model calls, the service each one bills
+// and the API it speaks.
+func TestParsePassthroughPath(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want PassthroughCall
+		ok   bool
+	}{
+		{"/inference/openai/v1/chat/completions", PassthroughCall{schemas.OpencodeZen, schemas.OpenAI}, true},
+		{"/inference/openai/v1/responses", PassthroughCall{schemas.OpencodeZen, schemas.OpenAI}, true},
+		{"/inference/anthropic/v1/messages", PassthroughCall{schemas.OpencodeZen, schemas.Anthropic}, true},
+		{"/inference/google/v1beta/models/m:generateContent", PassthroughCall{schemas.OpencodeZen, schemas.Gemini}, true},
+		{"/inference/go/openai/v1/chat/completions", PassthroughCall{schemas.OpencodeGo, schemas.OpenAI}, true},
+		{"/inference/go/anthropic/v1/messages", PassthroughCall{schemas.OpencodeGo, schemas.Anthropic}, true},
+		{"/inference/go/google/v1beta/models/m:streamGenerateContent", PassthroughCall{schemas.OpencodeGo, schemas.Gemini}, true},
+		{"/zen/v1/chat/completions", PassthroughCall{schemas.OpencodeZen, schemas.OpenAI}, true},
+		{"/zen/v1/messages", PassthroughCall{schemas.OpencodeZen, schemas.Anthropic}, true},
+		{"/zen/v1/models/m:generateContent", PassthroughCall{schemas.OpencodeZen, schemas.Gemini}, true},
+		{"/zen/go/v1/responses", PassthroughCall{schemas.OpencodeGo, schemas.OpenAI}, true},
+		{"/zen/go/v1/messages", PassthroughCall{schemas.OpencodeGo, schemas.Anthropic}, true},
+		{"/zen/go/v1/models/m:generateContent", PassthroughCall{}, false},
+		{"/zen/v1/models", PassthroughCall{}, false},
+		{"/inference/openai/v1/messages", PassthroughCall{}, false},
+		{"/inference/openai/v1/chat/completions/x", PassthroughCall{}, false},
+		{"/inference/google/v1beta/models/a/b:generateContent", PassthroughCall{}, false},
+		{"/inference/google/v1beta/models/:generateContent", PassthroughCall{}, false},
+		{"/inference/google/v1beta/models/m:predict", PassthroughCall{}, false},
+		{"/x/zen/v1/chat/completions", PassthroughCall{}, false},
+		{"", PassthroughCall{}, false},
+	} {
+		got, ok := ParsePassthroughPath(tc.path)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("ParsePassthroughPath(%q) = %+v, %v, want %+v, %v", tc.path, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// openCodeTestLogger discards what a provider logs. Embedding the interface leaves unused methods nil.
+type openCodeTestLogger struct{ schemas.Logger }
+
+func (openCodeTestLogger) Debug(string, ...any) {}
+func (openCodeTestLogger) Info(string, ...any)  {}
+func (openCodeTestLogger) Warn(string, ...any)  {}
+func (openCodeTestLogger) Error(string, ...any) {}
+
+// openCodePassthroughUpstream serves body for every call to opencode.ai and returns a provider whose
+// proxy leads there.
+func openCodePassthroughUpstream(t *testing.T, provider schemas.ModelProvider, status int, contentType, body string) *opencodeProvider {
+	t.Helper()
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(upstream.Close)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		target, err := net.Dial("tcp", upstream.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		client, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			_ = target.Close()
+			return
+		}
+		_, _ = io.WriteString(client, "HTTP/1.1 200 OK\r\n\r\n")
+		go func() { _, _ = io.Copy(target, client); _ = target.Close() }()
+		go func() { _, _ = io.Copy(client, target); _ = client.Close() }()
+	}))
+	t.Cleanup(proxy.Close)
+	p, err := newOpencodeProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{InsecureSkipVerify: true},
+		ProxyConfig:   &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)},
+	}, provider, "https://opencode.ai/zen", openCodeTestLogger{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestPassthroughReadsUsageOfEachAPI verifies token usage is read from the API each path speaks, that
+// the body reaches the caller unchanged, and that an upstream refusal is returned as it came.
+func TestPassthroughReadsUsageOfEachAPI(t *testing.T) {
+	const messagesSSE = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	const geminiJSON = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7}}`
+	for _, tc := range []struct {
+		name, path, body string
+		stream           bool
+		status, total    int
+	}{
+		{"chat", "/inference/go/openai/v1/chat/completions", `{"id":"c","object":"chat.completion","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`, false, 200, 7},
+		{"chat stream", "/inference/go/openai/v1/chat/completions", "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n", true, 200, 7},
+		{"messages stream", "/inference/go/anthropic/v1/messages", messagesSSE, true, 200, 7},
+		{"gemini", "/inference/go/google/v1beta/models/m:generateContent", geminiJSON, false, 200, 7},
+		{"gemini stream", "/inference/go/google/v1beta/models/m:streamGenerateContent", "data: " + geminiJSON + "\n\n", true, 200, 7},
+		{"refused", "/inference/go/openai/v1/chat/completions", `{"type":"error","error":{"type":"AuthError","message":"Invalid API key."}}`, false, 401, 0},
+		{"refused stream", "/inference/go/openai/v1/chat/completions", `{"type":"error","error":{"type":"AuthError","message":"Invalid API key."}}`, true, 401, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contentType := "application/json"
+			if tc.stream && tc.status == 200 {
+				contentType = "text/event-stream"
+			}
+			p := openCodePassthroughUpstream(t, schemas.OpencodeGo, tc.status, contentType, tc.body)
+			ctx := newOpencodeWireCtx(t, nil)
+			req := &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: tc.path, UpstreamURL: schemas.OpenCodeUpstreamURL, Model: "m", Body: []byte(`{"model":"m"}`), SafeHeaders: map[string]string{"authorization": "Bearer synthetic"}}
+			var body []byte
+			var status int
+			var usage *schemas.BifrostPassthroughUsage
+			if tc.stream {
+				stream, bifrostErr := p.PassthroughStream(ctx, passthroughPostHookRunner, nil, schemas.Key{}, req)
+				if bifrostErr != nil {
+					t.Fatal(bifrostErr.GetErrorString())
+				}
+				for chunk := range stream {
+					if chunk.BifrostPassthroughResponse == nil {
+						t.Fatalf("unexpected chunk %+v", chunk)
+					}
+					status = chunk.BifrostPassthroughResponse.StatusCode
+					body = append(body, chunk.BifrostPassthroughResponse.Body...)
+					if chunk.BifrostPassthroughResponse.PassthroughUsage != nil {
+						usage = chunk.BifrostPassthroughResponse.PassthroughUsage
+					}
+				}
+			} else {
+				resp, bifrostErr := p.Passthrough(ctx, schemas.Key{}, req)
+				if bifrostErr != nil {
+					t.Fatal(bifrostErr.GetErrorString())
+				}
+				body, status, usage = resp.Body, resp.StatusCode, resp.PassthroughUsage
+			}
+			if string(body) != tc.body || status != tc.status {
+				t.Fatalf("got %d %q, want %d %q", status, body, tc.status, tc.body)
+			}
+			total := 0
+			if usage != nil && usage.LLMUsage != nil {
+				total = usage.LLMUsage.TotalTokens
+			}
+			if total != tc.total {
+				t.Fatalf("total tokens = %d, want %d", total, tc.total)
+			}
+		})
+	}
+}
+
+// TestPassthroughRefusesWithoutCallerCredential verifies a call that is not one of the listed model
+// calls on the caller's own key is refused, so a stored key never leaves on this route.
+func TestPassthroughRefusesWithoutCallerCredential(t *testing.T) {
+	p := openCodePassthroughUpstream(t, schemas.OpencodeGo, 200, "application/json", `{}`)
+	valid := schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: "/inference/go/openai/v1/chat/completions", UpstreamURL: schemas.OpenCodeUpstreamURL, SafeHeaders: map[string]string{"authorization": "Bearer synthetic"}}
+	noKey, otherHost, otherService := valid, valid, valid
+	noKey.SafeHeaders = nil
+	otherHost.UpstreamURL = ""
+	otherService.Path = "/inference/openai/v1/chat/completions"
+	for name, req := range map[string]*schemas.BifrostPassthroughRequest{"no key": &noKey, "no fixed host": &otherHost, "other service": &otherService} {
+		if _, err := p.Passthrough(newOpencodeWireCtx(t, nil), schemas.Key{Value: *schemas.NewSecretVar("stored")}, req); err == nil {
+			t.Errorf("%s: the call was sent", name)
+		}
+	}
 }

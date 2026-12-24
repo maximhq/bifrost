@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/providers/opencode"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 )
@@ -195,11 +196,11 @@ func isPassthroughMethodOverride(name string) bool {
 }
 
 // passthroughCallerCredentialTrusted reports whether req is a vendor surface sent on the caller's own
-// sign-in token, the one passthrough request no operator credential is at stake in and no policy
+// credential, the one passthrough request no operator credential is at stake in and no policy
 // governs: a fixed host and one of its listed operations by exact method and whole path
 // (passthroughCallerCredentialRoute), the transport skipped key selection (a reserved context key
-// plugins cannot write) after taking the caller's token, which goes upstream in Authorization, and
-// no method override.
+// plugins cannot write) after taking the caller's token, which goes upstream in Authorization (or, on
+// OpenCode, in whichever key header the caller's SDK uses), and no method override.
 func passthroughCallerCredentialTrusted(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
 	if ctx == nil || !passthroughCallerCredentialRoute(baseProvider, req) {
 		return false
@@ -208,15 +209,23 @@ func passthroughCallerCredentialTrusted(ctx *schemas.BifrostContext, baseProvide
 		return false
 	}
 	for name, value := range req.SafeHeaders {
-		if value != "" && strings.EqualFold(name, "authorization") {
+		if value == "" {
+			continue
+		}
+		if strings.EqualFold(name, "authorization") || (isOpenCodeProvider(baseProvider) && opencode.IsPassthroughCredentialHeader(name)) {
 			return true
 		}
 	}
 	return false
 }
 
+// isOpenCodeProvider reports whether provider is one of the two OpenCode services.
+func isOpenCodeProvider(provider schemas.ModelProvider) bool {
+	return provider == schemas.OpencodeGo || provider == schemas.OpencodeZen
+}
+
 // passthroughCallerCredentialRoute reports whether req names an operation of a surface that takes
-// the caller's own sign-in token: ChatGPT Codex on OpenAI, Cloud Code on Gemini.
+// the caller's own credential: ChatGPT Codex on OpenAI, Cloud Code on Gemini, model calls on OpenCode.
 func passthroughCallerCredentialRoute(baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
 	switch baseProvider {
 	case schemas.OpenAI:
@@ -227,6 +236,9 @@ func passthroughCallerCredentialRoute(baseProvider schemas.ModelProvider, req *s
 		return (req.UpstreamURL == schemas.CloudCodeUpstreamURL || req.UpstreamURL == schemas.CloudCodeDailyUpstreamURL) &&
 			req.Method == http.MethodPost &&
 			(req.Path == schemas.CloudCodeGeneratePath || req.Path == schemas.CloudCodeStreamGeneratePath)
+	case schemas.OpencodeGo, schemas.OpencodeZen:
+		call, ok := opencode.ParsePassthroughPath(req.Path)
+		return ok && call.Provider == baseProvider && req.UpstreamURL == schemas.OpenCodeUpstreamURL && req.Method == http.MethodPost
 	}
 	return false
 }

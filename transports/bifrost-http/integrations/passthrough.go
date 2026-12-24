@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/providers/elevenlabs"
 	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/providers/opencode"
 	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
@@ -36,13 +37,13 @@ func passthroughQueryStreams(method, rawQuery string) bool {
 	return err == nil && strings.EqualFold(q.Get("stream"), "true")
 }
 
-// passthroughSafeQuery is the query a passthrough forwards upstream. Google APIs (Gemini, Vertex AI) read an API
+// passthroughSafeQuery is the query a passthrough forwards upstream. Google APIs (Gemini, Vertex AI, OpenCode's Gemini paths) read an API
 // key from ?key= as well as from x-goog-api-key, which PassthroughSafeHeaders drops, so on those upstreams the
 // caller's key parameter is dropped too (as the Gemini Live upgrade drops it from the routing query): the key
 // Bifrost selected is the only credential the provider sees. Every other parameter is kept as sent, in order.
 // Other upstreams, and a query with no key parameter, get the query back unchanged without allocating.
 func passthroughSafeQuery(baseProvider schemas.ModelProvider, rawQuery string) string {
-	if (baseProvider != schemas.Gemini && baseProvider != schemas.Vertex) || rawQuery == "" ||
+	if (baseProvider != schemas.Gemini && baseProvider != schemas.Vertex && baseProvider != schemas.OpencodeGo && baseProvider != schemas.OpencodeZen) || rawQuery == "" ||
 		(!strings.Contains(rawQuery, "key") && !strings.Contains(rawQuery, "%")) {
 		return rawQuery
 	}
@@ -286,6 +287,44 @@ func newCloudCodePassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Han
 			{Method: fasthttp.MethodPost, Path: prefix + schemas.CloudCodeStreamGeneratePath},
 		},
 	})
+}
+
+const openCodePassthroughPrefix = "/opencode_passthrough"
+
+// NewOpenCodePassthroughRouter creates a passthrough router for /opencode_passthrough, which serves
+// clients on their own OpenCode Go or Zen account. The rest of the path is opencode.ai's own, and it
+// names the service and the API of the call. Only model calls are forwarded, and only on the caller's
+// key: a call without one is refused instead of using a stored key.
+func NewOpenCodePassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
+	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
+		Provider:           schemas.OpencodeZen,
+		ProviderDetector:   detectOpenCodePassthroughProvider,
+		UpstreamURL:        schemas.OpenCodeUpstreamURL,
+		CallerKey:          true,
+		CallerTokenMissing: "send your own OpenCode API key with x-bf-direct-key: true: this route forwards the caller's key and never uses a stored one",
+		StripPrefix:        []string{openCodePassthroughPrefix},
+		RouteAllowed: func(method, path string) bool {
+			_, ok := opencode.ParsePassthroughPath(path)
+			return ok && method == fasthttp.MethodPost
+		},
+	})
+}
+
+// detectOpenCodePassthroughProvider returns the OpenCode service the request path names.
+func detectOpenCodePassthroughProvider(ctx *fasthttp.RequestCtx, _ string) schemas.ModelProvider {
+	call, _ := opencode.ParsePassthroughPath(strings.TrimPrefix(string(ctx.Path()), openCodePassthroughPrefix))
+	return call.Provider
+}
+
+// passthroughWireProvider returns the provider whose API a passthrough call speaks: for OpenCode the one
+// its path names, for every other provider the provider itself.
+func passthroughWireProvider(provider schemas.ModelProvider, path string) schemas.ModelProvider {
+	if provider == schemas.OpencodeGo || provider == schemas.OpencodeZen {
+		if call, ok := opencode.ParsePassthroughPath(path); ok {
+			return call.Wire
+		}
+	}
+	return provider
 }
 
 // NewAzurePassthroughRouter creates a passthrough router for /azure_passthrough.

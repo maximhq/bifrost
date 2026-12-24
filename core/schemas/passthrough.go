@@ -149,7 +149,7 @@ type BifrostPassthroughRequest struct {
 	BodySource   BodySource          // multipart body as an exact-length stream, set instead of Body; see PassthroughBodySourceSender
 	Form         *multipart.Form     // parsed multipart form (fields, file headers) behind BodySource; valid during the request
 	FormTypes    map[string][]string // Content-Type of each Form.Value part, by name and index; nil when unknown
-	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT, Google sign-in token)
+	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT, Google sign-in token) or their own OpenCode key
 }
 
 // PassthroughBodySourceSender is implemented by providers whose Passthrough and
@@ -261,3 +261,7 @@ const (
 	CloudCodeGeneratePath       = "/v1internal:generateContent"
 	CloudCodeStreamGeneratePath = "/v1internal:streamGenerateContent"
 )
+
+// OpenCodeUpstreamURL is the host of both OpenCode services, Zen and Go. A call forwarded there on the
+// caller's own OpenCode key names its service and API in the path.
+const OpenCodeUpstreamURL = "https://opencode.ai"

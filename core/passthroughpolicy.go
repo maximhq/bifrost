@@ -8,7 +8,7 @@ import (
 )
 
 // passthroughRouteAllowed reports whether a provider's passthrough policy forwards req. The
-// ChatGPT Codex and Google Cloud Code surfaces on the caller's own sign-in token are not governed by
+// ChatGPT Codex, Google Cloud Code and OpenCode surfaces on the caller's own credential are not governed by
 // the policy (their routers fix the host and route list). A virtual key can send neither an unrooted path, which the rule
 // matcher would read as a listed one, nor a method override, which would widen a method-limited
 // rule, nor a host it named itself.

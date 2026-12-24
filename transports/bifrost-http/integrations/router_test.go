@@ -3265,6 +3265,120 @@ func TestCloudCodePassthroughRefusesOtherCalls(t *testing.T) {
 	}
 }
 
+// openCodePassthroughAccount configures only the two OpenCode providers.
+type openCodePassthroughAccount struct{ geminiPassthroughAccount }
+
+// GetConfiguredProviders names both OpenCode services.
+func (openCodePassthroughAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.OpencodeGo, schemas.OpencodeZen}, nil
+}
+
+// openCodePassthroughRoutes serves the OpenCode router with plugin capturing what it dispatches.
+func openCodePassthroughRoutes(t *testing.T, plugin schemas.LLMPlugin, store lib.HandlerStore) *router.Router {
+	t.Helper()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: openCodePassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	r := router.New()
+	NewOpenCodePassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+	return r
+}
+
+// TestOpenCodePassthroughForwardsCallerKey covers a client on its own OpenCode subscription: each model
+// call reaches opencode.ai on the path the client used, for the service that path names, with the
+// caller's key in the header its SDK sends, whether or not the gateway lets callers use direct keys.
+func TestOpenCodePassthroughForwardsCallerKey(t *testing.T) {
+	const chat = `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"future":9007199254740993}`
+	const google = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	for _, tc := range []struct {
+		path, body, header, value string
+		provider                  schemas.ModelProvider
+		model                     string
+		requestType               schemas.RequestType
+	}{
+		{"/inference/go/openai/v1/chat/completions", chat, "Authorization", "Bearer sk-synthetic", schemas.OpencodeGo, "deepseek-v4.1-flash", schemas.PassthroughRequest},
+		{"/inference/openai/v1/responses", `{"model":"gpt-6-luna","input":"hi","stream":true}`, "Authorization", "Bearer public", schemas.OpencodeZen, "gpt-6-luna", schemas.PassthroughStreamRequest},
+		{"/inference/go/anthropic/v1/messages", `{"model":"qwen4-max","messages":[],"stream":true}`, "x-api-key", "sk-synthetic", schemas.OpencodeGo, "qwen4-max", schemas.PassthroughStreamRequest},
+		{"/inference/google/v1beta/models/gemini-4-argon:generateContent", google, "x-goog-api-key", "sk-synthetic", schemas.OpencodeZen, "gemini-4-argon", schemas.PassthroughRequest},
+		{"/inference/go/google/v1beta/models/gemini-4-argon:streamGenerateContent", google, "x-goog-api-key", "sk-synthetic", schemas.OpencodeGo, "gemini-4-argon", schemas.PassthroughStreamRequest},
+		{"/zen/go/v1/chat/completions", chat, "Authorization", "Bearer sk-synthetic", schemas.OpencodeGo, "deepseek-v4.1-flash", schemas.PassthroughRequest},
+		{"/zen/v1/messages", `{"model":"claude-sonnet-5","messages":[]}`, "x-api-key", "sk-synthetic", schemas.OpencodeZen, "claude-sonnet-5", schemas.PassthroughRequest},
+	} {
+		for name, store := range map[string]lib.HandlerStore{"direct keys off": &mockHandlerStore{}, "direct keys on": directKeyHandlerStore{&mockHandlerStore{}}} {
+			t.Run(tc.path+"/"+name, func(t *testing.T) {
+				plugin := &codexPassthroughReceipt{}
+				r := openCodePassthroughRoutes(t, plugin, store)
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("/opencode_passthrough" + tc.path)
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.Header.Set(tc.header, tc.value)
+				ctx.Request.Header.Set("x-bf-direct-key", "true")
+				ctx.Request.Header.Set("x-bf-vk", "sk-bf-synthetic")
+				ctx.Request.Header.Set("x-opencode-session", "ses_synthetic")
+				ctx.Request.SetBodyString(tc.body)
+				r.Handler(&ctx)
+				require.Equal(t, 403, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+				require.NotNil(t, plugin.request)
+				require.Equal(t, tc.requestType, plugin.request.RequestType)
+				require.True(t, plugin.skipKeySelection, "the caller's key is the upstream credential")
+				require.False(t, plugin.skipModelCheck)
+				req := plugin.request.PassthroughRequest
+				require.Equal(t, tc.provider, req.Provider)
+				require.Equal(t, tc.model, req.Model)
+				require.Equal(t, "https://opencode.ai", req.UpstreamURL)
+				require.Equal(t, tc.path, req.Path)
+				require.Equal(t, tc.body, string(req.Body))
+				require.Equal(t, "ses_synthetic", req.SafeHeaders["x-opencode-session"])
+				for _, header := range []string{"authorization", "x-api-key", "x-goog-api-key"} {
+					want := ""
+					if strings.EqualFold(header, tc.header) {
+						want = tc.value
+					}
+					require.Equal(t, want, req.SafeHeaders[header], header)
+				}
+				require.NotContains(t, req.SafeHeaders, "x-bf-vk")
+				require.NotContains(t, req.SafeHeaders, "x-bf-direct-key")
+			})
+		}
+	}
+}
+
+// TestOpenCodePassthroughRefusesOtherCalls covers what the route never forwards: a call that does not
+// say its credential is the caller's own key, a virtual key in place of one, and every operation
+// that is not a model call.
+func TestOpenCodePassthroughRefusesOtherCalls(t *testing.T) {
+	const chatPath = "/opencode_passthrough/inference/go/openai/v1/chat/completions"
+	for _, tc := range []struct {
+		name, method, uri string
+		headers           map[string]string
+		want              int
+	}{
+		{"no key", fasthttp.MethodPost, chatPath, map[string]string{"x-bf-direct-key": "true"}, fasthttp.StatusUnauthorized},
+		{"key not marked as the caller's own", fasthttp.MethodPost, chatPath, map[string]string{"Authorization": "Bearer sk-synthetic"}, fasthttp.StatusUnauthorized},
+		{"virtual key", fasthttp.MethodPost, chatPath, map[string]string{"x-bf-direct-key": "true", "Authorization": "Bearer sk-bf-synthetic", "x-api-key": "sk-bf-synthetic"}, fasthttp.StatusUnauthorized},
+		{"model list", fasthttp.MethodGet, "/opencode_passthrough/zen/go/v1/models", map[string]string{"x-bf-direct-key": "true", "Authorization": "Bearer sk-synthetic"}, fasthttp.StatusNotFound},
+		{"website", fasthttp.MethodPost, "/opencode_passthrough/auth/authorize", map[string]string{"x-bf-direct-key": "true", "Authorization": "Bearer sk-synthetic"}, fasthttp.StatusNotFound},
+		{"another Google operation", fasthttp.MethodPost, "/opencode_passthrough/inference/google/v1beta/models/gemini-4-argon:predict", map[string]string{"x-bf-direct-key": "true", "x-goog-api-key": "sk-synthetic"}, fasthttp.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			r := openCodePassthroughRoutes(t, plugin, &mockHandlerStore{})
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			for name, value := range tc.headers {
+				ctx.Request.Header.Set(name, value)
+			}
+			ctx.Request.SetBodyString(`{"model":"deepseek-v4.1-flash","messages":[]}`)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Nil(t, plugin.request, "a refused call must not reach the pipeline")
+		})
+	}
+}
+
 // TestCloudCodeRawRequestBodyRewrite covers a plugin that replaces text in a Cloud Code call: the
 // text inside the envelope changes and the envelope's own fields do not.
 func TestCloudCodeRawRequestBodyRewrite(t *testing.T) {
@@ -3585,10 +3699,12 @@ func TestPassthroughFailedFrameOnlyForResponsesSSE(t *testing.T) {
 		{"openai chat", schemas.OpenAI, "/v1/chat/completions", "text/event-stream", false},
 		{"non sse", schemas.OpenAI, "/v1/responses", "application/json", false},
 		{"anthropic messages", schemas.Anthropic, "/v1/messages", "text/event-stream", false},
+		{"opencode responses", schemas.OpencodeGo, "/inference/go/openai/v1/responses", "text/event-stream", true},
+		{"opencode messages", schemas.OpencodeGo, "/inference/go/anthropic/v1/messages", "text/event-stream", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, passthroughEndsWithResponsesFailed(nil, tc.provider, tc.path, tc.contentType))
+			assert.Equal(t, tc.want, passthroughEndsWithResponsesFailed(nil, passthroughWireProvider(tc.provider, tc.path), tc.path, tc.contentType))
 		})
 	}
 }

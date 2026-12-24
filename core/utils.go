@@ -89,13 +89,13 @@ func CanProviderKeyValueBeEmpty(providerKey schemas.ModelProvider) bool {
 
 // isKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
 // is set where the caller's OAuth token is the upstream credential: Claude Code on Anthropic, and
-// ChatGPT/Codex tokens on OpenAI passthrough and Google sign-in tokens on Gemini passthrough, which
-// pins its provider so no fallback inherits it.
+// ChatGPT/Codex tokens on OpenAI passthrough, Google sign-in tokens on Gemini passthrough and the
+// caller's OpenCode key on OpenCode passthrough, which pins its provider so no fallback inherits it.
 func isKeySkippingAllowed(baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
 	if baseProvider == schemas.Anthropic {
 		return true
 	}
-	return (baseProvider == schemas.OpenAI || baseProvider == schemas.Gemini) && (requestType == schemas.PassthroughRequest || requestType == schemas.PassthroughStreamRequest)
+	return (baseProvider == schemas.OpenAI || baseProvider == schemas.Gemini || isOpenCodeProvider(baseProvider)) && (requestType == schemas.PassthroughRequest || requestType == schemas.PassthroughStreamRequest)
 }
 
 // calculateBackoff implements exponential backoff with jitter for retry attempts.
