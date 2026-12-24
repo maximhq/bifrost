@@ -694,11 +694,11 @@ function LiveNoticesSection({ notices, onOpen }: { notices: LiveNotice[]; onOpen
 							</span>
 							<span className="min-w-0 flex-1">
 								<span className="block text-sm font-medium">{notice.title}</span>
-								<span className="text-muted-foreground mt-0.5 line-clamp-3 block text-xs leading-relaxed">{notice.message}</span>
+								<span className="text-muted-foreground mt-0.5 block text-xs leading-relaxed wrap-anywhere">{notice.message}</span>
 								{notice.details && notice.details.length > 0 && (
-									<span className="text-muted-foreground mt-1 flex flex-col font-mono text-[11px]">
+									<span className="text-muted-foreground mt-1 flex flex-col gap-0.5 font-mono text-[11px]">
 										{notice.details.map((line) => (
-											<span key={line} className="truncate">
+											<span key={line} className="wrap-anywhere">
 												{line}
 											</span>
 										))}
