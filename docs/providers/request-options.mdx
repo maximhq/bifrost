@@ -896,6 +896,89 @@ Result:
 - Provider receives `session-id: sess-abc-123` in the request headers.
 - OTel `llm.call` span gets attribute `gen_ai.request.extra_header.session-id = "sess-abc-123"` so you can filter or group traces by session in Grafana, Datadog, Honeycomb, Langfuse, etc.
 
+### Provider Forwarded Headers (network_config.forward_headers)
+
+**Configured on:** the provider, as `network_config.forward_headers`
+**Type:** `[]string` (exact names or prefixes ending in `*`)
+**Required:** No
+
+Let a client send a header under its own name and have one provider forward it, without the `x-bf-eh-` prefix. Each provider forwards only the headers its own list names. A fallback to another provider carries a header through this feature only when that provider's own list names it too, and a provider without a list forwards none this way. A header that the global allowlist (`client.header_filter_config.allowlist`) already forwards under its own name still reaches every provider, listed or not; to keep a header on one provider, name it in that provider's list and not in the global allowlist.
+
+Adding a name to `forward_headers` through the API or the Web UI requires an authenticated admin session (see [dashboard authentication](/quickstart/gateway/setting-up-auth)). When dashboard authentication is disabled or not configured, the save returns 403, so enable it first. Removing names, or clearing the list, is not gated, and config.json is not affected.
+
+<Tabs>
+<Tab title="config.json">
+```json
+{
+  "providers": {
+    "openai": {
+      "keys": [{ "name": "openai-key", "value": "env.OPENAI_API_KEY", "models": ["*"], "weight": 1 }],
+      "network_config": {
+        "forward_headers": ["openai-project", "x-tenant-*"]
+      }
+    }
+  }
+}
+```
+</Tab>
+<Tab title="API">
+A provider update replaces the whole `network_config` block, so a PUT that sends only `forward_headers` drops the provider's `base_url`, `extra_headers` and every other network setting. Read the provider, change `forward_headers`, and send the full configuration back. Masked values in the read (such as `extra_headers` values shown as `<REDACTED>`) are kept as stored when they come back unchanged.
+
+```bash
+curl --silent 'http://localhost:8080/api/providers/openai' \
+--header 'Authorization: Bearer <admin-session-token>' \
+| jq '.network_config.forward_headers = ["openai-project", "x-tenant-*"]' \
+| curl --location --request PUT 'http://localhost:8080/api/providers/openai' \
+--header 'Content-Type: application/json' \
+--header 'Authorization: Bearer <admin-session-token>' \
+--data @-
+```
+</Tab>
+<Tab title="Web UI">
+Open the provider, go to the **Network** tab, and enter the names in **Forward Client Headers**, comma separated.
+</Tab>
+</Tabs>
+
+A request through that provider then forwards the listed headers as sent. When authentication on inference calls is on (the default once dashboard authentication is enabled), also send the gateway credentials (Basic auth, or a virtual key) as described in [Setting up authentication](/quickstart/gateway/setting-up-auth); the client's `Authorization` and `x-bf-vk` headers are the gateway's credentials and this feature never forwards them.
+
+```bash
+curl --location 'http://localhost:8080/v1/chat/completions' \
+--header 'openai-project: proj_abc123' \
+--header 'x-tenant-region: eu' \
+--header 'Content-Type: application/json' \
+--data '{
+    "model": "openai/gpt-4o-mini",
+    "messages": [{"role": "user", "content": "Hello!"}]
+}'
+```
+
+Rules:
+- Names are case-insensitive. A prefix such as `x-tenant-*` matches every header that starts with `x-tenant-`. The exception is a header an MCP client names in its `allowed_extra_headers` (by exact name or prefix): a provider forwards it only when its list holds that exact name, such as `x-tenant-region`, and never through a prefix.
+- A bare `*`, a `*` anywhere but the end, an entry naming one of a fixed list of credential, gateway and protocol headers (`authorization`, `api-key`, `ocp-apim-subscription-key`, `x-api-key`, `x-goog-api-key`, `xi-api-key`, `cookie`, `host`, `content-length`, `content-type`, `content-encoding`, `accept-encoding`, `accept`, `expect`, `range`, `proxy-authorization`, `proxy-authenticate`, `proxy-connection`, `connection`, `keep-alive`, `te`, `trailer`, `transfer-encoding`, `upgrade`, `origin`, `a2a-notification-token`, `x-amz-security-token`), any `x-bf-*`, `x-bifrost-*` or `sec-websocket-*` name, and a prefix inside one of those three (such as `sec-websocket-*`) are refused with a 400 on save, and config.json fails to load. An empty entry or one with surrounding whitespace is refused the same way. A prefix that would cover one of these names (for example `auth*` or `sec-*`) is accepted, but those headers themselves are still never forwarded, on any route: `sec-*` forwards `sec-ch-ua` and never `sec-websocket-protocol`, which can carry the client's gateway key. Any other header, including a custom credential header, can be forwarded when an entry or a wildcard matches it, unless one of the exceptions in these rules applies (the MCP rule above; the global header filter, `Connection`, passthrough and Bedrock rules below). List only what the provider should receive.
+- Precedence on the provider request: a static `extra_headers` value is replaced by the forwarded value, and an `x-bf-eh-*` value for the same name replaces both. `anthropic-beta` is the exception: forwarded tokens are added to the static ones, an `x-bf-eh-anthropic-beta` value replaces the forwarded ones, and tokens the provider does not support for that model are dropped. A header the provider integration sets itself after it applies the extra headers, such as its API version header (`anthropic-version` for Anthropic), keeps the integration's value.
+- Headers the global header filter denies (`client.header_filter_config`), and headers named in a `Connection` header, are not forwarded.
+- Every retry and every chat, Responses, streaming and integration route (`/openai`, `/anthropic`, `/genai`, ...) to that provider carries the headers. Passthrough routes do not.
+- What a non-empty list guarantees: an upstream WebSocket is never shared with or reused from another client session, and the listed headers go on that session's own handshake or request. An empty list behaves like an absent one, and sessions use pooled connections as before.
+- Realtime WebSocket (OpenAI, Azure), Live, Gemini Live and speech sessions open one upstream WebSocket for the session and forward the listed headers once, on its handshake. A provider with a non-empty list dials that WebSocket fresh for every session instead of taking a pooled one, even when the client sends none of the listed headers.
+- Bedrock realtime (Nova Sonic) has no upstream WebSocket: each session is one request stream on the provider's shared HTTP/2 client, so two sessions can share a connection. The listed headers go on that session's own request stream, so one session's values never reach another session.
+- The Responses WebSocket mode keeps one upstream connection per client session, private to it. With a non-empty list (or client headers on the turn: `x-bf-eh-*` headers on the session, or extra headers a plugin sets for the turn), the first admitted turn opens the connection with those headers on its handshake, and later turns reuse it. The gateway decides this once per turn, after the turn is admitted. Before each turn it builds the client headers that turn would send: the listed headers from the client's upgrade request and values a plugin forwards or sets as extra headers for the turn. The session reuses its connection only when those headers are exactly the ones the connection was opened with, for the same key, endpoint and provider config; otherwise it closes the connection and opens a new one. So a provider config or list reload, a different key or endpoint, a changed global header filter or MCP header allowlist, or different plugin values each open a new connection. The key's own credential is not compared: a refreshed token under the same key keeps the connection, as a pooled connection does. Nothing goes upstream before a turn is admitted, so a refused or locally answered turn (for example a cache hit) opens no connection and leaves the session's connection in place. The connection counts against the WebSocket pool's limit and is closed when the session ends; it never serves another session.
+- When the gateway serves a turn over HTTP instead (the provider has no WebSocket mode, or the native attempt fails before anything reaches the client), the listed headers go on that HTTP request. A failed native attempt closes the session's connection, and the next turn opens a new one.
+- On this route the gateway sets `store` on every turn, natively and over HTTP: `true`, or `false` when the provider has `openai_config.disable_store`. A client's `store` value is replaced either way, so only `disable_store` produces unstored responses here. A stored response can be continued with `previous_response_id` on any later turn, natively or over HTTP. On a provider with `disable_store`, OpenAI keeps an unstored response only on the connection that created it: later native turns on the same session continue it, but a turn served over HTTP cannot, and neither can any turn after the session's connection was replaced (a config reload, a key or endpoint change, or a failed native attempt). Send the full input on those turns.
+- WebRTC sessions forward the listed headers on their setup request only: the SDP exchange for Realtime (both the GA and the legacy route) and the session create call for Live. Turns relayed over the data channel after setup never carry them. Client secret requests forward them on the request that mints the secret, and the secret itself does not carry them.
+- Bedrock with SigV4 credentials adds the listed headers before it signs the request (HTTP requests and the realtime request stream). On Bedrock's OpenAI-compatible and Mantle endpoints (the `bedrock_mantle` provider included) and on InvokeModel with an Anthropic Messages body, only `x-amz-*` names are part of the signature and other listed headers are sent unsigned. With a Bedrock API key nothing is signed. In either mode, and for the `bedrock_mantle` and `sagemaker` providers too, `x-amz-date`, `x-amz-security-token` and `x-amz-content-sha256` are accepted in the list but never taken from the client, since the SigV4 signer computes them itself.
+- When the OTel plugin is enabled, forwarded headers are attached to the `llm.call` span the same way as extra headers.
+
+<Warning>
+Before you downgrade to a version without `forward_headers`, clear the list on every provider. An older version ignores the field and forwards nothing, but a stored list it never rewrites stays in the config store and takes effect again on the next upgrade. Where you clear it depends on where the list was set:
+
+- **A list defined in config.json:** remove `forward_headers` from the provider in the file, then restart the gateway.
+- **A list saved through the UI or the API:** clear it there. In the UI, clear the **Forward Client Headers** input and save. In the API, read the provider, set `forward_headers` to `[]`, and send the full configuration back with `PUT /api/providers/{provider}` and your admin credentials, as in the API example above; a PUT that sends only `forward_headers` drops the rest of `network_config`.
+
+With `source_of_truth: "config.json"`, the file wins: the gateway applies each provider's `network_config` from the file on every start, so a list cleared through the UI or the API comes back after a restart while the file still holds it. In the default mode (`split`), the file is applied only when the provider's part of it changes. Removing a list the file never held, or setting `[]` where the file had no list, changes nothing, so a list saved through the UI or the API stays. See [Source of truth](/deployment-guides/config-json/source-of-truth).
+
+To confirm, call `GET /api/providers/{provider}` (with admin credentials when dashboard authentication is on) after the restart and check that its `network_config` has no `forward_headers` entries.
+</Warning>
+
 ### Log Metadata (x-bf-lh-\*)
 
 **Context Key:** `BifrostContextKeyRequestHeaders`  
