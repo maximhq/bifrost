@@ -59,7 +59,9 @@ func Print(writer io.Writer, body []byte, format Format) error {
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
-	if err := decoder.Decode(&value); err != nil || decoder.More() {
+	// More reports the end of an array or object, not the end of the input.
+	// Only JSON whitespace may follow the top-level value.
+	if err := decoder.Decode(&value); err != nil || len(bytes.TrimLeft(body[decoder.InputOffset():], " \t\r\n")) != 0 {
 		if format == Table {
 			_, err := writer.Write([]byte(sanitizeCell(string(body))))
 			return err
