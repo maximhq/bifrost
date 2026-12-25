@@ -917,6 +917,112 @@ func TestAWSSigV4SSEStreamRedirect_LogsNoURL(t *testing.T) {
 	}
 }
 
+// TestAFailedConnectNamesNoURL checks that a client whose server cannot be reached fails with an error,
+// and logs, that hold neither the path nor the query of its URL, where a server's key can be.
+func TestAFailedConnectNamesNoURL(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, kind := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeHTTP} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			config := &schemas.MCPClientConfig{
+				ID: "client-unreachable-" + string(kind), Name: "unreachable_" + string(kind), AuthType: schemas.MCPAuthTypeNone, ConnectionType: kind,
+				ConnectionString: schemas.NewSecretVar(gone.URL + "/s/" + marker + "/mcp?key=" + marker), ToolsToExecute: schemas.WhiteList{"*"},
+				NeedsSessionStickiness: schemas.Ptr(true),
+			}
+			recorder := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := m.AddClient(ctx, config.ID)
+			require.Error(t, err)
+			for _, text := range []string{err.Error(), recorder.all()} {
+				assert.NotContains(t, text, marker)
+			}
+		})
+	}
+}
+
+// TestAServerGoneAfterConnectNamesNoURL: once a connected server is gone, a tool call, a prompt, a
+// resource read and a ping fail without the URL's path or query in their error or in a log line.
+func TestAServerGoneAfterConnectNamesNoURL(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	for _, kind := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeHTTP} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			upstream := server.NewMCPServer("s", "1.0.0", server.WithToolCapabilities(true), server.WithPromptCapabilities(true), server.WithResourceCapabilities(true, true))
+			upstream.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				return mcpgo.NewToolResultText("hi"), nil
+			})
+			upstream.AddPrompt(mcpgo.NewPrompt("p"), func(context.Context, mcpgo.GetPromptRequest) (*mcpgo.GetPromptResult, error) {
+				return mcpgo.NewGetPromptResult("d", nil), nil
+			})
+			upstream.AddResource(mcpgo.NewResource("x://r", "r"), func(context.Context, mcpgo.ReadResourceRequest) ([]mcpgo.ResourceContents, error) {
+				return nil, nil
+			})
+			var handler http.Handler = server.NewStreamableHTTPServer(upstream, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20250618))
+			path := "/s/" + marker + "/mcp?key=" + marker
+			if kind == schemas.MCPConnectionTypeSSE {
+				handler, path = server.NewSSEServer(upstream, server.WithStaticBasePath("/s/"+marker)), "/s/"+marker+"/sse"
+			}
+			ts := httptest.NewServer(handler)
+			config := &schemas.MCPClientConfig{
+				ID: "client-gone-" + string(kind), Name: "srv", AuthType: schemas.MCPAuthTypeNone, ConnectionType: kind,
+				ConnectionString: schemas.NewSecretVar(ts.URL + path), ToolsToExecute: schemas.WhiteList{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
+			}
+			recorder := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			require.NoError(t, m.AddClient(context.Background(), config.ID))
+			request := func() *schemas.BifrostContext {
+				return schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+			}
+			call := &schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("srv-echo"), Arguments: "{}"}}
+			_, bErr := m.ExecuteChatTool(request(), call)
+			require.Nil(t, bErr)
+			require.NoError(t, ts.Listener.Close())
+			ts.CloseClientConnections()
+
+			_, bErr = m.ExecuteChatTool(request(), call)
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "tool call")
+			_, bErr = m.GetPrompt(request(), "srv-p", nil)
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "prompt")
+			_, bErr = m.ReadResource(request(), "x://r")
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "resource")
+			if kind == schemas.MCPConnectionTypeHTTP { // at the protocol version the SSE server negotiates, a ping sends nothing
+				m.mu.RLock()
+				conn := m.clientMap[config.ID].Conn
+				m.mu.RUnlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				err := m.runPingWithHooks(ctx, conn, "srv")
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), marker, "ping")
+			}
+			assert.NotContains(t, recorder.all(), marker, "logs")
+		})
+	}
+}
+
+// TestAURLThatDoesNotParseIsNotQuoted: verifying a client whose URL does not parse fails without the URL.
+func TestAURLThatDoesNotParseIsNotQuoted(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	config := &schemas.MCPClientConfig{ID: "client-bad-url", Name: "bad", AuthType: schemas.MCPAuthTypePerUserHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1/%zz?key=" + marker), ToolsToExecute: schemas.WhiteList{"*"}}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	_, err := m.VerifyHeadersConnection(context.Background(), config, map[string]string{"X": "y"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), marker)
+	_, err = m.VerifyPerUserOAuthConnection(context.Background(), config, "token")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), marker)
+}
+
 // syncBuffer is a bytes.Buffer safe for concurrent writes and reads.
 type syncBuffer struct {
 	mu  sync.Mutex

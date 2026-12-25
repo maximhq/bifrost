@@ -225,7 +225,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			}
 			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
-				return fmt.Errorf("failed to create HTTP transport: %w", err)
+				return fmt.Errorf("failed to create HTTP transport: %w", network.WithoutURL(err))
 			}
 			request := initRequest
 			perCallTransport := signerSafeTransport(config, httpTransport)
@@ -235,7 +235,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			} else {
 				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
-			if err := tempClient.Start(ctx); err != nil {
+			if err := network.WithoutURL(tempClient.Start(ctx)); err != nil {
 				return err
 			}
 
@@ -1306,7 +1306,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		}
 		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
+			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", network.WithoutURL(err))
 		}
 		return signerSafeTransport(config, sseTransport), nil
 	}
@@ -1316,7 +1316,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	}
 	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
+		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", network.WithoutURL(err))
 	}
 	return signerSafeTransport(config, httpTransport), nil
 }
@@ -1453,7 +1453,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -1642,7 +1642,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -3356,7 +3356,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 					return fmt.Errorf("unknown connection type: %s", config.ConnectionType)
 				}
 				if createErr != nil {
-					return createErr
+					return network.WithoutURL(createErr)
 				}
 				// Create per-attempt timeout context for Start operation
 				// Each attempt has a deadline to prevent indefinite hangs
@@ -3371,7 +3371,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 					// HTTP already has timeout
 					perAttemptCtx = ctx
 				}
-				return externalClient.Start(perAttemptCtx)
+				return network.WithoutURL(externalClient.Start(perAttemptCtx))
 			},
 			transportRetryConfig,
 			m.logger,
