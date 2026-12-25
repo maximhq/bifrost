@@ -68,6 +68,25 @@ HTTP connections communicate with MCP servers via HTTP requests. Ideal for remot
 
 For authenticated upstream servers, see [Authentication →](./auth/overview) and pick the auth type that matches: [Headers](./auth/headers), [OAuth 2.0](./auth/oauth), [Per-User OAuth](./auth/per-user-oauth), or [Per-User Headers](./auth/per-user-headers).
 
+#### Worked Example: Floo
+
+[Floo](https://getfloo.com) hosts a remote MCP server that lets agents build and run production web apps (hosting, Postgres, auth, scheduled jobs and storage) through MCP. It speaks Streamable HTTP at `https://api.getfloo.com/mcp` and authenticates with a Floo API key sent as a bearer token, so it connects as an HTTP client with [Headers](./auth/headers) auth. Store the full header value (`Bearer ` followed by your Floo API key) in the `FLOO_KEY` environment variable and reference it with `env.`:
+
+```json
+{
+  "name": "floo",
+  "connection_type": "http",
+  "connection_string": "https://api.getfloo.com/mcp",
+  "auth_type": "headers",
+  "headers": {
+    "Authorization": "env.FLOO_KEY"
+  },
+  "tools_to_execute": ["*"]
+}
+```
+
+Once connected, Floo's tools (for example `list_apps`, `create_app` and `create_deploy`) are discoverable and executable through the gateway like any other MCP client's. See the [Floo MCP guide](https://getfloo.com/docs/guides/mcp) for the full tool list.
+
 #### Session Stickiness (HTTP only)
 
 For a **server-level** client (`auth_type` `oauth`, `headers`, or `none` — not the per-user auth types below, which are always per-call regardless of this setting), `needs_session_stickiness` controls whether Bifrost holds one persistent upstream connection or dials fresh for every tool call:
