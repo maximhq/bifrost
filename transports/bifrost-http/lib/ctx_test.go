@@ -33,6 +33,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 // testHandlerStore is a minimal HandlerStore for ctx tests.
@@ -1933,7 +1934,7 @@ func gwKey(name string, weight float64) schemas.Key {
 // storeGovernance writes gov's rate limits, customers, teams, virtual keys (with their provider
 // configs, allowed keys resolved by key ID) and budgets to c's config store, as the governance API
 // would, and refreshes the keys, teams and customers into c's live store, which reads their limits
-// with them. Limits nested under a key, team or customer are written once, by ID.
+// with them. Limits nested under a key, team or customer are written once, by ID; a key's as its limit.
 func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) {
 	t.Helper()
 	must := func(err error, what string) {
@@ -1956,11 +1957,10 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 	}
 	for _, vk := range gov.VirtualKeys {
 		if vk.RateLimit != nil {
-			rateLimits[vk.RateLimit.ID] = *vk.RateLimit
+			delete(rateLimits, vk.RateLimit.ID)
 		}
 		for _, b := range vk.Budgets {
-			b.VirtualKeyID = &vk.ID
-			budgets[b.ID] = b
+			delete(budgets, b.ID)
 		}
 	}
 	for _, rl := range rateLimits {
@@ -1978,12 +1978,19 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 		refs = append(refs, livestore.Ref{Kind: livestore.KindTeam, ID: team.ID})
 	}
 	for _, vk := range gov.VirtualKeys {
-		configs := vk.ProviderConfigs
-		vk.Team, vk.Customer, vk.RateLimit, vk.Budgets, vk.ProviderConfigs = nil, nil, nil, nil, nil
+		configs, budgets := vk.ProviderConfigs, slices.Clone(vk.Budgets)
+		for i := range budgets {
+			budgets[i].ID = "" // an ID names a window the key has already
+		}
+		limit := configstore.ModelConfigLimitEdit{V2LimitEdit: configstoreTables.V2LimitEdit{Budgets: &budgets, RateLimit: vk.RateLimit}}
+		vk.Team, vk.Customer, vk.RateLimitID, vk.RateLimit, vk.Budgets, vk.ProviderConfigs = nil, nil, nil, nil, nil, nil
 		must(store.CreateVirtualKey(ctx, &vk), "virtual key "+vk.ID)
 		for _, pc := range configs {
 			pc.VirtualKeyID = vk.ID
 			must(store.CreateVirtualKeyProviderConfig(ctx, &pc), "provider config of "+vk.ID)
+		}
+		if len(budgets) > 0 || limit.RateLimit != nil {
+			must(saveKeyLimit(store, vk.ID, limit, true), "limit of "+vk.ID)
 		}
 		refs = append(refs, livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
 	}
@@ -1991,6 +1998,15 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 		must(store.CreateBudget(ctx, &b), "budget "+b.ID)
 	}
 	must(c.LiveStore.Refresh(ctx, refs), "refresh")
+}
+
+// saveKeyLimit saves the limit a virtual key has on every provider and model, under the ID "limit-" and the key's.
+func saveKeyLimit(store configstore.ConfigStore, vkID string, edit configstore.ModelConfigLimitEdit, create bool) error {
+	return store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
+		_, err := configstore.SaveModelConfigLimit(context.Background(), store, tx, &configstoreTables.TableModelConfig{
+			ID: "limit-" + vkID, ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &vkID}, edit, create)
+		return err
+	})
 }
 
 // editVirtualKey replaces a stored key's provider configs with edited's and refreshes the key, the
@@ -2020,16 +2036,15 @@ func (g *gateway) editVirtualKey(edited configstoreTables.TableVirtualKey) {
 	}
 }
 
-// editRateLimit writes edited over a stored rate limit and refreshes it, the way the rate limit API
+// editRateLimit saves edited as the rate limit of a stored key and refreshes the key, the way the virtual key API
 // applies an edit: the limit's settings change and its live usage carries on.
-func (g *gateway) editRateLimit(edited configstoreTables.TableRateLimit) {
+func (g *gateway) editRateLimit(vkID string, edited configstoreTables.TableRateLimit) {
 	g.t.Helper()
-	ctx := context.Background()
-	if err := g.config.ConfigStore.UpdateRateLimit(ctx, &edited); err != nil {
-		g.t.Fatalf("writing rate limit %s: %v", edited.ID, err)
+	if err := saveKeyLimit(g.config.ConfigStore, vkID, configstore.ModelConfigLimitEdit{V2LimitEdit: configstoreTables.V2LimitEdit{RateLimit: &edited}}, false); err != nil {
+		g.t.Fatalf("editing the rate limit of %s: %v", vkID, err)
 	}
-	if err := g.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindRateLimit, ID: edited.ID}}); err != nil {
-		g.t.Fatalf("refreshing rate limit %s: %v", edited.ID, err)
+	if err := g.config.LiveStore.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: vkID}}); err != nil {
+		g.t.Fatalf("refreshing %s: %v", vkID, err)
 	}
 }
 
@@ -3241,6 +3256,22 @@ func TestGatewayKeyIDsShrunkToOneKeyDropsTheSessionsKey(t *testing.T) {
 	requireGWHits(t, u, map[string]int{"sk-a1": 2, "sk-a2": 0})
 }
 
+// keyUse is what the virtual key vkID has used, the most any window of its limits counted of each unit.
+func keyUse(t *testing.T, store governance.GovernanceStore, vkID string) (used governance.CounterUsage) {
+	t.Helper()
+	local, ok := store.(*governance.LocalGovernanceStore)
+	if !ok {
+		t.Fatalf("the governance store is a %T", store)
+	}
+	for _, limit := range local.ScopedLimits(configstoreTables.ModelConfigScopeVirtualKey, vkID) {
+		_, windows := local.LimitUse(schemas.LimitRef{ID: limit.ID}, nil)
+		for _, w := range windows {
+			used.Cost, used.Tokens, used.Requests = max(used.Cost, w.Cost), max(used.Tokens, w.Tokens), max(used.Requests, w.Requests)
+		}
+	}
+	return used
+}
+
 // A governance refusal drops the binding the refused turn followed. vk1 weights A=1, B=0 and allows
 // two requests: turn 1 binds the session to A; with the weights then moved to A=0, B=1, turn 2
 // still follows the binding to A against routing's proposal of B. The third turn finds vk1's request
@@ -3278,7 +3309,7 @@ func TestGatewayGovernanceRefusalDropsTheBinding(t *testing.T) {
 	// Usage is charged after the response, off the request path; wait until both requests count.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if used := store.LoadRateLimit(t.Context(), rateLimit.ID); used != nil && used.RequestCurrentUsage >= 2 {
+		if keyUse(t, store, "vk1").Requests >= 2 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -3296,7 +3327,7 @@ func TestGatewayGovernanceRefusalDropsTheBinding(t *testing.T) {
 	}
 
 	raised := limit(100)
-	g.editRateLimit(raised)
+	g.editRateLimit("vk1", raised)
 	r = g.send(gwCall{model: "m", headers: vkHeaders("vk1", "s")})
 	requireServedBy(t, r, gwB)
 	if r.info.IsFallback {
@@ -3436,16 +3467,19 @@ func TestGatewayDirectKeyUnderAVirtualKeyIsStillCharged(t *testing.T) {
 	requireGWHits(t, u, map[string]int{"sk-caller": 1, "sk-o1": 0, "sk-o2": 0})
 
 	store := g.governance.GetGovernanceStore()
+	limits := store.(*governance.LocalGovernanceStore).ScopedLimits(configstoreTables.ModelConfigScopeVirtualKey, "vk1")
+	if len(limits) != 1 || len(limits[0].Windows) != 1 || limits[0].Windows[0].MaxCost == nil || *limits[0].Windows[0].MaxCost != budget.MaxLimit {
+		t.Fatalf("vk1 does not have its budget: %+v", limits)
+	}
 	price := catalog.GetPricingEntryForModel("gpt-4o-mini", schemas.OpenAI)
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		used := store.LoadRateLimit(t.Context(), rateLimit.ID)
-		spent := store.LoadBudget(t.Context(), budget.ID)
-		if used != nil && spent != nil && used.RequestCurrentUsage == 1 && spent.CurrentUsage > 0 {
+		used := keyUse(t, store, "vk1")
+		if used.Requests == 1 && used.Cost > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("vk1 was not charged for the direct-key request: rate limit %+v budget %+v (price %+v)", used, spent, price)
+			t.Fatalf("vk1 was not charged for the direct-key request: %+v (price %+v)", used, price)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

@@ -15,15 +15,15 @@ import (
 
 // limitDigest is what the loader decides for one limit: the holder it names and its calendar flag.
 type limitDigest struct {
-	key, team, customer, modelConfig string
-	calendar                         bool
+	team, customer, modelConfig string
+	calendar                    bool
 }
 
 // budgetDigests digests budget records by ID.
 func budgetDigests(rows []*Budget) map[string]limitDigest {
 	out := make(map[string]limitDigest, len(rows))
 	for _, b := range rows {
-		out[b.ID] = limitDigest{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
+		out[b.ID] = limitDigest{BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
 	}
 	return out
 }
@@ -32,7 +32,7 @@ func budgetDigests(rows []*Budget) map[string]limitDigest {
 func rateLimitDigests(rows []*RateLimit) map[string]limitDigest {
 	out := make(map[string]limitDigest, len(rows))
 	for _, r := range rows {
-		out[r.ID] = limitDigest{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
+		out[r.ID] = limitDigest{RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
 	}
 	return out
 }
@@ -73,7 +73,6 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 	require.NoError(t, err)
 	require.Equal(t, budgets, budgetDigests(byID), "budgets by ID")
 	for path, read := range map[string]func() ([]*Budget, error){
-		"keys":         func() ([]*Budget, error) { return LimitReads{}.BudgetsByKeys(ctx, db, []string{"vk-a", "vk-b"}) },
 		"teams":        func() ([]*Budget, error) { return LimitReads{}.BudgetsByTeams(ctx, db, []string{"team-a"}) },
 		"customers":    func() ([]*Budget, error) { return LimitReads{}.BudgetsByCustomers(ctx, db, []string{"cust-a"}) },
 		"modelConfigs": func() ([]*Budget, error) { return LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"}) },
@@ -102,7 +101,6 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 	require.NoError(t, err)
 	require.Equal(t, rateLimits, rateLimitDigests(byIDRates), "rate limits by ID")
 	for path, read := range map[string]func() ([]*RateLimit, error){
-		"keys":         func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByKeys(ctx, db, []string{"vk-a"}) },
 		"teams":        func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByTeams(ctx, db, []string{"team-a"}) },
 		"customers":    func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByCustomers(ctx, db, []string{"cust-a"}) },
 		"modelConfigs": func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"}) },
@@ -120,7 +118,8 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 // in one query, whose SQL both dialects must accept and answer alike.
 func TestLimitReadPathsAgree(t *testing.T) {
 	sqliteBudgets, sqliteRateLimits := limitReadPaths(t, newProviderDB(t, nil).DB())
-	require.Equal(t, limitDigest{key: "vk-a", calendar: true}, sqliteBudgets["b-pc"], "a provider config's budget names its key")
+	require.Equal(t, limitDigest{team: "team-a", calendar: true}, sqliteBudgets["b-team"])
+	require.NotContains(t, sqliteBudgets, "b-pc", "a limit with windows was made from a key's")
 	require.NotContains(t, sqliteRateLimits, "rl-prov", "a limit with windows was made from a provider's")
 	t.Run("postgres", func(t *testing.T) {
 		budgets, rateLimits := limitReadPaths(t, newPostgresConfigStore(t).DB())
@@ -154,7 +153,7 @@ func buildOwnerFlags(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]
 		{"o-1", "b-orphan", "rl-orphan", false}, // an unaligned owner alone leaves the flag off...
 		{"o-2", "b-orphan", "", true},           // ...one aligned owner turns it on
 		{"o-3", "b-bu", "", false},              // an unheld budget with only unaligned owners stays rolling
-		{"o-4", "b-key-b", "rl-team", true},     // a registry holder's limit keeps its holder's flag
+		{"o-4", "b-rolling", "rl-team", true},   // a registry holder's limit keeps its holder's flag
 		{"o-5", "b-prov", "rl-prov", true},      // a provider's are not read, whoever else holds them
 	} {
 		require.NoError(t, db.Exec("INSERT INTO build_limit_owners (id, budget_id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?, ?)",
@@ -269,7 +268,7 @@ func buildParents(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]par
 		{"INSERT INTO build_gadget_budgets (gadget_id, budget_id) VALUES (?, ?)", []any{42, "b-both"}},
 		{"INSERT INTO build_gadget_budgets (gadget_id, budget_id) VALUES (?, ?)", []any{7, "b-gadget"}},
 		{"INSERT INTO build_gadget_budgets (gadget_id, budget_id) VALUES (?, ?)", []any{42, "b-gadget"}},
-		{"INSERT INTO build_gadget_budgets (gadget_id, budget_id) VALUES (?, ?)", []any{42, "b-key"}},
+		{"INSERT INTO build_gadget_budgets (gadget_id, budget_id) VALUES (?, ?)", []any{42, "b-team"}},
 	} {
 		require.NoError(t, db.Exec(stmt.sql, stmt.args...).Error)
 	}
@@ -327,7 +326,7 @@ func TestBuildOwnersWithAParentNameTheirHolder(t *testing.T) {
 	require.Equal(t, parentDigest{widget + "w-1", true}, budgets["b-widget"], "two holders of one owner: the lower ID, aligned since w-2 is")
 	require.Equal(t, parentDigest{widget + "w-2", true}, budgets["b-both"], "two owners: the first one's holder")
 	require.Equal(t, parentDigest{gadget + NumericID(42), true}, budgets["b-gadget"], "numeric holders sort as text: 42 before 7")
-	require.Equal(t, parentDigest{gadget + NumericID(42), true}, budgets["b-key"], "a key's budget names the build's holder too, with the key's flag")
+	require.Equal(t, parentDigest{gadget + NumericID(42), true}, budgets["b-team"], "a team's budget names the build's holder too, with the team's flag")
 	require.Equal(t, parentDigest{}, budgets["b-orphan"])
 	require.Equal(t, parentDigest{widget + "w-2", true}, rateLimits["rl-widget"])
 	require.Equal(t, parentDigest{widget + "w-1", true}, rateLimits["rl-team"], "a team's rate limit names the build's holder too, with the team's flag")
@@ -335,7 +334,7 @@ func TestBuildOwnersWithAParentNameTheirHolder(t *testing.T) {
 	require.Equal(t, parentDigest{}, rateLimits["rl-orphan"])
 	require.Equal(t, map[string][]string{
 		"budgets of w-1, w-2":     {"b-both", "b-widget", "b-widget"},
-		"budgets of 7, 42":        {"b-both", "b-gadget", "b-gadget", "b-key"},
+		"budgets of 7, 42":        {"b-both", "b-gadget", "b-gadget", "b-team"},
 		"rate limits of w-1, w-2": {"rl-team", "rl-widget"},
 		"rate limits of 7, 42":    {"rl-gadget"},
 	}, children)

@@ -653,6 +653,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_batch_jobs_limit_refs_column"}, run: migrationAddBatchJobsLimitRefsColumn},
 	{IDs: []string{"convert_global_model_configs_to_limits"}, run: migrationConvertGlobalModelConfigsToLimits},
 	{IDs: []string{"drop_global_model_config_limit_keys"}, run: migrationDropGlobalModelConfigLimitKeys},
+	{IDs: []string{"convert_virtual_key_model_configs_to_limits"}, run: migrationConvertVirtualKeyModelConfigsToLimits},
+	{IDs: []string{"drop_virtual_key_limit_keys"}, run: migrationDropVirtualKeyLimitKeys},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -3161,31 +3163,16 @@ func migrationAddProviderConfigBudgetRateLimit(ctx context.Context, db *gorm.DB,
 						return fmt.Errorf("failed to create rate_limit_id index: %w", err)
 					}
 				}
-
-				// Create FK constraint for RateLimit (Budget FK is no longer needed - budgets use direct FK on budget table)
-				if !migrator.HasConstraint(&tables.TableVirtualKeyProviderConfig{}, "RateLimit") {
-					if err := migrator.CreateConstraint(&tables.TableVirtualKeyProviderConfig{}, "RateLimit"); err != nil {
-						return fmt.Errorf("failed to create RateLimit FK constraint: %w", err)
-					}
-				}
 			}
 
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			migrator := tx.Migrator()
 
 			// Drop indexes
 			_ = tx.Exec("DROP INDEX IF EXISTS idx_provider_config_budget")
 			_ = tx.Exec("DROP INDEX IF EXISTS idx_provider_config_rate_limit")
-
-			// Drop FK constraints
-			if migrator.HasConstraint(&tables.TableVirtualKeyProviderConfig{}, "RateLimit") {
-				if err := migrator.DropConstraint(&tables.TableVirtualKeyProviderConfig{}, "RateLimit"); err != nil {
-					return fmt.Errorf("failed to drop RateLimit FK constraint: %w", err)
-				}
-			}
 
 			// Drop columns via raw SQL (budget_id no longer on struct)
 			_ = tx.Exec("ALTER TABLE governance_virtual_key_provider_configs DROP COLUMN IF EXISTS budget_id")
@@ -9026,11 +9013,7 @@ func migrationAddMultiBudgetTables(ctx context.Context, db *gorm.DB, logger sche
 				}
 			}
 
-			// Drop legacy budget_id columns BEFORE creating FK constraints.
-			// On SQLite, ALTER TABLE RENAME propagates into FK references in other tables.
-			// If we create FK constraints on governance_budgets first, then rename the
-			// parent table during the legacy column drop (table rebuild), SQLite updates
-			// those FK references to point at the temporary backup table name.
+			// The budgets get no foreign key to their key or provider config: a budget a limit was made from outlives them.
 			if err := dropLegacyBudgetColumn(tx, "governance_virtual_keys"); err != nil {
 				return err
 			}
@@ -9038,19 +9021,6 @@ func migrationAddMultiBudgetTables(ctx context.Context, db *gorm.DB, logger sche
 				return err
 			}
 
-			// Create FK constraints with CASCADE delete (defined on parent structs).
-			// Must happen after legacy column drops so SQLite rename propagation
-			// cannot corrupt these FK references.
-			if !mg.HasConstraint(&tables.TableVirtualKey{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableVirtualKey{}, "Budgets"); err != nil {
-					return fmt.Errorf("failed to create FK constraint for VirtualKey -> Budgets: %w", err)
-				}
-			}
-			if !mg.HasConstraint(&tables.TableVirtualKeyProviderConfig{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableVirtualKeyProviderConfig{}, "Budgets"); err != nil {
-					return fmt.Errorf("failed to create FK constraint for ProviderConfig -> Budgets: %w", err)
-				}
-			}
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
@@ -9064,7 +9034,7 @@ func migrationAddMultiBudgetTables(ctx context.Context, db *gorm.DB, logger sche
 			return nil
 		},
 	}})
-	// SQLite workaround: GORM's CreateConstraint rebuilds the table via DROP+RENAME
+	// SQLite workaround: dropping a legacy column rebuilds its table via DROP+RENAME
 	// inside a transaction. The DROP fails when other tables have FKs pointing at the
 	// target table and foreign_keys is ON. PRAGMA foreign_keys cannot be changed inside
 	// a transaction, so we disable it before the migrator opens its transaction.

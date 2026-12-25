@@ -245,7 +245,7 @@ func TestBumpBudgetUsage_NoLostIncrements(t *testing.T) {
 	}
 	wg.Wait()
 
-	final := store.LoadBudget(context.Background(), budgetID)
+	final := loadBudget(t, store, budgetID)
 	require.NotNil(t, final)
 	assert.Equal(t, expected, final.CurrentUsage, "CurrentUsage must equal total increments — any shortfall is a dropped write")
 }
@@ -274,7 +274,7 @@ func TestBumpRateLimitUsage_NoLostIncrements(t *testing.T) {
 	}
 	wg.Wait()
 
-	final := store.LoadRateLimit(context.Background(), rlID)
+	final := loadRateLimit(t, store, rlID)
 	require.NotNil(t, final)
 	assert.Equal(t, int64(goroutines*perGoroutine)*tokensPerCall, final.TokenCurrentUsage, "TokenCurrentUsage dropped increments")
 	assert.Equal(t, int64(goroutines*perGoroutine), final.RequestCurrentUsage, "RequestCurrentUsage dropped increments")
@@ -316,7 +316,7 @@ func TestResetBudgetAt_ConcurrentResettersCollapse(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, int64(1), successes.Load(), "exactly one resetter should win the CAS when all target the same newLastReset")
-	final := store.LoadBudget(context.Background(), budgetID)
+	final := loadBudget(t, store, budgetID)
 	require.NotNil(t, final)
 	assert.Equal(t, 0.0, final.CurrentUsage)
 	assert.True(t, final.LastReset.Equal(newLastReset))
@@ -371,7 +371,7 @@ func TestAdoptCalendarAlignmentInMemoryPreservesConcurrentSpend(t *testing.T) {
 
 	assert.True(t, adopted, "a window opened before the boundary must be adopted")
 
-	live := store.LoadBudget(ctx, budget.ID)
+	live := loadBudget(t, store, budget.ID)
 	require.NotNil(t, live)
 	assert.True(t, live.LastReset.Equal(monthStart), "the window is re-anchored on the boundary")
 	assert.Equal(t, float64(bumps), live.CurrentUsage,
@@ -387,12 +387,12 @@ func TestApplyBaselinesPreservesChargesAndWindows(t *testing.T) {
 	putBudget(t, store, "budget", &configstoreTables.TableBudget{ID: "budget", CurrentUsage: 107, LastReset: boundary})
 	setBudgetBaseline(t, store, "budget", 100)
 	require.True(t, store.ApplyBudgetBaselineWithResetEpoch(ctx, "budget", 150, boundary, 0))
-	require.Equal(t, 157.0, store.LoadBudget(ctx, "budget").CurrentUsage)
+	require.Equal(t, 157.0, loadBudget(t, store, "budget").CurrentUsage)
 	next := boundary.Add(time.Hour)
 	_, reset := store.ResetBudgetAt(ctx, "budget", next)
 	require.True(t, reset)
 	require.False(t, store.ApplyBudgetBaselineWithResetEpoch(ctx, "budget", 200, boundary, 0))
-	require.Zero(t, store.LoadBudget(ctx, "budget").CurrentUsage)
+	require.Zero(t, loadBudget(t, store, "budget").CurrentUsage)
 	budgetLastDB, _ := budgetBaseline(store, "budget")
 	require.Zero(t, budgetLastDB)
 	putRateLimit(t, store, "rate", &configstoreTables.TableRateLimit{ID: "rate", TokenCurrentUsage: 11, RequestCurrentUsage: 7, TokenLastReset: next, RequestLastReset: boundary})
@@ -400,8 +400,8 @@ func TestApplyBaselinesPreservesChargesAndWindows(t *testing.T) {
 	tokens, requests := store.ApplyRateLimitBaselinesWithResetEpochs(ctx, "rate", 200, 10, boundary, boundary, 0, 0)
 	require.False(t, tokens)
 	require.True(t, requests)
-	require.Equal(t, int64(11), store.LoadRateLimit(ctx, "rate").TokenCurrentUsage)
-	require.Equal(t, int64(12), store.LoadRateLimit(ctx, "rate").RequestCurrentUsage)
+	require.Equal(t, int64(11), loadRateLimit(t, store, "rate").TokenCurrentUsage)
+	require.Equal(t, int64(12), loadRateLimit(t, store, "rate").RequestCurrentUsage)
 	tokenLastDB, requestLastDB, _ := rateLimitBaselines(store, "rate")
 	require.Zero(t, tokenLastDB)
 	require.Equal(t, int64(10), requestLastDB)
@@ -436,11 +436,11 @@ func TestApplyBaselinesConcurrentReset(t *testing.T) {
 		}()
 		close(start)
 		wg.Wait()
-		require.Zero(t, store.LoadBudget(ctx, "budget").CurrentUsage)
+		require.Zero(t, loadBudget(t, store, "budget").CurrentUsage)
 		budgetLastDB, _ := budgetBaseline(store, "budget")
 		require.Zero(t, budgetLastDB)
-		require.Zero(t, store.LoadRateLimit(ctx, "rate").TokenCurrentUsage)
-		require.Zero(t, store.LoadRateLimit(ctx, "rate").RequestCurrentUsage)
+		require.Zero(t, loadRateLimit(t, store, "rate").TokenCurrentUsage)
+		require.Zero(t, loadRateLimit(t, store, "rate").RequestCurrentUsage)
 		tokenLastDB, requestLastDB, _ := rateLimitBaselines(store, "rate")
 		require.Zero(t, tokenLastDB)
 		require.Zero(t, requestLastDB)
@@ -463,7 +463,7 @@ func TestResetRateLimitAtClearsOnlyTheCounterItResets(t *testing.T) {
 	require.True(t, reset.TokenReset())
 	require.False(t, reset.RequestReset())
 
-	rate := store.LoadRateLimit(ctx, "rate")
+	rate := loadRateLimit(t, store, "rate")
 	require.Zero(t, rate.TokenCurrentUsage)
 	require.True(t, rate.TokenLastReset.Equal(tokenNext))
 	require.Equal(t, int64(30), rate.RequestCurrentUsage, "a token reset cleared request usage")
@@ -550,12 +550,12 @@ func TestLimitRefreshKeepsConcurrentCharges(t *testing.T) {
 	n := charged.Load()
 	require.GreaterOrEqual(t, chargedAtStart, int64(workers), "a worker did not charge before the refreshes began")
 	require.GreaterOrEqual(t, chargedAtEnd-chargedAtStart, int64(refreshes), "a refresh ran without a charge since the one before it")
-	require.Equal(t, float64(n), store.LoadBudget(ctx, "budget").CurrentUsage)
-	live := store.LoadRateLimit(ctx, "rate")
+	require.Equal(t, float64(n), loadBudget(t, store, "budget").CurrentUsage)
+	live := loadRateLimit(t, store, "rate")
 	require.Equal(t, n, live.TokenCurrentUsage)
 	require.Equal(t, n, live.RequestCurrentUsage)
 	lastStep := int64((refreshes-1)%2 + 1)
-	require.Equal(t, budget.MaxLimit+float64(lastStep), store.LoadBudget(ctx, "budget").MaxLimit, "the last refresh's budget setting is not in force")
+	require.Equal(t, budget.MaxLimit+float64(lastStep), loadBudget(t, store, "budget").MaxLimit, "the last refresh's budget setting is not in force")
 	require.Equal(t, *rate.TokenMaxLimit+lastStep, *live.TokenMaxLimit, "the last refresh's rate-limit setting is not in force")
 }
 
@@ -566,7 +566,6 @@ func TestLimitRefreshKeepsConcurrentCharges(t *testing.T) {
 func TestSeedConfigPublishesUsageWithItsBaseline(t *testing.T) {
 	for _, dimension := range []string{"budget", "rate limit"} {
 		t.Run(dimension, func(t *testing.T) {
-			ctx := context.Background()
 			for range 100 {
 				store := newStandaloneStore(t)
 				done := make(chan struct{})
@@ -588,10 +587,10 @@ func TestSeedConfigPublishesUsageWithItsBaseline(t *testing.T) {
 					var held, loaded bool
 					if dimension == "budget" {
 						st, held = store.BudgetState("seed")
-						loaded = store.LoadBudget(ctx, "seed") != nil
+						loaded = loadBudget(t, store, "seed") != nil
 					} else {
 						st, held = store.RateLimitState("seed")
-						loaded = store.LoadRateLimit(ctx, "seed") != nil
+						loaded = loadRateLimit(t, store, "seed") != nil
 					}
 					if held {
 						require.Equal(t, st.Usage, st.LastDBUsage, "a capture saw seeded usage without its baseline")
@@ -632,19 +631,19 @@ func TestSeedConfigPreservesUsageAndReset(t *testing.T) {
 		}()
 		close(start)
 		wg.Wait()
-		b := store.LoadBudget(ctx, budget.ID)
-		r := store.LoadRateLimit(ctx, rate.ID)
+		b := loadBudget(t, store, budget.ID)
+		r := loadRateLimit(t, store, rate.ID)
 		requireBaselinesMatch(t, store, budget.ID, b, rate.ID, r)
 		require.NoError(t, store.BumpBudgetUsageBy(ctx, budget.ID, 7))
 		require.NoError(t, store.BumpRateLimitUsageBy(ctx, rate.ID, 11, 3))
 		reloadBudget(t, store, budget.ID, budget)
 		reloadRateLimit(t, store, rate.ID, rate)
-		require.Equal(t, b.CurrentUsage+7, store.LoadBudget(ctx, budget.ID).CurrentUsage)
-		require.Equal(t, b.LastReset, store.LoadBudget(ctx, budget.ID).LastReset)
-		require.Equal(t, r.TokenCurrentUsage+11, store.LoadRateLimit(ctx, rate.ID).TokenCurrentUsage)
-		require.Equal(t, r.RequestCurrentUsage+3, store.LoadRateLimit(ctx, rate.ID).RequestCurrentUsage)
-		require.Equal(t, r.TokenLastReset, store.LoadRateLimit(ctx, rate.ID).TokenLastReset)
-		require.Equal(t, r.RequestLastReset, store.LoadRateLimit(ctx, rate.ID).RequestLastReset)
+		require.Equal(t, b.CurrentUsage+7, loadBudget(t, store, budget.ID).CurrentUsage)
+		require.Equal(t, b.LastReset, loadBudget(t, store, budget.ID).LastReset)
+		require.Equal(t, r.TokenCurrentUsage+11, loadRateLimit(t, store, rate.ID).TokenCurrentUsage)
+		require.Equal(t, r.RequestCurrentUsage+3, loadRateLimit(t, store, rate.ID).RequestCurrentUsage)
+		require.Equal(t, r.TokenLastReset, loadRateLimit(t, store, rate.ID).TokenLastReset)
+		require.Equal(t, r.RequestLastReset, loadRateLimit(t, store, rate.ID).RequestLastReset)
 		requireBaselinesMatch(t, store, budget.ID, b, rate.ID, r)
 	}
 }
@@ -668,7 +667,6 @@ func requireBaselinesMatch(t *testing.T, store *LocalGovernanceStore, budgetID s
 func TestDeleteConfigDropsUsageWithItsBaseline(t *testing.T) {
 	for _, dimension := range []string{"budget", "rate limit"} {
 		t.Run(dimension, func(t *testing.T) {
-			ctx := context.Background()
 			for range 100 {
 				store := newStandaloneStore(t)
 				reloadBudget(t, store, "seed", &configstoreTables.TableBudget{ID: "seed", CurrentUsage: 100})
@@ -692,10 +690,10 @@ func TestDeleteConfigDropsUsageWithItsBaseline(t *testing.T) {
 					var held, loaded bool
 					if dimension == "budget" {
 						st, held = store.BudgetState("seed")
-						loaded = store.LoadBudget(ctx, "seed") != nil
+						loaded = loadBudget(t, store, "seed") != nil
 					} else {
 						st, held = store.RateLimitState("seed")
-						loaded = store.LoadRateLimit(ctx, "seed") != nil
+						loaded = loadRateLimit(t, store, "seed") != nil
 					}
 					if held {
 						require.Equal(t, st.Usage, st.LastDBUsage, "a capture saw the counter without its baseline")
@@ -712,7 +710,6 @@ func TestDeleteConfigDropsUsageWithItsBaseline(t *testing.T) {
 // TestSeedConfigConcurrentDeletion races a refresh of a limit's row against its removal and leaves
 // either a complete seeded pair or no record, counter or baseline, whichever finishes last.
 func TestSeedConfigConcurrentDeletion(t *testing.T) {
-	ctx := context.Background()
 	for range 200 {
 		store := newStandaloneStore(t)
 		var wg sync.WaitGroup
@@ -734,7 +731,7 @@ func TestSeedConfigConcurrentDeletion(t *testing.T) {
 		wg.Wait()
 		lastDB, held := budgetBaseline(store, "budget")
 		_, recorded := store.live.Collections.Budgets.Get("budget")
-		if budget := store.LoadBudget(ctx, "budget"); budget != nil {
+		if budget := loadBudget(t, store, "budget"); budget != nil {
 			require.True(t, held)
 			require.Equal(t, budget.CurrentUsage, lastDB)
 		} else {
@@ -743,7 +740,7 @@ func TestSeedConfigConcurrentDeletion(t *testing.T) {
 		}
 		tokenLastDB, requestLastDB, held := rateLimitBaselines(store, "rate")
 		_, recorded = store.live.Collections.RateLimits.Get("rate")
-		if rate := store.LoadRateLimit(ctx, "rate"); rate != nil {
+		if rate := loadRateLimit(t, store, "rate"); rate != nil {
 			require.True(t, held)
 			require.Equal(t, rate.TokenCurrentUsage, tokenLastDB)
 			require.Equal(t, rate.RequestCurrentUsage, requestLastDB)
@@ -759,8 +756,7 @@ func TestSeedConfigConcurrentDeletion(t *testing.T) {
 // owner's budgets and rate limit with it and hands each to the store as a limit row, whichever kind
 // of owner holds it.
 func TestOwnerCacheMissRefresh(t *testing.T) {
-	ctx := context.Background()
-	for _, owner := range []string{"team", "customer", "virtual key", "virtual key provider"} {
+	for _, owner := range []string{"team", "customer"} {
 		t.Run(owner, func(t *testing.T) {
 			for _, mode := range []string{"existing limits", "new limits"} {
 				t.Run(mode, func(t *testing.T) {
@@ -798,15 +794,8 @@ func TestOwnerCacheMissRefresh(t *testing.T) {
 						h.putTeam(&configstoreTables.TableTeam{ID: "team", Name: "team", Budgets: budgets, RateLimit: &rate})
 					case "customer":
 						h.putCustomer(&configstoreTables.TableCustomer{ID: "customer", Name: "customer", Budgets: budgets, RateLimit: &rate})
-					case "virtual key":
-						h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "key", Name: "key", Value: *schemas.NewSecretVar("sk-bf-test"), Budgets: budgets, RateLimit: &rate})
-					case "virtual key provider":
-						h.putVirtualKey(&configstoreTables.TableVirtualKey{
-							ID: "key", Name: "key", Value: *schemas.NewSecretVar("sk-bf-test"),
-							ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{Provider: "openai", Budgets: budgets, RateLimit: &rate}},
-						})
 					}
-					requireLimitAccounting(t, &wantBudget, &wantRate, store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID))
+					requireLimitAccounting(t, &wantBudget, &wantRate, loadBudget(t, store, budget.ID), loadRateLimit(t, store, rate.ID))
 				})
 			}
 		})

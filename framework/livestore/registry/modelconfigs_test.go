@@ -29,7 +29,7 @@ func TestModelConfigsPageAndScope(t *testing.T) {
 		&tables.TableModelConfig{ID: "mc-c", ModelName: "claude-3", Provider: ptr("anthropic"), Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1")},
 		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"), RateLimitID: ptr("rl-mc"), BudgetID: ptr("legacy-b"), CalendarAligned: true},
 		&tables.TableModelConfig{ID: "mc-global", ModelName: "gpt-4o"},
-		&tables.TableModelConfig{ID: "mc-b", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1")},
+		&tables.TableModelConfig{ID: "mc-b", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeProject, ScopeID: ptr("vk-1")},
 	)
 	held := budgetRow("mcb-1", 5)
 	held.ModelConfigID = ptr("mc-a")
@@ -55,16 +55,16 @@ func TestModelConfigsPageAndScope(t *testing.T) {
 	require.Equal(t, ModelConfigScopeKey(tables.ModelConfigScopeProject, "p-1"), ModelConfigScope(project))
 	require.Equal(t, ptr("openai"), keyScoped.Provider)
 	require.Equal(t, "vk-1", keyScoped.ScopeID)
-	require.Equal(t, tables.ModelConfigScopeVirtualKey+"\x00vk-1", ModelConfigScope(keyScoped))
+	require.Equal(t, tables.ModelConfigScopeProject+"\x00vk-1", ModelConfigScope(keyScoped))
 	require.Equal(t, ptr("anthropic"), anthropic.Provider)
 
 	rows, err := ModelConfigsByID(ctx, db, []string{"mc-c", "missing"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-c"}, modelConfigIDsOf(rows))
-	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, []string{"vk-1", "vk-2"})
+	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeProject, []string{"vk-1", "vk-2"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-b"}, modelConfigIDsOf(rows), "only configs scoped to the keys")
-	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, []string{"mc-a"})
+	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeProject, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Empty(t, rows, "a global config is no key's, whatever its ID")
 }
@@ -78,7 +78,7 @@ func TestModelConfigFromTableDefaultsToGlobal(t *testing.T) {
 	require.Equal(t, "rl-1", rec.RateLimitID)
 	require.Equal(t, []string{"b-1"}, rec.BudgetIDs)
 
-	rec = ModelConfigFromTable(&tables.TableModelConfig{ID: "mc-2", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-9")}, nil)
-	require.Equal(t, tables.ModelConfigScopeVirtualKey, rec.Scope)
+	rec = ModelConfigFromTable(&tables.TableModelConfig{ID: "mc-2", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("vk-9")}, nil)
+	require.Equal(t, tables.ModelConfigScopeProject, rec.Scope)
 	require.Equal(t, "vk-9", rec.ScopeID)
 }

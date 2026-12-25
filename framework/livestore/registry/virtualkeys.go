@@ -10,10 +10,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// VirtualKey is one virtual key as request handling reads it. What other records own is named by
-// ID: the team, customer and business unit it sits under, and its budgets and rate limit, whose
-// settings and usage live with those records. What it may use is its grant set, named by ID and
-// shared with every owner granted the same; what funds each provider it may use stays here.
+// VirtualKey is one virtual key as request handling reads it. The team, customer and business unit it
+// sits under are named by ID. What it may use is its grant set, named by ID and shared with every
+// owner granted the same. The limits it is held to are records of their own (Limit), found by its ID;
+// CalendarAligned is the switch a new one of them takes.
 type VirtualKey struct {
 	ID, Name string
 	// Value is the key's resolved value; "" when an env or vault reference could not be
@@ -32,14 +32,9 @@ type VirtualKey struct {
 	CustomerID             string
 	BusinessUnitID         string
 	CreatedByUserID        string
-	RateLimitID            string
-	BudgetIDs              []string
 	// Grants is the key's grant set, the one copy every key granted the same things shares (the
 	// store interns it as the key publishes).
 	Grants *GrantSet
-	// ProviderLimits fund the key's provider configs, one per config in the order of its grant
-	// set's Providers.
-	ProviderLimits []ProviderLimit
 }
 
 // Index names of the virtual key collection, for GetBy and List.
@@ -132,11 +127,10 @@ func virtualKeyIDsWhere(ctx context.Context, db *gorm.DB, column string, ids []s
 }
 
 // VirtualKeyFromTable builds a key's record from its table struct, which must carry its grants;
-// budgetIDs and virtualMCPIDs are the IDs of the budgets it holds directly and the virtual MCPs
-// assigned to it. The record holds its own copy of its grant set, which the store swaps for the
+// virtualMCPIDs are the IDs of the virtual MCPs assigned to it. The record holds its own copy of its grant set, which the store swaps for the
 // shared one as the key publishes. The loader calls it on the rows it read; a gateway without a
 // config store calls it on the keys config.json declares.
-func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualMCPIDs []uint) *VirtualKey {
+func VirtualKeyFromTable(t *tables.TableVirtualKey, virtualMCPIDs []uint) *VirtualKey {
 	k := &VirtualKey{
 		ID:                    t.ID,
 		Name:                  t.Name,
@@ -149,8 +143,6 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 		CustomerID:            deref(t.CustomerID),
 		BusinessUnitID:        deref(t.BusinessUnitID),
 		CreatedByUserID:       deref(t.CreatedByUserID),
-		RateLimitID:           deref(t.RateLimitID),
-		BudgetIDs:             budgetIDs,
 	}
 	if t.ExpiresAt != nil {
 		k.ExpiresAt = t.ExpiresAt.UnixNano()
@@ -162,7 +154,6 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 	set := &GrantSet{AllowAllProviders: t.AllowAllProviders, VirtualMCPIDs: virtualMCPIDs}
 	if t.ProviderConfigs != nil {
 		set.Providers = make([]ProviderGrant, 0, len(t.ProviderConfigs))
-		k.ProviderLimits = make([]ProviderLimit, 0, len(t.ProviderConfigs))
 	}
 	for i := range t.ProviderConfigs {
 		pc := &t.ProviderConfigs[i]
@@ -170,11 +161,6 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 			Provider: pc.Provider, Weight: pc.Weight, AllowedModels: pc.AllowedModels,
 			BlacklistedModels: pc.BlacklistedModels, KeyIDs: pc.KeyIDs(),
 		})
-		limit := ProviderLimit{ConfigID: pc.ID, Provider: pc.Provider, RateLimitID: deref(pc.RateLimitID)}
-		for _, b := range pc.Budgets {
-			limit.BudgetIDs = append(limit.BudgetIDs, b.ID)
-		}
-		k.ProviderLimits = append(k.ProviderLimits, limit)
 	}
 	if t.MCPConfigs != nil {
 		set.MCP = make([]MCPGrant, 0, len(t.MCPConfigs))
@@ -198,15 +184,12 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 	return k
 }
 
-// readVirtualKeys loads the key rows where selects, with their grants, the IDs of the budgets they
-// hold directly and the virtual MCPs assigned to them.
+// readVirtualKeys loads the key rows where selects, with their grants and the virtual MCPs assigned
+// to them.
 func readVirtualKeys(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*VirtualKey, error) {
 	var rows []tables.TableVirtualKey
 	q := db.WithContext(ctx).
 		Preload("ProviderConfigs").
-		Preload("ProviderConfigs.Budgets", func(b *gorm.DB) *gorm.DB {
-			return b.Select("id, provider_config_id").Order("created_at, id")
-		}).
 		Preload("ProviderConfigs.Keys", func(k *gorm.DB) *gorm.DB {
 			return k.Select("id, key_id")
 		}).
@@ -224,10 +207,6 @@ func readVirtualKeys(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gor
 	for i := range rows {
 		ids = append(ids, rows[i].ID)
 	}
-	budgets, err := budgetIDsBy(ctx, db, "virtual_key_id", ids)
-	if err != nil {
-		return nil, err
-	}
 	var assignments []tables.TableVirtualKeyVirtualMCP
 	if err := db.WithContext(ctx).Where(queryscope.InStrings(db, "virtual_key_id", ids)).Find(&assignments).Error; err != nil {
 		return nil, err
@@ -240,7 +219,7 @@ func readVirtualKeys(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gor
 	for i := range rows {
 		assigned := virtualMCPs[rows[i].ID]
 		sort.Slice(assigned, func(a, b int) bool { return assigned[a] < assigned[b] })
-		out = append(out, VirtualKeyFromTable(&rows[i], budgets[rows[i].ID], assigned))
+		out = append(out, VirtualKeyFromTable(&rows[i], assigned))
 	}
 	return out, nil
 }

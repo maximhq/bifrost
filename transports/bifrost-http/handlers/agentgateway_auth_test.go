@@ -87,7 +87,7 @@ func agentAuthRecord(vk *tables.TableVirtualKey) (*registry.VirtualKey, bool) {
 	if vk == nil {
 		return nil, false
 	}
-	return registry.VirtualKeyFromTable(vk, nil, nil), true
+	return registry.VirtualKeyFromTable(vk, nil), true
 }
 
 // newAgentAuthMiddleware returns the agent gateway authentication middleware over store, with

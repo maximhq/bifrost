@@ -181,6 +181,13 @@ func buildTeam(id, name string, budget *configstoreTables.TableBudget) *configst
 	return team
 }
 
+// buildTeamWithRateLimit is a team that names rateLimit.
+func buildTeamWithRateLimit(id, name string, rateLimit *configstoreTables.TableRateLimit) *configstoreTables.TableTeam {
+	team := buildTeam(id, name, nil)
+	team.RateLimit, team.RateLimitID = rateLimit, &rateLimit.ID
+	return team
+}
+
 func buildCustomer(id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableCustomer {
 	customer := &configstoreTables.TableCustomer{
 		ID:   id,
@@ -537,19 +544,6 @@ func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, pr
 	return DecisionAllow, nil
 }
 
-// checkScopedBudgets checks the model configs a named holder set for its own traffic, which is what
-// a grant of that identity resolves to.
-func checkScopedBudgets(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	budgets, _, _ := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model)
-	return gs.CheckBudgets(ctx, budgets, baselines)
-}
-
-// checkScopedRateLimits is checkScopedBudgets for rate limits.
-func checkScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string, tokens, requests map[string]int64) (Decision, error) {
-	_, rateLimits, _ := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model)
-	return gs.CheckRateLimits(ctx, rateLimits, tokens, requests)
-}
-
 // The helpers below stand in for the per-level update methods the store used to expose. Charging
 // bills the limits settled for an attempt, so each of these assembles the limits that level
 // contributes and bills them: the assembly is the caller's half, the charge is shared.
@@ -574,60 +568,35 @@ func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, m
 	gs.ChargeLimits(ctx, limits, used)
 }
 
+// checkScopedLimits checks the limits a named holder set for its own traffic on a model, which is what a grant of
+// that identity resolves to.
+func checkScopedLimits(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string) (Decision, error) {
+	var held GatheredLimits
+	held.Add(gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model))
+	return CheckGatheredLimits(ctx, gs, held)
+}
+
 // scopedModelLimits is what one named scope's model configs impose on a request to this provider
 // and model: that scope alone, so a test can bill it without the deployment's own coming along.
-func scopedModelLimits(gs *LocalGovernanceStore, ctx context.Context, scope, scopeID, model string, provider schemas.ModelProvider) (budgets, rateLimits []schemas.Limit) {
-	providerName := string(provider)
-	var providerArg *string
-	if providerName != "" {
-		providerArg = &providerName
+func scopedModelLimits(gs *LocalGovernanceStore, ctx context.Context, scope, scopeID, model string, provider schemas.ModelProvider) (held GatheredLimits) {
+	held.Add(gs.ScopedModelLimits(ctx, scope, scopeID, grant.LimitOwnerVirtualKeyModelConfig, provider, model))
+	return held
+}
+
+// charge bills usage to what held names, the budgets their cost and the rate limits their tokens and requests.
+func (held GatheredLimits) charge(gs *LocalGovernanceStore, ctx context.Context, usage CounterUsage) error {
+	gs.ChargeLimits(ctx, held.Limits, usage)
+	if err := gs.ChargeBudgets(ctx, held.Budgets, usage.Cost); err != nil {
+		return err
 	}
-	for _, mc := range gs.collectModelConfigsFor(ctx, scope, scopeID, model, providerArg, gs.aliasTargets(ctx, providerArg, model)) {
-		if mc == nil {
-			continue
-		}
-		budgets = append(budgets, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, mc.BudgetIDs...)...)
-		rateLimits = append(rateLimits, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, idList(mc.RateLimitID)...)...)
-	}
-	return budgets, rateLimits
+	return gs.ChargeRateLimits(ctx, held.RateLimits, usage.Tokens, usage.Tokens > 0, usage.Requests > 0)
 }
 
-// chargeScopedBudgets bills a cost to the model configs a named holder set for its own traffic, and
-// chargeScopedRateLimits counts one against them.
-func chargeScopedBudgets(gs *LocalGovernanceStore, ctx context.Context, scope, scopeID, model string, provider schemas.ModelProvider, cost float64) error {
-	budgets, _ := scopedModelLimits(gs, ctx, scope, scopeID, model, provider)
-	return gs.ChargeBudgets(ctx, budgets, cost)
-}
-
-func chargeScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, scope, scopeID, model string, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	_, rateLimits := scopedModelLimits(gs, ctx, scope, scopeID, model, provider)
-	return gs.ChargeRateLimits(ctx, rateLimits, tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
-}
-
-// chargeGrantBudgets bills a cost to what a key's permit is funded by: the key's own, its provider
-// configs' for this provider, and the team and customer it belongs to. chargeGrantRateLimits is
-// its rate-limit counterpart.
-func chargeGrantBudgets(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, cost float64) error {
+// grantLimits is what a key's permit is funded by for a model of a provider: the key's own limits and those of
+// the team and customer it belongs to.
+func grantLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, model string) (held GatheredLimits) {
 	permit := gs.permitForVirtualKey(ctx, vk)
-	ownedBudgets, _, _ := gs.OwnerLimits(ctx, permit)
-	providerBudgets, _, _ := gs.PermitProviderLimits(ctx, permit, provider)
-	return gs.ChargeBudgets(ctx, append(ownedBudgets, providerBudgets...), cost)
-}
-
-// chargeGrantRateLimits counts usage against the rate limits a key's permit is funded by: its own, its provider configs' for this provider, and its team's and customer's.
-func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	permit := gs.permitForVirtualKey(ctx, vk)
-	_, ownedRateLimits, _ := gs.OwnerLimits(ctx, permit)
-	_, providerRateLimits, _ := gs.PermitProviderLimits(ctx, permit, provider)
-	return gs.ChargeRateLimits(ctx, append(ownedRateLimits, providerRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
-}
-
-// checkGrantBudgets checks what a key's grant is funded by: the key's own, its provider configs' for
-// this provider, and the team and customer it belongs to. Both halves, since the grant carries only
-// what is per-provider and the rest comes from the store.
-func checkGrantBudgets(gs *LocalGovernanceStore, bifrostCtx *schemas.BifrostContext, vk *registry.VirtualKey, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	permit := gs.permitForVirtualKey(bifrostCtx, vk)
-	ownedBudgets, _, _ := gs.OwnerLimits(bifrostCtx, permit)
-	providerBudgets, _, _ := gs.PermitProviderLimits(bifrostCtx, permit, provider)
-	return gs.CheckBudgets(bifrostCtx, append(ownedBudgets, providerBudgets...), baselines)
+	held.Add(gs.PermitModelLimits(ctx, permit, provider, model))
+	held.Add(gs.OwnerLimits(ctx, permit))
+	return held
 }

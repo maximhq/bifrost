@@ -29,7 +29,7 @@ func putPlaced(tb testing.TB, store *LocalGovernanceStore, id, scope, scopeID, p
 // place of one owner and checks every spelling of a model reaches the same places through both.
 func TestLimitsWithWindowsMatchModelsAsModelConfigsDo(t *testing.T) {
 	ctx := context.Background()
-	const scope, owner = configstoreTables.ModelConfigScopeVirtualKey, "vk-places"
+	const scope, owner = userScope, "user-places"
 	places := []struct{ id, provider, model string }{
 		{"exact", "openai", "GPT-4o"}, {"prefixed", "openai", "openai/gpt-5"}, {"any-provider", "", "gpt-4o"},
 		{"provider", "openai", "*"}, {"everything", "", "*"}, {"other-provider", "azure", "gpt-4o"},
@@ -49,7 +49,7 @@ func TestLimitsWithWindowsMatchModelsAsModelConfigsDo(t *testing.T) {
 	for _, p := range places {
 		putPlaced(t, store, p.id, scope, owner, p.provider, p.model)
 	}
-	putPlaced(t, store, "someone-elses", scope, "vk-other", "openai", "gpt-4o")
+	putPlaced(t, store, "someone-elses", scope, "user-other", "openai", "gpt-4o")
 
 	reached := map[string]bool{}
 	for _, provider := range []schemas.ModelProvider{"openai", "azure", "groq", ""} {

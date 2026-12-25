@@ -211,8 +211,9 @@ func recordCalendarFlag(tb testing.TB, store *LocalGovernanceStore, kind livesto
 
 // limitsShown is what store holds of every budget and rate limit, a limit with windows of the deployment's own shown
 // as the ones a harness made it from, under their IDs.
-func limitsShown(tb testing.TB, store *LocalGovernanceStore) *GovernanceSnapshot {
+func limitsShown(tb testing.TB, from GovernanceStore) *GovernanceSnapshot {
 	tb.Helper()
+	store := from.(*LocalGovernanceStore)
 	data := store.GetGovernanceData(context.Background())
 	var rows []configstoreTables.TableLimitV2Row
 	require.NoError(tb, harnessDB(tb, store).Find(&rows).Error)
@@ -230,13 +231,60 @@ func limitsShown(tb testing.TB, store *LocalGovernanceStore) *GovernanceSnapshot
 			data.Budgets[shown.Budgets[i].ID] = &shown.Budgets[i]
 		}
 		for _, row := range rows {
-			if row.LimitID == limit.ID && shown.RateLimit != nil {
+			if row.Kind == configstoreTables.V2KindRateLimit && row.LimitID == limit.ID && shown.RateLimit != nil {
 				data.RateLimits[row.V2ID] = shown.RateLimit
 			}
 		}
 		return true
 	})
 	return data
+}
+
+// loadBudget is what store holds of budget id, on its own or as the cost cap of a limit, nil for none.
+func loadBudget(tb testing.TB, store GovernanceStore, id string) *configstoreTables.TableBudget {
+	tb.Helper()
+	if budget := store.LoadBudget(context.Background(), id); budget != nil {
+		return budget
+	}
+	return limitsShown(tb, store).Budgets[id]
+}
+
+// loadRateLimit is what store holds of rate limit id, on its own or as the token and request caps of a limit, nil for
+// none.
+func loadRateLimit(tb testing.TB, store GovernanceStore, id string) *configstoreTables.TableRateLimit {
+	tb.Helper()
+	if rateLimit := store.LoadRateLimit(context.Background(), id); rateLimit != nil {
+		return rateLimit
+	}
+	return limitsShown(tb, store).RateLimits[id]
+}
+
+// refsTo names the counters of the limits that the budgets and rate limits with these IDs show, as a job's row does.
+func refsTo(tb testing.TB, store GovernanceStore, ids ...string) schemas.LimitRefs {
+	tb.Helper()
+	var limitIDs []string
+	require.NoError(tb, harnessDB(tb, store.(*LocalGovernanceStore)).Model(&configstoreTables.TableLimitV2Row{}).
+		Where("v2_id IN ? AND kind IN ?", ids, []string{configstoreTables.V2KindBudget, configstoreTables.V2KindRateLimit}).
+		Distinct().Order("limit_id").Pluck("limit_id", &limitIDs).Error)
+	refs := make(schemas.LimitRefs, len(limitIDs))
+	for i, id := range limitIDs {
+		refs[i] = schemas.LimitRef{ID: id}
+	}
+	return refs
+}
+
+// shownIDs is the IDs of the budgets and rate limits that limits show, in the order of limits.
+func shownIDs(tb testing.TB, store GovernanceStore, limits []schemas.Limit) []string {
+	tb.Helper()
+	ids := []string{}
+	for _, limit := range limits {
+		var shown []string
+		require.NoError(tb, harnessDB(tb, store.(*LocalGovernanceStore)).Model(&configstoreTables.TableLimitV2Row{}).
+			Where("limit_id = ? AND kind IN ?", limit.ID, []string{configstoreTables.V2KindBudget, configstoreTables.V2KindRateLimit}).
+			Order("kind, v2_id").Pluck("v2_id", &shown).Error)
+		ids = append(ids, shown...)
+	}
+	return ids
 }
 
 // harnessDBs finds the config store a harness's live store reads, for helpers given only a store.
@@ -309,18 +357,13 @@ func modelConfigRef(scope, id string) livestore.Ref {
 	return livestore.Ref{Kind: livestore.KindModelConfig, ID: id}
 }
 
-// writeGlobalLimit writes the limit with windows that these budgets and this rate limit make for a model of a
-// provider (nil for every provider), with what they counted. A limit already there is replaced when it has the
+// writeLimit writes the limit with windows that these budgets and this rate limit make for place, with what they
+// counted. A limit already there is replaced when it has the
 // same ID and takes the lower caps of the two when it does not. A limit left without a cap is not written.
-func (h *liveHarness) writeGlobalLimit(id, model string, provider *string, source configstoreTables.V2LimitSource) error {
+func (h *liveHarness) writeLimit(id string, place configstoreTables.LimitPlace, source configstoreTables.V2LimitSource) error {
 	config := configstoreTables.LimitFromV2(source)
 	var held configstoreTables.TableLimit
-	at := h.db.Where("scope = ? AND model = ?", configstoreTables.ModelConfigScopeGlobal, model)
-	if provider == nil {
-		at = at.Where("provider IS NULL")
-	} else {
-		at = at.Where("provider = ?", *provider)
-	}
+	at := h.db.Where("scope = ? AND COALESCE(scope_id, '') = ? AND COALESCE(provider, '') = ? AND model = ?", place.Scope, place.ScopeID, place.Provider, place.Model)
 	if err := at.Limit(1).Find(&held).Error; err != nil {
 		return err
 	}
@@ -342,7 +385,7 @@ func (h *liveHarness) writeGlobalLimit(id, model string, provider *string, sourc
 	if len(config.Windows) == 0 {
 		return db.Where("id = ?", id).Delete(&configstoreTables.TableLimit{}).Error
 	}
-	if err := db.Save(&configstoreTables.TableLimit{ID: id, Scope: configstoreTables.ModelConfigScopeGlobal, Provider: provider, Model: model,
+	if err := db.Save(&configstoreTables.TableLimit{ID: id, Scope: place.Scope, ScopeID: ptrOrNil(place.ScopeID), Provider: ptrOrNil(place.Provider), Model: place.Model,
 		CalendarAligned: config.CalendarAligned, ExcludeCachedReadTokens: config.ExcludeCachedReadTokens, CreatedAt: time.Now()}).Error; err != nil {
 		return err
 	}
@@ -381,6 +424,13 @@ func (h *liveHarness) writeGlobalLimit(id, model string, provider *string, sourc
 		if err := db.Create(&row).Error; err != nil {
 			return err
 		}
+		for _, b := range source.Budgets {
+			if w.ID != "" && b.ID != "" && cmp.Or(b.ResetDuration, configstoreTables.ResetDurationNever) == w.Reset {
+				if err := db.Save(&configstoreTables.TableLimitV2Row{Kind: configstoreTables.V2KindBudget, V2ID: b.ID, LimitID: id, WindowID: &w.ID}).Error; err != nil {
+					return err
+				}
+			}
+		}
 		if start.IsZero() {
 			continue
 		}
@@ -390,6 +440,24 @@ func (h *liveHarness) writeGlobalLimit(id, model string, provider *string, sourc
 		}
 	}
 	return nil
+}
+
+// userScope is the scope of a model config of a user, whose model configs are rows of their own.
+const userScope = "user"
+
+// buildUserModelConfig is a model config of the user userID.
+func buildUserModelConfig(id, modelName string, provider *string, userID string, budget *configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit) *configstoreTables.TableModelConfig {
+	mc := buildVKScopedModelConfig(id, modelName, provider, userID, budget, rateLimit)
+	mc.Scope = userScope
+	return mc
+}
+
+// ptrOrNil points to s, nil for an empty one.
+func ptrOrNil(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 // mustGovernanceStore is governanceStore failing the test on an error.
@@ -856,7 +924,14 @@ func (h *liveHarness) writeModelConfig(mc *configstoreTables.TableModelConfig, l
 			}
 			source.Budgets = append(source.Budgets, b)
 		}
-		return h.writeGlobalLimit(mc.ID, mc.ModelName, mc.Provider, source)
+		place := configstoreTables.LimitPlace{Scope: cmp.Or(mc.Scope, configstoreTables.ModelConfigScopeGlobal), Model: mc.ModelName}
+		if mc.ScopeID != nil {
+			place.ScopeID = *mc.ScopeID
+		}
+		if mc.Provider != nil {
+			place.Provider = *mc.Provider
+		}
+		return h.writeLimit(mc.ID, place, source)
 	}
 	row := *mc
 	rlID, err := h.writeRateLimitOf(mc.RateLimitID, mc.RateLimit, listedRateLimits)
@@ -910,7 +985,7 @@ func (h *liveHarness) writeProvider(p *configstoreTables.TableProvider, listedBu
 		}
 	}
 	place := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: p.Name, Model: configstoreTables.ModelConfigAllModels}
-	return h.writeGlobalLimit(place.DerivedLimitID(), place.Model, &p.Name, source)
+	return h.writeLimit(place.DerivedLimitID(), place, source)
 }
 
 // periodOf is the reset period of a rate limit's cap, "never" when it names none.
@@ -943,11 +1018,6 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 		return err
 	}
 	row := *vk
-	rlID, err := h.writeRateLimitOf(vk.RateLimitID, vk.RateLimit, listedRateLimits)
-	if err != nil {
-		return err
-	}
-	row.RateLimitID = rlID
 	// A key naming both a team and a customer (or a business unit) is refused on save today, so
 	// the row is written under its team and then given the fixture's other owners, the way an
 	// older row can still hold them.
@@ -968,9 +1038,6 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 		pc := vk.ProviderConfigs[i]
 		pcRow := pc
 		pcRow.VirtualKeyID = vk.ID
-		if pcRow.RateLimitID, err = h.writeRateLimitOf(pc.RateLimitID, pc.RateLimit, listedRateLimits); err != nil {
-			return err
-		}
 		if err := h.db.Omit(clause.Associations).Create(&pcRow).Error; err != nil {
 			return err
 		}
@@ -983,14 +1050,14 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 				return err
 			}
 		}
-		configID := pcRow.ID
-		if err := h.writeHeldBudgets(pc.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.ProviderConfigID = &configID }); err != nil {
+		if err := h.writeKeyLimit(vk, pc.Provider, pc.Budgets, listedRateLimit(pc.RateLimitID, pc.RateLimit, listedRateLimits), listedBudgets); err != nil {
 			return err
 		}
 	}
 	for _, mc := range vk.MCPConfigs {
 		clientRowID := mc.MCPClientID
 		if mc.MCPClient.ClientID != "" {
+			var err error
 			if clientRowID, err = h.ensureMCPClient(mc.MCPClient.ClientID, mc.MCPClient.Name, mc.MCPClient.EndpointSlug, mc.MCPClient.AllowByDefault); err != nil {
 				return err
 			}
@@ -1025,12 +1092,33 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 			return err
 		}
 	}
-	id := vk.ID
-	return h.writeHeldBudgets(vk.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.VirtualKeyID = &id })
+	return h.writeKeyLimit(vk, "", vk.Budgets, listedRateLimit(vk.RateLimitID, vk.RateLimit, listedRateLimits), listedBudgets)
 }
 
-// clearVirtualKeyChildren deletes a key's provider configs (with their key links and budgets), MCP
-// configs, grants and own budgets, so writeVirtualKey can write them afresh.
+// writeKeyLimit writes the limit budgets and rateLimit make for a key on a provider, every provider for "". It creates the
+// provider's row when there is none, since only a configured provider has limits.
+func (h *liveHarness) writeKeyLimit(vk *configstoreTables.TableVirtualKey, provider string, budgets []configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit, listedBudgets map[string]configstoreTables.TableBudget) error {
+	source := configstoreTables.V2LimitSource{CalendarAligned: vk.CalendarAligned, RateLimit: rateLimit}
+	for _, b := range budgets {
+		if l, ok := listedBudgets[b.ID]; ok {
+			b = l
+		}
+		source.Budgets = append(source.Budgets, b)
+	}
+	if len(source.Budgets) == 0 && rateLimit == nil {
+		return nil
+	}
+	if provider != "" {
+		if _, err := h.ensureProvider(provider); err != nil {
+			return err
+		}
+	}
+	place := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: vk.ID, Provider: provider, Model: configstoreTables.ModelConfigAllModels}
+	return h.writeLimit(place.DerivedLimitID(), place, source)
+}
+
+// clearVirtualKeyChildren deletes a key's provider configs (with their key links), MCP configs, grants
+// and limits, so writeVirtualKey can write them afresh.
 func (h *liveHarness) clearVirtualKeyChildren(id string) error {
 	var configIDs []uint
 	if err := h.db.Model(&configstoreTables.TableVirtualKeyProviderConfig{}).Where("virtual_key_id = ?", id).Pluck("id", &configIDs).Error; err != nil {
@@ -1040,19 +1128,32 @@ func (h *liveHarness) clearVirtualKeyChildren(id string) error {
 		if err := h.db.Where("table_virtual_key_provider_config_id IN ?", configIDs).Delete(&configstoreTables.TableVirtualKeyProviderConfigKey{}).Error; err != nil {
 			return err
 		}
-		if err := h.db.Where("provider_config_id IN ?", configIDs).Delete(&configstoreTables.TableBudget{}).Error; err != nil {
-			return err
-		}
+	}
+	if err := h.db.Transaction(func(tx *gorm.DB) error {
+		return h.configStore.DeleteOwnerLimits(h.ctx, tx, configstoreTables.ModelConfigScopeVirtualKey, id)
+	}); err != nil {
+		return err
 	}
 	for _, model := range []any{
 		&configstoreTables.TableVirtualKeyProviderConfig{}, &configstoreTables.TableVirtualKeyMCPConfig{},
-		&configstoreTables.TableVirtualKeyAgentGrant{}, &configstoreTables.TableVirtualKeyRelayGrant{}, &configstoreTables.TableBudget{},
+		&configstoreTables.TableVirtualKeyAgentGrant{}, &configstoreTables.TableVirtualKeyRelayGrant{},
 	} {
 		if err := h.db.Where("virtual_key_id = ?", id).Delete(model).Error; err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// ensureProvider returns the row ID of the provider of this name, creating it when it does not exist.
+func (h *liveHarness) ensureProvider(name string) (uint, error) {
+	var p configstoreTables.TableProvider
+	err := h.db.Select("id").Where("name = ?", name).First(&p).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		p = configstoreTables.TableProvider{Name: name}
+		err = h.db.Omit(clause.Associations).Create(&p).Error
+	}
+	return p.ID, err
 }
 
 // ensureProviderKey returns the row ID of the provider key with k's key ID, creating it (and its
@@ -1066,12 +1167,7 @@ func (h *liveHarness) ensureProviderKey(provider string, k configstoreTables.Tab
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, err
 	}
-	var p configstoreTables.TableProvider
-	err = h.db.Select("id").Where("name = ?", provider).First(&p).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		p = configstoreTables.TableProvider{Name: provider}
-		err = h.db.Omit(clause.Associations).Create(&p).Error
-	}
+	providerID, err := h.ensureProvider(provider)
 	if err != nil {
 		return 0, err
 	}
@@ -1080,7 +1176,7 @@ func (h *liveHarness) ensureProviderKey(provider string, k configstoreTables.Tab
 		name = k.KeyID
 	}
 	key := configstoreTables.TableKey{
-		Name: name, KeyID: k.KeyID, ProviderID: p.ID, Provider: provider, Value: *schemas.NewSecretVar("sk-" + k.KeyID),
+		Name: name, KeyID: k.KeyID, ProviderID: providerID, Provider: provider, Value: *schemas.NewSecretVar("sk-" + k.KeyID),
 		ModelsJSON: k.ModelsJSON,
 	}
 	if err := h.db.Omit(clause.Associations).Create(&key).Error; err != nil {
@@ -1174,22 +1270,13 @@ func clearBudgetHolders(b *configstoreTables.TableBudget) {
 // virtualKeyRecord builds the record the live store would hold for vk from its table struct alone,
 // for tests that hand a key straight to a function rather than resolving it from the store, with
 // the given virtual MCPs assigned. Its grant set is interned in live, as a read of the key would.
-// Budget IDs are taken from vk's nested budgets.
 func virtualKeyRecord(live *livestore.Store, vk *configstoreTables.TableVirtualKey, virtualMCPIDs ...uint) *registry.VirtualKey {
 	if vk == nil {
 		return nil
 	}
 	clone := *vk
 	clone.ProviderConfigs = slices.Clone(vk.ProviderConfigs)
-	budgetIDs := make([]string, 0, len(vk.Budgets))
-	for _, b := range vk.Budgets {
-		budgetIDs = append(budgetIDs, b.ID)
-	}
-	rec := registry.VirtualKeyFromTable(&clone, budgetIDs, virtualMCPIDs)
-	if rec.RateLimitID == "" && vk.RateLimit != nil {
-		rec.RateLimitID = vk.RateLimit.ID
-	}
-	return rec
+	return registry.VirtualKeyFromTable(&clone, virtualMCPIDs)
 }
 
 // fixtureStore is a governance store over a live store holding fixture's providers and MCP clients

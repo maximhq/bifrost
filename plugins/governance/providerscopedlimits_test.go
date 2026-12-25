@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -166,10 +167,9 @@ func TestProviderScopedLimitsFundOnlyTheirOwnProvider(t *testing.T) {
 			settled := settleAttemptLimits(ctx, store, tc.provider, tc.model)
 			require.NotNil(t, settled, "the key resolves, so the request has a grant to settle limits on")
 
-			assert.ElementsMatch(t, tc.budgets, limitIDsOf(settled.Budgets()),
-				"the owner's own budgets plus this provider's, and no other provider's")
-			assert.ElementsMatch(t, tc.rateLimits, limitIDsOf(settled.RateLimits()),
-				"the owner's own rate limits plus this provider's, and no other provider's")
+			assert.ElementsMatch(t, slices.Concat(tc.budgets, tc.rateLimits),
+				slices.Concat(limitIDsOf(settled.Budgets()), limitIDsOf(settled.RateLimits()), shownIDs(t, store, settled.Limits())),
+				"the owner's own limits plus this provider's, and no other provider's")
 		})
 	}
 }
@@ -231,11 +231,14 @@ func TestARequestIsChargedOnlyToTheProviderConfigItUsed(t *testing.T) {
 
 			// What the log row names as co-payers, which a node replaying usage it never saw acts on.
 			recordedRateLimits, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
-			assert.ElementsMatch(t, tc.rateLimits, recordedRateLimits,
-				"the request is recorded as answering to this provider's rate limits and no other provider's")
 			recordedBudgets, _ := ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
-			assert.ElementsMatch(t, tc.budgets, recordedBudgets,
-				"and to this provider's budgets and no other provider's")
+			recordedLimits, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
+			var windowed []schemas.Limit
+			for _, ref := range recordedLimits {
+				windowed = append(windowed, schemas.Limit{ID: ref.ID})
+			}
+			assert.ElementsMatch(t, slices.Concat(tc.budgets, tc.rateLimits), slices.Concat(recordedBudgets, recordedRateLimits, shownIDs(t, store, windowed)),
+				"the request is recorded as answering to this provider's limits and no other provider's")
 
 			data := limitsShown(t, store)
 

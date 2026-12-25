@@ -112,7 +112,7 @@ func seedScaleVKs(t *testing.T, store configstore.ConfigStore, n, noise int) []s
 			{ID: "mc-m-" + vkID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &scopeID, Provider: &openai,
 				Budgets: []configstoreTables.TableBudget{{ID: "b-m-" + vkID, MaxLimit: 25, ResetDuration: "1d"}}},
 		} {
-			require.NoError(t, store.CreateModelConfig(ctx, mc))
+			storeKeyLimit(t, store, mc)
 		}
 	}
 	for i := 0; i < noise; i++ {

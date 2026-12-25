@@ -376212,6 +376212,33 @@
       ],
       "item": [
         {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: startup config, read which limit each key and provider config holds",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A limit is listed under an ID the gateway gives it, not under the one config.json names, so the keys say which is which.",
+                  "pm.test('keys listed', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var held = {};",
+                  "((pm.response.json() || {}).virtual_keys || []).forEach(function (vk) {",
+                  "  if (vk.rate_limit) held[vk.id] = vk.rate_limit.id;",
+                  "  (vk.provider_configs || []).forEach(function (pc) { if (pc.rate_limit) held[vk.id + ' on ' + pc.provider] = pc.rate_limit.id; });",
+                  "});",
+                  "pm.collectionVariables.set('crl_held_limits', JSON.stringify(held));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?limit=100"
+          },
+          "response": []
+        },
+        {
           "name": "anthropic claude-sonnet-5 cached read rate limit: startup config loads each limit's cached read policy",
           "event": [
             {
@@ -376223,16 +376250,19 @@
                   "pm.test('rate limits listed', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
                   "var byID = {};",
                   "((pm.response.json() || {}).rate_limits || []).forEach(function (rl) { byID[rl.id] = rl; });",
+                  "var held = JSON.parse(pm.collectionVariables.get('crl_held_limits') || '{}');",
                   "pm.test('limits that leave cached reads out load the flag on', function () {",
-                  "  ['rl-cached-read-excluded-a', 'rl-cached-read-excluded-b', 'rl-cached-read-cap-excluded'].forEach(function (id) {",
-                  "    pm.expect(byID[id], id + ' missing: ' + txt.slice(0, 2000)).to.be.an('object');",
-                  "    pm.expect(byID[id].exclude_cached_read_tokens, id + ': ' + JSON.stringify(byID[id])).to.equal(true);",
+                  "  ['vk-cached-read-default on anthropic', 'vk-cached-read-explicit-false on anthropic', 'vk-cached-read-cap-excluded'].forEach(function (holder) {",
+                  "    var id = held[holder];",
+                  "    pm.expect(byID[id], holder + ' missing: ' + txt.slice(0, 2000)).to.be.an('object');",
+                  "    pm.expect(byID[id].exclude_cached_read_tokens, holder + ': ' + JSON.stringify(byID[id])).to.equal(true);",
                   "  });",
                   "});",
                   "pm.test('limits that say nothing or false count cached reads', function () {",
-                  "  ['rl-cached-read-default', 'rl-cached-read-explicit-false', 'rl-cached-read-cap-counted'].forEach(function (id) {",
-                  "    pm.expect(byID[id], id + ' missing: ' + txt.slice(0, 2000)).to.be.an('object');",
-                  "    pm.expect(byID[id].exclude_cached_read_tokens === true, id + ': ' + JSON.stringify(byID[id])).to.equal(false);",
+                  "  ['vk-cached-read-default', 'vk-cached-read-explicit-false', 'vk-cached-read-cap-counted'].forEach(function (holder) {",
+                  "    var id = held[holder];",
+                  "    pm.expect(byID[id], holder + ' missing: ' + txt.slice(0, 2000)).to.be.an('object');",
+                  "    pm.expect(byID[id].exclude_cached_read_tokens === true, holder + ': ' + JSON.stringify(byID[id])).to.equal(false);",
                   "  });",
                   "});"
                 ]

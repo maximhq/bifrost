@@ -86,17 +86,12 @@ func atPlaces(places ...limitPlace) func(limitPlace) bool {
 	return func(at limitPlace) bool { return slices.Contains(places, at) }
 }
 
-// limitForms are the ways the tests here store their limits: all in one form, and mixed between owners and
-// between the places of one owner. The deployment holds limits with windows only, a team and a customer
-// budgets and a rate limit only.
+// limitForms are the ways the tests here store their limits. The deployment and a key hold limits with windows
+// only, a team and a customer budgets and a rate limit only.
 var limitForms = []limitForm{
-	{"the deployment's with windows", atPlaces(deploymentPlaces...)},
-	{"the key's with windows", atPlaces(append([]limitPlace{onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey}, deploymentPlaces...)...)},
-	{"every other of the key's with windows", atPlaces(append([]limitPlace{onKeyModel, onKey}, deploymentPlaces...)...)},
+	{"the deployment's and the key's with windows", atPlaces(onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel,
+		onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey)},
 }
-
-// deploymentPlaces are the places of the deployment's own limits.
-var deploymentPlaces = []limitPlace{onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel}
 
 // inEveryForm runs test once for each of limitForms.
 func inEveryForm(t *testing.T, test func(t *testing.T, form limitForm)) {
@@ -244,30 +239,22 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 			cfg.RateLimits = append(cfg.RateLimits, *rateLimit)
 		}
 		modelLimit := func(keyID, model string, provider *string) {
-			if form.hasWindows(limit.at) {
-				scope := configstoreTables.ModelConfigScopeGlobal
-				if keyID != "" {
-					scope = configstoreTables.ModelConfigScopeVirtualKey
-				}
-				putWindowed = append(putWindowed, func(store *LocalGovernanceStore) {
-					row, windows := limit.windowed(scope, keyID, model, provider, now)
-					putLimit(t, store, row, windows...)
-					for i, w := range windows {
-						used := CounterUsage{Tokens: limit.tokensUsed, Requests: limit.requestsUsed}
-						if i < len(limit.costs) {
-							used = CounterUsage{Cost: limit.costs[i].used}
-						}
-						holdCounter(store, CounterKey{WindowID: w.ID}, CounterState{TotalUsage: used, Start: w.CreatedAt.UnixNano()})
-					}
-				})
-				return
-			}
-			mc := buildModelConfig("limit of "+string(limit.at), model, provider, nil, rateLimit)
+			require.True(t, form.hasWindows(limit.at), "%s holds limits with windows only", limit.at)
+			scope := configstoreTables.ModelConfigScopeGlobal
 			if keyID != "" {
-				mc.Scope, mc.ScopeID = configstoreTables.ModelConfigScopeVirtualKey, &keyID
+				scope = configstoreTables.ModelConfigScopeVirtualKey
 			}
-			mc.Budgets = budgets
-			cfg.ModelConfigs = append(cfg.ModelConfigs, *mc)
+			putWindowed = append(putWindowed, func(store *LocalGovernanceStore) {
+				row, windows := limit.windowed(scope, keyID, model, provider, now)
+				putLimit(t, store, row, windows...)
+				for i, w := range windows {
+					used := CounterUsage{Tokens: limit.tokensUsed, Requests: limit.requestsUsed}
+					if i < len(limit.costs) {
+						used = CounterUsage{Cost: limit.costs[i].used}
+					}
+					holdCounter(store, CounterKey{WindowID: w.ID}, CounterState{TotalUsage: used, Start: w.CreatedAt.UnixNano()})
+				}
+			})
 		}
 		ownRateLimit := func(owner *configstoreTables.TableTeam) {
 			owner.Budgets = budgets
@@ -810,7 +797,7 @@ func TestAProfilesPermitFindsNoLimitWithWindows(t *testing.T) {
 // A limit with windows names its caps in one order: the tokens before the requests, and of each the window
 // made first, whatever its ID.
 func TestALimitNamesItsCapsInTheOrderTheyWereMade(t *testing.T) {
-	g := placeLimits(t, limitForms[1], nil)
+	g := placeLimits(t, limitForms[0], nil)
 	now := time.Now()
 	window := func(id, reset string, tokens, requests *int64, age time.Duration) configstoreTables.TableLimitWindow {
 		return configstoreTables.TableLimitWindow{ID: id, ResetPeriod: reset, MaxTokens: tokens, MaxRequests: requests, CreatedAt: now.Add(-age)}

@@ -106,8 +106,8 @@ func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
 // configs of more scope IDs than one statement may bind still reads the ones those IDs scope.
 func TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit(t *testing.T) {
 	db := newProviderDB(t, nil).DB()
-	insert(t, db, &tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1")})
-	rows, err := ModelConfigsByScope(context.Background(), db, tables.ModelConfigScopeVirtualKey, withMissingIDs("vk-1"))
+	insert(t, db, &tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1")})
+	rows, err := ModelConfigsByScope(context.Background(), db, tables.ModelConfigScopeProject, withMissingIDs("p-1"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-1"}, modelConfigIDsOf(rows))
 }
@@ -155,8 +155,7 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		id   string
 		want []string
 	}{
-		{"by ID", lr.BudgetsByID, "b-key", []string{"b-key"}},
-		{"by keys", lr.BudgetsByKeys, "vk-a", []string{"b-key", "b-pc"}},
+		{"by ID", lr.BudgetsByID, "b-team", []string{"b-team"}},
 		{"by teams", lr.BudgetsByTeams, "team-a", []string{"b-team"}},
 		{"by customers", lr.BudgetsByCustomers, "cust-a", []string{"b-cust"}},
 		{"by model configs", lr.BudgetsByModelConfigs, "mc-a", []string{"b-mc"}},
@@ -172,8 +171,7 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		id   string
 		want []string
 	}{
-		{"by ID", lr.RateLimitsByID, "rl-key", []string{"rl-key"}},
-		{"by keys", lr.RateLimitsByKeys, "vk-a", []string{"rl-key", "rl-pc"}},
+		{"by ID", lr.RateLimitsByID, "rl-team", []string{"rl-team"}},
 		{"by teams", lr.RateLimitsByTeams, "team-a", []string{"rl-team"}},
 		{"by customers", lr.RateLimitsByCustomers, "cust-a", []string{"rl-cust"}},
 		{"by model configs", lr.RateLimitsByModelConfigs, "mc-a", []string{"rl-mc"}},

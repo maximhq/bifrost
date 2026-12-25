@@ -39,7 +39,7 @@ func liveKeys(t *testing.T, cfg *lib.Config, keys ...*configtables.TableVirtualK
 	t.Cleanup(live.Close)
 	records := []livestore.Record{livestore.Rec(live.Singletons.ClientSettings.Collection, cfg.ClientSettings())}
 	for _, k := range keys {
-		records = append(records, livestore.Rec(live.Collections.VirtualKeys, registry.VirtualKeyFromTable(k, nil, nil)))
+		records = append(records, livestore.Rec(live.Collections.VirtualKeys, registry.VirtualKeyFromTable(k, nil)))
 	}
 	require.NoError(t, live.LoadRecords(context.Background(), records))
 	return live

@@ -754,7 +754,7 @@ func ModelConfigsAreLimits(scope string) bool {
 // limitModelConfigScopes are the scopes ModelConfigsAreLimits names, an unset one being the global scope.
 var (
 	limitModelConfigScopesMu sync.RWMutex
-	limitModelConfigScopes   = []string{tables.ModelConfigScopeGlobal, ""}
+	limitModelConfigScopes   = []string{tables.ModelConfigScopeGlobal, "", tables.ModelConfigScopeVirtualKey}
 )
 
 // LimitModelConfigScopes lists the scopes ModelConfigsAreLimits names. The caller does not change it.
@@ -1013,11 +1013,13 @@ func LockScopeLimits(ctx context.Context, tx *gorm.DB, scopeIDs []string, scopes
 // one of them.
 func LimitScopeIDsOf(ctx context.Context, tx *gorm.DB, scope string, ids []string) ([]string, error) {
 	db := tx.WithContext(ctx)
-	named := db.Where(queryscope.InStrings(db, "id", ids)).
-		Or("id IN (?)", db.Model(&tables.TableLimitWindow{}).Select("limit_id").Where(queryscope.InStrings(db, "id", ids))).
-		Or("id IN (?)", db.Model(&tables.TableLimitV2Row{}).Select("limit_id").Where(queryscope.InStrings(db, "v2_id", ids)))
 	var owners []string
-	err := db.Model(&tables.TableLimit{}).Where("scope = ? AND scope_id IS NOT NULL", scope).Where(named).Distinct().Pluck("scope_id", &owners).Error
+	// One list of limits, not three with an OR between them, for which Postgres goes through every limit of the scope.
+	err := db.Model(&tables.TableLimit{}).Where("scope = ? AND scope_id IS NOT NULL", scope).Where("id IN (? UNION ALL ? UNION ALL ?)",
+		db.Model(&tables.TableLimit{}).Select("id").Where(queryscope.InStrings(db, "id", ids)),
+		db.Model(&tables.TableLimitWindow{}).Select("limit_id").Where(queryscope.InStrings(db, "id", ids)),
+		db.Model(&tables.TableLimitV2Row{}).Select("limit_id").Where("kind IN ?", []string{tables.V2KindBudget, tables.V2KindRateLimit, tables.V2KindModelConfig}).
+			Where(queryscope.InStrings(db, "v2_id", ids))).Distinct().Pluck("scope_id", &owners).Error
 	return owners, err
 }
 
@@ -1028,12 +1030,13 @@ func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs
 	db, now := tx.WithContext(ctx), time.Now().UTC()
 	if len(budgetIDs) > 0 {
 		config, provider := keptBudgetHolders(db)
-		held := db.Session(&gorm.Session{NewDB: true}).Where("EXISTS (?)", config).Or("EXISTS (?)", provider)
+		held := db.Session(&gorm.Session{NewDB: true}).Where("EXISTS (?)", config).
+			Or("virtual_key_id IS NOT NULL OR provider_config_id IS NOT NULL").Or("EXISTS (?)", provider)
 		if row := keptRowOfBudget(db); row != nil {
 			held = held.Or("EXISTS (?)", row)
 		}
 		if err := db.Model(&tables.TableBudget{}).Where(queryscope.InStrings(db, "id", budgetIDs)).Where(held).
-			UpdateColumns(map[string]any{"model_config_id": nil, "current_usage": 0, "last_reset": now, "usage_reset_epoch": 0,
+			UpdateColumns(map[string]any{"model_config_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "current_usage": 0, "last_reset": now, "usage_reset_epoch": 0,
 				"override_amount": 0, "override_mode": "", "override_cycles_remaining": 0, "override_cycles_total": 0, "override_anchor_reset": nil}).Error; err != nil {
 			return err
 		}
@@ -1284,6 +1287,18 @@ func SaveModelConfigLimit(ctx context.Context, store ConfigStore, tx *gorm.DB, m
 		return nil, err
 	}
 	db := tx.WithContext(ctx)
+	// The key comes before the provider, as in every save of a key.
+	if mc.Scope == tables.ModelConfigScopeVirtualKey {
+		// No foreign key ties a limit to its key, so the key is held until the limit is saved: a delete waits, or the
+		// key is gone and the save finds none.
+		var key tables.TableVirtualKey
+		if err := dbForUpdate(db).Select("id").First(&key, "id = ?", derefStr(mc.ScopeID)).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+	}
 	if mc.Provider != nil {
 		if err := HoldProviders(ctx, tx, *mc.Provider); err != nil {
 			return nil, err
@@ -1374,10 +1389,12 @@ func windowConfig(w *tables.TableLimitWindow) tables.LimitWindowConfig {
 }
 
 // WithoutKeptBudgets narrows a query of budgets to those that hold somebody: a budget a limit with windows was made from
-// stays in its table, under the ID its window has too, and is left out. One without an owner is not.
+// stays in its table, under the ID its window has too, and is left out. One that names a model config is that config's,
+// whatever else it names. One without an owner is not left out.
 func WithoutKeptBudgets(q *gorm.DB) *gorm.DB {
 	config, provider := keptBudgetHolders(q)
-	q = q.Where("NOT EXISTS (?)", config).Where("NOT EXISTS (?)", provider.Where("governance_budgets.model_config_id IS NULL"))
+	q = q.Where("(governance_budgets.model_config_id IS NOT NULL OR (governance_budgets.virtual_key_id IS NULL AND governance_budgets.provider_config_id IS NULL))").
+		Where("NOT EXISTS (?)", config).Where("NOT EXISTS (?)", provider.Where("governance_budgets.model_config_id IS NULL"))
 	if row := keptRowOfBudget(q); row != nil {
 		q = q.Where("NOT EXISTS (?)", row)
 	}
@@ -1433,21 +1450,29 @@ func WithoutKeptRateLimits(q *gorm.DB) *gorm.DB {
 }
 
 // keptRateLimitHolders are the rows whose rate_limit_id names a rate limit that limits with windows were made from, one
-// query per table, those of the tables a build registered aside (keptRowNaming).
+// query per table, those of the tables a build registered aside (keptRowNaming). A row that names it says so for good: its
+// limit can be deleted, and the kept rate limit still holds nobody. A row of a provider or a virtual key that is gone names
+// it for nothing: no limit was made from it, and a team or customer that names the rate limit too still has it.
 func keptRateLimitHolders(q *gorm.DB) []func() *gorm.DB {
 	db := q.Session(&gorm.Session{NewDB: true})
 	return []func() *gorm.DB{
 		func() *gorm.DB { return keptModelConfigs(db) },
 		func() *gorm.DB { return db.Model(&tables.TableProvider{}) },
+		func() *gorm.DB { return db.Model(&tables.TableVirtualKey{}) },
+		func() *gorm.DB {
+			return db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("provider IN (?)", db.Model(&tables.TableProvider{}).Select("name")).
+				Where("EXISTS (?)", db.Model(&tables.TableVirtualKey{}).Select("1").Where("governance_virtual_keys.id = governance_virtual_key_provider_configs.virtual_key_id"))
+		},
 	}
 }
 
 // keptModelConfigs selects the model config rows that limits with windows were made from. A config of a provider that is
-// not configured held nobody, and none was made from it.
+// not configured, or of a virtual key that is gone, held nobody, and none was made from it.
 func keptModelConfigs(q *gorm.DB) *gorm.DB {
 	db := q.Session(&gorm.Session{NewDB: true})
 	converted := db.Where("scope IN ?", LimitModelConfigScopes()).
-		Where("(provider IS NULL OR provider = '' OR provider IN (?))", db.Model(&tables.TableProvider{}).Select("name"))
+		Where("(provider IS NULL OR provider = '' OR provider IN (?))", db.Model(&tables.TableProvider{}).Select("name")).
+		Where("(scope <> ? OR EXISTS (?))", tables.ModelConfigScopeVirtualKey, db.Model(&tables.TableVirtualKey{}).Select("1").Where("governance_virtual_keys.id = governance_model_configs.scope_id"))
 	if scopes := keptLimitsOf(q).ModelConfigScopes; len(scopes) > 0 {
 		converted = converted.Or("scope IN ?", scopes)
 	}

@@ -268,9 +268,10 @@ func (c *limitConversion) addKeyHolders(places []*v2Placed, keyIDs []string) ([]
 		ID                                  uint
 		VirtualKeyID, Provider, RateLimitID string
 	}
-	held := c.tx.Model(&tables.TableBudget{}).Select("provider_config_id").Where("provider_config_id IS NOT NULL").Where(noModelConfig)
+	// The budgets of these configs are looked up one by one: a list of all would be read again for every page of keys.
+	held := c.tx.Model(&tables.TableBudget{}).Select("1").Where("provider_config_id = governance_virtual_key_provider_configs.id").Where(noModelConfig)
 	if err := c.tx.Model(&tables.TableVirtualKeyProviderConfig{}).Select("id, virtual_key_id, provider, rate_limit_id").
-		Where(queryscope.InStrings(c.tx, "virtual_key_id", keyIDs)).Where("rate_limit_id IS NOT NULL OR id IN (?)", held).Order("id").Find(&configs).Error; err != nil {
+		Where(queryscope.InStrings(c.tx, "virtual_key_id", keyIDs)).Where("rate_limit_id IS NOT NULL OR EXISTS (?)", held).Order("id").Find(&configs).Error; err != nil {
 		return nil, err
 	}
 	for _, pc := range configs {
@@ -940,6 +941,16 @@ func migrationConvertGlobalModelConfigsToLimits(ctx context.Context, db *gorm.DB
 // migrationDropGlobalModelConfigLimitKeys takes the foreign keys off the rows the step before it converted.
 func migrationDropGlobalModelConfigLimitKeys(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	return dropV2LimitKeys(ctx, db, logger, "drop_global_model_config_limit_keys", tables.ModelConfigScopeGlobal)
+}
+
+// migrationConvertVirtualKeyModelConfigsToLimits turns the limits of virtual keys into limits with windows.
+func migrationConvertVirtualKeyModelConfigsToLimits(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return ConvertV2Limits(ctx, db, logger, "convert_virtual_key_model_configs_to_limits", tables.ModelConfigScopeVirtualKey, tables.TableVirtualKey{}.TableName())
+}
+
+// migrationDropVirtualKeyLimitKeys takes the foreign keys off the rows the step before it converted.
+func migrationDropVirtualKeyLimitKeys(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return dropV2LimitKeys(ctx, db, logger, "drop_virtual_key_limit_keys", tables.ModelConfigScopeVirtualKey)
 }
 
 // decodeResetConfig decodes a budget's quarter definition, nil when it has none.

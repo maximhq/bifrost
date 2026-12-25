@@ -98,7 +98,7 @@ func TestRelayCallsAnswerToMigratedKeyLimitsOnly(t *testing.T) {
 		return limitsShown(t, store).RateLimits["key-wide-rl"].RequestCurrentUsage == 1
 	}, 2*time.Second, 20*time.Millisecond, "the key-wide tier counts the call")
 	assert.EqualValues(t, 0, limitsShown(t, store).RateLimits["openai-rl"].RequestCurrentUsage, "the provider-specific tier is untouched")
-	ids := limitIDsOf(ctx.Grant().Limits().RateLimits())
+	ids := shownIDs(t, store, ctx.Grant().Limits().Limits())
 	assert.Contains(t, ids, "key-wide-rl")
 	assert.NotContains(t, ids, "openai-rl")
 }
@@ -277,8 +277,8 @@ func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 	data := limitsShown(t, store)
 	assert.InDelta(t, 0.033, data.Budgets["pte-budget"].CurrentUsage, 1e-9, "the formula cost lands on the key's budget")
 	assert.EqualValues(t, 2, data.RateLimits["pte-rl"].RequestCurrentUsage, "both replies count a request; only the counted one carries a cost")
-	assert.Equal(t, []string{"pte-budget"}, ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs), "the charged budgets are recorded for the log and job rows")
-	assert.Equal(t, []string{"pte-rl"}, limitIDsOf(ctx2.Grant().Limits().RateLimits()), "an uncounted call still answers to the rate limits settled on its grant")
+	assert.Equal(t, refsTo(t, store, "pte-budget"), ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs), "the charged limits are recorded for the log and job rows")
+	assert.Equal(t, []string{"pte-budget", "pte-rl"}, shownIDs(t, store, ctx2.Grant().Limits().Limits()), "an uncounted call still answers to the limits settled on its grant")
 
 	// A stream the caller hung up on still answered, so it counts and is charged.
 	ctxCancel := a2aVKCtx(pteTestVKValue)
@@ -305,7 +305,7 @@ func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 
 func TestReportEndpointUsageIsIdempotent(t *testing.T) {
 	p, store := newPluginForEndpoints(t, "textract")
-	report := jobaccounting.RelayUsageReport{RequestID: "settle-1", RelayName: "textract", Cost: 0.15, BudgetIDs: []string{"pte-budget"}, RateLimitIDs: []string{"pte-rl"}}
+	report := jobaccounting.RelayUsageReport{RequestID: "settle-1", RelayName: "textract", Cost: 0.15, LimitRefs: refsTo(t, store, "pte-budget", "pte-rl")}
 	require.NoError(t, p.ReportRelayUsage(context.Background(), report))
 	require.NoError(t, p.ReportRelayUsage(context.Background(), report))
 	data := limitsShown(t, store)

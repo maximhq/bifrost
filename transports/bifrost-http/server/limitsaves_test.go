@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -69,11 +70,12 @@ type shownCap struct {
 	usage float64
 }
 
-// shownLimit is the limit an answer shows on one owner: its cost caps by period, and its token cap,
-// nil when it has none.
+// shownLimit is the limit an answer shows on one owner: its cost caps by period, and its token and
+// request caps, nil when it has none.
 type shownLimit struct {
-	costs  map[string]shownCap
-	tokens *shownCap
+	costs    map[string]shownCap
+	tokens   *shownCap
+	requests *shownCap
 }
 
 // limitInAnswer is how an answer shows a limit on the object that owns it.
@@ -90,6 +92,9 @@ func (l limitInAnswer) shown() shownLimit {
 	}
 	if l.RateLimit != nil && l.RateLimit.TokenMaxLimit != nil {
 		out.tokens = &shownCap{id: l.RateLimit.ID, cap: float64(*l.RateLimit.TokenMaxLimit), usage: float64(l.RateLimit.TokenCurrentUsage)}
+	}
+	if l.RateLimit != nil && l.RateLimit.RequestMaxLimit != nil {
+		out.requests = &shownCap{id: l.RateLimit.ID, cap: float64(*l.RateLimit.RequestMaxLimit), usage: float64(l.RateLimit.RequestCurrentUsage)}
 	}
 	return out
 }
@@ -637,27 +642,25 @@ func TestTurningTheCalendarOffClearsACapAtTheSweepOnlyWhenItsRollingPeriodIsNewe
 			s := newLimitSaves(t)
 			day := sentLimit([]sentCap{{cost: 10, period: "1d"}}, nil)
 			id := createdID(t, s.must(fasthttp.MethodPost, "virtual-keys",
-				`{"name":"ci",`+day+`,"provider_configs":[{"provider":"openai",`+day+`,"model_budgets":[{"model_name":"gpt-4o",`+day+`}]}]}`), "virtual_key")
+				`{"name":"ci","calendar_aligned":true,`+day+`,"provider_configs":[{"provider":"openai",`+day+`,"model_budgets":[{"model_name":"gpt-4o",`+day+`}]}]}`), "virtual_key")
 			caps := s.limitsLeft()
 			require.Len(t, caps, 3, "one cap for the key, one for its provider and one for its model")
 			usage := func() []float64 {
 				var used []float64
 				for _, cap := range caps {
-					used = append(used, s.gs.LoadBudget(context.Background(), cap).CurrentUsage)
+					used = append(used, heldBudget(s.gs, cap).CurrentUsage)
 				}
 				return used
 			}
-			require.NoError(t, s.server.Config.ConfigStore.DB().Model(&configstoreTables.TableBudget{}).Where("id IN ?", caps).UpdateColumn("created_at", tc.made).Error)
 			ageLimits(t, s.server, tc.made, caps, nil)
 
-			s.must(fasthttp.MethodPut, "virtual-keys/"+id, `{"calendar_aligned":true}`)
-			require.Equal(t, []float64{7, 7, 7}, usage(), "turning the calendar on keeps the usage")
-			s.gs.ResetExpiredBudgetsInMemory(context.Background(), true)
-			require.Equal(t, []float64{7, 7, 7}, usage(), "and so does the sweep after it")
+			require.True(t, countOnLimit(s.gs, caps, governance.CounterUsage{Cost: 7}))
+			s.gs.ResetExpiredCounters()
+			require.Equal(t, []float64{7, 7, 7}, usage(), "used since midnight")
 
 			s.must(fasthttp.MethodPut, "virtual-keys/"+id, `{"calendar_aligned":false}`)
 			require.Equal(t, []float64{7, 7, 7}, usage(), "turning it off keeps the usage")
-			s.gs.ResetExpiredBudgetsInMemory(context.Background(), true)
+			s.gs.ResetExpiredCounters()
 			require.Equal(t, []float64{tc.left, tc.left, tc.left}, usage(), "until the sweep")
 		})
 	}
@@ -697,8 +700,8 @@ func (unseenModelConfigs) GetModelConfig(context.Context, string, *string, strin
 	return nil, configstore.ErrNotFound
 }
 
-// GetModelConfigs lists none.
-func (unseenModelConfigs) GetModelConfigs(context.Context) ([]configstoreTables.TableModelConfig, error) {
+// GetModelConfigsByScopeAndScopeIDs lists none.
+func (unseenModelConfigs) GetModelConfigsByScopeAndScopeIDs(context.Context, string, []string, ...*gorm.DB) ([]configstoreTables.TableModelConfig, error) {
 	return nil, nil
 }
 
@@ -718,4 +721,131 @@ func TestTwoCreatesOfOneModelLimitAnswerAConflict(t *testing.T) {
 	require.Equal(t, fasthttp.StatusConflict, status, atOnce)
 	require.Equal(t, later, atOnce)
 	require.Equal(t, left, s.limitsLeft())
+}
+
+// TestASaveKeepsATokenCapTheAnswerCannotShow checks a key with token caps on two periods keeps the longer one, which its
+// rate limit does not show, with its usage through an update of every other part of the key, and loses it with a rate
+// limit sent empty.
+func TestASaveKeepsATokenCapTheAnswerCannotShow(t *testing.T) {
+	s, ctx := newLimitSaves(t), context.Background()
+	store := s.server.Config.ConfigStore
+	key := under[struct {
+		ID string `json:"id"`
+	}](t, s.must(fasthttp.MethodPost, "virtual-keys", `{"name":"ci","budgets":[{"max_limit":10,"reset_duration":"1d"}],"rate_limit":{"token_max_limit":100,"token_reset_duration":"1h"}}`), "virtual_key")
+	day := s.keyLimit(key.ID, "", "").costs["1d"]
+	require.NoError(t, store.DB().Model(&configstoreTables.TableLimitWindow{}).Where("id = ?", day.id).UpdateColumn("max_tokens", 9000).Error)
+	require.NoError(t, s.server.ReloadVirtualKey(ctx, key.ID))
+	require.True(t, countOnLimit(s.gs, []string{day.id}, governance.CounterUsage{Tokens: 70}))
+	s.saveCounter(day.id)
+
+	// longer is the longer token cap in the database and its usage in memory.
+	longer := func() (tokens *int64, used int64) {
+		var windows []configstoreTables.TableLimitWindow
+		require.NoError(t, store.DB().Where("max_tokens IS NOT NULL AND reset_period = ?", "1d").Find(&windows).Error)
+		if len(windows) == 0 {
+			return nil, 0
+		}
+		st, ok := s.gs.LimitCounter(governance.CounterKey{WindowID: windows[0].ID})
+		require.True(t, ok)
+		return windows[0].MaxTokens, st.TotalUsage.Tokens
+	}
+	for _, fields := range []string{
+		`"description":"builds"`, `"rate_limit":{"token_max_limit":200,"token_reset_duration":"1h"}`,
+		`"budgets":[{"id":"` + day.id + `","max_limit":20,"reset_duration":"1d"}],"rate_limit":{"token_max_limit":300,"token_reset_duration":"1h"}`,
+	} {
+		s.must(fasthttp.MethodPut, "virtual-keys/"+key.ID, `{`+fields+`}`)
+		tokens, used := longer()
+		require.Equal(t, schemas.Ptr(int64(9000)), tokens, fields)
+		require.Equal(t, int64(70), used, fields)
+	}
+	require.Equal(t, 300.0, s.keyLimit(key.ID, "", "").tokens.cap)
+	s.must(fasthttp.MethodPut, "virtual-keys/"+key.ID, `{"rate_limit":{}}`)
+	tokens, _ := longer()
+	require.Nil(t, tokens)
+}
+
+// TestARequestCapOnAPeriodTheLimitHasCountsWhatThatPeriodUsed adds a request cap to a limit that has none. On the hour
+// of its token cap and on the day of its cost cap, the cap starts with the requests that period counted all along, so
+// one that is used up refuses at once. On a period the limit has no window for it starts at zero, unless it was moved
+// there from another period: a moved cap keeps its usage.
+func TestARequestCapOnAPeriodTheLimitHasCountsWhatThatPeriodUsed(t *testing.T) {
+	ctx := context.Background()
+	for _, row := range limitOwners {
+		t.Run(row.name, func(t *testing.T) {
+			s := newLimitSaves(t)
+			costAndTokens := sentLimit([]sentCap{{cost: 10, period: "1d"}}, schemas.Ptr(1000))
+			owner := row.create(s, costAndTokens)
+			limits := []schemas.Limit{{ID: owner.read().tokens.id}}
+			for range 30 {
+				s.gs.ChargeLimits(ctx, limits, governance.CounterUsage{Cost: 0.25, Tokens: 10, Requests: 1})
+			}
+			require.NoError(t, s.gs.GetLimitCounterDumper(ctx, nil, nil)(ctx))
+
+			// save caps the requests of period and returns how many of them are used.
+			save := func(requests int, period string) float64 {
+				t.Helper()
+				after := owner.save(t, fmt.Sprintf(`%s,"request_max_limit":%d,"request_reset_duration":%q}`, strings.TrimSuffix(costAndTokens, "}"), requests, period))
+				require.Equal(t, 300.0, after.tokens.usage, "the hour keeps its tokens")
+				require.Equal(t, 7.5, after.costs["1d"].usage, "and the day its cost")
+				require.Equal(t, float64(requests), after.requests.cap)
+				return after.requests.usage
+			}
+			uncap := func() {
+				t.Helper()
+				require.Nil(t, owner.save(t, costAndTokens).requests)
+			}
+			require.Equal(t, 30.0, save(100, "1h"), "the hour of the token cap counted them")
+			uncap()
+			require.Equal(t, 30.0, save(100, "1d"), "and so did the day of the cost cap")
+			require.Equal(t, 30.0, save(100, "2h"), "a cap that is moved keeps its usage")
+			uncap()
+			require.Zero(t, save(100, "2h"), "a new cap on a period without a window starts at zero")
+			uncap()
+
+			decision, _ := governance.CheckGatheredLimits(ctx, s.gs, governance.GatheredLimits{Limits: limits})
+			require.Equal(t, governance.DecisionAllow, decision)
+			save(30, "1h")
+			decision, _ = governance.CheckGatheredLimits(ctx, s.gs, governance.GatheredLimits{Limits: limits})
+			require.Equal(t, governance.DecisionRequestLimited, decision, "30 of 30 are used at once")
+		})
+	}
+}
+
+// TestAKeyKeepsItsCalendarSwitchWithoutALimit checks a key's calendar switch is kept, shown and taken by a limit the key
+// gets later, and that switching it reaches every limit of the key.
+func TestAKeyKeepsItsCalendarSwitchWithoutALimit(t *testing.T) {
+	s := newLimitSaves(t)
+	type switched struct {
+		ID              string `json:"id"`
+		CalendarAligned bool   `json:"calendar_aligned"`
+	}
+	key := under[switched](t, s.must(fasthttp.MethodPost, "virtual-keys", `{"name":"ci","calendar_aligned":true,"provider_configs":[{"provider":"openai","allowed_models":["*"],"weight":1}]}`), "virtual_key")
+	require.True(t, key.CalendarAligned)
+	require.True(t, under[switched](t, s.must(fasthttp.MethodGet, "virtual-keys/"+key.ID, ""), "virtual_key").CalendarAligned)
+	month := time.Now().UTC()
+	month = time.Date(month.Year(), month.Month(), 1, 0, 0, 0, 0, time.UTC)
+	read := func(from string) limitInAnswer {
+		return under[limitInAnswer](t, s.must(fasthttp.MethodGet, "virtual-keys/"+key.ID+from, ""), "virtual_key")
+	}
+	s.must(fasthttp.MethodPut, "virtual-keys/"+key.ID, `{"budgets":[{"max_limit":100,"reset_duration":"1M"}]}`)
+	for _, from := range []string{"", "?from_memory=true"} {
+		budgets := read(from).Budgets
+		require.Len(t, budgets, 1, from)
+		require.True(t, budgets[0].LastReset.Equal(month), "%q: %v", from, budgets[0].LastReset)
+	}
+
+	provider := fmt.Sprintf(`"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"weight":1,"budgets":[{"max_limit":50,"reset_duration":"1M"}],"model_budgets":[{"model_name":"gpt-4o","budgets":[{"max_limit":5,"reset_duration":"1M"}]}]}]`, s.key(key.ID).ProviderConfigs[0].ID)
+	s.must(fasthttp.MethodPut, "virtual-keys/"+key.ID, `{`+provider+`}`)
+	aligned := func() (on, all int64) {
+		db := s.server.Config.ConfigStore.DB().Model(&configstoreTables.TableLimit{})
+		require.NoError(t, db.Session(&gorm.Session{}).Where("calendar_aligned").Count(&on).Error)
+		require.NoError(t, db.Session(&gorm.Session{}).Count(&all).Error)
+		return on, all
+	}
+	on, all := aligned()
+	require.Equal(t, []int64{3, 3}, []int64{on, all}, "the limits it gets later follow the key")
+	s.must(fasthttp.MethodPut, "virtual-keys/"+key.ID, `{"calendar_aligned":false}`)
+	on, all = aligned()
+	require.Equal(t, []int64{0, 3}, []int64{on, all}, "and all of them follow its switch")
+	require.False(t, under[switched](t, s.must(fasthttp.MethodGet, "virtual-keys/"+key.ID, ""), "virtual_key").CalendarAligned)
 }

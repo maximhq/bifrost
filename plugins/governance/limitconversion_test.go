@@ -108,8 +108,8 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 		}
 	}
 	converted, db := convertedStore(t, rateLimits, configs, budgets)
-	// Given to a key, the rows hold somebody again, so one store holds both forms of each limit.
-	require.NoError(t, db.Model(&configstoreTables.TableModelConfig{}).Where("scope = ?", "global").UpdateColumns(map[string]any{"scope": "virtual_key", "scope_id": "vk"}).Error)
+	// Given to a user, the rows hold somebody again, so one store holds both forms of each limit.
+	require.NoError(t, db.Model(&configstoreTables.TableModelConfig{}).Where("scope = ?", "global").UpdateColumns(map[string]any{"scope": userScope, "scope_id": "user"}).Error)
 	store := storeOver(t, converted.configStore)
 
 	// requireSame checks that a request is answered the same by both engines.

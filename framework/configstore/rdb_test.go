@@ -1391,92 +1391,6 @@ func TestCreateBudgetWithOverride(t *testing.T) {
 	}
 }
 
-// TestUpdateBudgetOverridePreservesBudgetState verifies the partial update cannot clobber usage or base configuration.
-func TestUpdateBudgetOverridePreservesBudgetState(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	budget := &tables.TableBudget{
-		ID:            "budget-override-partial-update",
-		MaxLimit:      100,
-		ResetDuration: "1d",
-		CurrentUsage:  40,
-	}
-	require.NoError(t, store.CreateBudget(ctx, budget))
-
-	updated, err := store.UpdateBudgetOverride(ctx, budget.ID, 25, tables.BudgetOverrideModeCycles, 4, false)
-	require.NoError(t, err)
-	assert.Equal(t, 100.0, updated.MaxLimit)
-	assert.Equal(t, "1d", updated.ResetDuration)
-	assert.Equal(t, 40.0, updated.CurrentUsage)
-	assert.Equal(t, 25.0, updated.OverrideAmount)
-	assert.Equal(t, tables.BudgetOverrideModeCycles, updated.OverrideMode)
-	assert.Equal(t, 4, updated.OverrideCyclesRemaining)
-	assert.Equal(t, 4, updated.OverrideCyclesTotal)
-	require.NotNil(t, updated.OverrideAnchorReset, "a finite grant must be anchored so its remaining count can be derived")
-
-	cleared, err := store.UpdateBudgetOverride(ctx, budget.ID, 0, "", 0, false)
-	require.NoError(t, err)
-	assert.Equal(t, 100.0, cleared.MaxLimit)
-	assert.Equal(t, 40.0, cleared.CurrentUsage)
-	assert.Zero(t, cleared.OverrideAmount)
-	assert.Empty(t, cleared.OverrideMode)
-	assert.Zero(t, cleared.OverrideCyclesRemaining)
-	assert.Zero(t, cleared.OverrideCyclesTotal)
-	assert.Nil(t, cleared.OverrideAnchorReset, "clearing must drop the grant so it cannot be re-derived")
-}
-
-// TestUpdateBudgetOverrideAnchorsAtCurrentWindow verifies a rolling grant is
-// anchored on the budget's CreatedAt lattice, so every node derives the same
-// remaining count from it.
-func TestUpdateBudgetOverrideAnchorsAtCurrentWindow(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	created := time.Now().UTC().Add(-10 * time.Hour).Truncate(time.Second)
-	budget := &tables.TableBudget{
-		ID:            "budget-override-rolling-anchor",
-		MaxLimit:      100,
-		ResetDuration: "1h",
-		CreatedAt:     created,
-		LastReset:     created,
-	}
-	require.NoError(t, store.CreateBudget(ctx, budget))
-
-	updated, err := store.UpdateBudgetOverride(ctx, budget.ID, 25, tables.BudgetOverrideModeCycles, 2, false)
-	require.NoError(t, err)
-	require.NotNil(t, updated.OverrideAnchorReset)
-
-	// The anchor must be a lattice point: an exact number of windows past the
-	// budget's creation instant, not the wall clock at grant time.
-	offset := updated.OverrideAnchorReset.Sub(updated.CreatedAt)
-	assert.Zero(t, offset%time.Hour,
-		"grant anchor is not lattice aligned: %s past CreatedAt is not a whole number of 1h windows", offset)
-}
-
-// TestUpdateBudgetOverrideAnchorsAtCalendarPeriodStart verifies a calendar-aligned
-// grant is anchored on the calendar boundary rather than the rolling lattice.
-func TestUpdateBudgetOverrideAnchorsAtCalendarPeriodStart(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	created := time.Now().UTC().AddDate(0, 0, -10).Truncate(time.Second)
-	budget := &tables.TableBudget{
-		ID:            "budget-override-calendar-anchor",
-		MaxLimit:      100,
-		ResetDuration: "1d",
-		CreatedAt:     created,
-		LastReset:     created,
-	}
-	require.NoError(t, store.CreateBudget(ctx, budget))
-
-	updated, err := store.UpdateBudgetOverride(ctx, budget.ID, 25, tables.BudgetOverrideModeCycles, 2, true)
-	require.NoError(t, err)
-	require.NotNil(t, updated.OverrideAnchorReset)
-
-	wantAnchor := tables.GetCalendarPeriodStart("1d", time.Now(), tables.QuarterStartNotApplicable)
-	assert.True(t, updated.OverrideAnchorReset.Equal(wantAnchor),
-		"calendar-aligned grant anchor should be midnight UTC today: got %s, want %s",
-		updated.OverrideAnchorReset.UTC(), wantAnchor.UTC())
-}
-
 func TestGetBudgets(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -1913,57 +1827,6 @@ func TestCreateVirtualKey(t *testing.T) {
 	assert.Equal(t, "Test Virtual Key", result.Name)
 	assert.Equal(t, "vk-test-value-123", result.Value.Val)
 	assert.True(t, result.IsActiveValue())
-}
-
-func TestCreateVirtualKey_WithBudgetAndRateLimit(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	// Create budget first
-	budget := &tables.TableBudget{
-		ID:            "budget-for-vk",
-		MaxLimit:      100.0,
-		ResetDuration: "1M",
-	}
-	err := store.CreateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	// Create rate limit
-	tokenMax := int64(100000)
-	tokenDuration := "1h"
-	rateLimit := &tables.TableRateLimit{
-		ID:                 "rate-limit-for-vk",
-		TokenMaxLimit:      &tokenMax,
-		TokenResetDuration: &tokenDuration,
-	}
-	err = store.CreateRateLimit(ctx, rateLimit)
-	require.NoError(t, err)
-
-	// Create virtual key with references
-	rateLimitID := "rate-limit-for-vk"
-	vkID := "vk-with-refs"
-	vk := &tables.TableVirtualKey{
-		ID:          vkID,
-		Name:        "VK With References",
-		Value:       *schemas.NewSecretVar("vk-refs-value"),
-		IsActive:    schemas.Ptr(true),
-		RateLimitID: &rateLimitID,
-	}
-
-	err = store.CreateVirtualKey(ctx, vk)
-	require.NoError(t, err)
-
-	// Link the existing budget to the VK via FK
-	budget.VirtualKeyID = &vkID
-	err = store.UpdateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	result, err := store.GetVirtualKey(ctx, "vk-with-refs")
-	require.NoError(t, err)
-	assert.Len(t, result.Budgets, 1)
-	assert.Equal(t, "budget-for-vk", result.Budgets[0].ID)
-	assert.NotNil(t, result.RateLimitID)
-	assert.Equal(t, "rate-limit-for-vk", *result.RateLimitID)
 }
 
 func TestCreateVirtualKey_DuplicateName(t *testing.T) {
@@ -2515,19 +2378,13 @@ func TestGetVirtualKeyQuotaByValue_GraceValueWithinWindow(t *testing.T) {
 		IsActive: schemas.Ptr(true),
 	}
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
-	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{
-		ID:            "budget-quota-grace",
-		MaxLimit:      10,
-		ResetDuration: "1h",
-		VirtualKeyID:  schemas.Ptr("vk-quota-grace"),
-	}))
+	require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, &tables.TableVirtualKeyProviderConfig{VirtualKeyID: vk.ID, Provider: "openai"}))
 	rotateTestVirtualKey(t, store, vk, "vk-quota-old-value", "vk-quota-new-value", time.Now().UTC().Add(5*time.Minute))
 
 	got, err := store.GetVirtualKeyQuotaByValue(ctx, "vk-quota-old-value")
 	require.NoError(t, err, "grace value inside the window must resolve quota")
 	assert.Equal(t, "vk-quota-grace", got.ID)
-	require.Len(t, got.Budgets, 1, "budgets must be preloaded for grace lookups")
-	assert.Equal(t, "budget-quota-grace", got.Budgets[0].ID)
+	require.Len(t, got.ProviderConfigs, 1, "the provider configs are read for grace lookups too")
 }
 
 func TestGetVirtualKeyQuotaByValue_GraceValueExpired(t *testing.T) {
@@ -2680,137 +2537,6 @@ func TestDeleteVirtualKey_LogsGrantRevocationOnlyOnceCommitted(t *testing.T) {
 	assert.Equal(t, 1, revocationLogs())
 }
 
-func TestDeleteVirtualKey_CleansUpScopedModelConfigs(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	vk := &tables.TableVirtualKey{
-		ID:       "vk-scoped",
-		Name:     "Scoped VK",
-		Value:    *schemas.NewSecretVar("vk-scoped-value"),
-		IsActive: schemas.Ptr(true),
-	}
-	require.NoError(t, store.CreateVirtualKey(ctx, vk))
-
-	budget := &tables.TableBudget{ID: "b-scoped", MaxLimit: 100, ResetDuration: "1h"}
-	require.NoError(t, store.CreateBudget(ctx, budget))
-	rateLimit := &tables.TableRateLimit{
-		ID:                 "rl-scoped",
-		TokenMaxLimit:      schemas.Ptr(int64(1000)),
-		TokenResetDuration: schemas.Ptr("1h"),
-	}
-	require.NoError(t, store.CreateRateLimit(ctx, rateLimit))
-
-	mc := &tables.TableModelConfig{
-		ID:          "mc-scoped",
-		ModelName:   "gpt-4",
-		Scope:       tables.ModelConfigScopeVirtualKey,
-		ScopeID:     schemas.Ptr(vk.ID),
-		BudgetID:    &budget.ID,
-		RateLimitID: &rateLimit.ID,
-	}
-	require.NoError(t, store.CreateModelConfig(ctx, mc))
-
-	// Sanity: the scoped config exists before deletion.
-	_, err := store.GetModelConfigByID(ctx, "mc-scoped")
-	require.NoError(t, err)
-
-	// Deleting the VK must cascade-clean its scoped model config and owned budget/rate-limit.
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
-
-	_, err = store.GetModelConfigByID(ctx, "mc-scoped")
-	assert.Error(t, err, "scoped model config should be deleted with the VK")
-
-	var budgetCount int64
-	require.NoError(t, store.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-scoped").Count(&budgetCount).Error)
-	assert.Equal(t, int64(0), budgetCount, "owned budget should be deleted")
-
-	var rlCount int64
-	require.NoError(t, store.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl-scoped").Count(&rlCount).Error)
-	assert.Equal(t, int64(0), rlCount, "owned rate limit should be deleted")
-}
-
-// TestDeleteVirtualKey_CleansUpMultiBudgetScopedModelConfigs is a regression test for a
-// leak where DeleteVirtualKey cleaned only the legacy single BudgetID column and ignored
-// the modern multi-budget rows owned via TableBudget.ModelConfigID. Those budgets carry no
-// virtual_key_id, so the VK's own budget sweep didn't catch them either — they orphaned.
-func TestDeleteVirtualKey_CleansUpMultiBudgetScopedModelConfigs(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	vk := &tables.TableVirtualKey{
-		ID:       "vk-multibudget",
-		Name:     "MultiBudget VK",
-		Value:    *schemas.NewSecretVar("vk-multibudget-value"),
-		IsActive: schemas.Ptr(true),
-	}
-	require.NoError(t, store.CreateVirtualKey(ctx, vk))
-
-	rateLimit := &tables.TableRateLimit{
-		ID:                 "rl-mb",
-		TokenMaxLimit:      schemas.Ptr(int64(1000)),
-		TokenResetDuration: schemas.Ptr("1h"),
-	}
-	require.NoError(t, store.CreateRateLimit(ctx, rateLimit))
-
-	mc := &tables.TableModelConfig{
-		ID:          "mc-multibudget",
-		ModelName:   "gpt-4",
-		Scope:       tables.ModelConfigScopeVirtualKey,
-		ScopeID:     schemas.Ptr(vk.ID),
-		RateLimitID: &rateLimit.ID,
-	}
-	require.NoError(t, store.CreateModelConfig(ctx, mc))
-
-	// Modern budgets are owned via ModelConfigID (no virtual_key_id), mirroring how the
-	// governance handler creates them.
-	mbBudgetIDs := []string{"b-mb-1", "b-mb-2"}
-	for _, id := range mbBudgetIDs {
-		require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{
-			ID:            id,
-			MaxLimit:      100,
-			ResetDuration: "1h",
-			ModelConfigID: &mc.ID,
-		}))
-	}
-
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
-
-	_, err := store.GetModelConfigByID(ctx, "mc-multibudget")
-	assert.Error(t, err, "scoped model config should be deleted with the VK")
-
-	for _, id := range mbBudgetIDs {
-		var count int64
-		require.NoError(t, store.DB().Model(&tables.TableBudget{}).Where("id = ?", id).Count(&count).Error)
-		assert.Equal(t, int64(0), count, "modern model-config budget %s should be deleted, not orphaned", id)
-	}
-
-	var rlCount int64
-	require.NoError(t, store.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl-mb").Count(&rlCount).Error)
-	assert.Equal(t, int64(0), rlCount, "owned rate limit should be deleted")
-}
-
-// TestCreateModelConfig_RejectsMissingScopeOwner verifies the scope-owner lock in
-// CreateModelConfig: a virtual_key-scoped config whose scope_id points at a non-existent
-// VK is rejected (ErrNotFound) rather than created as an orphan. This is the guard that
-// closes the CreateModelConfig↔DeleteVirtualKey race.
-func TestCreateModelConfig_RejectsMissingScopeOwner(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	mc := &tables.TableModelConfig{
-		ID:        "mc-orphan",
-		ModelName: "gpt-4",
-		Scope:     tables.ModelConfigScopeVirtualKey,
-		ScopeID:   schemas.Ptr("vk-does-not-exist"),
-	}
-	err := store.CreateModelConfig(ctx, mc)
-	assert.ErrorIs(t, err, ErrNotFound, "creating a VK-scoped config for a missing VK should be rejected")
-
-	_, getErr := store.GetModelConfigByID(ctx, "mc-orphan")
-	assert.Error(t, getErr, "rejected config must not have been persisted")
-}
-
 func TestDeleteProvider_CleansUpProviderModelConfigs(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -2938,7 +2664,8 @@ func TestCreateVirtualKeyProviderConfig_WithKeys(t *testing.T) {
 	assert.Len(t, configWithKeys.Keys, 1)
 }
 
-// TestReplaceVirtualKeyProviderConfigsPreservesParity verifies bulk replacement keeps nested ownership and key associations.
+// TestReplaceVirtualKeyProviderConfigsPreservesParity verifies bulk replacement keeps key associations, and that the budget
+// and rate limit an upgrade left on a replaced config go with it.
 func TestReplaceVirtualKeyProviderConfigsPreservesParity(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -2949,31 +2676,26 @@ func TestReplaceVirtualKeyProviderConfigsPreservesParity(t *testing.T) {
 	}))
 	vk := &tables.TableVirtualKey{ID: "vk-replace-pcs", Name: "replace", Value: *schemas.NewSecretVar("vk-replace"), IsActive: schemas.Ptr(true)}
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
-	oldRateLimit := &tables.TableRateLimit{ID: "old-pc-rate-limit"}
-	require.NoError(t, store.CreateRateLimit(ctx, oldRateLimit))
-	old := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: vk.ID, Provider: "anthropic", RateLimitID: &oldRateLimit.ID, RateLimit: oldRateLimit, Budgets: []tables.TableBudget{{ID: "old-pc-budget", MaxLimit: 1, ResetDuration: "1h"}}}
+	old := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: vk.ID, Provider: "anthropic"}
 	require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, old))
+	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "old-pc-rate-limit"}))
+	require.NoError(t, store.DB().Model(old).UpdateColumn("rate_limit_id", "old-pc-rate-limit").Error)
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "old-pc-budget", MaxLimit: 1, ResetDuration: "1h", ProviderConfigID: &old.ID}))
 
-	newRateLimit := &tables.TableRateLimit{ID: "new-pc-rate-limit"}
 	tx := store.DB().WithContext(ctx).Begin()
 	require.NoError(t, tx.Error)
 	err := store.ReplaceVirtualKeyProviderConfigs(ctx, vk.ID, []tables.TableVirtualKeyProviderConfig{{
 		Provider: "openai", Keys: []tables.TableKey{{KeyID: "replacement-key"}},
-		Budgets: []tables.TableBudget{{ID: "new-pc-budget", MaxLimit: 10, ResetDuration: "1d"}}, RateLimitID: &newRateLimit.ID, RateLimit: newRateLimit,
 	}}, tx)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit().Error)
 
 	var configs []tables.TableVirtualKeyProviderConfig
-	require.NoError(t, store.DB().Preload("Keys").Preload("Budgets").Preload("RateLimit").Where("virtual_key_id = ?", vk.ID).Find(&configs).Error)
+	require.NoError(t, store.DB().Preload("Keys").Where("virtual_key_id = ?", vk.ID).Find(&configs).Error)
 	require.Len(t, configs, 1)
 	require.Equal(t, "openai", configs[0].Provider)
 	require.Len(t, configs[0].Keys, 1)
 	require.Equal(t, "replacement-key", configs[0].Keys[0].KeyID)
-	require.Len(t, configs[0].Budgets, 1)
-	require.Equal(t, "new-pc-budget", configs[0].Budgets[0].ID)
-	require.NotNil(t, configs[0].RateLimit)
-	require.Equal(t, newRateLimit.ID, configs[0].RateLimit.ID)
 	for _, id := range []string{"old-pc-budget", "old-pc-rate-limit"} {
 		var count int64
 		table := (&tables.TableBudget{}).TableName()
@@ -4349,45 +4071,29 @@ func TestFullVirtualKeyFlow(t *testing.T) {
 	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
-	// Step 2: Create budget
-	budget := &tables.TableBudget{
-		ID:            "integration-budget",
-		MaxLimit:      500.0,
-		ResetDuration: "1M",
-	}
-	err = store.CreateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	// Step 3: Create rate limit
-	tokenMax := int64(1000000)
-	tokenDuration := "1d"
-	rateLimit := &tables.TableRateLimit{
-		ID:                 "integration-rate-limit",
-		TokenMaxLimit:      &tokenMax,
-		TokenResetDuration: &tokenDuration,
-	}
-	err = store.CreateRateLimit(ctx, rateLimit)
-	require.NoError(t, err)
-
-	// Step 4: Create virtual key
-	rateLimitID := "integration-rate-limit"
+	// Step 2: Create virtual key
 	integrationVKID := "integration-vk"
 	vk := &tables.TableVirtualKey{
-		ID:          integrationVKID,
-		Name:        "Integration Virtual Key",
-		Value:       *schemas.NewSecretVar("vk-integration-xyz"),
-		IsActive:    schemas.Ptr(true),
-		RateLimitID: &rateLimitID,
+		ID:       integrationVKID,
+		Name:     "Integration Virtual Key",
+		Value:    *schemas.NewSecretVar("vk-integration-xyz"),
+		IsActive: schemas.Ptr(true),
 	}
 	err = store.CreateVirtualKey(ctx, vk)
 	require.NoError(t, err)
 
-	// Link the existing budget to the VK via FK
-	budget.VirtualKeyID = &integrationVKID
-	err = store.UpdateBudget(ctx, budget)
+	// Step 3: Give it a limit
+	tokenMax, tokenDuration := int64(1000000), "1d"
+	limit := &tables.TableModelConfig{ID: "integration-limit", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: &integrationVKID, ModelName: tables.ModelConfigAllModels}
+	_, err = SaveModelConfigLimit(ctx, store, store.DB(), limit, ModelConfigLimitEdit{
+		V2LimitEdit: tables.V2LimitEdit{
+			Budgets:   &[]tables.TableBudget{{MaxLimit: 500, ResetDuration: "1M"}},
+			RateLimit: &tables.TableRateLimit{TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDuration},
+		},
+	}, true)
 	require.NoError(t, err)
 
-	// Step 5: Create provider config with key reference
+	// Step 4: Create provider config with key reference
 	weight := 1.0
 	pc := &tables.TableVirtualKeyProviderConfig{
 		VirtualKeyID: "integration-vk",
@@ -4400,12 +4106,16 @@ func TestFullVirtualKeyFlow(t *testing.T) {
 	err = store.CreateVirtualKeyProviderConfig(ctx, pc)
 	require.NoError(t, err)
 
-	// Step 6: Verify complete setup
+	// Step 5: Verify complete setup
 	result, err := store.GetVirtualKey(ctx, "integration-vk")
 	require.NoError(t, err)
 	assert.Equal(t, "Integration Virtual Key", result.Name)
-	assert.Len(t, result.Budgets, 1)
-	assert.NotNil(t, result.RateLimitID)
+
+	limits, err := store.GetModelConfigsByScopeAndScopeIDs(ctx, tables.ModelConfigScopeVirtualKey, []string{integrationVKID})
+	require.NoError(t, err)
+	require.Len(t, limits, 1)
+	assert.Len(t, limits[0].Budgets, 1)
+	assert.NotNil(t, limits[0].RateLimitID)
 
 	configs, err := store.GetVirtualKeyProviderConfigs(ctx, "integration-vk")
 	require.NoError(t, err)
@@ -6251,9 +5961,8 @@ func TestRDBConfigStore_CreatedAtSurvivesConfigSync(t *testing.T) {
 		{
 			name: "ModelConfig",
 			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
-				require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-mc", Name: "Key", Value: *schemas.NewSecretVar("sk-bf-mc")}))
 				require.NoError(t, store.CreateModelConfig(ctx, &tables.TableModelConfig{
-					ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: new("vk-mc"),
+					ID: "mc-a", ModelName: "gpt-4o", Scope: "project", ScopeID: new("p-1"),
 				}))
 				created, err := store.GetModelConfigByID(ctx, "mc-a")
 				require.NoError(t, err)
@@ -6261,7 +5970,7 @@ func TestRDBConfigStore_CreatedAtSurvivesConfigSync(t *testing.T) {
 			},
 			sync: func(t *testing.T, store *RDBConfigStore) {
 				require.NoError(t, store.UpdateModelConfig(ctx, &tables.TableModelConfig{
-					ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: new("vk-mc"), CalendarAligned: true,
+					ID: "mc-a", ModelName: "gpt-4o", Scope: "project", ScopeID: new("p-1"), CalendarAligned: true,
 				}))
 			},
 			verify: func(t *testing.T, store *RDBConfigStore) time.Time {

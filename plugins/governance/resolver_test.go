@@ -367,7 +367,7 @@ func TestBudgetResolver_EvaluateRequest_RateLimitExpired(t *testing.T) {
 		RequestMaxLimit:      ptrInt64(1000),
 		RequestCurrentUsage:  0,
 		RequestResetDuration: &duration,
-		RequestLastReset:     time.Now(),
+		RequestLastReset:     time.Now().Add(-2 * time.Minute),
 	}
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-test", "Test VK", rateLimit)
 
@@ -377,17 +377,12 @@ func TestBudgetResolver_EvaluateRequest_RateLimitExpired(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	// Reset expired rate limits (simulating ticker behavior)
-	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background(), true)
-	err = store.ResetExpiredRateLimits(context.Background(), expiredRateLimits)
-	require.NoError(t, err)
-
 	resolver := budgetResolverForTest(t, store, nil, logger)
 	ctx := resolverCtx(store, "sk-bf-test")
 
 	result := evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
 
-	// Should allow because rate limit was expired and has been reset
+	// Should allow because rate limit was over: the first request after it starts a new period
 	assertDecision(t, DecisionAllow, result)
 }
 
@@ -473,13 +468,10 @@ func TestBudgetResolver_EvaluateRequest_MultiLevelBudgetHierarchy(t *testing.T) 
 	assertDecision(t, DecisionAllow, result)
 
 	// Test: VK budget exceeds should fail
-	// Get the governance data to update the budget directly
-	governanceData := limitsShown(t, store)
-	vkBudgetToUpdate := governanceData.Budgets["vk-budget"]
-	if vkBudgetToUpdate != nil {
-		vkBudgetToUpdate.CurrentUsage = 100.0
-		putBudget(t, store, "vk-budget", vkBudgetToUpdate)
-	}
+	require.True(t, store.UpdateLimitCounter(CounterKey{WindowID: "vk-budget"}, func(st CounterState) CounterState {
+		st.TotalUsage.Cost = 100
+		return st
+	}))
 	result = evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
 	assertDecision(t, DecisionBudgetExceeded, result)
 }
@@ -1440,13 +1432,14 @@ func TestEvaluateLimitsEnforcesTheSettledLimitsWhicheverCredentialProducedThem(t
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	held := []schemas.Limit{{ID: exhausted.ID, OwnerKind: string(grant.LimitOwnerVirtualKey), OwnerID: "vk1"}}
+	held := []schemas.Limit{{ID: configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: "vk1"}.DerivedLimitID(),
+		OwnerKind: string(grant.LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"}}
 
 	evaluate := func(t *testing.T, stamp func(ctx *schemas.BifrostContext)) *EvaluationResult {
 		t.Helper()
 		ctx := emptyCtx()
 		stamp(ctx)
-		limits := grant.NewLimits(held, nil)
+		limits := grant.NewLimits(nil, nil, held...)
 		ctx.Grant().SetLimits(limits)
 		return resolver.evaluateLimits(ctx, &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, limits)
 	}

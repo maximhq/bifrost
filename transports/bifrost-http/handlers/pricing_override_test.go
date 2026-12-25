@@ -100,6 +100,71 @@ func setupPricingOverrideHandlerStore(t *testing.T) configstore.ConfigStore {
 	return store
 }
 
+// storeKeyLimit stores the budgets and the rate limit of a virtual key's model config as the limit they are, with its ID,
+// and with the usage, the period and the raise each of them has. A period without a budget has the rate limit's ID.
+func storeKeyLimit(t testing.TB, store configstore.ConfigStore, mc *configstoreTables.TableModelConfig) {
+	t.Helper()
+	db := store.DB()
+	require.NoError(t, db.Create(&configstoreTables.TableLimit{
+		ID: mc.ID, Scope: mc.Scope, ScopeID: mc.ScopeID, Provider: mc.Provider, Model: mc.ModelName, CalendarAligned: mc.CalendarAligned,
+	}).Error)
+	config := configstoreTables.LimitFromV2(configstoreTables.V2LimitSource{CalendarAligned: mc.CalendarAligned, Budgets: mc.Budgets, RateLimit: mc.RateLimit})
+	for _, w := range config.Windows {
+		counter, created := configstoreTables.TableLimitCounter{WindowID: w.ID}, time.Now()
+		if w.ID == "" {
+			counter.WindowID = mc.RateLimit.ID
+		}
+		var raise *configstoreTables.TableLimitOverride
+		for _, b := range mc.Budgets {
+			if b.ID != w.ID {
+				continue
+			}
+			counter.Cost = b.CurrentUsage
+			if !b.CreatedAt.IsZero() {
+				created = b.CreatedAt
+			}
+			if !b.LastReset.IsZero() {
+				counter.WindowStart = &b.LastReset
+			}
+			if b.OverrideMode != "" {
+				raise = &configstoreTables.TableLimitOverride{WindowID: w.ID, Amount: b.OverrideAmount, Mode: b.OverrideMode, CyclesRemaining: b.OverrideCyclesRemaining, CyclesTotal: b.OverrideCyclesTotal}
+			}
+		}
+		if w.Tokens != nil {
+			counter.Tokens = mc.RateLimit.TokenCurrentUsage
+		}
+		if w.Requests != nil {
+			counter.Requests = mc.RateLimit.RequestCurrentUsage
+		}
+		require.NoError(t, db.Omit("Limit").Create(&configstoreTables.TableLimitWindow{
+			ID: counter.WindowID, LimitID: mc.ID, ResetPeriod: w.Reset, ResetConfig: w.ResetConfig, MaxCost: w.Cost, MaxTokens: w.Tokens, MaxRequests: w.Requests, CreatedAt: created,
+		}).Error)
+		if counter.WindowStart == nil {
+			counter.WindowStart = &created
+		}
+		require.NoError(t, db.Create(&counter).Error)
+		if raise != nil {
+			require.NoError(t, db.Omit("Window").Create(raise).Error)
+		}
+	}
+}
+
+// keyBudget reads the budget with an ID of a virtual key, of any of its limits.
+func keyBudget(t testing.TB, store configstore.ConfigStore, keyID, id string) configstoreTables.TableBudget {
+	t.Helper()
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(context.Background(), configstoreTables.ModelConfigScopeVirtualKey, []string{keyID})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		for _, b := range mc.Budgets {
+			if b.ID == id {
+				return b
+			}
+		}
+	}
+	require.Failf(t, "no such budget", "%s of key %s", id, keyID)
+	return configstoreTables.TableBudget{}
+}
+
 func newTestRequestCtx(body string) *fasthttp.RequestCtx {
 	var req fasthttp.Request
 	req.SetBodyString(body)

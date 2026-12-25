@@ -124,6 +124,14 @@ type limitOwner struct {
 	flags func(t *testing.T) map[string]bool
 }
 
+// openedLastYear is when the yearly limits of an owner began, and where the calendar puts them. A window clears its usage
+// the moment its rolling period ends, with no sweep to wait for, so its period has to be one that began before the
+// calendar's and still runs: a rolling year is 365 days, so on every day but the last of a leap year.
+func openedLastYear() (opened, boundary time.Time) {
+	boundary = time.Date(time.Now().UTC().Year(), 1, 1, 0, 0, 0, 0, time.UTC)
+	return boundary.Add(-time.Minute), boundary
+}
+
 // limitOwnerRow is one owner kind of the contract.
 type limitOwnerRow struct {
 	name string
@@ -150,7 +158,7 @@ func limitOwnerRows() []limitOwnerRow {
 			name: "virtual key, every tier",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
 				libtest.SetProvider(t, server.Config, schemas.OpenAI, configstore.ProviderConfig{}, nil)
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/virtual-keys", contractKeyBody)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/virtual-keys", strings.ReplaceAll(contractKeyBody, "1M", "1Y"))
 				require.Equal(t, fasthttp.StatusOK, status, body)
 				id := createdID(t, body, "virtual_key")
 				tiers := func(t *testing.T) []configstoreTables.TableModelConfig {
@@ -159,8 +167,10 @@ func limitOwnerRows() []limitOwnerRow {
 					require.Len(t, configs, 3, "the key's own tier, the provider's and the model's")
 					return configs
 				}
+				opened, boundary := openedLastYear()
 				return limitOwner{
-					path: "/api/governance/virtual-keys/" + id,
+					path:   "/api/governance/virtual-keys/" + id,
+					opened: opened, boundary: boundary,
 					limits: func(t *testing.T) ([]string, []string) {
 						var budgetIDs, rateLimitIDs []string
 						for _, mc := range tiers(t) {
@@ -239,13 +249,10 @@ func limitOwnerRows() []limitOwnerRow {
 					require.NoError(t, err)
 					return mc
 				}
-				now := time.Now().UTC()
-				yearStart := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
+				opened, boundary := openedLastYear()
 				return limitOwner{
-					path: "/api/governance/providers/openai",
-					// A window clears its usage the moment its rolling period ends, with no sweep to wait for, so its
-					// period has to be one that began before the calendar's and still runs, on any day of the year.
-					opened: yearStart.Add(-time.Minute), boundary: yearStart,
+					path:   "/api/governance/providers/openai",
+					opened: opened, boundary: boundary,
 					limits: func(t *testing.T) ([]string, []string) { mc := read(t); return limitsOf(mc.Budgets, mc.RateLimitID) },
 					flags: func(t *testing.T) map[string]bool {
 						return map[string]bool{"provider governance": read(t).CalendarAligned}
@@ -844,7 +851,7 @@ func TestAUsageResetAnswersTheUsageTheResetLeft(t *testing.T) {
 	}
 	// The reset clears a whole window of a limit with windows, the tokens and requests a budget's window counts too, so
 	// these owners' rate limits have a period of their own.
-	for i, ownPeriod := range map[int]string{3: "1w", 4: "1w"} {
+	for i, ownPeriod := range map[int]string{0: "1w", 3: "1w", 4: "1w"} {
 		for _, body := range []*string{&rows[i].createBody, &rows[i].updateBody} {
 			budgets, rateLimit, _ := strings.Cut(*body, `"rate_limit"`)
 			*body = budgets + `"rate_limit"` + strings.ReplaceAll(rateLimit, "1M", ownPeriod)

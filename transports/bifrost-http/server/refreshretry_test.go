@@ -172,11 +172,11 @@ func TestFeatureFlagReloadRetriesItsRead(t *testing.T) {
 	}
 }
 
-// TestVirtualKeyReloadRetriesItsModelConfigRead checks that the read of a key's scoped model configs,
-// which a key reload makes after the key's own read and before its refresh, retries a failed read,
+// TestVirtualKeyReloadRetriesItsLimitRead checks that the read of a key's limits, which a key reload makes
+// after the key's own read and before its refresh, for the usage of the new ones, retries a failed read,
 // so a read failing once still brings the edited key into memory, and that when every retry fails
 // the reload returns a saved but not loaded error and memory keeps the previous record.
-func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
+func TestVirtualKeyReloadRetriesItsLimitRead(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		failures int32
@@ -189,7 +189,7 @@ func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
 			ctx := context.Background()
 			store := server.Config.ConfigStore
 			storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
-			require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1")}))
+			saveDailyLimit(t, store, configstoreTables.ModelConfigScopeVirtualKey, "vk-1", configstore.PlacedLimit{Model: "gpt-4o", NewID: "mc-1"})
 			err := server.ReloadVirtualKey(ctx, "vk-1")
 			require.NoError(t, err)
 			before, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
@@ -199,7 +199,7 @@ func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
 			row.Name = "app-v2"
 			require.NoError(t, store.UpdateVirtualKey(ctx, row))
 
-			reads := &readFailures{table: configstoreTables.TableModelConfig{}.TableName()}
+			reads := &readFailures{table: configstoreTables.TableLimitWindow{}.TableName()}
 			reads.install(t, store.DB())
 			reads.left.Store(tc.failures)
 			readCtx := ctx
@@ -212,7 +212,7 @@ func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
 			after, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
 			require.True(t, ok)
 			if tc.failures > 0 {
-				require.NoError(t, err, "the retry reads the model configs")
+				require.NoError(t, err, "the retry reads the limits")
 				require.Equal(t, "app-v2", after.Name, "memory holds the edited key")
 				return
 			}
@@ -573,14 +573,6 @@ func (s *preReadStore) GetVirtualKey(ctx context.Context, id string) (*configsto
 	return s.ConfigStore.GetVirtualKey(ctx, id)
 }
 
-// GetModelConfigsByScopeAndScopeIDs finds no row or fails while the scoped model config reads are set to.
-func (s *preReadStore) GetModelConfigsByScopeAndScopeIDs(ctx context.Context, scope string, ids []string, tx ...*gorm.DB) ([]configstoreTables.TableModelConfig, error) {
-	if err := s.fault("GetModelConfigsByScopeAndScopeIDs"); err != nil {
-		return nil, err
-	}
-	return s.ConfigStore.GetModelConfigsByScopeAndScopeIDs(ctx, scope, ids, tx...)
-}
-
 // GetTeam finds no row or fails while the team reads are set to.
 func (s *preReadStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB) (*configstoreTables.TableTeam, error) {
 	if err := s.fault("GetTeam"); err != nil {
@@ -634,7 +626,6 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 		record func(server *BifrostHTTPServer) any // the record memory holds
 	}{
 		{name: "virtual key", method: "GetVirtualKey", seed: keySeed, reload: keyReload, record: keyRecord},
-		{name: "virtual key model configs", method: "GetModelConfigsByScopeAndScopeIDs", seed: keySeed, reload: keyReload, record: keyRecord},
 		{
 			name: "team", method: "GetTeam",
 			seed: func(t *testing.T, server *BifrostHTTPServer) {

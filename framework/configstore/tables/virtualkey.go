@@ -35,8 +35,10 @@ type TableVirtualKeyProviderConfig struct {
 	RateLimitID       *string           `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
 
 	// Relationships
-	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
-	Budgets   []TableBudget   `gorm:"foreignKey:ProviderConfigID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"`              // Multiple budgets with different reset intervals
+	// Neither has a foreign key: the old rows they name outlive the provider config, so a table created or migrated
+	// later must not bring one back.
+	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;constraint:-" json:"rate_limit,omitempty"`
+	Budgets   []TableBudget   `gorm:"foreignKey:ProviderConfigID;constraint:-" json:"budgets,omitempty"`                             // Multiple budgets with different reset intervals
 	Keys      []TableKey      `gorm:"many2many:governance_virtual_key_provider_config_keys;constraint:OnDelete:CASCADE" json:"keys"` // Empty means no keys allowed for this provider unless AllowAllKeys is set
 
 	// ModelBudgets carries per-model budgets/rate-limits under this provider for serialization
@@ -298,10 +300,12 @@ type TableVirtualKey struct {
 	Metadata map[string]string `gorm:"type:text;serializer:json" json:"metadata,omitempty"`
 
 	// Relationships
-	Team      *TableTeam      `gorm:"foreignKey:TeamID" json:"team,omitempty"`
-	Customer  *TableCustomer  `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
-	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
-	Budgets   []TableBudget   `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
+	Team     *TableTeam     `gorm:"foreignKey:TeamID" json:"team,omitempty"`
+	Customer *TableCustomer `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
+	// Neither has a foreign key: the old rows they name outlive the key, so a table created or migrated later must not
+	// bring one back.
+	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;constraint:-" json:"rate_limit,omitempty"`
+	Budgets   []TableBudget   `gorm:"foreignKey:VirtualKeyID;constraint:-" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
 
 	// IsAccessProfileManaged is a read-only, computed flag (never persisted): true when
 	// the VK is governed by an access profile, so the UI can lock edits and show the

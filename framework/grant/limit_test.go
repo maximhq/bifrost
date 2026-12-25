@@ -31,30 +31,30 @@ func TestLimitsOwnedBy(t *testing.T) {
 		assert.Empty(t, ownerWide[0].Model)
 
 		// A provider permit's names the provider but not the model.
-		perProvider := LimitsOwnedBy(LimitOwnerVirtualKeyProviderConfig, "7", "Some Key", "openai", "", "b-openai")
+		perProvider := LimitsOwnedBy(LimitOwnerProjectProviderConfig, "7", "Some Project", "openai", "", "b-openai")
 		require.Len(t, perProvider, 1)
 		assert.Equal(t, "openai", perProvider[0].Provider)
 		assert.Empty(t, perProvider[0].Model)
 	})
 
 	t.Run("a record with no identity cannot be enforced, so it is dropped", func(t *testing.T) {
-		limits := LimitsOwnedBy(LimitOwnerVirtualKey, "vk1", "Key", "", "", "b-1", "", "b-2")
+		limits := LimitsOwnedBy(LimitOwnerVirtualKeyModelConfig, "vk1", "Key", "", "", "b-1", "", "b-2")
 		assert.Equal(t, []string{"b-1", "b-2"}, limitIDs(limits))
 
-		assert.Nil(t, LimitsOwnedBy(LimitOwnerVirtualKey, "vk1", "Key", "", "", ""),
+		assert.Nil(t, LimitsOwnedBy(LimitOwnerVirtualKeyModelConfig, "vk1", "Key", "", "", ""),
 			"nothing enforceable is nothing at all, not an empty limit")
-		assert.Nil(t, LimitsOwnedBy(LimitOwnerVirtualKey, "vk1", "Key", "", ""))
+		assert.Nil(t, LimitsOwnedBy(LimitOwnerVirtualKeyModelConfig, "vk1", "Key", "", ""))
 	})
 }
 
 // A request mixes limits from several owners, so a check specific to one owner has to ask about
-// that owner. The failure this prevents is quiet: gating a key's budget check on "any budget at
-// all" fires it whenever the team has one, and the key's check then passes while the team's budget
+// that owner. The failure this prevents is quiet: gating a project's budget check on "any budget at
+// all" fires it whenever the team has one, and the project's check then passes while the team's budget
 // is exhausted.
 func TestLimitsFrom(t *testing.T) {
 	limits := []schemas.Limit{
-		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk1"},
-		{ID: "b-key-openai", OwnerKind: string(LimitOwnerVirtualKeyProviderConfig), OwnerID: "1", Provider: "openai"},
+		{ID: "b-project", OwnerKind: string(LimitOwnerProject), OwnerID: "proj-1"},
+		{ID: "b-project-openai", OwnerKind: string(LimitOwnerProjectProviderConfig), OwnerID: "proj-1:1", Provider: "openai"},
 		{ID: "b-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
 		{ID: "b-customer", OwnerKind: string(LimitOwnerCustomer), OwnerID: "cust-1"},
 	}
@@ -65,8 +65,8 @@ func TestLimitsFrom(t *testing.T) {
 	})
 
 	t.Run("several owners, in the order the limits are listed", func(t *testing.T) {
-		keyOwned := LimitsFrom(limits, LimitOwnerVirtualKey, LimitOwnerVirtualKeyProviderConfig)
-		assert.Equal(t, []string{"b-key", "b-key-openai"}, limitIDs(keyOwned))
+		projectOwned := LimitsFrom(limits, LimitOwnerProject, LimitOwnerProjectProviderConfig)
+		assert.Equal(t, []string{"b-project", "b-project-openai"}, limitIDs(projectOwned))
 	})
 
 	t.Run("an owner that governs nothing here", func(t *testing.T) {
@@ -84,14 +84,14 @@ func TestLimitsFrom(t *testing.T) {
 	t.Run("what governs this at all, versus what this owner governs", func(t *testing.T) {
 		require.Len(t, limits, 4, "everything funding this request, whoever owns it")
 
-		assert.Len(t, LimitsFrom(limits, LimitOwnerVirtualKey, LimitOwnerVirtualKeyProviderConfig), 2)
+		assert.Len(t, LimitsFrom(limits, LimitOwnerProject, LimitOwnerProjectProviderConfig), 2)
 		assert.Len(t, LimitsFrom(limits, LimitOwnerTeam), 1)
 
-		// A request funded only by its team: "is anything governing this?" says yes, "is the key
-		// governing this?" says no. A check on the key's budgets must follow the second.
+		// A request funded only by its team: "is anything governing this?" says yes, "is the project
+		// governing this?" says no. A check on the project's budgets must follow the second.
 		teamOnly := []schemas.Limit{{ID: "b-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"}}
 		assert.NotEmpty(t, teamOnly)
-		assert.Empty(t, LimitsFrom(teamOnly, LimitOwnerVirtualKey, LimitOwnerVirtualKeyProviderConfig))
+		assert.Empty(t, LimitsFrom(teamOnly, LimitOwnerProject, LimitOwnerProjectProviderConfig))
 	})
 }
 
@@ -100,7 +100,6 @@ func TestLimitsFrom(t *testing.T) {
 // refusal needs to distinguish, and nothing would fail to compile.
 func TestLimitOwnerKindsAreDistinct(t *testing.T) {
 	kinds := []LimitOwnerKind{
-		LimitOwnerVirtualKey, LimitOwnerVirtualKeyProviderConfig,
 		LimitOwnerUserAccessProfile, LimitOwnerUserAccessProfileProviderConfig,
 		LimitOwnerTeam, LimitOwnerBusinessUnit, LimitOwnerCustomer,
 		LimitOwnerProject, LimitOwnerProjectProviderConfig,
@@ -124,7 +123,7 @@ func TestProjectLimitsSeparateTheProjectFromItsProviderConfig(t *testing.T) {
 	limits := []schemas.Limit{
 		{ID: "b-project", OwnerKind: string(LimitOwnerProject), OwnerID: "proj-1"},
 		{ID: "b-project-openai", OwnerKind: string(LimitOwnerProjectProviderConfig), OwnerID: "proj-1:7"},
-		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk-1"},
+		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk-1"},
 	}
 	assert.Equal(t, []string{"b-project"}, limitIDs(LimitsFrom(limits, LimitOwnerProject)))
 	assert.Equal(t, []string{"b-project-openai"}, limitIDs(LimitsFrom(limits, LimitOwnerProjectProviderConfig)))
@@ -139,7 +138,7 @@ func TestProjectLimitsSeparateTheProjectFromItsProviderConfig(t *testing.T) {
 func TestNewLimits(t *testing.T) {
 	budgets := []schemas.Limit{
 		{ID: "b-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
-		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk1"},
+		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
 	}
 	rateLimits := []schemas.Limit{{ID: "r-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"}}
 
@@ -199,7 +198,7 @@ func TestNewLimits(t *testing.T) {
 		limits := NewLimits([]schemas.Limit{
 			{ID: "b-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
 			team,
-			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk1"},
+			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
 			team,
 		}, []schemas.Limit{
 			{ID: "r-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
@@ -242,7 +241,7 @@ func TestNewLimits(t *testing.T) {
 		// and deduplicating by ID would otherwise fold every unnamed limit into the first of them.
 		limits := NewLimits([]schemas.Limit{
 			{ID: "", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
-			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk1"},
+			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
 			{ID: "", OwnerKind: string(LimitOwnerCustomer), OwnerID: "cust-1"},
 		}, []schemas.Limit{{ID: ""}, {ID: ""}})
 

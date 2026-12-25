@@ -31,7 +31,7 @@ type FileRecords struct {
 	Budgets      []*Budget
 	RateLimits   []*RateLimit
 	ModelConfigs []*ModelConfig
-	Limits       []*Limit // what global model configs and providers are held to
+	Limits       []*Limit // what global model configs, providers and virtual keys are held to
 	// PricingOverrides are the pricing overrides governance lists.
 	PricingOverrides []*PricingOverride
 	Plugins          []*Plugin
@@ -40,10 +40,11 @@ type FileRecords struct {
 // FromConfig builds the records config.json declares, for a gateway without a config store: a
 // settings-only provider record for each provider in.Providers holds, a key record for each of its keys, ordered by the key's position in
 // config.json, the governance records, and a record for each plugin. Governance is joined the way such a gateway has always joined
-// it: a key's, provider config's and customer's budgets are the ones nested under it; a team's are
+// it: a key's, its provider config's and a customer's budgets are the ones nested under it; a team's are
 // those nested under it and the listed budgets naming it; a model config's are those nested under
 // it, or else the listed budgets naming it. Global model configs, and the budget and rate limit governance gives a
-// provider, are one limit with windows per provider and model (globalLimits). A holder's rate limit is the one its rate_limit_id
+// provider, are one limit with windows per provider and model, and so are a key's model configs with what the key and
+// its provider configs hold (fileLimits). A holder's rate limit is the one its rate_limit_id
 // names, listed or nested under it. A listed budget or rate limit replaces a nested one with the
 // same ID, and a listed one nothing holds is still loaded, with no holder. Providers come in name
 // order.
@@ -75,15 +76,23 @@ func FromConfig(in FileInput) *FileRecords {
 	return g
 }
 
-// globalLimits collects what config.json gives each place whose limits have windows.
-type globalLimits struct {
+// fileLimits collects what config.json gives each place of the owners whose limits have windows.
+type fileLimits struct {
 	ids     map[tables.LimitPlace]string
 	sources map[tables.LimitPlace][]tables.V2LimitSource
 }
 
+// add adds source to the place of an owner, whose limit takes an ID of its own when no model config is at it.
+func (l fileLimits) add(place tables.LimitPlace, source tables.V2LimitSource) {
+	if l.sources[place] == nil {
+		l.ids[place] = place.DerivedLimitID()
+	}
+	l.sources[place] = append(l.sources[place], source)
+}
+
 // records returns the limit of each place, by the rules the database's rows were converted by: a place's sources are
 // merged, the first place in LimitPlace's order keeps a rate limit several name, and one without a cap is no limit.
-func (l globalLimits) records(now time.Time) []*Limit {
+func (l fileLimits) records(now time.Time) []*Limit {
 	var out []*Limit
 	taken := make(map[string]tables.LimitPlace)
 	for _, place := range slices.SortedFunc(maps.Keys(l.sources), tables.LimitPlace.Compare) {
@@ -162,9 +171,9 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 	for _, r := range cfg.RateLimits {
 		listedRateLimits[r.ID] = r
 	}
-	// The budgets and rate limits of global limits are no records, whoever else names them.
+	// The budgets and rate limits of limits with windows are no records, whoever else names them.
 	inLimits := struct{ budgets, rateLimits map[string]bool }{map[string]bool{}, map[string]bool{}}
-	global := globalLimits{ids: map[tables.LimitPlace]string{}, sources: map[tables.LimitPlace][]tables.V2LimitSource{}}
+	placed := fileLimits{ids: map[tables.LimitPlace]string{}, sources: map[tables.LimitPlace][]tables.V2LimitSource{}}
 	source := func(aligned bool, budgets []tables.TableBudget, rateLimitID *string, nested *tables.TableRateLimit) tables.V2LimitSource {
 		out := tables.V2LimitSource{CalendarAligned: aligned}
 		for _, b := range budgets {
@@ -203,8 +212,8 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 		}
 		place := tables.LimitPlace{Scope: cmp.Or(mc.Scope, tables.ModelConfigScopeGlobal), ScopeID: deref(mc.ScopeID), Provider: deref(mc.Provider), Model: mc.ModelName}
 		held := source(mc.CalendarAligned, budgetsOf(mc), mc.RateLimitID, mc.RateLimit)
-		if global.sources[place] == nil || mc.ID > global.ids[place] { // the higher ID answers for a place two configs have
-			global.ids[place], global.sources[place] = mc.ID, []tables.V2LimitSource{held}
+		if placed.sources[place] == nil || mc.ID > placed.ids[place] { // the higher ID answers for a place two configs have
+			placed.ids[place], placed.sources[place] = mc.ID, []tables.V2LimitSource{held}
 		}
 	}
 	for i := range cfg.Providers {
@@ -218,12 +227,20 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 			}
 		}
 		place := tables.LimitPlace{Scope: tables.ModelConfigScopeGlobal, Provider: p.Name, Model: tables.ModelConfigAllModels}
-		if global.sources[place] == nil {
-			global.ids[place] = place.DerivedLimitID()
-		}
-		global.sources[place] = append(global.sources[place], source(false, budgets, p.RateLimitID, p.RateLimit))
+		placed.add(place, source(false, budgets, p.RateLimitID, p.RateLimit))
 	}
-	g.Limits = global.records(time.Now().UTC())
+	for i := range cfg.VirtualKeys {
+		vk := &cfg.VirtualKeys[i]
+		place := tables.LimitPlace{Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk.ID, Model: tables.ModelConfigAllModels}
+		placed.add(place, source(vk.CalendarAligned, vk.Budgets, vk.RateLimitID, vk.RateLimit))
+		for j := range vk.ProviderConfigs {
+			pc := &vk.ProviderConfigs[j]
+			place.Provider = pc.Provider
+			placed.add(place, source(vk.CalendarAligned, pc.Budgets, pc.RateLimitID, pc.RateLimit))
+		}
+		g.VirtualKeys = append(g.VirtualKeys, VirtualKeyFromTable(vk, nil))
+	}
+	g.Limits = placed.records(time.Now().UTC())
 
 	budgets := make(map[string]*Budget)
 	rateLimits := make(map[string]*RateLimit)
@@ -303,30 +320,6 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 		rec := ModelConfigFromTable(mc, ids)
 		rec.RateLimitID = holdRateLimit(mc.RateLimitID, mc.RateLimit, mc.CalendarAligned, func(r *RateLimit) { r.ModelConfigID = mc.ID })
 		g.ModelConfigs = append(g.ModelConfigs, rec)
-	}
-	for i := range cfg.VirtualKeys {
-		vk := cfg.VirtualKeys[i]
-		keyID := vk.ID
-		ids := holdBudgets(vk.Budgets, vk.CalendarAligned, func(b *Budget) { b.VirtualKeyID = &keyID; b.KeyID = keyID })
-		rateLimitID := holdRateLimit(vk.RateLimitID, vk.RateLimit, vk.CalendarAligned, func(r *RateLimit) { r.KeyID = keyID })
-		configs := make([]tables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
-		for j := range vk.ProviderConfigs {
-			pc := vk.ProviderConfigs[j]
-			configID := pc.ID
-			pcIDs := holdBudgets(pc.Budgets, vk.CalendarAligned, func(b *Budget) { b.ProviderConfigID = &configID; b.KeyID = keyID })
-			pc.Budgets = make([]tables.TableBudget, 0, len(pcIDs))
-			for _, id := range pcIDs {
-				pc.Budgets = append(pc.Budgets, tables.TableBudget{ID: id})
-			}
-			if id := holdRateLimit(pc.RateLimitID, pc.RateLimit, vk.CalendarAligned, func(r *RateLimit) { r.KeyID = keyID }); id != "" {
-				pc.RateLimitID = &id
-			}
-			configs[j] = pc
-		}
-		vk.ProviderConfigs = configs
-		rec := VirtualKeyFromTable(&vk, ids, nil)
-		rec.RateLimitID = rateLimitID
-		g.VirtualKeys = append(g.VirtualKeys, rec)
 	}
 	// Every listed limit is loaded, as every listed limit always has been: the ones no holder above
 	// takes come with no holder and the calendar flag off.

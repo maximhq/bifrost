@@ -546,23 +546,8 @@ type ConfigStore interface {
 	// Budget CRUD
 	GetBudgets(ctx context.Context) ([]tables.TableBudget, error)
 	GetBudget(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableBudget, error)
-	// GetVirtualKeyBudgets returns the budgets a virtual key holds directly, through virtual_key_id:
-	// the ones config.json declares inline on the key. Budgets held through a model config are not
-	// included.
-	GetVirtualKeyBudgets(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableBudget, error)
-	// GetVirtualKeyProviderConfigBudgets returns the budgets a virtual key provider config holds
-	// directly, through provider_config_id. Budgets held through a model config are not included.
-	GetVirtualKeyProviderConfigBudgets(ctx context.Context, providerConfigID uint, tx ...*gorm.DB) ([]tables.TableBudget, error)
 	CreateBudget(ctx context.Context, budget *tables.TableBudget, tx ...*gorm.DB) error
 	UpdateBudget(ctx context.Context, budget *tables.TableBudget, tx ...*gorm.DB) error
-	// UpdateBudgetOverride updates only the override state and returns the refreshed budget.
-	//
-	// A finite grant is anchored at the budget's current window boundary so every
-	// cluster node derives the same remaining-cycle count from it. calendarAligned
-	// must come from the owning entity (virtual key, team, customer or access
-	// profile) because the budget row does not persist it, and getting it wrong
-	// anchors the grant on the wrong lattice.
-	UpdateBudgetOverride(ctx context.Context, id string, amount float64, mode tables.BudgetOverrideMode, cyclesTotal int, calendarAligned bool, tx ...*gorm.DB) (*tables.TableBudget, error)
 	UpdateBudgets(ctx context.Context, budgets []*tables.TableBudget, tx ...*gorm.DB) error
 	DeleteBudget(ctx context.Context, id string, tx ...*gorm.DB) error
 	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
@@ -605,6 +590,9 @@ type ConfigStore interface {
 	SaveLimitOverride(ctx context.Context, tx *gorm.DB, o *tables.TableLimitOverride) error
 	// DeleteLimitOverride removes the raised cap a consumer has on a window.
 	DeleteLimitOverride(ctx context.Context, tx *gorm.DB, windowID, consumerType, consumerID string) error
+	// UpdateOwnerOverride changes the raised cap the owner of a limit has on its window windowID. change gets the window's
+	// cost cap as a budget, with the usage saved for the owner, and sets or clears the override on it.
+	UpdateOwnerOverride(ctx context.Context, windowID string, change func(*tables.TableBudget) error, tx ...*gorm.DB) (*tables.TableBudget, error)
 
 	// Governance config CRUD
 	GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB) (*GovernanceConfig, error)

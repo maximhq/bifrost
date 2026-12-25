@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const resetBenchmarkVirtualKeys = 5000
+const resetBenchmarkTeams = 5000
 
 // scaleTimingBudget widens a wall-clock budget when the race detector is on,
 // since it slows execution 2-20x. The regressions these budgets guard are
@@ -39,7 +39,7 @@ const timingBudgetAttempts = 3
 // regular test so it executes in CI via go test / make test-governance.
 func TestRequestTimeRateLimitResetPerformance(t *testing.T) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkVirtualKeys(t, resetBenchmarkVirtualKeys)
+	store, rateLimitID := seedResetBenchmarkTeams(t, resetBenchmarkTeams)
 
 	const iterations = 1000
 	// Request-time reset must stay O(1). With the reference-refresh regression
@@ -74,7 +74,7 @@ func TestRequestTimeRateLimitResetPerformance(t *testing.T) {
 // are seeded once, since each seeded store lives until the benchmark ends.
 func BenchmarkSingleRequestTimeRateLimitResetDoesNotRefreshReferences(b *testing.B) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkVirtualKeys(b, resetBenchmarkVirtualKeys)
+	store, rateLimitID := seedResetBenchmarkTeams(b, resetBenchmarkTeams)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -92,7 +92,7 @@ func BenchmarkSingleRequestTimeRateLimitResetDoesNotRefreshReferences(b *testing
 // keep canonical side effects and leave the keys naming the rate limit as they were.
 func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkVirtualKeys(t, 10)
+	store, rateLimitID := seedResetBenchmarkTeams(t, 10)
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
@@ -132,13 +132,13 @@ func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 		t.Fatalf("expected request LastDB baseline to reset to 0, got %d", lastDBRequests)
 	}
 
-	vk, ok := store.GetVirtualKey(ctx, "sk-bf-reset-00000")
-	if !ok || vk == nil {
-		t.Fatal("expected seeded virtual key to remain loaded")
+	team, ok := store.live.Collections.Teams.Get("reset-team-00000")
+	if !ok {
+		t.Fatal("expected the seeded team to remain loaded")
 	}
-	// The key names its rate limit by ID and holds no copy of it, so a reset has nothing on the
-	// key to refresh: the mapping is all there is, and it must survive.
-	if vk.RateLimitID != rateLimitID {
+	// The team names its rate limit by ID and holds no copy of it, so a reset has nothing on the
+	// team to refresh: the mapping is all there is, and it must survive.
+	if team.RateLimitID != rateLimitID {
 		t.Fatal("expected request-time reset to preserve owner-to-rate-limit ID mapping")
 	}
 }
@@ -215,11 +215,11 @@ func TestRequestTimeRateLimitResetClearsOnlyOverdueCounters(t *testing.T) {
 	}
 }
 
-// TestBackgroundRateLimitResetRefreshesReferences verifies a key reads the canonical reset rate
+// TestBackgroundRateLimitResetRefreshesReferences verifies a team reads the canonical reset rate
 // limit after a background reset.
 func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkVirtualKeys(t, 10)
+	store, rateLimitID := seedResetBenchmarkTeams(t, 10)
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
@@ -228,20 +228,20 @@ func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 		t.Fatalf("expected one background reset, got %d", len(resetRateLimits))
 	}
 
-	vk, ok := store.GetVirtualKey(ctx, "sk-bf-reset-00000")
-	if !ok || vk == nil {
-		t.Fatal("expected seeded virtual key to remain loaded")
+	team, ok := store.live.Collections.Teams.Get("reset-team-00000")
+	if !ok {
+		t.Fatal("expected the seeded team to remain loaded")
 	}
-	keyRateLimit := store.LoadRateLimit(ctx, vk.RateLimitID)
-	if keyRateLimit == nil {
-		t.Fatal("expected the key's rate limit to resolve after a background reset")
+	teamRateLimit := store.LoadRateLimit(ctx, team.RateLimitID)
+	if teamRateLimit == nil {
+		t.Fatal("expected the team's rate limit to resolve after a background reset")
 	}
-	// Reads hand out copies, so the key resolving to the reset rate limit means reading back what
+	// Reads hand out copies, so the team resolving to the reset rate limit means reading back what
 	// the reset stored.
-	if !reflect.DeepEqual(*keyRateLimit, *resetRateLimits[0].TableRateLimit) {
-		t.Fatal("expected the key to resolve to the canonical reset object")
+	if !reflect.DeepEqual(*teamRateLimit, *resetRateLimits[0].TableRateLimit) {
+		t.Fatal("expected the team to resolve to the canonical reset object")
 	}
-	if vk.RateLimitID != rateLimitID {
+	if team.RateLimitID != rateLimitID {
 		t.Fatal("expected background reset to preserve owner-to-rate-limit ID mapping")
 	}
 	if reflect.DeepEqual(*resetRateLimits[0].TableRateLimit, *staleRateLimit) {
@@ -431,7 +431,7 @@ func TestBumpBudgetUsageCalendarAlignedSubDayDurationTerminates(t *testing.T) {
 	}
 }
 
-// TestBackgroundBudgetResetRefreshesReferences verifies a background sweep as every owner type (VK,
+// TestBackgroundBudgetResetRefreshesReferences verifies a background sweep as every owner type (a team with two budgets,
 // team, customer) reads it: one sweep must reset the budgets each owner names, only the budgets
 // that actually reset, and leave unexpired sibling budgets untouched.
 func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
@@ -444,9 +444,9 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	expired.LastReset = now.Add(-2 * time.Hour)
 	fresh := buildBudgetWithUsage("bg-budget-fresh", 100, 7, "1h")
 	fresh.LastReset = now.Add(-10 * time.Minute)
-	vk := buildVirtualKey("bg-vk", "sk-bf-bg-refresh", "Budget refresh VK", true)
-	vk.Budgets = []configstoreTables.TableBudget{*expired, *fresh}
-	h.putVirtualKey(vk)
+	owner := buildTeam("bg-two-budgets", "Budget refresh team with two", nil)
+	owner.Budgets = []configstoreTables.TableBudget{*expired, *fresh}
+	h.putTeam(owner)
 
 	teamBudget := buildBudgetWithUsage("bg-team-budget", 200, 33, "1h")
 	teamBudget.LastReset = now.Add(-2 * time.Hour)
@@ -458,15 +458,15 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 
 	reset := store.ResetExpiredBudgetsInMemory(ctx, true)
 	if len(reset) != 3 {
-		t.Fatalf("expected 3 expired budgets to reset (vk, team, customer), got %d", len(reset))
+		t.Fatalf("expected 3 expired budgets to reset (two teams, customer), got %d", len(reset))
 	}
 
-	gotVK, ok := store.GetVirtualKey(ctx, "sk-bf-bg-refresh")
-	if !ok || gotVK == nil {
-		t.Fatal("expected virtual key to remain loaded")
+	gotOwner, ok := store.live.Collections.Teams.Get("bg-two-budgets")
+	if !ok {
+		t.Fatal("expected the team with two budgets to remain loaded")
 	}
 	var gotExpired, gotFresh *configstoreTables.TableBudget
-	for _, id := range gotVK.BudgetIDs {
+	for _, id := range gotOwner.BudgetIDs {
 		switch id {
 		case "bg-budget-expired":
 			gotExpired = store.LoadBudget(ctx, id)
@@ -475,13 +475,13 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 		}
 	}
 	if gotExpired == nil || gotFresh == nil {
-		t.Fatal("expected both VK budgets to survive the sweep")
+		t.Fatal("expected both of its budgets to survive the sweep")
 	}
 	if gotExpired.CurrentUsage != 0 {
-		t.Fatalf("expected embedded expired VK budget zeroed after background refresh, got %f", gotExpired.CurrentUsage)
+		t.Fatalf("expected embedded expired team budget zeroed after background refresh, got %f", gotExpired.CurrentUsage)
 	}
 	if !gotExpired.LastReset.After(now.Add(-2 * time.Hour)) {
-		t.Fatalf("expected embedded expired VK budget LastReset to advance, got %v", gotExpired.LastReset)
+		t.Fatalf("expected embedded expired team budget LastReset to advance, got %v", gotExpired.LastReset)
 	}
 	if gotFresh.CurrentUsage != 7 {
 		t.Fatalf("expected unexpired sibling budget untouched at 7, got %f", gotFresh.CurrentUsage)
@@ -732,39 +732,33 @@ func BenchmarkCheckRateLimit(b *testing.B) {
 }
 
 // TestBackgroundResetReferenceRefreshScales guards the background-sweep scale
-// problem: a sweep that does work per virtual key for each reset rate limit
-// costs O(dueLimits x totalVKs) per tick, quadratic in key count. The per-reset
+// problem: a sweep that does work per owner for each reset rate limit
+// costs O(dueLimits x allOwners) per tick, quadratic in their count. The per-reset
 // budget below is what a sweep touching only the due limits sustains; since
-// per-reset cost would grow linearly with VK count, at 100k keys a single 10s
+// per-reset cost would grow linearly with their count, at 100k owners a single 10s
 // tick would become minutes of CPU - permanent 100% CPU without any infinite loop.
 func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 	ctx := context.Background()
-	const vkCount = 3000
+	const teamCount = 3000
 
 	cfg := &configstore.GovernanceConfig{}
-	for i := 0; i < vkCount; i++ {
+	for i := 0; i < teamCount; i++ {
 		rl := buildRateLimit(fmt.Sprintf("scale-rl-%06d", i), 1_000_000, 1_000_000)
 		rl.RequestCurrentUsage = 9
 		rl.RequestLastReset = time.Now().Add(-2 * time.Minute) // "1m" window: expired
 		rl.TokenLastReset = time.Now().Add(-2 * time.Minute)
-		vk := buildVirtualKeyWithRateLimit(
-			fmt.Sprintf("scale-vk-%06d", i),
-			fmt.Sprintf("sk-bf-scale-%06d", i),
-			fmt.Sprintf("Scale VK %06d", i),
-			rl,
-		)
-		cfg.VirtualKeys = append(cfg.VirtualKeys, *vk)
+		cfg.Teams = append(cfg.Teams, *buildTeamWithRateLimit(fmt.Sprintf("scale-team-%06d", i), fmt.Sprintf("Scale team %06d", i), rl))
 	}
 	store := resetTestRecordsStore(t, cfg)
 
 	// Best of timingBudgetAttempts sweeps; each retry re-expires every rate
 	// limit so the sweep does full work again, filtering host noise without
-	// weakening the O(dueLimits x totalVKs) regression guard.
+	// weakening the O(dueLimits x allOwners) regression guard.
 	maxPerReset := scaleTimingBudget(500 * time.Microsecond)
 	var bestPerReset time.Duration
 	for attempt := 0; attempt < timingBudgetAttempts; attempt++ {
 		if attempt > 0 {
-			for i := 0; i < vkCount; i++ {
+			for i := 0; i < teamCount; i++ {
 				markRequestRateLimitExpired(store, fmt.Sprintf("scale-rl-%06d", i))
 			}
 		}
@@ -772,10 +766,10 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 		reset := store.ResetExpiredRateLimitsInMemory(ctx, true) // background/ticker path
 		elapsed := time.Since(start)
 
-		if len(reset) != vkCount {
-			t.Fatalf("expected all %d expired rate limits to reset, got %d", vkCount, len(reset))
+		if len(reset) != teamCount {
+			t.Fatalf("expected all %d expired rate limits to reset, got %d", teamCount, len(reset))
 		}
-		perReset := elapsed / vkCount
+		perReset := elapsed / teamCount
 		if bestPerReset == 0 || perReset < bestPerReset {
 			bestPerReset = perReset
 		}
@@ -784,7 +778,7 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 		}
 	}
 	// Reset accuracy at scale: spot-check that counters actually zeroed.
-	for _, i := range []int{0, vkCount / 2, vkCount - 1} {
+	for _, i := range []int{0, teamCount / 2, teamCount - 1} {
 		rl := store.LoadRateLimit(ctx, fmt.Sprintf("scale-rl-%06d", i))
 		if rl.RequestCurrentUsage != 0 {
 			t.Fatalf("rate limit %06d not zeroed after background reset: %d", i, rl.RequestCurrentUsage)
@@ -792,43 +786,38 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 	}
 
 	if bestPerReset > maxPerReset {
-		t.Fatalf("background reset cost %v per reset (budget %v) with %d VKs across %d attempts; cost scales linearly with VK count, so at 100k keys one sweep is roughly %v of CPU every 10s tick - the reference refresh needs an O(owners) index or one batched pass per tick",
-			bestPerReset, maxPerReset, vkCount, timingBudgetAttempts,
-			time.Duration(int64(bestPerReset)*int64(100_000/vkCount))*100_000)
+		t.Fatalf("background reset cost %v per reset (budget %v) with %d teams across %d attempts; cost scales linearly with their count, so at 100k one sweep is roughly %v of CPU every 10s tick - the reference refresh needs an O(owners) index or one batched pass per tick",
+			bestPerReset, maxPerReset, teamCount, timingBudgetAttempts,
+			time.Duration(int64(bestPerReset)*int64(100_000/teamCount))*100_000)
 	}
-	t.Logf("background reset: %v per reset for %d per-VK rate limits", bestPerReset, vkCount)
+	t.Logf("background reset: %v per reset for %d rate limits, one per team", bestPerReset, teamCount)
 }
 
-// seed100kBudgetVK adds to cfg one VK owning one budget with the given duration,
+// seed100kBudgetTeam adds to cfg one team owning one budget with the given duration,
 // alignment and last-reset, returning the budget ID.
-func seed100kBudgetVK(cfg *configstore.GovernanceConfig, i int, duration string, calendarAligned bool, lastReset time.Time, usage float64) string {
+func seed100kBudgetTeam(cfg *configstore.GovernanceConfig, i int, duration string, calendarAligned bool, lastReset time.Time, usage float64) string {
 	budgetID := fmt.Sprintf("acc-budget-%06d", i)
 	budget := buildBudgetWithUsage(budgetID, 1_000_000, usage, duration)
 	budget.LastReset = lastReset
-	vk := buildVirtualKey(
-		fmt.Sprintf("acc-vk-%06d", i),
-		fmt.Sprintf("sk-bf-acc-%06d", i),
-		fmt.Sprintf("Accuracy VK %06d", i),
-		true,
-	)
+	team := buildTeam(fmt.Sprintf("acc-team-%06d", i), fmt.Sprintf("Accuracy team %06d", i), nil)
 	// Alignment lives on the OWNER: loading stamps IsCalendarAligned onto
-	// stored budgets from vk.CalendarAligned, exactly like production config
+	// stored budgets from team.CalendarAligned, exactly like production config
 	// loading. Setting it on the budget alone is lost.
-	vk.CalendarAligned = calendarAligned
-	vk.Budgets = []configstoreTables.TableBudget{*budget}
-	cfg.VirtualKeys = append(cfg.VirtualKeys, *vk)
+	team.CalendarAligned = calendarAligned
+	team.Budgets = []configstoreTables.TableBudget{*budget}
+	cfg.Teams = append(cfg.Teams, *team)
 	return budgetID
 }
 
-// TestBudgetResetAccuracyAt100kKeysAllDue seeds 100k VKs, every one owning a
+// TestBudgetResetAccuracyAt100kTeamsAllDue seeds 100k teams, every one owning a
 // budget on a proper calendar-scale duration (1d/1w/1M, alternating rolling
 // and calendar-aligned), all expired, then runs ONE background sweep and
-// verifies reset accuracy on every single key: usage zeroed, rolling
+// verifies reset accuracy on every single team: usage zeroed, rolling
 // LastReset advanced past the stale value, calendar LastReset snapped exactly
-// to the period start, and every key still naming its budget.
-func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
+// to the period start, and every team still naming its budget.
+func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
 	ctx := context.Background()
-	const keyCount = 100_000
+	const teamCount = 100_000
 	durations := []string{"1d", "1w", "1M"}
 	// Stale offsets guaranteed expired for both rolling and calendar semantics.
 	staleOffsets := map[string]time.Duration{
@@ -838,13 +827,13 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 	}
 
 	seedNow := time.Now()
-	staleResets := make([]time.Time, keyCount)
+	staleResets := make([]time.Time, teamCount)
 	cfg := &configstore.GovernanceConfig{}
-	for i := 0; i < keyCount; i++ {
+	for i := 0; i < teamCount; i++ {
 		duration := durations[i%3]
 		stale := seedNow.Add(staleOffsets[duration])
 		staleResets[i] = stale
-		seed100kBudgetVK(cfg, i, duration, i%2 == 0, stale, float64(i%997)+1)
+		seed100kBudgetTeam(cfg, i, duration, i%2 == 0, stale, float64(i%997)+1)
 	}
 	store := resetTestRecordsStore(t, cfg)
 
@@ -855,7 +844,7 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 	var beforeSweep, afterSweep time.Time
 	for attempt := 0; attempt < timingBudgetAttempts; attempt++ {
 		if attempt > 0 {
-			for i := 0; i < keyCount; i++ {
+			for i := 0; i < teamCount; i++ {
 				id := fmt.Sprintf("acc-budget-%06d", i)
 				if !store.UpdateBudgetState(id, func(s LimitState) (LimitState, bool) {
 					s.setLastReset(BudgetSlot, staleResets[i])
@@ -871,8 +860,8 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 		elapsed := time.Since(beforeSweep)
 		afterSweep = time.Now()
 
-		if len(reset) != keyCount {
-			t.Fatalf("expected all %d budgets to reset, got %d", keyCount, len(reset))
+		if len(reset) != teamCount {
+			t.Fatalf("expected all %d budgets to reset, got %d", teamCount, len(reset))
 		}
 		if bestElapsed == 0 || elapsed < bestElapsed {
 			bestElapsed = elapsed
@@ -881,7 +870,7 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 			break
 		}
 	}
-	for i := 0; i < keyCount; i++ {
+	for i := 0; i < teamCount; i++ {
 		duration := durations[i%3]
 		budget := store.LoadBudget(ctx, fmt.Sprintf("acc-budget-%06d", i))
 		if budget == nil {
@@ -902,53 +891,47 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 		} else if !budget.LastReset.After(staleResets[i]) {
 			t.Fatalf("budget %06d (%s, rolling) LastReset did not advance: %v", i, duration, budget.LastReset)
 		}
-		vk, ok := store.GetVirtualKey(ctx, fmt.Sprintf("sk-bf-acc-%06d", i))
-		if !ok || vk == nil {
-			t.Fatalf("vk %06d missing after sweep", i)
+		team, ok := store.live.Collections.Teams.Get(fmt.Sprintf("acc-team-%06d", i))
+		if !ok {
+			t.Fatalf("team %06d missing after sweep", i)
 		}
-		if len(vk.BudgetIDs) != 1 || vk.BudgetIDs[0] != fmt.Sprintf("acc-budget-%06d", i) {
-			t.Fatalf("vk %06d no longer names its budget: %+v", i, vk.BudgetIDs)
+		if len(team.BudgetIDs) != 1 || team.BudgetIDs[0] != fmt.Sprintf("acc-budget-%06d", i) {
+			t.Fatalf("team %06d no longer names its budget: %+v", i, team.BudgetIDs)
 		}
 	}
-	t.Logf("dense sweep: %d budgets reset in %v (%v per reset)", keyCount, bestElapsed, bestElapsed/keyCount)
+	t.Logf("dense sweep: %d budgets reset in %v (%v per reset)", teamCount, bestElapsed, bestElapsed/teamCount)
 	if bestElapsed > sweepBudget {
 		t.Fatalf("dense 100k sweep took %v (budget %v) across %d attempts; the background tick budget is 10s", bestElapsed, sweepBudget, timingBudgetAttempts)
 	}
 }
 
-// TestBudgetResetAccuracyAt100kKeysSparse covers the sparse structure: 100k
-// keys where 10%% own no budget at all, and only ~1%% of the budgeted keys are
+// TestBudgetResetAccuracyAt100kTeamsSparse covers the sparse structure: 100k
+// teams where 10%% own no budget at all, and only ~1%% of the budgeted teams are
 // actually due. The sweep must reset exactly the due set, leave every
 // untouched budget byte-identical in usage and LastReset, and stay fast.
-func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
+func TestBudgetResetAccuracyAt100kTeamsSparse(t *testing.T) {
 	ctx := context.Background()
-	const keyCount = 100_000
+	const teamCount = 100_000
 
 	seedNow := time.Now()
 	staleWeek := seedNow.Add(-8 * 24 * time.Hour)
-	freshResets := make([]time.Time, keyCount)
+	freshResets := make([]time.Time, teamCount)
 	dueCount := 0
 	cfg := &configstore.GovernanceConfig{}
-	for i := 0; i < keyCount; i++ {
-		if i%10 == 7 { // sparse ownership: every 10th key has no budget
-			vk := buildVirtualKey(
-				fmt.Sprintf("acc-vk-%06d", i),
-				fmt.Sprintf("sk-bf-acc-%06d", i),
-				fmt.Sprintf("Accuracy VK %06d", i),
-				true,
-			)
-			cfg.VirtualKeys = append(cfg.VirtualKeys, *vk)
+	for i := 0; i < teamCount; i++ {
+		if i%10 == 7 { // sparse ownership: every 10th team has no budget
+			cfg.Teams = append(cfg.Teams, *buildTeam(fmt.Sprintf("acc-team-%06d", i), fmt.Sprintf("Accuracy team %06d", i), nil))
 			continue
 		}
 		if i%100 == 0 { // ~1% due: rolling weekly, expired
-			seed100kBudgetVK(cfg, i, "1w", false, staleWeek, 500)
+			seed100kBudgetTeam(cfg, i, "1w", false, staleWeek, 500)
 			dueCount++
 			continue
 		}
-		// Not due: rolling weekly, reset recently, distinct usage per key.
+		// Not due: rolling weekly, reset recently, distinct usage per team.
 		fresh := seedNow.Add(-time.Duration(i%5000+1) * time.Minute)
 		freshResets[i] = fresh
-		seed100kBudgetVK(cfg, i, "1w", false, fresh, float64(i%997)+1)
+		seed100kBudgetTeam(cfg, i, "1w", false, fresh, float64(i%997)+1)
 	}
 	store := resetTestRecordsStore(t, cfg)
 
@@ -958,7 +941,7 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 	var bestElapsed time.Duration
 	for attempt := 0; attempt < timingBudgetAttempts; attempt++ {
 		if attempt > 0 {
-			for i := 0; i < keyCount; i += 100 {
+			for i := 0; i < teamCount; i += 100 {
 				id := fmt.Sprintf("acc-budget-%06d", i)
 				if !store.UpdateBudgetState(id, func(s LimitState) (LimitState, bool) {
 					s.setLastReset(BudgetSlot, staleWeek)
@@ -983,7 +966,7 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 			break
 		}
 	}
-	for i := 0; i < keyCount; i++ {
+	for i := 0; i < teamCount; i++ {
 		if i%10 == 7 {
 			continue
 		}
@@ -1004,29 +987,23 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 			t.Fatalf("untouched budget %06d LastReset changed: got %v want %v", i, budget.LastReset, freshResets[i])
 		}
 	}
-	t.Logf("sparse sweep: %d/%d budgets reset in %v", dueCount, keyCount, bestElapsed)
+	t.Logf("sparse sweep: %d/%d budgets reset in %v", dueCount, teamCount, bestElapsed)
 	if bestElapsed > sweepBudget {
 		t.Fatalf("sparse 100k sweep took %v (budget %v) across %d attempts; expected well under the 10s tick", bestElapsed, sweepBudget, timingBudgetAttempts)
 	}
 }
 
-// seedResetBenchmarkVirtualKeys builds a store holding many VKs that name one rate limit, so
+// seedResetBenchmarkTeams builds a store holding many teams that name one rate limit, so
 // the benchmark guards against reintroducing global owner scans, and returns it with the
 // rate limit's ID.
-func seedResetBenchmarkVirtualKeys(tb testing.TB, virtualKeys int) (*LocalGovernanceStore, string) {
+func seedResetBenchmarkTeams(tb testing.TB, teams int) (*LocalGovernanceStore, string) {
 	tb.Helper()
 	rateLimitID := "request-reset-rate-limit"
 	rateLimit := buildRateLimit(rateLimitID, 1_000_000_000, 1_000_000_000)
 
 	cfg := &configstore.GovernanceConfig{RateLimits: []configstoreTables.TableRateLimit{*rateLimit}}
-	for i := 0; i < virtualKeys; i++ {
-		vk := buildVirtualKeyWithRateLimit(
-			fmt.Sprintf("reset-vk-%05d", i),
-			fmt.Sprintf("sk-bf-reset-%05d", i),
-			fmt.Sprintf("Reset VK %05d", i),
-			rateLimit,
-		)
-		cfg.VirtualKeys = append(cfg.VirtualKeys, *vk)
+	for i := 0; i < teams; i++ {
+		cfg.Teams = append(cfg.Teams, *buildTeamWithRateLimit(fmt.Sprintf("reset-team-%05d", i), fmt.Sprintf("Reset team %05d", i), rateLimit))
 	}
 
 	return resetTestRecordsStore(tb, cfg), rateLimitID

@@ -2190,7 +2190,7 @@ func TestPostHook_SkipVirtualKeyUsageTrackingFlag(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Nil(t, shortCircuit)
-	require.NotEmpty(t, ctx.Grant().Limits().RateLimits(), "the key's rate limit was settled, so the flag is what skips it")
+	require.NotEmpty(t, ctx.Grant().Limits().Limits(), "the key's rate limit was settled, so the flag is what skips it")
 
 	result := &schemas.BifrostResponse{
 		ChatResponse: &schemas.BifrostChatResponse{
@@ -2683,7 +2683,7 @@ func TestStore_CheckVirtualKeyScopedModelBudget_NilVK(t *testing.T) {
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkScopedBudgets(store, context.Background(), grant.PermitType(""), "", schemas.OpenAI, "gpt-4", nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitType(""), "", schemas.OpenAI, "gpt-4")
 	assert.NoError(t, err)
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -2695,7 +2695,7 @@ func TestStore_CheckVirtualKeyScopedModelBudget_NoConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	vk := buildVirtualKey("vk1", "vk1-value", "vk1", true)
-	decision, err := checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4", nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4")
 	assert.NoError(t, err)
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -2712,7 +2712,7 @@ func TestStore_CheckVirtualKeyScopedModelBudget_WithinLimit(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4", nil)
+	_, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4")
 	assert.NoError(t, err, "Should allow when per-VK model budget is within limit")
 }
 
@@ -2728,7 +2728,7 @@ func TestStore_CheckVirtualKeyScopedModelBudget_Exceeded(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4", nil)
+	_, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4")
 	assert.Error(t, err, "Should reject when per-VK model budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -2747,7 +2747,7 @@ func TestStore_CheckVirtualKeyScopedModelBudget_OnlyAppliesToMatchingVK(t *testi
 	require.NoError(t, err)
 
 	// A request made with a DIFFERENT virtual key must not be affected by vk1's scoped config.
-	decision, err := checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, otherVK.ID, schemas.OpenAI, "gpt-4", nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, otherVK.ID, schemas.OpenAI, "gpt-4")
 	assert.NoError(t, err)
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -2790,7 +2790,7 @@ func TestStore_CheckVirtualKeyScopedModelRateLimit_TokenLimitExceeded(t *testing
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkScopedRateLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4", nil, nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4")
 	assert.Error(t, err, "Should reject when per-VK model token limit is exceeded")
 	assert.Equal(t, DecisionTokenLimited, decision)
 }
@@ -2807,7 +2807,7 @@ func TestStore_CheckVirtualKeyScopedModelRateLimit_WithinLimit(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkScopedRateLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4", nil, nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4")
 	assert.NoError(t, err)
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -2827,16 +2827,16 @@ func TestStore_VirtualKeyScopedModel_RecordThenCheck_TokenLimitTrips(t *testing.
 	require.NoError(t, err)
 
 	// Initially within limit.
-	decision, err := checkScopedRateLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7", nil, nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7")
 	require.NoError(t, err)
 	require.Equal(t, DecisionAllow, decision)
 
 	// Record usage above the limit (what the tracker does post-response). Provider differs from
 	// the config's (which is all-providers), exercising the model-only scoped lookup.
-	require.NoError(t, chargeScopedRateLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic, 150, true, true))
+	require.NoError(t, scopedModelLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic).charge(store, context.Background(), CounterUsage{Tokens: 150, Requests: 1}))
 
 	// Now the scoped check must trip.
-	decision, err = checkScopedRateLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7", nil, nil)
+	decision, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7")
 	assert.Error(t, err)
 	assert.Equal(t, DecisionTokenLimited, decision)
 }
@@ -2853,20 +2853,18 @@ func TestStore_VirtualKeyScopedModel_RecordThenCheck_BudgetTrips(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7", nil)
+	decision, err := checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7")
 	require.NoError(t, err)
 	require.Equal(t, DecisionAllow, decision)
 
-	require.NoError(t, chargeScopedBudgets(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic, 15.0))
+	require.NoError(t, scopedModelLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic).charge(store, context.Background(), CounterUsage{Cost: 15}))
 
-	_, err = checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7", nil)
+	_, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7")
 	assert.Error(t, err, "scoped budget should trip once usage exceeds the cap")
 }
 
-// TestStore_VKGovernanceBudget_NoDoubleCount is the double-count guard: after the cutover a
-// VK's budget lives only on its VK-scoped all-models wildcard model config (vk.Budgets is
-// empty). The tracker invokes both the scoped-model path and the VK hierarchy path on every
-// request; only the scoped path may charge the budget — never both.
+// TestStore_VKGovernanceBudget_NoDoubleCount checks a key's own budget is charged once for a request, though the
+// key's limits and those of the owners above it are gathered separately.
 func TestStore_VKGovernanceBudget_NoDoubleCount(t *testing.T) {
 	logger := NewMockLogger()
 	vk := buildVirtualKey("vk1", "vk1-value", "vk1", true)
@@ -2881,11 +2879,9 @@ func TestStore_VKGovernanceBudget_NoDoubleCount(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	// Mirror tracker.UpdateUsage: scoped-model path + hierarchy path, same request/cost.
-	require.NoError(t, chargeScopedBudgets(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "gpt-4", schemas.OpenAI, 10.0))
-	require.NoError(t, chargeGrantBudgets(store, context.Background(), storedVirtualKey(t, store, vk.ID), schemas.OpenAI, 10.0))
+	require.NoError(t, grantLimits(store, context.Background(), storedVirtualKey(t, store, vk.ID), schemas.OpenAI, "gpt-4").charge(store, context.Background(), CounterUsage{Cost: 10}))
 
-	b := store.LoadBudget(context.Background(), "vkb")
+	b := limitsShown(t, store).Budgets["vkb"]
 	require.NotNil(t, b)
 	assert.InDelta(t, 10.0, b.CurrentUsage, 0.001, "VK governance budget must be charged exactly once (no hierarchy+scoped double count)")
 }
@@ -2915,6 +2911,6 @@ func TestStore_CheckVirtualKeyScopedModelBudget_MultiBudget_OneExceededBlocks(t 
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkScopedBudgets(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4", nil)
+	_, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.OpenAI, "gpt-4")
 	assert.Error(t, err, "an exceeded budget among several on a VK-scoped config must block")
 }

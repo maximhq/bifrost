@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -977,6 +978,80 @@ func testAPeriodThatEndedReadsAsUnused(t *testing.T, s *RDBConfigStore) {
 	}
 }
 
+// TestAVirtualKeysLimits checks every read of model configs gives a virtual key's limits, its own and those on a provider
+// and a model, to the callers that may see the key, that the key's calendar switch reaches all of them, and that they go
+// with the key while another key's stay.
+func TestAVirtualKeysLimits(t *testing.T) {
+	onEachLimitStore(t, testAVirtualKeysLimits)
+}
+
+// testAVirtualKeysLimits is TestAVirtualKeysLimits on one store.
+func testAVirtualKeysLimits(t *testing.T, s *RDBConfigStore) {
+	ctx, scope, openai := context.Background(), tables.ModelConfigScopeVirtualKey, "openai"
+	limit := func(id, key, model string, provider *string) *tables.TableModelConfig {
+		return &tables.TableModelConfig{ID: id, Scope: scope, ScopeID: &key, ModelName: model, Provider: provider}
+	}
+	daily := ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: &[]tables.TableBudget{{MaxLimit: 10, ResetDuration: "1d"}}}}
+	require.ErrorIs(t, s.DB().Transaction(func(tx *gorm.DB) error {
+		_, err := SaveModelConfigLimit(ctx, s, tx, limit("gone", "gone", "*", nil), daily, true)
+		return err
+	}), ErrNotFound, "a key that is not there gets none")
+	for _, id := range []string{"ci", "app"} {
+		require.NoError(t, s.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}))
+		saveModelConfig(t, s, limit(id+"-own", id, "*", nil), daily, true)
+	}
+	saveModelConfig(t, s, limit("ci-openai", "ci", "*", &openai), daily, true)
+	saveModelConfig(t, s, limit("ci-model", "ci", "gpt-4o", &openai), daily, true)
+
+	ids := func(configs []tables.TableModelConfig, err error) []string {
+		require.NoError(t, err)
+		var out []string
+		for i := range configs {
+			require.Len(t, configs[i].Budgets, 1)
+			out = append(out, configs[i].ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	ofCI, all := []string{"ci-model", "ci-openai", "ci-own"}, []string{"app-own", "ci-model", "ci-openai", "ci-own"}
+	require.Equal(t, ofCI, ids(s.GetModelConfigsByScopeAndScopeIDs(ctx, scope, []string{"ci", "ci", "gone"})))
+	require.Equal(t, all, ids(s.GetModelConfigs(ctx)))
+	page := func(ctx context.Context, params ModelConfigsQueryParams) []string {
+		configs, total, err := s.GetModelConfigsPaginated(ctx, params)
+		require.EqualValues(t, len(configs), total)
+		return ids(configs, err)
+	}
+	require.Equal(t, ofCI, page(ctx, ModelConfigsQueryParams{Scope: scope, ScopeID: "ci"}))
+	require.Empty(t, page(ctx, ModelConfigsQueryParams{Scopes: []string{"global"}}))
+	seesApp := queryscope.WithQueryScope(ctx, func(db *gorm.DB) *gorm.DB {
+		return db.Where("governance_model_configs.scope = ? AND governance_model_configs.scope_id = ?", scope, "app")
+	})
+	require.Equal(t, []string{"app-own"}, page(seesApp, ModelConfigsQueryParams{}))
+	at, err := s.GetModelConfig(ctx, scope, schemas.Ptr("ci"), "gpt-4o", &openai)
+	require.NoError(t, err)
+	require.Equal(t, "ci-model", at.ID)
+
+	aligned := func() []string {
+		var on []string
+		require.NoError(t, s.DB().Model(&tables.TableLimit{}).Where("calendar_aligned").Order("id").Pluck("id", &on).Error)
+		return on
+	}
+	for _, on := range []bool{true, false} {
+		require.NoError(t, s.DB().Transaction(func(tx *gorm.DB) error { return SwitchOwnerLimitsCalendar(ctx, tx, scope, "ci", on) }))
+		if on {
+			require.Equal(t, ofCI, aligned())
+		} else {
+			require.Empty(t, aligned())
+		}
+	}
+
+	require.NoError(t, s.DeleteVirtualKey(ctx, "ci"))
+	require.Equal(t, []string{"app-own"}, ids(s.GetModelConfigs(ctx)))
+	var windows int64
+	require.NoError(t, s.DB().Model(&tables.TableLimitWindow{}).Count(&windows).Error)
+	require.EqualValues(t, 1, windows)
+}
+
 // TestPagesOfModelConfigsHoldLimitsAndRowsOnce checks the pages of the model config list give every config of either
 // table once, newest first, and count them all.
 func TestPagesOfModelConfigsHoldLimitsAndRowsOnce(t *testing.T) {
@@ -1051,6 +1126,38 @@ func TestAPageOfModelConfigsReadsOnlyItsLimits(t *testing.T) {
 	pages, _ := pageOf(restricted, ModelConfigsQueryParams{Scope: "global", ScopeID: "nobody"})
 	require.Contains(t, pages[0], "idx_limit_place")
 	require.Contains(t, pages[0], "'nobody'::text", pages[0])
+}
+
+// TestTheRowsOfAPageOfKeysAreLookedUp checks Postgres finds what a page of keys has by its indexes, at the upgrade and at a
+// start with a config.json, and reads neither the budgets nor the limits of every other key for it.
+func TestTheRowsOfAPageOfKeysAreLookedUp(t *testing.T) {
+	s, now, cost, rows := setupPostgresDeadlockStore(t), time.Now().UTC(), 1.0, 5000
+	keys, configs, budgets := make([]tables.TableVirtualKey, rows), make([]tables.TableVirtualKeyProviderConfig, rows), make([]tables.TableBudget, rows)
+	limits, windows, made := make([]tables.TableLimit, rows), make([]tables.TableLimitWindow, rows), make([]tables.TableLimitV2Row, rows)
+	for i := range rows {
+		id, number := strconv.Itoa(i), uint(i+1)
+		key := "key-" + id
+		keys[i] = tables.TableVirtualKey{ID: key, Name: key, Value: *schemas.NewSecretVar("sk-bf-" + id)}
+		configs[i] = tables.TableVirtualKeyProviderConfig{ID: number, VirtualKeyID: key, Provider: "openai"}
+		budgets[i] = tables.TableBudget{ID: "b-" + id, MaxLimit: cost, ResetDuration: "1d", LastReset: now, ProviderConfigID: &number}
+		limits[i] = tables.TableLimit{ID: "l-" + id, Scope: "virtual_key", ScopeID: &key, Model: "*"}
+		windows[i] = tables.TableLimitWindow{ID: "w-" + id, LimitID: "l-" + id, ResetPeriod: "1d", MaxCost: &cost}
+		made[i] = tables.TableLimitV2Row{Kind: tables.V2KindBudget, V2ID: "b-" + id, LimitID: "l-" + id, Link: tables.V2LinkVirtualKeyProvider}
+	}
+	db := s.DB().Omit(clause.Associations)
+	for _, all := range []any{keys, configs, budgets, limits, windows, made} {
+		require.NoError(t, db.CreateInBatches(all, 1000).Error)
+	}
+	for _, plan := range postgresPlans(t, s.DB(), func(db *gorm.DB) error {
+		c := &limitConversion{tx: db, logger: testMigrationLogger, scope: tables.ModelConfigScopeVirtualKey, providers: []string{"openai"}}
+		places, err := c.addKeyHolders(nil, []string{"key-1", "key-2", "none"})
+		require.Len(t, places, 2)
+		owners, ownersErr := LimitScopeIDsOf(context.Background(), db, tables.ModelConfigScopeVirtualKey, []string{"l-1", "w-2", "b-3", "none"})
+		require.ElementsMatch(t, []string{"key-1", "key-2", "key-3"}, owners)
+		return errors.Join(err, ownersErr)
+	}) {
+		require.NotContains(t, plan, "Seq Scan", plan)
+	}
 }
 
 // TestModelConfigsOfARegisteredScopeAreLimits checks the model configs of a scope a build registers are saved to and read
@@ -1145,7 +1252,8 @@ func listedRows(t *testing.T, store *RDBConfigStore) (configs, budgets, rates []
 }
 
 // TestKeptRowsAreInNoList checks the rows limits were made from are in no list of model configs, budgets or rate limits,
-// also once the limit is deleted, while a row nobody ever held still is.
+// also once the limit is deleted, while a row nobody ever held still is, and one that a team holds beside a row no limit
+// was made from.
 func TestKeptRowsAreInNoList(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
 		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
@@ -1159,26 +1267,53 @@ func TestKeptRowsAreInNoList(t *testing.T) {
 		s.budget("b-model", "1d", 5, 2, time.Hour, ofConfig("mc-model"))
 		s.config("mc-project", "project", "bot", "", "*")
 		s.budget("b-project", "1d", 1, 0, time.Hour, ofConfig("mc-project"))
-		require.NoError(t, ConvertV2Limits(ctx, raw, testMigrationLogger, "test_kept", "global", ""))
+		s.rate("r-key", "1d", 0, "", 0, time.Hour)
+		require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": "ci", "name": "ci", "value": "sk-ci", "value_hash": "ci", "rate_limit_id": "r-key", "created_at": s.now, "updated_at": s.now}).Error)
+		require.NoError(t, db.Table("governance_virtual_key_provider_configs").Create(map[string]any{"id": 1, "virtual_key_id": "ci", "provider": "openai"}).Error)
+		s.budget("b-key", "1d", 1, 0, time.Hour, ofKey("ci"))
+		s.budget("b-key-openai", "1d", 1, 0, time.Hour, ofKeyProvider(1))
+		s.config("mc-key", "virtual_key", "ci", "", "gpt-4o")
+		s.budget("b-key-model", "1d", 1, 0, time.Hour, ofConfig("mc-key"))
+		for id, name := range map[string]string{"r-ml": "ml", "r-ops": "ops"} {
+			s.rate(id, "1h", 11, "", 0, time.Minute)
+			s.create(&tables.TableTeam{ID: name, Name: name, RateLimitID: &id, CreatedAt: s.now, UpdatedAt: s.now})
+		}
+		require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": "cd", "name": "cd", "value": "sk-cd", "value_hash": "cd", "created_at": s.now, "updated_at": s.now}).Error)
+		require.NoError(t, db.Table("governance_virtual_key_provider_configs").Create(map[string]any{"id": 2, "virtual_key_id": "cd", "provider": "gone", "rate_limit_id": "r-ml"}).Error)
+		s.config("mc-gone-key", "virtual_key", "gone", "", "*", withRate("r-ops"))
+		require.NoError(t, convertBoth(ctx, raw, testMigrationLogger))
 
 		store := &RDBConfigStore{logger: testMigrationLogger}
 		store.db.Store(raw)
 		lists := func() (configs, budgets, rates []string) { return listedRows(t, store) }
 		openai := tables.LimitPlace{Scope: "global", Provider: "openai", Model: "*"}.DerivedLimitID()
+		key := tables.LimitPlace{Scope: "virtual_key", ScopeID: "ci", Model: "*"}.DerivedLimitID()
+		keyOpenAI := tables.LimitPlace{Scope: "virtual_key", ScopeID: "ci", Provider: "openai", Model: "*"}.DerivedLimitID()
 		configs, budgets, rates := lists()
-		require.ElementsMatch(t, []string{openai, "mc-model", "mc-project"}, configs)
-		require.ElementsMatch(t, []string{"b-openai", "b-model", "b-alone", "b-project"}, budgets)
-		require.ElementsMatch(t, []string{openai, "mc-model", "r-alone"}, rates)
+		require.ElementsMatch(t, []string{openai, "mc-model", "mc-project", key, keyOpenAI, "mc-key"}, configs)
+		require.ElementsMatch(t, []string{"b-openai", "b-model", "b-alone", "b-project", "b-key", "b-key-openai", "b-key-model"}, budgets)
+		require.ElementsMatch(t, []string{openai, "mc-model", "r-alone", key, "r-ml", "r-ops"}, rates)
+		vk, err := store.GetVirtualKey(ctx, "ci")
+		require.NoError(t, err)
+		require.Empty(t, vk.Budgets)
+		require.Nil(t, vk.RateLimitID)
+		require.Empty(t, vk.ProviderConfigs[0].Budgets)
+		require.NoError(t, store.DeleteVirtualKey(ctx, "ci"))
+		var left []string
+		require.NoError(t, db.Table("governance_budgets").Where("id LIKE ?", "b-key%").Pluck("id", &left).Error)
+		require.Empty(t, left, "the rows go with the key")
+		require.NoError(t, db.Table("governance_model_configs").Where("scope_id = ?", "ci").Pluck("id", &left).Error)
+		require.Empty(t, left)
 
 		require.NoError(t, store.DeleteModelConfig(ctx, "mc-model"))
 		require.NoError(t, store.DeleteModelConfig(ctx, openai))
 		require.ErrorIs(t, store.DeleteModelConfig(ctx, "mc-model"), ErrNotFound)
-		_, err := store.GetModelConfigByID(ctx, "mc-model")
+		_, err = store.GetModelConfigByID(ctx, "mc-model")
 		require.ErrorIs(t, err, ErrNotFound)
 		configs, budgets, rates = lists()
 		require.Equal(t, []string{"mc-project"}, configs)
 		require.ElementsMatch(t, []string{"b-alone", "b-project"}, budgets)
-		require.Equal(t, []string{"r-alone"}, rates)
+		require.ElementsMatch(t, []string{"r-alone", "r-ml", "r-ops"}, rates)
 	})
 }
 
@@ -1293,6 +1428,13 @@ func postgresPlans(t *testing.T, db *gorm.DB, fn func(db *gorm.DB) error) []stri
 			return err
 		}
 		for _, statement := range recorder.statements {
+			// A setting of fn's has no plan, and the statements after it have the plan it gives them.
+			if strings.HasPrefix(statement, "SET LOCAL ") {
+				if err := tx.Exec(statement).Error; err != nil {
+					return err
+				}
+				continue
+			}
 			var lines []string
 			if err := tx.Raw("EXPLAIN " + statement).Scan(&lines).Error; err != nil {
 				return err

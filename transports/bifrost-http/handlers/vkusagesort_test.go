@@ -27,10 +27,10 @@ func seedBudgetSortVK(t testing.TB, h *GovernanceHandler, id string, budgets ...
 		return
 	}
 	scopeID := id
-	require.NoError(t, h.configStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
+	storeKeyLimit(t, h.configStore, &configstoreTables.TableModelConfig{
 		ID: "mc-" + id, ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &scopeID,
 		Budgets: budgets,
-	}))
+	})
 }
 
 func listVKIDsSorted(t testing.TB, h *GovernanceHandler, query string) ([]string, int) {
@@ -187,12 +187,11 @@ func seedRateLimitSortVK(t *testing.T, h *GovernanceHandler, id string, rl *conf
 	if rl == nil {
 		return
 	}
-	require.NoError(t, h.configStore.CreateRateLimit(ctx, rl))
 	scopeID := id
-	require.NoError(t, h.configStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
+	storeKeyLimit(t, h.configStore, &configstoreTables.TableModelConfig{
 		ID: "mc-" + id, ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &scopeID,
-		RateLimitID: &rl.ID,
-	}))
+		RateLimit: rl,
+	})
 }
 
 func tokenLimit(id string, used, limit int64) *configstoreTables.TableRateLimit {

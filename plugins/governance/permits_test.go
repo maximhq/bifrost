@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -109,6 +110,9 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		RateLimitID: &teamRateLimit,
 		Budgets:     []configstoreTables.TableBudget{{ID: "budget-team"}},
 	}
+	keyLimit := func(vkID string) string {
+		return configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: vkID}.DerivedLimitID()
+	}
 	// orgConfig is the team and customer above every key here, with vk and any extra customers.
 	orgConfig := func(vk *configstoreTables.TableVirtualKey, extra ...configstoreTables.TableCustomer) *configstore.GovernanceConfig {
 		return &configstore.GovernanceConfig{
@@ -117,18 +121,20 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		}
 	}
-	// ownerLimitsOf asks the store holding the key for what funds it.
+	// ownerLimitsOf asks the store holding the key for what funds it: its own limit first, then the budgets above it.
 	ownerLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) ([]schemas.Limit, []schemas.Limit) {
 		t.Helper()
 		ctx := emptyCtx()
 		rec, ok := gs.GetVirtualKeyByID(ctx, vkID)
 		require.True(t, ok, "the key is stored")
-		budgets, rateLimits, _ := gs.OwnerLimits(ctx, gs.permitForVirtualKey(ctx, rec))
-		return budgets, rateLimits
+		permit := gs.permitForVirtualKey(ctx, rec)
+		_, _, own := gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o")
+		budgets, rateLimits, _ := gs.OwnerLimits(ctx, permit)
+		return append(own, budgets...), rateLimits
 	}
 
-	// What funds a key across every provider is answered by OwnerLimits, keyed by the permit's
-	// identity: none of it can tell one provider from another, so load balancing has no use for it.
+	// What sits above a key is answered by OwnerLimits, keyed by the permit's identity: none of it can
+	// tell one provider from another, so load balancing has no use for it.
 	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) ([]schemas.Limit, []schemas.Limit) {
 		t.Helper()
 		gs, err := newTestGovernanceStore(t, NewMockLogger(), orgConfig(vk), nil, nil)
@@ -144,15 +150,15 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		budgets, rateLimits := storeWith(t, vk)
 
 		require.Len(t, budgets, 3, "the key's own, its team's, and the customer containing that team")
-		assert.Equal(t, []string{"budget-key", "budget-team", "budget-customer"}, limitIDsOf(budgets))
+		assert.Equal(t, []string{keyLimit("vk-1"), "budget-team", "budget-customer"}, limitIDsOf(budgets))
 		assert.Equal(t, []string{
-			string(grant.LimitOwnerVirtualKey), string(grant.LimitOwnerTeam), string(grant.LimitOwnerCustomer),
+			string(grant.LimitOwnerVirtualKeyModelConfig), string(grant.LimitOwnerTeam), string(grant.LimitOwnerCustomer),
 		}, ownerKindsOf(budgets))
 		assert.Equal(t, "Platform", budgets[1].OwnerName, "a refusal has to be able to name the team")
 		assert.Equal(t, []string{"rl-team", "rl-customer"}, limitIDsOf(rateLimits))
 
-		// None of them name a provider: they govern every one, and answer for whichever serves.
-		for _, budget := range budgets {
+		// None above the key names a provider: they govern every one, and answer for whichever serves.
+		for _, budget := range budgets[1:] {
 			assert.Empty(t, budget.Provider, budget.ID)
 		}
 	})
@@ -190,7 +196,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 
 		budgets, _ := storeWith(t, vk)
 
-		assert.Equal(t, []string{"budget-key"}, limitIDsOf(budgets))
+		assert.Equal(t, []string{keyLimit("vk-4")}, limitIDsOf(budgets))
 	})
 
 	t.Run("a team the store has never heard of contributes nothing", func(t *testing.T) {
@@ -289,26 +295,27 @@ func TestPermitForVirtualKey_ProviderPermits(t *testing.T) {
 	assert.Empty(t, bedrock.KeyIDs)
 }
 
-// A key is governed at two levels, and neither travels on the permit: each provider config's
-// limits, spent by what that config serves, and the key's own, spent whichever provider serves.
-// Both are read from the store by the permit's identity, the first per provider so load balancing
-// can tell one provider from another, the second once the attempt's provider is settled.
+// A key has a limit on everything and one per provider it configures, and neither travels on the permit: each
+// provider's is spent by what that provider serves, and the key's own whichever provider serves. Both are read from
+// the store by the permit's identity, for the provider and model of the attempt.
 func TestPermitForVirtualKey_Limits(t *testing.T) {
 	keyRateLimitID := "rl-key"
 	openaiRateLimitID := "rl-openai"
 	vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
 	vk.RateLimitID = &keyRateLimitID
-	vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key-daily"}, {ID: "budget-key-monthly"}}
+	vk.RateLimit = buildRateLimit(keyRateLimitID, 100, 10)
+	vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key-daily", MaxLimit: 5, ResetDuration: "1d"}, {ID: "budget-key-monthly", MaxLimit: 50, ResetDuration: "1M"}}
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
 		{
 			ID:            7,
 			Provider:      "openai",
 			AllowedModels: schemas.WhiteList{"*"},
 			RateLimitID:   &openaiRateLimitID,
-			Budgets:       []configstoreTables.TableBudget{{ID: "budget-openai"}},
+			RateLimit:     buildRateLimit(openaiRateLimitID, 100, 10),
+			Budgets:       []configstoreTables.TableBudget{{ID: "budget-openai", MaxLimit: 5, ResetDuration: "1d"}},
 		},
 		{
-			// Governed by nothing of its own: the key's budget is what pays for it.
+			// Governed by nothing of its own: the key's limit is what pays for it.
 			ID:            8,
 			Provider:      "anthropic",
 			AllowedModels: schemas.WhiteList{"*"},
@@ -317,28 +324,28 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 
 	gs, permit := storedKeyPermit(t, vk)
 	ctx := emptyCtx()
+	place := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: "vk-1"}
+	onOpenAI := place
+	onOpenAI.Provider = "openai"
 
-	// Each config's limits are answered for that provider, so which provider they answer for is
-	// what was asked rather than something to filter on.
-	openaiBudgets, openaiRateLimits, _ := gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
-	require.Len(t, openaiBudgets, 1, "the openai config's own")
-	assert.Equal(t, schemas.Limit{
-		ID: "budget-openai", OwnerKind: string(grant.LimitOwnerVirtualKeyProviderConfig),
-		OwnerID: "7", OwnerName: "Key", Provider: "openai",
-	}, openaiBudgets[0])
-	assert.Equal(t, []string{"rl-openai"}, limitIDsOf(openaiRateLimits))
+	budgets, rateLimits, openaiLimits := gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o")
+	assert.Empty(t, budgets)
+	assert.Empty(t, rateLimits)
+	assert.Equal(t, []string{onOpenAI.DerivedLimitID(), place.DerivedLimitID()}, limitIDsOf(openaiLimits), "the provider's limit, then the key's own")
+	assert.ElementsMatch(t, []string{"budget-openai", "rl-openai", "budget-key-daily", "budget-key-monthly", "rl-key"}, shownIDs(t, gs, openaiLimits))
 
-	anthropicBudgets, anthropicRateLimits, _ := gs.PermitProviderLimits(ctx, permit, schemas.Anthropic)
-	assert.Empty(t, anthropicBudgets, "a config governed by nothing of its own")
-	assert.Empty(t, anthropicRateLimits)
+	_, _, anthropicLimits := gs.PermitModelLimits(ctx, permit, schemas.Anthropic, "claude-sonnet-4")
+	assert.Equal(t, []string{place.DerivedLimitID()}, limitIDsOf(anthropicLimits), "a provider governed by nothing of its own")
 
-	noProviderBudgets, _, _ := gs.PermitProviderLimits(ctx, permit, "")
-	assert.Empty(t, noProviderBudgets, "and there is no unscoped bucket to find the key's own in")
-
-	// The key's own limits are OwnerLimits' to answer.
-	ownedBudgets, ownedRateLimits, _ := gs.OwnerLimits(ctx, permit)
-	assert.Equal(t, []string{"budget-key-daily", "budget-key-monthly"}, limitIDsOf(ownedBudgets))
-	assert.Equal(t, []string{"rl-key"}, limitIDsOf(ownedRateLimits))
+	for _, limits := range []func() (budgets, rateLimits, limits []schemas.Limit){
+		func() (budgets, rateLimits, limits []schemas.Limit) {
+			return gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
+		},
+		func() (budgets, rateLimits, limits []schemas.Limit) { return gs.OwnerLimits(ctx, permit) },
+	} {
+		budgets, rateLimits, windowed := limits()
+		assert.Empty(t, slices.Concat(budgets, rateLimits, windowed), "a key's limits are gathered once, as its limits on models")
+	}
 
 	// A permit describes what may be reached and nothing else, so it carries no limit at all.
 	for _, pp := range permit.ProviderPermits() {
@@ -347,38 +354,6 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 			KeyIDs: pp.KeyIDs, Weight: pp.Weight,
 		}, pp)
 	}
-}
-
-// A key may hold two configs for one provider, governed separately: nothing makes a provider
-// unique within a key. Asking about that provider answers for both, and what keeps them distinct
-// is the owner each names.
-func TestPermitForVirtualKey_LimitsOfTwoConfigsForOneProvider(t *testing.T) {
-	firstRateLimit, secondRateLimit := "rl-first", "rl-second"
-	vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
-	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
-		{
-			ID: 1, Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"},
-			RateLimitID: &firstRateLimit,
-			Budgets:     []configstoreTables.TableBudget{{ID: "budget-first"}},
-		},
-		{
-			ID: 2, Provider: "openai", AllowedModels: schemas.WhiteList{"o3"},
-			RateLimitID: &secondRateLimit,
-			Budgets:     []configstoreTables.TableBudget{{ID: "budget-second"}},
-		},
-	}
-
-	gs, permit := storedKeyPermit(t, vk)
-	ctx := emptyCtx()
-
-	budgets, rateLimits, _ := gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
-	require.Len(t, budgets, 2, "both configs govern openai traffic")
-	assert.Equal(t, []string{"budget-first", "budget-second"}, []string{budgets[0].ID, budgets[1].ID})
-	assert.Equal(t, []string{"1", "2"}, []string{budgets[0].OwnerID, budgets[1].OwnerID},
-		"the config each came from, which is what tells two limits on one provider apart")
-
-	require.Len(t, rateLimits, 2)
-	assert.Equal(t, []string{"rl-first", "rl-second"}, []string{rateLimits[0].ID, rateLimits[1].ID})
 }
 
 // TestPermitForVirtualKey_MCPPermits checks how a key's MCP configs and the clients open by default become its MCP permits.
@@ -1756,15 +1731,10 @@ func TestPermitFindsItsOwnScopedModelConfigs(t *testing.T) {
 	require.Len(t, bases, 1)
 	require.Equal(t, string(grant.PermitVirtualKey), bases[0].Type(), "the type production stamps, not a scope name")
 
-	budgets, _, _ := store.PermitModelLimits(ctx, bases[0], schemas.OpenAI, "gpt-4o")
+	_, _, limits := store.PermitModelLimits(ctx, bases[0], schemas.OpenAI, "gpt-4o")
 
-	assert.Contains(t, limitIDsOf(budgets), "b-vk-model",
-		"a key's own model budget must be found through the permit production builds for it")
-	for _, budget := range budgets {
-		if budget.ID == "b-vk-model" {
-			assert.Equal(t, string(grant.LimitOwnerVirtualKeyModelConfig), budget.OwnerKind, "attributed to the key's own model config")
-		}
-	}
+	require.Equal(t, []string{"mc-vk"}, limitIDsOf(limits), "a key's own limit on a model must be found through the permit production builds for it")
+	assert.Equal(t, string(grant.LimitOwnerVirtualKeyModelConfig), limits[0].OwnerKind, "attributed to the key's own model config")
 }
 
 // TestEvaluateJudgesEveryPermit covers the state check on the permit scoping a request, not just

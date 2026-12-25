@@ -17,10 +17,9 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// governanceDB returns a SQLite config store holding a team with a budget and a rate limit, two
-// keys under it, and a model config scoped to the first key. The first key holds a budget, a rate
-// limit and a provider config with a budget of its own; the model config holds a budget and a
-// rate limit.
+// governanceDB returns a SQLite config store holding a team with a budget and a rate limit, two keys under it, and three
+// limits of the first key: its own, one on a provider and one on a model. It also holds a project's model config with a
+// budget and a rate limit.
 func governanceDB(t *testing.T) configstore.ConfigStore {
 	t.Helper()
 	ctx := context.Background()
@@ -43,21 +42,27 @@ func governanceDB(t *testing.T) configstore.ConfigStore {
 	ref := func(s string) *string { return &s }
 	create(
 		&tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: limit(1), RequestResetDuration: &window},
-		&tables.TableRateLimit{ID: "rl-vk", RequestMaxLimit: limit(2), RequestResetDuration: &window},
 		&tables.TableRateLimit{ID: "rl-mc", RequestMaxLimit: limit(3), RequestResetDuration: &window},
 		&tables.TableTeam{ID: "team-1", Name: "Platform", RateLimitID: ref("rl-team")},
-		&tables.TableVirtualKey{ID: "vk-1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), TeamID: ref("team-1"), RateLimitID: ref("rl-vk")},
+		&tables.TableVirtualKey{ID: "vk-1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), TeamID: ref("team-1")},
 		&tables.TableVirtualKey{ID: "vk-2", Name: "two", Value: *schemas.NewSecretVar("sk-2"), TeamID: ref("team-1")},
-		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ref("vk-1"), RateLimitID: ref("rl-mc")},
+		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ref("p-1"), RateLimitID: ref("rl-mc")},
 	)
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}}
 	create(pc)
 	create(
 		&tables.TableBudget{ID: "b-team", MaxLimit: 10, ResetDuration: "1d", TeamID: ref("team-1")},
-		&tables.TableBudget{ID: "b-vk", MaxLimit: 20, ResetDuration: "1d", VirtualKeyID: ref("vk-1")},
-		&tables.TableBudget{ID: "b-pc", MaxLimit: 30, ResetDuration: "1d", ProviderConfigID: &pc.ID},
 		&tables.TableBudget{ID: "b-mc", MaxLimit: 40, ResetDuration: "1d", ModelConfigID: ref("mc-1")},
 	)
+	cost := func(amount float64) *float64 { return &amount }
+	for _, l := range []struct {
+		id, model string
+		provider  *string
+		cap       float64
+	}{{"key", "*", nil, 20}, {"provider", "*", ref("openai"), 30}, {"model", "gpt-4o", nil, 40}} {
+		create(&tables.TableLimit{ID: "l-" + l.id, Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ref("vk-1"), Provider: l.provider, Model: l.model},
+			&tables.TableLimitWindow{ID: "w-" + l.id, LimitID: "l-" + l.id, ResetPeriod: "1d", MaxCost: cost(l.cap)})
+	}
 	return store
 }
 
@@ -71,86 +76,62 @@ func loadedGovernance(t *testing.T, db *gorm.DB) *Store {
 	return s
 }
 
-// TestRefreshOfKeyRereadsItsLimits checks that refreshing only a key re-reads the limits it holds,
-// its provider configs' included: a changed budget takes its new value, and a budget added to the
-// key, which no ref named, is found.
+// keyLimits is the cost cap of each window of the limits memory holds of a key, by window ID.
+func keyLimits(s *Store, keyID string) map[string]float64 {
+	out := map[string]float64{}
+	for _, l := range s.Collections.Limits.List(registry.LimitByScope, registry.LimitScopeKey(tables.ModelConfigScopeVirtualKey, keyID)) {
+		for _, w := range l.Windows {
+			out[w.ID] = *w.MaxCost
+		}
+	}
+	return out
+}
+
+// TestRefreshOfKeyRereadsItsLimits checks that refreshing only a key re-reads its limits, those on a provider or a model
+// included: a changed cap takes its new value, a limit added to the key, which no ref named, is found, and one whose row
+// is gone is dropped.
 func TestRefreshOfKeyRereadsItsLimits(t *testing.T) {
 	ctx := context.Background()
 	db := governanceDB(t).DB()
 	s := loadedGovernance(t, db)
-	cols := s.Collections
+	require.Equal(t, map[string]float64{"w-key": 20, "w-provider": 30, "w-model": 40}, keyLimits(s, "vk-1"))
 
-	b, ok := cols.Budgets.Get("b-vk")
-	require.True(t, ok)
-	require.Equal(t, 20.0, b.MaxLimit)
-	b, ok = cols.Budgets.Get("b-pc")
-	require.True(t, ok)
-	require.Equal(t, "vk-1", b.KeyID)
-
-	require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b-vk").UpdateColumn("max_limit", 500).Error)
-	require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b-pc").UpdateColumn("max_limit", 600).Error)
-	require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "rl-vk").UpdateColumn("request_max_limit", 9).Error)
-	vkID := "vk-1"
-	require.NoError(t, db.Omit(clause.Associations).Create(&tables.TableBudget{ID: "b-vk-new", MaxLimit: 70, ResetDuration: "1w", VirtualKeyID: &vkID}).Error)
+	for id, cost := range map[string]float64{"w-key": 500, "w-provider": 600} {
+		require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("id = ?", id).UpdateColumn("max_cost", cost).Error)
+	}
+	keyID, cost := "vk-1", 70.0
+	require.NoError(t, db.Create(&tables.TableLimit{ID: "l-new", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: &keyID, Model: "o3"}).Error)
+	require.NoError(t, db.Omit(clause.Associations).Create(&tables.TableLimitWindow{ID: "w-new", LimitID: "l-new", ResetPeriod: "1w", MaxCost: &cost}).Error)
 
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-1"}}))
-
-	b, _ = cols.Budgets.Get("b-vk")
-	require.Equal(t, 500.0, b.MaxLimit, "the key's budget is re-read with it")
-	b, _ = cols.Budgets.Get("b-pc")
-	require.Equal(t, 600.0, b.MaxLimit, "so is its provider config's")
-	rl, ok := cols.RateLimits.Get("rl-vk")
-	require.True(t, ok)
-	require.Equal(t, int64(9), *rl.RequestMaxLimit, "and its rate limit")
-	b, ok = cols.Budgets.Get("b-vk-new")
-	require.True(t, ok, "a budget added to the key is found by the key's refresh")
-	require.Equal(t, "vk-1", b.KeyID)
-	k, _ := cols.VirtualKeys.Get("vk-1")
-	require.ElementsMatch(t, []string{"b-vk", "b-vk-new"}, k.BudgetIDs)
-	b, _ = cols.Budgets.Get("b-team")
+	require.Equal(t, map[string]float64{"w-key": 500, "w-provider": 600, "w-model": 40, "w-new": 70}, keyLimits(s, "vk-1"))
+	b, _ := s.Collections.Budgets.Get("b-team")
 	require.Equal(t, 10.0, b.MaxLimit, "the team was not refreshed")
 
-	require.NoError(t, db.Delete(&tables.TableBudget{}, "id = ?", "b-vk-new").Error)
+	require.NoError(t, db.Delete(&tables.TableLimit{}, "id = ?", "l-new").Error)
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-1"}}))
-	_, ok = cols.Budgets.Get("b-vk-new")
-	require.False(t, ok, "a budget whose row is gone is dropped by the key's refresh")
-	k, _ = cols.VirtualKeys.Get("vk-1")
-	require.Equal(t, []string{"b-vk"}, k.BudgetIDs)
+	require.Equal(t, map[string]float64{"w-key": 500, "w-provider": 600, "w-model": 40}, keyLimits(s, "vk-1"))
 }
 
-// TestRemoveOfKeyDropsWhatItHolds checks that a Remove ref of a key drops its budgets (its provider
-// configs' included), its rate limit and the model configs scoped to it with their limits, while
-// the team's and the other key's records stay.
+// TestRemoveOfKeyDropsWhatItHolds checks that a Remove ref of a key drops its limits, those on a provider or a model
+// included, while the team's records, the project's and the other key stay.
 func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	ctx := context.Background()
 	s := loadedGovernance(t, governanceDB(t).DB())
 	cols := s.Collections
-	for _, id := range []string{"b-vk", "b-pc", "b-mc"} {
-		_, ok := cols.Budgets.Get(id)
-		require.True(t, ok, "fixture check: %s is loaded", id)
-	}
-	_, ok := cols.ModelConfigs.Get("mc-1")
-	require.True(t, ok, "fixture check: the key-scoped model config is loaded")
+	require.Len(t, keyLimits(s, "vk-1"), 3, "fixture check")
 
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-1", Remove: true}}))
 
-	_, ok = cols.VirtualKeys.Get("vk-1")
+	_, ok := cols.VirtualKeys.Get("vk-1")
 	require.False(t, ok)
-	for _, id := range []string{"b-vk", "b-pc", "b-mc"} {
-		_, ok := cols.Budgets.Get(id)
-		require.False(t, ok, "%s goes with the key", id)
-	}
-	for _, id := range []string{"rl-vk", "rl-mc"} {
-		_, ok := cols.RateLimits.Get(id)
-		require.False(t, ok, "%s goes with the key", id)
-	}
-	_, ok = cols.ModelConfigs.Get("mc-1")
-	require.False(t, ok, "the model config scoped to the key goes with it")
-
+	require.Empty(t, keyLimits(s, "vk-1"))
 	_, ok = cols.VirtualKeys.Get("vk-2")
 	require.True(t, ok)
-	_, ok = cols.Budgets.Get("b-team")
-	require.True(t, ok)
+	for _, id := range []string{"b-team", "b-mc"} {
+		_, ok = cols.Budgets.Get(id)
+		require.True(t, ok, id)
+	}
 	_, ok = cols.RateLimits.Get("rl-team")
 	require.True(t, ok)
 }
@@ -181,10 +162,7 @@ func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	require.False(t, ok, "the team's budget goes with it")
 	_, ok = cols.RateLimits.Get("rl-team")
 	require.False(t, ok, "the team's rate limit goes with it")
-	_, ok = cols.Budgets.Get("b-vk")
-	require.True(t, ok, "the keys' own budgets stay")
-	_, ok = cols.RateLimits.Get("rl-vk")
-	require.True(t, ok)
+	require.Len(t, keyLimits(s, "vk-1"), 3, "the keys' own limits stay")
 }
 
 // TestLimitOwnersFlagUnheldLimits checks that a store built with LimitOwners reads the owners a
@@ -270,9 +248,6 @@ func TestKeysShareTheirGrantSet(t *testing.T) {
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-2"}}))
 	shared := grantsOf("vk-1")
 	require.Same(t, shared, grantsOf("vk-2"), "keys granted the same things share one copy of their set")
-	k1, _ := cols.VirtualKeys.Get("vk-1")
-	k2, _ := cols.VirtualKeys.Get("vk-2")
-	require.NotEqual(t, k1.ProviderLimits[0].ConfigID, k2.ProviderLimits[0].ConfigID, "what funds each config stays with its key")
 
 	require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("virtual_key_id = ?", "vk-2").
 		UpdateColumn("allowed_models", `["gpt-4o"]`).Error)

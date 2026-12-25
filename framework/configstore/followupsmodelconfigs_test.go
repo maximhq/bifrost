@@ -3,6 +3,7 @@ package configstore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -34,8 +35,8 @@ func followupsMaxVarsRecorder(t *testing.T, db *gorm.DB) func() int {
 	}
 }
 
-// followupsSeedScopedModelConfigs inserts count virtual_key-scoped model configs,
-// perScope per scope id vk-s-<n>, each owning one multi budget (bm-i) and pointing
+// followupsSeedScopedModelConfigs inserts count project-scoped model configs,
+// perScope per scope id p-s-<n>, each owning one multi budget (bm-i) and pointing
 // at one legacy budget (bl-i) and one rate limit (rl-i). Even-numbered configs are
 // calendar aligned.
 func followupsSeedScopedModelConfigs(t *testing.T, db *gorm.DB, count, perScope int) {
@@ -48,7 +49,7 @@ func followupsSeedScopedModelConfigs(t *testing.T, db *gorm.DB, count, perScope 
 		SELECT 'rl-' || i, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n`)
 	inListSeedSeries(t, db, count, fmt.Sprintf(`INSERT INTO governance_model_configs
 		(id, model_name, provider, scope, scope_id, calendar_aligned, budget_id, rate_limit_id, config_hash, created_at, updated_at)
-		SELECT 'mc-' || i, 'model-' || i, 'openai', 'virtual_key', 'vk-s-' || ((i - 1) / %d), (i %% 2 = 0), 'bl-' || i, 'rl-' || i, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n`, perScope))
+		SELECT 'mc-' || i, 'model-' || i, 'openai', 'project', 'p-s-' || ((i - 1) / %d), (i %% 2 = 0), 'bl-' || i, 'rl-' || i, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n`, perScope))
 	inListSeedSeries(t, db, count, `INSERT INTO governance_budgets
 		(id, max_limit, reset_duration, last_reset, current_usage, override_amount, override_mode, override_cycles_remaining, override_cycles_total, model_config_id, created_at, updated_at)
 		SELECT 'bm-' || i, 1, '1M', CURRENT_TIMESTAMP, 0, 0, '', 0, 0, 'mc-' || i, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n`)
@@ -90,14 +91,50 @@ func TestFollowupsGetModelConfigsByScopeAndScopeIDsBindsFewParams(t *testing.T) 
 			followupsSeedScopedModelConfigs(t, ns.db, count, perScope)
 			ids := inListSyntheticIDs("missing", inListOverLimit)
 			for i := range scopes {
+				ids = append(ids, fmt.Sprintf("p-s-%d", i))
+			}
+			maxVars := followupsMaxVarsRecorder(t, ns.db)
+
+			got, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeProject, ids)
+			require.NoError(t, err)
+			followupsAssertModelConfigs(t, got, count)
+			require.LessOrEqual(t, maxVars(), 4, "a statement bound one parameter per id or per row")
+		})
+	}
+}
+
+// TestTheLimitsOfManyKeysBindFewParams checks that the limits of more keys than the bind-parameter limit, which outnumber
+// it too, are read as model configs with their caps, that no statement binds a parameter per key or per limit, and that a
+// repeated ID is read once.
+func TestTheLimitsOfManyKeysBindFewParams(t *testing.T) {
+	const keys, perKey = 1000, 40
+	for _, ns := range inListLimitStores(t) {
+		t.Run(ns.name, func(t *testing.T) {
+			inListSeedSeries(t, ns.db, keys*perKey, fmt.Sprintf(`INSERT INTO governance_limits
+				(id, scope, scope_id, provider, model, calendar_aligned, exclude_cached_read_tokens, created_at, updated_at)
+				SELECT 'mc-' || i, 'virtual_key', 'vk-s-' || ((i - 1) / %d), 'openai', 'model-' || i, (i %% 2 = 0), (1 = 0), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n`, perKey))
+			inListSeedSeries(t, ns.db, keys*perKey, `INSERT INTO governance_limit_windows
+				(id, limit_id, reset_period, max_cost, max_tokens, created_at)
+				SELECT 'w-' || i, 'mc-' || i, '1M', 1, 10, CURRENT_TIMESTAMP FROM n`)
+			ids := inListSyntheticIDs("missing", inListOverLimit)
+			for i := range keys {
 				ids = append(ids, fmt.Sprintf("vk-s-%d", i))
 			}
+			ids = append(ids, "vk-s-0")
 			maxVars := followupsMaxVarsRecorder(t, ns.db)
 
 			got, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeVirtualKey, ids)
 			require.NoError(t, err)
-			followupsAssertModelConfigs(t, got, count)
-			require.LessOrEqual(t, maxVars(), 4, "a statement bound one parameter per id or per row")
+			require.Less(t, maxVars(), 10, "a statement bound one parameter per key or per limit")
+			require.Len(t, got, keys*perKey)
+			for _, mc := range got {
+				n := strings.TrimPrefix(mc.ID, "mc-")
+				require.Len(t, mc.Budgets, 1, mc.ID)
+				require.Equal(t, "w-"+n, mc.Budgets[0].ID)
+				require.Equal(t, mc.CalendarAligned, mc.Budgets[0].IsCalendarAligned, mc.ID)
+				require.NotNil(t, mc.RateLimit, mc.ID)
+				require.Equal(t, mc.ID, mc.RateLimit.ID)
+			}
 		})
 	}
 }
@@ -119,17 +156,17 @@ func TestFollowupsGetModelConfigsByScopeAndScopeIDsSubBatches(t *testing.T) {
 			followupsSeedScopedModelConfigs(t, ns.db, count, perScope)
 			ids := make([]string, 0, scopes)
 			for i := range scopes {
-				ids = append(ids, fmt.Sprintf("vk-s-%d", i))
+				ids = append(ids, fmt.Sprintf("p-s-%d", i))
 			}
-			got, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeVirtualKey, ids)
+			got, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeProject, ids)
 			require.NoError(t, err)
 			followupsAssertModelConfigs(t, got, count)
 
 			// A single scope id is one chunk; its rows come back in the same order
 			// as the plain read the old implementation issued.
 			var want []tables.TableModelConfig
-			require.NoError(t, ns.db.Where("scope = ? AND scope_id = ?", tables.ModelConfigScopeVirtualKey, "vk-s-4").Find(&want).Error)
-			one, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeVirtualKey, []string{"vk-s-4"})
+			require.NoError(t, ns.db.Where("scope = ? AND scope_id = ?", tables.ModelConfigScopeProject, "p-s-4").Find(&want).Error)
+			one, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeProject, []string{"p-s-4"})
 			require.NoError(t, err)
 			require.Len(t, one, len(want))
 			for i := range want {
@@ -152,9 +189,9 @@ func TestFollowupsGetModelConfigsByScopeAndScopeIDsDedupesAcrossChunks(t *testin
 	for _, ns := range inListLimitStores(t) {
 		t.Run(ns.name, func(t *testing.T) {
 			followupsSeedScopedModelConfigs(t, ns.db, scopes*perScope, perScope)
-			// vk-s-0 is at index 0 (first chunk) and index 2 (second chunk).
-			ids := []string{"vk-s-0", "vk-s-1", "vk-s-0", "vk-s-2"}
-			got, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeVirtualKey, ids)
+			// p-s-0 is at index 0 (first chunk) and index 2 (second chunk).
+			ids := []string{"p-s-0", "p-s-1", "p-s-0", "p-s-2"}
+			got, err := ns.store.GetModelConfigsByScopeAndScopeIDs(context.Background(), tables.ModelConfigScopeProject, ids)
 			require.NoError(t, err)
 			followupsAssertModelConfigs(t, got, scopes*perScope)
 		})
