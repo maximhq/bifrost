@@ -1189,7 +1189,11 @@ judged once, so a route that only shows up on a retry fails.
 Some scenarios create the global standard providers (openai, anthropic, gemini,
 azure, bedrock, vertex), so run it against a server nothing else has configured. `--binary` boots
 one (no providers, sqlite stores in a throwaway app dir) and stops it afterwards;
-CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
+CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`. An existing
+server must also start with the compat setting `convert_decision_to_responses` off: the decision
+scenarios expect it off, turn it on and back off themselves, and without `--binary` the runner puts
+the value it read back on exit unless both the saved and the applied setting already match it; it does
+not start when it cannot read that value (it needs `curl` and `jq`).
 
 ```bash
 ./runners/individual/run-newman-routing-wiring-tests.sh --binary /path/to/bifrost-http  # --port, default 8094
@@ -1199,7 +1203,8 @@ node runners/build-routing-wiring.mjs                                           
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
-and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
+`VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`, and `TYPESAFE_API_KEY`
+(the `/typesafe/v1/systemone` decision scenario). Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 
