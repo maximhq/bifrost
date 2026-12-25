@@ -1,6 +1,6 @@
 import http from "node:http";
 
-const port = Number(process.env.RESPONSES_EFFORT_FIXTURE_PORT || "8792");
+const port = Number(process.env.RESPONSES_EFFORT_FIXTURE_PORT || "8795");
 
 // A local upstream for the reasoning.effort pass-through cases (#11590 / PR #11698).
 // The fix is a rewrite of reasoning.effort on the way out, so the reply only has to

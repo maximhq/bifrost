@@ -17,7 +17,7 @@
         }
       ],
       "network_config": {
-        "base_url": "http://127.0.0.1:8792",
+        "base_url": "http://127.0.0.1:8795",
         "allow_private_network": true,
         "max_retries": 0,
         "default_request_timeout_in_seconds": 10,
@@ -34,7 +34,7 @@
         }
       ],
       "network_config": {
-        "base_url": "http://127.0.0.1:8792",
+        "base_url": "http://127.0.0.1:8795",
         "max_retries": 0,
         "default_request_timeout_in_seconds": 10,
         "stream_idle_timeout_in_seconds": 5
