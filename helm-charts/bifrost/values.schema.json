@@ -94,6 +94,56 @@
     "podLabels": {
       "type": "object"
     },
+    "openshift": {
+      "type": "object",
+      "description": "OpenShift Container Platform 4 support: run every pod under the default restricted-v2 SCC",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Drop runAsUser/runAsGroup/fsGroup from all security contexts so the restricted-v2 SCC assigns them, and add restricted defaults (runAsNonRoot, seccompProfile RuntimeDefault, allowPrivilegeEscalation false, drop ALL capabilities)"
+        },
+        "route": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a route.openshift.io/v1 Route for the gateway Service"
+            },
+            "host": {
+              "type": "string",
+              "description": "Route hostname; empty lets the router generate one"
+            },
+            "timeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(us|ms|s|m|h|d)?)?$",
+              "description": "haproxy.router.openshift.io/timeout for the Route; empty keeps the router default (30s)"
+            },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": { "type": "string" },
+              "description": "Annotations for the Route"
+            },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Terminate TLS at the router (edge termination)"
+                },
+                "insecureEdgeTerminationPolicy": {
+                  "type": "string",
+                  "enum": ["Redirect", "Allow", "None"],
+                  "description": "What the router does with plain-HTTP requests"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "podSecurityContext": {
       "type": "object"
     },
@@ -6661,6 +6711,14 @@
               "type": "object",
               "description": "Node labels for the PostgreSQL pod assignment"
             },
+            "podSecurityContext": {
+              "type": "object",
+              "description": "Pod security context for the PostgreSQL pod. With openshift.enabled, runAsUser/runAsGroup/fsGroup are dropped and restricted-v2 defaults added"
+            },
+            "containerSecurityContext": {
+              "type": "object",
+              "description": "Container security context for PostgreSQL. With openshift.enabled, runAsUser/runAsGroup are dropped and restricted-v2 defaults added"
+            },
             "tolerations": {
               "type": "array",
               "description": "Tolerations for the PostgreSQL pod assignment"
@@ -6802,6 +6860,14 @@
             "nodeSelector": {
               "type": "object",
               "description": "Node labels for the Weaviate pod assignment"
+            },
+            "podSecurityContext": {
+              "type": "object",
+              "description": "Pod security context for the Weaviate pod. With openshift.enabled, runAsUser/runAsGroup/fsGroup are dropped and restricted-v2 defaults added"
+            },
+            "containerSecurityContext": {
+              "type": "object",
+              "description": "Container security context for Weaviate. With openshift.enabled, runAsUser/runAsGroup are dropped and restricted-v2 defaults added"
             },
             "tolerations": {
               "type": "array",
@@ -6945,6 +7011,14 @@
                   "type": "object",
                   "description": "Node labels for the Redis pod assignment"
                 },
+                "podSecurityContext": {
+                  "type": "object",
+                  "description": "Pod security context for the Redis pod. With openshift.enabled, runAsUser/runAsGroup/fsGroup are dropped and restricted-v2 defaults added"
+                },
+                "containerSecurityContext": {
+                  "type": "object",
+                  "description": "Container security context for Redis. With openshift.enabled, runAsUser/runAsGroup are dropped and restricted-v2 defaults added"
+                },
                 "tolerations": {
                   "type": "array",
                   "description": "Tolerations for the Redis pod assignment"
@@ -6998,6 +7072,10 @@
                 "resources": {
                   "type": "object",
                   "description": "Resource requests and limits for the exporter container"
+                },
+                "containerSecurityContext": {
+                  "type": "object",
+                  "description": "Container security context for the exporter. With openshift.enabled, runAsUser/runAsGroup are dropped and restricted-v2 defaults added"
                 },
                 "extraEnv": {
                   "type": "array",
@@ -7110,6 +7188,14 @@
             "nodeSelector": {
               "type": "object",
               "description": "Node labels for the Qdrant pod assignment"
+            },
+            "podSecurityContext": {
+              "type": "object",
+              "description": "Pod security context for the Qdrant pod. With openshift.enabled, runAsUser/runAsGroup/fsGroup are dropped and restricted-v2 defaults added"
+            },
+            "containerSecurityContext": {
+              "type": "object",
+              "description": "Container security context for Qdrant. With openshift.enabled, runAsUser/runAsGroup are dropped and restricted-v2 defaults added"
             },
             "tolerations": {
               "type": "array",

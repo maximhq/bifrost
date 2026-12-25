@@ -21,12 +21,10 @@ spec:
         {{- include "bifrost.labels" . | nindent 8 }}
         app.kubernetes.io/component: database
     spec:
-      {{- with .Values.postgresql.primary.podSecurityContext }}
+      {{- /* fsGroup 999 is the default; openshift.enabled drops it for the SCC-assigned group. */}}
+      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" (.Values.postgresql.primary.podSecurityContext | default (dict "fsGroup" 999))) }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- else }}
-      securityContext:
-        fsGroup: 999
+        {{- . | nindent 8 }}
       {{- end }}
       containers:
         - name: postgresql
@@ -36,9 +34,9 @@ spec:
           args:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.postgresql.primary.containerSecurityContext }}
+          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" .Values.postgresql.primary.containerSecurityContext) }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
+            {{- . | nindent 12 }}
           {{- end }}
           ports:
             - name: postgresql
