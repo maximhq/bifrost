@@ -3298,3 +3298,214 @@ func TestStopSequenceAndStopDetails_SurviveChatResponsesConversion(t *testing.T)
 		assertStop(t, "terminal chunk", chunk.Choices[0].StopSequence, chunk.Choices[0].StopDetails)
 	})
 }
+
+// Chat Completions returns logprobs only when asked, and rejects top_logprobs without logprobs.
+func TestToChatRequest_AsksForLogProbs(t *testing.T) {
+	for _, tc := range []struct {
+		params string
+		want   bool
+	}{
+		{`{}`, false},
+		{`{"include":["reasoning.encrypted_content"]}`, false},
+		{`{"include":["message.output_text.logprobs"]}`, true},
+		{`{"top_logprobs":2}`, true},
+		{`{"top_logprobs":0}`, true},
+		{`{"top_logprobs":2,"include":["message.output_text.logprobs"]}`, true},
+	} {
+		var params ResponsesParameters
+		if err := json.Unmarshal([]byte(tc.params), &params); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.params, err)
+		}
+		got := (&BifrostResponsesRequest{Provider: OpenAI, Model: "m", Params: &params}).ToChatRequest().Params
+		if asked := got.LogProbs != nil && *got.LogProbs; asked != tc.want {
+			t.Errorf("%s: logprobs = %v, want %v", tc.params, asked, tc.want)
+		}
+		if !reflect.DeepEqual(got.TopLogProbs, params.TopLogProbs) {
+			t.Errorf("%s: top_logprobs was not passed through", tc.params)
+		}
+	}
+}
+
+func chatLogProbs(tokens ...string) *BifrostLogProbs {
+	logprobs := &BifrostLogProbs{}
+	for _, token := range tokens {
+		logprobs.Content = append(logprobs.Content, ContentLogProb{Token: token, LogProb: -0.1})
+	}
+	return logprobs
+}
+
+func logProbTokens(logprobs []ResponsesOutputMessageContentTextLogProb) string {
+	tokens := make([]string, len(logprobs))
+	for i, logprob := range logprobs {
+		tokens[i] = logprob.Token
+	}
+	return strings.Join(tokens, "|")
+}
+
+func TestToBifrostResponsesResponse_CarriesLogProbs(t *testing.T) {
+	response := (&BifrostChatResponse{Choices: []BifrostResponseChoice{{
+		LogProbs: chatLogProbs("Hel", "lo"),
+		ChatNonStreamResponseChoice: &ChatNonStreamResponseChoice{Message: &ChatMessage{
+			Role:    ChatMessageRoleAssistant,
+			Content: &ChatMessageContent{ContentStr: Ptr("Hello")},
+			ChatAssistantMessage: &ChatAssistantMessage{ToolCalls: []ChatAssistantMessageToolCall{{
+				ID:       Ptr("call_1"),
+				Function: ChatAssistantMessageToolCallFunction{Name: Ptr("lookup"), Arguments: "{}"},
+			}}},
+		}},
+	}}}).ToBifrostResponsesResponse()
+
+	if len(response.Output) != 2 {
+		t.Fatalf("expected a message and a function call, got %d items", len(response.Output))
+	}
+	block := response.Output[0].Content.ContentBlocks[0]
+	if got := logProbTokens(block.ResponsesOutputMessageContentText.LogProbs); got != "Hel|lo" {
+		t.Errorf("output_text logprobs = %q, want %q", got, "Hel|lo")
+	}
+}
+
+// logProbsByEvent streams the chunks and returns the logprob tokens of every event that carries any.
+func logProbsByEvent(state *ChatToResponsesStreamState, chunks ...BifrostResponseChoice) []string {
+	var got []string
+	record := func(event string, logprobs []ResponsesOutputMessageContentTextLogProb) {
+		got = append(got, event+"="+logProbTokens(logprobs))
+	}
+	recordItem := func(event string, item *ResponsesMessage) {
+		if item == nil || item.Content == nil {
+			return
+		}
+		for _, block := range item.Content.ContentBlocks {
+			if block.Type == ResponsesOutputMessageContentTypeText {
+				record(event, block.ResponsesOutputMessageContentText.LogProbs)
+			}
+		}
+	}
+	for _, choice := range chunks {
+		chunk := &BifrostChatResponse{ID: "c", Choices: []BifrostResponseChoice{choice}}
+		for _, event := range chunk.ToBifrostResponsesStreamResponse(state) {
+			switch event.Type {
+			case ResponsesStreamResponseTypeOutputTextDelta:
+				record("delta("+*event.Delta+")", event.LogProbs)
+			case ResponsesStreamResponseTypeOutputTextDone:
+				record("text.done", event.LogProbs)
+			case ResponsesStreamResponseTypeContentPartDone:
+				record("part.done", event.Part.ResponsesOutputMessageContentText.LogProbs)
+			case ResponsesStreamResponseTypeOutputItemDone:
+				recordItem("item.done", event.Item)
+			case ResponsesStreamResponseTypeCompleted, ResponsesStreamResponseTypeIncomplete:
+				for i := range event.Response.Output {
+					recordItem(string(event.Type), &event.Response.Output[i])
+				}
+			}
+		}
+	}
+	return got
+}
+
+func chatStreamChoice(delta ChatStreamResponseChoiceDelta, logprobs *BifrostLogProbs) BifrostResponseChoice {
+	return BifrostResponseChoice{LogProbs: logprobs, ChatStreamResponseChoice: &ChatStreamResponseChoice{Delta: &delta}}
+}
+
+func TestToBifrostResponsesStreamResponse_CarriesLogProbs(t *testing.T) {
+	role := chatStreamChoice(ChatStreamResponseChoiceDelta{Role: Ptr("assistant"), Content: Ptr("")}, &BifrostLogProbs{})
+	text := func(content string, tokens ...string) BifrostResponseChoice {
+		return chatStreamChoice(ChatStreamResponseChoiceDelta{Content: Ptr(content)}, chatLogProbs(tokens...))
+	}
+	toolCall := chatStreamChoice(ChatStreamResponseChoiceDelta{ToolCalls: []ChatAssistantMessageToolCall{{
+		ID:       Ptr("call_1"),
+		Function: ChatAssistantMessageToolCallFunction{Name: Ptr("lookup"), Arguments: "{}"},
+	}}}, chatLogProbs("tool-token"))
+	finish := func(reason string) BifrostResponseChoice {
+		choice := chatStreamChoice(ChatStreamResponseChoiceDelta{}, nil)
+		choice.FinishReason = &reason
+		return choice
+	}
+	// done lists the events that repeat the finished text, all with the same logprobs.
+	done := func(terminal, tokens string) []string {
+		return []string{"text.done=" + tokens, "part.done=" + tokens, "item.done=" + tokens, terminal + "=" + tokens}
+	}
+
+	for name, tc := range map[string]struct {
+		chunks []BifrostResponseChoice
+		want   []string
+	}{
+		"completed": {
+			chunks: []BifrostResponseChoice{role, text("Hel", "Hel"), text("lo", "lo"), finish("stop")},
+			want:   append([]string{"delta(Hel)=Hel", "delta(lo)=lo"}, done("response.completed", "Hel|lo")...),
+		},
+		"incomplete": {
+			chunks: []BifrostResponseChoice{role, text("Hel", "Hel"), finish("length")},
+			want:   append([]string{"delta(Hel)=Hel"}, done("response.incomplete", "Hel")...),
+		},
+		"token with empty content goes out on the next delta": {
+			chunks: []BifrostResponseChoice{role, text("", "b1"), text("é", "b2"), text("!", "!"), finish("stop")},
+			want:   append([]string{"delta(é)=b1|b2", "delta(!)=!"}, done("response.completed", "b1|b2|!")...),
+		},
+		"reasoning tokens are not text logprobs": {
+			chunks: []BifrostResponseChoice{
+				role,
+				chatStreamChoice(ChatStreamResponseChoiceDelta{Reasoning: Ptr("hm"), Content: Ptr("")}, chatLogProbs("hm")),
+				text("ok", "ok"),
+				finish("stop"),
+			},
+			want: append([]string{"delta(ok)=ok"}, done("response.completed", "ok")...),
+		},
+		"text before a tool call": {
+			chunks: []BifrostResponseChoice{role, text("ok", "ok"), toolCall, text("dropped", "dropped"), finish("tool_calls")},
+			want:   append([]string{"delta(ok)=ok"}, done("response.completed", "ok")...),
+		},
+		"text after a tool call": {
+			chunks: []BifrostResponseChoice{role, toolCall, text("ok", "ok"), finish("tool_calls")},
+			want:   append([]string{"delta(ok)=ok"}, done("response.completed", "ok")...),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := AcquireChatToResponsesStreamState()
+			defer ReleaseChatToResponsesStreamState(state)
+			if got := logProbsByEvent(state, tc.chunks...); !slices.Equal(got, tc.want) {
+				t.Errorf("logprobs by event\n got %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The stream state is pooled, so one stream's logprobs must not show up in the next.
+func TestChatToResponsesStreamState_DoesNotLeakLogProbs(t *testing.T) {
+	stop := "stop"
+	stream := func(logprobs *BifrostLogProbs) []string {
+		state := AcquireChatToResponsesStreamState()
+		defer ReleaseChatToResponsesStreamState(state)
+		finish := chatStreamChoice(ChatStreamResponseChoiceDelta{}, nil)
+		finish.FinishReason = &stop
+		return logProbsByEvent(state, chatStreamChoice(ChatStreamResponseChoiceDelta{Role: Ptr("assistant"), Content: Ptr("hi")}, logprobs), finish)
+	}
+
+	stream(chatLogProbs("earlier"))
+	want := []string{"delta(hi)=", "text.done=", "part.done=", "item.done=", "response.completed="}
+	if got := stream(nil); !slices.Equal(got, want) {
+		t.Errorf("logprobs by event\n got %q\nwant %q", got, want)
+	}
+}
+
+func BenchmarkToBifrostResponsesStreamResponse(b *testing.B) {
+	for name, logprobs := range map[string]*BifrostLogProbs{"plain": nil, "logprobs": chatLogProbs("token")} {
+		role := chatStreamChoice(ChatStreamResponseChoiceDelta{Role: Ptr("assistant")}, nil)
+		text := chatStreamChoice(ChatStreamResponseChoiceDelta{Content: Ptr("token")}, logprobs)
+		finish := chatStreamChoice(ChatStreamResponseChoiceDelta{}, nil)
+		finish.FinishReason = Ptr("stop")
+		var chunks []*BifrostChatResponse
+		for _, choice := range append(append([]BifrostResponseChoice{role}, slices.Repeat([]BifrostResponseChoice{text}, 100)...), finish) {
+			chunks = append(chunks, &BifrostChatResponse{ID: "c", Choices: []BifrostResponseChoice{choice}})
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				state := AcquireChatToResponsesStreamState()
+				for _, chunk := range chunks {
+					chunk.ToBifrostResponsesStreamResponse(state)
+				}
+				ReleaseChatToResponsesStreamState(state)
+			}
+		})
+	}
+}
