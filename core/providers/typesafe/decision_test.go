@@ -85,6 +85,24 @@ func answerValue(answer schemas.DecisionAnswer) interface{} {
 	return nil
 }
 
+func TestTypesafeDecisionOmitsAnnotations(t *testing.T) {
+	req := decisionRequest(t, "ok", map[string]TypesafeQuestion{"q": {Type: TypesafeQuestionTypeNoul, Instructions: "Is this an invoice?"}})
+	if err := schemas.Unmarshal([]byte(`[{"role":"user","content":[{"type":"input_text","text":"ok","annotations":[{"type":"url_citation","url":"https://example.org"}]}]}]`), &req.Input); err != nil {
+		t.Fatal(err)
+	}
+	native, err := ToTypesafeDecisionRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := schemas.Marshal(native.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "annotations") || !strings.Contains(string(raw), `"text":"ok"`) {
+		t.Fatalf("unexpected state: %s", raw)
+	}
+}
+
 func TestToTypesafeDecisionRequestMixedKinds(t *testing.T) {
 	req := decisionRequest(t, "the user asked for a refund", map[string]TypesafeQuestion{
 		"is_angry": {
@@ -1851,14 +1869,17 @@ func TestToTypesafeDecisionRequestListOnlyDetails(t *testing.T) {
 	}
 }
 
-// TestToTypesafeDecisionRequestRejectsNonTextInput pins that an image, or a
-// part of a type Bifrost does not model such as audio, is a 400 for the
+// TestToTypesafeDecisionRequestRejectsNonTextInput pins that an image, a file,
+// or a part of a type Bifrost does not model such as audio, is a 400 for the
 // Typesafe attempt rather than its encoding sent as state, so a fallback that
-// reads it can serve the request. The audio part is synthetic.
+// reads it can serve the request. Every Typesafe-based provider (Cloudflare,
+// Perplexity, OpenRouter, Databricks, Baseten, Ollama, vLLM, SGLang) sends a
+// file through this converter. The audio part is synthetic.
 func TestToTypesafeDecisionRequestRejectsNonTextInput(t *testing.T) {
 	for partType, input := range map[string]string{
 		"input_image": `[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]`,
 		"input_audio": `[{"role":"user","content":[{"type":"input_text","text":"listen"},{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]`,
+		"input_file":  `[{"role":"user","content":[{"type":"input_text","text":"read"},{"type":"input_file","data":"JVBERg==","mime_type":"application/pdf"}]}]`,
 		"untyped":     `[{"role":"user","content":[{"image_url":"data:image/png;base64,AAAA"}]}]`,
 	} {
 		req := &schemas.BifrostDecisionRequest{
@@ -2385,6 +2406,27 @@ func TestTypesafeMultipartBodyPartNames(t *testing.T) {
 		file, err := reader.NextPart()
 		if err != nil || file.FormName() != name {
 			t.Errorf("part name = %q (%v), want %q", file.FormName(), err, name)
+		}
+	}
+}
+
+// BenchmarkToTypesafeDecisionRequestText measures the common path without media options.
+func BenchmarkToTypesafeDecisionRequestText(b *testing.B) {
+	req := &schemas.BifrostDecisionRequest{
+		Questions: []schemas.DecisionQuestion{{Name: schemas.Ptr("q"), Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Is this a refund?")}},
+	}
+	for range 32 {
+		req.Input.Messages = append(req.Input.Messages, schemas.DecisionInputMessage{
+			Role: "user",
+			Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+				{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Refund requested")},
+			}},
+		})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ToTypesafeDecisionRequest(req); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

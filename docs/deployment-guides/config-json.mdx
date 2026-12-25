@@ -20,7 +20,7 @@ Bifrost stores runtime configuration in a config database by default, so setting
 |------|------|-----------|
 | **Web UI / database** | No `config.json` | Bifrost creates a default SQLite config store and runtime changes are saved through the UI or API |
 | **DB-backed `config.json`** | `config.json` exists and `config_store` is omitted or enabled | File-backed sections seed or reconcile the config store at startup; UI/API edits remain available |
-| **File-only `config.json`** | `config_store.enabled` is `false` | Config is loaded from file into memory at startup; config-backed UI/API changes are unavailable and file changes require restart |
+| **File-only `config.json`** | `config_store.enabled` is `false` | Config is loaded from file into memory at startup; configuration UI/API routes answer 503, reads included, and file changes require restart |
 
 <Note>
 By default, DB-backed `config.json` uses `source_of_truth: "split"`: unchanged file-backed rows preserve UI/API edits, while changed file-backed rows are applied on the next startup. Use `source_of_truth: "config.json"` only when explicitly present file sections should replace matching DB state. See [Source of Truth & Reconciliation](/deployment-guides/config-json/source-of-truth) for the full rules, including missing-vs-empty section behavior.
@@ -344,7 +344,7 @@ Ready-to-use reference configurations from the [examples/configs](https://github
 | [withauth](https://github.com/maximhq/bifrost/blob/main/examples/configs/withauth/config.json) | Admin username/password auth (`governance.auth_config`) |
 | [withvirtualkeys](https://github.com/maximhq/bifrost/blob/main/examples/configs/withvirtualkeys/config.json) | Virtual keys with provider/model allowlists |
 | [withteamscustomers](https://github.com/maximhq/bifrost/blob/main/examples/configs/withteamscustomers/config.json) | Teams and customers with budgets and rate limits |
-| [withroutingrules](https://github.com/maximhq/bifrost/blob/main/examples/configs/withroutingrules/config.json) | CEL-based routing rules for dynamic provider/model selection |
+| [withmodelrouters](https://github.com/maximhq/bifrost/blob/main/examples/configs/withmodelrouters/config.json) | Conditional model routers for dynamic provider/model selection |
 | [withpricingoverridesnostore](https://github.com/maximhq/bifrost/blob/main/examples/configs/withpricingoverridesnostore/config.json) | Pricing overrides in file-only mode |
 | [withpricingoverridessqlite](https://github.com/maximhq/bifrost/blob/main/examples/configs/withpricingoverridessqlite/config.json) | Pricing overrides with SQLite config store |
 
@@ -401,7 +401,7 @@ Ready-to-use reference configurations from the [examples/configs](https://github
     Cluster mode with static peers or discovery backends (enterprise)
   </Card>
   <Card title="Governance" icon="shield-check" href="/deployment-guides/config-json/governance">
-    Virtual keys, budgets, rate limits, routing rules, admin auth
+    Virtual keys, budgets, rate limits, routers, admin auth
   </Card>
   <Card title="Alerting" icon="bell" href="/deployment-guides/config-json/alerting">
     Alert channels, CEL rules, history retention, webhook network controls

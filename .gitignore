@@ -52,6 +52,8 @@ transports/bifrost-http/v1.5.x
 test-reports
 tests/e2e/api/newman-reports
 tests/e2e/api/collections/mcp-harness.json
+tests/e2e/api/collections/relay-harness.json
+tests/e2e/api/collections/bifrost-model-router-wiring.postman_collection.json
 
 # AI Agent specific
 settings.local.json
@@ -193,6 +195,7 @@ examples/mcps/oauth-demo-server/oauth-demo-server
 # binaries
 tests/cmd/e2eseed/e2eseed
 tests/cmd/seedvks/seedvks
+tests/cmd/complexitysuggesteval/complexitysuggesteval
 
 # routing harness ledgers (local run journals, never committed)
 tests/e2e/api/routing/ledger-*
@@ -261,6 +264,10 @@ yarn-error.log*
 ui/app/routeTree.gen.ts
 
 
-bifrost-migration-cli
+# The migration CLI binary when built in place; its source directories stay tracked.
+/bifrost-migration-cli
+scripts/bifrost-migration-cli/bifrost-migration-cli
 
 tests/e2e/clis/reports
+# Local assistant output, never committed
+Claude outputs/

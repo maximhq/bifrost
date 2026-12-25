@@ -31,9 +31,12 @@ type OAuth2DiscoveryHandler struct {
 	extensions OAuth2Extensions
 }
 
-// NewOAuth2DiscoveryHandler creates a new discovery handler.
-func NewOAuth2DiscoveryHandler(store *lib.Config) *OAuth2DiscoveryHandler {
-	return &OAuth2DiscoveryHandler{store: store}
+// NewOAuth2DiscoveryHandler creates a new discovery handler. store is required.
+func NewOAuth2DiscoveryHandler(store *lib.Config) (*OAuth2DiscoveryHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 discovery", "store")
+	}
+	return &OAuth2DiscoveryHandler{store: store}, nil
 }
 
 // RegisterRoutes wires all well-known discovery routes. Routes are always
@@ -52,12 +55,9 @@ func (h *OAuth2DiscoveryHandler) RegisterRoutes(r *router.Router, middlewares ..
 }
 
 // discoveryEnabled reports whether OAuth discovery is active, reading the mode
-// from the in-memory ClientConfig under the read lock.
+// from the client settings.
 func (h *OAuth2DiscoveryHandler) discoveryEnabled() bool {
-	h.store.Mu.RLock()
-	enabled := h.store.ClientConfig.IsMCPOAuthDiscoveryEnabled()
-	h.store.Mu.RUnlock()
-	return enabled
+	return h.store.ClientSettings().IsMCPOAuthDiscoveryEnabled()
 }
 
 // handlePRM serves GET /.well-known/oauth-protected-resource[/{path}].
@@ -114,7 +114,7 @@ func (h *OAuth2DiscoveryHandler) handleASMetadata(ctx *fasthttp.RequestCtx) {
 		"scopes_supported":                      []string{},
 	}
 	if mcpOAuth {
-		doc["authorization_endpoint"] = base + "/oauth2/authorize"
+		doc["authorization_endpoint"] = oauth2BrowserBaseURL(ctx, h.store) + "/oauth2/authorize"
 		doc["registration_endpoint"] = base + "/oauth2/register"
 		doc["response_types_supported"] = []string{"code"}
 		doc["grant_types_supported"] = []string{"authorization_code", "refresh_token"}
@@ -123,8 +123,10 @@ func (h *OAuth2DiscoveryHandler) handleASMetadata(ctx *fasthttp.RequestCtx) {
 		doc["scopes_supported"] = []string{"mcp"}
 		// RFC 9207: we include iss in authorization responses.
 		doc["authorization_response_iss_parameter_supported"] = true
-		// MCP 2025-11-25+: CIMD URLs are accepted as client_id.
-		doc["client_id_metadata_document_supported"] = true
+		// MCP 2025-11-25+: CIMD URLs are accepted as client_id, unless /mcp is capped below that.
+		if clientMetadataDocumentsAllowed(h.store) {
+			doc["client_id_metadata_document_supported"] = true
+		}
 	}
 	if extension {
 		h.extensions.ExtendASMetadata(ctx, doc)

@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { LogMessageCell } from "../views/columns";
 import { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const SESSION_LOG_PAGE_SIZE = 500;
 
@@ -78,7 +79,7 @@ export function SessionDetailsSheet({
 	const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
 	const { data: sessionSummary } = useGetLogSessionSummaryByIdQuery(sessionId || "", {
 		skip: !open || !sessionId,
-		pollingInterval: 5000,
+		...pollWhileVisible(5000),
 		refetchOnMountOrArgChange: true,
 	});
 
@@ -193,7 +194,7 @@ export function SessionDetailsSheet({
 
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
-			<SheetContent className="flex w-full flex-col gap-4 overflow-x-hidden p-4 sm:max-w-[60%] md:p-8">
+			<SheetContent resizeKey="session-details" className="flex w-full flex-col gap-4 overflow-x-hidden p-4 sm:max-w-[60%] md:p-8">
 				<div className="flex items-center justify-between gap-4">
 					<div>
 						<div className="text-lg font-medium">{t("labels.session")}</div>

@@ -36,6 +36,12 @@ const (
 	// batchWriteBackoff is the pause before the second attempt; it doubles on
 	// each further attempt, so three attempts wait 250ms + 500ms at most.
 	batchWriteBackoff = 250 * time.Millisecond
+	// maxInsertChunkBytes caps the serialized row bytes in one log INSERT. The
+	// Postgres driver encodes every argument of a statement into one buffer, so an
+	// INSERT for a whole batch of large rows held the batch a second time; with a
+	// default batch that was enough to push a 4Gi pod over its limit on a few
+	// dozen large requests.
+	maxInsertChunkBytes = 32 * 1024 * 1024
 )
 
 var (
@@ -73,6 +79,8 @@ type PendingLogData struct {
 	ContentPolicy    *contentPolicy // Content policy resolved in PreLLMHook; nil means the global policy
 	EvictionAttempts int            // Sweeps that could not queue this entry's partial row
 	EvictedPartial   bool           // PostLLMHook stub for an already-evicted request; reconciles by UPDATE
+
+	SafeguardResultsReceived atomic.Bool // A stream chunk carried safeguard_results
 }
 
 // pendingInjectEntries wraps a slice of log entries so it can be used with sync.Map.
@@ -135,6 +143,11 @@ type writeQueueEntry struct {
 	endpointLogUpdate *relayLogUpdate
 	callback          func(entry *logstore.Log)
 	mcpCallback       func(entry *logstore.MCPToolLog)
+	// queuedBytes is what this entry added to LoggerPlugin.queuedLogBytes when it
+	// was queued; the batch writer subtracts it when it takes the entry.
+	queuedBytes int64
+	flushed     chan struct{} // non-nil marks a FlushWrites marker
+	drops       int64         // droppedRequests when the writer answered the marker (see FlushWrites)
 }
 
 // batchWriter is the single writer goroutine that drains the write queue
@@ -202,10 +215,16 @@ func (p *LoggerPlugin) batchWriter() {
 				}
 				return
 			}
+			p.queuedLogBytes.Add(-entry.queuedBytes)
 			batch = append(batch, entry)
 			batchBytes += estimateWriteQueueEntrySize(entry)
-			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= writerConfig.MaxBatchBytes {
+			if len(batch) >= writerConfig.MaxBatchSize || batchBytes >= writerConfig.MaxBatchBytes || entry.flushed != nil {
 				flush()
+				// A marker always flushes the batch the moment it arrives, so it is the only one in the batch.
+				if entry.flushed != nil && p.batchCtx.Err() == nil {
+					entry.drops = p.droppedRequests.Load()
+					close(entry.flushed)
+				}
 				if p.batchCtx.Err() != nil {
 					// Cancelled during the flush: do not race the Done case below
 					// against a still-busy queue, hand off now.
@@ -415,6 +434,26 @@ func writeWithRecovery[T any](p *LoggerPlugin, ctx context.Context, kind string,
 	}
 }
 
+// insertLogsInByteChunks writes logs as a sequence of INSERTs, each holding at
+// most maxInsertChunkBytes of serialized rows, so the driver never encodes more
+// than that at once. A row larger than the cap is written on its own. An error
+// stops at the failing chunk and is returned for the whole slice: rows already
+// written are re-inserted as no-ops when writeWithRecovery retries or falls back.
+func (p *LoggerPlugin) insertLogsInByteChunks(ctx context.Context, logs []*logstore.Log) error {
+	start, chunkBytes := 0, 0
+	for i, log := range logs {
+		size := estimateLogEntrySize(log)
+		if i > start && chunkBytes+size > maxInsertChunkBytes {
+			if err := p.store.BatchCreateIfNotExists(ctx, logs[start:i]); err != nil {
+				return err
+			}
+			start, chunkBytes = i, 0
+		}
+		chunkBytes += size
+	}
+	return p.store.BatchCreateIfNotExists(ctx, logs[start:])
+}
+
 // insertLogIndividually is the per-row fallback for a log entry whose batch
 // failed with a row-level error. It isolates the bad entry instead of losing
 // the whole batch, and as a last resort strips the parsed payload fields (one
@@ -537,13 +576,9 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 	endpointLogUpdates := make([]*relayLogUpdate, 0)
 	for _, entry := range batch {
 		if entry.log != nil {
-			p.applyParsedPassthrough(entry.log)
-			omitBinaryBodies(entry.log)
 			logs = append(logs, entry.log)
 		}
 		if entry.logUpdate != nil {
-			p.applyParsedPassthrough(entry.logUpdate)
-			omitBinaryBodies(entry.logUpdate)
 			logUpdates = append(logUpdates, entry.logUpdate)
 		}
 		if entry.mcpLog != nil {
@@ -560,9 +595,7 @@ func (p *LoggerPlugin) processBatch(ctx context.Context, batch []*writeQueueEntr
 		}
 	}
 
-	unwrittenLogs := writeWithRecovery(p, ctx, "log", logs, func(ctx context.Context, chunk []*logstore.Log) error {
-		return p.store.BatchCreateIfNotExists(ctx, chunk)
-	}, p.insertLogIndividually)
+	unwrittenLogs := writeWithRecovery(p, ctx, "log", logs, p.insertLogsInByteChunks, p.insertLogIndividually)
 	unwrittenMCP := writeWithRecovery(p, ctx, "MCP tool log", mcpLogs, func(ctx context.Context, chunk []*logstore.MCPToolLog) error {
 		return p.store.BatchCreateMCPToolLogsIfNotExists(ctx, chunk)
 	}, p.insertMCPLogIndividually)
@@ -728,14 +761,7 @@ func (p *LoggerPlugin) cleanupStalePendingLogs() {
 		}
 		return true
 	})
-	p.pendingLogsToInject.Range(func(key, value any) bool {
-		if pending, ok := value.(*pendingInjectEntries); ok {
-			if pending.createdAt.Before(cutoff) {
-				p.pendingLogsToInject.Delete(key)
-			}
-		}
-		return true
-	})
+	p.dropParkedInjectRows(cutoff)
 	p.pendingMCPLogsToInject.Range(func(key, value any) bool {
 		if pending, ok := value.(*logstore.MCPToolLog); ok {
 			if pending.CreatedAt.Before(cutoff) {
@@ -787,14 +813,6 @@ func (p *LoggerPlugin) cleanupStalePendingLogs() {
 		if pending, ok := value.(*pendingAgentInjectEntries); ok {
 			if pending.createdAt.Before(cutoff) {
 				p.pendingAgentLogsToInject.Delete(key)
-			}
-		}
-		return true
-	})
-	p.pendingRelayLogsToInject.Range(func(key, value any) bool {
-		if pending, ok := value.(*pendingRelayInjectEntries); ok {
-			if pending.createdAt.Before(cutoff) {
-				p.pendingRelayLogsToInject.Delete(key)
 			}
 		}
 		return true
@@ -877,6 +895,11 @@ func (p *LoggerPlugin) persistEvictedPartial(key any, pending *PendingLogData) {
 	// Request metadata (logging headers, isAsyncRequest) has no other source: the
 	// reconcile writes none, so the partial row must carry it.
 	partial.MetadataParsed = pending.InitialData.Metadata
+	if s := pending.InitialData.Safeguards; s != nil {
+		safeguards := *s
+		safeguards.Await = nil // A partial row is written now, not held for verdicts.
+		partial.SafeguardsParsed = &safeguards
+	}
 	partial.Status = logStatusProcessing
 	partial.CreatedAt = time.Now().UTC()
 	policy := p.resolveContentPolicy(nil)
@@ -887,6 +910,7 @@ func (p *LoggerPlugin) persistEvictedPartial(key any, pending *PendingLogData) {
 		dropCapturedInput(partial)
 	}
 	partial.ContentHidden = !policy.visible()
+	partial.ContentDropped = !policy.storeContent
 	if !p.tryEnqueueLogEntry(partial, nil) {
 		// Nothing persisted: keep the entry so its input survives. The next sweep
 		// retries the insert, or a completion takes the entry and writes the full
@@ -930,6 +954,31 @@ func (p *LoggerPlugin) claimStaleMCPEntry(key any) (*logstore.MCPToolLog, bool) 
 // from cascading into request handling goroutines.
 func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) {
 	if p.closed.Load() {
+		releaseUsageClaim(entry)
+		return
+	}
+	// A row under gateway safeguard review waits for its verdicts. It is held with the
+	// guardrail rows so Cleanup writes it if review is still running at shutdown.
+	if s := entry.SafeguardsParsed; s != nil && s.Await != nil {
+		subscribe := s.Await
+		s.Await = nil
+		p.heldGuardrailRows.Store(entry.ID, &writeQueueEntry{log: entry, callback: callback})
+		subscribe(func(outcomes map[string]string) {
+			if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); !held {
+				return // Cleanup already wrote the row.
+			}
+			if outcomes != nil {
+				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
+			}
+			// Claimed above, so it is written here even if shutdown starts meanwhile.
+			if deferred := entry.DeferredGuardrail; deferred != nil {
+				entry.DeferredGuardrail = nil
+				p.holdForDeferredGuardrail(deferred, entry, callback)
+				return
+			}
+			p.writeHeldRow(entry, callback)
+		})
+		p.unholdIfClosed(entry, callback)
 		return
 	}
 	// A row whose output-monitor guardrail result is still pending is written
@@ -941,7 +990,10 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 		return
 	}
 	if !p.tryEnqueueLogEntry(entry, callback) {
+		// Counted before the claim is released, so a usage sync that sees the claim gone finds the drop in
+		// its flush count.
 		p.countDrop()
+		releaseUsageClaim(entry)
 		p.logger.Warn("log write queue full, dropping log entry %s", entry.ID)
 	}
 }
@@ -967,11 +1019,29 @@ func (p *LoggerPlugin) holdForDeferredGuardrail(deferred *schemas.DeferredGuardr
 		}
 		p.writeHeldRow(entry, callback)
 	})
+	p.unholdIfClosed(entry, callback)
+}
+
+// unholdIfClosed writes a row just held as it was built when Cleanup has set
+// closed, as releaseHeldGuardrailRows would have. Cleanup may have run that
+// pass between the holder's closed check and its Store, which leaves the row
+// to its holder; the row's result may never land after shutdown, and its usage
+// claim would stay parked until it did. Checked after the Store, closed is set
+// either here or only after the Store, when the pass still finds the row, and
+// LoadAndDelete lets only one of them, or the result's callback, take it.
+func (p *LoggerPlugin) unholdIfClosed(entry *logstore.Log, callback func(entry *logstore.Log)) {
+	if !p.closed.Load() {
+		return
+	}
+	if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); held {
+		p.writeHeldRow(entry, callback)
+	}
 }
 
 // releaseHeldGuardrailRows writes every row still waiting on an output-monitor
 // result as it was built, so shutdown loses only the late result, never the row.
-// Cleanup runs it after setting closed, so no row can be held behind it.
+// Cleanup runs it after setting closed; a row held behind it is written by its
+// holder (unholdIfClosed).
 func (p *LoggerPlugin) releaseHeldGuardrailRows() {
 	p.heldGuardrailRows.Range(func(key, _ any) bool {
 		if value, held := p.heldGuardrailRows.LoadAndDelete(key); held {
@@ -987,21 +1057,9 @@ func (p *LoggerPlugin) releaseHeldGuardrailRows() {
 // the queue after releasing held rows. A send racing the final channel close
 // is absorbed, as for any other producer.
 func (p *LoggerPlugin) writeHeldRow(entry *logstore.Log, callback func(entry *logstore.Log)) {
-	queued := func() (queued bool) {
-		defer func() {
-			if recover() != nil {
-				queued = false
-			}
-		}()
-		select {
-		case p.writeQueue <- &writeQueueEntry{log: entry, callback: callback}:
-			return true
-		default:
-			return false
-		}
-	}()
-	if !queued {
+	if !p.sendLogToQueue(&writeQueueEntry{log: entry, callback: callback}) {
 		p.countDrop()
+		releaseUsageClaim(entry)
 		p.logger.Warn("log write queue full, dropping log entry %s", entry.ID)
 	}
 }
@@ -1009,20 +1067,77 @@ func (p *LoggerPlugin) writeHeldRow(entry *logstore.Log, callback func(entry *lo
 // tryEnqueueLogEntry pushes a log entry to the write queue without blocking and
 // reports whether it was queued. It neither counts nor logs a failure, so a
 // caller that keeps the entry for a retry does not inflate droppedRequests.
-func (p *LoggerPlugin) tryEnqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) (queued bool) {
+func (p *LoggerPlugin) tryEnqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) bool {
 	if p.closed.Load() {
+		return false
+	}
+	return p.sendLogToQueue(&writeQueueEntry{log: entry, callback: callback})
+}
+
+// prepareLogForQueue does the row preparation the batch writer used to do at
+// flush (passthrough parsing, binary body placeholders, SerializeFields) and then
+// drops the parsed payloads. A queued row so holds only its column strings:
+// estimateLogEntrySize measures what it really holds, and the request and
+// response it was built from are not kept alive until the next flush. A row that
+// fails to serialize keeps its parsed fields, and the flush path's per-row
+// fallback deals with it as before.
+func (p *LoggerPlugin) prepareLogForQueue(log *logstore.Log) {
+	p.applyParsedPassthrough(log)
+	omitBinaryBodies(log)
+	if err := log.SerializeFields(); err != nil {
+		return
+	}
+	// Each parsed field cleared here is one SerializeFields skips when nil, so
+	// the row's second serialize at insert keeps the columns written above.
+	logstore.ClearParsedPayload(log)
+}
+
+// sendLogToQueue prepares the insert or update row in entry and pushes it to the
+// write queue without blocking. Besides the queue's slot capacity, the bytes of
+// queued rows are capped at max_batch_bytes: a burst of large requests, or a
+// store that cannot keep up with them, then drops rows instead of growing the
+// heap until the process is killed. A row larger than the cap is still accepted
+// when nothing else is queued, so oversized requests keep being logged. It
+// reports whether the entry was queued, and neither counts nor logs a failure.
+//
+// A queued row's usage claim is released after the send, so a usage sync that sees the claim gone also finds
+// the row ahead of its flush marker. A row that was not queued keeps its claim: the caller counts the drop and
+// then releases it (releaseUsageClaim), so the sync's flush count includes the drop.
+func (p *LoggerPlugin) sendLogToQueue(entry *writeQueueEntry) (queued bool) {
+	row := entry.log
+	if row == nil {
+		row = entry.logUpdate
+	}
+	// Detached first: once queued, the writer reads the row concurrently. This defer runs after the recover
+	// below has settled queued.
+	if claim := row.UsageClaim; claim != nil {
+		row.UsageClaim = nil
+		defer func() {
+			if queued {
+				claim.Unpark()
+			} else {
+				row.UsageClaim = claim
+			}
+		}()
+	}
+	p.prepareLogForQueue(row)
+	entry.queuedBytes = int64(estimateLogEntrySize(row))
+	if total := p.queuedLogBytes.Add(entry.queuedBytes); total > int64(p.writerConfig.MaxBatchBytes) && total != entry.queuedBytes {
+		p.queuedLogBytes.Add(-entry.queuedBytes)
 		return false
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			// Channel was closed between the check and send.
+			// Channel was closed between the caller's closed check and the send.
+			p.queuedLogBytes.Add(-entry.queuedBytes)
 			queued = false
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{log: entry, callback: callback}:
+	case p.writeQueue <- entry:
 		return true
 	default:
+		p.queuedLogBytes.Add(-entry.queuedBytes)
 		return false
 	}
 }
@@ -1042,18 +1157,9 @@ func (p *LoggerPlugin) enqueueLogUpdate(entry *logstore.Log, callback func(entry
 	if p.closed.Load() {
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			p.logger.Error("recovered from a panic %v. dropping log update", r)
-			// Channel was closed between the check and send; entry is dropped
-			p.droppedRequests.Add(1)
-		}
-	}()
-	select {
-	case p.writeQueue <- &writeQueueEntry{logUpdate: entry, callback: callback}:
-		// enqueued successfully
-	default:
+	if !p.sendLogToQueue(&writeQueueEntry{logUpdate: entry, callback: callback}) {
 		p.countDrop()
+		releaseUsageClaim(entry)
 		p.logger.Warn("log write queue full, dropping log update %s", entry.ID)
 	}
 }
@@ -1232,11 +1338,9 @@ func estimateWriteQueueEntrySize(entry *writeQueueEntry) int {
 // based on its serialized text fields. This is intentionally cheap — no
 // marshaling, just string lengths — and is used to cap batch memory.
 //
-// NOTE: At enqueue time the string fields may still be empty (data lives in the
-// Parsed struct fields until GORM's BeforeCreate hook serializes them), so this
-// can undercount significantly. That is acceptable — the byte limit is a
-// coarse safety valve, not a precise memory cap. Overshooting by 2× is fine;
-// maxBatchSize is the primary batching control.
+// Rows are serialized when they are queued (prepareLogForQueue), so for those the
+// string fields hold the payload and the estimate is close. A row that failed to
+// serialize still carries its payload in the Parsed fields and is undercounted.
 func estimateLogEntrySize(log *logstore.Log) int {
 	if log == nil {
 		return 0
@@ -1257,6 +1361,12 @@ func estimateLogEntrySize(log *logstore.Log) int {
 		len(log.ToolCalls) +
 		len(log.SpeechInput) +
 		len(log.SpeechOutput) +
+		len(log.OCRInput) +
+		len(log.ImageEditInput) +
+		len(log.ImageVariationInput) +
+		len(log.LiveSession) +
+		len(log.PluginLogs) +
+		len(log.RedactionMapping) +
 		len(log.TranscriptionInput) +
 		len(log.TranscriptionOutput) +
 		len(log.ImageGenerationInput) +
@@ -1496,12 +1606,23 @@ func applyUserEmail(ctx *schemas.BifrostContext, entry *logstore.Log) {
 	}
 }
 
+// applyModelRoutingFields records the model router that took the request,
+// when one did. It is called where the complexity fields are, so intermediate
+// stream chunks skip the lookups. A name is published with its id, so it is
+// read only when the id is set, and a request no router took costs one lookup
+// and no allocation.
+func applyModelRoutingFields(ctx context.Context, entry *logstore.Log) {
+	if routerID, _ := ctx.Value(schemas.BifrostContextKeyModelRouterID).(string); routerID != "" {
+		routerName, _ := ctx.Value(schemas.BifrostContextKeyModelRouterName).(string)
+		entry.ModelRouterID, entry.ModelRouterName = schemas.Ptr(routerID), schemas.Ptr(routerName)
+	}
+}
+
 // applyOutputFieldsToEntry sets common output fields on a log entry.
 func applyOutputFieldsToEntry(
 	entry *logstore.Log,
 	selectedKeyID, selectedKeyName string,
 	virtualKeyID, virtualKeyName string,
-	routingRuleID, routingRuleName string,
 	selectedPromptID, selectedPromptName, selectedPromptVersion string,
 	teamID, teamName string,
 	customerID, customerName string,
@@ -1520,12 +1641,6 @@ func applyOutputFieldsToEntry(
 	}
 	if virtualKeyName != "" {
 		entry.VirtualKeyName = &virtualKeyName
-	}
-	if routingRuleID != "" {
-		entry.RoutingRuleID = &routingRuleID
-	}
-	if routingRuleName != "" {
-		entry.RoutingRuleName = &routingRuleName
 	}
 	if selectedPromptID != "" {
 		entry.SelectedPromptID = &selectedPromptID

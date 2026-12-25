@@ -3,7 +3,9 @@ import { passthroughFormSchema, passthroughPathIssue, passthroughPolicySchema, t
 import { describe, expect, it } from "vitest";
 import {
 	emptyRuleRow,
+	hasEveryRouteRule,
 	passthroughChanged,
+	passthroughModeDescriptionKey,
 	passthroughModeOf,
 	passthroughModeOptions,
 	passthroughRoutePrefix,
@@ -28,6 +30,7 @@ describe("passthroughRoutePrefix", () => {
 		expect(passthroughRoutePrefix(provider("azure"))).toBe("/azure_passthrough");
 		expect(passthroughRoutePrefix(provider("gemini"))).toBe("/genai_passthrough");
 		expect(passthroughRoutePrefix(provider("vertex"))).toBe("/genai_passthrough");
+		expect(passthroughRoutePrefix(provider("elevenlabs"))).toBe("/elevenlabs_passthrough");
 	});
 
 	it("uses the base provider's route for a custom provider", () => {
@@ -57,9 +60,13 @@ describe("passthroughModeOf", () => {
 		expect(passthroughModeOf({ allowed_routes: [] }, true)).toBe("off");
 	});
 
-	it("reads the single /** rule as all routes", () => {
+	it("reads a custom provider's single /** rule as all routes", () => {
 		expect(passthroughModeOf(allRoutes, true)).toBe("all");
-		expect(passthroughModeOf(allRoutes, false)).toBe("all");
+	});
+
+	it("reads a built-in provider's explicit /** rule as custom, apart from the absent default", () => {
+		// The explicit rule forwards every route to virtual keys too; the absent default does not.
+		expect(passthroughModeOf(allRoutes, false)).toBe("custom");
 	});
 
 	it("reads everything else as custom", () => {
@@ -120,6 +127,23 @@ describe("savedPassthroughFormValues", () => {
 	it("normalizes stored method case so the picker shows them", () => {
 		const values = savedPassthroughFormValues({ allowed_routes: [{ methods: ["post", "get"], path: "/v1/files" }] }, false);
 		expect(values.rules[0].methods).toEqual(["GET", "POST"]);
+	});
+
+	it("loads a built-in provider's explicit /** rule as a custom row", () => {
+		expect(savedPassthroughFormValues(allRoutes, false)).toEqual({ mode: "custom", rules: [{ methods: [], path: "/**" }] });
+	});
+
+	it("saves and reopens a built-in provider's explicit /** rule unchanged", () => {
+		const saved = toPassthroughPolicy(savedPassthroughFormValues(allRoutes, false), false);
+		expect(saved).toEqual(allRoutes);
+		expect(savedPassthroughFormValues(saved, false)).toEqual({ mode: "custom", rules: [{ methods: [], path: "/**" }] });
+	});
+
+	it("resets a built-in provider's explicit /** rule to the absent default", () => {
+		const saved = savedPassthroughFormValues(allRoutes, false);
+		expect(passthroughChanged({ mode: "all", rules: [] }, saved, false)).toBe(true);
+		expect(toPassthroughPolicy({ mode: "all", rules: [] }, false)).toBeNull();
+		expect(savedPassthroughFormValues(null, false)).toEqual({ mode: "all", rules: [] });
 	});
 
 	it("round-trips a custom policy unchanged", () => {
@@ -263,5 +287,39 @@ describe("passthroughFormSchema", () => {
 
 	it("needs a path on every rule in custom mode", () => {
 		expect(issuePaths({ mode: "custom", rules: [emptyRuleRow()] })).toEqual(["rules.0.path"]);
+	});
+});
+
+describe("passthroughModeDescriptionKey", () => {
+	it("describes a built-in provider's default as inference-only for virtual keys", () => {
+		expect(passthroughModeDescriptionKey("all", false)).toBe("providers.passthrough.modeAllDescriptionBuiltIn");
+	});
+
+	it("keeps every-route wording for a custom provider's explicit all-routes policy", () => {
+		expect(passthroughModeDescriptionKey("all", true)).toBe("providers.passthrough.modeAllDescription");
+	});
+
+	it("keeps the custom and off descriptions per provider kind", () => {
+		expect(passthroughModeDescriptionKey("custom", false)).toBe("providers.passthrough.modeCustomDescription");
+		expect(passthroughModeDescriptionKey("off", false)).toBe("providers.passthrough.modeOffDescription");
+		expect(passthroughModeDescriptionKey("off", true)).toBe("providers.passthrough.modeOffDescriptionCustom");
+	});
+});
+
+describe("hasEveryRouteRule", () => {
+	it("finds a method-less rule for every route", () => {
+		expect(hasEveryRouteRule([{ methods: [], path: "/**" }])).toBe(true);
+		expect(
+			hasEveryRouteRule([
+				{ methods: ["POST"], path: "/v1/chat/completions" },
+				{ methods: [], path: " /** " },
+			]),
+		).toBe(true);
+	});
+
+	it("ignores rules limited by method or path", () => {
+		expect(hasEveryRouteRule([{ methods: ["GET"], path: "/**" }])).toBe(false);
+		expect(hasEveryRouteRule([{ methods: [], path: "/v1/**" }])).toBe(false);
+		expect(hasEveryRouteRule([])).toBe(false);
 	});
 });

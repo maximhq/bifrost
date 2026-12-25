@@ -2,7 +2,7 @@
 // Generate the semantic cache wiring Postman collection.
 //
 // The collection drives the semantic_cache plugin end to end against a clean server whose
-// vector store is Redis or Weaviate; run-newman-semantic-cache-wiring-tests.sh boots one server
+// vector store is Redis, Weaviate or pgvector; run-newman-semantic-cache-wiring-tests.sh boots one server
 // per store and runs this same collection against each. Folders, in order:
 //
 //   P  preconditions and the providers every later folder uses
@@ -34,6 +34,7 @@ import { url, events, item, buildCollection, writeCollection, resolveOutPath } f
 import { scwLibSource, scwNamespaceSuffix } from "./lib/semantic-cache-wiring.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const toLf = (source) => source.replaceAll("\r\n", "\n");
 const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-semantic-cache-wiring.postman_collection.json");
 
 // --------------------------------------------------------------------------- //
@@ -42,6 +43,8 @@ const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-semantic-cache-wiri
 
 const MODEL = "openai/gpt-4o-mini";
 const MODEL_ALT = "openai/gpt-4o";
+// Turns web_search_options into its Google Search tool.
+const SEARCH_MODEL = "gemini/gemini-2.5-flash";
 // OpenAI has retired every model on /v1/completions, so text completions go to gpt-4o-mini
 // through OpenRouter, which still serves that endpoint.
 const TEXT_MODEL = "openrouter/openai/gpt-4o-mini";
@@ -144,10 +147,12 @@ const chatSystem = (system, prompt, extra = {}) => ({
 });
 const chatMessages = (messages, extra = {}) => ({ model: MODEL, messages, max_tokens: 8, temperature: 0, ...extra });
 const chatStream = (prompt, extra = {}) => chat(prompt, { max_tokens: 12, stream: true, ...extra });
+// A chat body for the OpenAI SDK route, which takes the model without its provider prefix.
+const sdkChat = (prompt, extra = {}) => chat(prompt, { model: "gpt-4o-mini", ...(extra.stream ? { max_tokens: 12 } : {}), ...extra });
 const responses = (input, extra = {}) => ({ model: MODEL, input, max_output_tokens: 16, temperature: 0, ...extra });
 const text = (prompt, extra = {}) => ({ model: TEXT_MODEL, prompt, max_tokens: 8, temperature: 0, ...extra });
 const embedding = (input, extra = {}) => ({ model: `openai/${EMBED_MODEL}`, input, ...extra });
-const image = (prompt) => ({ model: "openai/gpt-image-1.5", prompt, size: "1024x1024", quality: "low", n: 1 });
+const image = (prompt) => ({ model: "openai/gpt-image-2", prompt, size: "1024x1024", quality: "low", n: 1 });
 
 // Two tiny solid-color PNGs as data URLs, so the image-attachment rows never depend on a remote
 // fetch by the provider.
@@ -205,6 +210,12 @@ const WEATHER = fn("get_weather", "Get the current weather for a city.", { city:
 const TIME = fn("get_time", "Get the current local time for a city.", { city: { type: "string" } });
 const FORECAST = fn("get_forecast", "Get the current weather for a city.", { city: { type: "string" } });
 const FORCE_WEATHER = { type: "function", function: { name: "get_weather" } };
+// A chat tool in the shape the Responses API declares it.
+const responsesTool = (tool) => ({ type: "function", ...tool.function });
+// A Responses text.format that asks for {"<field>": "..."}; name, strict and the schema are part of the cache key.
+const wordFormat = (name, strict = true, field = "word") => ({
+  format: { type: "json_schema", name, strict, schema: { type: "object", properties: { [field]: { type: "string" } }, required: [field], additionalProperties: false } },
+});
 
 // --------------------------------------------------------------------------- //
 // Item builders
@@ -457,6 +468,7 @@ function folderD() {
     ["service_tier", { service_tier: "default" }],
     ["store", { store: false }],
     ["prompt_cache_key", { prompt_cache_key: "scw-pck-1" }],
+    ["n", { n: 2 }],
   ];
   // logprobs stays on in every D17 request so top_logprobs can be added on its own.
   const d17 = (extra = {}) => chat("D17: reply with one word: ready.", { logprobs: true, ...extra });
@@ -477,6 +489,7 @@ function folderD() {
   const three = four.slice(1);
   const tools = (list, choice = "none") => chat("D19: what is the weather in Paris?", { tools: list, tool_choice: choice });
   const forced = (extra = {}) => chat("What is the weather in Paris right now?", { tools: [WEATHER], tool_choice: FORCE_WEATHER, max_tokens: 20, ...extra });
+  const d26 = (extra = {}) => chat("D26: reply with one word: ready.", { tools: [WEATHER], tool_choice: "none", ...extra });
 
   return folder("D: direct cache on chat completions", [
     putPlugin("D baseline", DIRECT()),
@@ -581,6 +594,25 @@ function folderD() {
     infer("D23 unknown model: A is an error", "chat", chat("D23: reply.", { model: "openai/gpt-scw-does-not-exist" }), [H.key("d23")], { status: "4xx", outcome: "none" }),
     infer("D23 unknown model: B is still an error", "chat", chat("D23: reply.", { model: "openai/gpt-scw-does-not-exist" }), [H.key("d23")], { status: "4xx", outcome: "none" }, { wait: 2 }),
     infer("D24 input_tokens is not cached", "inputTokens", { model: MODEL, input: "D24: hello there" }, [H.key("d24")], { outcome: "none" }),
+    // D26: a field Bifrost does not know lands in extra params, which sit under their own key in
+    // the cache identity. It still keeps entries apart. The requests offer a tool, so the plugin
+    // derives a tools_hash, and an extra param named tools_hash next to it must not be overwritten
+    // by the derived value and fold into the entry without it.
+    write("D26 write with a tool and no extra params", "chat", d26(), [H.key("d26")], { save: "d26" }),
+    hit("D26 the same request hits", "chat", d26(), [H.key("d26")], { same: "d26" }),
+    write("D26 an extra param writes its own entry", "chat", d26({ scw_extra: "a" }), [H.key("d26")], { save: "d26a", distinct: ["d26"] }),
+    hit("D26 the same extra param hits its entry", "chat", d26({ scw_extra: "a" }), [H.key("d26")], { same: "d26a" }),
+    miss("D26 another extra param value misses", "chat", d26({ scw_extra: "b" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
+    miss("D26 an extra param named tools_hash next to the same tool misses", "chat", d26({ tools_hash: "0" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
+    // D27: n on the OpenAI SDK route, streamed and not. That route decodes n into the typed field
+    // only (its extra params come from extra_params alone), so these rows miss only because the
+    // typed n is part of the key. On /v1, n also lands in extra params (D17).
+    write("D27 OpenAI SDK route write", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { save: "d27" }),
+    hit("D27 the same request hits", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { same: "d27" }),
+    miss("D27 n changed misses", "openai", sdkChat("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
+    write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true, save: "d27s" } }),
+    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", headersMatch: "stream", stream: { done: true, finalOnly: true, compare: "d27s" } }),
+    miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { done: true, finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -653,6 +685,26 @@ function folderX() {
     hit("X12 Anthropic SDK route hits", "anthropic", anthropicBody, [H.key("x12"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, same: "x12", saveReq: "x12b" }),
     logRow("X12 the write's log row is a miss", "x12a", { outcome: "miss", same: "x12" }),
     logRow("X12 the read's log row is a direct hit", "x12b", { outcome: "direct", same: "x12" }),
+    // X13: Responses text.format is part of the cache key: its type, its schema name and strict,
+    // streamed and not. Before, only the format type was keyed, so two json_schema formats shared an entry.
+    write("X13 responses write without text.format", "responses", responses("X13: reply with one word: ready."), [H.key("x13")], { save: "x13" }),
+    hit("X13 the same request hits", "responses", responses("X13: reply with one word: ready."), [H.key("x13")], { same: "x13" }),
+    miss("X13 text.format text misses", "responses", responses("X13: reply with one word: ready.", { text: { format: { type: "text" } } }), [H.key("x13")], { distinct: ["x13"] }),
+    write("X13 a json_schema format writes its own entry", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word") }), [H.key("x13")], { save: "x13s", distinct: ["x13"] }),
+    hit("X13 the same json_schema format hits", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word") }), [H.key("x13")], { same: "x13s" }),
+    miss("X13 another schema name misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_other") }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
+    miss("X13 strict false misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word", false) }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
+    miss("X13 another schema body misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word", true, "answer") }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
+    write("X13 responses stream write with a json_schema format", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word") }), [H.key("x13t")], {
+      save: "x13t",
+      stream: { finalOnly: true, save: "x13t" },
+    }),
+    hit("X13 the same stream replays", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word") }), [H.key("x13t")], {
+      same: "x13t",
+      stream: { finalOnly: true, compare: "x13t" },
+    }),
+    miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
+    miss("X13 the stream with strict false misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word", false) }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -742,6 +794,22 @@ function folderH() {
     write("H12 the header key writes", "chat", body("H12"), [H.key("h12")], { save: "h12" }),
     hit("H12 the header key hits", "chat", body("H12"), [H.key("h12")], { same: "h12" }),
     miss("H12 the default bucket is untouched", "chat", body("H12"), [], { distinct: ["h12"] }),
+    write("H13 write without prewarm", "chat", body("H13"), [H.key("h13")], { save: "h13" }),
+    hit("H13 normal read hits", "chat", body("H13"), [H.key("h13")], { same: "h13" }),
+    infer("H13 prewarm request bypasses the cache (outcome none)", "chat", chat("H13: prewarm bypass", { prompt_cache_options: { prewarm: true } }), [H.key("h13")], { outcome: "none" }),
+    infer("H13 prewarm on a stream bypasses the cache (outcome none)", "chat", chatStream("H13: prewarm bypass", { prompt_cache_options: { prewarm: true } }), [H.key("h13")], { outcome: "none" }),
+    write("H13 responses write without prewarm", "responses", responses("H13: responses write"), [H.key("h13r")], { save: "h13r" }),
+    hit("H13 responses normal read hits", "responses", responses("H13: responses write"), [H.key("h13r")], { same: "h13r" }),
+    infer("H13 prewarm on responses bypasses the cache (outcome none)", "responses", responses("H13: responses write", { prompt_cache_options: { prewarm: true } }), [H.key("h13r")], { outcome: "none" }),
+    write("H14 write without comparison_response_id", "chat", body("H14"), [H.key("h14")], { save: "h14" }),
+    hit("H14 same request hits", "chat", body("H14"), [H.key("h14")], { same: "h14" }),
+    write("H14 comparison_response_id changes the hash: different entry", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14")], { save: "h14r", distinct: ["h14"] }),
+    hit("H14 comparison_response_id entry hits with the same id", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14")], { same: "h14r" }),
+    miss("H14 different comparison_response_id misses", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14")], { distinct: ["h14", "h14r"] }),
+    write("H14 responses write without comparison_response_id", "responses", responses("H14: responses comparison"), [H.key("h14resp")], { save: "h14resp" }),
+    write("H14 responses comparison_response_id changes the hash: different entry", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { save: "h14respr", distinct: ["h14resp"] }),
+    hit("H14 responses comparison_response_id entry hits with the same id", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { same: "h14respr" }),
+    miss("H14 responses different comparison_response_id misses", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14resp")], { distinct: ["h14resp", "h14respr"] }),
     putPlugin("H cleanup: direct baseline", DIRECT())
   );
   return folder("H: per-request headers", items);
@@ -998,16 +1066,127 @@ function folderS() {
     write("S21 text completion write", "text", text(p3.canonical), [H.key("s21c")], { save: "s21c", ...embedded }),
     hit("S21 text completion hits", "text", text(p3.canonical), [H.key("s21c")], { same: "s21c" }),
     hit("S21 text completion paraphrase is a semantic hit", "text", text(p3.paraphrase), [H.key("s21c")], semanticHit("s21c")),
-    write("S22 write with two tools", "chat", tools(p4.canonical, [WEATHER, TIME]), [H.key("s22")], { save: "s22", ...embedded }),
+    write("S22 write with two tools", "chat", tools(p4.canonical, [WEATHER, TIME]), [H.key("s22")], { save: "s22", embedding: false }),
     hit("S22 hits", "chat", tools(p4.canonical, [WEATHER, TIME]), [H.key("s22")], { same: "s22" }),
-    hit("S22 paraphrase with tools reordered is a semantic hit", "chat", tools(p4.paraphrase, [TIME, WEATHER]), [H.key("s22")], semanticHit("s22")),
-    miss("S22 paraphrase with a renamed tool misses", "chat", tools(p4.paraphrase, [FORECAST, TIME]), [H.key("s22")], { distinct: ["s22"] }),
+    hit("S22 tools reordered hit", "chat", tools(p4.canonical, [TIME, WEATHER]), [H.key("s22")], { same: "s22" }),
+    miss("S22 paraphrase with the same tools misses", "chat", tools(p4.paraphrase, [WEATHER, TIME]), [H.key("s22")], { distinct: ["s22"], embedding: false }),
+    miss("S22 a renamed tool misses", "chat", tools(p4.canonical, [FORECAST, TIME]), [H.key("s22")], { distinct: ["s22"], embedding: false }),
+    // S31: a request that offers tools, switches on web search, or carries a tool call and its
+    // result, is matched exactly only. It runs no embedding, a paraphrase of it misses, and a semantic-only lookup for it is
+    // not cached at all. Both shapes get the same rows, on chat and Responses, streamed and not.
+    ...["chat", "responses"].flatMap((r) =>
+      [false, true].flatMap((stream) => {
+        const streamed = (chatExtra) => (stream ? (r === "chat" ? { ...chatExtra, stream: true } : { stream: true }) : {});
+        const shapes = [
+          {
+            slug: "",
+            noun: "tool turn",
+            pair: p1,
+            other: p2.canonical,
+            body: (prompt) =>
+              r === "chat"
+                ? chat(prompt, { tools: [WEATHER, TIME], tool_choice: "none", ...streamed({ max_tokens: 12 }) })
+                : responses(prompt, { tools: [WEATHER, TIME].map(responsesTool), tool_choice: "none", ...streamed() }),
+          },
+          {
+            slug: "result",
+            noun: "tool result turn",
+            pair: p4,
+            other: p5.canonical,
+            body: (prompt, weather = "Sunny, 21 degrees.") =>
+              r === "chat"
+                ? chatMessages(
+                    [
+                      { role: "user", content: prompt },
+                      { role: "assistant", content: null, tool_calls: [{ id: "call_s31", type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } }] },
+                      { role: "tool", tool_call_id: "call_s31", content: weather },
+                    ],
+                    streamed({ max_tokens: 12 }),
+                  )
+                : responses(
+                    [
+                      { role: "user", content: prompt },
+                      { type: "function_call", call_id: "call_s31", name: "get_weather", arguments: '{"city":"Paris"}' },
+                      { type: "function_call_output", call_id: "call_s31", output: weather },
+                    ],
+                    streamed(),
+                  ),
+          },
+          // Web search is switched on by a request parameter, with no tools declared. Gemini runs it
+          // as its Google Search tool. Chat only: Responses declares web search in its tools.
+          ...(r === "chat"
+            ? [
+                {
+                  slug: "search",
+                  noun: "web search turn",
+                  pair: p3,
+                  other: p5.canonical,
+                  body: (prompt) => chat(prompt, { model: SEARCH_MODEL, web_search_options: {}, max_tokens: 256, ...(stream ? { stream: true } : {}) }),
+                },
+              ]
+            : []),
+        ];
+        return shapes.flatMap(({ slug, noun, pair, other, body }) => {
+          const k = `s31${r}${slug}${stream ? "s" : ""}`;
+          const label = `S31 ${r}${stream ? " stream" : ""}`;
+          const logged = r === "chat" && !stream && slug === "";
+          // A chat stream ends with [DONE] and sends its cache headers before the final chunk.
+          const streamSpec = (extra) => (stream ? { stream: { finalOnly: true, ...(r === "chat" ? { done: true } : {}), ...extra }, ...(r === "chat" ? { headersMatch: "stream" } : {}) } : {});
+          return [
+            write(`${label} ${noun} write runs no embedding`, r, body(pair.canonical), [H.key(k)], {
+              save: k,
+              embedding: false,
+              ...(logged ? { saveReq: "s31", headersMatch: "all" } : {}),
+              ...streamSpec({ save: k }),
+            }),
+            hit(`${label} the same ${noun} is a direct hit`, r, body(pair.canonical), [H.key(k)], {
+              same: k,
+              ...(logged ? { headersMatch: "all" } : {}),
+              ...streamSpec({ compare: k }),
+            }),
+            miss(`${label} a paraphrased ${noun} misses`, r, body(pair.paraphrase), [H.key(k)], { distinct: [k], embedding: false }),
+            ...(slug === "result"
+              ? [miss(`${label} another tool result misses`, r, body(pair.canonical, "Sunny, 22 degrees."), [H.key(k)], { distinct: [k], embedding: false })]
+              : []),
+            infer(`${label} semantic-only ${noun} is not cached`, r, body(other), [H.key(`${k}so`), H.type("semantic")], { outcome: "none" }),
+            // A direct miss is all the wire shows. That the lookup wrote nothing under any id is
+            // asserted against the store in TestAgentTurnSemanticOnlySkipsCache.
+            miss(`${label} the ${noun} is a direct miss after the semantic-only lookup`, r, body(other), [H.key(`${k}so`)], { embedding: false }, { wait: 2 }),
+          ];
+        });
+      }),
+    ),
     write("S23 write at temperature 0", "chat", chat(p5.canonical), [H.key("s23")], { save: "s23", ...embedded }),
     hit("S23 hits", "chat", chat(p5.canonical), [H.key("s23")], { same: "s23" }),
     miss("S23 paraphrase at temperature 0.5 misses", "chat", chat(p5.paraphrase, { temperature: 0.5 }), [H.key("s23")], { distinct: ["s23"] }),
     // Similarity is cosine on every store. This pair scores about 0.62, under the plugin's default
     // threshold of 0.8 on any store that compares cosine; Weaviate's certainty, (1 + cosine) / 2,
     // puts the same pair at about 0.81, which would serve France's answer to Germany's question.
+    // S30: a follow-up turn is matched on its exact earlier messages and only its newest message by
+    // meaning. The follow-up repeats the first question in other words, so embedding the whole
+    // conversation scored it against turn 1 and replayed turn 1's answer.
+    ...["chat", "responses"].flatMap((r) => {
+      const k = `s30${r}`;
+      const turns = (reply, newest) => {
+        const messages = [
+          { role: "user", content: p3.canonical },
+          { role: "assistant", content: reply },
+          { role: "user", content: newest },
+        ];
+        return r === "chat" ? chatMessages(messages) : responses(messages);
+      };
+      const first = r === "chat" ? chat(p3.canonical) : responses(p3.canonical);
+      const REPLY = "Whisk three parts oil into one part vinegar.";
+      return [
+        write(`S30 ${r} turn 1 write`, r, first, [H.key(k)], { save: `${k}a`, ...embedded }),
+        hit(`S30 ${r} turn 1 hits`, r, first, [H.key(k)], { same: `${k}a` }),
+        miss(`S30 ${r} follow-up does not replay turn 1`, r, turns(REPLY, p3.paraphrase), [H.key(k)], { distinct: [`${k}a`] }),
+        write(`S30 ${r} follow-up write`, r, turns(REPLY, p3.paraphrase), [H.key(k)], { save: `${k}b`, distinct: [`${k}a`], ...embedded }),
+        hit(`S30 ${r} the same follow-up hits`, r, turns(REPLY, p3.paraphrase), [H.key(k)], { same: `${k}b` }),
+        hit(`S30 ${r} reworded follow-up after the same history is a semantic hit`, r, turns(REPLY, p3.canonical), [H.key(k)], semanticHit(`${k}b`)),
+        miss(`S30 ${r} the same follow-up after a different reply misses`, r, turns("Use lemon juice and olive oil.", p3.paraphrase), [H.key(k)], { distinct: [`${k}a`, `${k}b`] }),
+      ];
+    }),
     putPlugin("S29 plugin default threshold", SEMANTIC({ threshold: null })),
     write("S29 write", "chat", chat(p1.canonical), [H.key("s29")], { save: "s29", ...embedded }),
     hit("S29 hits", "chat", chat(p1.canonical), [H.key("s29")], { same: "s29" }),
@@ -1026,20 +1205,30 @@ function folderS() {
     putPlugin("S26 embedding provider with an invalid key", SEMANTIC({ provider: BADEMBED })),
     write("S26 the request still succeeds and writes", "chat", chat(p1.canonical), [H.key("s26")], { save: "s26", saveReq: "s26a", embedding: false }),
     hit("S26 the exact repeat hits direct", "chat", chat(p1.canonical), [H.key("s26")], { same: "s26", saveReq: "s26b" }),
-    logRow("S26 the write's log row has the plugin warning", "s26a", {
+    logRow("S26 the write's log row has the bounded plugin warning", "s26a", {
       outcome: "miss",
       same: "s26",
-      pluginLogs: { plugin: "semantic_cache", level: "warn", includes: "failed to generate embedding" },
+      pluginLogs: {
+        plugin: "semantic_cache",
+        level: "warn",
+        includes: "failed to generate embedding: authentication failed (status=401",
+        excludes: ['"is_bifrost_error"', "Incorrect API key"],
+      },
     }),
     logRow("S26 the hit's log row has no warning", "s26b", { outcome: "direct", same: "s26", pluginLogs: { plugin: "semantic_cache", level: "warn", absent: true } }),
     putPlugin("S27 semantic baseline", SEMANTIC()),
     api("S27 delete the embedding provider", "DELETE", ["api", "providers", EMBED], null, { status: [200, 204] }),
     write("S27 the request still succeeds and writes", "chat", chat(p2.canonical), [H.key("s27")], { save: "s27", saveReq: "s27a", embedding: false }),
     hit("S27 the exact repeat hits direct", "chat", chat(p2.canonical), [H.key("s27")], { same: "s27" }),
-    logRow("S27 the write's log row has the plugin warning", "s27a", {
+    logRow("S27 the write's log row has the bounded plugin warning", "s27a", {
       outcome: "miss",
       same: "s27",
-      pluginLogs: { plugin: "semantic_cache", level: "warn", includes: "failed to generate embedding" },
+      pluginLogs: {
+        plugin: "semantic_cache",
+        level: "warn",
+        includes: "failed to generate embedding: provider or key not configured",
+        excludes: ['"is_bifrost_error"'],
+      },
     }),
     api("S27 recreate the embedding provider", "POST", ["api", "providers"], { provider: EMBED, custom_provider_config: { base_provider_type: "openai", is_key_less: false } }, { status: [200, 201] }),
     api("S27 recreate the embedding key", "POST", ["api", "providers", EMBED, "keys"], { name: `${EMBED}-key`, value: "env.OPENAI_API_KEY", models: ["*"], weight: 1 }, { status: [200, 201] }),
@@ -1049,6 +1238,7 @@ function folderS() {
     logRow("S27 the semantic hit's log row has no warning", "s27c", { outcome: "semantic", same: "s27b", pluginLogs: { plugin: "semantic_cache", level: "warn", absent: true } }),
     logRow("S28 the semantic miss's log row", "s1a", { outcome: "miss", same: "s1", ...embedded }),
     logRow("S28 the semantic hit's log row", "s2", semanticHit("s1")),
+    logRow("S31 the tool turn's log row", "s31", { outcome: "miss", same: "s31chat", embedding: false }),
     write("K7 Anthropic messages write in semantic mode", "anthropic", anthropic(p5.canonical), [H.key("k7"), H.anthropicVersion()], {
       source: "headers",
       noBodyCacheDebug: true,
@@ -1060,6 +1250,85 @@ function folderS() {
       source: "headers",
       noBodyCacheDebug: true,
       ...semanticHit("k7"),
+    }),
+    // S32: in semantic mode the exact repeat is a direct hit, a paraphrase with the same text.format is
+    // a semantic hit, and the exact prompt or the paraphrase with another format misses, since the
+    // format is part of the exact key.
+    write("S32 responses write with a json_schema format", "responses", responses(p1.canonical, { text: wordFormat("scw_word") }), [H.key("s32")], { save: "s32", ...embedded }),
+    hit("S32 the exact repeat is a direct hit", "responses", responses(p1.canonical, { text: wordFormat("scw_word") }), [H.key("s32")], { same: "s32" }),
+    hit("S32 the paraphrase with the same format is a semantic hit", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word") }), [H.key("s32")], semanticHit("s32")),
+    miss("S32 the exact prompt with another format misses", "responses", responses(p1.canonical, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the paraphrase with another format misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the exact prompt with another schema body misses", "responses", responses(p1.canonical, { text: wordFormat("scw_word", true, "answer") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the paraphrase with another schema body misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", true, "answer") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the exact prompt with strict false misses", "responses", responses(p1.canonical, { text: wordFormat("scw_word", false) }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the paraphrase with strict false misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", false) }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    // S33: the same on a Responses stream.
+    write("S33 responses stream write with a json_schema format", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
+      save: "s33",
+      ...embedded,
+      stream: { finalOnly: true, save: "s33" },
+    }),
+    hit("S33 the exact repeat stream is a direct hit", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
+      same: "s33",
+      headersMatch: "stream",
+      stream: { finalOnly: true, compare: "s33" },
+    }),
+    hit("S33 the paraphrase stream with the same format is a semantic hit", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
+      ...semanticHit("s33", { headersMatch: "stream" }),
+      stream: { finalOnly: true, compare: "s33" },
+    }),
+    miss("S33 the exact prompt stream with another schema body misses", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
+    miss("S33 the paraphrase stream with another schema body misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
+    miss("S33 the exact prompt stream with strict false misses", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word", false) }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
+    miss("S33 the paraphrase stream with strict false misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", false) }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
+    // S34: n in semantic mode, on the OpenAI SDK route where n is only the typed field (D27),
+    // streamed and not. The exact repeat is a direct hit, the paraphrase with the same n is a semantic
+    // hit, and the exact prompt or the paraphrase with n changed misses.
+    write("S34 OpenAI SDK route write", "openai", sdkChat(p5.canonical, { n: 1 }), [H.key("s34")], { save: "s34", ...embedded }),
+    hit("S34 the exact repeat is a direct hit", "openai", sdkChat(p5.canonical, { n: 1 }), [H.key("s34")], { same: "s34" }),
+    hit("S34 the paraphrase with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { n: 1 }), [H.key("s34")], semanticHit("s34")),
+    miss("S34 the exact prompt with n changed misses", "openai", sdkChat(p5.canonical, { n: 2 }), [H.key("s34")], { distinct: ["s34"], ...embedded }),
+    miss("S34 the paraphrase with n changed misses", "openai", sdkChat(p5.paraphrase, { n: 2 }), [H.key("s34")], { distinct: ["s34"], ...embedded }),
+    write("S34 OpenAI SDK route stream write", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
+      save: "s34s",
+      ...embedded,
+      stream: { done: true, finalOnly: true, save: "s34s" },
+    }),
+    hit("S34 the exact repeat stream is a direct hit", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
+      same: "s34s",
+      headersMatch: "stream",
+      stream: { done: true, finalOnly: true, compare: "s34s" },
+    }),
+    hit("S34 the paraphrase stream with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { stream: true, n: 1 }), [H.key("s34s")], {
+      ...semanticHit("s34s", { headersMatch: "stream" }),
+      stream: { done: true, finalOnly: true, compare: "s34s" },
+    }),
+    miss("S34 the exact prompt stream with n changed misses", "openai", sdkChat(p5.canonical, { stream: true, n: 2 }), [H.key("s34s")], {
+      distinct: ["s34s"],
+      ...embedded,
+      stream: { done: true, finalOnly: true },
+    }),
+    miss("S34 the paraphrase stream with n changed misses", "openai", sdkChat(p5.paraphrase, { stream: true, n: 2 }), [H.key("s34s")], {
+      distinct: ["s34s"],
+      ...embedded,
+      stream: { done: true, finalOnly: true },
     }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
@@ -1132,7 +1401,7 @@ const collection = buildCollection({
   id: "bifrost-semantic-cache-wiring",
   name: "Bifrost Semantic Cache Wiring",
   description:
-    "End-to-end semantic_cache plugin coverage against one vector store (Redis or Weaviate): plugin " +
+    "End-to-end semantic_cache plugin coverage against one vector store (Redis, Weaviate or pgvector): plugin " +
     "management, direct and semantic caching across every cacheable request type, streams, per-request " +
     "headers, clear endpoints, x-bifrost-cache-* response headers, identity scoping and the logs. " +
     "Machine-generated by runners/build-semantic-cache-wiring.mjs - do not hand-edit.",
@@ -1140,7 +1409,7 @@ const collection = buildCollection({
   extraVariables: [
     { key: "ns", value: "", type: "string" },
     { key: "setup_token", value: "", type: "string" },
-    { key: "scw_lib", value: scwLibSource(), type: "string" },
+    { key: "scw_lib", value: toLf(scwLibSource()), type: "string" },
   ],
 });
 
@@ -1148,7 +1417,7 @@ const collection = buildCollection({
 // /api call, which the OSS setup lock refuses without it while dashboard auth is off.
 collection.event[0].script.exec.push(
   "if (!pm.collectionVariables.get('ns')) {",
-  `  pm.collectionVariables.set('ns', (${scwNamespaceSuffix.toString()})(pm.collectionVariables.get('run_id')));`,
+  `  pm.collectionVariables.set('ns', (${toLf(scwNamespaceSuffix.toString())})(pm.collectionVariables.get('run_id')));`,
   "}",
   "var setupToken = pm.variables.get('setup_token');",
   "if (setupToken && pm.request.url.getPath().indexOf('/api/') === 0) {",

@@ -21,8 +21,9 @@
 //   proxy       a relay's proxy_config (http, socks5, none, credentials, an https upstream through
 //               a CONNECT tunnel) and the inherited global proxy, against local proxies that
 //               record every target; proxy/run-proxy-matrix.sh covers squid/stunnel/microsocks
-//   hybrid      object storage offload, previews, hydration, hidden retention, exclusions and
-//               deletes (LLM vs relay); runs only when the gateway has object storage
+//   hybrid      object storage offload, previews, hydration, hidden retention (of bodies and of a
+//               failed request's error), exclusions and deletes (LLM vs relay); runs only when the
+//               gateway has object storage
 //
 // Every upstream is local: a programmable relay upstream, an echo server that answers both the LLM
 // provider and an echo relay, and an HTTPS twin for the TLS cases. No credentials, no paid calls.
@@ -49,7 +50,7 @@ import http from "node:http";
 import https from "node:https";
 import { gunzipSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
 	billingCases,
 	closeTo,
@@ -524,10 +525,10 @@ async function suiteAuth(ctx) {
 		{
 			id: "extra-headers",
 			auth: { type: "none" },
-			// As on a provider passthrough call: the operator's header is sent when the caller sends
-			// none (x-tenant), and the caller's own header replaces it (x-custom).
+			// The operator's header is sent whether the caller sends none (x-tenant) or its own (x-custom):
+			// a caller can never replace it.
 			extraHeaders: { "X-Custom": "operator", "X-Tenant": "acme" },
-			check: (h) => (h["x-custom"] === "caller" && h["x-tenant"] === "acme" ? null : `x-custom=${h["x-custom"]} x-tenant=${h["x-tenant"]}`),
+			check: (h) => (h["x-custom"] === "operator" && h["x-tenant"] === "acme" ? null : `x-custom=${h["x-custom"]} x-tenant=${h["x-tenant"]}`),
 		},
 	];
 	for (const v of variants) {
@@ -780,6 +781,68 @@ async function suiteGovernance(ctx) {
 	}, 1000).catch(() => {});
 	expectClose(usageFailures, "budget current_usage", spent, 0.003);
 	record("governance", "budget-usage-equals-row-costs", usageFailures);
+
+	await jobGenerationsCase(ctx);
+}
+
+// jobGenerationsCase reuses one upstream job id 65 times, past the 64 generations a start once
+// tracked: the 65th job still settles from a caller's status check, and its status check is
+// authorised by the route that started it, not by an older job's route.
+async function jobGenerationsCase(ctx) {
+	const jobID = `j-${runTag}`;
+	const id = scenario(`${runTag}jobgen`, (view, res) => {
+		if (view.method === "POST" && view.path === "/start") return sendJSON(res, 200, { id: jobID });
+		if (view.method === "GET" && view.path === `/check/${jobID}`) return sendJSON(res, 200, { status: "done", pages: 1 });
+		sendJSON(res, 404, { error: "no such route" });
+	});
+	// Both start routes share one status check, so their jobs share one run of generations. A long
+	// poll interval keeps the sweeper away: only the caller's status check settles a job here.
+	const job = { id_path: "id", status_path: "status", succeeded: ["done"], poll: { method: "GET", path: "/check/{{job.id}}" }, interval_seconds: 3600, timeout_seconds: 7200, reused_id_is_new_job: true, usage: { units_path: "pages", cost_per_unit: 0.01 } };
+	const routeA = randomUUID();
+	const routeB = randomUUID();
+	const name = `${runTag}-jobgen`;
+	await createRelay({
+		name,
+		base_url: `${ctx.upstreamURL}/${id}`,
+		auth: { type: "none" },
+		usage: { cost_per_request: 0.001 },
+		routes: [
+			{ id: routeA, method: "POST", path: "/start", headers: { "x-kind": "a" }, job },
+			{ id: routeB, method: "POST", path: "/start", headers: { "x-kind": "b" }, job },
+		],
+	});
+	const keyA = await createKey({ name: "jobgen-a", relay_configs: [{ relay_name: name, routes: [routeA] }] });
+	const keyB = await createKey({ name: "jobgen-b", relay_configs: [{ relay_name: name, routes: [routeB] }] });
+	const settled = async () => (await api.mustRequest("GET", `/api/relay-logs?kinds=job&job_id=${encodeURIComponent(jobID)}&limit=200`)).json?.logs ?? [];
+	const check = (vk, requestID) => relayRequest(name, "GET", `/check/${jobID}`, { headers: { "x-bf-vk": vk.value, "x-request-id": requestID } });
+
+	const failures = [];
+	const generations = 65;
+	for (let gen = 1; gen <= generations && failures.length === 0; gen++) {
+		const [kind, vk] = gen === generations ? ["b", keyB] : ["a", keyA];
+		const startID = rid("jobgen", "start", String(gen));
+		const start = await relayRequest(name, "POST", "/start", { body: "{}", headers: { "x-bf-vk": vk.value, "x-kind": kind, "x-request-id": startID } });
+		if (start.status !== 200) {
+			failures.push(`generation ${gen}: start got ${start.status}: ${start.text.slice(0, 200)}`);
+			break;
+		}
+		// A job checked before its start row lands waits for the sweeper, so let the row land first.
+		await relayRow(startID, 30000);
+		const res = await check(vk, rid("jobgen", "check", String(gen)));
+		if (res.status !== 200) {
+			failures.push(`generation ${gen}: status check got ${res.status}: ${res.text.slice(0, 200)}`);
+			break;
+		}
+		await poll(`job generation ${gen} to settle`, 30000, async () => (await settled()).length >= gen, 250).catch(() => failures.push(`generation ${gen} did not settle from the status check`));
+	}
+	if (failures.length === 0) {
+		expectEqual(failures, "settled jobs", (await settled()).length, generations);
+		const newest = await check(keyB, rid("jobgen", "check", "b"));
+		expectEqual(failures, "status check with the newest job's route", newest.status, 200);
+		const older = await check(keyA, rid("jobgen", "check", "a"));
+		expectEqual(failures, "status check with only an older job's route", older.status, 403);
+	}
+	record("governance", "job-id-reused-past-64-generations", failures);
 }
 
 // --- Suite: logging settings (LLM vs relay) ------------------------------------------------------
@@ -868,17 +931,46 @@ async function suiteSettings(ctx) {
 			await echoRelayCall(echo, rid("set", "doomed", "relay"), doomed.value);
 			await llmRow(rid("set", "doomed", "llm"));
 			await relayRow(rid("set", "doomed", "relay"));
+			// LLM filter data on Postgres comes from a materialized view the gateway refreshes on its
+			// own schedule, skipping ticks while the views are inside their refresh gap to save CPU, so
+			// the check refreshes it once the rows are written instead of waiting on a tick.
+			if (/^postgres(ql)?:\/\//.test(process.env.BIFROST_LOGS_DB_URL || "")) {
+				const db = ctx.logsDb ?? (await openLogsDb());
+				try {
+					await db.refreshViews(["mv_filter_virtual_keys"]);
+				} finally {
+					if (db !== ctx.logsDb) await db.close();
+				}
+			}
 			const find = (fd) => (fd?.virtual_keys ?? []).find((k) => k.id === doomed.id) ?? null;
 			const filterData = async () => ({
 				llm: find((await api.mustRequest("GET", "/api/logs/filterdata?dimensions=virtual_keys")).json),
 				relay: find((await api.mustRequest("GET", "/api/relay-logs/filterdata?dimensions=virtual_keys")).json),
 			});
-			// LLM filter data on Postgres is a materialized view refreshed about once a minute and
-			// cached for 30s, so the key is listed only once both have caught up.
-			await poll("both filter lists to show the key", 150000, async () => {
-				const fd = await filterData();
-				return fd.llm && fd.relay;
-			}, 2000).catch(() => {});
+			// The LLM filter response is cached for 30s, so the key is listed once that expires.
+			// A key that never reaches a list is reported as that, with how long the wait ran, rather
+			// than surfacing later as "dropped the deleted key" once the key has been deleted.
+			// A failed filter request is reported as that error, not as a list that never showed the key.
+			const appearStarted = Date.now();
+			let listed = { llm: false, relay: false };
+			let lastError = null;
+			const appeared = await poll("both filter lists to show the key", 150000, async () => {
+				try {
+					const fd = await filterData();
+					listed = { llm: !!fd.llm, relay: !!fd.relay };
+					lastError = null;
+					return fd.llm && fd.relay;
+				} catch (err) {
+					lastError = err;
+					throw err;
+				}
+			}, 2000).then(() => true, () => false);
+			if (!appeared) {
+				const waited = Math.round((Date.now() - appearStarted) / 1000);
+				const missing = ["llm", "relay"].filter((k) => !listed[k]).join(" and ");
+				const failure = lastError ? `filter data request failed after ${waited}s: ${lastError.message}` : `${missing} filter data never listed the new key within ${waited}s`;
+				record("settings", "hide_deleted_virtual_keys_in_filters setup", [failure]);
+			}
 			await api.mustRequest("DELETE", `/api/governance/virtual-keys/${doomed.id}`);
 			created.keys = created.keys.filter((k) => k !== doomed.id);
 			for (const hide of [true, false]) {
@@ -1521,6 +1613,93 @@ async function suiteHybrid(ctx) {
 		else if (!relayObj.text.includes(`hidden-${runTag}`)) failures.push("the retained relay object lacks the content");
 		if (!llmObj) failures.push("no LLM object retained (parity twin)");
 		record("hybrid", "hidden content retained in object storage", failures);
+	} finally {
+		await api.putClientConfig(snapshot, {});
+	}
+
+	// Hidden retention of a failed request: the row keeps a trimmed error (message, type, status) so
+	// it still says why the call failed, without the parts that can carry content (the param, the
+	// wrapped Go error, raw bodies); the retained object keeps the full error. The relay fails to
+	// reach a closed port (a Bifrost connection error wrapping the dial error); the LLM twin gets a
+	// 500 from the echo upstream that names a param.
+	try {
+		await api.putClientConfig(snapshot, { disable_content_logging: true, retain_content_in_object_storage: true });
+		await sleep(500);
+		const closed = http.createServer();
+		const port = await listen(closed);
+		await closeServer(closed);
+		const deadRelay = `${runTag}-hy-dead`;
+		await createRelay({ name: deadRelay, base_url: `http://127.0.0.1:${port}`, auth: { type: "none" }, routes: [{ method: "POST", path: "/**" }] });
+		const marker = `hiddenerr-${runTag}`;
+		const lid = rid("hy", "hiddenerr", "llm");
+		const relayID = rid("hy", "hiddenerr", "relay");
+		const llmRes = await api.request("POST", "/v1/chat/completions", { model: `${echo.provider}/${ECHO_FAIL_MODEL}`, messages: [{ role: "user", content: `prompt-${marker}` }] }, { "x-request-id": lid, "x-bf-vk": vk.value });
+		const relayRes = await relayRequest(deadRelay, "POST", "/call", { body: JSON.stringify({ prompt: `prompt-${marker}` }), headers: { "x-request-id": relayID } });
+		const relay = await relayRowWhere(relayID, (r) => !!r.error_details?.error?.message);
+		const llm = await poll(`LLM row ${lid} with its error`, 60000, async () => {
+			const row = await llmRow(lid);
+			return row?.error_details?.error?.message ? row : null;
+		}).catch(() => llmRow(lid));
+		const parseError = (v) => {
+			if (!v) return null;
+			if (typeof v !== "string") return v;
+			try {
+				return JSON.parse(v);
+			} catch {
+				return null;
+			}
+		};
+		// The trimmed error a hidden row keeps: a message and status, none of the content-bearing parts.
+		const checkTrimmed = (failures, label, err, wantStatus) => {
+			if (!err?.error?.message) failures.push(`${label} keeps no error message: ${JSON.stringify(err)}`);
+			expectEqual(failures, `${label} status_code`, err?.status_code, wantStatus);
+			if (err?.error?.param !== undefined) failures.push(`${label} keeps error.param ${JSON.stringify(err.error.param)}`);
+			if (err?.error?.error !== undefined) failures.push(`${label} keeps the wrapped error ${JSON.stringify(err.error.error)}`);
+			for (const f of ["raw_request", "raw_response"]) if (err?.extra_fields?.[f] != null) failures.push(`${label} keeps extra_fields.${f}`);
+			if (JSON.stringify(err ?? "").includes(marker)) failures.push(`${label} carries the prompt`);
+		};
+		// The full error the retained object keeps, read once the object has it.
+		const retainedError = (kind, id) =>
+			poll(`${kind} object error for ${id}`, 30000, async () => {
+				const obj = await objectFor(kind, id).catch(() => null);
+				if (!obj) return null;
+				let payload;
+				try {
+					payload = JSON.parse(obj.text);
+				} catch {
+					return null;
+				}
+				return parseError(payload.error_details);
+			}).catch(() => null);
+
+		const failures = [];
+		if (relayRes.status < 500) failures.push(`relay caller got ${relayRes.status}, want a 5xx: ${String(relayRes.text ?? "").slice(0, 600)}`);
+		expectEqual(failures, "relay status", relay.status, "error");
+		expectEqual(failures, "relay content_hidden", relay.content_hidden, true);
+		checkTrimmed(failures, "relay API error_details", relay.error_details, 502);
+		if (JSON.stringify(relay).includes(marker)) failures.push("API served hidden relay content");
+		const raw = await ctx.logsDb.read("relay_logs", "id", relay.id);
+		if (JSON.stringify(raw).includes(marker)) failures.push("the relay database row holds hidden content");
+		checkTrimmed(failures, "relay database error_details", parseError(raw?.error_details), 502);
+		const relayFull = await retainedError("relay", relay.id);
+		if (!relayFull?.error?.message) failures.push(`the retained relay object has no error: ${JSON.stringify(relayFull)}`);
+		else if (!relayFull.error.error) failures.push(`the retained relay error lacks the wrapped dial error: ${JSON.stringify(relayFull.error)}`);
+		record("hybrid", "hidden failed request keeps a trimmed error, object the full one", failures);
+
+		const lf = [];
+		if (llmRes.status < 500) lf.push(`LLM caller got ${llmRes.status}, want a 5xx: ${String(llmRes.text ?? "").slice(0, 600)}`);
+		expectEqual(lf, "LLM status", llm.status, "error");
+		expectEqual(lf, "LLM content_hidden", llm.content_hidden, true);
+		checkTrimmed(lf, "LLM API error_details", llm.error_details, 500);
+		if (llm.error_details?.error?.message && !llm.error_details.error.message.includes("echo upstream failure")) lf.push(`LLM error message ${JSON.stringify(llm.error_details.error.message)} is not the upstream's`);
+		if (JSON.stringify(llm).includes(marker)) lf.push("API served hidden LLM content");
+		const rawLLM = await ctx.logsDb.read("logs", "id", lid);
+		if (JSON.stringify(rawLLM).includes(marker)) lf.push("the LLM database row holds hidden content");
+		checkTrimmed(lf, "LLM database error_details", parseError(rawLLM?.error_details), 500);
+		const llmFull = await retainedError("llm", lid);
+		if (!llmFull?.error?.message) lf.push(`the retained LLM object has no error: ${JSON.stringify(llmFull)}`);
+		else expectEqual(lf, "retained LLM error.param", llmFull.error.param, "messages");
+		record("hybrid", "hidden failed LLM request keeps a trimmed error (parity twin)", lf);
 	} finally {
 		await api.putClientConfig(snapshot, {});
 	}

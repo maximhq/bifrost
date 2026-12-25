@@ -43,6 +43,8 @@ export interface AgentLogSummary {
 	response_message_id?: string;
 	artifact_id?: string;
 	push_config_id?: string;
+	// The delegating agent's A2A task (its x-bf-agent-correlation-id): links a subagent operation to its caller.
+	caller_correlation_id?: string;
 	delivery_id?: string;
 	attempt_id?: string;
 	event_sequence?: number;
@@ -83,6 +85,8 @@ export interface AgentLogOperation extends AgentLogDetail {
 // Client-side filter state for the Agent logs page. The page always supplies a
 // period or an explicit start/end unless an identifier is set.
 export interface AgentLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	// Multi-value filters match any of their values; filters are ANDed together.
 	agent_name?: string[];
 	operation?: string[];
@@ -99,6 +103,8 @@ export interface AgentLogFilters {
 	push_config_id?: string;
 	delivery_id?: string;
 	attempt_id?: string;
+	// Operations delegated under this caller task.
+	caller_correlation_id?: string;
 	record_kind?: string[];
 	status?: string[];
 	event_type?: string[];

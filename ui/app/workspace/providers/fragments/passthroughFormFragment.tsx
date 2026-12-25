@@ -13,21 +13,21 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { AlertTriangle, Plus, Trash2 } from "lucide-react";
 import { useEffect } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 import { useFieldArray, useForm, type Resolver, type UseFormReturn } from "react-hook-form";
 import { toast } from "sonner";
 import { buildProviderUpdatePayload } from "../views/utils";
 import {
 	emptyRuleRow,
 	GENAI_PASSTHROUGH_PREFIX,
+	hasEveryRouteRule,
 	passthroughChanged,
+	passthroughModeDescriptionKey,
 	passthroughModeOptions,
 	passthroughRoutePrefix,
 	passthroughUpdates,
 	rulesForCustomMode,
 	savedPassthroughFormValues,
 	withPassthroughRequestsAllowed,
-	type PassthroughMode,
 } from "./passthroughForm.utils";
 
 const METHOD_OPTIONS = PASSTHROUGH_METHODS.map((method) => ({ label: method, value: method }));
@@ -35,19 +35,9 @@ const METHOD_OPTIONS = PASSTHROUGH_METHODS.map((method) => ({ label: method, val
 const PATH_PLACEHOLDERS: Record<string, string> = {
 	"/azure_passthrough": "/openai/**",
 	"/bedrock_passthrough": "/knowledgebases/*/retrieve",
+	"/elevenlabs_passthrough": "/v1/text-to-speech/**",
 	[GENAI_PASSTHROUGH_PREFIX]: "/v1beta/**",
 };
-
-function modeDescription(mode: PassthroughMode, isCustom: boolean, t: TFunction<"models">): string {
-	switch (mode) {
-		case "all":
-			return t("providers.passthrough.modeAllDescription");
-		case "custom":
-			return t("providers.passthrough.modeCustomDescription");
-		case "off":
-			return isCustom ? t("providers.passthrough.modeOffDescriptionCustom") : t("providers.passthrough.modeOffDescription");
-	}
-}
 
 interface PassthroughFormFragmentProps {
 	provider: ModelProvider;
@@ -225,7 +215,7 @@ export function PassthroughFormFragment({ provider }: PassthroughFormFragmentPro
 								</SelectContent>
 							</Select>
 							<FormDescription data-testid="provider-passthrough-mode-description">
-								{modeDescription(field.value, isCustom, t)}
+								{t(passthroughModeDescriptionKey(field.value, isCustom))}
 							</FormDescription>
 						</FormItem>
 					)}
@@ -235,6 +225,13 @@ export function PassthroughFormFragment({ provider }: PassthroughFormFragmentPro
 					<Alert variant="warning" data-testid="provider-passthrough-all-routes-warning">
 						<AlertTriangle />
 						<AlertDescription>{t("providers.passthrough.allRoutesWarning")}</AlertDescription>
+					</Alert>
+				)}
+
+				{values.mode === "custom" && hasEveryRouteRule(values.rules) && (
+					<Alert variant="warning" data-testid="provider-passthrough-every-route-rule-warning">
+						<AlertTriangle />
+						<AlertDescription>{t("providers.passthrough.everyRouteRuleWarning")}</AlertDescription>
 					</Alert>
 				)}
 

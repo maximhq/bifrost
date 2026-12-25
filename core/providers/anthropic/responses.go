@@ -9,6 +9,7 @@ import (
 	"hash"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -55,12 +56,9 @@ type AnthropicResponsesStreamState struct {
 	ToolSearchInput       *string                // buffered server_tool_use.input (the query/pattern the model searched with)
 
 	// Code execution tool accumulation (bash / text_editor / python sub-tools)
-	CodeExecToolID      *string                     // server_tool_use id of the active code-execution call
-	CodeExecToolName    *string                     // sub-tool name (bash_code_execution, etc.)
-	CodeExecOutputIndex *int                        // Output index for this code-execution call
-	CodeExecResult      *AnthropicContentBlock      // *_code_execution_tool_result block when it arrives
-	CodeExecInput       string                      // verbatim server_tool_use input JSON, kept across nested PTC blocks
-	Container           *AnthropicResponseContainer // sandbox container from the final message_delta
+	codeExecCalls  []anthropicCodeExecCall     // calls not closed yet, in output order; several can be unfinished at once
+	CodeExecResult *AnthropicContentBlock      // *_code_execution_tool_result block when it arrives
+	Container      *AnthropicResponseContainer // sandbox container from the final message_delta
 
 	// OpenAI Responses API mapping state
 	ContentIndexToOutputIndex map[int]int                       // Maps Anthropic content_index to OpenAI output_index
@@ -93,6 +91,18 @@ type AnthropicResponsesStreamState struct {
 	StructuredOutputIndex    *int                          // Output index of the structured output tool call
 	UsedStructuredOutputTool bool                          // True when the SO tool block was actually consumed into text content
 	SeenRealToolCall         bool                          // True when any non-SO tool_use/server_tool_use/mcp_tool_use content block was started
+}
+
+// anthropicCodeExecCall is a streamed code-execution call that has no output_item.done yet.
+type anthropicCodeExecCall struct {
+	ToolID      *string // server_tool_use id
+	ToolName    *string // sub-tool name (bash_code_execution, etc.); nil for a late result
+	OutputIndex *int    // Output index for this call
+	Input       string  // verbatim server_tool_use input JSON, kept across nested PTC blocks
+}
+
+func (state *AnthropicResponsesStreamState) codeExecCallIndex(toolID string) int {
+	return slices.IndexFunc(state.codeExecCalls, func(call anthropicCodeExecCall) bool { return *call.ToolID == toolID })
 }
 
 type anthropicInputJSONBufferKind string
@@ -197,7 +207,9 @@ type anthropicToResponsesStreamState struct {
 	// Anthropic clients assemble incremental content_block_delta events, so the
 	// converter needs this state to recover only a verified missing suffix without
 	// retaining a second full copy of the streamed response.
-	emittedTextByBlock map[int]*emittedTextProgress
+	emittedTextByBlock       map[int]*emittedTextProgress
+	emittedInputJSONMask     uint64       // bit i set once block i emits a non-empty input_json_delta
+	emittedInputJSONOverflow map[int]bool // block indices >= 64 that emitted a non-empty input_json_delta
 
 	// blockIndexMisses records non-empty item keys for which blockIndexFor was
 	// asked for an index that allocBlockIndex never assigned — i.e. a
@@ -219,8 +231,11 @@ type anthropicToResponsesStreamState struct {
 	// converter-built, so consuming the index would skip a number.
 	passthrough bool
 
-	pendingHostedToolSearches []hostedToolSearchCall // hosted tool_search_calls awaiting their outputs, oldest first
-	emittedToolUse            bool                   // a tool_use block went out, so an unspecified stop reason is tool_use
+	pendingHostedToolSearches []hostedToolSearchCall                    // hosted tool_search_calls awaiting their outputs, oldest first
+	heldSignature             []*schemas.BifrostResponsesStreamResponse // current redacted item's added/done pair
+	signatureRunID            *byte                                     // unique per converter, allocated only for consecutive signatures
+	emittedText               bool                                      // a text delta reached the client
+	emittedToolUse            bool                                      // a tool_use block went out, so an unspecified stop reason is tool_use
 
 	// codeExecToolNameByItem remembers each code_interpreter_call's Anthropic
 	// sub-tool name (captured at output_item.added) so the code block's input can be
@@ -295,19 +310,131 @@ func (s *anthropicToResponsesStreamState) recordEmittedText(blockIndex int, text
 	progress.emittedBytes += len(text)
 }
 
-// recordEmittedTextEvents tracks only text deltas that survived protocol
-// validation and will reach the normalized client. Raw passthrough frames remain
-// authoritative, so the converter must neither track nor later supplement them.
+func (s *anthropicToResponsesStreamState) markInputJSONEmitted(blockIndex int) {
+	if blockIndex < 0 {
+		return
+	}
+	if blockIndex < 64 {
+		s.emittedInputJSONMask |= uint64(1) << blockIndex
+		return
+	}
+	if s.emittedInputJSONOverflow == nil {
+		s.emittedInputJSONOverflow = make(map[int]bool)
+	}
+	s.emittedInputJSONOverflow[blockIndex] = true
+}
+
+func (s *anthropicToResponsesStreamState) hasEmittedInputJSON(blockIndex int) bool {
+	if blockIndex < 0 {
+		return false
+	}
+	if blockIndex < 64 {
+		return (s.emittedInputJSONMask & (uint64(1) << blockIndex)) != 0
+	}
+	return s.emittedInputJSONOverflow[blockIndex]
+}
+
+func (s *anthropicToResponsesStreamState) clearBlockProgress(blockIndex int) {
+	delete(s.emittedTextByBlock, blockIndex)
+	if blockIndex < 0 {
+		return
+	}
+	if blockIndex < 64 {
+		s.emittedInputJSONMask &^= uint64(1) << blockIndex
+		return
+	}
+	delete(s.emittedInputJSONOverflow, blockIndex)
+}
+
+// Keep longer runs outside the request context. Each converter owns its entry
+// until the next content or terminal event. Cleanup also covers abandoned streams.
+var signatureRuns sync.Map // *byte -> []*schemas.BifrostResponsesStreamResponse
+
+func (s *anthropicToResponsesStreamState) holdPreviousSignature() {
+	if s.signatureRunID == nil {
+		s.signatureRunID = new(byte)
+		runtime.AddCleanup(s, func(id *byte) { signatureRuns.Delete(id) }, s.signatureRunID)
+	}
+	previous, _ := signatureRuns.Load(s.signatureRunID)
+	run, _ := previous.([]*schemas.BifrostResponsesStreamResponse)
+	signatureRuns.Store(s.signatureRunID, append(run, s.heldSignature...))
+}
+
+// Keep consecutive redacted items following text until more content confirms
+// they belong in the answer. A terminal event drops the entire suffix (#5820).
+func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.BifrostResponsesStreamResponse) ([]*schemas.BifrostResponsesStreamResponse, bool) {
+	if s.passthrough {
+		return nil, false
+	}
+	switch resp.Type {
+	case schemas.ResponsesStreamResponseTypePing, "message_delta", schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeInProgress, schemas.ResponsesStreamResponseTypeQueued:
+		return nil, false
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if encrypted, hasSummary := reasoningPayloadAndSummary(resp.Item); s.emittedText &&
+			isReasoningItem(resp.Item) && encrypted != "" && !hasSummary {
+			if len(s.heldSignature) > 0 {
+				s.holdPreviousSignature()
+			}
+			s.heldSignature = make([]*schemas.BifrostResponsesStreamResponse, 1, 2)
+			s.heldSignature[0] = resp
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if len(s.heldSignature) == 1 && reverseStreamItemKey(resp) == reverseStreamItemKey(s.heldSignature[0]) {
+			s.heldSignature = append(s.heldSignature, resp)
+			return nil, true
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete,
+		schemas.ResponsesStreamResponseTypeFailed, schemas.ResponsesStreamResponseTypeError:
+		if s.signatureRunID != nil {
+			signatureRuns.Delete(s.signatureRunID)
+		}
+		s.heldSignature = nil
+		return nil, false
+	}
+	released := s.heldSignature
+	if len(released) > 0 && s.signatureRunID != nil {
+		if previous, ok := signatureRuns.LoadAndDelete(s.signatureRunID); ok {
+			released = append(previous.([]*schemas.BifrostResponsesStreamResponse), released...)
+		}
+	}
+	s.heldSignature = nil
+	return released, false
+}
+
+// recordEmittedTextEvents tracks text deltas and non-empty input_json_delta frames
+// that survived protocol validation on still-open blocks. Batches that also close
+// the block (such as synthetic deltas in output_item.done) already cleared
+// s.blockType(idx) in enforceStreamBlockTypes, so skipping empty block types avoids
+// recreating state after close. Raw passthrough frames remain untouched.
 func (s *anthropicToResponsesStreamState) recordEmittedTextEvents(events []*AnthropicStreamEvent) {
 	if s.passthrough {
 		return
 	}
 	for _, event := range events {
-		if event == nil || event.Type != AnthropicStreamEventTypeContentBlockDelta || event.Index == nil ||
-			event.Delta == nil || event.Delta.Type != AnthropicStreamDeltaTypeText || event.Delta.Text == nil {
+		if event == nil || event.Index == nil {
 			continue
 		}
-		s.recordEmittedText(*event.Index, *event.Delta.Text)
+		idx := *event.Index
+		if event.Type == AnthropicStreamEventTypeContentBlockStop {
+			s.clearBlockProgress(idx)
+			continue
+		}
+		if event.Type != AnthropicStreamEventTypeContentBlockDelta || event.Delta == nil || s.blockType(idx) == "" {
+			continue
+		}
+		switch event.Delta.Type {
+		case AnthropicStreamDeltaTypeText:
+			if event.Delta.Text != nil {
+				s.recordEmittedText(idx, *event.Delta.Text)
+				s.emittedText = s.emittedText || *event.Delta.Text != ""
+			}
+		case AnthropicStreamDeltaTypeInputJSON:
+			if event.Delta.PartialJSON != nil && *event.Delta.PartialJSON != "" {
+				s.markInputJSONEmitted(idx)
+			}
+		}
 	}
 }
 
@@ -332,14 +459,13 @@ func (s *anthropicToResponsesStreamState) missingTerminalText(blockIndex int, ag
 	return missing, missing != ""
 }
 
-// clearEmittedTextProgress releases terminal-text bookkeeping once
-// output_item.done closes the corresponding Anthropic content block.
+// clearEmittedTextProgress forgets emitted text and tool arguments for the block identified by key.
 func (s *anthropicToResponsesStreamState) clearEmittedTextProgress(key string) {
-	if key == "" || s.blockIndexByItem == nil || s.emittedTextByBlock == nil {
+	if key == "" || s.blockIndexByItem == nil {
 		return
 	}
 	if blockIndex, ok := s.blockIndexByItem[key]; ok {
-		delete(s.emittedTextByBlock, blockIndex)
+		s.clearBlockProgress(blockIndex)
 	}
 }
 
@@ -592,10 +718,10 @@ func blockAcceptsDeltaType(blockType AnthropicContentBlockType, deltaType Anthro
 // reverseStreamItemKey derives a stable per-item key for content-block index
 // allocation, consistent across output_item.added / delta / output_item.done.
 func reverseStreamItemKey(resp *schemas.BifrostResponsesStreamResponse) string {
-	if resp.Item != nil && resp.Item.ID != nil {
+	if resp.Item != nil && resp.Item.ID != nil && *resp.Item.ID != "" {
 		return *resp.Item.ID
 	}
-	if resp.ItemID != nil {
+	if resp.ItemID != nil && *resp.ItemID != "" {
 		return *resp.ItemID
 	}
 	if resp.OutputIndex != nil {
@@ -725,6 +851,8 @@ func anthropicNativeEffortFrom(ctx *schemas.BifrostContext) (anthropicNativeEffo
 type anthropicNativeRequestSurface struct {
 	// Thinking is set only for the closed preservable set; nil otherwise.
 	Thinking *AnthropicThinking
+	// BlockBinding is the caller's thinking.block_binding, kept for every thinking type.
+	BlockBinding *AnthropicThinkingBlockBinding
 	// MaxTokens is the caller's own max_tokens, kept only so the restore can
 	// tell whether a later pass LOWERED it (clampToModelOutputCeiling) -- the
 	// one case where the caller's budget_tokens has to be refitted rather than
@@ -805,7 +933,12 @@ func setAnthropicNativeRequestSurface(ctx *schemas.BifrostContext, req *Anthropi
 		if req.Thinking.Display != nil {
 			recorded.Display = schemas.Ptr(*req.Thinking.Display)
 		}
+		// Restored separately, behind the host gate, by restoreThinkingBlockBinding.
+		recorded.BlockBinding = nil
 		surface.Thinking = &recorded
+	}
+	if req.Thinking != nil {
+		surface.BlockBinding = copyThinkingBlockBinding(req.Thinking.BlockBinding)
 	}
 	surface.MaxTokens = req.MaxTokens
 	// Deep copy: the projection's pointer fields alias the inbound request
@@ -813,6 +946,31 @@ func setAnthropicNativeRequestSurface(ctx *schemas.BifrostContext, req *Anthropi
 	// and reused after conversion.
 	surface.NeutralReasoning = copyResponsesReasoning(neutralReasoning)
 	ctx.SetValue(anthropicNativeRequestSurfaceKey, surface)
+}
+
+// neutralThinkingBlockBinding copies a caller's thinking.block_binding onto the neutral
+// reasoning, sharing no pointer with the (possibly pooled) inbound request. Nil when unset.
+func neutralThinkingBlockBinding(in *AnthropicThinkingBlockBinding) *schemas.ReasoningBlockBinding {
+	return (*schemas.ReasoningBlockBinding)(copyThinkingBlockBinding(in))
+}
+
+// anthropicThinkingBlockBinding copies the neutral reasoning.block_binding into the
+// Anthropic thinking object. Nil when unset.
+func anthropicThinkingBlockBinding(in *schemas.ReasoningBlockBinding) *AnthropicThinkingBlockBinding {
+	return copyThinkingBlockBinding((*AnthropicThinkingBlockBinding)(in))
+}
+
+// copyThinkingBlockBinding deep-copies a thinking.block_binding so the recorded
+// witness shares no pointer with the (possibly pooled) inbound request.
+func copyThinkingBlockBinding(in *AnthropicThinkingBlockBinding) *AnthropicThinkingBlockBinding {
+	if in == nil {
+		return nil
+	}
+	out := AnthropicThinkingBlockBinding{}
+	if in.PrefixMismatchBehavior != nil {
+		out.PrefixMismatchBehavior = schemas.Ptr(*in.PrefixMismatchBehavior)
+	}
+	return &out
 }
 
 // copyResponsesReasoning deep-copies a reasoning projection so the recorded
@@ -837,7 +995,22 @@ func copyResponsesReasoning(in *schemas.ResponsesParametersReasoning) *schemas.R
 	if in.MaxTokens != nil {
 		out.MaxTokens = schemas.Ptr(*in.MaxTokens)
 	}
+	out.BlockBinding = neutralThinkingBlockBinding((*AnthropicThinkingBlockBinding)(in.BlockBinding))
+	if in.Experimental != nil {
+		out.Experimental = &schemas.ResponsesReasoningExperimental{}
+		if in.Experimental.Persistent != nil {
+			out.Experimental.Persistent = &schemas.ResponsesReasoningPersistent{Deadline: copyStr(in.Experimental.Persistent.Deadline)}
+		}
+	}
 	return &out
+}
+
+// experimentalDeadline returns the persistent reasoning deadline an experimental block carries, or nil.
+func experimentalDeadline(e *schemas.ResponsesReasoningExperimental) *string {
+	if e == nil || e.Persistent == nil {
+		return nil
+	}
+	return e.Persistent.Deadline
 }
 
 // neutralReasoningUnchanged reports whether the neutral request still carries
@@ -863,7 +1036,12 @@ func neutralReasoningUnchanged(recorded, current *schemas.ResponsesParametersRea
 		eqPtr(recorded.Mode, current.Mode) &&
 		eqPtr(recorded.Summary, current.Summary) &&
 		eqPtr(recorded.Type, current.Type) &&
-		eqPtr(recorded.MaxTokens, current.MaxTokens)
+		eqPtr(recorded.MaxTokens, current.MaxTokens) &&
+		(recorded.BlockBinding == nil) == (current.BlockBinding == nil) &&
+		(recorded.BlockBinding == nil || eqPtr(recorded.BlockBinding.PrefixMismatchBehavior, current.BlockBinding.PrefixMismatchBehavior)) &&
+		(recorded.Experimental == nil) == (current.Experimental == nil) &&
+		(recorded.Experimental == nil || (recorded.Experimental.Persistent == nil) == (current.Experimental.Persistent == nil)) &&
+		eqPtr(experimentalDeadline(recorded.Experimental), experimentalDeadline(current.Experimental))
 }
 
 // eqPtr compares two optional values: equal when both are absent, or both are
@@ -885,6 +1063,17 @@ func anthropicNativeRequestSurfaceFrom(ctx *schemas.BifrostContext) (anthropicNa
 	}
 	surface, ok := ctx.Value(anthropicNativeRequestSurfaceKey).(anthropicNativeRequestSurface)
 	return surface, ok
+}
+
+// NativeThinkingBlockBinding returns a copy of the caller's thinking.block_binding when the
+// request arrived as a native Anthropic Messages body, or nil. Hosts that rebuild the thinking
+// object in their own request shape (Bedrock Converse) reattach it from here.
+func NativeThinkingBlockBinding(ctx *schemas.BifrostContext) *AnthropicThinkingBlockBinding {
+	surface, ok := anthropicNativeRequestSurfaceFrom(ctx)
+	if !ok {
+		return nil
+	}
+	return copyThinkingBlockBinding(surface.BlockBinding)
 }
 
 // compatDroppedParams reports which parameters the built-in compat plugin
@@ -910,6 +1099,23 @@ func compatDroppedParams(ctx *schemas.BifrostContext) map[string]bool {
 		set[name] = true
 	}
 	return set
+}
+
+// restoreThinkingBlockBinding puts the caller's thinking.block_binding back on the
+// egress thinking object. The neutral reasoning shape has no slot for it, so the
+// converter rebuilds thinking without it -- and for "adaptive", the mode the
+// prefix-check models require, the thinking object is always rebuilt rather than
+// restored. It is reattached whatever thinking type the egress settled on, as long
+// as that type can carry it and the host accepts the beta: a plugin that turned
+// thinking off, or a fallback onto a host without the beta, simply leaves it off.
+func restoreThinkingBlockBinding(req *AnthropicMessageRequest, binding *AnthropicThinkingBlockBinding, provider schemas.ModelProvider) {
+	if binding == nil || req.Thinking == nil || req.Thinking.BlockBinding != nil {
+		return
+	}
+	if !ProviderFeatures[provider].ThinkingBinding || !thinkingTypeTakesBlockBinding(req.Thinking.Type) {
+		return
+	}
+	req.Thinking.BlockBinding = copyThinkingBlockBinding(binding)
 }
 
 // restoreNativeAnthropicRequestSurface puts back the parts of the caller's own
@@ -996,6 +1202,8 @@ func restoreNativeAnthropicRequestSurface(ctx *schemas.BifrostContext, req *Anth
 			}
 		}
 	}
+
+	restoreThinkingBlockBinding(req, surface.BlockBinding, provider)
 
 	// Sampling is deliberately NOT restored, and the reason is worth keeping
 	// here: this family is adaptive-only, and ToAnthropicResponsesRequest skips
@@ -1123,11 +1331,8 @@ func AcquireAnthropicResponsesStreamState() *AnthropicResponsesStreamState {
 	state.ToolSearchOutputIndex = nil
 	state.ToolSearchResult = nil
 	state.ToolSearchInput = nil
-	state.CodeExecToolID = nil
-	state.CodeExecToolName = nil
-	state.CodeExecOutputIndex = nil
+	state.codeExecCalls = nil
 	state.CodeExecResult = nil
-	state.CodeExecInput = ""
 	state.Container = nil
 	state.CurrentOutputIndex = 0
 	state.MessageID = nil
@@ -1155,6 +1360,173 @@ func ReleaseAnthropicResponsesStreamState(state *AnthropicResponsesStreamState) 
 	}
 }
 
+// webSearchToolMessage builds the tool message of the open web_search_call from the stream state.
+func (state *AnthropicResponsesStreamState) webSearchToolMessage(action *schemas.ResponsesWebSearchToolCallAction) *schemas.ResponsesToolMessage {
+	toolMsg := &schemas.ResponsesToolMessage{
+		CallID: state.WebSearchToolID,
+		Action: &schemas.ResponsesToolMessageActionStruct{ResponsesWebSearchToolCallAction: action},
+	}
+	if state.WebSearchCaller != nil {
+		toolMsg.Caller = &schemas.ResponsesToolCaller{
+			Type:   string(state.WebSearchCaller.Type),
+			ToolID: state.WebSearchCaller.ToolID,
+		}
+	}
+	return toolMsg
+}
+
+// startLateWebSearchResult opens a result-only web_search_call (isWebSearchResultOnlyCall)
+// for a web_search_tool_result whose server_tool_use was in the previous assistant message.
+// The result arrives complete, so the item is finished from output_item.added on; the
+// web_search_tool_result stop path emits its output_item.done.
+func (state *AnthropicResponsesStreamState) startLateWebSearchResult(chunk *AnthropicStreamEvent, outputIndex int, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
+	state.WebSearchToolID = chunk.ContentBlock.ToolUseID
+	state.WebSearchOutputIndex = schemas.Ptr(outputIndex)
+	state.WebSearchQuery = nil
+	state.WebSearchCaller = chunk.ContentBlock.Caller
+	state.WebSearchResult = chunk.ContentBlock
+	state.ItemIDs[outputIndex] = *chunk.ContentBlock.ToolUseID
+	if chunk.Index != nil {
+		delete(state.ContentIndexToBlockType, *chunk.Index)
+	}
+
+	action := &schemas.ResponsesWebSearchToolCallAction{Type: "search"}
+	if chunk.ContentBlock.Content != nil && len(chunk.ContentBlock.Content.ContentBlocks) > 0 {
+		action.Sources = extractWebSearchSources(chunk.ContentBlock.Content.ContentBlocks, true)
+	}
+	return []*schemas.BifrostResponsesStreamResponse{{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    schemas.Ptr(outputIndex),
+		ContentIndex:   chunk.Index,
+		Item: &schemas.ResponsesMessage{
+			ID:                   chunk.ContentBlock.ToolUseID,
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			Status:               schemas.Ptr("completed"),
+			ResponsesToolMessage: state.webSearchToolMessage(action),
+		},
+	}}
+}
+
+// closeDeferredWebSearch emits output_item.done for a web_search server_tool_use that is
+// still open when the message ends: Anthropic deferred the search (called beside a client
+// tool, or the turn paused), so no web_search_tool_result follows in this message. The item
+// stays in_progress (isWebSearchPendingCall) and carries its query, so the client receives
+// a closed server_tool_use it can send back unchanged. Returns nil when no search is open.
+func (state *AnthropicResponsesStreamState) closeDeferredWebSearch(sequenceNumber int) *schemas.BifrostResponsesStreamResponse {
+	if state.WebSearchToolID == nil || state.WebSearchResult != nil {
+		return nil
+	}
+	action := &schemas.ResponsesWebSearchToolCallAction{Type: "search"}
+	if state.WebSearchQuery != nil && *state.WebSearchQuery != "" {
+		action.Query = state.WebSearchQuery
+		action.Queries = []string{*state.WebSearchQuery}
+	}
+	done := &schemas.BifrostResponsesStreamResponse{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    state.WebSearchOutputIndex,
+		Item: &schemas.ResponsesMessage{
+			ID:                   state.WebSearchToolID,
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			Status:               schemas.Ptr("in_progress"),
+			ResponsesToolMessage: state.webSearchToolMessage(action),
+		},
+	}
+	state.storeWebSearchOutputItem(state.WebSearchOutputIndex, done.Item)
+	state.WebSearchToolID = nil
+	state.WebSearchOutputIndex = nil
+	state.WebSearchQuery = nil
+	state.WebSearchCaller = nil
+	return done
+}
+
+// startLateCodeExecResult opens a result-only code_interpreter_call for a *_tool_result
+// whose server_tool_use was in the previous assistant message. The call's ToolName stays
+// nil, which tells the block-stop path to build the item from the result alone.
+func (state *AnthropicResponsesStreamState) startLateCodeExecResult(chunk *AnthropicStreamEvent, outputIndex int, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
+	state.codeExecCalls = append(state.codeExecCalls, anthropicCodeExecCall{ToolID: chunk.ContentBlock.ToolUseID, OutputIndex: schemas.Ptr(outputIndex)})
+	state.CodeExecResult = chunk.ContentBlock
+	state.ItemIDs[outputIndex] = *chunk.ContentBlock.ToolUseID
+
+	item := newCodeExecResultOnlyCall(*chunk.ContentBlock.ToolUseID, *chunk.ContentBlock)
+	return []*schemas.BifrostResponsesStreamResponse{{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    schemas.Ptr(outputIndex),
+		ContentIndex:   chunk.Index,
+		Item:           &item,
+	}}
+}
+
+// closeDeferredCodeExec is closeDeferredWebSearch for code-execution calls: it emits an
+// in_progress output_item.done for the first call whose result has not arrived when the
+// message ends. Returns nil when none is left, so callers repeat until then.
+func (state *AnthropicResponsesStreamState) closeDeferredCodeExec(sequenceNumber int) *schemas.BifrostResponsesStreamResponse {
+	i := slices.IndexFunc(state.codeExecCalls, func(call anthropicCodeExecCall) bool {
+		return state.CodeExecResult == nil || *call.ToolID != *state.CodeExecResult.ToolUseID
+	})
+	if i < 0 {
+		return nil
+	}
+	call := state.codeExecCalls[i]
+	serverBlock := AnthropicContentBlock{
+		Type: AnthropicContentBlockTypeServerToolUse,
+		ID:   call.ToolID,
+		Name: call.ToolName,
+	}
+	if call.Input != "" {
+		serverBlock.Input = json.RawMessage(call.Input)
+	}
+	item := buildBifrostCodeExecutionCall(serverBlock)
+	done := &schemas.BifrostResponsesStreamResponse{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    call.OutputIndex,
+		Item:           &item,
+	}
+	state.storeCodeExecOutputItem(call.OutputIndex, &item)
+	state.codeExecCalls = slices.Delete(state.codeExecCalls, i, i+1)
+	return done
+}
+
+// storeCodeExecOutputItem keeps a closed code_interpreter_call for response.completed.
+// The item is cloned because the emitted one is handed to the consumer.
+func (state *AnthropicResponsesStreamState) storeCodeExecOutputItem(outputIdx *int, item *schemas.ResponsesMessage) {
+	if outputIdx == nil || state.OutputItems == nil {
+		return
+	}
+	cloned := *item
+	if item.ResponsesToolMessage != nil {
+		clonedToolMsg := *item.ResponsesToolMessage
+		if ci := clonedToolMsg.ResponsesCodeInterpreterToolCall; ci != nil {
+			clonedCI := *ci
+			clonedToolMsg.ResponsesCodeInterpreterToolCall = &clonedCI
+		}
+		if cec := clonedToolMsg.ResponsesCodeExecutionCall; cec != nil {
+			clonedCEC := *cec
+			clonedToolMsg.ResponsesCodeExecutionCall = &clonedCEC
+		}
+		cloned.ResponsesToolMessage = &clonedToolMsg
+	}
+	state.OutputItems[*outputIdx] = &cloned
+}
+
+// storeWebSearchOutputItem keeps a closed web_search_call for the response.completed output
+// built at message_stop, as the advisor and web_fetch paths do for their items. The item is
+// cloned because the emitted one is handed to the consumer.
+func (state *AnthropicResponsesStreamState) storeWebSearchOutputItem(outputIdx *int, item *schemas.ResponsesMessage) {
+	if outputIdx == nil || state.OutputItems == nil {
+		return
+	}
+	cloned := *item
+	if item.ResponsesToolMessage != nil {
+		clonedToolMsg := *item.ResponsesToolMessage
+		cloned.ResponsesToolMessage = &clonedToolMsg
+	}
+	state.OutputItems[*outputIdx] = &cloned
+}
+
 // flush resets the state of the stream state to its initial values
 func (state *AnthropicResponsesStreamState) flush() {
 	state.InputJSONBuffers = nil
@@ -1177,11 +1549,8 @@ func (state *AnthropicResponsesStreamState) flush() {
 	state.ToolSearchOutputIndex = nil
 	state.ToolSearchResult = nil
 	state.ToolSearchInput = nil
-	state.CodeExecToolID = nil
-	state.CodeExecToolName = nil
-	state.CodeExecOutputIndex = nil
+	state.codeExecCalls = nil
 	state.CodeExecResult = nil
-	state.CodeExecInput = ""
 	state.Container = nil
 	state.ContentIndexToOutputIndex = nil
 	state.ContentIndexToBlockType = nil
@@ -1251,6 +1620,19 @@ func (state *AnthropicResponsesStreamState) getOrCreateOutputIndex(contentIndex 
 	return outputIndex
 }
 
+// anthropicResponsesItemID keeps synthesized item IDs replayable on OpenAI.
+func anthropicResponsesItemID(messageID *string, kind string, index int) string {
+	if messageID == nil {
+		return fmt.Sprintf("%s_%d", kind, index)
+	}
+	id := fmt.Sprintf("msg_%s_%s_%d", *messageID, kind, index)
+	if len(id) <= 64 {
+		return id
+	}
+	digest := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("msg_%x", digest[:24])
+}
+
 // ToBifrostResponsesStream converts an Anthropic stream event to a Bifrost Responses Stream response
 // It maintains state via the state for handling multi-chunk conversions like computer tools
 // Returns a slice of responses to support cases where a single event produces multiple responses
@@ -1287,6 +1669,10 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				if chunk.Message.Diagnostics != nil {
 					response.Diagnostics = chunk.Message.Diagnostics
 				}
+				// input_transformations rides message_start (thinking-binding-controls-2026-08-01).
+				if chunk.Message.InputTransformations != nil {
+					response.InputTransformations = chunk.Message.InputTransformations
+				}
 				// Forward safeguard_results nested in message_start.message (Claude
 				// Code auto-mode classifier) so the egress can rebuild it.
 				if len(chunk.Message.SafeguardResults) > 0 {
@@ -1299,10 +1685,11 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 						OutputTokens: chunk.Message.Usage.OutputTokens,
 						TotalTokens:  chunk.Message.Usage.InputTokens + chunk.Message.Usage.OutputTokens,
 					}
-					if chunk.Message.Usage.CacheReadInputTokens > 0 || chunk.Message.Usage.CacheCreationInputTokens > 0 {
+					cacheCreation := anthropicCacheCreationTotal(chunk.Message.Usage)
+					if chunk.Message.Usage.CacheReadInputTokens > 0 || cacheCreation > 0 {
 						inputTokensDetails := &schemas.ResponsesResponseInputTokens{
 							CachedReadTokens:  chunk.Message.Usage.CacheReadInputTokens,
-							CachedWriteTokens: chunk.Message.Usage.CacheCreationInputTokens,
+							CachedWriteTokens: cacheCreation,
 						}
 						if chunk.Message.Usage.CacheCreation.Ephemeral5mInputTokens > 0 || chunk.Message.Usage.CacheCreation.Ephemeral1hInputTokens > 0 {
 							inputTokensDetails.CachedWriteTokenDetails = &schemas.ChatCachedWriteTokenDetails{
@@ -1312,8 +1699,8 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 						}
 						response.Usage.InputTokensDetails = inputTokensDetails
 						// Bifrost convention: InputTokens includes cached tokens
-						response.Usage.InputTokens += chunk.Message.Usage.CacheReadInputTokens + chunk.Message.Usage.CacheCreationInputTokens
-						response.Usage.TotalTokens += chunk.Message.Usage.CacheReadInputTokens + chunk.Message.Usage.CacheCreationInputTokens
+						response.Usage.InputTokens += chunk.Message.Usage.CacheReadInputTokens + cacheCreation
+						response.Usage.TotalTokens += chunk.Message.Usage.CacheReadInputTokens + cacheCreation
 					}
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
@@ -1489,7 +1876,15 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 					}}, nil, false
 				}
 
-				// If no matching tool ID, skip (shouldn't happen in normal flow)
+				// No search open in this message: the result of a search Anthropic deferred in
+				// the previous assistant message. Emit it as a result-only web_search_call
+				// (isWebSearchResultOnlyCall) so clients can replay it; the shared
+				// web_search_tool_result stop path below emits its output_item.done.
+				if state.WebSearchToolID == nil {
+					return state.startLateWebSearchResult(chunk, outputIndex, sequenceNumber), nil, false
+				}
+
+				// A result for a different search than the open one: skip (shouldn't happen)
 				return nil, nil, false
 			}
 
@@ -1711,9 +2106,11 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 
 				state.SeenRealToolCall = true
 				state.beginInputJSONBuffer(chunk.Index, anthropicInputJSONBufferCodeExec)
-				state.CodeExecToolID = chunk.ContentBlock.ID
-				state.CodeExecToolName = chunk.ContentBlock.Name
-				state.CodeExecOutputIndex = schemas.Ptr(outputIndex)
+				state.codeExecCalls = append(state.codeExecCalls, anthropicCodeExecCall{
+					ToolID:      chunk.ContentBlock.ID,
+					ToolName:    chunk.ContentBlock.Name,
+					OutputIndex: schemas.Ptr(outputIndex),
+				})
 				state.ItemIDs[outputIndex] = *chunk.ContentBlock.ID
 
 				item := &schemas.ResponsesMessage{
@@ -1756,9 +2153,11 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				if chunk.Index != nil {
 					state.ContentIndexToBlockType[*chunk.Index] = chunk.ContentBlock.Type
 				}
-				if state.CodeExecToolID != nil && *state.CodeExecToolID == *chunk.ContentBlock.ToolUseID {
-					state.CodeExecResult = chunk.ContentBlock
+				if state.codeExecCallIndex(*chunk.ContentBlock.ToolUseID) < 0 {
+					// The result of a call Anthropic deferred in the previous message.
+					return state.startLateCodeExecResult(chunk, outputIndex, sequenceNumber), nil, false
 				}
+				state.CodeExecResult = chunk.ContentBlock
 				return nil, nil, false
 			}
 
@@ -1839,12 +2238,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				role := schemas.ResponsesInputMessageRoleAssistant
 
 				// Generate stable ID for text item
-				var itemID string
-				if state.MessageID == nil {
-					itemID = fmt.Sprintf("item_%d", outputIndex)
-				} else {
-					itemID = fmt.Sprintf("msg_%s_item_%d", *state.MessageID, outputIndex)
-				}
+				itemID := anthropicResponsesItemID(state.MessageID, "item", outputIndex)
 				state.ItemIDs[outputIndex] = itemID
 
 				item := &schemas.ResponsesMessage{
@@ -2009,12 +2403,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				role := schemas.ResponsesInputMessageRoleAssistant
 
 				// Generate stable ID for reasoning item
-				var itemID string
-				if state.MessageID == nil {
-					itemID = fmt.Sprintf("reasoning_%d", outputIndex)
-				} else {
-					itemID = fmt.Sprintf("msg_%s_reasoning_%d", *state.MessageID, outputIndex)
-				}
+				itemID := anthropicResponsesItemID(state.MessageID, "reasoning", outputIndex)
 				state.ItemIDs[outputIndex] = itemID
 
 				// Initialize reasoning structure
@@ -2081,12 +2470,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				role := schemas.ResponsesInputMessageRoleAssistant
 
 				// Generate stable ID for the reasoning item
-				var itemID string
-				if state.MessageID == nil {
-					itemID = fmt.Sprintf("reasoning_%d", outputIndex)
-				} else {
-					itemID = fmt.Sprintf("msg_%s_reasoning_%d", *state.MessageID, outputIndex)
-				}
+				itemID := anthropicResponsesItemID(state.MessageID, "reasoning", outputIndex)
 				state.ItemIDs[outputIndex] = itemID
 
 				item := &schemas.ResponsesMessage{
@@ -2405,26 +2789,28 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 					return nil, nil, false
 
 				case anthropicInputJSONBufferCodeExec:
-					if state.CodeExecToolID == nil {
+					i := slices.IndexFunc(state.codeExecCalls, func(call anthropicCodeExecCall) bool { return *call.OutputIndex == outputIndex })
+					if i < 0 {
 						return nil, nil, false
 					}
+					call := &state.codeExecCalls[i]
 					// Code-execution server_tool_use block ended — decode the code from
 					// the accumulated input JSON and emit code.delta + code.done +
 					// interpreting; the result block is folded in later.
-					state.CodeExecInput = inputJSON
+					call.Input = inputJSON
 					code := ""
 					if inputJSON != "" {
 						key := "code"
-						if state.CodeExecToolName != nil &&
-							AnthropicToolName(*state.CodeExecToolName) == AnthropicToolNameBashCodeExecution {
+						if call.ToolName != nil &&
+							AnthropicToolName(*call.ToolName) == AnthropicToolNameBashCodeExecution {
 							key = "command"
 						}
 						if c := providerUtils.GetJSONField([]byte(inputJSON), key); c.Exists() && c.Type == gjson.String {
 							code = c.Str
 						}
 					}
-					outIdx := state.CodeExecOutputIndex
-					itemID := state.CodeExecToolID
+					outIdx := call.OutputIndex
+					itemID := call.ToolID
 
 					var responses []*schemas.BifrostResponsesStreamResponse
 					if code != "" {
@@ -2529,6 +2915,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				}
 
 				outputIdx := state.WebSearchOutputIndex
+				state.storeWebSearchOutputItem(outputIdx, item)
 
 				// Clear all web search state
 				state.WebSearchToolID = nil
@@ -2698,40 +3085,39 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 			}
 
 			// End of a code-execution result block — emit the code_interpreter_call done.
-			if state.CodeExecResult != nil && state.CodeExecToolID != nil {
+			if state.CodeExecResult != nil {
+				// CodeExecResult is only set for a call that is in the list.
+				i := state.codeExecCallIndex(*state.CodeExecResult.ToolUseID)
+				call := state.codeExecCalls[i]
 				// Rebuild the server_tool_use block from accumulated state so the
 				// streamed item is identical to the non-streaming converter output.
 				serverBlock := AnthropicContentBlock{
 					Type: AnthropicContentBlockTypeServerToolUse,
-					ID:   state.CodeExecToolID,
-					Name: state.CodeExecToolName,
+					ID:   call.ToolID,
+					Name: call.ToolName,
 				}
 				// Use the input captured when the server_tool_use block closed.
-				if state.CodeExecInput != "" {
-					serverBlock.Input = json.RawMessage(state.CodeExecInput)
+				if call.Input != "" {
+					serverBlock.Input = json.RawMessage(call.Input)
 				}
-				msgs := []schemas.ResponsesMessage{buildBifrostCodeExecutionCall(serverBlock)}
-				attachAnthropicCodeExecutionResult(msgs, *state.CodeExecToolID, *state.CodeExecResult)
+				var msgs []schemas.ResponsesMessage
+				if call.ToolName == nil {
+					// A late result (startLateCodeExecResult): no call in this message.
+					msgs = []schemas.ResponsesMessage{newCodeExecResultOnlyCall(*call.ToolID, *state.CodeExecResult)}
+				} else {
+					msgs = []schemas.ResponsesMessage{buildBifrostCodeExecutionCall(serverBlock)}
+					attachAnthropicCodeExecutionResult(msgs, *call.ToolID, *state.CodeExecResult)
+				}
 				item := &msgs[0]
 
-				outputIdx := state.CodeExecOutputIndex
-				itemID := state.CodeExecToolID
+				outputIdx := call.OutputIndex
+				itemID := call.ToolID
 				// Persist into OutputItems so response.completed includes the call;
 				// the sandbox container is folded in at message_stop.
-				if outputIdx != nil {
-					cloned := *item
-					if item.ResponsesToolMessage != nil {
-						clonedTM := *item.ResponsesToolMessage
-						cloned.ResponsesToolMessage = &clonedTM
-					}
-					state.OutputItems[*outputIdx] = &cloned
-				}
+				state.storeCodeExecOutputItem(outputIdx, item)
 
-				state.CodeExecToolID = nil
-				state.CodeExecToolName = nil
-				state.CodeExecOutputIndex = nil
+				state.codeExecCalls = slices.Delete(state.codeExecCalls, i, i+1)
 				state.CodeExecResult = nil
-				state.CodeExecInput = ""
 				if chunk.Index != nil {
 					delete(state.ContentIndexToBlockType, *chunk.Index)
 				}
@@ -3134,6 +3520,15 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 		}
 
 	case AnthropicStreamEventTypeMessageDelta:
+		if done := state.closeDeferredCodeExec(sequenceNumber); done != nil {
+			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
+			return append([]*schemas.BifrostResponsesStreamResponse{done}, rest...), bErr, end
+		}
+		// A search still open here was deferred: close it before the message-level events.
+		if done := state.closeDeferredWebSearch(sequenceNumber); done != nil {
+			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
+			return append([]*schemas.BifrostResponsesStreamResponse{done}, rest...), bErr, end
+		}
 		// The delta object is REQUIRED on this event, and a well-formed upstream
 		// always sends it -- but reading it unconditionally made a malformed one
 		// fatal rather than merely wrong: this streaming goroutine has no
@@ -3225,6 +3620,15 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 		return nil, nil, false
 
 	case AnthropicStreamEventTypeMessageStop:
+		if done := state.closeDeferredCodeExec(sequenceNumber); done != nil {
+			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
+			return append([]*schemas.BifrostResponsesStreamResponse{done}, rest...), bErr, end
+		}
+		// A stream with no message_delta still closes a deferred search before completing.
+		if done := state.closeDeferredWebSearch(sequenceNumber); done != nil {
+			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
+			return append([]*schemas.BifrostResponsesStreamResponse{done}, rest...), bErr, end
+		}
 		// Message stop - emit response.completed (OpenAI-style)
 		response := &schemas.BifrostResponsesResponse{
 			CreatedAt: state.CreatedAt,
@@ -3338,6 +3742,24 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 // what the others opened, which is how a reasoning block opened as redacted_thinking
 // and a tool call opened as thinking both reached clients and aborted their turns.
 func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostResponsesStreamResponse) []*AnthropicStreamEvent {
+	var state *anthropicToResponsesStreamState
+	var released []*schemas.BifrostResponsesStreamResponse
+	if ctx != nil {
+		state = getOrCreateAnthropicToResponsesStreamState(ctx)
+	}
+	if state != nil && bifrostResp != nil {
+		var held bool
+		if released, held = state.holdTrailingSignature(bifrostResp); held {
+			return nil
+		}
+	}
+	// Record each released block before converting the next event. A late summary
+	// needs the redacted block's type to reopen it as thinking.
+	var prior []*AnthropicStreamEvent
+	for _, resp := range released {
+		frames := toAnthropicResponsesStreamEvents(ctx, resp)
+		prior = append(prior, enforceStreamBlockTypes(state, frames)...)
+	}
 	events := toAnthropicResponsesStreamEvents(ctx, bifrostResp)
 	// Restore safeguard_results (Claude Code auto-mode classifier) captured from
 	// the upstream event onto the first re-rendered frame, so re-rendering does
@@ -3345,11 +3767,16 @@ func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp
 	if len(events) > 0 && events[0] != nil && bifrostResp != nil && len(bifrostResp.SafeguardResults) > 0 {
 		events[0].SafeguardResults = bifrostResp.SafeguardResults
 	}
-	if len(events) == 0 || ctx == nil {
+	if state == nil {
 		return events
 	}
-	state := getOrCreateAnthropicToResponsesStreamState(ctx)
 	events = enforceStreamBlockTypes(state, events)
+	if len(prior) > 0 {
+		events = append(prior, events...)
+	}
+	if len(events) == 0 {
+		return events
+	}
 	state.recordEmittedTextEvents(events)
 	// The terminal frame is the last one that can carry usage worth reshaping, so
 	// the prompt-usage readings are released once it has been rendered -- here,
@@ -3483,6 +3910,9 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			if bifrostResp.Response != nil && bifrostResp.Response.Diagnostics != nil {
 				streamMessage.Diagnostics = bifrostResp.Response.Diagnostics
 			}
+			if bifrostResp.Response != nil && bifrostResp.Response.InputTransformations != nil {
+				streamMessage.InputTransformations = bifrostResp.Response.InputTransformations
+			}
 			// safeguard_results nested in message_start.message (Claude Code
 			// auto-mode classifier) — restore from the created chunk's carry.
 			if bifrostResp.Response != nil && len(bifrostResp.Response.SafeguardResults) > 0 {
@@ -3528,6 +3958,12 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 		} else if bifrostResp.Item != nil &&
 			bifrostResp.Item.Type != nil &&
 			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall {
+
+			// A result-only call opens no server_tool_use (that block was in the previous
+			// message); its web_search_tool_result is emitted at the reserved index on done.
+			if isWebSearchResultOnlyCall(bifrostResp.Item) {
+				return nil
+			}
 
 			// Web search call - emit content_block_start with server_tool_use
 			streamResp.Type = AnthropicStreamEventTypeContentBlockStart
@@ -3576,6 +4012,11 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 		} else if bifrostResp.Item != nil &&
 			bifrostResp.Item.Type != nil &&
 			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeCodeInterpreterCall {
+
+			// A result-only call opens no server_tool_use; see output_item.done.
+			if isCodeExecResultOnlyCall(bifrostResp.Item) {
+				return nil
+			}
 
 			// Code interpreter call - emit content_block_start with server_tool_use.
 			// Input is empty here; the verbatim input is streamed at output_item.done.
@@ -3739,13 +4180,12 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 								// Track WebSearch tools so we can skip their argument deltas
 								// and regenerate them synthetically (with sanitization) at output_item.done
 								if bifrostResp.Item.ResponsesToolMessage.Name != nil &&
-									*bifrostResp.Item.ResponsesToolMessage.Name == "WebSearch" &&
-									bifrostResp.Item.ID != nil {
+									*bifrostResp.Item.ResponsesToolMessage.Name == "WebSearch" {
 									streamState := getOrCreateAnthropicToResponsesStreamState(ctx)
 									if streamState.webSearchItemIDs == nil {
 										streamState.webSearchItemIDs = make(map[string]bool)
 									}
-									streamState.webSearchItemIDs[*bifrostResp.Item.ID] = true
+									streamState.webSearchItemIDs[reverseStreamItemKey(bifrostResp)] = true
 								}
 							}
 						}
@@ -3849,11 +4289,8 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
 		// Skip WebSearch tool argument deltas - they will be sent synthetically in output_item.done
-		if bifrostResp.ItemID != nil {
-			streamState := getOrCreateAnthropicToResponsesStreamState(ctx)
-			if streamState.webSearchItemIDs[*bifrostResp.ItemID] {
-				return nil
-			}
+		if getOrCreateAnthropicToResponsesStreamState(ctx).webSearchItemIDs[reverseStreamItemKey(bifrostResp)] {
+			return nil
 		}
 
 		streamResp.Type = AnthropicStreamEventTypeContentBlockDelta
@@ -3869,6 +4306,35 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 				Type:        AnthropicStreamDeltaTypeInputJSON,
 				PartialJSON: bifrostResp.Delta,
 			}
+		}
+
+	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
+		schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone:
+		state := getOrCreateAnthropicToResponsesStreamState(ctx)
+		arguments := bifrostResp.Arguments
+		if arguments == nil {
+			arguments = bifrostResp.Delta
+		}
+		key := reverseStreamItemKey(bifrostResp)
+		if state.passthrough || arguments == nil || *arguments == "" || state.webSearchItemIDs[key] {
+			return nil
+		}
+		blockIndex, ok := state.blockIndexByItem[key]
+		if !ok {
+			return nil
+		}
+		expectedBlockType := AnthropicContentBlockTypeToolUse
+		if bifrostResp.Type == schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone {
+			expectedBlockType = AnthropicContentBlockTypeMCPToolUse
+		}
+		if state.blockType(blockIndex) != expectedBlockType || state.hasEmittedInputJSON(blockIndex) {
+			return nil
+		}
+		streamResp.Type = AnthropicStreamEventTypeContentBlockDelta
+		streamResp.Index = schemas.Ptr(blockIndex)
+		streamResp.Delta = &AnthropicStreamDelta{
+			Type:        AnthropicStreamDeltaTypeInputJSON,
+			PartialJSON: arguments,
 		}
 
 	case schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, schemas.ResponsesStreamResponseTypeReasoningTextDelta:
@@ -3957,10 +4423,7 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			events = append(events, stopEvent)
 
 			// Clean up the tracking for this WebSearch item
-			if bifrostResp.Item.ID != nil {
-				streamState := getOrCreateAnthropicToResponsesStreamState(ctx)
-				delete(streamState.webSearchItemIDs, *bifrostResp.Item.ID)
-			}
+			delete(getOrCreateAnthropicToResponsesStreamState(ctx).webSearchItemIDs, reverseStreamItemKey(bifrostResp))
 
 			return events
 		}
@@ -4023,6 +4486,20 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 				wsAction = tm.Action.ResponsesWebSearchToolCallAction
 			}
 
+			// The result of a search called in the previous message: only its
+			// web_search_tool_result, at the index reserved on output_item.added. When
+			// output_item.added did open a server_tool_use here (an in_progress item that
+			// finished without a query), close it and emit the result below instead, so
+			// no second block starts at an open index.
+			if isWebSearchResultOnlyCall(bifrostResp.Item) &&
+				state.blockType(*serverIdx) != AnthropicContentBlockTypeServerToolUse {
+				resultBlock := webSearchToolResultStreamBlock(bifrostResp.Item, wsAction)
+				return []*AnthropicStreamEvent{
+					{Type: AnthropicStreamEventTypeContentBlockStart, Index: serverIdx, ContentBlock: resultBlock},
+					{Type: AnthropicStreamEventTypeContentBlockStop, Index: serverIdx},
+				}
+			}
+
 			// Deliver the completed query before closing the server_tool_use.
 			// It may not have been available on output_item.added.
 			if wsAction != nil && wsAction.Query != nil {
@@ -4047,49 +4524,18 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 				Index: serverIdx,
 			})
 
-			// 2. Emit the paired web_search_tool_result block at a fresh index.
-			if wsAction != nil && len(wsAction.Sources) > 0 {
+			// 2. Emit the paired web_search_tool_result block at a fresh index, also when
+			// the search found nothing: Anthropic sends one for every finished search, and
+			// a server_tool_use without it is rejected when the turn is sent back. A
+			// deferred search (closeDeferredWebSearch) has no result yet: the client sends
+			// the bare server_tool_use back and Anthropic runs the search then.
+			if !isWebSearchPendingCall(bifrostResp.Item) {
 				resultIndex := state.allocBlockIndex("")
-
-				var resultContentBlocks []AnthropicContentBlock
-				for _, source := range wsAction.Sources {
-					block := AnthropicContentBlock{
-						Type:             AnthropicContentBlockTypeWebSearchResult,
-						URL:              &source.URL,
-						EncryptedContent: source.EncryptedContent,
-						PageAge:          source.PageAge,
-					}
-					if source.Title != nil {
-						block.Title = source.Title
-					} else if source.URL != "" {
-						block.Title = schemas.Ptr(source.URL)
-					}
-					resultContentBlocks = append(resultContentBlocks, block)
-				}
-
-				resultBlock := &AnthropicContentBlock{
-					Type:      AnthropicContentBlockTypeWebSearchToolResult,
-					ToolUseID: providerUtils.SanitizeAnthropicToolUseIDPtr(bifrostResp.Item.ID), // Link to the server_tool_use block
-					Content:   &AnthropicContent{ContentBlocks: resultContentBlocks},
-				}
-				// Carry the programmatic-tool-calling caller onto the result too.
-				if tm != nil && tm.Caller != nil {
-					resultBlock.Caller = &AnthropicToolCaller{
-						Type:   AnthropicToolCallerType(tm.Caller.Type),
-						ToolID: providerUtils.SanitizeAnthropicToolUseIDPtr(tm.Caller.ToolID),
-					}
-				}
+				resultBlock := webSearchToolResultStreamBlock(bifrostResp.Item, wsAction)
 				events = append(events,
 					&AnthropicStreamEvent{Type: AnthropicStreamEventTypeContentBlockStart, Index: resultIndex, ContentBlock: resultBlock},
 					&AnthropicStreamEvent{Type: AnthropicStreamEventTypeContentBlockStop, Index: resultIndex},
 				)
-			} else if state.passthrough {
-				// A resultless or error web_search (no sources, max_uses_exceeded,
-				// web_search_tool_result_error, etc.) still consumed a content-block
-				// index upstream. On the passthrough path, later non-server-tool frames
-				// may be forwarded raw, so consume that hidden index to keep the
-				// converter's next allocated index in lockstep with upstream.
-				_ = state.allocBlockIndex("")
 			}
 
 			return events
@@ -4127,6 +4573,16 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			var events []*AnthropicStreamEvent
 			blocks := convertBifrostCodeExecCallToAnthropicBlocks(bifrostResp.Item)
 			state := getOrCreateAnthropicToResponsesStreamState(ctx)
+
+			// The result of a call from the previous message: only its *_tool_result,
+			// at the index reserved on output_item.added.
+			if isCodeExecResultOnlyCall(bifrostResp.Item) && len(blocks) == 1 {
+				idx := state.blockIndexFor(reverseStreamItemKey(bifrostResp))
+				return []*AnthropicStreamEvent{
+					{Type: AnthropicStreamEventTypeContentBlockStart, Index: idx, ContentBlock: &blocks[0]},
+					{Type: AnthropicStreamEventTypeContentBlockStop, Index: idx},
+				}
+			}
 
 			// For python/bash the server_tool_use block was already closed early on
 			// code.done. text_editor (and any item not closed there) is still open —
@@ -4330,7 +4786,7 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 		// Other code interpreter lifecycle events have no Anthropic equivalent.
 		return nil
 
-	case schemas.ResponsesStreamResponseTypeProviderRawEvent:
+	case schemas.ResponsesStreamResponseTypeProviderRawEvent, schemas.ResponsesStreamResponseTypeInteractionEvent:
 		// Raw-only carrier for an unmodeled provider event; it has no typed
 		// rendering. The integration's passthrough branch forwards the raw frame
 		// before this converter runs, so reaching here means the surface cannot
@@ -4367,7 +4823,7 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 					StopReason:   schemas.Ptr(reason),
 					StopSequence: stopSequence,
 				}
-			} else if reason := anthropicStopReasonFromIncompleteDetails(bifrostResp.Response.IncompleteDetails); reason != "" {
+			} else if reason := AnthropicStopReasonFromIncompleteDetails(bifrostResp.Response.IncompleteDetails); reason != "" {
 				// A truncated turn carrying only incomplete_details must not report end_turn.
 				anthropicContentDeltaEvent.Delta = &AnthropicStreamDelta{
 					StopReason:   schemas.Ptr(reason),
@@ -4423,11 +4879,15 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 
 	case schemas.ResponsesStreamResponseTypeMCPCallCompleted:
 		// MCP call completed - emit content_block_stop
+		state := getOrCreateAnthropicToResponsesStreamState(ctx)
+		key := reverseStreamItemKey(bifrostResp)
+		state.clearEmittedTextProgress(key)
 		streamResp.Type = AnthropicStreamEventTypeContentBlockStop
-		streamResp.Index = getOrCreateAnthropicToResponsesStreamState(ctx).blockIndexFor(reverseStreamItemKey(bifrostResp))
+		streamResp.Index = state.blockIndexFor(key)
 
 	case schemas.ResponsesStreamResponseTypeMCPCallFailed:
 		// MCP call failed - emit error event
+		getOrCreateAnthropicToResponsesStreamState(ctx).clearEmittedTextProgress(reverseStreamItemKey(bifrostResp))
 		streamResp.Type = AnthropicStreamEventTypeError
 		errorMsg := "MCP call failed"
 		if bifrostResp.Message != nil {
@@ -4694,6 +5154,7 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 					Summary: summary,
 				}
 			}
+			params.Reasoning.BlockBinding = neutralThinkingBlockBinding(req.Thinking.BlockBinding)
 		} else if req.Thinking.Type == "between_tools" {
 			params.Reasoning = &schemas.ResponsesParametersReasoning{
 				Type: schemas.Ptr("between_tools"),
@@ -4853,6 +5314,12 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 
 // ToAnthropicResponsesRequest converts a BifrostRequest with Responses structure back to AnthropicMessageRequest
 func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest) (*AnthropicMessageRequest, error) {
+	return toAnthropicResponsesRequest(ctx, bifrostReq, false)
+}
+
+// toAnthropicResponsesRequest is ToAnthropicResponsesRequest; nativeStructuredOutput sends text.format
+// as output_config.format on hosts that otherwise get the synthetic tool.
+func toAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest, nativeStructuredOutput bool) (*AnthropicMessageRequest, error) {
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
@@ -4924,9 +5391,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 		}
 		if bifrostReq.Params.Text != nil {
+			synthetic := ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider)
+			// Citations cannot be used together with Structured Outputs in anthropic.
+			hasCitationsEnabled := !synthetic && responsesInputHasCitations(bifrostReq.Input)
+			native := nativeStructuredOutput && useNativeStructuredOutput(ctx, caps, capModel)
 			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format), so convert to a tool instead.
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) {
+			// (output_config.format) unless the key opts in, so convert to a tool instead.
+			if synthetic && !native {
 				if bifrostReq.Params.Text.Format != nil {
 					responseFormatTool, err := convertResponsesTextFormatToTool(ctx, bifrostReq.Params.Text)
 					if err != nil {
@@ -4948,36 +5419,12 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 						}
 					}
 				}
-			} else {
-				// Citations cannot be used together with Structured Outputs in anthropic.
-				hasCitationsEnabled := false
-				// loop over input messages and check if any message has citations enabled
-				for _, message := range bifrostReq.Input {
-					if message.Content == nil || message.Content.ContentBlocks == nil {
-						continue
-					}
-					if message.Content.ContentBlocks != nil {
-						for _, block := range message.Content.ContentBlocks {
-							if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
-								block.Citations != nil &&
-								block.Citations.Enabled != nil &&
-								*block.Citations.Enabled {
-								hasCitationsEnabled = true
-								break
-							}
-						}
-					}
-					if hasCitationsEnabled {
-						break
-					}
-				}
-				if !hasCitationsEnabled {
-					// Use GA structured outputs (output_config.format) instead of beta (output_format)
-					outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
-					if outputFormat != nil {
-						anthropicReq.OutputConfig = &AnthropicOutputConfig{
-							Format: outputFormat,
-						}
+			} else if !hasCitationsEnabled {
+				// Use GA structured outputs (output_config.format) instead of beta (output_format)
+				outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
+				if outputFormat != nil {
+					anthropicReq.OutputConfig = &AnthropicOutputConfig{
+						Format: outputFormat,
 					}
 				}
 			}
@@ -5198,7 +5645,7 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 			if speed, ok := schemas.SafeExtractStringPointer(bifrostReq.Params.ExtraParams["speed"]); ok {
 				delete(anthropicReq.ExtraParams, "speed")
-				if caps.SupportsFastMode(DefaultSupportsFastMode(capModel)) {
+				if caps.SupportsFastMode(DefaultSupportsFastMode(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)) {
 					anthropicReq.Speed = speed
 				}
 			}
@@ -5315,10 +5762,48 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 
 		forcedToolChoiceRejected := !forcedToolChoiceSupported && bifrostReq.Params.ToolChoice.IsForced()
 
-		// Convert tool choice
-		if bifrostReq.Params.ToolChoice != nil && !forcedToolChoiceRejected {
+		// Convert tool choice. allowed_tools narrows the declarations even when the model rejects a
+		// forced choice; only a forced choice itself is then dropped.
+		if bifrostReq.Params.ToolChoice != nil {
 			anthropicToolChoice := convertResponsesToolChoiceToAnthropic(bifrostReq.Params.ToolChoice)
-			if anthropicToolChoice != nil {
+			if choice := bifrostReq.Params.ToolChoice.ResponsesToolChoiceStruct; anthropicToolChoice != nil && choice != nil &&
+				choice.Type == schemas.ResponsesToolChoiceTypeAllowedTools {
+				// Function/custom selectors narrow by name; any other selector (mcp, image_generation)
+				// permits a server tool, which is never filtered, so it rules out "none".
+				named := make([]schemas.ChatToolChoiceAllowedToolsTool, 0, len(choice.Tools))
+				otherSelected := false
+				for _, allowedTool := range choice.Tools {
+					switch allowedTool.Type {
+					case "", string(schemas.ResponsesToolTypeFunction), string(schemas.ResponsesToolTypeCustom):
+						if allowedTool.Name != nil && *allowedTool.Name != "" {
+							named = append(named, schemas.ChatToolChoiceAllowedToolsTool{Type: allowedTool.Type, Function: schemas.ChatToolChoiceFunction{Name: *allowedTool.Name}})
+						}
+					default:
+						otherSelected = true
+					}
+				}
+				if len(named) > 0 || otherSelected {
+					// The synthetic structured-output tool is the gateway's, not the caller's to exclude.
+					if structuredOutputTool, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok && structuredOutputTool != "" {
+						named = append(named, schemas.ChatToolChoiceAllowedToolsTool{Function: schemas.ChatToolChoiceFunction{Name: structuredOutputTool}})
+					}
+					if len(named) > 0 {
+						anthropicReq.Tools = filterToolsByAllowed(anthropicReq.Tools, named)
+					} else {
+						serverTools := make([]AnthropicTool, 0, len(anthropicReq.Tools))
+						for _, tool := range anthropicReq.Tools {
+							if tool.Type != nil || tool.MCPToolset != nil {
+								serverTools = append(serverTools, tool)
+							}
+						}
+						anthropicReq.Tools = serverTools
+					}
+					if !otherSelected && countFunctionTools(anthropicReq.Tools) == 0 {
+						anthropicToolChoice.Type = "none"
+					}
+				}
+			}
+			if anthropicToolChoice != nil && (!forcedToolChoiceRejected || anthropicToolChoice.Type == "none") {
 				anthropicReq.ToolChoice = anthropicToolChoice
 			}
 		}
@@ -5337,6 +5822,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 		if bifrostReq.Provider == schemas.DeepSeek && anthropicReq.ToolChoice != nil &&
 			anthropicReq.ToolChoice.Type == "tool" {
 			anthropicReq.Thinking = &AnthropicThinking{Type: "disabled"}
+		}
+
+		// Attached once the thinking mode is final; stripUnsupportedAnthropicFields drops it on a
+		// host without the beta.
+		if bifrostReq.Params.Reasoning != nil && bifrostReq.Params.Reasoning.BlockBinding != nil &&
+			anthropicReq.Thinking != nil && thinkingTypeTakesBlockBinding(anthropicReq.Thinking.Type) {
+			anthropicReq.Thinking.BlockBinding = anthropicThinkingBlockBinding(bifrostReq.Params.Reasoning.BlockBinding)
 		}
 	}
 
@@ -5380,6 +5872,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 		anthropicReq.Messages = anthropicMessages
 	}
 
+	// An opted-in request whose messages Claude rejects beside output_config.format is built
+	// again with the synthetic tool.
+	if nativeStructuredOutput && anthropicReq.OutputConfig != nil && anthropicReq.OutputConfig.Format != nil &&
+		!nativeStructuredOutputAccepted(anthropicReq.Messages) {
+		return toAnthropicResponsesRequest(ctx, bifrostReq, false)
+	}
+
 	// See the same call in ToAnthropicChatRequest: over the cap the provider rejects the request
 	// outright, so trim the earliest markers instead of failing.
 	clampAnthropicCacheBreakpoints(anthropicReq)
@@ -5415,19 +5914,19 @@ func ConvertAnthropicUsageToBifrostUsage(anthropicUsage *AnthropicUsage) *schema
 	}
 
 	// Handle cache creation tokens
-	if billable.CacheCreationInputTokens > 0 {
+	if cacheCreation := anthropicCacheCreationTotal(billable); cacheCreation > 0 {
 		if bifrostUsage.InputTokensDetails == nil {
 			bifrostUsage.InputTokensDetails = &schemas.ResponsesResponseInputTokens{}
 		}
-		bifrostUsage.InputTokensDetails.CachedWriteTokens = billable.CacheCreationInputTokens
+		bifrostUsage.InputTokensDetails.CachedWriteTokens = cacheCreation
 		if billable.CacheCreation.Ephemeral5mInputTokens > 0 || billable.CacheCreation.Ephemeral1hInputTokens > 0 {
 			bifrostUsage.InputTokensDetails.CachedWriteTokenDetails = &schemas.ChatCachedWriteTokenDetails{
 				CachedWriteTokens5m: billable.CacheCreation.Ephemeral5mInputTokens,
 				CachedWriteTokens1h: billable.CacheCreation.Ephemeral1hInputTokens,
 			}
 		}
-		bifrostUsage.InputTokens = bifrostUsage.InputTokens + billable.CacheCreationInputTokens
-		bifrostUsage.TotalTokens = bifrostUsage.TotalTokens + billable.CacheCreationInputTokens
+		bifrostUsage.InputTokens = bifrostUsage.InputTokens + cacheCreation
+		bifrostUsage.TotalTokens = bifrostUsage.TotalTokens + cacheCreation
 	}
 
 	// Propagate server tool use (web search) counts
@@ -5584,7 +6083,10 @@ func (response *AnthropicMessageResponse) ToBifrostResponsesResponse(ctx *schema
 				ContentBlocks: response.Content,
 			},
 		}
-		outputMessages := ConvertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false)
+		// A Claude turn keeps each thinking run at its position, so the output replayed as
+		// the next request's input (or returned on /anthropic/v1/messages) keeps every
+		// signed thinking block after the content it was produced after.
+		outputMessages := convertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false, schemas.IsAnthropicModel(response.Model))
 		if len(outputMessages) > 0 {
 			// Lift the response-level code-execution container onto every
 			// code_interpreter_call so it round-trips (id is neutral; expiry is carried).
@@ -5673,6 +6175,9 @@ func (response *AnthropicMessageResponse) ToBifrostResponsesResponse(ctx *schema
 	if response.Diagnostics != nil {
 		bifrostResp.Diagnostics = response.Diagnostics
 	}
+	if response.InputTransformations != nil {
+		bifrostResp.InputTransformations = response.InputTransformations
+	}
 
 	// Forward safeguard_results (Claude Code auto-mode classifier) opaquely so the
 	// Anthropic egress can restore it byte-for-byte.
@@ -5749,7 +6254,7 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 	// Stop reason precedence: StopReason > IncompleteDetails > tool_use inference > end_turn.
 	if bifrostResp.StopReason != nil {
 		anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*bifrostResp.StopReason), bifrostResp.StopSequence)
-	} else if reason := anthropicStopReasonFromIncompleteDetails(bifrostResp.IncompleteDetails); reason != "" {
+	} else if reason := AnthropicStopReasonFromIncompleteDetails(bifrostResp.IncompleteDetails); reason != "" {
 		// OpenAI-shaped providers never send stop_reason; a turn truncated by the
 		// output cap or a content filter carries only incomplete_details. Reporting
 		// end_turn there hides the truncation from the client (#6782).
@@ -5784,6 +6289,9 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 
 	if bifrostResp.Diagnostics != nil {
 		anthropicResp.Diagnostics = bifrostResp.Diagnostics
+	}
+	if bifrostResp.InputTransformations != nil {
+		anthropicResp.InputTransformations = bifrostResp.InputTransformations
 	}
 
 	// Restore safeguard_results (Claude Code auto-mode classifier) forwarded
@@ -5860,8 +6368,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	// A system message encountered after the conversation starts is emitted as
 	// role:"system" in the messages array when the provider+model supports it.
 	seenConversation := false
-	midConvSystemSupported := isRequestMessage && caps.SupportsMidConversationSystem(
-		DefaultSupportsMidConversationSystem(caps.Provider(), caps.Model()))
+	midConvSystemSupported := isRequestMessage && midConversationSystemSupported(caps)
 	// Per-message effort (output_config.effort on a role:"system" message) is a separate,
 	// narrower gate: models without per-turn effort 400 on the field, so the override is
 	// dropped fail-soft for them rather than forwarded.
@@ -5875,6 +6382,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	// api-docs.deepseek.com/guides/kv_cache), so hoisting collapses it the same way. The
 	// <system-reminder> envelope is plain text those models read fine.
 	inlineMidConvSystem := isRequestMessage
+	trimInlineJoin := caps.StripsUserTurnTrailingWhitespace(DefaultStripsUserTurnTrailingWhitespace(caps.Model()))
 
 	var anthropicMessages []AnthropicMessage
 	var systemContent *AnthropicContent
@@ -5912,24 +6420,6 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	// its earlier actions, which need a filler tool_result beside the one screenshot.
 	computerCallFillerIDs := make(map[string][]string)
 
-	// midConvPlacementOK reports whether a mid-conversation system message at input index i can
-	// legally be forwarded as role:"system". Anthropic enforces two clauses and rejects a
-	// violation of either with "messages.N: role 'system' must follow a 'user' message ...":
-	// the turn must FOLLOW a user message (or an assistant message ending in server-tool use),
-	// and it must be either the last entry or be followed by an assistant turn.
-	//
-	// The check is deliberately conservative — it looks at what has actually been emitted rather
-	// than trying to predict how the remaining input items will map to output messages, and it
-	// recognizes the assistant-ending-in-server-tool-result exception only by the last emitted
-	// block's type. A false negative costs little for text (the caller falls back to inlining,
-	// which is cache-preserving and always accepted) but drops tool-change blocks, which the
-	// inline form cannot carry. A false positive would be a 400.
-	//
-	// "Consecutive system messages are accepted and treated as a single system section, which
-	// follows the same placement rule as a whole" (Anthropic docs), so the trailing run of
-	// already-emitted role:"system" messages (an effort-only override, an earlier reminder) is
-	// skipped before requiring the user turn; without that, the second member of a system
-	// group would be judged against its sibling and inlined, dropping its override.
 	// droppedAsEmpty reports whether a user/assistant input item leaves no message on the
 	// wire because all of its text is empty (convertBifrostMessageToAnthropicMessage returns
 	// nil for it). Turn-shape checks below must not count it. Pending thinking flushes at a
@@ -5960,43 +6450,6 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			}
 		}
 		return true
-	}
-
-	midConvPlacementOK := func(i int) bool {
-		prev := len(anthropicMessages) - 1
-		for prev >= 0 && anthropicMessages[prev].Role == AnthropicMessageRoleSystem {
-			prev--
-		}
-		if prev < 0 {
-			return false
-		}
-		switch anthropicMessages[prev].Role {
-		case AnthropicMessageRoleUser:
-		case AnthropicMessageRoleAssistant:
-			// The documented exception: an assistant turn that ends in a server tool
-			// result (web_search, web_fetch, code_execution, tool_search, advisor, MCP).
-			// Recognised explicitly because the inline fallback cannot carry a
-			// tool_addition / tool_removal, so a false negative here silently drops it.
-			if !endsInServerToolResult(anthropicMessages[prev].Content) {
-				return false
-			}
-		default:
-			return false
-		}
-		// The trailing clause is judged at the END of the group too: skip the input items
-		// that will join this system section, then require end-of-messages or an assistant
-		// turn. Judging the first member by its system sibling would inline it.
-		next := i + 1
-		for next < len(bifrostMessages) && ((bifrostMessages[next].Role != nil &&
-			(*bifrostMessages[next].Role == schemas.ResponsesInputMessageRoleSystem ||
-				*bifrostMessages[next].Role == schemas.ResponsesInputMessageRoleDeveloper)) ||
-			droppedAsEmpty(&bifrostMessages[next])) {
-			next++
-		}
-		if next == len(bifrostMessages) {
-			return true
-		}
-		return bifrostMessages[next].Role != nil && *bifrostMessages[next].Role == schemas.ResponsesInputMessageRoleAssistant
 	}
 
 	// hasConversationTurn reports whether a user or assistant message has been emitted. An
@@ -6110,6 +6563,16 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		appendOrphanToolResultsAsUserText(orphaned)
 	}
 
+	// openGroupCallIDs returns the call ids of the latest tool call group whose results are not yet flushed.
+	openGroupCallIDs := func() map[string]bool {
+		for i := len(toolCallGroups) - 1; i >= 0; i-- {
+			if !toolCallGroups[i].flushed {
+				return toolCallGroups[i].toolCallIDs
+			}
+		}
+		return nil
+	}
+
 	// Helper to flush pending tool calls with tool call ID tracking
 	flushPendingToolCallsWithTracking := func() {
 		if len(pendingToolCalls) > 0 && currentAssistantMessage != nil {
@@ -6140,6 +6603,19 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		}
 	}
 
+	// queuePendingReasoning moves buffered reasoning into the assistant turn being built,
+	// after any tool block already queued. Reasoning is still buffered only if it arrived
+	// after those blocks, and a thinking block's signature binds to the content before it,
+	// so moving it ahead of an earlier call makes Anthropic reject the replayed turn
+	// ("thinking blocks ... cannot be modified"). With nothing queued it opens the turn,
+	// which satisfies the rule that a thinking turn starts with thinking, not tool_use.
+	queuePendingReasoning := func() {
+		if len(pendingReasoningContentBlocks) > 0 {
+			pendingToolCalls = append(pendingToolCalls, pendingReasoningContentBlocks...)
+			pendingReasoningContentBlocks = nil
+		}
+	}
+
 	trimIndex := len(bifrostMessages)
 	if isRequestMessage && ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) == false {
 		for trimIndex > 0 {
@@ -6158,6 +6634,11 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		if msg.Type != nil {
 			msgType = *msg.Type
 		}
+		// Codex's roleless agent_message has no Claude equivalent: send it as a user turn, as Gemini does (#10258).
+		agentMessage := msgType == schemas.ResponsesMessageTypeAgentMessage && msg.Role == nil
+		if agentMessage {
+			msgType, msg.Type, msg.Role = schemas.ResponsesMessageTypeMessage, nil, new(schemas.ResponsesInputMessageRoleUser)
+		}
 
 		// Skip trailing assistant messages.
 		if isRequestMessage && i >= trimIndex {
@@ -6166,6 +6647,26 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 		switch msgType {
 		case schemas.ResponsesMessageTypeMessage:
+			// A user message between the outputs of one turn's parallel calls (a client attaching a
+			// file the first call read) waits for the outputs still to come: Anthropic needs every
+			// tool_use answered in the next message, so the results lead and the user content follows.
+			if (msg.Role == nil || *msg.Role == schemas.ResponsesInputMessageRoleUser) &&
+				len(pendingToolResultBlocks) > 0 && openCallAnsweredLater(bifrostMessages[i+1:], pendingToolResultBlocks, openGroupCallIDs()) {
+				// Reasoning still pending goes out as its own assistant message ahead of the held
+				// content, the same place it takes when the user message follows the last output.
+				if len(pendingReasoningContentBlocks) > 0 {
+					pendingToolOutputTexts = append(pendingToolOutputTexts, AnthropicMessage{
+						Role:    AnthropicMessageRoleAssistant,
+						Content: AnthropicContent{ContentBlocks: pendingReasoningContentBlocks},
+					})
+					pendingReasoningContentBlocks = nil
+				}
+				if held := convertBifrostMessageToAnthropicMessage(caps, &msg, &pendingReasoningContentBlocks); held != nil {
+					pendingToolOutputTexts = append(pendingToolOutputTexts, *held)
+					seenConversation = true
+				}
+				continue
+			}
 			// Flush any pending tool results before processing other message types
 			flushPendingToolResults()
 
@@ -6220,8 +6721,11 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 					continue
 				}
 				switch {
-				case seenConversation && midConvSystemSupported && midConvPlacementOK(i):
+				case seenConversation && midConvSystemSupported:
 					// Mid-conversation system message — emit as role:"system" in messages array.
+					// Placement is checked once the whole list is built, against the messages
+					// actually emitted (enforceMidConversationSystemPlacement): the input item
+					// after this one does not tell what lands next to it on the wire.
 					anthropicMessages = append(anthropicMessages, AnthropicMessage{
 						Role:         AnthropicMessageRoleSystem,
 						Content:      *content,
@@ -6233,6 +6737,9 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 					// instead of collapsing the prefix from the system block. The override goes
 					// first: effort applies "from the next user turn on", so the reply to the
 					// reminder turn already runs at the new level, as the native item would.
+					if trimInlineJoin {
+						trimUserTurnTail(anthropicMessages)
+					}
 					appendEffortOnly()
 					if inlined := inlineMidConversationSystem(content); inlined != nil {
 						anthropicMessages = append(anthropicMessages, *inlined)
@@ -6299,16 +6806,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 				}
 			}
 
-			// Place pending reasoning blocks BEFORE the tool_use that follows them. Reasoning is
-			// still buffered here only if it arrived after any tool call already in
-			// pendingToolCalls, so it goes after those calls: prepending it ahead of them would
-			// relocate a signed thinking block of an interleaved turn (issue #7768). With no
-			// tool call pending this is the front of the turn, which the Anthropic/Bedrock rule
-			// (the first block must be thinking or redacted_thinking, NOT tool_use) needs.
-			if len(pendingReasoningContentBlocks) > 0 {
-				pendingToolCalls = append(pendingToolCalls, pendingReasoningContentBlocks...)
-				pendingReasoningContentBlocks = nil
-			}
+			queuePendingReasoning()
 
 			toolUseBlock := convertBifrostFunctionCallToAnthropicToolUse(ctx, &msg)
 			if toolUseBlock != nil {
@@ -6402,13 +6900,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 				}
 			}
 
-			// Prepend any pending reasoning blocks to ensure they come BEFORE tool_use blocks
-			if len(pendingReasoningContentBlocks) > 0 {
-				copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-				copy(copied, pendingReasoningContentBlocks)
-				pendingToolCalls = append(copied, pendingToolCalls...)
-				pendingReasoningContentBlocks = nil
-			}
+			queuePendingReasoning()
 
 			computerToolUseBlocks := convertBifrostComputerCallToAnthropicToolUse(&msg)
 			for i, computerToolUseBlock := range computerToolUseBlocks {
@@ -6440,13 +6932,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						}
 					}
 
-					// Prepend any pending reasoning blocks to ensure they come BEFORE tool_use blocks
-					if len(pendingReasoningContentBlocks) > 0 {
-						copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-						copy(copied, pendingReasoningContentBlocks)
-						pendingToolCalls = append(copied, pendingToolCalls...)
-						pendingReasoningContentBlocks = nil
-					}
+					queuePendingReasoning()
 
 					mcpToolUseBlock := convertBifrostMCPCallToAnthropicToolUse(&msg)
 					if mcpToolUseBlock != nil {
@@ -6482,13 +6968,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 				}
 			}
 
-			// Prepend any pending reasoning blocks to ensure they come BEFORE tool_use blocks
-			if len(pendingReasoningContentBlocks) > 0 {
-				copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-				copy(copied, pendingReasoningContentBlocks)
-				pendingToolCalls = append(copied, pendingToolCalls...)
-				pendingReasoningContentBlocks = nil
-			}
+			queuePendingReasoning()
 
 			mcpApprovalBlock := convertBifrostMCPApprovalToAnthropicToolUse(&msg)
 			if mcpApprovalBlock != nil {
@@ -6518,13 +6998,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 					}
 				}
 
-				// Prepend any pending reasoning blocks to ensure they come BEFORE tool blocks
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 
 				// Add the web search blocks (server_tool_use + web_search_tool_result)
 				pendingToolCalls = append(pendingToolCalls, webSearchBlocks...)
@@ -6549,12 +7023,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, advisorBlocks...)
 				if advisorBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6576,12 +7045,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, toolSearchBlocks...)
 				if toolSearchBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6602,12 +7066,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, codeExecBlocks...)
 				if codeExecBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6626,12 +7085,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, webFetchBlocks...)
 				if webFetchBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6705,6 +7159,22 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 	// Flush any remaining pending tool calls (with tracking)
 	flushPendingToolCallsWithTracking()
+
+	// A response can end in thinking (a max_tokens stop after the model thought), and that
+	// reasoning has no later item to join. It goes out last, after every committed block, so
+	// the response keeps what the model produced in order. A request leaves it out: a
+	// replayed turn may not end in thinking.
+	if !isRequestMessage && len(pendingReasoningContentBlocks) > 0 {
+		anthropicMessages = append(anthropicMessages, AnthropicMessage{
+			Role:    AnthropicMessageRoleAssistant,
+			Content: AnthropicContent{ContentBlocks: pendingReasoningContentBlocks},
+		})
+		pendingReasoningContentBlocks = nil
+	}
+
+	if midConvSystemSupported {
+		anthropicMessages = enforceMidConversationSystemPlacement(anthropicMessages, trimInlineJoin)
+	}
 
 	// Trim trailing whitespace from the last assistant message
 	// ContentStr is converted to a single text ContentBlock during message conversion
@@ -6895,8 +7365,9 @@ func anthropicToolUseBlockToResponsesMessage(toolBlock *AnthropicContentBlock, i
 		Status:       schemas.Ptr("completed"),
 		CacheControl: toolBlock.CacheControl,
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{
-			CallID: toolBlock.ID,
-			Name:   toolBlock.Name,
+			CallID:      toolBlock.ID,
+			Name:        toolBlock.Name,
+			ToolsetName: toolBlock.ToolsetName,
 		},
 	}
 	if isOutputMessage {
@@ -7361,6 +7832,112 @@ func endsInServerToolResult(content AnthropicContent) bool {
 		AnthropicContentBlockTypeAdvisorToolResult,
 		AnthropicContentBlockTypeMCPToolResult:
 		return true
+	}
+	return false
+}
+
+// enforceMidConversationSystemPlacement inlines every native role:"system" run in msgs that
+// breaks Anthropic's placement rule, which it rejects with "messages.N: role 'system' must
+// follow a 'user' message ...". A run of consecutive system messages is one system section
+// (Anthropic docs): it must follow a user message, or an assistant message ending in a server
+// tool result, and must either end msgs or be followed by an assistant message.
+//
+// It judges the emitted messages rather than the input items, because an item's role does not
+// say what lands next to it on the wire: a tool_use-led assistant reply arrives as a role-less
+// function_call item, reasoning and tool calls merge into one assistant turn, and empty items
+// emit nothing. Deciding on the input made the same reminder native while it was last and
+// inlined once a reply followed it, which broke the cached prefix at that reminder every turn.
+//
+// An inlined member takes exactly the form the converter's inline branch gives it: the user
+// text it joins is trimmed when trimJoin is set, an output_config override goes out first as an
+// effort-only system message, and the text is wrapped by inlineMidConversationSystem
+// (tool_addition / tool_removal blocks cannot ride a user turn and are dropped, as there).
+// Effort-only members are exempt from placement and stay as they are. Returns msgs itself,
+// without allocating, when every run is placed legally.
+func enforceMidConversationSystemPlacement(msgs []AnthropicMessage, trimJoin bool) []AnthropicMessage {
+	var out []AnthropicMessage // nil until the first run that must be inlined
+	for i := 0; i < len(msgs); {
+		if msgs[i].Role != AnthropicMessageRoleSystem {
+			if out != nil {
+				out = append(out, msgs[i])
+			}
+			i++
+			continue
+		}
+		end := i
+		for end < len(msgs) && msgs[end].Role == AnthropicMessageRoleSystem {
+			end++
+		}
+		if midConvSystemRunPlaced(msgs, i, end) || !systemRunHasContent(msgs[i:end]) {
+			if out != nil {
+				out = append(out, msgs[i:end]...)
+			}
+			i = end
+			continue
+		}
+		if out == nil {
+			out = make([]AnthropicMessage, i, len(msgs)+end-i)
+			copy(out, msgs[:i])
+		}
+		for _, m := range msgs[i:end] {
+			if isEffortOnlySystemMessage(&m) {
+				out = append(out, m)
+				continue
+			}
+			if trimJoin {
+				trimUserTurnTail(out)
+			}
+			if m.OutputConfig != nil {
+				out = append(out, AnthropicMessage{
+					Role:         AnthropicMessageRoleSystem,
+					Content:      AnthropicContent{ContentBlocks: []AnthropicContentBlock{}},
+					OutputConfig: m.OutputConfig,
+				})
+			}
+			if inlined := inlineMidConversationSystem(&m.Content); inlined != nil {
+				out = append(out, *inlined)
+			}
+		}
+		i = end
+	}
+	if out == nil {
+		return msgs
+	}
+	return out
+}
+
+// midConvSystemRunPlaced reports whether the system run msgs[start:end] meets both placement
+// clauses. The run is maximal, so msgs[start-1] and msgs[end] are not system messages.
+func midConvSystemRunPlaced(msgs []AnthropicMessage, start, end int) bool {
+	if start == 0 {
+		return false
+	}
+	switch prev := msgs[start-1]; prev.Role {
+	case AnthropicMessageRoleUser:
+	case AnthropicMessageRoleAssistant:
+		if !endsInServerToolResult(prev.Content) {
+			return false
+		}
+	default:
+		return false
+	}
+	return end == len(msgs) || msgs[end].Role == AnthropicMessageRoleAssistant
+}
+
+// isEffortOnlySystemMessage reports whether a role:"system" message carries only a per-message
+// output_config, the form exempt from the placement rule.
+func isEffortOnlySystemMessage(m *AnthropicMessage) bool {
+	return m.OutputConfig != nil && len(m.Content.ContentBlocks) == 0 &&
+		(m.Content.ContentStr == nil || *m.Content.ContentStr == "")
+}
+
+// systemRunHasContent reports whether any member of a system run carries more than an
+// output_config, i.e. whether the placement rule applies to the run at all.
+func systemRunHasContent(run []AnthropicMessage) bool {
+	for i := range run {
+		if !isEffortOnlySystemMessage(&run[i]) {
+			return true
+		}
 	}
 	return false
 }
@@ -8062,9 +8639,11 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 		case AnthropicContentBlockTypeServerToolUse:
 			// Check if it's a web_search tool
 			if block.Name != nil && *block.Name == string(AnthropicToolNameWebSearch) {
+				// in_progress until its web_search_tool_result arrives (attachWebSearchSourcesToCall):
+				// a call with no result is a search Anthropic deferred, not a finished one.
 				bifrostMsg := schemas.ResponsesMessage{
 					Type:                 schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
-					Status:               schemas.Ptr("completed"),
+					Status:               schemas.Ptr("in_progress"),
 					ResponsesToolMessage: &schemas.ResponsesToolMessage{},
 				}
 
@@ -8170,9 +8749,11 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 		case AnthropicContentBlockTypeCodeExecutionToolResult,
 			AnthropicContentBlockTypeBashCodeExecutionToolResult,
 			AnthropicContentBlockTypeTextEditorCodeExecutionToolResult:
-			// Fold the code-execution result onto the matching code_interpreter_call.
-			if block.ToolUseID != nil {
-				attachAnthropicCodeExecutionResult(bifrostMessages, *block.ToolUseID, block)
+			// Fold the code-execution result onto the matching code_interpreter_call. The
+			// result of a deferred call has none in this message and is kept result-only.
+			if block.ToolUseID != nil &&
+				!attachAnthropicCodeExecutionResult(bifrostMessages, *block.ToolUseID, block) && isOutputMessage {
+				bifrostMessages = append(bifrostMessages, newCodeExecResultOnlyCall(*block.ToolUseID, block))
 			}
 
 		case AnthropicContentBlockTypeAdvisorToolResult:
@@ -8209,9 +8790,12 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 			}
 
 		case AnthropicContentBlockTypeWebSearchToolResult:
-			// Find the corresponding web_search_call by tool_use_id
-			if block.ToolUseID != nil {
-				attachWebSearchSourcesToCall(bifrostMessages, *block.ToolUseID, block, true)
+			// Find the corresponding web_search_call by tool_use_id. A deferred search's
+			// result opens the next assistant message, apart from its server_tool_use, and
+			// is kept as a result-only call so the turn replays exactly as Anthropic sent it.
+			if block.ToolUseID != nil &&
+				!attachWebSearchSourcesToCall(bifrostMessages, *block.ToolUseID, block, true) && isOutputMessage {
+				bifrostMessages = append(bifrostMessages, newWebSearchResultOnlyCall(*block.ToolUseID, block, true))
 			}
 
 		case AnthropicContentBlockTypeToolSearchToolResult:
@@ -8369,6 +8953,31 @@ func perMessageOutputConfigFor(msg *schemas.ResponsesMessage, supported bool) *A
 		return &AnthropicMessageOutputConfig{Effort: schemas.Ptr(effort)}
 	}
 	return nil
+}
+
+// hoistPerMessageEffort sets the top-level effort to the per-message effort in effect when the
+// target cannot carry it and the conversion dropped it (perMessageOutputConfigFor). It runs after
+// restoreNativeAnthropicRequestSurface, which clears an effort the caller did not send top-level.
+// It walks input only when an item carries OutputConfig and the target cannot forward it.
+func hoistPerMessageEffort(req *AnthropicMessageRequest, input []schemas.ResponsesMessage, provider schemas.ModelProvider, capModel string) {
+	if !schemas.HasPerMessageOutputConfig(input) {
+		return
+	}
+	caps := schemas.ResolveModelCaps(provider, capModel)
+	if supportsPerMessageOutputConfig(caps) {
+		return
+	}
+	effort := schemas.PerMessageEffortInEffect(input)
+	if effort == "" {
+		return
+	}
+	var thinkingType string
+	if req.Thinking != nil {
+		thinkingType = req.Thinking.Type
+	}
+	if effort = hoistedPerMessageEffort(effort, thinkingType, caps); effort != "" {
+		setEffortOnOutputConfig(req, effort)
+	}
 }
 
 // convertBifrostMessageToAnthropicMessage converts a regular Bifrost message to Anthropic message
@@ -8880,7 +9489,45 @@ func convertBifrostMCPApprovalToAnthropicToolUse(msg *schemas.ResponsesMessage) 
 	return nil
 }
 
-// convertBifrostWebSearchCallToAnthropicBlocks converts a Bifrost web_search_call to Anthropic server_tool_use and web_search_tool_result blocks
+// webSearchToolResultStreamBlock builds the web_search_tool_result content block the reverse
+// stream emits for a finished web_search_call.
+func webSearchToolResultStreamBlock(item *schemas.ResponsesMessage, wsAction *schemas.ResponsesWebSearchToolCallAction) *AnthropicContentBlock {
+	resultContentBlocks := []AnthropicContentBlock{}
+	if wsAction != nil {
+		for _, source := range wsAction.Sources {
+			block := AnthropicContentBlock{
+				Type:             AnthropicContentBlockTypeWebSearchResult,
+				URL:              schemas.Ptr(source.URL),
+				EncryptedContent: source.EncryptedContent,
+				PageAge:          source.PageAge,
+			}
+			if source.Title != nil {
+				block.Title = source.Title
+			} else if source.URL != "" {
+				block.Title = schemas.Ptr(source.URL)
+			}
+			resultContentBlocks = append(resultContentBlocks, block)
+		}
+	}
+	resultBlock := &AnthropicContentBlock{
+		Type:      AnthropicContentBlockTypeWebSearchToolResult,
+		ToolUseID: providerUtils.SanitizeAnthropicToolUseIDPtr(item.ID), // Link to the server_tool_use block
+		Content:   &AnthropicContent{ContentBlocks: resultContentBlocks},
+	}
+	// Carry the programmatic-tool-calling caller onto the result too.
+	if tm := item.ResponsesToolMessage; tm != nil && tm.Caller != nil {
+		resultBlock.Caller = &AnthropicToolCaller{
+			Type:   AnthropicToolCallerType(tm.Caller.Type),
+			ToolID: providerUtils.SanitizeAnthropicToolUseIDPtr(tm.Caller.ToolID),
+		}
+	}
+	return resultBlock
+}
+
+// convertBifrostWebSearchCallToAnthropicBlocks converts a Bifrost web_search_call to Anthropic server_tool_use and web_search_tool_result blocks.
+// An in_progress call (a search Anthropic deferred) yields the bare server_tool_use, and a
+// result-only call (isWebSearchResultOnlyCall: the result of a search called in an earlier
+// assistant message) yields only the web_search_tool_result, so each turn is rebuilt as sent.
 func convertBifrostWebSearchCallToAnthropicBlocks(msg *schemas.ResponsesMessage) []AnthropicContentBlock {
 	if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.Action == nil || msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction == nil {
 		return nil
@@ -8896,30 +9543,39 @@ func convertBifrostWebSearchCallToAnthropicBlocks(msg *schemas.ResponsesMessage)
 		caller = &AnthropicToolCaller{Type: AnthropicToolCallerType(c.Type), ToolID: providerUtils.SanitizeAnthropicToolUseIDPtr(c.ToolID)}
 	}
 
-	// 1. Create server_tool_use block for the web search
-	serverToolUseBlock := AnthropicContentBlock{
-		Type:   AnthropicContentBlockTypeServerToolUse,
-		Name:   schemas.Ptr("web_search"),
-		Caller: caller,
-	}
+	// 1. Create server_tool_use block for the web search, unless it was sent in an earlier message
+	if !isWebSearchResultOnlyCall(msg) {
+		serverToolUseBlock := AnthropicContentBlock{
+			Type:   AnthropicContentBlockTypeServerToolUse,
+			Name:   schemas.Ptr("web_search"),
+			Caller: caller,
+		}
 
-	if msg.ID != nil {
-		serverToolUseBlock.ID = providerUtils.SanitizeAnthropicToolUseIDPtr(msg.ID)
-	}
+		if msg.ID != nil {
+			serverToolUseBlock.ID = providerUtils.SanitizeAnthropicToolUseIDPtr(msg.ID)
+		}
 
-	// Extract the query from the action
-	if action.Query != nil {
-		inputBytes, err := providerUtils.MarshalSorted(map[string]interface{}{
-			"query": *action.Query,
-		})
-		if err == nil {
-			serverToolUseBlock.Input = json.RawMessage(inputBytes)
+		// Extract the query from the action
+		if action.Query != nil {
+			inputBytes, err := providerUtils.MarshalSorted(map[string]interface{}{
+				"query": *action.Query,
+			})
+			if err == nil {
+				serverToolUseBlock.Input = json.RawMessage(inputBytes)
+			}
+		}
+
+		blocks = append(blocks, serverToolUseBlock)
+
+		// An in_progress call has no result yet: Anthropic deferred the search (it was called
+		// in the same turn as a client tool, or the turn paused) and runs it when the bare
+		// server_tool_use is sent back. A result block here would make it a finished search.
+		if isWebSearchPendingCall(msg) {
+			return blocks
 		}
 	}
 
-	blocks = append(blocks, serverToolUseBlock)
-
-	// 2. Always create web_search_tool_result block — Anthropic requires it alongside every server_tool_use.
+	// 2. Create web_search_tool_result block — Anthropic requires it alongside every finished server_tool_use.
 	// Without this block, the API returns: "web_search tool use was found without a corresponding web_search_tool_result block"
 	var resultBlocks []AnthropicContentBlock
 	for _, source := range action.Sources {
@@ -9538,9 +10194,10 @@ func buildBifrostCodeExecutionCall(block AnthropicContentBlock) schemas.Response
 	}
 
 	return schemas.ResponsesMessage{
-		Type:   schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
-		ID:     block.ID,
-		Status: schemas.Ptr("completed"),
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+		ID:   block.ID,
+		// in_progress until attachAnthropicCodeExecutionResult finds its result.
+		Status: schemas.Ptr("in_progress"),
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{
 			CallID:                           block.ID,
 			ResponsesCodeInterpreterToolCall: ci,
@@ -9549,10 +10206,65 @@ func buildBifrostCodeExecutionCall(block AnthropicContentBlock) schemas.Response
 	}
 }
 
+// newCodeExecResultOnlyCall builds the code_interpreter_call for a *_tool_result whose
+// server_tool_use was sent in an earlier assistant message (a call Anthropic deferred).
+func newCodeExecResultOnlyCall(toolUseID string, block AnthropicContentBlock) schemas.ResponsesMessage {
+	toolName := AnthropicToolNameCodeExecution
+	switch block.Type {
+	case AnthropicContentBlockTypeBashCodeExecutionToolResult:
+		toolName = AnthropicToolNameBashCodeExecution
+	case AnthropicContentBlockTypeTextEditorCodeExecutionToolResult:
+		toolName = AnthropicToolNameTextEditorCodeExecution
+	}
+	msgs := []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+		ID:   schemas.Ptr(toolUseID),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:                     schemas.Ptr(toolUseID),
+			ResponsesCodeExecutionCall: &schemas.ResponsesCodeExecutionCall{ToolName: string(toolName), ResultOnly: true},
+		},
+	}}
+	attachAnthropicCodeExecutionResult(msgs, toolUseID, block)
+	return msgs[0]
+}
+
+// isCodeExecResultOnlyCall reports whether msg is the late result of a deferred call.
+func isCodeExecResultOnlyCall(msg *schemas.ResponsesMessage) bool {
+	if msg == nil || msg.ResponsesToolMessage == nil {
+		return false
+	}
+	tm := msg.ResponsesToolMessage
+	return tm.ResponsesCodeExecutionCall != nil && tm.ResultOnly
+}
+
+// isCodeExecPendingCall reports whether msg is an Anthropic code-execution call with no
+// result yet (Anthropic deferred it), which replays as a bare server_tool_use. Calls of
+// other providers keep the synthesized result. The carry is absent on items replayed
+// through an OpenAI-format surface, so only the status, outputs and id are required.
+func isCodeExecPendingCall(msg *schemas.ResponsesMessage) bool {
+	if msg == nil || msg.Status == nil || *msg.Status != "in_progress" || msg.ResponsesToolMessage == nil {
+		return false
+	}
+	tm := msg.ResponsesToolMessage
+	if ci := tm.ResponsesCodeInterpreterToolCall; ci != nil && len(ci.Outputs) > 0 {
+		return false
+	}
+	if cec := tm.ResponsesCodeExecutionCall; cec != nil &&
+		(cec.ResultType != "" || cec.Stdout != nil || cec.Stderr != nil || cec.ReturnCode != nil || cec.ErrorCode != nil) {
+		return false
+	}
+	id := msg.ID
+	if tm.CallID != nil {
+		id = tm.CallID
+	}
+	return id != nil && strings.HasPrefix(*id, anthropicServerToolUseIDPrefix)
+}
+
 // attachAnthropicCodeExecutionResult finds the most recent code_interpreter_call
 // matching toolUseID and folds the *_tool_result block onto it — both the
-// Anthropic fidelity carry and the neutral code_interpreter outputs.
-func attachAnthropicCodeExecutionResult(msgs []schemas.ResponsesMessage, toolUseID string, block AnthropicContentBlock) {
+// Anthropic fidelity carry and the neutral code_interpreter outputs. It reports
+// whether a matching call was found.
+func attachAnthropicCodeExecutionResult(msgs []schemas.ResponsesMessage, toolUseID string, block AnthropicContentBlock) bool {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		msg := &msgs[i]
 		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeCodeInterpreterCall {
@@ -9632,17 +10344,20 @@ func attachAnthropicCodeExecutionResult(msgs []schemas.ResponsesMessage, toolUse
 			}
 		}
 
+		msg.Status = schemas.Ptr("completed")
 		if carry.ErrorCode != nil {
 			msg.Status = schemas.Ptr("failed")
 		}
-		return
+		return true
 	}
+	return false
 }
 
 // convertBifrostCodeExecCallToAnthropicBlocks rebuilds the Anthropic
 // server_tool_use + *_code_execution_tool_result block pair from a neutral
-// code_interpreter_call carrying ResponsesCodeExecutionCall. Anthropic requires
-// both blocks to appear together in the assistant message.
+// code_interpreter_call carrying ResponsesCodeExecutionCall. A deferred call
+// (isCodeExecPendingCall) yields the bare server_tool_use and its late result
+// (isCodeExecResultOnlyCall) only the *_tool_result, so each turn is rebuilt as sent.
 func convertBifrostCodeExecCallToAnthropicBlocks(msg *schemas.ResponsesMessage) []AnthropicContentBlock {
 	tm := msg.ResponsesToolMessage
 	if tm == nil {
@@ -9695,6 +10410,10 @@ func convertBifrostCodeExecCallToAnthropicBlocks(msg *schemas.ResponsesMessage) 
 			Type:   AnthropicToolCallerType(cec.Caller.Type),
 			ToolID: providerUtils.SanitizeAnthropicToolUseIDPtr(cec.Caller.ToolID),
 		}
+	}
+
+	if isCodeExecPendingCall(msg) {
+		return []AnthropicContentBlock{serverToolUse}
 	}
 
 	// 2. inner result-content object.
@@ -9782,6 +10501,9 @@ func convertBifrostCodeExecCallToAnthropicBlocks(msg *schemas.ResponsesMessage) 
 		}
 	}
 
+	if cec.ResultOnly {
+		return []AnthropicContentBlock{resultBlock}
+	}
 	return []AnthropicContentBlock{serverToolUse, resultBlock}
 }
 
@@ -10613,7 +11335,10 @@ func convertBifrostToolToAnthropic(caps schemas.ModelCaps, tool *schemas.Respons
 		anthropicTool.Strict = tool.ResponsesToolFunction.Strict
 	}
 	if tool.ResponsesToolFunction != nil && tool.ResponsesToolFunction.Parameters != nil {
-		anthropicTool.InputSchema = tool.ResponsesToolFunction.Parameters
+		// Anthropic requires `"type":"object"` at the input_schema root; a
+		// typeless root gets it on a copy (a root composition was already
+		// rewritten into an object schema by the caller).
+		anthropicTool.InputSchema = withAnthropicObjectRootType(tool.ResponsesToolFunction.Parameters)
 	} else {
 		// Anthropic requires input_schema for custom tools, provide empty object schema if missing
 		anthropicTool.InputSchema = &schemas.ToolFunctionParameters{
@@ -10676,6 +11401,13 @@ func convertResponsesToolChoiceToAnthropic(toolChoice *schemas.ResponsesToolChoi
 		anthropicChoice.Type = "auto"
 	case "required":
 		anthropicChoice.Type = "any"
+	case string(schemas.ResponsesToolChoiceTypeAllowedTools):
+		// Anthropic has no subset form; the caller narrows the declarations to the allowed names.
+		anthropicChoice.Type = "auto"
+		if toolChoice.ResponsesToolChoiceStruct.Mode != nil && *toolChoice.ResponsesToolChoiceStruct.Mode == "required" {
+			anthropicChoice.Type = "any"
+		}
+		return anthropicChoice
 	case "function":
 		// Handle function type - set as "tool" with specific function name
 		if toolChoice.ResponsesToolChoiceStruct != nil && toolChoice.ResponsesToolChoiceStruct.Name != nil {
@@ -10872,6 +11604,8 @@ func (block AnthropicContentBlock) toBifrostResponsesDocumentBlock() schemas.Res
 
 	// Handle different source types
 	switch src.Type {
+	case "content", "content_block":
+		resultBlock.ResponsesInputMessageContentBlockFile.FileContent = src.Content
 	case "url":
 		// URL source
 		if src.URL != nil {
@@ -11618,4 +12352,35 @@ func rawCaptureExtraFields(extra schemas.BifrostResponseExtraFields) *schemas.Bi
 	}
 	echo := extra
 	return &echo
+}
+
+// openCallAnsweredLater reports whether a later input item carries the output of a call in group that has no
+// result among pending yet, so the turn's results are still incomplete at this point of the input.
+func openCallAnsweredLater(rest []schemas.ResponsesMessage, pending []AnthropicContentBlock, group map[string]bool) bool {
+	if len(group) == 0 {
+		return false
+	}
+	answered := make(map[string]bool, len(pending))
+	open := len(group)
+	for _, block := range pending {
+		if block.ToolUseID != nil && group[*block.ToolUseID] && !answered[*block.ToolUseID] {
+			answered[*block.ToolUseID] = true
+			open--
+		}
+	}
+	// The ordinary turn: every call is answered, so nothing is still to come and the input is not scanned.
+	if open == 0 {
+		return false
+	}
+	for _, item := range rest {
+		if item.Type == nil || (*item.Type != schemas.ResponsesMessageTypeFunctionCallOutput && *item.Type != schemas.ResponsesMessageTypeComputerCallOutput) ||
+			item.ResponsesToolMessage == nil || item.ResponsesToolMessage.CallID == nil {
+			continue
+		}
+		// Group and pending ids are sanitized tool_use ids, so the raw call id is sanitized to match them.
+		if id := providerUtils.SanitizeAnthropicToolUseID(*item.ResponsesToolMessage.CallID); group[id] && !answered[id] {
+			return true
+		}
+	}
+	return false
 }

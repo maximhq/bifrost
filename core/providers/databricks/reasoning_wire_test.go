@@ -26,12 +26,16 @@ const stubClaudeReasoningResponse = `{"model":"m","choices":[{"message":{"role":
 // TestDatabricksAdaptiveClaudeEffortOverTheWire pins the live gap on adaptive-only Claude
 // endpoints: reasoning_effort became {"type":"adaptive"} with the label discarded, so "max" and
 // "low" produced the same request. The label must reach Databricks as output_config.effort.
+// The stub declines the Messages API, so this pins the chat fallback.
 func TestDatabricksAdaptiveClaudeEffortOverTheWire(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
 	var gotBody map[string]any
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)
@@ -89,6 +93,9 @@ func TestDatabricksClaudeReasoningOverTheWire(t *testing.T) {
 	var mu sync.Mutex
 	var gotBody map[string]any
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)

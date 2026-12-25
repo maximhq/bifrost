@@ -29,7 +29,9 @@ webhooks:
       - name: event
         in: query
         required: false
-        description: Comma-separated events; returns endpoints subscribed to any of them.
+        description: |
+          Comma-separated events; returns endpoints subscribed to any of them.
+          Allowed values: `async_job.completed`, `async_job.failed`. Unknown values return 400.
         schema:
           type: string
       - name: disabled
@@ -66,6 +68,8 @@ webhooks:
               $ref: '../../schemas/management/webhooks.yaml#/WebhookEndpointList'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -104,6 +108,8 @@ webhooks:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -136,6 +142,8 @@ webhooks-by-id:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -176,7 +184,9 @@ webhooks-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -206,7 +216,9 @@ webhooks-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -214,6 +226,7 @@ webhooks-by-id:
 webhooks-rotate-secret:
   post:
     operationId: rotateWebhookEndpointSecret
+    x-bifrost-destructive: true
     x-mint:
       content: |
         **Required Permissions**
@@ -226,8 +239,10 @@ webhooks-rotate-secret:
     summary: Rotate a webhook signing secret
     description: |
       Generates a new signing secret for the endpoint and returns it once. The
-      previous secret stops verifying immediately — there is no grace window, so
-      update your receiver in the same change.
+      previous secret stops verifying immediately, with no grace window, so
+      update your receiver in the same change. When the response carries
+      `loaded: false`, the new secret is saved but deliveries keep being signed
+      with the previous one until the endpoint is saved again or Bifrost restarts.
     tags:
       - Webhooks
     parameters:
@@ -243,6 +258,8 @@ webhooks-rotate-secret:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -268,7 +285,7 @@ webhooks-test:
     parameters:
       - $ref: '#/components/parameters/WebhookEndpointId'
     requestBody:
-      required: true
+      required: false
       content:
         application/json:
           schema:
@@ -290,6 +307,12 @@ webhooks-test:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '503':
+        description: Config store not available, or webhook delivery is not available.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -342,7 +365,7 @@ webhooks-deliveries:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '503':
-        description: Logs store is not available.
+        description: Config store not available, or logs store not available.
         content:
           application/json:
             schema:
@@ -482,7 +505,7 @@ webhooks-deliveries-search:
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '503':
-        description: Logs store is not available.
+        description: Config store not available, or logs store not available.
         content:
           application/json:
             schema:
@@ -528,6 +551,12 @@ webhooks-deliveries-redeliver:
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':
         description: This delivery is already in flight.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: Config store not available, or logs store not available.
         content:
           application/json:
             schema:

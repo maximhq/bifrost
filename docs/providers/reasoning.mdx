@@ -143,6 +143,7 @@ Responses API supports both `effort` + `max_tokens` (like Chat Completions) and 
 |-----------|------|-------------|
 | `effort` | `string` | Reasoning intensity level |
 | `max_tokens` | `int` | Maximum tokens for reasoning (budget) |
+| `block_binding` | `object` | Claude only. `{"prefix_mismatch_behavior": ...}` with `error` or `drop_block`: what to do with a thinking block bound to a different conversation. Sent as `thinking.block_binding` with its beta when thinking is on; other providers ignore it |
 
 #### Responses API Parameters
 
@@ -151,6 +152,7 @@ Responses API supports both `effort` + `max_tokens` (like Chat Completions) and 
 | `effort` | `string` | Reasoning intensity level |
 | `max_tokens` | `int` | Maximum tokens for reasoning (budget) |
 | `summary` | `string` | Summary level: `brief`, `detailed`, or `json` |
+| `block_binding` | `object` | Claude only. `{"prefix_mismatch_behavior": ...}` with `error` or `drop_block`: what to do with a thinking block bound to a different conversation. Sent as `thinking.block_binding` with its beta when thinking is on; other providers ignore it |
 
 <Note>
 **Responses API** accepts the same `effort` and `max_tokens` parameters as Chat Completions, but adds an optional `summary` parameter for reasoning output summarization.
@@ -385,6 +387,7 @@ for i, details := range message.ReasoningDetails {
 |---------|-----------|-------|
 | `reasoning.effort` | `thinking.type` | Always mapped to `"enabled"` |
 | `reasoning.max_tokens` | `thinking.budget_tokens` | Token budget for reasoning |
+| `reasoning.block_binding` | `thinking.block_binding` | Adaptive or enabled thinking only; adds the `thinking-binding-controls-2026-08-01` beta. On Bedrock Converse it goes in `additionalModelRequestFields.thinking` with `anthropic_beta` |
 
 <Warning>
 **Critical Constraint**: Anthropic requires `reasoning.max_tokens >= 1024`. Requests with lower values will **fail with an error**.

@@ -21,7 +21,8 @@ set -euo pipefail
 #
 # Relays ride the same proxies: the profile's harness-relay-* relays get the cell's proxy the
 # same way the providers do (proxy_config per relay, type environment, or the inherited global
-# proxy), and the relay pillar in the manifest must show up in the cell proxy's log. The relay
+# proxy), the relay pillar's rows run from the relay harness, and the pillar must show up in the
+# cell proxy's log. The relay
 # fixture is addressed by this host's own IPv4 (RELAY_UPSTREAM_IP), not 127.0.0.1: Go never
 # sends a loopback target through an environment proxy, and the global proxy's no_proxy lists
 # 127.0.0.1, so a loopback relay would bypass the proxy in those cells. The pillar's host
@@ -289,7 +290,7 @@ item_failure_count() {
 }
 
 run_harness() {
-  local rerun="$1"
+  local rerun="$1" status=0 name
   make run-provider-harness-test \
     CI=1 \
     USE_INFISICAL=0 \
@@ -297,7 +298,14 @@ run_harness() {
     SMOKE="$MANIFEST" \
     BASE_URL="$BASE_URL" \
     APP_DIR="$APP_DIR_REL" \
-    ${rerun:+RERUN_FAILED=1}
+    ${rerun:+RERUN_FAILED=1} || status=$?
+  # The relay pillar's rows live in the relay harness: run each by name against this cell's
+  # gateway, on the fixture started above.
+  while IFS= read -r name; do
+    "$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-relay-harness-tests.sh" \
+      --base-url "$BASE_URL" --folder "$name" || status=1
+  done < <(jq -r '.pillars[] | select(.harness == "relay") | .requests[].name' "$MANIFEST")
+  return "$status"
 }
 
 # assert_cell_routes <mode> <kind> requires every manifest host in the cell proxy's log,

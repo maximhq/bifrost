@@ -1,6 +1,6 @@
 ---
 title: "Governance"
-description: "Seed virtual keys, budgets, rate limits, routing rules, and admin auth in config.json"
+description: "Seed virtual keys, budgets, rate limits, routers, and admin auth in config.json"
 icon: "shield-check"
 ---
 
@@ -89,7 +89,7 @@ Virtual keys are issued to clients and act as scoped API tokens. Each key specif
 | `rate_limit_id` | No | Attach a rate limit |
 | `calendar_aligned` | No | Snap budget resets to day/week/month/year boundaries |
 | `allow_all_providers` | No | Default `false`. When `true`, the key can use every provider, including ones added later. Listed `provider_configs` retain their per-provider model/key/budget/rate-limit rules. Providers without an entry get all models, all keys, and no per-provider limits |
-| `disable_content_logging` | No | Tri-state. Omit to inherit `client.disable_content_logging`. `true` keeps this key's request and response content out of the log store (unless an allowed `x-bf-disable-content-logging: false` header re-enables it for one request) and out of observability connector export. `false` stores content for this key even when the client setting is `true`. A project the request is scoped to can override it. See [Content Logging](/features/observability/content-logging) |
+| `disable_content_logging` | No | Tri-state. Omit to inherit: the key's business unit, team or user decides if one sets a value, then a provider key or access profile the request uses, and `client.disable_content_logging` applies only when every layer inherits. The team outranks the key. `true` keeps this key's request and response content out of the log store (unless the key's business unit, team or user turns content on, or an allowed `x-bf-disable-content-logging: false` header re-enables it for one request) and out of observability connector export. `false` stores content for this key even when the client setting is `true`, unless the key's business unit, team or user decides otherwise, or a provider key or access profile on the request says `true`. A project the request is scoped to can override it. See [Content Logging](/features/observability/content-logging) |
 | `provider_configs` | No | Allowed provider/model/key combinations (empty = deny all, unless `allow_all_providers` is `true`) |
 
 ### Provider Config Fields
@@ -218,60 +218,132 @@ Attach a rate limit to a virtual key via `virtual_keys[].rate_limit_id`, or to a
 
 ---
 
-## Routing Rules
+## Model Routers
 
-Routing rules dynamically select the provider and model for each request based on a [CEL](https://cel.dev) expression. They are evaluated in priority order before the request is dispatched.
+Routers pick the provider and model for each request. They are declared in the top-level `model_routers` array, next to `governance` rather than inside it. A **conditional** router sends the requests its [CEL](https://cel.dev) condition matches to weighted targets. A **classifier** router classifies each request it takes as `SIMPLE`, `MEDIUM`, or `COMPLEX` and sends it to that tier's targets. See [Routers](/features/routers) for how a request is routed and [Router conditions](/features/router-conditions) for the variables a condition can read.
+
+<Note>
+Routing rules (`governance.routing_rules`) and the Complexity Router (`governance.complexity_analyzer_config`) were replaced by routers in v3.0.0. Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+</Note>
+
+Routers live in the config store, so `model_routers` needs `config_store` enabled. Without one, the section is skipped with a warning.
+
+### Conditional routers
 
 ```json
 {
-  "governance": {
-    "routing_rules": [
-      {
-        "id": "route-gpt4-to-azure",
-        "name": "Redirect GPT-4o to Azure",
-        "cel_expression": "request.model == 'gpt-4o'",
-        "targets": [
-          { "provider": "azure", "model": "gpt-4o", "weight": 1.0 }
-        ]
-      },
-      {
-        "id": "route-cost-split",
-        "name": "Split traffic 70/30 between providers",
-        "cel_expression": "true",
-        "targets": [
-          { "provider": "openai",    "weight": 0.7 },
-          { "provider": "anthropic", "weight": 0.3 }
-        ]
+  "model_routers": [
+    {
+      "id": "gpt4o-to-azure",
+      "name": "Redirect GPT-4o to Azure",
+      "mode": "conditional",
+      "targets": [
+        { "provider": "azure", "weight": 1, "fallbacks": ["openai/"] }
+      ],
+      "routing": {
+        "scope": "global",
+        "cel_expression": "model == 'gpt-4o'",
+        "priority": 0
       }
-    ]
-  }
+    },
+    {
+      "id": "mini-cost-split",
+      "name": "Split gpt-4o-mini traffic 70/30",
+      "mode": "conditional",
+      "targets": [
+        { "provider": "openai", "weight": 0.7 },
+        { "provider": "anthropic", "model": "claude-haiku-4-5", "weight": 0.3 }
+      ],
+      "routing": {
+        "scope": "global",
+        "cel_expression": "model == 'gpt-4o-mini'",
+        "priority": 1
+      }
+    }
+  ]
 }
 ```
 
-### Rule Fields
+A conditional router's routing is on unless it says `"enabled": false`. A conditional router with no targets passes the request on to the next router.
+
+### Classifier routers
+
+```json
+{
+  "model_routers": [
+    {
+      "id": "support",
+      "name": "Support",
+      "description": "Sends simple support questions to a small model",
+      "mode": "classifier",
+      "classifier": "decision",
+      "decision": { "provider": "typesafe", "model": "jev-latest" },
+      "keywords": {
+        "simple_keywords": ["how do I reset my password?"],
+        "medium_keywords": ["why is my invoice higher than last month?"],
+        "complex_keywords": ["plan a zero-downtime migration of our SSO setup."]
+      },
+      "targets": [
+        { "tier": "SIMPLE", "provider": "openai", "model": "gpt-4o-mini", "weight": 1 },
+        {
+          "tier": "COMPLEX",
+          "provider": "anthropic",
+          "model": "claude-sonnet-4-5",
+          "weight": 1,
+          "fallbacks": ["openai/gpt-4o"]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "cel_expression": "model == 'support-assistant'",
+        "priority": 2
+      }
+    }
+  ]
+}
+```
+
+A classifier router stays off until its routing sets `"enabled": true`. Apps reach this one by sending `"model": "support-assistant"`. A tier with no target (`MEDIUM` here) keeps the request's provider and model unless `routing.empty_target` is `next_router`. The classifier settings (`classifier`, `keywords`, `semantic`, `decision`, `llm`, `session`, `suggestions`) are described in the [classifier settings reference](/features/routers#classifier-settings-reference).
+
+### Router Fields
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `id` | No | Unique rule ID. Omit it to match the rule by `name`, `scope` and `scope_id` instead. See [Matching rules across restarts](#matching-rules-across-restarts) |
-| `name` | Yes | Human-readable name |
-| `cel_expression` | No | CEL expression. `"true"` matches every request |
-| `targets` | Yes | Weighted target list (weights must sum to `1.0`) |
-| `enabled` | No | Default `true` |
-| `priority` | No | Evaluation order within scope - lower numbers run first |
-| `scope` | No | `"global"` (default), `"team"`, `"customer"`, `"virtual_key"` |
-| `scope_id` | Conditional | Required when `scope` is not `"global"` |
-| `chain_rule` | No | If `true`, re-evaluates the chain after this rule matches |
-| `fallbacks` | No | Ordered fallback list if the primary target fails. See [Fallback Fields](#fallback-fields) |
-| `ttft_timeout_ms` | No | Time-to-first-token (TTFT) cutoff for streaming requests, 1 to 300000 ms. An attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. See [TTFT cutoff](/providers/routing-rules#time-to-first-token-ttft-cutoff) |
+| `id` | Yes | Stable router ID, up to 255 characters. `defaults` is reserved. Entries are matched to stored routers by `id` |
+| `name` | Yes | Display name |
+| `description` | No | What the router is for |
+| `mode` | No | `classifier` (default) or `conditional`. Fixed when the router is created: an entry whose mode differs from the stored router's is skipped with a warning |
+| `targets` | No | Where the router sends requests. Omit to keep the targets set in the dashboard; `[]` clears them |
+| `routing` | No | Which requests the router takes. Omit to keep the routing set in the dashboard; a new router without it is global, after the other global routers |
+| `keywords` | Classifier only | Reference phrases per tier: `simple_keywords`, `medium_keywords`, and `complex_keywords`, each a non-empty list |
+| `classifier` | No | Classifier routers: `semantic` (default), `decision`, or `llm` (needs the `llm` block) |
+| `semantic`, `decision`, `llm`, `session`, `suggestions` | No | Classifier routers: the settings of each classifier. A conditional router drops them |
 
 ### Target Fields
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `weight` | Yes | Fraction of traffic (all weights in a rule must sum to `1.0`) |
-| `provider` | No | Target provider. Omit to keep the incoming request's provider |
-| `model` | No | Target model. Omit to keep the incoming request's model |
-| `provider_key_name` | No | Pin a specific provider key by name. Requires `provider`, and is resolved to an internal key ID at load time |
+| `weight` | Yes | Share of traffic, greater than `0` and at most `1`. The weights of a conditional router, or of one tier, sum to `1` |
+| `tier` | Classifier only | `SIMPLE`, `MEDIUM`, or `COMPLEX`. Required on a classifier router's targets; a conditional router's targets name none |
+| `provider` | No | Target provider. Omit to keep the request's provider |
+| `model` | No | Target model. Omit to keep the request's model |
+| `provider_key_name` | No | Pin a provider key by name. Requires `provider`, and is resolved to an internal key ID at load time |
+| `key_id` | No | Pin a provider key by ID. Requires `provider`; not together with `provider_key_name`. A pinned key outranks the caller's `x-bf-api-key-id` / `x-bf-api-key` on the first attempt |
+| `fallbacks` | No | Fallback chain used when this target is chosen; it replaces the request's chain. Omit it, or send `[]`, to keep the request's own. See [Fallback Fields](#fallback-fields) |
+| `ttft_timeout_ms` | No | Time-to-first-token (TTFT) cutoff for streaming requests, 1 to 300000 ms. An attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. See [First-token cutoff](/features/routers#first-token-cutoff) |
+
+### Routing Fields
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `enabled` | No | Whether the router takes requests. Left out, a conditional router is on and a classifier router is off |
+| `scope` | No | `"global"` (default), `"team"`, `"customer"`, or `"virtual_key"`. User-scoped routing can be set through the API only |
+| `scope_id` | Conditional | The team, customer, or virtual key **ID** (not its name). Required when `scope` is not `"global"` |
+| `cel_expression` | No | CEL condition. Empty takes every request in the scope. See [Router conditions](/features/router-conditions#variables) for the variables it can read |
+| `priority` | No | Order within the scope; lower numbers are tried first. Each router in a scope needs its own priority |
+| `chain` | No | If `true`, the routers are walked again on the provider and model this router chose, at most `client.routing_chain_max_depth` times per request. See [Chaining](/features/routers#chaining) |
+| `empty_target` | No | Classifier routers: what happens when the request gets no tier, or its tier has no target. `original_model` (default) keeps the request's provider and model; `next_router` passes it to the next router |
 
 ### Fallback Fields
 
@@ -282,6 +354,7 @@ Each entry is either the string `"provider/model"` (use `"provider/"` to keep th
 | `provider` | Yes | Fallback provider |
 | `model` | No | Fallback model. Omit to keep the incoming request's model |
 | `provider_key_name` | No | Pin a specific provider key by name, resolved to an internal key ID at load time. Omit for load-balanced key selection |
+| `key_id` | No | Pin a provider key by ID instead; not together with `provider_key_name` |
 
 ```json
 "fallbacks": [
@@ -290,31 +363,18 @@ Each entry is either the string `"provider/model"` (use `"provider/"` to keep th
 ]
 ```
 
-A fallback whose pinned key is missing from that provider's pool is skipped, and the chain moves to the next entry.
+A fallback whose pinned key is missing from that provider's pool is skipped, and the chain moves to the next entry. A fallback must name a provider Bifrost knows, built in or configured; a router with a fallback that names none is skipped at load with an error.
 
-### Matching rules across restarts
+### Matching routers across restarts
 
-On every startup each rule in `config.json` is matched to a stored rule, and only rules that changed are written:
+On every startup each entry in `model_routers` is matched to a stored router by `id`, and only entries that changed are written:
 
-- **With an `id`**, the rule is matched by `id`. Changing the `id` creates a new rule. With the default `source_of_truth` (`split`), the rule under the old `id` stays in the database, still holding its priority.
-- **Without an `id`**, the rule is matched by `name`, `scope` and `scope_id`, so editing its targets, expression or priority updates it in place. The first time it is stored it gets a generated ID, which it keeps on later restarts. Renaming the rule, or moving it to another scope, creates a new rule just like changing an `id` does.
+- **Changing an `id` creates a new router.** With the default `source_of_truth` (`split`), the router under the old `id` stays in the database, still holding its priority.
+- **Dashboard edits survive until the entry changes** (default `split` mode). While an entry is unchanged, edits made in the dashboard stand. When its name, description, targets, or routing change, the targets and routing it declares are applied again. Edits to a classifier router's settings are kept while the file leaves those settings unchanged.
+- **Priority clashes skip the entry.** If an entry's priority is already held in its scope by another router, the entry is skipped and startup continues. The warning names the clash; give each router in a scope its own priority.
+- **An unknown scope skips the whole router entry.** If Bifrost cannot resolve the team, customer, or virtual key in `scope_id` when applying routing, it logs a warning. It leaves a stored router unchanged and skips creating a new one. A later startup retries the entry once the entity exists.
+- **With `source_of_truth: "config.json"`**, routers the file does not declare are deleted, except a router the [v3.0.0 upgrade](/migration-guides/v3.0.0) made from a routing rule that the file has never declared.
 
-```json
-"routing_rules": [
-  {
-    "name": "Route GPT-4o to Azure",
-    "cel_expression": "model == 'gpt-4o'",
-    "targets": [{ "provider": "azure", "model": "gpt-4o", "weight": 1.0 }],
-    "priority": 1
-  }
-]
-```
-
-A rule without an `id` is matched to a rule created in the UI or API when the name, scope and scope ID match. It is skipped with a warning when its name is ambiguous: another rule in the file has the same name in the same scope, or more than one stored global rule has that name.
-
-Removing the `id` from a rule that already has one rewrites that rule once on the next startup, with no change to its content, and then matches it by name.
-
-If a rule's priority is already held in its scope by a stored rule that `config.json` does not declare (usually the rule left behind by a changed `id` or name), the rule from the file is skipped and startup continues. The warning names the stored rule; delete it, or restore the old `id` or name, and restart to apply the file's rule.
 
 ---
 
@@ -356,6 +416,8 @@ Define organizational entities and attach rate limits directly. Team budgets ref
   }
 }
 ```
+
+A team can also carry `disable_content_logging` (tri-state: omit to inherit, `true` forces content off, `false` forces it on). It outranks every virtual key and provider key its traffic comes in with. See [Content Logging](/features/observability/content-logging#2-admin-layers-team-provider-key-and-virtual-key) for the full order.
 
 ### Access profiles on teams, customers, and business units
 
@@ -519,18 +581,18 @@ Budgets and rate limits inside a project are declared without ids.
           }
         ]
       }
-    ],
-
-    "routing_rules": [
-      {
-        "id": "fallback-to-anthropic",
-        "name": "Fallback on error",
-        "cel_expression": "true",
-        "targets": [{ "provider": "openai", "weight": 1.0 }],
-        "fallbacks": ["anthropic/"]
-      }
     ]
   },
+
+  "model_routers": [
+    {
+      "id": "fallback-to-anthropic",
+      "name": "Fallback on error",
+      "mode": "conditional",
+      "targets": [{ "provider": "openai", "weight": 1, "fallbacks": ["anthropic/"] }],
+      "routing": { "scope": "global", "priority": 0 }
+    }
+  ],
 
   "providers": {
     "openai": {
@@ -549,7 +611,8 @@ Budgets and rate limits inside a project are declared without ids.
       "port": "5432",
       "user": "env.PG_USER",
       "password": "env.PG_PASSWORD",
-      "db_name": "bifrost"
+      "db_name": "bifrost",
+      "ssl_mode": "require"
     }
   }
 }

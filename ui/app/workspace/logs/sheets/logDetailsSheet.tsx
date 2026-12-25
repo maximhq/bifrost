@@ -6,9 +6,10 @@ import { useGetLogByIdQuery } from "@/lib/store/apis/logsApi";
 import { useGetPromptQuery } from "@/lib/store/apis/promptsApi";
 import type { LogEntry } from "@/lib/types/logs";
 import { Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LogDetailView } from "./logDetailView";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface LogDetailSheetProps {
 	log: LogEntry | null;
@@ -25,6 +26,10 @@ interface LogDetailSheetProps {
 	onOpenLog?: (logId: string) => void;
 }
 
+// Stop polling after this many consecutive failed detail fetches so a deleted or
+// unreachable log does not trigger indefinite 2s requests while the sheet stays open.
+const MAX_ERROR_POLL_ATTEMPTS = 3;
+
 export function LogDetailSheet({
 	log,
 	open,
@@ -40,17 +45,55 @@ export function LogDetailSheet({
 	onOpenLog,
 }: LogDetailSheetProps) {
 	const { t } = useTranslation("observability");
+	const { t: tCommon } = useTranslation("common");
 	const [pollingInterval, setPollingInterval] = useState(0);
+	const [errorRetries, setErrorRetries] = useState(0);
+	// Whether the last request that settled failed. RTK clears isError while a retry is pending,
+	// so the outcome is kept here and only changes when a request settles.
+	const [lastRequestFailed, setLastRequestFailed] = useState(false);
+	const lastErrorRequestIdRef = useRef<string | undefined>(undefined);
 	const {
 		data: fullLog,
 		isLoading,
+		isFetching,
 		isError,
+		requestId,
+		refetch,
 	} = useGetLogByIdQuery(log ? { id: log.id, timestamp: log.timestamp } : "", {
 		skip: !open || !log?.id,
-		pollingInterval,
+		...pollWhileVisible(pollingInterval),
 	});
 
-	const shouldPoll = isError || fullLog?.status === "processing";
+	useEffect(() => {
+		setErrorRetries(0);
+		setLastRequestFailed(false);
+		lastErrorRequestIdRef.current = undefined;
+	}, [log?.id, open]);
+
+	useEffect(() => {
+		if (isFetching) return;
+		if (!isError) {
+			setErrorRetries(0);
+			setLastRequestFailed(false);
+			lastErrorRequestIdRef.current = undefined;
+			return;
+		}
+		setLastRequestFailed(true);
+		if (requestId && lastErrorRequestIdRef.current !== requestId) {
+			lastErrorRequestIdRef.current = requestId;
+			setErrorRetries((count) => count + 1);
+		}
+	}, [isError, isFetching, requestId]);
+
+	// After a failure only the failure budget decides: RTK keeps the last good data, so a log that
+	// was processing would otherwise keep polling however many requests fail.
+	const shouldPoll = lastRequestFailed ? errorRetries < MAX_ERROR_POLL_ATTEMPTS : fullLog?.status === "processing";
+	const refreshStopped = lastRequestFailed && errorRetries >= MAX_ERROR_POLL_ATTEMPTS;
+	const retryRefresh = () => {
+		// A fresh failure budget turns polling back on; refetch asks right away instead of in 2s.
+		setErrorRetries(0);
+		refetch();
+	};
 
 	const isFullDataReady = log != null && (isError || (fullLog?.id === log.id && !isLoading));
 	// Prefer full log when loaded; otherwise list row — enables prompt fetch in parallel with getLogById
@@ -79,7 +122,22 @@ export function LogDetailSheet({
 
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
-			<SheetContent className="border-secondary flex w-full flex-col gap-2 overflow-x-hidden border p-0 sm:max-w-[60%] 2xl:max-w-[40%]">
+			<SheetContent
+				resizeKey="log-details"
+				className="border-secondary flex w-full flex-col gap-2 overflow-x-hidden border p-0 sm:max-w-[60%] 2xl:max-w-[40%]"
+			>
+				{refreshStopped ? (
+					<div
+						role="status"
+						data-testid="log-detail-refresh-stopped"
+						className="border-destructive/30 bg-destructive/5 text-destructive mx-4 mt-4 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
+					>
+						<span>{t("logs.detail.refreshStopped")}</span>
+						<Button variant="outline" size="sm" data-testid="log-detail-refresh-retry" onClick={retryRefresh}>
+							{tCommon("retry")}
+						</Button>
+					</div>
+				) : null}
 				{!isFullDataReady ? (
 					<div className="flex h-full items-center justify-center">
 						<SheetTitle className="sr-only">{t("logs.detail.loadingDetails")}</SheetTitle>

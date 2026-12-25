@@ -32,8 +32,10 @@ func isValidMetadataKey(key string) bool {
 	return key != "" && len(key) <= 256 && validMetadataKeyRegex.MatchString(key)
 }
 
-const bulkUpdateCostChunkSize = 500
-const sessionLogPageLimit = 50
+const (
+	bulkUpdateCostChunkSize = 500
+	sessionLogPageLimit     = 50
+)
 
 const (
 	// defaultMaxQueryLimit is a safety cap for unbounded queries (FindAll, FindAllDistinct).
@@ -48,7 +50,16 @@ const (
 	defaultFilterDataCutoffDays = 30
 )
 
+// DefaultRankingLimit is the number of groups a ranking returns when the caller names no limit,
+// for a caller that ranks with no limit and cuts the result itself.
+const DefaultRankingLimit = defaultMaxRankingsLimit
+
 var terminalLogStatuses = []string{"success", "error", "cancelled"}
+
+// maxRankingPairFilter is the most (model, provider) pairs a previous-period
+// ranking query filters on term by term; beyond it the query reads every
+// pair, well inside SQLite's 1,000-deep expression limit.
+const maxRankingPairFilter = 200
 
 // applyRankingLimit caps a ranking query at the caller-requested number of rows,
 // falling back to defaultMaxRankingsLimit. The query is left unbounded when the
@@ -59,6 +70,58 @@ func applyRankingLimit(q *gorm.DB, filters SearchFilters) *gorm.DB {
 		return q.Limit(limit)
 	}
 	return q
+}
+
+// modelGroupColumns returns the SELECT columns and GROUP BY list for a model
+// ranking or histogram query. A ModelGroupByModel row carries its key as
+// model_key (ClickHouse rejects `expr AS model` as a cyclic alias) and, with
+// withProviders, the comma-joined providers as provider_list.
+func modelGroupColumns(dialect string, groupBy ModelGroupBy, withProviders bool) (selectCols, groupCols string) {
+	if groupBy != ModelGroupByModel {
+		if withProviders {
+			return "model, provider", "model, provider"
+		}
+		return "model", "model"
+	}
+	selectCols = modelGroupKeyExpr + " AS model_key"
+	if withProviders {
+		selectCols += ", " + providerListExpr(dialect) + " AS provider_list"
+	}
+	return selectCols, "model_key"
+}
+
+// addCanonicalModelName records name for key, skipping empty names and keys that already are the name.
+func addCanonicalModelName(names map[string]string, key string, name sql.NullString) map[string]string {
+	if name.String == "" || name.String == key {
+		return names
+	}
+	if names == nil {
+		names = make(map[string]string)
+	}
+	names[key] = name.String
+	return names
+}
+
+// providerListExpr aggregates the distinct providers of a group into one comma-joined string.
+func providerListExpr(dialect string) string {
+	switch dialect {
+	case "postgres":
+		return "STRING_AGG(DISTINCT provider, ',')"
+	case "clickhouse":
+		return "arrayStringConcat(groupUniqArray(provider), ',')"
+	default:
+		return "GROUP_CONCAT(DISTINCT provider)"
+	}
+}
+
+// splitProviderList turns a provider_list value into a sorted slice.
+func splitProviderList(list string) []string {
+	if list == "" {
+		return nil
+	}
+	providers := strings.Split(list, ",")
+	sort.Strings(providers)
+	return providers
 }
 
 // nonTerminalLogStatuses are the in-flight statuses structurally absent from
@@ -72,6 +135,8 @@ type RDBLogStore struct {
 	db            *gorm.DB
 	logger        schemas.Logger
 	matViewsReady atomic.Bool
+	// matViewHourGrid caches whether mv_logs_hourly hours start on whole UTC hours: 0 unknown, 1 yes, 2 no.
+	matViewHourGrid atomic.Int32
 	// matViewMaintenanceDisabled records that matview_refresh_interval resolved
 	// to disabled, so the self-heal path must not recreate the views either.
 	matViewMaintenanceDisabled bool
@@ -81,6 +146,10 @@ type RDBLogStore struct {
 	// matViewRefreshTimeout bounds a self-heal refresh the same way a periodic
 	// tick is bounded. Zero means unbounded (maintenance not configured).
 	matViewRefreshTimeout time.Duration
+	// The ClickHouse snowflake clock offset, sampled once (see clickHouseSnowflakeOffset).
+	snowflakeOffsetMu    sync.Mutex
+	snowflakeOffset      int64
+	snowflakeOffsetKnown bool
 	// Lazily built shared probe behind MigrationInProgress (see maintenancegate.go).
 	migrationProbeOnce sync.Once
 	migrationProbeInst *migrationLockProbe
@@ -98,28 +167,6 @@ type RDBLogStore struct {
 	maintenanceCancel context.CancelFunc
 	maintenanceClosed bool
 	maintenanceWG     sync.WaitGroup
-}
-
-// generateBucketTimestamps generates all bucket timestamps for a time range.
-// It aligns the start time to bucket boundaries and generates timestamps up to (but not exceeding) the end time.
-func generateBucketTimestamps(startTime, endTime *time.Time, bucketSizeSeconds int64) []int64 {
-	if startTime == nil || endTime == nil || bucketSizeSeconds <= 0 {
-		return nil
-	}
-
-	startUnix := startTime.Unix()
-	endUnix := endTime.Unix()
-
-	// Align start time to bucket boundary
-	alignedStart := (startUnix / bucketSizeSeconds) * bucketSizeSeconds
-
-	// Generate all bucket timestamps
-	var timestamps []int64
-	for ts := alignedStart; ts <= endUnix; ts += bucketSizeSeconds {
-		timestamps = append(timestamps, ts)
-	}
-
-	return timestamps
 }
 
 // ScopedDB returns the underlying DB bound to ctx with any QueryScope
@@ -156,6 +203,43 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 	return sql, args
 }
 
+// splitUnassignedID removes UnassignedDimensionID from ids and reports whether
+// it was there. The rollup dimensions (team, customer, business unit, user,
+// virtual key, project) accept it as a filter value meaning "no owner on this
+// dimension", the rows the rankings put in the Unassigned bucket.
+func splitUnassignedID(ids []string) ([]string, bool) {
+	if !slices.Contains(ids, unassignedDimensionID) {
+		return ids, false
+	}
+	rest := make([]string, 0, len(ids)-1)
+	for _, id := range ids {
+		if id != unassignedDimensionID {
+			rest = append(rest, id)
+		}
+	}
+	return rest, true
+}
+
+// emptyColumnSQL matches a NULL or empty id column.
+func emptyColumnSQL(col string) string {
+	return fmt.Sprintf("(%[1]s IS NULL OR %[1]s = '')", col)
+}
+
+// scalarDimensionFilterSQL matches rows whose single-owner dimension column
+// (user, virtual key, project) is one of ids. UnassignedDimensionID in ids
+// also matches rows with the column NULL or empty, the rows bucketedIDExpr
+// ranks as Unassigned. col is an internal constant.
+func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	switch {
+	case !unassigned:
+		return col + " IN ?", []interface{}{ids}
+	case len(rest) == 0:
+		return emptyColumnSQL(col), nil
+	}
+	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
+}
+
 // dimensionMembershipFilterSQL matches logs whose team, customer or business
 // unit is one of ids, on the scalar column or in the JSON-array column, in the
 // dialect's own terms. It mirrors dimensionFanoutFrom: every backend whose
@@ -165,7 +249,44 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 // both is ranked under its array ids alone. Malformed or non-array JSON counts
 // as no array, as it does in the fan-out. A dialect with no fan-out filters on
 // the scalar column alone, matching its rankings.
+//
+// UnassignedDimensionID in ids also matches the rows the rankings put in the
+// Unassigned bucket: no valid array and a NULL or empty scalar column.
 func dimensionMembershipFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	if !unassigned {
+		return dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, ids)
+	}
+	unassignedSQL := unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol)
+	if len(rest) == 0 {
+		return unassignedSQL, nil
+	}
+	sql, args := dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, rest)
+	return "(" + sql + " OR " + unassignedSQL + ")", args
+}
+
+// unassignedMembershipFilterSQL matches rows with no owner on a team, customer
+// or business unit dimension: the JSON-array column holds no valid array (the
+// same test dimensionMembershipIDsFilterSQL uses) and the scalar column is
+// NULL or empty. A dialect with no fan-out tests the scalar column alone.
+func unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol string) string {
+	var isArray string
+	switch dialect {
+	case "postgres":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND %[1]s IS JSON ARRAY", arrayCol)
+	case "clickhouse":
+		isArray = fmt.Sprintf("isValidJSON(ifNull(%[1]s, '')) AND JSONType(ifNull(%[1]s, '')) = 'Array'", arrayCol)
+	case "sqlite":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND json_valid(%[1]s) AND json_type(%[1]s) = 'array'", arrayCol)
+	default:
+		return emptyColumnSQL(scalarCol)
+	}
+	return fmt.Sprintf("(%s AND NOT (%s))", emptyColumnSQL(scalarCol), isArray)
+}
+
+// dimensionMembershipIDsFilterSQL is dimensionMembershipFilterSQL for real
+// entity ids only.
+func dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
 	switch dialect {
 	case "postgres":
 		return multiValueDimensionFilterSQL(scalarCol, arrayCol, ids)
@@ -281,6 +402,90 @@ func isBucketedDimension(idCol string) bool {
 // internal constant, so the interpolation carries no user input.
 func bucketedIDExpr(idCol string) string {
 	return fmt.Sprintf("COALESCE(NULLIF(%s, ''), '%s')", idCol, unassignedDimensionID)
+}
+
+// ModelRouterOrRuleID and ModelRouterOrRuleName read a log's router: the model router that took
+// it, or for a row with no router (written before model routers replaced routing rules, or by a
+// node still on that release) its routing rule, whose id the router it became kept or lists in
+// its meta. The model router filter list and ranking read them as their id and name columns.
+const (
+	ModelRouterOrRuleID   = "CASE WHEN COALESCE(model_router_id, '') = '' THEN routing_rule_id ELSE model_router_id END"
+	ModelRouterOrRuleName = "CASE WHEN COALESCE(model_router_id, '') = '' THEN routing_rule_name ELSE model_router_name END"
+)
+
+// noModelRouter holds for a row no model router took: one from before model routers replaced
+// routing rules, or from a node still on that release.
+const noModelRouter = "(model_router_id IS NULL OR model_router_id = '')"
+
+// modelRouterOrRulePresent and modelRouterOrRuleNamed hold for the rows whose ModelRouterOrRuleID
+// is set, and whose ModelRouterOrRuleName is too. They select the same rows as those CASE
+// expressions compared with the empty string, but on the columns themselves, which the planner
+// has statistics for and an index on either can serve.
+const (
+	modelRouterOrRulePresent = "(model_router_id <> '' OR routing_rule_id <> '')"
+	modelRouterOrRuleNamed   = "((model_router_id <> '' AND model_router_name <> '') OR (" + noModelRouter + " AND routing_rule_id <> '' AND routing_rule_name <> ''))"
+)
+
+// idPresent is the condition for a row whose idCol is set: modelRouterOrRulePresent for the model
+// router dimension, whose id is an expression, else the column compared with NULL and the empty
+// string.
+func idPresent(idCol string) string {
+	if idCol == ModelRouterOrRuleID {
+		return modelRouterOrRulePresent
+	}
+	return fmt.Sprintf("%s IS NOT NULL AND %s != ''", idCol, idCol)
+}
+
+// applyModelRouterFilter narrows q to the rows of the model routers and routing rules f names. A
+// router's rows are the rows it took and, from before model routers, the rows with no router whose
+// routing rule is one the caller names for it (its own id, or one in its meta). The logs table and
+// mv_logs_hourly carry both columns, so both read through this one predicate. "No router" is
+// written on the column itself (noModelRouter), which the planner has statistics for. searchLogs
+// reads the logs table without the rules' half when none of their rows falls in its window
+// (routerFilterForRawReads).
+func applyModelRouterFilter(q *gorm.DB, f SearchFilters) *gorm.DB {
+	switch {
+	case len(f.ModelRouterIDs) > 0 && len(f.RoutingRuleIDs) > 0:
+		return q.Where("(model_router_id IN ? OR ("+noModelRouter+" AND routing_rule_id IN ?))", f.ModelRouterIDs, f.RoutingRuleIDs)
+	case len(f.ModelRouterIDs) > 0:
+		return q.Where("model_router_id IN ?", f.ModelRouterIDs)
+	case len(f.RoutingRuleIDs) > 0:
+		return q.Where(noModelRouter+" AND routing_rule_id IN ?", f.RoutingRuleIDs)
+	}
+	return q
+}
+
+// routerFilterForRawReads drops the routing rules from a model router filter when none of their
+// rows falls in the window. The filter's OR across model_router_id and routing_rule_id stops the
+// list from reading either index newest-first; without the rules it reads idx_logs_model_router_ts
+// like any other filter. Otherwise, including when the probe fails, filters are returned as given.
+//
+// The probe leaves out every other condition, so finding no row proves the rules match none. Its
+// ORDER BY keeps the planner on idx_logs_routing_rule_ts instead of a table scan. A request ID
+// lookup ignores the window and ClickHouse has no index on routing_rule_id, so both skip it.
+func (s *RDBLogStore) routerFilterForRawReads(ctx context.Context, filters SearchFilters) SearchFilters {
+	if len(filters.ModelRouterIDs) == 0 || len(filters.RoutingRuleIDs) == 0 || filters.RequestID != "" {
+		return filters
+	}
+	dialect := s.db.Dialector.Name()
+	if dialect != "postgres" && dialect != "sqlite" {
+		return filters
+	}
+	probe := s.db.WithContext(ctx).Model(&Log{}).Select("1").Where("routing_rule_id IN ?", filters.RoutingRuleIDs)
+	if filters.StartTime != nil {
+		placeholder, arg := timestampBound(dialect, *filters.StartTime, lowerTimeBound)
+		probe = probe.Where("timestamp >= "+placeholder, arg)
+	}
+	if filters.EndTime != nil {
+		placeholder, arg := timestampBound(dialect, *filters.EndTime, upperTimeBound)
+		probe = probe.Where("timestamp <= "+placeholder, arg)
+	}
+	var found []int
+	if err := probe.Order("routing_rule_id DESC, timestamp DESC").Limit(1).Find(&found).Error; err != nil || len(found) > 0 {
+		return filters
+	}
+	filters.RoutingRuleIDs = nil
+	return filters
 }
 
 // dimensionReadSource describes how the aggregate dimension readers (rankings +
@@ -439,6 +644,7 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	if len(filters.ComplexityMechanisms) > 0 {
 		baseQuery = baseQuery.Where("complexity_mechanism IN ?", filters.ComplexityMechanisms)
 	}
+	baseQuery = applyModelRouterFilter(baseQuery, filters)
 	if len(filters.AgentNames) > 0 {
 		baseQuery = s.applyAgentContextFilter(baseQuery, filters.AgentNames, filters.StartTime, filters.EndTime)
 	}
@@ -456,6 +662,9 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		// a self-referencing row already lists as a root (see applyRootsOnlyFilter),
 		// so without this it would also appear inside its own expansion.
 		baseQuery = baseQuery.Where("parent_request_id = ? AND id <> parent_request_id", filters.ParentRequestID)
+		if filters.FallbackHopsOnly {
+			baseQuery = baseQuery.Where("fallback_index > 0")
+		}
 	} else if filters.RootsOnly && filters.RequestID == "" {
 		// An explicit ID lookup targets exactly one row; collapsing it as a
 		// non-root would hide the very row that was pasted.
@@ -468,10 +677,8 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where("selected_key_id IN ?", filters.SelectedKeyIDs)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
-	}
-	if len(filters.RoutingRuleIDs) > 0 {
-		baseQuery = baseQuery.Where("routing_rule_id IN ?", filters.RoutingRuleIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.TeamIDs) > 0 {
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), "team_id", "team_ids", filters.TeamIDs)
@@ -482,12 +689,14 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// Scalar, unlike the team, customer and business-unit dimensions: a request is scoped to at most
 	// one project, so there is no array column to OR against.
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.TopicIDs) > 0 {
 		baseQuery = applyTopicFilter(baseQuery, filters.TopicIDs)
@@ -549,6 +758,11 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 			"(cost IS NULL OR cost <= 0) AND status NOT IN ('error') AND COALESCE(batch_debug, '') NOT LIKE ?",
 			"%\"echo\":true%")
 	}
+	if filters.SafeguardClassifierOnly {
+		if expr, ok := jsonTopLevelNumberExpr(s.db.Dialector.Name(), "safeguards", "stage"); ok {
+			baseQuery = baseQuery.Where(expr+" IN ?", []string{"1", "2"})
+		}
+	}
 	if len(filters.CacheHitTypes) > 0 {
 		// Only keep allowed values to avoid passing arbitrary input into the JSON path expression.
 		valid := make([]string, 0, len(filters.CacheHitTypes))
@@ -604,6 +818,9 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	}
 	if len(filters.GuardrailOutcomes) > 0 {
 		baseQuery = s.applyGuardrailOutcomeFilter(baseQuery, filters.GuardrailOutcomes)
+	}
+	if len(filters.GuardrailActions) > 0 || len(filters.GuardrailRuleIDs) > 0 || len(filters.GuardrailProfileIDs) > 0 || len(filters.GuardrailPhases) > 0 {
+		baseQuery = s.applyGuardrailMatchFilter(baseQuery, filters)
 	}
 	if filters.ContentSearch != "" {
 		dialect := s.db.Dialector.Name()
@@ -686,17 +903,6 @@ func metadataValueCondition(dialect, key, value string) (string, []interface{}) 
 	}
 }
 
-// Guardrail outcome values accepted by SearchFilters.GuardrailOutcomes.
-const (
-	GuardrailOutcomeBlocked  = "blocked"
-	GuardrailOutcomeDetected = "detected"
-)
-
-// guardrailInterventionErrorType is the error type the guardrails plugin
-// returns when it blocks a request. Matching it keeps blocks logged before
-// interventions were recorded in guardrail_debug visible to the filter.
-const guardrailInterventionErrorType = "guardrail_intervention"
-
 // applyGuardrailOutcomeFilter keeps rows a guardrail blocked or flagged. Only
 // known outcomes reach the SQL; an unsupported dialect or an all-unknown list
 // matches nothing rather than silently returning every log.
@@ -717,6 +923,96 @@ func (s *RDBLogStore) applyGuardrailOutcomeFilter(baseQuery *gorm.DB, outcomes [
 		if expr, ok := jsonArrayNotEmptyExpr(dialect, "guardrail_debug", "detections"); ok {
 			clauses = append(clauses, expr)
 		}
+	}
+	if len(clauses) == 0 {
+		return baseQuery.Where("1 = 0")
+	}
+	return baseQuery.Where("("+strings.Join(clauses, " OR ")+")", args...)
+}
+
+// Guardrail match actions accepted by SearchFilters.GuardrailActions: what a
+// guardrail did for one recorded match, as the logs UI labels it.
+const (
+	GuardrailMatchActionBlocked   = "blocked"
+	GuardrailMatchActionRedacted  = "redacted"
+	GuardrailMatchActionDetected  = "detected"
+	GuardrailMatchActionMonitored = "monitored"
+)
+
+// applyGuardrailMatchFilter keeps rows with one recorded guardrail match that
+// meets every set guardrail match filter. An intervention is a block; a
+// detection is labelled by its action unless it was not enforced, which makes
+// it monitored, matching how the logs UI labels each match. A block logged
+// before interventions were recorded names no rule, profile or phase, so it is
+// matched by its error type only when none of those is asked for. Unknown
+// actions are dropped, and a list of only unknown ones matches nothing rather
+// than every log.
+func (s *RDBLogStore) applyGuardrailMatchFilter(baseQuery *gorm.DB, filters SearchFilters) *gorm.DB {
+	dialect := s.db.Dialector.Name()
+	elem, ok := newJSONArrayElementSQL(dialect)
+	if !ok {
+		return baseQuery.Where("1 = 0")
+	}
+	actions := filters.GuardrailActions
+	if len(actions) == 0 {
+		actions = []string{GuardrailMatchActionBlocked, GuardrailMatchActionRedacted, GuardrailMatchActionDetected, GuardrailMatchActionMonitored}
+	}
+
+	// The rule, profile and phase conditions apply to the same match as the action.
+	var shared []string
+	var sharedArgs []any
+	if len(filters.GuardrailRuleIDs) > 0 {
+		shared = append(shared, elem.num("rule_id")+" IN ?")
+		sharedArgs = append(sharedArgs, filters.GuardrailRuleIDs)
+	}
+	if len(filters.GuardrailProfileIDs) > 0 {
+		shared = append(shared, elem.num("profile_id")+" IN ?")
+		sharedArgs = append(sharedArgs, filters.GuardrailProfileIDs)
+	}
+	if len(filters.GuardrailPhases) > 0 {
+		shared = append(shared, elem.str("phase")+" IN ?")
+		sharedArgs = append(sharedArgs, filters.GuardrailPhases)
+	}
+
+	enforced := elem.boolean("enforced") + " <> 'false'"
+	detectionAction := "COALESCE(" + elem.str("action") + ", '')"
+	var detectionConds []string
+	for _, action := range actions {
+		switch action {
+		case GuardrailMatchActionBlocked:
+			detectionConds = append(detectionConds, "("+detectionAction+" = 'block' AND "+enforced+")")
+		case GuardrailMatchActionRedacted:
+			detectionConds = append(detectionConds, "("+detectionAction+" IN ('redact', 'transform') AND "+enforced+")")
+		case GuardrailMatchActionDetected:
+			detectionConds = append(detectionConds, "("+detectionAction+" NOT IN ('block', 'redact', 'transform') AND "+enforced+")")
+		case GuardrailMatchActionMonitored:
+			detectionConds = append(detectionConds, "("+elem.boolean("enforced")+" = 'false')")
+		}
+	}
+
+	var clauses []string
+	var args []any
+	if slices.Contains(actions, GuardrailMatchActionBlocked) {
+		if len(shared) == 0 {
+			if expr, ok := jsonArrayNotEmptyExpr(dialect, "guardrail_debug", "interventions"); ok {
+				clauses = append(clauses, expr)
+			}
+			if expr, ok := jsonObjectFieldExpr(dialect, "error_details", "error", "type"); ok {
+				clauses = append(clauses, expr+" = ?")
+				args = append(args, guardrailInterventionErrorType)
+			}
+		} else {
+			clauses = append(clauses, elem.exists("guardrail_debug", "interventions", strings.Join(shared, " AND ")))
+			args = append(args, sharedArgs...)
+		}
+	}
+	if len(detectionConds) > 0 {
+		cond := "(" + strings.Join(detectionConds, " OR ") + ")"
+		if len(shared) > 0 {
+			cond += " AND " + strings.Join(shared, " AND ")
+		}
+		clauses = append(clauses, elem.exists("guardrail_debug", "detections", cond))
+		args = append(args, sharedArgs...)
 	}
 	if len(clauses) == 0 {
 		return baseQuery.Where("1 = 0")
@@ -844,9 +1140,6 @@ func (s *RDBLogStore) Create(ctx context.Context, entry *Log) error {
 		return fmt.Errorf("log entry is nil")
 	}
 	db := s.db.WithContext(ctx)
-	if s.db.Dialector.Name() == "postgres" {
-		db = db.Omit("inc_number")
-	}
 	return db.Create(entry).Error
 }
 
@@ -857,9 +1150,6 @@ func (s *RDBLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
 		return fmt.Errorf("log entry is nil")
 	}
 	db := s.db.WithContext(ctx)
-	if s.db.Dialector.Name() == "postgres" {
-		db = db.Omit("inc_number")
-	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoNothing: true,
@@ -892,9 +1182,6 @@ func (s *RDBLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*Log
 		return nil
 	}
 	db := s.db.WithContext(ctx)
-	if s.db.Dialector.Name() == "postgres" {
-		db = db.Omit("inc_number")
-	}
 	batchSize, _ := insertBatchSize(s.db, &Log{})
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
@@ -999,8 +1286,12 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // for a specific cluster node after a stable cursor. The first scan uses the
 // timestamp/log-id lower bound for the ghost's detection point. Once DB-assigned
 // inc_number values are observed, subsequent scans use inc_number so rows flushed
-// late by the async log writer are not skipped.
-func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor) (*NodeUsageAggregate, error) {
+// late by the async log writer are not skipped. Actual-reset windows filter each
+// resource and dimension before aggregation; excluded rows still advance the cursor.
+// A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
+// its cached read tokens, never below zero; the cached read column is selected only
+// when that set is non-empty.
+func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
 		Timestamp    time.Time `gorm:"column:timestamp"`
@@ -1010,13 +1301,39 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
-	var rows []logRow
+	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when
+	// some rate limit leaves cached reads out.
+	type cachedReadLogRow struct {
+		ID           string    `gorm:"column:id"`
+		Timestamp    time.Time `gorm:"column:timestamp"`
+		IncNumber    *int64    `gorm:"column:inc_number"`
+		Cost         float64   `gorm:"column:cost"`
+		TotalTokens  int64     `gorm:"column:total_tokens"`
+		CachedReads  int64     `gorm:"column:cached_read_tokens"`
+		BudgetIDs    *string   `gorm:"column:budget_ids"`
+		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
+	}
 
 	query := s.db.WithContext(ctx).Model(&Log{}).
 		Where("cluster_node_id = ?", nodeID).
 		Where("status = ?", "success")
 	orderBy := "timestamp ASC, id ASC"
 	clickhouse := s.db.Dialector.Name() == "clickhouse"
+	if clickhouse {
+		// inc_number on ClickHouse is a snowflake taken when the insert block is built, so a row with a lower
+		// number can become visible after one with a higher number, on another replica most of all. Rows
+		// numbered within the last ClickHouseLateWindow, widened by ClickHouseMaxClockSkew like the late sweep
+		// (see lateSpan), are left for a later scan, so the cursor does not pass a row that is still being
+		// inserted. The scan runs in the background, so the wait costs nothing.
+		// A row with no number (written before the column existed) is old, so it is never held back.
+		// The cutoff is read once: generateSnowflakeID in the WHERE clause gives every row its own value, so a
+		// row could be held back while a later-numbered one is returned and moves the cursor past it.
+		var now int64
+		if err := s.db.WithContext(ctx).Raw("SELECT toInt64(generateSnowflakeID())").Scan(&now).Error; err != nil {
+			return nil, fmt.Errorf("failed to read the ClickHouse snowflake clock: %w", err)
+		}
+		query = query.Where("(ifNull(inc_number, -1) = -1 OR inc_number <= ?)", now-lateSpan())
+	}
 	if cursor.IncNumber != nil {
 		query = query.Where("inc_number > ?", *cursor.IncNumber)
 		orderBy = "inc_number ASC"
@@ -1025,8 +1342,6 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		// (toDateTime('...')), which would rewind the cursor to the start of its
 		// second and re-aggregate rows already counted on the previous scan.
 		// Bind epoch millis instead; DateTime64(3) storage makes this exact.
-		// inc_number stays NULL on ClickHouse (no DB-assigned autoincrement), so
-		// this cursor form is the steady state, not just the first scan.
 		tsMs := cursor.Timestamp.UnixMilli()
 		if cursor.LogID != "" {
 			query = query.Where("timestamp > fromUnixTimestamp64Milli(?) OR (timestamp = fromUnixTimestamp64Milli(?) AND id > ?)", tsMs, tsMs, cursor.LogID)
@@ -1039,21 +1354,15 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		query = query.Where("timestamp > ?", cursor.Timestamp)
 	}
 
-	err := query.
-		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
-		Order(orderBy).
-		Find(&rows).Error
-	if err != nil {
-		return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
-	}
-
 	budgetCosts := make(map[string]float64)
 	rateLimitRequests := make(map[string]int64)
 	rateLimitTokens := make(map[string]int64)
-
 	maxCursor := cursor // preserve incoming cursor so zero rows don't rewind
-	for i := range rows {
-		row := &rows[i]
+
+	// addRow advances the cursor past row and adds it to the budgets and rate limits it
+	// names; cachedRead is the row's cached read count, read only for the rate limits
+	// that leave cached reads out.
+	addRow := func(row *logRow, cachedRead int64) {
 		if row.Timestamp.After(maxCursor.Timestamp) || (row.Timestamp.Equal(maxCursor.Timestamp) && row.ID > maxCursor.LogID) {
 			maxCursor.Timestamp = row.Timestamp
 			maxCursor.LogID = row.ID
@@ -1074,7 +1383,9 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 				for _, id := range budgetIDs {
 					if _, dup := seen[id]; !dup {
 						seen[id] = struct{}{}
-						budgetCosts[id] += row.Cost
+						if cutoff := windows.Budgets[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
+							budgetCosts[id] += row.Cost
+						}
 					}
 				}
 			}
@@ -1091,19 +1402,59 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 				for _, id := range rateLimitIDs {
 					if _, dup := seen[id]; !dup {
 						seen[id] = struct{}{}
-						rateLimitRequests[id]++
-						rateLimitTokens[id] += row.TotalTokens
+						if cutoff := windows.Requests[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
+							rateLimitRequests[id]++
+						}
+						if cutoff := windows.Tokens[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
+							if windows.ExcludeCachedReadTokens[id] {
+								rateLimitTokens[id] += max(row.TotalTokens-max(cachedRead, 0), 0)
+							} else {
+								rateLimitTokens[id] += row.TotalTokens
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 
+	// The cached read column is scanned only when some rate limit leaves cached
+	// reads out, so a scan with none reads and allocates what it did without it.
+	// Either way each scanned row is added once, with no second copy of the result.
+	rowCount := 0
+	if len(windows.ExcludeCachedReadTokens) > 0 {
+		var withReads []cachedReadLogRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&withReads).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range withReads {
+			r := &withReads[i]
+			row := logRow{ID: r.ID, Timestamp: r.Timestamp, IncNumber: r.IncNumber, Cost: r.Cost, TotalTokens: r.TotalTokens, BudgetIDs: r.BudgetIDs, RateLimitIDs: r.RateLimitIDs}
+			addRow(&row, r.CachedReads)
+		}
+		rowCount = len(withReads)
+	} else {
+		var rows []logRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range rows {
+			addRow(&rows[i], 0)
+		}
+		rowCount = len(rows)
+	}
+
 	return &NodeUsageAggregate{
 		BudgetCosts:       budgetCosts,
 		RateLimitRequests: rateLimitRequests,
 		RateLimitTokens:   rateLimitTokens,
-		RowCount:          len(rows),
+		RowCount:          rowCount,
 		MaxTimestamp:      maxCursor.Timestamp,
 		MaxLogID:          maxCursor.LogID,
 		NextCursor:        maxCursor,
@@ -1304,12 +1655,15 @@ func logsOrderClause(sortBy, order string) string {
 		return "total_tokens " + direction + ", id " + direction
 	case "cost":
 		return "cost " + direction + " NULLS LAST, id " + direction
+	case "fallback_index":
+		return "fallback_index " + direction + ", id " + direction
 	default:
 		return "timestamp " + direction + ", id " + direction
 	}
 }
 
-// searchLogs runs scoped log searches with the requested projection.
+// searchLogs runs scoped log searches with the requested projection. The reads of the logs table
+// take filters through routerFilterForRawReads; the matview count reads them as given.
 func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pagination PaginationOptions, selectColumns string) (*SearchResult, error) {
 	// Build order clause up front (needed by the data goroutine).
 	orderClause := logsOrderClause(pagination.SortBy, pagination.Order)
@@ -1319,6 +1673,7 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 		limit = defaultMaxSearchLimit
 	}
 	pagination.Limit = limit
+	rawFilters := s.routerFilterForRawReads(ctx, filters)
 
 	// Run COUNT and data fetch concurrently — the COUNT on large tables is the
 	// bottleneck, so overlapping it with the (fast) data query halves wall time.
@@ -1343,14 +1698,14 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 				}
 			}
 			countQuery := s.scopedLogsDB(gCtx).Model(&Log{})
-			countQuery = s.applyFilters(countQuery, filters)
+			countQuery = s.applyFilters(countQuery, rawFilters)
 			return countQuery.Count(&totalCount).Error
 		})
 	}
 
 	g.Go(func() error {
 		dataQuery := s.scopedLogsDB(gCtx).Model(&Log{})
-		dataQuery = s.applyFilters(dataQuery, filters)
+		dataQuery = s.applyFilters(dataQuery, rawFilters)
 		dataQuery = applyKeysetCursor(dataQuery, s.db.Dialector.Name(), pagination)
 		dataQuery = dataQuery.Order(orderClause).Select(selectColumns).Limit(limit)
 		if pagination.Offset > 0 {
@@ -1368,12 +1723,12 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 	}
 
 	if filters.RootsOnly {
-		if err := s.attachChildAggregates(ctx, logs, filters); err != nil {
+		if err := s.attachChildAggregates(ctx, logs, rawFilters); err != nil {
 			return nil, err
 		}
 	}
 	if filters.SessionGroupingActive() {
-		if err := s.attachSessionAggregates(ctx, logs, filters); err != nil {
+		if err := s.attachSessionAggregates(ctx, logs, rawFilters); err != nil {
 			return nil, err
 		}
 	}
@@ -1458,6 +1813,8 @@ func (s *RDBLogStore) attachChildAggregatesWhere(ctx context.Context, logs []Log
 	childFilters.RootsOnly = false
 	childFilters.GroupSessions = false
 	childFilters.ParentRequestID = ""
+	// A session scopes the listed turns, not their children: internal calls carry no session id.
+	childFilters.SessionID = ""
 
 	query := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), childFilters)
 	if narrow != nil {
@@ -1543,8 +1900,42 @@ func (s *RDBLogStore) attachSessionAggregates(ctx context.Context, logs []Log, f
 	}
 
 	bySession := make(map[string]int, len(aggs))
+	var rolled []string // Only sessions with more than one row show totals.
 	for i, agg := range aggs {
 		bySession[agg.SessionID] = i
+		if agg.RowCount > 1 {
+			rolled = append(rolled, agg.SessionID)
+		}
+	}
+	if len(rolled) == 0 {
+		return nil
+	}
+	var extras []struct {
+		SessionID   string  `gorm:"column:session_id"`
+		TotalCost   float64 `gorm:"column:total_cost"`
+		TotalTokens int64   `gorm:"column:total_tokens"`
+	}
+	// Filtered like the turns counted above, which also bounds the scan by the page's time range.
+	turns := func(columns string) *gorm.DB {
+		return s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).Select(columns).Where("session_id IN ?", rolled)
+	}
+	byTurn := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).
+		Select("parent_request_id, COALESCE(SUM(cost), 0) AS total_cost, COALESCE(SUM(total_tokens), 0) AS total_tokens").
+		Where("(session_id IS NULL OR session_id = '') AND parent_request_id IN (?)", turns("id")).
+		Group("parent_request_id")
+	err = s.db.WithContext(ctx).Table("(?) AS c", byTurn).
+		Select("t.session_id, SUM(c.total_cost) AS total_cost, SUM(c.total_tokens) AS total_tokens").
+		Joins("JOIN (?) AS t ON t.id = c.parent_request_id", turns("id, session_id")).
+		Group("t.session_id").
+		Scan(&extras).Error
+	if err != nil {
+		return fmt.Errorf("failed to aggregate session child logs: %w", err)
+	}
+	for _, extra := range extras {
+		if i, ok := bySession[extra.SessionID]; ok {
+			aggs[i].TotalCost += extra.TotalCost
+			aggs[i].TotalTokens += extra.TotalTokens
+		}
 	}
 	for i := range logs {
 		if logs[i].SessionID == nil {
@@ -1722,29 +2113,41 @@ func normalizeAggregateTimestamp(value any) string {
 //
 // Realtime turn rows are kept intact because the logs table renders them as a
 // combined Tool/User/Assistant summary and needs the full turn context.
+//
+// Columns only the log detail sheet reads are left out: alias_model_family,
+// server_side_fallback_model, served_model, routing_engines_used,
+// complexity_mechanism, video_generation_input and cache_debug. The sheet waits for
+// GET /api/logs/{id}, which selects every column, before it renders, so
+// carrying them on every list row only grows the response. Each backs an
+// omitempty field, so a list row leaves the key out rather than reporting a
+// zero value. TestListProjectionLeavesOutDetailOnlyColumns pins the set.
 func (s *RDBLogStore) listSelectColumns() string {
 	baseCols := strings.Join([]string{
+		// alias and complexity_tier stay: Warp's log search tool reports them.
 		"id", "parent_request_id", "timestamp", "object_type", "is_passthrough", "provider", "model", "alias",
-		"canonical_model_name", "alias_model_family", "server_side_fallback_model", "served_model",
+		"canonical_model_name",
 		"number_of_retries", "fallback_index",
+		// selected_key_name stays: the handler attaches selected_key to a row
+		// only when both the id and the name are present.
 		"selected_key_id", "selected_key_name",
 		"virtual_key_id", "virtual_key_name",
-		"routing_engines_used", "tool_call_names", "routing_rule_id", "routing_rule_name",
-		"complexity_tier", "complexity_mechanism", "session_id", "agent_correlation_id",
+		// routing_rule_id and routing_rule_name name the router of a row from before routers.
+		"tool_call_names", "model_router_id", "model_router_name", "routing_rule_id", "routing_rule_name",
+		"complexity_tier", "session_id", "agent_correlation_id",
 		"user_id", "user_name", "user_email", "team_id", "team_name", "customer_id", "customer_name",
 		"business_unit_id", "business_unit_name",
 		"team_ids", "team_names", "customer_ids", "customer_names", "business_unit_ids", "business_unit_names",
 		"project_id", "project_name",
 		"user_agent", "app", "client_ip",
-		"speech_input", "transcription_input", "image_generation_input", "video_generation_input",
+		"speech_input", "transcription_input", "image_generation_input",
 		// error_details is intentionally excluded from the list select: for status=error
 		// rows it can carry the provider's full (unbounded) error payload, and 25+ such
 		// rows can push the /api/logs response past Cloud Run's 32MB body limit (500s).
 		// The full error is still served by the detail endpoint (GetLog / GET /api/logs/{id}).
 		// Only guardrail blocks, whose errors are bounded, are listed (see below).
-		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream",
+		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream", "stop_reason",
 		fmt.Sprintf("substr(content_summary, 1, %d) AS content_summary", MaxContentSummaryBytes),
-		"metadata", "cache_debug",
+		"metadata", "safeguards",
 		"batch_debug",
 		// video_debug tells a settled video's aggregate cost row apart from the
 		// submission it settles; without it the list shows the same video twice.
@@ -1754,8 +2157,12 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"is_large_payload_request", "is_large_payload_response",
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"cached_read_tokens",
-		"has_object", "content_hidden",
+		// content_hidden also gates Warp: its backfill and log search skip a
+		// hidden row before fetching it in full.
+		"has_object", "content_hidden", "object_store_id",
 		"service_tier", "speed", "inference_geo",
+		// created_at is not omitempty, so a missing column would serialize as
+		// the zero time instead of being left out.
 		"created_at",
 		// guardrail_debug holds only sanitized rule metadata (never matched
 		// text), so it stays small; the Guardrail Incidents view reads the
@@ -1873,7 +2280,7 @@ var billingScalarColumns = []string{
 	// calculateBatchAggregateCost has nothing to reprice a mixed-model batch from.
 	"batch_debug",
 	// Whether the payload was offloaded, and whether it can ever be fetched back.
-	"has_object", "content_hidden",
+	"has_object", "content_hidden", "object_store_id",
 	// Served tier: scales every token rate.
 	"service_tier", "speed", "inference_geo",
 }
@@ -2155,7 +2562,7 @@ func (s *RDBLogStore) GetHistogram(ctx context.Context, filters SearchFilters, b
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 && bucketSizeSeconds%3600 == 0 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) && bucketSizeSeconds%3600 == 0 {
 		if res, err := s.getHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2185,7 +2592,7 @@ func (s *RDBLogStore) GetHistogram(ctx context.Context, filters SearchFilters, b
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
       		SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2217,7 +2624,7 @@ func (s *RDBLogStore) GetHistogram(ctx context.Context, filters SearchFilters, b
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2269,7 +2676,7 @@ func (s *RDBLogStore) GetTokenHistogram(ctx context.Context, filters SearchFilte
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getTokenHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2296,7 +2703,7 @@ func (s *RDBLogStore) GetTokenHistogram(ctx context.Context, filters SearchFilte
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(total_tokens), 0) as total_tokens,
 			COALESCE(SUM(cached_read_tokens), 0) as cached_read_tokens
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2328,7 +2735,7 @@ func (s *RDBLogStore) GetTokenHistogram(ctx context.Context, filters SearchFilte
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2404,7 +2811,7 @@ func (s *RDBLogStore) GetThroughputHistogram(ctx context.Context, filters Search
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getThroughputHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2438,7 +2845,7 @@ func (s *RDBLogStore) GetThroughputHistogram(ctx context.Context, filters Search
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(latency), 0) as sum_latency,
 			COUNT(*) as total_requests
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2467,7 +2874,7 @@ func (s *RDBLogStore) GetThroughputHistogram(ctx context.Context, filters Search
 		}
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(allTimestamps) == 0 {
 		buckets := make([]ThroughputHistogramBucket, len(results))
 		for i, r := range results {
@@ -2494,7 +2901,7 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderThroughputHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2523,7 +2930,7 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(latency), 0) as sum_latency,
 			COUNT(*) as total_requests
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2558,7 +2965,7 @@ func (s *RDBLogStore) GetProviderThroughputHistogram(ctx context.Context, filter
 	}
 	sort.Strings(providers)
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderThroughputHistogramBucket, 0, len(bucketMap))
 		for _, bucket := range bucketMap {
@@ -2590,7 +2997,7 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getCostHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2606,16 +3013,18 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 
 	// Query grouped by bucket and model
 	var results []struct {
-		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
-		Model           string  `gorm:"column:model"`
-		TotalCost       float64 `gorm:"column:total_cost"`
+		BucketTimestamp int64          `gorm:"column:bucket_timestamp"`
+		Model           string         `gorm:"column:model"`
+		CanonicalName   sql.NullString `gorm:"column:canonical_name"`
+		TotalCost       float64        `gorm:"column:total_cost"`
 	}
 
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
 			model,
+			MAX(NULLIF(canonical_model_name, '')) as canonical_name,
 			COALESCE(SUM(cost), 0) as total_cost
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2628,9 +3037,11 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	// Aggregate results into buckets with model breakdown
 	bucketMap := make(map[int64]*CostHistogramBucket)
 	modelsSet := make(map[string]bool)
+	var canonicalNames map[string]string
 
 	for _, r := range results {
 		modelsSet[r.Model] = true
+		canonicalNames = addCanonicalModelName(canonicalNames, r.Model, r.CanonicalName)
 		if bucket, exists := bucketMap[r.BucketTimestamp]; exists {
 			bucket.TotalCost += r.TotalCost
 			bucket.ByModel[r.Model] = r.TotalCost
@@ -2650,7 +3061,7 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2666,9 +3077,10 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 		})
 
 		return &CostHistogramResult{
-			Buckets:           buckets,
-			BucketSizeSeconds: bucketSizeSeconds,
-			Models:            models,
+			Buckets:             buckets,
+			BucketSizeSeconds:   bucketSizeSeconds,
+			Models:              models,
+			CanonicalModelNames: canonicalNames,
 		}, nil
 	}
 
@@ -2687,9 +3099,10 @@ func (s *RDBLogStore) GetCostHistogram(ctx context.Context, filters SearchFilter
 	}
 
 	return &CostHistogramResult{
-		Buckets:           buckets,
-		BucketSizeSeconds: bucketSizeSeconds,
-		Models:            models,
+		Buckets:             buckets,
+		BucketSizeSeconds:   bucketSizeSeconds,
+		Models:              models,
+		CanonicalModelNames: canonicalNames,
 	}, nil
 }
 
@@ -2698,7 +3111,7 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600 // Default to 1 hour
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getModelHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2713,26 +3126,30 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 
 	// Query grouped by bucket and model with status counts
 	var results []struct {
-		BucketTimestamp int64  `gorm:"column:bucket_timestamp"`
-		Model           string `gorm:"column:model"`
-		Total           int64  `gorm:"column:total"`
-		Success         int64  `gorm:"column:success"`
-		Error           int64  `gorm:"column:error_count"`
-		Cancelled       int64  `gorm:"column:cancelled_count"`
+		BucketTimestamp int64          `gorm:"column:bucket_timestamp"`
+		Model           string         `gorm:"column:model"`
+		ModelKey        string         `gorm:"column:model_key"`
+		CanonicalName   sql.NullString `gorm:"column:canonical_name"`
+		Total           int64          `gorm:"column:total"`
+		Success         int64          `gorm:"column:success"`
+		Error           int64          `gorm:"column:error_count"`
+		Cancelled       int64          `gorm:"column:cancelled_count"`
 	}
 
+	groupSelect, groupCols := modelGroupColumns(dialect, filters.ModelGroupBy, false)
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
-			model,
+			%s,
+			MAX(NULLIF(canonical_model_name, '')) as canonical_name,
 			COUNT(*) as total,
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
       		SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"), groupSelect)
 
 	if err := baseQuery.
 		Select(selectClause).
-		Group("bucket_timestamp, model").
+		Group("bucket_timestamp, " + groupCols).
 		Order("bucket_timestamp ASC").
 		Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get model histogram: %w", err)
@@ -2741,27 +3158,26 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	// Aggregate results into buckets with model breakdown
 	bucketMap := make(map[int64]*ModelHistogramBucket)
 	modelsSet := make(map[string]bool)
+	var canonicalNames map[string]string
 
 	for _, r := range results {
+		if filters.ModelGroupBy == ModelGroupByModel {
+			r.Model = r.ModelKey
+		}
 		modelsSet[r.Model] = true
+		canonicalNames = addCanonicalModelName(canonicalNames, r.Model, r.CanonicalName)
+		stats := ModelUsageStats{
+			Total:     r.Total,
+			Success:   r.Success,
+			Error:     r.Error,
+			Cancelled: r.Cancelled,
+		}
 		if bucket, exists := bucketMap[r.BucketTimestamp]; exists {
-			bucket.ByModel[r.Model] = ModelUsageStats{
-				Total:     r.Total,
-				Success:   r.Success,
-				Error:     r.Error,
-				Cancelled: r.Cancelled,
-			}
+			bucket.ByModel[r.Model] = stats
 		} else {
 			bucketMap[r.BucketTimestamp] = &ModelHistogramBucket{
 				Timestamp: time.Unix(r.BucketTimestamp, 0).UTC(),
-				ByModel: map[string]ModelUsageStats{
-					r.Model: {
-						Total:     r.Total,
-						Success:   r.Success,
-						Error:     r.Error,
-						Cancelled: r.Cancelled,
-					},
-				},
+				ByModel:   map[string]ModelUsageStats{r.Model: stats},
 			}
 		}
 	}
@@ -2773,7 +3189,7 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	}
 
 	// Generate all bucket timestamps for the time range
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, just return what we have from the query
 	if len(allTimestamps) == 0 {
@@ -2789,9 +3205,10 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 		})
 
 		return &ModelHistogramResult{
-			Buckets:           buckets,
-			BucketSizeSeconds: bucketSizeSeconds,
-			Models:            models,
+			Buckets:             buckets,
+			BucketSizeSeconds:   bucketSizeSeconds,
+			Models:              models,
+			CanonicalModelNames: canonicalNames,
 		}, nil
 	}
 
@@ -2809,9 +3226,10 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	}
 
 	return &ModelHistogramResult{
-		Buckets:           buckets,
-		BucketSizeSeconds: bucketSizeSeconds,
-		Models:            models,
+		Buckets:             buckets,
+		BucketSizeSeconds:   bucketSizeSeconds,
+		Models:              models,
+		CanonicalModelNames: canonicalNames,
 	}, nil
 }
 
@@ -2840,7 +3258,7 @@ func (s *RDBLogStore) GetLatencyHistogram(ctx context.Context, filters SearchFil
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getLatencyHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -2893,7 +3311,7 @@ func (s *RDBLogStore) getLatencyHistogramClickHouse(ctx context.Context, baseQue
 		quantile(0.95)(overhead_latency) as p95_overhead,
 		quantile(0.99)(overhead_latency) as p99_overhead,
 		COUNT(*) as total_requests
-	`, unixBucketExpr("clickhouse", bucketSizeSeconds))
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("clickhouse", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2921,7 +3339,7 @@ func (s *RDBLogStore) getLatencyHistogramClickHouse(ctx context.Context, baseQue
 		}
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // getLatencyHistogramPercentileCont uses database-level percentile_cont for PostgreSQL.
@@ -2941,7 +3359,7 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 	}
 
 	selectClause := fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM timestamp) / %d) * %d AS BIGINT) as bucket_timestamp,
+		%s as bucket_timestamp,
 		AVG(latency) as avg_latency,
 		percentile_cont(0.90) WITHIN GROUP (ORDER BY latency) as p90_latency,
 		percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) as p95_latency,
@@ -2951,7 +3369,7 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 		percentile_cont(0.95) WITHIN GROUP (ORDER BY overhead_latency) as p95_overhead,
 		percentile_cont(0.99) WITHIN GROUP (ORDER BY overhead_latency) as p99_overhead,
 		COUNT(*) as total_requests
-	`, bucketSizeSeconds, bucketSizeSeconds)
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("postgres", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -2979,7 +3397,7 @@ func (s *RDBLogStore) getLatencyHistogramPercentileCont(ctx context.Context, bas
 		}
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // getLatencyHistogramSQLite uses Go-based percentile computation for SQLite
@@ -2992,8 +3410,8 @@ func (s *RDBLogStore) getLatencyHistogramSQLite(ctx context.Context, baseQuery *
 	}
 
 	selectClause := fmt.Sprintf(
-		`(CAST(strftime('%%s', timestamp) AS INTEGER) / %d) * %d as bucket_timestamp, latency, overhead_latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, latency, overhead_latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("sqlite", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -3024,7 +3442,7 @@ func (s *RDBLogStore) getLatencyHistogramSQLite(ctx context.Context, baseQuery *
 		computedBuckets[ts] = bd.toBucket(ts)
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // latencyHistogramBucketData accumulates per-bucket latency and overhead values
@@ -3077,8 +3495,8 @@ func (s *RDBLogStore) getLatencyHistogramMySQL(ctx context.Context, baseQuery *g
 	}
 
 	selectClause := fmt.Sprintf(
-		`(FLOOR(UNIX_TIMESTAMP(timestamp) / %d) * %d) as bucket_timestamp, latency, overhead_latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, latency, overhead_latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("mysql", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -3109,12 +3527,12 @@ func (s *RDBLogStore) getLatencyHistogramMySQL(ctx context.Context, baseQuery *g
 		computedBuckets[ts] = bd.toBucket(ts)
 	}
 
-	return s.buildLatencyHistogramResult(computedBuckets, orderedKeys, filters, bucketSizeSeconds)
+	return s.buildLatencyHistogramResult(ctx, computedBuckets, orderedKeys, filters, bucketSizeSeconds)
 }
 
 // buildLatencyHistogramResult fills in bucket timestamps for the time range and returns the result.
-func (s *RDBLogStore) buildLatencyHistogramResult(computedBuckets map[int64]LatencyHistogramBucket, orderedKeys []int64, filters SearchFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error) {
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+func (s *RDBLogStore) buildLatencyHistogramResult(ctx context.Context, computedBuckets map[int64]LatencyHistogramBucket, orderedKeys []int64, filters SearchFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error) {
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]LatencyHistogramBucket, 0, len(computedBuckets))
@@ -3155,9 +3573,13 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 			return res, err
 		}
 	}
-	selectClause := `
-		model,
-		provider,
+	byModel := filters.ModelGroupBy == ModelGroupByModel
+	groupSelect, groupCols := modelGroupColumns(s.db.Dialector.Name(), filters.ModelGroupBy, true)
+	orderCols := "total_requests DESC, model ASC, provider ASC"
+	if byModel {
+		orderCols = "total_requests DESC, model_key ASC"
+	}
+	selectClause := groupSelect + `,
 		COUNT(*) as total_requests,
 		SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success_count,
 		SUM(total_tokens) as total_tokens,
@@ -3182,6 +3604,8 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 	var currentResults []struct {
 		Model              string          `gorm:"column:model"`
+		ModelKey           string          `gorm:"column:model_key"`
+		ProviderList       string          `gorm:"column:provider_list"`
 		CanonicalName      sql.NullString  `gorm:"column:canonical_name"`
 		Provider           string          `gorm:"column:provider"`
 		TotalRequests      int64           `gorm:"column:total_requests"`
@@ -3198,10 +3622,15 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 	if err := applyRankingLimit(currentQuery.
 		Select(currentSelectClause).
-		Group("model, provider").
-		Order("total_requests DESC, model ASC, provider ASC"), filters).
+		Group(groupCols).
+		Order(orderCols), filters).
 		Find(&currentResults).Error; err != nil {
 		return nil, fmt.Errorf("failed to get model rankings: %w", err)
+	}
+	if byModel {
+		for i := range currentResults {
+			currentResults[i].Model = currentResults[i].ModelKey
+		}
 	}
 
 	// Query previous period for trend comparison
@@ -3226,8 +3655,20 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 		// Only fetch previous-period data for (model, provider) pairs that
 		// appear in the current ranking so trend computation is accurate even
-		// when the previous period has more groups than the limit.
-		if len(currentResults) > 0 {
+		// when the previous period has more groups than the limit. Each pair is
+		// one OR term, and SQLite rejects an expression deeper than 1,000, so
+		// past maxRankingPairFilter pairs the filter is dropped: previous rows
+		// are matched to current ones by pair below, so extra rows are ignored.
+		if byModel && len(currentResults) > 0 {
+			keys := make([]string, len(currentResults))
+			for i, r := range currentResults {
+				keys[i] = r.Model
+			}
+			// One bind for the whole list: in export mode (no ranking limit)
+			// the list can exceed the per-statement parameter limit.
+			inClause, inArg := queryscope.InStrings(prevQuery, modelGroupKeyExpr, keys)
+			prevQuery = prevQuery.Where(inClause, inArg)
+		} else if len(currentResults) > 0 && len(currentResults) <= maxRankingPairFilter {
 			pairConditions := make([]string, len(currentResults))
 			pairArgs := make([]interface{}, 0, len(currentResults)*2)
 			for i, r := range currentResults {
@@ -3239,6 +3680,7 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 		var prevResults []struct {
 			Model              string          `gorm:"column:model"`
+			ModelKey           string          `gorm:"column:model_key"`
 			Provider           string          `gorm:"column:provider"`
 			TotalRequests      int64           `gorm:"column:total_requests"`
 			SuccessCount       int64           `gorm:"column:success_count"`
@@ -3251,12 +3693,15 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 		if err := prevQuery.
 			Select(selectClause).
-			Group("model, provider").
+			Group(groupCols).
 			Find(&prevResults).Error; err != nil {
 			return nil, fmt.Errorf("failed to get previous period model rankings: %w", err)
 		}
 
 		for _, r := range prevResults {
+			if byModel {
+				r.Model = r.ModelKey
+			}
 			key := modelProviderKey{provider: r.Provider, model: r.Model}
 			prevMap[key] = ModelRankingEntry{
 				Model:         r.Model,
@@ -3276,6 +3721,7 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 		entry := ModelRankingEntry{
 			Model:          r.Model,
 			Provider:       r.Provider,
+			Providers:      splitProviderList(r.ProviderList),
 			TotalRequests:  r.TotalRequests,
 			SuccessCount:   r.SuccessCount,
 			TotalTokens:    r.TotalTokens.Int64,
@@ -3581,7 +4027,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 	currentQuery = currentQuery.Where("status IN ?", terminalLogStatuses)
 	currentQuery = applyDimensionCeiling(ctx, currentQuery, src, idCol)
 	if !src.Bucketed {
-		currentQuery = currentQuery.Where(fmt.Sprintf("%s IS NOT NULL AND %s != ''", idCol, idCol))
+		currentQuery = currentQuery.Where(idPresent(idCol))
 	}
 
 	var currentResults []dimensionRankingRow
@@ -3646,6 +4092,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		}
 	}
 
+	groups := routerGroupsFor(ctx, dimension)
 	prevMap := make(map[string]DimensionRankingEntry)
 	if filters.StartTime != nil && filters.EndTime != nil {
 		duration := filters.EndTime.Sub(*filters.StartTime)
@@ -3663,13 +4110,18 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		prevQuery = s.applyFilters(prevQuery, prevFilters)
 		prevQuery = prevQuery.Where("status IN ?", terminalLogStatuses)
 		if !src.Bucketed {
-			prevQuery = prevQuery.Where(fmt.Sprintf("%s IS NOT NULL AND %s != ''", idCol, idCol))
+			prevQuery = prevQuery.Where(idPresent(idCol))
 		}
 
 		if len(currentResults) > 0 {
 			ids := make([]string, len(currentResults))
 			for i, r := range currentResults {
 				ids[i] = r.ID
+			}
+			if len(groups) > 0 {
+				ids = groups.previousIDs(ids)
+				// The additional rule IDs must obey the same visibility ceiling.
+				prevQuery = applyDimensionCeiling(ctx, prevQuery, src, idCol)
 			}
 			// One bind for the whole list: in export mode (no ranking limit)
 			// the list can exceed the per-statement parameter limit.
@@ -3761,7 +4213,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		}
 
 		var trend DimensionRankingTrend
-		if prev, exists := prevMap[r.ID]; exists && prev.TotalRequests > 0 {
+		if prev, exists := prevMap[r.ID]; exists && prev.TotalRequests > 0 && groups[r.ID].ids == nil {
 			trend.HasPreviousPeriod = true
 			trend.RequestsTrend = pctChange(float64(prev.TotalRequests), float64(r.TotalRequests))
 			trend.TokensTrend = metricTrend(float64(prev.TotalTokens), float64(r.TotalTokens.Int64))
@@ -3774,6 +4226,9 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		}
 	}
 
+	if len(groups) > 0 {
+		rankings = groups.merge(rankings, func(id string) DimensionRankingEntry { return prevMap[id] })
+	}
 	return &DimensionRankingResult{
 		Rankings:                rankings,
 		Dimension:               dimension,
@@ -3808,7 +4263,7 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderCostHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3831,7 +4286,7 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 			%s as bucket_timestamp,
 			provider,
 			COALESCE(SUM(cost), 0) as total_cost
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -3863,7 +4318,7 @@ func (s *RDBLogStore) GetProviderCostHistogram(ctx context.Context, filters Sear
 		providers = append(providers, provider)
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderCostHistogramBucket, 0, len(bucketMap))
@@ -3905,7 +4360,7 @@ func (s *RDBLogStore) GetProviderTokenHistogram(ctx context.Context, filters Sea
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderTokenHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3931,7 +4386,7 @@ func (s *RDBLogStore) GetProviderTokenHistogram(ctx context.Context, filters Sea
 			COALESCE(SUM(prompt_tokens), 0) as prompt_tokens,
 			COALESCE(SUM(completion_tokens), 0) as completion_tokens,
 			COALESCE(SUM(total_tokens), 0) as total_tokens
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -3971,7 +4426,7 @@ func (s *RDBLogStore) GetProviderTokenHistogram(ctx context.Context, filters Sea
 		providers = append(providers, provider)
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderTokenHistogramBucket, 0, len(bucketMap))
@@ -4014,7 +4469,7 @@ func (s *RDBLogStore) GetProviderLatencyHistogram(ctx context.Context, filters S
 	if bucketSizeSeconds <= 0 {
 		bucketSizeSeconds = 3600
 	}
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getProviderLatencyHistogramFromMatView(ctx, filters, bucketSizeSeconds); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4061,7 +4516,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramClickHouse(ctx context.Context,
 		quantile(0.95)(latency) as p95_latency,
 		quantile(0.99)(latency) as p99_latency,
 		COUNT(*) as total_requests
-	`, unixBucketExpr("clickhouse", bucketSizeSeconds))
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("clickhouse", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -4104,7 +4559,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramClickHouse(ctx context.Context,
 		providers = append(providers, provider)
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // getProviderLatencyHistogramPercentileCont uses database-level percentile_cont for PostgreSQL.
@@ -4121,14 +4576,14 @@ func (s *RDBLogStore) getProviderLatencyHistogramPercentileCont(ctx context.Cont
 	}
 
 	selectClause := fmt.Sprintf(`
-		CAST(FLOOR(EXTRACT(EPOCH FROM timestamp) / %d) * %d AS BIGINT) as bucket_timestamp,
+		%s as bucket_timestamp,
 		provider,
 		AVG(latency) as avg_latency,
 		percentile_cont(0.90) WITHIN GROUP (ORDER BY latency) as p90_latency,
 		percentile_cont(0.95) WITHIN GROUP (ORDER BY latency) as p95_latency,
 		percentile_cont(0.99) WITHIN GROUP (ORDER BY latency) as p99_latency,
 		COUNT(*) as total_requests
-	`, bucketSizeSeconds, bucketSizeSeconds)
+	`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("postgres", "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -4171,7 +4626,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramPercentileCont(ctx context.Cont
 		providers = append(providers, provider)
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // getProviderLatencyHistogramSQLite uses Go-based percentile computation for SQLite
@@ -4184,8 +4639,8 @@ func (s *RDBLogStore) getProviderLatencyHistogramSQLite(ctx context.Context, bas
 	}
 
 	selectClause := fmt.Sprintf(
-		`(CAST(strftime('%%s', timestamp) AS INTEGER) / %d) * %d as bucket_timestamp, provider, latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, provider, latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("sqlite", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -4242,7 +4697,7 @@ func (s *RDBLogStore) getProviderLatencyHistogramSQLite(ctx context.Context, bas
 		}
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // getProviderLatencyHistogramMySQL uses Go-based percentile computation for MySQL
@@ -4255,8 +4710,8 @@ func (s *RDBLogStore) getProviderLatencyHistogramMySQL(ctx context.Context, base
 	}
 
 	selectClause := fmt.Sprintf(
-		`(FLOOR(UNIX_TIMESTAMP(timestamp) / %d) * %d) as bucket_timestamp, provider, latency`,
-		bucketSizeSeconds, bucketSizeSeconds,
+		`%s as bucket_timestamp, provider, latency`,
+		newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr("mysql", "timestamp"),
 	)
 
 	if err := baseQuery.
@@ -4313,12 +4768,12 @@ func (s *RDBLogStore) getProviderLatencyHistogramMySQL(ctx context.Context, base
 		}
 	}
 
-	return s.buildProviderLatencyHistogramResult(computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
+	return s.buildProviderLatencyHistogramResult(ctx, computedBuckets, orderedBuckets, providers, filters, bucketSizeSeconds)
 }
 
 // buildProviderLatencyHistogramResult fills in bucket timestamps and returns the result.
-func (s *RDBLogStore) buildProviderLatencyHistogramResult(computedBuckets map[int64]*ProviderLatencyHistogramBucket, orderedBuckets []int64, providers []string, filters SearchFilters, bucketSizeSeconds int64) (*ProviderLatencyHistogramResult, error) {
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+func (s *RDBLogStore) buildProviderLatencyHistogramResult(ctx context.Context, computedBuckets map[int64]*ProviderLatencyHistogramBucket, orderedBuckets []int64, providers []string, filters SearchFilters, bucketSizeSeconds int64) (*ProviderLatencyHistogramResult, error) {
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]ProviderLatencyHistogramBucket, 0, len(computedBuckets))
@@ -4379,7 +4834,7 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
 	}
-	if !src.Bucketed && dialect == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if !src.Bucketed && dialect == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getDimensionCostHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4390,7 +4845,7 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 	baseQuery = applyDimensionCeiling(ctx, baseQuery, src, dimCol)
 	baseQuery = baseQuery.Where("cost IS NOT NULL AND cost > 0")
 
-	bucketExpr := unixBucketExpr(dialect, bucketSizeSeconds)
+	bucketExpr := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp")
 
 	var results []struct {
 		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
@@ -4426,7 +4881,7 @@ func (s *RDBLogStore) GetDimensionCostHistogram(ctx context.Context, filters Sea
 	}
 
 	dimValues := sortedStringKeys(dimSet)
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, build buckets directly from query results
 	if len(allTimestamps) == 0 {
@@ -4482,7 +4937,7 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
 	}
-	if !src.Bucketed && dialect == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if !src.Bucketed && dialect == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getDimensionTokenHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4492,7 +4947,7 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 	baseQuery = baseQuery.Where("status IN ?", terminalLogStatuses)
 	baseQuery = applyDimensionCeiling(ctx, baseQuery, src, dimCol)
 
-	bucketExpr := unixBucketExpr(dialect, bucketSizeSeconds)
+	bucketExpr := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp")
 
 	var results []struct {
 		BucketTimestamp  int64  `gorm:"column:bucket_timestamp"`
@@ -4540,7 +4995,7 @@ func (s *RDBLogStore) GetDimensionTokenHistogram(ctx context.Context, filters Se
 	}
 
 	dimValues := sortedStringKeys(dimSet)
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, build buckets directly from query results
 	if len(allTimestamps) == 0 {
@@ -4605,7 +5060,7 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 		dimValueExpr = fmt.Sprintf("COALESCE(%s, '')", dimCol)
 		groupCol = dimCol
 	}
-	if !src.Bucketed && s.db.Dialector.Name() == "postgres" && s.canUseMatView(filters) && bucketSizeSeconds >= 3600 {
+	if !src.Bucketed && s.db.Dialector.Name() == "postgres" && s.canUseMatViewHistogram(ctx, filters, bucketSizeSeconds) {
 		if res, err := s.getDimensionLatencyHistogramFromMatView(ctx, filters, bucketSizeSeconds, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4617,7 +5072,7 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 	baseQuery = applyDimensionCeiling(ctx, baseQuery, src, dimCol)
 	baseQuery = baseQuery.Where("latency IS NOT NULL")
 
-	bucketExpr := unixBucketExpr(dialect, bucketSizeSeconds)
+	bucketExpr := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp")
 
 	var results []struct {
 		BucketTimestamp int64   `gorm:"column:bucket_timestamp"`
@@ -4656,7 +5111,7 @@ func (s *RDBLogStore) GetDimensionLatencyHistogram(ctx context.Context, filters 
 	}
 
 	dimValues := sortedStringKeys(dimSet)
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	// If no time range specified, build buckets directly from query results
 	if len(allTimestamps) == 0 {
@@ -4834,8 +5289,6 @@ var allowedKeyPairColumns = map[string]struct{}{
 	"selected_key_name":  {},
 	"virtual_key_id":     {},
 	"virtual_key_name":   {},
-	"routing_rule_id":    {},
-	"routing_rule_name":  {},
 	"team_id":            {},
 	"team_name":          {},
 	"customer_id":        {},
@@ -4846,6 +5299,9 @@ var allowedKeyPairColumns = map[string]struct{}{
 	"business_unit_name": {},
 	"project_id":         {},
 	"project_name":       {},
+
+	ModelRouterOrRuleID:   {},
+	ModelRouterOrRuleName: {},
 }
 
 // GetDistinctKeyPairs returns unique non-empty ID-Name pairs for the given columns using SELECT DISTINCT.
@@ -4870,9 +5326,13 @@ func (s *RDBLogStore) GetDistinctKeyPairs(ctx context.Context, idCol, nameCol st
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -defaultFilterDataCutoffDays)
 	var results []KeyPairResult
+	named := fmt.Sprintf("%s IS NOT NULL AND %s != '' AND %s IS NOT NULL AND %s != ''", idCol, idCol, nameCol, nameCol)
+	if idCol == ModelRouterOrRuleID {
+		named = modelRouterOrRuleNamed
+	}
 	q := s.scopedLogsDB(ctx).Model(&Log{}).
 		Select(fmt.Sprintf("DISTINCT %s as id, %s as name", idCol, nameCol)).
-		Where(fmt.Sprintf("%s IS NOT NULL AND %s != '' AND %s IS NOT NULL AND %s != '' AND timestamp >= ?", idCol, idCol, nameCol, nameCol), cutoff)
+		Where(named+" AND timestamp >= ?", cutoff)
 	if query != "" {
 		q = s.applyLikeFilter(q, nameCol, query)
 	}
@@ -5096,7 +5556,9 @@ func (s *RDBLogStore) ListUserAgentMappings(ctx context.Context, activeOnly bool
 
 // metadataSystemKeys are metadata keys added by the system that should be excluded from filter data.
 var metadataSystemKeys = map[string]struct{}{
-	"isAsyncRequest": {},
+	"isAsyncRequest":     {},
+	MetadataSkipRequests: {},
+	MetadataSkipTokens:   {},
 }
 
 // isMetadataSystemKey reports whether a metadata key is the system's rather than the caller's, and
@@ -5238,7 +5700,7 @@ var allowedDistinctLogColumns = map[string]struct{}{
 	"provider": {}, "model": {}, "number_of_retries": {}, "fallback_index": {},
 	"selected_key_id": {}, "selected_key_name": {},
 	"virtual_key_id": {}, "virtual_key_name": {},
-	"routing_engines_used": {}, "routing_rule_id": {}, "routing_rule_name": {},
+	"routing_engines_used": {}, "routing_rule_id": {}, "routing_rule_name": {}, "model_router_id": {}, "model_router_name": {},
 	"status": {}, "stream": {},
 }
 
@@ -5357,6 +5819,9 @@ func (s *RDBLogStore) deleteExpiredBatchPostgres(ctx context.Context, table, key
 		if !acquired {
 			return ErrRetentionBusy
 		}
+		if err := raiseRetentionStatementTimeout(tx); err != nil {
+			return err
+		}
 		result := tx.Exec(stmt, cutoff, batchSize)
 		if result.Error != nil {
 			return result.Error
@@ -5368,6 +5833,58 @@ func (s *RDBLogStore) deleteExpiredBatchPostgres(ctx context.Context, table, key
 		return 0, err
 	}
 	return deleted, nil
+}
+
+// retentionStatementTimeout is the statement_timeout floor for one retention batch: wide rows carry megabytes of TOAST each.
+const retentionStatementTimeout = "10min"
+
+// raiseRetentionStatementTimeout lifts a shorter statement_timeout for the rest of tx and leaves 0 (no limit) or a longer one alone.
+func raiseRetentionStatementTimeout(tx *gorm.DB) error {
+	return tx.Exec(`SELECT set_config('statement_timeout', ?, true)
+		WHERE current_setting('statement_timeout')::interval > interval '0'
+		AND current_setting('statement_timeout')::interval < ?::interval`, retentionStatementTimeout, retentionStatementTimeout).Error
+}
+
+// matViewCancelAfter is how long PauseMatViews lets a running refresh pass finish before it cancels it.
+const matViewCancelAfter = 5 * time.Second
+
+// PauseMatViews stops every replica from starting a materialized-view refresh pass until the returned
+// function is called, and cancels a pass that is already running after a few seconds. A cancelled
+// REFRESH ... CONCURRENTLY rolls back and the view keeps its previous contents. When the pause did cancel a
+// pass, the release starts one refresh in the background, since the next scheduled one may be hours away;
+// when it cancelled nothing, release only lifts the pause. It never fails the caller: when the pause cannot
+// be taken it logs and returns a function that does nothing. Stores without materialized views pause
+// nothing.
+func (s *RDBLogStore) PauseMatViews(ctx context.Context) (release func()) {
+	var cancelled atomic.Bool
+	unpause := PauseMatViewsForMigrations(ctx, s.db, s.logger, MatViewPauseOptions{CancelAfter: matViewCancelAfter, OnCancel: func() { cancelled.Store(true) }})
+	return func() {
+		unpause()
+		if cancelled.Load() {
+			s.refreshMatViewsOnce()
+		}
+	}
+}
+
+// matViewRekickGap is how recently a view must have been refreshed, by any replica, for refreshMatViewsOnce
+// to leave it alone. A pass that was cancelled did not record its view, so that view is refreshed.
+const matViewRekickGap = time.Minute
+
+// refreshMatViewsOnce runs one refresh pass in the background, bounded like a scheduled one.
+func (s *RDBLogStore) refreshMatViewsOnce() {
+	if s.matViewMaintenanceDisabled {
+		return
+	}
+	s.goMaintenance(func() {
+		ctx, cancel := s.maintenanceContext(), context.CancelFunc(func() {})
+		if s.matViewRefreshTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, s.matViewRefreshTimeout)
+		}
+		defer cancel()
+		if err := refreshMatViewsLimited(ctx, s.db, matViewRekickGap, s.matViewLimits); err != nil && s.logger != nil {
+			s.logger.Warn(fmt.Sprintf("logstore: refreshing the materialized views after a pause cancelled a pass failed: %s", err))
+		}
+	})
 }
 
 // RetentionInterval is hourly on Postgres, where the advisory lock makes idle replicas' ticks one cheap probe.
@@ -5436,6 +5953,69 @@ func (s *RDBLogStore) stopMaintenance() {
 	}
 }
 
+// ReclaimSpace returns pages freed by retention deletes to the OS on SQLite
+// databases created with auto_vacuum=incremental, maxPages at a time so
+// writers can interleave. It is a no-op on other engines and on SQLite files
+// still in the default auto_vacuum=NONE mode (those need a one-off VACUUM).
+func (s *RDBLogStore) ReclaimSpace(ctx context.Context, maxPages int) (int64, error) {
+	if s.db.Dialector.Name() != "sqlite" || maxPages < 1 {
+		return 0, nil
+	}
+	db := s.db.WithContext(ctx)
+	var mode int
+	if err := db.Raw("PRAGMA auto_vacuum").Scan(&mode).Error; err != nil {
+		return 0, err
+	}
+	if mode != 2 { // 2 = INCREMENTAL
+		return 0, nil
+	}
+	// With nothing on the freelist incremental_vacuum still wants the write
+	// lock, so an empty pass would wait on a writer for the whole busy timeout.
+	var free int64
+	if err := db.Raw("PRAGMA freelist_count").Scan(&free).Error; err != nil || free == 0 {
+		return 0, err
+	}
+	var released int64
+	for ctx.Err() == nil {
+		// incremental_vacuum frees one page per row it returns, so the rows
+		// must be read to the end (or only the first page is released), and
+		// their count, not the freelist, says how many pages this step freed.
+		// A step counts only when the statement finished cleanly.
+		rows, err := db.Raw(fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages)).Rows()
+		if err != nil {
+			return released, err
+		}
+		var step int64
+		for rows.Next() {
+			step++
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return released, err
+		}
+		if err := rows.Close(); err != nil {
+			return released, err
+		}
+		released += step
+		if step < int64(maxPages) { // freelist exhausted
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return released, err
+	}
+	// In WAL mode the released pages sit in the WAL until a checkpoint copies
+	// them back and truncates the main file, which would otherwise wait for the
+	// WAL to pass _wal_autocheckpoint. PASSIVE never waits for readers or
+	// writers; if one blocks it, the next write's auto-checkpoint finishes.
+	if released > 0 {
+		if err := db.Exec("PRAGMA wal_checkpoint(PASSIVE)").Error; err != nil {
+			return released, err
+		}
+	}
+	return released, nil
+}
+
 // Close stops matview maintenance and closes the log store.
 func (s *RDBLogStore) Close(ctx context.Context) error {
 	s.stopMaintenance()
@@ -5457,6 +6037,9 @@ func (s *RDBLogStore) DeleteLog(ctx context.Context, id string) error {
 	})
 }
 
+// deleteLogsChunkSize bounds one DELETE in DeleteLogs so a large id list of wide rows stays inside statement_timeout.
+const deleteLogsChunkSize = 100
+
 // DeleteLogs deletes multiple log entries from the database by their IDs, and
 // with them what Warp's topic tables hold about them, in one transaction.
 func (s *RDBLogStore) DeleteLogs(ctx context.Context, ids []string) error {
@@ -5464,8 +6047,10 @@ func (s *RDBLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 		return nil
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id IN ?", ids).Delete(&Log{}).Error; err != nil {
-			return err
+		for chunk := range slices.Chunk(ids, deleteLogsChunkSize) {
+			if err := tx.Where("id IN ?", chunk).Delete(&Log{}).Error; err != nil {
+				return err
+			}
 		}
 		return deleteWarpTopicRowsForLogs(tx, ids)
 	})
@@ -5478,7 +6063,8 @@ func (s *RDBLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 // applyMCPFilters applies search filters to a GORM query for MCP tool logs
 func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSearchFilters) *gorm.DB {
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// A call settled under several teams, customers or business units carries them in the JSON-array
 	// columns, often with the scalar left empty, so it matches on any of them, as on logs (applyFilters).
@@ -5495,7 +6081,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.DeviceIDs) > 0 {
 		baseQuery = baseQuery.Where("device_id IN ?", filters.DeviceIDs)
@@ -5511,7 +6098,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where("status IN ?", filters.Status)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.LLMRequestIDs) > 0 {
 		baseQuery = baseQuery.Where("llm_request_id IN ?", filters.LLMRequestIDs)
@@ -5717,7 +6305,7 @@ func (s *RDBLogStore) ListAgentLogHistory(ctx context.Context, filter AgentLogHi
 		orderClause = "latency " + direction + " NULLS LAST, id " + direction
 	}
 	inputPreview := fmt.Sprintf("substr(request_body, 1, %d) AS input", maxA2APayloadPreviewRunes)
-	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
+	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -5921,6 +6509,7 @@ func (s *RDBLogStore) applyAgentHistoryFilters(query *gorm.DB, filter AgentLogHi
 		"request_id": filter.RequestID, "trace_id": filter.TraceID,
 		"task_id": filter.TaskID, "context_id": filter.ContextID, "push_config_id": filter.PushConfigID,
 		"delivery_id": filter.DeliveryID, "attempt_id": filter.AttemptID,
+		"caller_correlation_id": filter.CallerCorrelationID,
 	} {
 		if value != "" {
 			query = query.Where(column+" = ?", value)
@@ -6176,7 +6765,7 @@ func (s *RDBLogStore) GetAgentHistogram(ctx context.Context, filter AgentLogHist
 			COUNT(*) as count,
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error
-		`, unixBucketExpr(s.db.Dialector.Name(), bucketSizeSeconds))
+		`, newBucketGrid(ctx, filter.StartTime, filter.EndTime, bucketSizeSeconds).expr(s.db.Dialector.Name(), "timestamp"))
 	if err := query.Select(selectClause).Group("bucket_timestamp").Order("bucket_timestamp ASC").Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get Agent histogram: %w", err)
 	}
@@ -6193,7 +6782,7 @@ func (s *RDBLogStore) GetAgentHistogram(ctx context.Context, filter AgentLogHist
 
 	// Without a time range (an identifier-only timeline search) there is no
 	// window to fill, so the populated buckets are returned as they are.
-	allTimestamps := generateBucketTimestamps(filter.StartTime, filter.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filter.StartTime, filter.EndTime, bucketSizeSeconds).timestamps(filter.StartTime, filter.EndTime)
 	if len(allTimestamps) == 0 {
 		buckets := make([]AgentHistogramBucket, 0, len(results))
 		for _, r := range results {
@@ -6277,7 +6866,8 @@ func (s *RDBLogStore) DeleteAgentLogs(ctx context.Context, ids []string) error {
 
 // CreateMCPToolLog inserts a new MCP tool log entry into the database.
 func (s *RDBLogStore) CreateMCPToolLog(ctx context.Context, entry *MCPToolLog) error {
-	return s.db.WithContext(ctx).Create(entry).Error
+	db := s.db.WithContext(ctx)
+	return db.Create(entry).Error
 }
 
 // BatchCreateMCPToolLogsIfNotExists inserts multiple MCP tool log entries in a single transaction.
@@ -6288,7 +6878,8 @@ func (s *RDBLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, ent
 		return nil
 	}
 	batchSize, _ := insertBatchSize(s.db, &MCPToolLog{})
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
+	db := s.db.WithContext(ctx)
+	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoNothing: true,
 	}).CreateInBatches(&entries, batchSize).Error
@@ -6682,7 +7273,7 @@ func (s *RDBLogStore) GetMCPHistogram(ctx context.Context, filters MCPToolLogSea
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error,
 			SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -6707,7 +7298,7 @@ func (s *RDBLogStore) GetMCPHistogram(ctx context.Context, filters MCPToolLogSea
 		}{Count: r.Count, Success: r.Success, Error: r.Error, Cancelled: r.Cancelled}
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]MCPHistogramBucket, len(results))
@@ -6797,7 +7388,7 @@ func (s *RDBLogStore) GetMCPCostHistogram(ctx context.Context, filters MCPToolLo
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
 			COALESCE(SUM(cost), 0) as total_cost
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(dialect, "timestamp"))
 
 	if err := baseQuery.
 		Select(selectClause).
@@ -6812,7 +7403,7 @@ func (s *RDBLogStore) GetMCPCostHistogram(ctx context.Context, filters MCPToolLo
 		resultMap[r.BucketTimestamp] = r.TotalCost
 	}
 
-	allTimestamps := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	allTimestamps := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 
 	if len(allTimestamps) == 0 {
 		buckets := make([]MCPCostHistogramBucket, len(results))

@@ -306,6 +306,9 @@ func responsesUsesPromptCacheBreakpoints(caps schemas.ModelCaps, provider schema
 		)
 	case schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock:
 		return caps.SupportsPromptCacheBreakpoint(schemas.ModelSupportsPromptCacheBreakpoint(model))
+	case schemas.Vertex:
+		// Google Cloud rejects prompt_cache_breakpoint, so only the datasheet turns it on.
+		return caps.SupportsPromptCacheBreakpoint(false)
 	default:
 		return false
 	}
@@ -329,6 +332,9 @@ func isMarkableResponsesInputBlock(b schemas.ResponsesMessageContentBlock, openA
 		return b.Text != nil
 	case schemas.ResponsesInputMessageContentBlockTypeImage, schemas.ResponsesInputMessageContentBlockTypeFile:
 		return openAIFamily
+	case schemas.ResponsesInputMessageContentBlockTypeAudio:
+		// OpenAI documents a breakpoint on the flat input_audio item only.
+		return openAIFamily && b.HasFlatAudio()
 	}
 	return false
 }
@@ -360,6 +366,9 @@ func responsesIsOpenAIFamilyBreakpointTarget(caps schemas.ModelCaps, provider sc
 	switch provider {
 	case schemas.OpenAI, schemas.Azure, schemas.BedrockMantle, schemas.Bedrock:
 		return caps.SupportsPromptCacheBreakpoint(schemas.ModelSupportsPromptCacheBreakpoint(model))
+	case schemas.Vertex:
+		// Google Cloud rejects prompt_cache_breakpoint, so only the datasheet turns it on.
+		return caps.SupportsPromptCacheBreakpoint(false)
 	default:
 		return false
 	}
@@ -545,23 +554,29 @@ func applyResponsesCacheBreakpoints(messages []schemas.ResponsesMessage, openAIF
 	}
 }
 
-// stripResponsesCacheBreakpointTTL drops breakpoint ttl in place on messages, copying
-// any content or tool output it touches, since those still alias bifrostReq.Input.
-func stripResponsesCacheBreakpointTTL(messages []schemas.ResponsesMessage) {
-	hasTTL := func(b schemas.ResponsesMessageContentBlock) bool {
-		return b.PromptCacheBreakpoint != nil && b.PromptCacheBreakpoint.TTL != nil
+// stripResponsesCacheBreakpoints drops breakpoint ttl, or with ttlOnly false the whole breakpoint,
+// in place on messages, copying any content or tool output it touches, since those still alias
+// bifrostReq.Input.
+func stripResponsesCacheBreakpoints(messages []schemas.ResponsesMessage, ttlOnly bool) {
+	marked := func(b schemas.ResponsesMessageContentBlock) bool {
+		return b.PromptCacheBreakpoint != nil && (!ttlOnly || b.PromptCacheBreakpoint.TTL != nil)
 	}
 	strip := func(blocks []schemas.ResponsesMessageContentBlock) []schemas.ResponsesMessageContentBlock {
-		if !slices.ContainsFunc(blocks, hasTTL) {
+		if !slices.ContainsFunc(blocks, marked) {
 			return nil
 		}
 		out := append([]schemas.ResponsesMessageContentBlock(nil), blocks...)
 		for j := range out {
-			if hasTTL(out[j]) {
-				bp := *out[j].PromptCacheBreakpoint
-				bp.TTL = nil
-				out[j].PromptCacheBreakpoint = &bp
+			if !marked(out[j]) {
+				continue
 			}
+			if !ttlOnly {
+				out[j].PromptCacheBreakpoint = nil
+				continue
+			}
+			bp := *out[j].PromptCacheBreakpoint
+			bp.TTL = nil
+			out[j].PromptCacheBreakpoint = &bp
 		}
 		return out
 	}
@@ -598,26 +613,117 @@ const bareTextContentBlockType schemas.ResponsesMessageContentBlockType = "text"
 // it never issued.
 func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 	if message.Type == nil || *message.Type != schemas.ResponsesMessageTypeWebSearchCall ||
-		message.ID == nil || message.Status == nil {
+		message.ID == nil {
 		return false
 	}
 	suffix, ok := strings.CutPrefix(*message.ID, "ws_")
 	if !ok || suffix == "" || strings.Trim(suffix, "0123456789") == "" {
 		return false
 	}
-	switch *message.Status {
+	return isWebSearchCallStatus(message.Status)
+}
+
+// isWebSearchCallStatus reports whether status is a value OpenAI accepts on a web_search_call input item.
+func isWebSearchCallStatus(status *string) bool {
+	if status == nil {
+		return false
+	}
+	switch *status {
 	case "in_progress", "searching", "completed", "failed", "incomplete":
 		return true
 	}
 	return false
 }
 
+// checkResponsesInputMedia rejects, as an invalid request, input content the target model is
+// known not to accept, so the caller gets a 400 naming the model (and fallbacks still run)
+// instead of an upstream error or the model answering without the media. Known means the
+// datasheet row says no or, with no row, the name fallback says no: flat audio is refused on
+// OpenAI and Azure models other than gpt-6.3-astra and passes elsewhere, and a video reference
+// is refused wherever the video_read tool would be dropped. Requests
+// without such content only pay for the scan of their input blocks.
+func checkResponsesInputMedia(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) error {
+	if req == nil {
+		return nil
+	}
+	media := scanResponsesInputMedia(req.Input)
+	if media == 0 {
+		return nil
+	}
+	capModel := schemas.ResolveCanonicalModel(ctx, req.Model)
+	baseProvider := schemas.ResolveBaseProvider(ctx, req.Provider)
+	caps := schemas.ResolveModelCaps(baseProvider, capModel)
+	fallback := defaultSupportsAstraInput(baseProvider, capModel)
+	if media&inputMediaFlatAudio != 0 && !caps.SupportsResponsesAudioInput(fallback) {
+		return utils.InvalidParamErrorf("invalid_value", "input", "model %q does not accept input_audio with audio_url or file_id on the Responses API; route the request to a model that does", req.Model)
+	}
+	// A reference is only read by the video_read tool, so it follows the tool's gate, not the input one.
+	if media&inputMediaVideoReference != 0 && !caps.SupportsVideoRead(defaultSupportsAstraFeature(baseProvider, capModel)) {
+		return utils.InvalidParamErrorf("invalid_value", "tools", "model %q does not accept input_video_reference; video_read needs a model that supports it", req.Model)
+	}
+	return nil
+}
+
+// inputMedia flags the gated content kinds scanResponsesInputMedia found.
+type inputMedia uint8
+
+const (
+	inputMediaFlatAudio inputMedia = 1 << iota
+	inputMediaVideoReference
+)
+
+// defaultSupportsAstraFeature is the name-based fallback for the tools and parameters
+// gpt-6.3-astra introduced (video_read, persistent reasoning and its clock tool): with no
+// datasheet row, only that model on OpenAI and Azure takes them, and they are dropped elsewhere.
+func defaultSupportsAstraFeature(provider schemas.ModelProvider, model string) bool {
+	return (provider == schemas.OpenAI || provider == schemas.Azure) && schemas.IsGPT63AstraModel(model)
+}
+
+// defaultSupportsAstraInput is the name-based fallback for content gpt-6.3-astra introduced:
+// on OpenAI and Azure only that model takes it; elsewhere Bifrost does not know, so it passes.
+func defaultSupportsAstraInput(provider schemas.ModelProvider, model string) bool {
+	switch provider {
+	case schemas.OpenAI, schemas.Azure:
+		return schemas.IsGPT63AstraModel(model)
+	}
+	return true
+}
+
+// scanResponsesInputMedia reports which gated content kinds the messages and tool outputs in
+// input carry: a flat input_audio block (see ResponsesMessageContentBlock.HasFlatAudio) or an
+// input_video_reference.
+func scanResponsesInputMedia(input []schemas.ResponsesMessage) inputMedia {
+	var found inputMedia
+	for i := range input {
+		if input[i].Content != nil {
+			found |= scanResponsesBlocksMedia(input[i].Content.ContentBlocks)
+		}
+		found |= scanResponsesBlocksMedia(responsesToolOutputBlocks(&input[i]))
+	}
+	return found
+}
+
+func scanResponsesBlocksMedia(blocks []schemas.ResponsesMessageContentBlock) inputMedia {
+	var found inputMedia
+	for j := range blocks {
+		if blocks[j].Type == schemas.ResponsesInputMessageContentBlockTypeVideoReference {
+			found |= inputMediaVideoReference
+		} else if blocks[j].HasFlatAudio() {
+			found |= inputMediaFlatAudio
+		}
+	}
+	return found
+}
+
 func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostResponsesRequest) *OpenAIResponsesRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil
 	}
+	// Anthropic's per-message effort has no OpenAI equivalent: the effort-only items are
+	// dropped and the effort in effect becomes reasoning.effort.
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
-	// Canonical model for capability gating only; wire model is untouched.
+	// Canonical model for capability gating only.
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
 	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 	caps := schemas.ResolveModelCaps(baseProvider, capModel)
@@ -629,39 +735,42 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	messages = make([]schemas.ResponsesMessage, 0, len(bifrostReq.Input))
 	// Tools lifted out of codex additional_tools items for providers that reject them.
 	var hoistedTools []schemas.ResponsesTool
-	// Models older than GPT-5 reject custom tools with "Invalid value: 'custom'", so
-	// each one is sent as a function tool and its replayed calls follow suit. Their
-	// additional_tools items are lifted to the top level so the tools inside them get
-	// the same rewrite; the item's tools live in raw bytes that are not rewritten in place.
-	customToolsAsFunctions := customToolsUnsupported(ctx, bifrostReq.Provider, bifrostReq.Model)
 	developerAsSystem := !caps.SupportsDeveloperRole(true)
-	keepAdditionalTools := supportsAdditionalToolsItem(bifrostReq.Provider) && !customToolsAsFunctions
+	keepAdditionalTools := supportsAdditionalToolsItem(bifrostReq.Provider)
 	keepsReasoningItemIDs := baseProvider == schemas.BedrockMantle || baseProvider == schemas.Bedrock
 	joinsReasoningBlocks := baseProvider == schemas.VLLM
 	keepConfigurationUpdate := supportsConfigurationUpdateItem(ctx, bifrostReq.Provider)
+	persistentReasoning := caps.SupportsPersistentReasoning(defaultSupportsAstraFeature(baseProvider, capModel))
+	droppedExperimental := false
 	replayAssistantTextAsInput := isMantleGPTOSSResponses(ctx, bifrostReq.Provider, capModel)
+	// Like Codex, send encrypted_function_args to OpenAI only; custom providers are not assumed to be OpenAI.
+	keepEncryptedFunctionArgs := bifrostReq.Provider == schemas.OpenAI
 	replayComputerActions := bifrostReq.Params != nil && slices.ContainsFunc(bifrostReq.Params.Tools, func(t schemas.ResponsesTool) bool {
 		return t.Type == schemas.ResponsesToolTypeComputer
 	})
+	signedSearches := schemas.SignedToolSearchCalls(bifrostReq.Input)
 	for _, message := range bifrostReq.Input {
 		if !keepAdditionalTools && message.Type != nil &&
 			*message.Type == schemas.ResponsesMessageTypeAdditionalTools {
 			hoistedTools = append(hoistedTools, hoistAdditionalTools(message)...)
 			continue
 		}
-		if !keepConfigurationUpdate && message.Type != nil &&
-			*message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
-			continue
-		}
-		// Anthropic's per-message effort override (a system item with empty content and
-		// output_config.effort) has no OpenAI equivalent: the key is unknown to OpenAI and an
-		// empty content array is rejected, so the effort-only item is dropped and any other
-		// item sheds the key. `message` is the range copy, so the caller's input is untouched.
-		if message.OutputConfig != nil {
-			if message.IsEffortOnlySystemItem() {
+		if message.Type != nil && *message.Type == schemas.ResponsesMessageTypeConfigurationUpdate {
+			// A configuration update cannot switch on persistent reasoning the request itself loses.
+			// This runs before the provider-wide skip so a dropped item still reports it.
+			if !persistentReasoning {
+				stripped, changed, keep := message.WithoutReasoningExperimental()
+				if changed {
+					droppedExperimental = true
+					if !keep {
+						continue
+					}
+					message = stripped
+				}
+			}
+			if !keepConfigurationUpdate {
 				continue
 			}
-			message.OutputConfig = nil
 		}
 		// Role is swapped for a new pointer, so the caller's message keeps "developer".
 		if developerAsSystem && (message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&
@@ -769,6 +878,10 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		// OpenAI's limit — shorter IDs are left intact so distinct upstream IDs are preserved.
 		// Deterministic, so a call and its output still match. Clone first — the
 		// ResponsesToolMessage pointer is shared with the caller's input.
+		var searchID *string // a tool search item's id as its pair holds it, before it is shortened
+		if message.ResponsesToolMessage != nil {
+			searchID = message.ResponsesToolMessage.CallID
+		}
 		if message.ResponsesToolMessage != nil && message.ResponsesToolMessage.CallID != nil &&
 			len(*message.ResponsesToolMessage.CallID) > MaxToolCallIDLength {
 			if stripped := utils.StripThoughtSignature(*message.ResponsesToolMessage.CallID); stripped != *message.ResponsesToolMessage.CallID {
@@ -776,6 +889,15 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				toolMsgCopy.CallID = &stripped
 				message.ResponsesToolMessage = &toolMsgCopy
 			}
+		}
+
+		// Older Claude streams minted long IDs for inline assistant messages.
+		// OpenAI can replay the history from its content alone.
+		if (baseProvider == schemas.OpenAI || baseProvider == schemas.Azure) &&
+			message.ID != nil && len(*message.ID) > MaxToolCallIDLength &&
+			(message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&
+			message.Role != nil && *message.Role == schemas.ResponsesInputMessageRoleAssistant && message.Content != nil {
+			message.ID = nil
 		}
 
 		// OpenAI requires an input function_call item's id to begin with "fc". Foreign
@@ -787,6 +909,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			message.ID != nil && *message.ID != "" && !strings.HasPrefix(*message.ID, "fc") {
 			message.ID = nil
 		}
+		// A custom_tool_call id must begin with "ctc".
+		if message.Type != nil && *message.Type == schemas.ResponsesMessageTypeCustomToolCall &&
+			message.ID != nil && *message.ID != "" && !strings.HasPrefix(*message.ID, "ctc") {
+			message.ID = nil
+		}
 
 		// OpenAI accepts role only on message input items.
 		if (message.Type != nil && *message.Type != schemas.ResponsesMessageTypeMessage) ||
@@ -795,7 +922,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		}
 
 		// Gemini streaming sets status on all item types, but OpenAI rejects status on input.
-		// Strip it, with four exceptions. message is a value copy, so the caller's input is
+		// Strip it except where replay requires it. message is a value copy, so the caller's input is
 		// untouched.
 		switch {
 		case message.Type != nil && (*message.Type == schemas.ResponsesMessageTypeApplyPatchCall ||
@@ -812,6 +939,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			// A web_search_call that keeps its native "ws_" id is OpenAI's own item, where
 			// id and status are both required on replay ("Missing required parameter:
 			// input[N].status" otherwise). Foreign ids and statuses (Gemini) are still stripped.
+		case message.Type != nil && *message.Type == schemas.ResponsesMessageTypeWebSearchCall &&
+			message.ID == nil && isWebSearchCallStatus(message.Status):
+			// A replayed web_search_call without an id still needs a valid status.
 		case message.Type != nil && *message.Type == schemas.ResponsesMessageTypeMessage &&
 			message.Role != nil && *message.Role == schemas.ResponsesInputMessageRoleAssistant &&
 			message.ID != nil && *message.ID != "" && message.Status != nil &&
@@ -884,6 +1014,13 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			message.ResponsesToolMessage = &toolMsgCopy
 		}
 
+		// Clone before clearing: the ResponsesToolMessage pointer is shared with the caller's input.
+		if !keepEncryptedFunctionArgs && message.ResponsesToolMessage != nil && message.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			toolMsgCopy := *message.ResponsesToolMessage
+			toolMsgCopy.EncryptedFunctionArgs = nil
+			message.ResponsesToolMessage = &toolMsgCopy
+		}
+
 		// arguments is a required string on function_call items. Gemini streaming emits
 		// "" for argument-less calls and foreign histories may omit the field; OpenAI
 		// rejects both with "Missing required parameter: input[N].arguments", so send the
@@ -918,7 +1055,21 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		// Drop the token for every model: OpenAI never mints encrypted_content on a message item
 		// and rejects any it receives, and the fail-soft retry would then also strip the genuine
 		// reasoning items' tokens. Separate reasoning items are handled below, unchanged.
-		if message.ResponsesReasoning != nil && len(message.ResponsesReasoning.Summary) == 0 &&
+		if message.Type != nil && (*message.Type == schemas.ResponsesMessageTypeToolSearchCall || *message.Type == schemas.ResponsesMessageTypeToolSearchOutput) {
+			// A tool search item's encrypted_content is Google's signature, which only Google reads.
+			stripped, signed := message.WithoutEncryptedContent()
+			message = stripped
+			message.ResponsesReasoning = nil
+			if !signed && searchID != nil {
+				_, signed = signedSearches[*searchID]
+			}
+			if signed && !message.IsClientToolSearchItem() {
+				// A signed pair is Google's, which pairs a call and its output by call_id; OpenAI's hosted
+				// items have none, so both are rebuilt with the other providers' (replayTypedToolSearchCalls).
+				message = message.WithoutPreservedBytes()
+			}
+			messages = append(messages, message)
+		} else if message.ResponsesReasoning != nil && len(message.ResponsesReasoning.Summary) == 0 &&
 			message.Type != nil && *message.Type == schemas.ResponsesMessageTypeMessage {
 			message.ResponsesReasoning = nil
 			messages = append(messages, message)
@@ -1044,16 +1195,17 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	}
 	// Bedrock Mantle rejects prompt_cache_breakpoint.ttl on every model (no 12h there).
 	if cachePromptProvider == schemas.BedrockMantle || cachePromptProvider == schemas.Bedrock {
-		stripResponsesCacheBreakpointTTL(messages)
+		stripResponsesCacheBreakpoints(messages, true)
+	}
+	// Google Cloud rejects prompt_cache_breakpoint until the datasheet turns it on, so a caller's own is dropped too.
+	if cachePromptProvider == schemas.Vertex && !responsesUsesPromptCacheBreakpoints(caps, cachePromptProvider, capModel) {
+		stripResponsesCacheBreakpoints(messages, false)
 	}
 
 	// Updating params
 	params := bifrostReq.Params
 	asyncToolsSupported := caps.SupportsAsyncTools(defaultSupportsAsyncTools(capModel))
 	messages = normalizeAsyncCallItems(messages, asyncToolsSupported)
-	if customToolsAsFunctions {
-		messages = responsesCustomCallItemsAsFunctions(messages)
-	}
 	// Create the responses request with properly mapped parameters
 	req := &OpenAIResponsesRequest{
 		Model:    bifrostReq.Model,
@@ -1062,15 +1214,35 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			OpenAIResponsesRequestInputArray: messages,
 		},
 	}
+	// Vertex returns meta/muse-* but its /publishers/meta/ endpoint rejects
+	// the redundant publisher in the request body. Keep the caller's ID intact.
+	if baseProvider == schemas.Vertex && strings.HasPrefix(req.Model, "meta/muse-") {
+		req.Model = strings.TrimPrefix(req.Model, "meta/")
+	}
 
 	if params != nil {
 		req.ResponsesParameters = *params
+		// prompt_cache_options is a gpt-5.6+ model field, valid on any host serving one except
+		// Google Cloud, which rejects it until the datasheet says otherwise.
+		if !caps.SupportsPromptCacheBreakpoint(schemas.ModelSupportsPromptCacheBreakpoint(capModel) && cachePromptProvider != schemas.Vertex) ||
+			caps.FieldUnsupported(schemas.FieldPromptCacheOptions, false) {
+			req.PromptCacheOptions = nil
+		}
 		// Bedrock Mantle accepts only "30m" for prompt_cache_options.ttl
 		if opts := req.PromptCacheOptions; opts != nil && opts.TTL != nil && *opts.TTL != "30m" &&
 			(cachePromptProvider == schemas.BedrockMantle || cachePromptProvider == schemas.Bedrock) {
 			optsCopy := *opts
 			optsCopy.TTL = nil
 			req.PromptCacheOptions = &optsCopy
+		}
+		// OpenRouter Responses accepts prompt_cache_options only with mode "explicit" and 400s
+		// on anything else; implicit caching is its default without the object, so drop it.
+		if opts := req.PromptCacheOptions; opts != nil && (opts.Mode == nil || *opts.Mode != "explicit") &&
+			cachePromptProvider == schemas.OpenRouter {
+			req.PromptCacheOptions = nil
+		}
+		if req.BackgroundOptions != nil && caps.FieldUnsupported(schemas.FieldBackgroundOptions, false) {
+			req.BackgroundOptions = nil
 		}
 		req.ServiceTier = serviceTierForModel(caps, req.ServiceTier)
 		if req.ResponsesParameters.MaxOutputTokens != nil && *req.ResponsesParameters.MaxOutputTokens < MinMaxCompletionTokens {
@@ -1109,6 +1281,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
 				// Clear max_tokens since OpenAI doesn't use it
 				req.ResponsesParameters.Reasoning.MaxTokens = nil
+			} else if req.ResponsesParameters.Reasoning.MaxTokens != nil && req.ResponsesParameters.Reasoning.Experimental != nil && persistentReasoning {
+				// OpenAI rejects an effort beside persistent reasoning, so the budget is not turned into one.
+				req.ResponsesParameters.Reasoning.MaxTokens = nil
 			} else if req.ResponsesParameters.Reasoning.MaxTokens != nil {
 				// Estimate effort from max_tokens
 				maxTokens := *req.ResponsesParameters.Reasoning.MaxTokens
@@ -1125,6 +1300,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			if e := req.ResponsesParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
 				!caps.CanDisableReasoning(defaultCanDisableReasoning(capModel)) {
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControl(req.Provider, capModel)))
+			}
+
+			// Persistent reasoning goes only where it is known to run; the drop is reported below.
+			if req.ResponsesParameters.Reasoning.Experimental != nil && !persistentReasoning {
+				req.ResponsesParameters.Reasoning.Experimental = nil
+				droppedExperimental = true
 			}
 
 			// summary:"none" is Anthropic-specific (maps to display:"omitted"); strip it for OpenAI.
@@ -1144,7 +1325,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			// would let an unsupported value through to the upstream 400.
 			contextProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 			if c := req.ResponsesParameters.Reasoning.Context; c != nil &&
-				(contextProvider == schemas.OpenAI || contextProvider == schemas.Azure) &&
+				(contextProvider == schemas.OpenAI || contextProvider == schemas.Azure || contextProvider == schemas.Vertex) &&
 				!slices.Contains(caps.SupportedReasoningContexts(defaultReasoningContexts(capModel)), *c) {
 				req.ResponsesParameters.Reasoning.Context = nil
 			}
@@ -1173,6 +1354,12 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				req.ResponsesParameters.Reasoning.Effort = nil
 			}
 
+			// Baseten's /v1/responses takes reasoning.effort minimal through high only,
+			// though its chat route takes none through max.
+			if bifrostReq.Provider == schemas.Baseten {
+				req.ResponsesParameters.Reasoning.Effort = clampBasetenResponsesEffort(req.ResponsesParameters.Reasoning.Effort)
+			}
+
 			// Handle OpenAI-specific parameter filtering
 			// Only o1/o3 series models support reasoning.effort
 			// Regular models like gpt-4o, gpt-4, gpt-3.5-turbo don't support it
@@ -1191,7 +1378,8 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			req.ResponsesParameters.TopP = nil
 		}
 		// Only OpenAI hosts gate these; third-party gpt-oss hosts accept them.
-		if base := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider); base == schemas.OpenAI || base == schemas.Azure {
+		base := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
+		if base == schemas.OpenAI || base == schemas.Azure || ((base == schemas.BedrockMantle || base == schemas.Bedrock || base == schemas.Vertex) && !isGPTOSS(capModel)) {
 			if samplingParamUnsupported(caps, schemas.FieldTemperature, capModel, effort) {
 				req.ResponsesParameters.Temperature = nil
 			}
@@ -1199,12 +1387,14 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				req.ResponsesParameters.TopLogProbs = nil
 			}
 			if samplingParamUnsupported(caps, schemas.FieldLogprobs, capModel, effort) &&
-				slices.Contains(req.ResponsesParameters.Include, "message.output_text.logprobs") {
+				slices.Contains(req.ResponsesParameters.Include, schemas.ResponsesIncludeOutputTextLogProbs) {
 				// Clone: Include shares its backing array with bifrostReq.Params.
 				req.ResponsesParameters.Include = slices.DeleteFunc(slices.Clone(req.ResponsesParameters.Include), func(s string) bool {
-					return s == "message.output_text.logprobs"
+					return s == schemas.ResponsesIncludeOutputTextLogProbs
 				})
 			}
+		}
+		if base == schemas.OpenAI || base == schemas.Azure {
 			// Codex asks for encrypted reasoning on every request; models that do not
 			// reason reject it ("Encrypted content is not supported with this model").
 			if !caps.SupportsReasoning(IsOpenAIReasoningModel(capModel)) &&
@@ -1235,24 +1425,19 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		req.Tools = dropReservedNamespaceTools(req.Tools, reserved, substitute)
 	}
 
-	// Runs before the normalization below so the rewritten tools are normalized too.
-	if customToolsAsFunctions {
-		req.Tools = responsesCustomToolsAsFunctions(req.Tools)
-		req.ToolChoice = responsesCustomToolChoiceAsFunction(req.ToolChoice)
-	}
-
 	// Normalize function tool parameters for deterministic JSON serialization, and
 	// default a nil strict to false — OpenAI resolves null to false anyway, while
 	// strict-pydantic upstreams (e.g. sglang) reject the explicit null outright.
 	// We must copy the Tools slice since it shares the backing array with bifrostReq.Params.Tools.
 	if len(req.Tools) > 0 {
+		flattenRoot := !caps.SupportsRootSchemaComposition(schemas.ModelSupportsRootSchemaComposition(capModel))
 		normalizedTools := normalizeAsyncTools(req.Tools, asyncToolsSupported)
 		for i, tool := range normalizedTools {
 			if tool.Type == schemas.ResponsesToolTypeFunction &&
 				tool.ResponsesToolFunction != nil {
 				funcCopy := *tool.ResponsesToolFunction
 				if funcCopy.Parameters != nil {
-					funcCopy.Parameters = funcCopy.Parameters.Normalized()
+					funcCopy.Parameters = schemas.FlattenRootCompositionIf(funcCopy.Parameters, flattenRoot).Normalized()
 				}
 				if funcCopy.Strict == nil {
 					funcCopy.Strict = new(false)
@@ -1265,7 +1450,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 
 	// Filter out tools that the OpenAI-compatible target doesn't support.
 	toolCaps := schemas.ResolveModelCaps(toolProvider, capModel)
-	req.filterUnsupportedTools(supportsWebSearchContentTypes(toolCaps, toolProvider), toolProvider)
+	for _, toolType := range req.filterUnsupportedTools(supportsWebSearchContentTypes(toolCaps, toolProvider), toolProvider, toolCaps) {
+		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, toolType)
+	}
 	req.provisionToolSearch(toolCaps.SupportsToolSearch(defaultSupportsToolSearch(toolProvider, capModel)))
 
 	if bifrostReq.Params != nil {
@@ -1283,6 +1470,21 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	if features, ok := ProviderFeatures[bifrostReq.Provider]; ok && !features.ContextManagement {
 		req.ContextManagement = nil
 		delete(req.ExtraParams, "context_management")
+	}
+
+	// access_programs (Daybreak) is defined only by OpenAI's own Responses API; the other
+	// backends sharing this converter would reject or ignore it. Unlike the feature table
+	// above this is default-closed, and keyed on the base provider so a custom provider
+	// fronting OpenAI keeps it. req holds a copy of the params, so the caller's value
+	// survives for a fallback to OpenAI.
+	if req.AccessPrograms != nil && schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) != schemas.OpenAI {
+		req.AccessPrograms = nil
+	}
+
+	// Persistent reasoning dropped from the parameters or a configuration_update item is reported
+	// once (x-bifrost-dropped-compat-params); the request runs as ordinary reasoning.
+	if droppedExperimental {
+		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyCompatDroppedParams, "reasoning.experimental")
 	}
 
 	return req
@@ -1493,7 +1695,10 @@ func assistantOutputTextAsInputText(message schemas.ResponsesMessage) schemas.Re
 }
 
 // isOpenAISupportedToolType reports whether a tool type is forwarded to OpenAI-compatible providers.
-func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.ModelProvider) bool {
+func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.ModelProvider, caps schemas.ModelCaps) bool {
+	if provider == schemas.Vertex {
+		return vertexServesToolType(t, caps)
+	}
 	switch t {
 	case schemas.ResponsesToolTypeFunction,
 		schemas.ResponsesToolTypeFileSearch,
@@ -1517,13 +1722,57 @@ func isOpenAISupportedToolType(t schemas.ResponsesToolType, provider schemas.Mod
 		return provider != schemas.BedrockMantle && provider != schemas.Bedrock
 	case schemas.ResponsesToolTypeXSearch:
 		return provider == schemas.XAI
+	case schemas.ResponsesToolTypeVideoRead:
+		return caps.SupportsVideoRead(defaultSupportsAstraFeature(provider, caps.Model()))
+	case schemas.ResponsesToolTypeClock:
+		return caps.SupportsPersistentReasoning(defaultSupportsAstraFeature(provider, caps.Model()))
 	}
 	return false
 }
 
-func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypesSupported bool, baseProvider schemas.ModelProvider) {
+// filterUnsupportedTools keeps the tools baseProvider accepts and returns the types it dropped.
+// vertexServesToolType reports whether Vertex's openai publisher accepts tool type t. Tools the
+// client runs always go. Vertex runs no hosted tools today ("Hosted tools are not supported on
+// Google Cloud"), so each hosted tool defaults to dropped, and a datasheet record for the model on
+// Vertex turns it on. local_shell is retired by OpenAI, and web_fetch and memory are Anthropic tools
+// the OpenAI wire cannot carry, so none of them ever goes.
+func vertexServesToolType(t schemas.ResponsesToolType, caps schemas.ModelCaps) bool {
+	switch t {
+	case schemas.ResponsesToolTypeFunction,
+		schemas.ResponsesToolTypeCustom,
+		schemas.ResponsesToolTypeShell,
+		schemas.ResponsesToolTypeNamespace:
+		return true
+	case schemas.ResponsesToolTypeToolSearch:
+		// A client-run tool_search is kept by filterUnsupportedTools before this is asked.
+		return caps.SupportsToolSearch(false)
+	case schemas.ResponsesToolTypeWebSearch, schemas.ResponsesToolTypeWebSearchPreview:
+		return caps.SupportsWebSearch(false)
+	case schemas.ResponsesToolTypeFileSearch:
+		return caps.SupportsFileSearch(false)
+	case schemas.ResponsesToolTypeCodeInterpreter:
+		return caps.SupportsCodeExecution(false)
+	case schemas.ResponsesToolTypeImageGeneration:
+		return caps.SupportsImageGenTool(false)
+	case schemas.ResponsesToolTypeMCP:
+		return caps.SupportsMCP(false)
+	case schemas.ResponsesToolTypeComputer, schemas.ResponsesToolTypeComputerUsePreview:
+		return caps.SupportsComputerUse(false)
+	case schemas.ResponsesToolTypeApplyPatch:
+		return caps.SupportsApplyPatch(false)
+	case schemas.ResponsesToolTypeProgrammaticToolCalling:
+		return caps.SupportsProgrammaticToolCalling(false)
+	case schemas.ResponsesToolTypeVideoRead:
+		return caps.SupportsVideoRead(false)
+	case schemas.ResponsesToolTypeClock:
+		return caps.SupportsPersistentReasoning(false)
+	}
+	return false
+}
+
+func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypesSupported bool, baseProvider schemas.ModelProvider, caps schemas.ModelCaps) (dropped []string) {
 	if len(resp.Tools) == 0 {
-		return
+		return nil
 	}
 
 	// Filter tools to only include supported types
@@ -1537,7 +1786,11 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 		// covered without per-tool additions.
 		isOpenRouterServerTool := resp.Provider == schemas.OpenRouter &&
 			strings.HasPrefix(string(tool.Type), schemas.ResponsesToolTypeOpenRouterPrefix)
-		if isOpenAISupportedToolType(tool.Type, baseProvider) || isOpenRouterServerTool {
+		// The client runs a client tool_search itself, so Vertex accepts it whatever its record says.
+		// defer_loading is still not sent unless the record turns tool search on, so a deferred tool
+		// the gateway search did not hold back goes to Vertex eagerly.
+		clientSearchOnVertex := baseProvider == schemas.Vertex && tool.IsClientToolSearch()
+		if isOpenAISupportedToolType(tool.Type, baseProvider, caps) || isOpenRouterServerTool || clientSearchOnVertex {
 			// check for computer use preview
 			if tool.Type == schemas.ResponsesToolTypeComputerUsePreview && tool.ResponsesToolComputerUsePreview != nil && tool.ResponsesToolComputerUsePreview.EnableZoom != nil {
 				newTool := *tool
@@ -1591,6 +1844,8 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 			} else {
 				filteredTools = append(filteredTools, *tool)
 			}
+		} else {
+			dropped = append(dropped, string(tool.Type))
 		}
 	}
 	resp.Tools = filteredTools
@@ -1599,7 +1854,59 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 	// the upstream ("tool_choice must be specified with tools").
 	if len(resp.Tools) == 0 {
 		resp.ToolChoice = nil
+	} else if len(dropped) > 0 {
+		resp.ToolChoice = toolChoiceWithoutDroppedTools(resp.ToolChoice, resp.Tools)
 	}
+	return dropped
+}
+
+// toolChoiceWithoutDroppedTools returns choice with references to tools no longer in tools
+// removed: a choice pinning a missing hosted tool becomes nil, and an allowed_tools set keeps
+// only the entries still present (nil when none are). The upstream rejects a choice that names
+// a missing tool. Function and custom choices are kept, since they name client tools. choice is
+// never written; a pruned allowed_tools set is a copy.
+func toolChoiceWithoutDroppedTools(choice *schemas.ResponsesToolChoice, tools []schemas.ResponsesTool) *schemas.ResponsesToolChoice {
+	if choice == nil || choice.ResponsesToolChoiceStruct == nil {
+		return choice
+	}
+	present := func(toolType string) bool {
+		switch toolType {
+		case string(schemas.ResponsesToolChoiceTypeFunction), string(schemas.ResponsesToolChoiceTypeCustom):
+			return true
+		}
+		for i := range tools {
+			// web_search_preview pins either spelling of the hosted web search.
+			if string(tools[i].Type) == toolType || (strings.HasPrefix(toolType, "web_search") && strings.HasPrefix(string(tools[i].Type), "web_search")) {
+				return true
+			}
+		}
+		return false
+	}
+	st := choice.ResponsesToolChoiceStruct
+	switch st.Type {
+	case schemas.ResponsesToolChoiceTypeNone, schemas.ResponsesToolChoiceTypeAuto, schemas.ResponsesToolChoiceTypeAny, schemas.ResponsesToolChoiceTypeRequired:
+		return choice
+	case schemas.ResponsesToolChoiceTypeAllowedTools:
+		kept := make([]schemas.ResponsesToolChoiceAllowedToolDef, 0, len(st.Tools))
+		for _, def := range st.Tools {
+			if present(def.Type) {
+				kept = append(kept, def)
+			}
+		}
+		if len(kept) == len(st.Tools) {
+			return choice
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		pruned := *st
+		pruned.Tools = kept
+		return &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &pruned}
+	}
+	if present(string(st.Type)) {
+		return choice
+	}
+	return nil
 }
 
 // OpenAICompactionRequest is the wire format for POST /v1/responses/compact.

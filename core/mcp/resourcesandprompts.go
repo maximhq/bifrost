@@ -22,12 +22,22 @@ func (m *MCPManager) listResourcesAndPrompts(ctx context.Context, each time.Dura
 	attempted := 0
 	templatesAnswered := false
 	// each > 0 gives every list call its own budget, detached from ctx's deadline (which tools/list
-	// may have spent) but keeping its values.
+	// may have spent) but keeping its values and the manager's cancellation.
+	listParent := ctx
+	if each > 0 && (caps.Resources != nil || caps.Prompts != nil) {
+		var cancel context.CancelFunc
+		listParent, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		stop := context.AfterFunc(m.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
 	bounded := func() (context.Context, context.CancelFunc) {
 		if each <= 0 {
 			return ctx, func() {}
 		}
-		return context.WithTimeout(context.WithoutCancel(ctx), each)
+		return context.WithTimeout(listParent, each)
 	}
 	if previous == nil {
 		previous = &schemas.MCPDiscovery{}
@@ -214,8 +224,8 @@ func (m *MCPManager) reachableClients(ctx context.Context) []*reachableClient {
 	aggregate := GatewayAggregate(ctx)
 	m.mu.RLock()
 	states := make([]schemas.MCPClientState, 0, len(m.clientMap))
-	for _, state := range m.clientMap {
-		states = append(states, *state)
+	for id, state := range m.clientMap {
+		states = append(states, *m.snapshot(id, state))
 	}
 	m.mu.RUnlock()
 
@@ -257,10 +267,10 @@ func (m *MCPManager) reachable(ctx context.Context, state *schemas.MCPClientStat
 }
 
 // included reports whether state is open to callers (see withheldFromCallers) and ctx's client
-// include list admits it.
+// include list admits it. It reads the client's entry, so the caller must not hold m.mu.
 func (m *MCPManager) included(ctx context.Context, state *schemas.MCPClientState) bool {
 	config := state.ExecutionConfig
-	if config == nil || withheldFromCallers(state.State, config) {
+	if config == nil || m.withheld(config.ID) {
 		return false
 	}
 	includeClients, _ := ctx.Value(schemas.MCPContextKeyIncludeClients).([]string)

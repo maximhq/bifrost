@@ -316,6 +316,79 @@ func TestConsentOAuth2AuthorizeRequest_AtomicPendingTransition(t *testing.T) {
 	assert.Equal(t, "code-hash-1", *got.CodeHash)
 }
 
+// TestDenyOAuth2AuthorizeRequest_OnlyFromPending pins that refusing a sign-in on the consent page
+// moves a pending request to revoked, and never undoes a consent that already won.
+func TestDenyOAuth2AuthorizeRequest_OnlyFromPending(t *testing.T) {
+	s := setupOAuth2TestStore(t)
+	ctx := context.Background()
+	seedAuthorizeRequest(t, s, "req-pending", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+	seedAuthorizeRequest(t, s, "req-consented", tables.OAuth2AuthorizeRequestStatusConsented, nil, time.Now().Add(time.Minute))
+
+	require.NoError(t, s.DenyOAuth2AuthorizeRequest(ctx, "req-pending"))
+	got, err := s.GetOAuth2AuthorizeRequestByID(ctx, "req-pending")
+	require.NoError(t, err)
+	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusRevoked, got.Status)
+
+	assert.ErrorIs(t, s.DenyOAuth2AuthorizeRequest(ctx, "req-pending"), ErrNotFound, "a refused request cannot be refused again")
+	assert.ErrorIs(t, s.DenyOAuth2AuthorizeRequest(ctx, "req-consented"), ErrNotFound, "a consented request is not undone")
+	got, err = s.GetOAuth2AuthorizeRequestByID(ctx, "req-consented")
+	require.NoError(t, err)
+	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusConsented, got.Status)
+	assert.ErrorIs(t, s.DenyOAuth2AuthorizeRequest(ctx, "missing"), ErrNotFound)
+}
+
+func TestOAuth2AuthorizeRequest_DeviceCodeLookups(t *testing.T) {
+	s := setupOAuth2TestStore(t)
+	ctx := context.Background()
+	seedDevice := func(id, deviceHash, userHash string, status tables.OAuth2AuthorizeRequestStatus, expires time.Time) {
+		require.NoError(t, s.CreateOAuth2AuthorizeRequest(ctx, &tables.TableOAuth2AuthorizeRequest{
+			ID: id, ClientID: "bifrost-claude-code", Resource: "https://bifrost.test/gateway/claude-code", Status: status,
+			DeviceCodeHash: strPtr(deviceHash), UserCodeHash: strPtr(userHash),
+			ExpiresAt: expires, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		}))
+	}
+	seedDevice("dev-pending", "device-1", "user-1", tables.OAuth2AuthorizeRequestStatusPending, time.Now().Add(time.Minute))
+	seedDevice("dev-consented", "device-2", "user-2", tables.OAuth2AuthorizeRequestStatusConsented, time.Now().Add(time.Minute))
+	seedDevice("dev-expired", "device-3", "user-3", tables.OAuth2AuthorizeRequestStatusPending, time.Now().Add(-time.Minute))
+	// Authorization-code rows leave both columns NULL; many may coexist under the unique indexes.
+	seedAuthorizeRequest(t, s, "code-1", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+	seedAuthorizeRequest(t, s, "code-2", tables.OAuth2AuthorizeRequestStatusPending, nil, time.Now().Add(time.Minute))
+
+	// The device-code lookup returns the row in any status, so polling can tell pending from consented.
+	for hash, id := range map[string]string{"device-1": "dev-pending", "device-2": "dev-consented", "device-3": "dev-expired"} {
+		got, err := s.GetOAuth2AuthorizeRequestByDeviceCodeHash(ctx, hash)
+		require.NoError(t, err)
+		assert.Equal(t, id, got.ID)
+	}
+	_, err := s.GetOAuth2AuthorizeRequestByDeviceCodeHash(ctx, "missing")
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	// The user-code lookup only finds a still-pending, unexpired sign-in.
+	got, err := s.GetPendingOAuth2AuthorizeRequestByUserCodeHash(ctx, "user-1")
+	require.NoError(t, err)
+	assert.Equal(t, "dev-pending", got.ID)
+	for _, hash := range []string{"user-2", "user-3", "missing"} {
+		_, err := s.GetPendingOAuth2AuthorizeRequestByUserCodeHash(ctx, hash)
+		assert.ErrorIs(t, err, ErrNotFound, hash)
+	}
+
+	// Device codes are unique.
+	err = s.CreateOAuth2AuthorizeRequest(ctx, &tables.TableOAuth2AuthorizeRequest{
+		ID: "dev-dup", ClientID: "bifrost-claude-code", Status: tables.OAuth2AuthorizeRequestStatusPending,
+		DeviceCodeHash: strPtr("device-1"), ExpiresAt: time.Now().Add(time.Minute), CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	})
+	assert.Error(t, err)
+
+	// Consent without a code hash (the device-grant path) completes the row.
+	require.NoError(t, s.ConsentOAuth2AuthorizeRequest(ctx, &tables.TableOAuth2AuthorizeRequest{
+		ID: "dev-pending", BfMode: "vk", BfSub: "vk-1", UpdatedAt: time.Now(),
+	}))
+	got, err = s.GetOAuth2AuthorizeRequestByDeviceCodeHash(ctx, "device-1")
+	require.NoError(t, err)
+	assert.Equal(t, tables.OAuth2AuthorizeRequestStatusConsented, got.Status)
+	assert.Nil(t, got.CodeHash)
+}
+
 func TestConsumeOAuth2AuthorizeRequest_SingleUse(t *testing.T) {
 	s := setupOAuth2TestStore(t)
 	ctx := context.Background()
@@ -385,10 +458,12 @@ func TestRevokeOAuth2RefreshTokensByFamilyID(t *testing.T) {
 	require.NoError(t, s.DB().Create(makeRefreshToken("b", "fam-1", "c", "hb")).Error)
 	require.NoError(t, s.DB().Create(makeRefreshToken("c", "fam-2", "c", "hc")).Error)
 
-	require.NoError(t, s.RevokeOAuth2RefreshTokensByFamilyID(ctx, "fam-1"))
+	n, err := s.RevokeOAuth2RefreshTokensByFamilyID(ctx, "fam-1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n)
 
 	// fam-1 fully revoked; fam-2 untouched.
-	_, err := s.GetOAuth2RefreshTokenByHash(ctx, "ha")
+	_, err = s.GetOAuth2RefreshTokenByHash(ctx, "ha")
 	assert.ErrorIs(t, err, ErrNotFound)
 	_, err = s.GetOAuth2RefreshTokenByHash(ctx, "hb")
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -547,10 +622,12 @@ func TestRevokeOAuth2GrantsBySubject(t *testing.T) {
 		require.NoError(t, s.DB().Create(ar).Error)
 	}
 
-	require.NoError(t, s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1"))
+	revoked, err := s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), revoked, "both of the subject's active refresh tokens are counted")
 
 	// The subject's pending code can no longer be exchanged; another key's still can.
-	err := s.ConsumeOAuth2AuthorizeRequest(ctx, "ar-vk1", makeRefreshToken("v-new-1", "ar-vk1", "c", "h-new-1"))
+	err = s.ConsumeOAuth2AuthorizeRequest(ctx, "ar-vk1", makeRefreshToken("v-new-1", "ar-vk1", "c", "h-new-1"))
 	assert.ErrorIs(t, err, ErrNotFound, "a consented code for the revoked subject must not mint a new grant")
 	otherKeyToken := makeRefreshToken("v-new-2", "ar-vk2", "c", "h-new-2")
 	otherKeyToken.BfSub = "vk-2"
@@ -571,7 +648,9 @@ func TestRevokeOAuth2GrantsBySubject(t *testing.T) {
 	require.NoError(t, err)
 
 	// Idempotent on an identity with nothing left to revoke.
-	require.NoError(t, s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1"))
+	revoked, err = s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1")
+	require.NoError(t, err)
+	assert.Zero(t, revoked)
 }
 
 // TestRevokeOAuth2GrantsBySubjectEndsCodesFirst: a revoked identity's consented codes move to a
@@ -594,7 +673,8 @@ func TestRevokeOAuth2GrantsBySubjectEndsCodesFirst(t *testing.T) {
 	}))
 	t.Cleanup(func() { _ = s.DB().Callback().Update().Remove("test:record_update_order") })
 
-	require.NoError(t, s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1"))
+	_, err := s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1")
+	require.NoError(t, err)
 
 	assert.Equal(t, []string{"oauth2_authorize_requests", "oauth2_refresh_tokens"}, updated, "codes are ended before tokens are revoked")
 	ar, err := s.GetOAuth2AuthorizeRequestByID(ctx, "ar-vk1")
@@ -961,6 +1041,51 @@ func TestMarkOauthTokenNeedsReauthIfUnrenewable_DeletesTheCallersDiscovery(t *te
 	}
 }
 
+// MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips only an active row still holding the
+// redeemed refresh token, so a rejection for a token another writer already replaced never
+// overwrites working credentials. The flip deletes the caller's discovery.
+func TestMarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableMCPOauthToken{}))
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		id, status, storedRefreshToken string
+		wantMarked                     bool
+	}{
+		{"still-holds-redeemed", "active", "rt-redeemed", true},
+		{"refreshed-elsewhere", "active", "rt-newer", false},
+		{"already-needs-reauth", "needs_reauth", "rt-redeemed", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			user := "user-" + tc.id
+			require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
+				ID: tc.id, AuthMode: string(schemas.MCPAuthModeUser), UserID: &user, MCPClientID: "notion",
+				OauthConfigID: "cfg-" + tc.id, Status: tc.status, AccessToken: "at", RefreshToken: tc.storedRefreshToken,
+				TokenType: "Bearer", ExpiresAt: &future, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+			}).Error)
+			require.NoError(t, s.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, user, "notion", "search")))
+
+			marked, err := s.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx, tc.id, "rt-redeemed", "provider rejected the refresh (HTTP 400, invalid_grant)")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMarked, marked)
+			stored, err := s.GetOauthTokenByID(ctx, tc.id)
+			require.NoError(t, err)
+			discovery, err := s.GetMCPPerUserDiscoveryByMode(ctx, schemas.MCPAuthModeUser, user, "notion")
+			require.NoError(t, err)
+			if tc.wantMarked {
+				assert.Equal(t, "needs_reauth", stored.Status)
+				assert.Equal(t, "provider rejected the refresh (HTTP 400, invalid_grant)", stored.StatusReason)
+				assert.Nil(t, discovery, "the discovery goes with the token it was made with")
+			} else {
+				assert.Equal(t, tc.status, stored.Status, "a row that moved on is left alone")
+				assert.Equal(t, tc.storedRefreshToken, stored.RefreshToken)
+				assert.NotNil(t, discovery)
+			}
+		})
+	}
+}
+
 // oauth2StoreBackend pairs a backend name with a fresh OAuth2-capable store.
 type oauth2StoreBackend struct {
 	name string
@@ -1138,4 +1263,97 @@ func assertTextColumn(t *testing.T, db *gorm.DB, model any, column string) {
 		return
 	}
 	t.Errorf("%s column not found", column)
+}
+
+// TestGetLastSignedInOauthUserTokens_OrdersBySignIn pins the row a client with
+// last_user_credential on borrows: callers' active rows only, latest sign-in
+// first, where a refresh (which moves updated_at) does not count as one.
+func TestGetLastSignedInOauthUserTokens_OrdersBySignIn(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableMCPOauthToken{}))
+	ctx := context.Background()
+
+	create := func(id, mode, identity, client string) {
+		token := &tables.TableMCPOauthToken{ID: id, AuthMode: mode, MCPClientID: client, AccessToken: id + "-access", TokenType: "Bearer", Status: "active"}
+		switch mode {
+		case "vk":
+			token.VirtualKeyID = &identity
+		case "user":
+			token.UserID = &identity
+		case "session":
+			token.SessionID = identity
+		}
+		require.NoError(t, s.CreateOauthToken(ctx, token))
+		require.NotNil(t, token.SignedInAt, "a completed consent must stamp signed_in_at")
+		time.Sleep(5 * time.Millisecond)
+	}
+	create("first", "vk", "vk-1", "client-1")
+	create("second", "user", "user-1", "client-1")
+	create("third", "session", "sess-1", "client-1")
+	create("admin", "admin", "", "client-1")
+	create("other-client", "vk", "vk-1", "client-2")
+
+	// A refresh of the first row moves updated_at, not signed_in_at.
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "first").Update("scopes", `["read"]`).Error)
+	// A dead sign-in is not a candidate.
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "third").Update("status", "needs_reauth").Error)
+
+	rows, err := s.GetLastSignedInOauthUserTokens(ctx, "client-1", 5)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "second", rows[0].ID)
+	assert.Equal(t, "first", rows[1].ID)
+
+	// Signing in again on the first binding makes it the last sign-in.
+	identity := "vk-1"
+	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-again", AuthMode: "vk", VirtualKeyID: &identity, MCPClientID: "client-1", AccessToken: "again", TokenType: "Bearer", Status: "active"}))
+	rows, err = s.GetLastSignedInOauthUserTokens(ctx, "client-1", 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "first", rows[0].ID, "the upsert reuses the binding's row")
+
+	// The stand-in record: one row per client, moved and cleared by SetOauthStandInToken.
+	standIn := func(clients ...string) map[string]string {
+		rows, err := s.GetOauthStandInTokensByMCPClientIDs(ctx, clients)
+		require.NoError(t, err)
+		ids := map[string]string{}
+		for client, row := range rows {
+			require.NotNil(t, row.StoodInAt)
+			ids[client] = row.ID
+		}
+		return ids
+	}
+	assert.Empty(t, standIn("client-1", "client-2"), "no row stands in until one is recorded")
+	var updatedBefore time.Time
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "second").Pluck("updated_at", &updatedBefore).Error)
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-1", "second", time.Now()))
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "other-client", time.Now()))
+	assert.Equal(t, map[string]string{"client-1": "second", "client-2": "other-client"}, standIn("client-1", "client-2", "client-3"))
+	var updatedAfter time.Time
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "second").Pluck("updated_at", &updatedAfter).Error)
+	assert.True(t, updatedBefore.Equal(updatedAfter), "recording a stand-in is not an edit of the credential")
+
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-1", "first", time.Now()))
+	assert.Equal(t, map[string]string{"client-1": "first"}, standIn("client-1"), "the record moves; the previous row is cleared")
+	standIns, err := s.GetOauthStandInTokensByMCPClientIDs(ctx, []string{"client-1"})
+	require.NoError(t, err)
+	require.NotNil(t, standIns["client-1"].VirtualKeyID)
+	assert.Equal(t, "vk-1", *standIns["client-1"].VirtualKeyID, "the row carries the identity to display")
+
+	// Signing in again on the binding that stands in keeps the record.
+	require.NoError(t, s.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "first-once-more", AuthMode: "vk", VirtualKeyID: &identity, MCPClientID: "client-1", AccessToken: "once-more", TokenType: "Bearer", Status: "active"}))
+	assert.Equal(t, map[string]string{"client-1": "first"}, standIn("client-1"))
+
+	// A stand-in whose sign-in is no longer active is not reported.
+	require.NoError(t, s.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "first").Update("status", "needs_reauth").Error)
+	assert.Empty(t, standIn("client-1"))
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "", time.Now()))
+	assert.Empty(t, standIn("client-2"), "an empty token ID clears the record")
+
+	// Installing an admin credential ends the stand-in: a later failure must not name the old one.
+	require.NoError(t, s.SetOauthStandInToken(ctx, "client-2", "other-client", time.Now()))
+	require.Equal(t, map[string]string{"client-2": "other-client"}, standIn("client-2"))
+	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{ID: "staged", AuthMode: "shared", OauthConfigID: "cfg-2", AccessToken: "fresh", TokenType: "Bearer", Status: "active"}).Error)
+	require.NoError(t, s.PromoteSharedOauthTokenToAdmin(ctx, "cfg-2", "client-2"))
+	assert.Empty(t, standIn("client-2"))
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,7 +99,7 @@ func (provider *VLLMProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 		return nil, bifrostErr
 	}
 	url := baseURL + providerUtils.GetPathFromContext(ctx, "/v1/models")
-	return openai.ListModelsByKey(
+	response, bifrostErr := openai.ListModelsByKey(
 		ctx,
 		provider.client,
 		url,
@@ -109,6 +110,16 @@ func (provider *VLLMProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if !request.Unfiltered && key.VLLMKeyConfig.ModelName != "" {
+		response.Data = slices.DeleteFunc(response.Data, func(model schemas.Model) bool {
+			name := strings.TrimPrefix(model.ID, string(provider.GetProviderKey())+"/")
+			return !key.SupportsVLLMModel(name)
+		})
+	}
+	return response, nil
 }
 
 // ListModels performs a list models request to vLLM's API.
@@ -486,7 +497,7 @@ func (provider *VLLMProvider) Rerank(ctx *schemas.BifrostContext, key schemas.Ke
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*vLLMRerankRequest, error) {
 			return ToVLLMRerankRequest(request), nil
 		})
 	if bifrostErr != nil {
@@ -680,6 +691,7 @@ func (provider *VLLMProvider) TranscriptionStream(ctx *schemas.BifrostContext, p
 				}
 				providerUtils.CloseStream(ctx, responseChan)
 			}()
+			defer providerUtils.RecoverStreamPanic(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer)
 			defer providerUtils.ReleaseStreamingResponse(ctx, resp)
 			// Decompress gzip-encoded streams transparently (no-op for non-gzip)
 			reader, releaseGzip := providerUtils.DecompressStreamBody(resp)

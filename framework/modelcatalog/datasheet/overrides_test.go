@@ -25,27 +25,22 @@ func (noOpLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuild
 
 // newTestStore builds a minimal Store for unit tests. Callers seed pricingData
 // directly and use SetOverrides for overrides.
-func newTestStore() *Store {
-	return &Store{
-		logger:                 noOpLogger{},
-		pricingData:            map[string]configstoreTables.TableModelPricing{},
-		baseModelIndex:         map[string]string{},
-		supportedResponseTypes: map[string][]string{},
-		supportedParams:        map[string][]string{},
-		datasheetByProvider:    map[schemas.ModelProvider][]string{},
-		deprecatedByProvider:   map[schemas.ModelProvider][]string{},
-	}
+func newTestStore(t testing.TB) *Store {
+	t.Helper()
+	s := testStore(t, nil)
+	s.logger = noOpLogger{}
+	return s
 }
 
 func TestGetPricing_OverridePrecedenceExactWildcard(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -76,14 +71,14 @@ func TestGetPricing_OverridePrecedenceExactWildcard(t *testing.T) {
 }
 
 func TestGetPricing_OverridePatternsMatchAnyCase(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("qwen3-coder", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("qwen3-coder", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "qwen3-coder",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -124,14 +119,14 @@ func TestGetPricing_OverridePatternsMatchAnyCase(t *testing.T) {
 }
 
 func TestGetPricing_RequestTypeSpecificOverrideBeatsGeneric(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o", "openai", "responses")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o", "openai", "responses"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o",
 		Provider:           "openai",
 		Mode:               "responses",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	// "specific" is inserted first so it wins the first-insertion-wins tie-break
@@ -166,14 +161,14 @@ func TestGetPricing_RequestTypeSpecificOverrideBeatsGeneric(t *testing.T) {
 }
 
 func TestGetPricing_AppliesOverrideAfterFallbackResolution(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o", "vertex", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o", "vertex", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o",
 		Provider:           "vertex",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	geminiProviderID := "gemini"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -195,14 +190,14 @@ func TestGetPricing_AppliesOverrideAfterFallbackResolution(t *testing.T) {
 }
 
 func TestGetPricing_DeploymentLookupUsesResolvedModelForOverrideMatching(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("dep-gpt4o", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("dep-gpt4o", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "dep-gpt4o",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -226,14 +221,14 @@ func TestGetPricing_DeploymentLookupUsesResolvedModelForOverrideMatching(t *test
 }
 
 func TestGetPricing_FallbackUsesRequestedProviderForScopeMatching(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o", "vertex", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o", "vertex", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o",
 		Provider:           "vertex",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	geminiProviderID := "gemini"
 	vertexProviderID := "vertex"
@@ -265,14 +260,14 @@ func TestGetPricing_FallbackUsesRequestedProviderForScopeMatching(t *testing.T) 
 }
 
 func TestGetPricing_ExactOverrideDoesNotMatchProviderPrefixedModel(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("openai/gpt-4o", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("openai/gpt-4o", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "openai/gpt-4o",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -294,16 +289,16 @@ func TestGetPricing_ExactOverrideDoesNotMatchProviderPrefixedModel(t *testing.T)
 }
 
 func TestGetPricing_NoMatchingOverrideLeavesPricingUnchanged(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 	baseCacheRead := 0.4
-	s.pricingData[makeKeyNormalized("gpt-4o", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s.pricingData.Put(makeKeyNormalized("gpt-4o", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:                   "gpt-4o",
 		Provider:                "openai",
 		Mode:                    "chat",
 		InputCostPerToken:       bifrost.Ptr(1.0),
 		OutputCostPerToken:      bifrost.Ptr(2.0),
 		CacheReadInputTokenCost: &baseCacheRead,
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -329,24 +324,24 @@ func TestGetPricing_NoMatchingOverrideLeavesPricingUnchanged(t *testing.T) {
 }
 
 func TestDeleteProviderOverrides_StopsApplying(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
-	s.pricingData[makeKeyNormalized("gpt-4o-mini", "openai", "chat")] = configstoreTables.TableModelPricing{
+	})
+	s.pricingData.Put(makeKeyNormalized("gpt-4o-mini", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o-mini",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(3.0),
 		OutputCostPerToken: bifrost.Ptr(4.0),
-	}
+	})
 
 	providerID := "openai"
-	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
+	overrides := []configstoreTables.TablePricingOverride{
 		{
 			ID:               "openai-override-0",
 			ScopeKind:        string(ScopeKindProvider),
@@ -365,14 +360,16 @@ func TestDeleteProviderOverrides_StopsApplying(t *testing.T) {
 			RequestTypes:     []schemas.RequestType{schemas.ChatCompletionRequest},
 			PricingPatchJSON: `{"input_cost_per_token":22}`,
 		},
-	}))
+	}
+	require.NoError(t, s.SetOverrides(overrides))
 
 	pricing := s.resolvePricing(schemas.RoutingInfo{Provider: "openai", Model: "gpt-4o"}, schemas.ChatCompletionRequest, LookupScopes{Provider: "openai"})
 	require.NotNil(t, pricing)
 	require.NotNil(t, pricing.InputCostPerToken)
 	assert.Equal(t, 11.0, *pricing.InputCostPerToken)
 
-	s.DeleteOverride("openai-override-0")
+	// Removing the first override leaves the set without it.
+	require.NoError(t, s.SetOverrides(overrides[1:]))
 
 	pricing = s.resolvePricing(schemas.RoutingInfo{Provider: "openai", Model: "gpt-4o"}, schemas.ChatCompletionRequest, LookupScopes{Provider: "openai"})
 	require.NotNil(t, pricing)
@@ -387,14 +384,14 @@ func TestDeleteProviderOverrides_StopsApplying(t *testing.T) {
 }
 
 func TestGetPricing_WildcardSpecificityLongerLiteralWins(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o-mini", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o-mini", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o-mini",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -425,14 +422,14 @@ func TestGetPricing_WildcardSpecificityLongerLiteralWins(t *testing.T) {
 }
 
 func TestGetPricing_FirstInsertionWinsOnTie(t *testing.T) {
-	s := newTestStore()
-	s.pricingData[makeKeyNormalized("gpt-4o-mini", "openai", "chat")] = configstoreTables.TableModelPricing{
+	s := newTestStore(t)
+	s.pricingData.Put(makeKeyNormalized("gpt-4o-mini", "openai", "chat"), configstoreTables.TableModelPricing{
 		Model:              "gpt-4o-mini",
 		Provider:           "openai",
 		Mode:               "chat",
 		InputCostPerToken:  bifrost.Ptr(1.0),
 		OutputCostPerToken: bifrost.Ptr(2.0),
-	}
+	})
 
 	providerID := "openai"
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -460,6 +457,31 @@ func TestGetPricing_FirstInsertionWinsOnTie(t *testing.T) {
 	require.NotNil(t, pricing)
 	require.NotNil(t, pricing.InputCostPerToken)
 	assert.Equal(t, 8.0, *pricing.InputCostPerToken)
+}
+
+// A pricing override can set the regional processing uplifts, and a patch that
+// names neither keeps the datasheet's values.
+func TestPatchPricing_RegionalProcessingUplift(t *testing.T) {
+	base := configstoreTables.TableModelPricing{
+		Model:                                "gpt-5.4",
+		Provider:                             "openai",
+		Mode:                                 "chat",
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+		RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.1),
+	}
+
+	patched := patchPricing(base, Options{
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.15),
+		RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.2),
+	})
+	require.NotNil(t, patched.RegionalProcessingUpliftMultiplierUS)
+	assert.Equal(t, 1.15, *patched.RegionalProcessingUpliftMultiplierUS)
+	require.NotNil(t, patched.RegionalProcessingUpliftMultiplierEU)
+	assert.Equal(t, 1.2, *patched.RegionalProcessingUpliftMultiplierEU)
+
+	untouched := patchPricing(base, Options{InputCostPerToken: bifrost.Ptr(0.000001)})
+	require.NotNil(t, untouched.RegionalProcessingUpliftMultiplierUS)
+	assert.Equal(t, 1.1, *untouched.RegionalProcessingUpliftMultiplierUS)
 }
 
 func TestPatchPricing_PartialPatchOnlyChangesSpecifiedFields(t *testing.T) {
@@ -507,6 +529,26 @@ func TestPatchPricing_CostPerRequest(t *testing.T) {
 	assert.Equal(t, 0.02, *patched.CostPerRequest)
 }
 
+func TestPatchPricing_DeferredTierFields(t *testing.T) {
+	base := configstoreTables.TableModelPricing{Model: "gemini-3.1-pro-preview", Provider: "vertex", Mode: "chat"}
+	patched := patchPricing(base, Options{
+		InputCostPerTokenDeferred:                      bifrost.Ptr(0.000001),
+		OutputCostPerTokenDeferred:                     bifrost.Ptr(0.000006),
+		InputCostPerTokenAbove200kTokensDeferred:       bifrost.Ptr(0.000002),
+		OutputCostPerTokenAbove200kTokensDeferred:      bifrost.Ptr(0.000009),
+		CacheReadInputTokenCostDeferred:                bifrost.Ptr(0.0000001),
+		CacheReadInputTokenCostAbove200kTokensDeferred: bifrost.Ptr(0.0000002),
+	})
+	for name, got := range map[string]*float64{
+		"input": patched.InputCostPerTokenDeferred, "output": patched.OutputCostPerTokenDeferred,
+		"input_above_200k": patched.InputCostPerTokenAbove200kTokensDeferred, "output_above_200k": patched.OutputCostPerTokenAbove200kTokensDeferred,
+		"cache_read": patched.CacheReadInputTokenCostDeferred, "cache_read_above_200k": patched.CacheReadInputTokenCostAbove200kTokensDeferred,
+	} {
+		require.NotNil(t, got, name)
+	}
+	assert.Equal(t, 0.000009, *patched.OutputCostPerTokenAbove200kTokensDeferred)
+}
+
 func TestPatchPricing_CostPerRequestZero(t *testing.T) {
 	base := configstoreTables.TableModelPricing{
 		CostPerRequest: bifrost.Ptr(0.02),
@@ -547,7 +589,7 @@ func TestPatchPricing_MegapixelImageTiers(t *testing.T) {
 }
 
 func TestApplyScopedOverrides_ScopePrecedence(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 
 	providerScopeID := "openai"
 	providerKeyScopeID := "provider-key-1"
@@ -805,7 +847,7 @@ func TestOverrideIsValid_UserScopeKind(t *testing.T) {
 }
 
 func TestCatalogPricingOverrides_ProviderBeatsGlobal(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 	providerID := "openai"
 
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -842,7 +884,7 @@ func TestCatalogPricingOverrides_ProviderBeatsGlobal(t *testing.T) {
 }
 
 func TestCatalogPricingOverrides_IgnoresMismatchedProvider(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 	anthropicID := "anthropic"
 
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -864,7 +906,7 @@ func TestCatalogPricingOverrides_IgnoresMismatchedProvider(t *testing.T) {
 }
 
 func TestCatalogPricingOverrides_NonGlobalScopesAreInformationalOnly(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 	providerID := "openai"
 	providerKeyID := "provider-key-1"
 	virtualKeyID := "virtual-key-1"
@@ -915,7 +957,7 @@ func TestCatalogPricingOverrides_NonGlobalScopesAreInformationalOnly(t *testing.
 }
 
 func TestCatalogPricingOverrides_WildcardLongestPrefixWins(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
 		{
@@ -949,7 +991,7 @@ func TestCatalogPricingOverrides_WildcardLongestPrefixWins(t *testing.T) {
 }
 
 func TestCatalogPricingOverrides_ModeFilteringAppliesToWinnerOnly(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
 		{
@@ -974,7 +1016,7 @@ func TestCatalogPricingOverrides_ModeFilteringAppliesToWinnerOnly(t *testing.T) 
 }
 
 func TestCatalogPricingOverrides_EmptyStore(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 	assert.Equal(t, CatalogPricingOverrides{}, s.CatalogPricingOverrides("gpt-4o", schemas.OpenAI, "chat"))
 
 	require.NoError(t, s.SetOverrides(nil))
@@ -984,7 +1026,7 @@ func TestCatalogPricingOverrides_EmptyStore(t *testing.T) {
 // Callers must not be able to reach through the returned result into the
 // pointers the runtime lookup structure prices requests with.
 func TestCatalogPricingOverrides_ReturnsDeepCopies(t *testing.T) {
-	s := newTestStore()
+	s := newTestStore(t)
 	providerID := "openai"
 
 	require.NoError(t, s.SetOverrides([]configstoreTables.TablePricingOverride{
@@ -1325,6 +1367,8 @@ func TestPatchPricing_VoiceLiveRates(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: bifrost.Ptr(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    bifrost.Ptr(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   bifrost.Ptr(0.000055),
+		OutputCostPerAvatarSecond:                      bifrost.Ptr(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:                bifrost.Ptr(0.60 / 60),
 	})
 
 	require.NotNil(t, patched.InputCostPerTokenVoiceLive)
@@ -1345,4 +1389,8 @@ func TestPatchPricing_VoiceLiveRates(t *testing.T) {
 	assert.Equal(t, 0.000031, *patched.OutputCostPerStandardSpeechAudioTokenVoiceLive)
 	assert.Equal(t, 0.00004, *patched.InputCostPerCustomSpeechAudioTokenVoiceLive)
 	assert.Equal(t, 0.000055, *patched.OutputCostPerCustomSpeechAudioTokenVoiceLive)
+	require.NotNil(t, patched.OutputCostPerAvatarSecond)
+	require.NotNil(t, patched.OutputCostPerCustomAvatarSecond)
+	assert.Equal(t, 0.50/60, *patched.OutputCostPerAvatarSecond)
+	assert.Equal(t, 0.60/60, *patched.OutputCostPerCustomAvatarSecond)
 }

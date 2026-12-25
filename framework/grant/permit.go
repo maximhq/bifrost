@@ -72,9 +72,11 @@ func (t PermitType) PrettyString() string {
 
 // Permit is the one implementation of schemas.Permit.
 //
-// It is a snapshot for one attempt. The provider permits carry a copy of the configuration they
-// came from, so a source reloaded mid-attempt cannot change what that attempt has already resolved.
-// A later attempt builds its own and picks the reload up.
+// It is immutable, and so is everything it was built from: it shares the lists its resolver gave it
+// with every other permit built from the same grant, and hands out those same lists (see
+// schemas.Permit). A source that reloads builds new lists rather than editing these, so a reload
+// mid-attempt cannot change what that attempt has already resolved. A later attempt builds its own
+// permit and picks the reload up.
 type Permit struct {
 	permitType PermitType
 	id         string
@@ -85,24 +87,35 @@ type Permit struct {
 	providerPermits   []schemas.ProviderPermit
 	mcpPermits        []schemas.MCPPermit
 	agentPermits      []string
+	relayPermits      []schemas.RelayPermit
 	allowAllProviders bool
 
-	relayPermits []string
+	level int
 }
 
-// PermitOption configures a Permit at construction. Options keep NewPermit's required arguments
-// stable while letting a source set the occasional extra, so a resolver that does not need one is
-// unaffected.
+// PermitOption sets one part of a Permit at construction. NewPermit's own arguments say whose the
+// permit is and whether it is in force; everything it grants comes in through an option, one per
+// kind of grant, and a kind with no option is not granted.
 type PermitOption func(*Permit)
+
+// WithProviderPermits grants the given providers, each with the models and keys it allows.
+func WithProviderPermits(permits []schemas.ProviderPermit) PermitOption {
+	return func(p *Permit) { p.providerPermits = permits }
+}
+
+// WithMCPPermits grants the given MCP clients, each with the tools it allows.
+func WithMCPPermits(permits []schemas.MCPPermit) PermitOption {
+	return func(p *Permit) { p.mcpPermits = permits }
+}
 
 // WithAgentPermits grants the named Agent Gateway registrations.
 func WithAgentPermits(agentNames []string) PermitOption {
-	return func(p *Permit) { p.agentPermits = slices.Clone(agentNames) }
+	return func(p *Permit) { p.agentPermits = agentNames }
 }
 
-// WithRelayPermits grants the named relays.
-func WithRelayPermits(endpointNames []string) PermitOption {
-	return func(p *Permit) { p.relayPermits = slices.Clone(endpointNames) }
+// WithRelayPermits grants the given relays, each with the routes it allows.
+func WithRelayPermits(permits []schemas.RelayPermit) PermitOption {
+	return func(p *Permit) { p.relayPermits = permits }
 }
 
 // WithAllowAllProviders grants every provider, including ones the permit holds no provider permit
@@ -112,59 +125,34 @@ func WithAllowAllProviders(allow bool) PermitOption {
 	return func(p *Permit) { p.allowAllProviders = allow }
 }
 
-// NewPermit builds a Permit. See schemas.Permit for what each value means. The lists are deep
-// copied, down to each entry's own slices and its Weight pointer, so a resolver that keeps its
-// slices (or the value behind a Weight pointer) cannot alter what an attempt was admitted under.
-func NewPermit(
-	permitType PermitType,
-	id string,
-	name string,
-	isActive bool,
-	isExpired bool,
-	providerPermits []schemas.ProviderPermit,
-	mcpPermits []schemas.MCPPermit,
-	opts ...PermitOption,
-) *Permit {
+// WithLevel places the permit on the caller's side when levels intersect (see schemas.Permit.Level).
+// The default, 0, is the caller's own; negative levels are ignored.
+func WithLevel(level int) PermitOption {
+	return func(p *Permit) {
+		if level > 0 {
+			p.level = level
+		}
+	}
+}
+
+// NewPermit builds a Permit. See schemas.Permit for what each value means.
+//
+// The lists the options carry are kept, not copied, so the caller gives them up: nothing may change
+// them, or anything they point to, once they are passed here. A resolver passes the lists of a
+// cached grant, which is replaced whole when its source changes, and one that has to change such a
+// list first copies it.
+func NewPermit(permitType PermitType, id string, name string, isActive bool, isExpired bool, opts ...PermitOption) *Permit {
 	p := &Permit{
-		permitType:      permitType,
-		id:              id,
-		name:            name,
-		isActive:        isActive,
-		isExpired:       isExpired,
-		providerPermits: cloneProviderPermits(providerPermits),
-		mcpPermits:      cloneMCPPermits(mcpPermits),
+		permitType: permitType,
+		id:         id,
+		name:       name,
+		isActive:   isActive,
+		isExpired:  isExpired,
 	}
 	for _, opt := range opts {
 		opt(p)
 	}
 	return p
-}
-
-// cloneProviderPermits deep-copies each entry: slices.Clone on the outer slice only copies the
-// struct values, and AllowedModels, BlacklistedModels, KeyIDs, and the value behind Weight would
-// otherwise still alias the source's own slices and pointer.
-func cloneProviderPermits(providerPermits []schemas.ProviderPermit) []schemas.ProviderPermit {
-	cloned := slices.Clone(providerPermits)
-	for i := range cloned {
-		cloned[i].AllowedModels = slices.Clone(cloned[i].AllowedModels)
-		cloned[i].BlacklistedModels = slices.Clone(cloned[i].BlacklistedModels)
-		cloned[i].KeyIDs = slices.Clone(cloned[i].KeyIDs)
-		if cloned[i].Weight != nil {
-			weight := *cloned[i].Weight
-			cloned[i].Weight = &weight
-		}
-	}
-	return cloned
-}
-
-// cloneMCPPermits deep-copies each entry's Tools slice, for the same reason cloneProviderPermits
-// copies each entry's nested slices.
-func cloneMCPPermits(mcpPermits []schemas.MCPPermit) []schemas.MCPPermit {
-	cloned := slices.Clone(mcpPermits)
-	for i := range cloned {
-		cloned[i].Tools = slices.Clone(cloned[i].Tools)
-	}
-	return cloned
 }
 
 // Type implements schemas.Permit.
@@ -201,30 +189,36 @@ func (p *Permit) IsExpired() bool {
 	return p != nil && p.isExpired
 }
 
-// ProviderPermits implements schemas.Permit. A copy, not the permit's own slice: the permit is a
-// snapshot for the whole attempt, read by every consumer that asks what it permits, and a caller
-// mutating what it got back must not change what the next reader sees.
+// ProviderPermits implements schemas.Permit. The permit's own list, to be read and never changed.
 func (p *Permit) ProviderPermits() []schemas.ProviderPermit {
 	if p == nil {
 		return nil
 	}
-	return cloneProviderPermits(p.providerPermits)
+	return p.providerPermits
 }
 
-// MCPPermits implements schemas.Permit. See ProviderPermits for why this returns a copy.
+// MCPPermits implements schemas.Permit. The permit's own list, to be read and never changed.
 func (p *Permit) MCPPermits() []schemas.MCPPermit {
 	if p == nil {
 		return nil
 	}
-	return cloneMCPPermits(p.mcpPermits)
+	return p.mcpPermits
 }
 
-// AgentPermits implements schemas.Permit. See ProviderPermits for why this returns a copy.
+// AgentPermits implements schemas.Permit. The permit's own list, to be read and never changed.
 func (p *Permit) AgentPermits() []string {
 	if p == nil {
 		return nil
 	}
-	return slices.Clone(p.agentPermits)
+	return p.agentPermits
+}
+
+// RelayPermits implements schemas.Permit. The permit's own list, to be read and never changed.
+func (p *Permit) RelayPermits() []schemas.RelayPermit {
+	if p == nil {
+		return nil
+	}
+	return p.relayPermits
 }
 
 // AllowsAllProviders implements schemas.Permit.
@@ -232,12 +226,12 @@ func (p *Permit) AllowsAllProviders() bool {
 	return p != nil && p.allowAllProviders
 }
 
-// RelayPermits implements schemas.Permit. See ProviderPermits for why this returns a copy.
-func (p *Permit) RelayPermits() []string {
+// Level implements schemas.Permit.
+func (p *Permit) Level() int {
 	if p == nil {
-		return nil
+		return 0
 	}
-	return slices.Clone(p.relayPermits)
+	return p.level
 }
 
 // The rules below are written against schemas.Permit rather than *Permit, so the fold asks every
@@ -281,10 +275,21 @@ func allowsAgent(p schemas.Permit, agentName string) bool {
 	return !isNilPermit(p) && slices.Contains(p.AgentPermits(), agentName)
 }
 
-// allowsRelay reports whether the permit names this relay. There is no allow-all for relays, as
-// there is none for agents: a holder reaches exactly the relays it is granted.
-func allowsRelay(p schemas.Permit, endpointName string) bool {
-	return !isNilPermit(p) && slices.Contains(p.RelayPermits(), endpointName)
+// allowsRelay reports whether the permit allows routeID on this relay. There is no allow-all
+// across relays, as there is none for agents: a holder reaches exactly the relays it is granted.
+// Within a relay, ["*"] allows every route (and calls no route matched), and a list allows only
+// those route IDs. The first permit entry for the relay decides, as for MCP clients.
+func allowsRelay(p schemas.Permit, endpointName, routeID string) bool {
+	if isNilPermit(p) {
+		return false
+	}
+	rps := p.RelayPermits()
+	for i := range rps {
+		if rps[i].Relay == endpointName {
+			return rps[i].AllowsRoute(routeID)
+		}
+	}
+	return false
 }
 
 // allowsTool reports whether the permit permits toolPattern. The MCP permit that holds a client
@@ -298,32 +303,47 @@ func allowsTool(p schemas.Permit, toolPattern string) bool {
 	if isNilPermit(p) {
 		return false
 	}
-	handledClients := make(map[string]struct{})
-	for _, mp := range p.MCPPermits() {
-		clientName := mp.ClientName
-		if clientName == "" {
+	mps := p.MCPPermits()
+	for i := range mps {
+		mp := &mps[i]
+		if mp.ClientName == "" {
 			continue
 		}
-		clientKey := mp.Client
-		if clientKey == "" {
-			clientKey = clientName
-		}
-		if _, handled := handledClients[clientKey]; handled {
+		rest, named := strings.CutPrefix(toolPattern, mp.ClientName)
+		if !named {
 			continue
 		}
-		handledClients[clientKey] = struct{}{}
-		if toolPattern != clientName+"-"+Wildcard && !strings.HasPrefix(toolPattern, clientName+"-") {
+		tool, named := strings.CutPrefix(rest, "-")
+		if !named || clientDecidedBefore(mps[:i], mp) {
 			continue
 		}
-		if toolPattern == clientName+"-"+Wildcard {
+		if tool == Wildcard {
 			return len(mp.Tools) > 0
 		}
-		if mp.Tools.IsUnrestricted() {
-			return true
-		}
-		return mp.Tools.Contains(strings.TrimPrefix(toolPattern, clientName+"-"))
+		return mp.Tools.IsUnrestricted() || mp.Tools.Contains(tool)
 	}
 	return false
+}
+
+// clientDecidedBefore reports whether one of earlier, the MCP permits listed ahead of mp, holds the
+// same client, and so decides for it. An entry naming no client decides nothing.
+func clientDecidedBefore(earlier []schemas.MCPPermit, mp *schemas.MCPPermit) bool {
+	client := mcpClientKey(mp)
+	for i := range earlier {
+		if earlier[i].ClientName != "" && mcpClientKey(&earlier[i]) == client {
+			return true
+		}
+	}
+	return false
+}
+
+// mcpClientKey is what identifies the client an MCP permit is for: its stable ID, or its name when
+// the permit carries no ID.
+func mcpClientKey(mp *schemas.MCPPermit) string {
+	if mp.Client == "" {
+		return mp.ClientName
+	}
+	return mp.Client
 }
 
 // allowsModelByName is the name-matching counterpart of Access.permitAllowsModel, for the coarse
@@ -371,7 +391,7 @@ func providerPermitAllowsModel(pp *schemas.ProviderPermit, model string) bool {
 }
 
 // weightedProviderPermitFor returns the permit's first provider permit for provider that sets a
-// weight, or nil when none does.
+// weight, or nil when none does. It points into the permit's own list, so it is read-only.
 func weightedProviderPermitFor(p schemas.Permit, provider string) *schemas.ProviderPermit {
 	if isNilPermit(p) {
 		return nil
@@ -434,10 +454,7 @@ func mcpEntries(p schemas.Permit) []string {
 		if mp.ClientName == "" {
 			continue
 		}
-		clientKey := mp.Client
-		if clientKey == "" {
-			clientKey = mp.ClientName
-		}
+		clientKey := mcpClientKey(&mp)
 		if _, handled := handledClients[clientKey]; handled {
 			continue
 		}

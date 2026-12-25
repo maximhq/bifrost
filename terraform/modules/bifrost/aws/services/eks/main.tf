@@ -21,6 +21,10 @@ terraform {
       source  = "hashicorp/kubernetes"
       version = ">= 2.20"
     }
+    tls = {
+      source  = "hashicorp/tls"
+      version = ">= 4.0"
+    }
   }
 }
 
@@ -122,6 +126,18 @@ resource "aws_iam_role_policy_attachment" "eks_ecr_read_only" {
 # EKS Cluster (optional — created only when create_cluster = true)
 # =============================================================================
 
+locals {
+  # CIDRs sent to EKS: none when the public endpoint is off, and null when the
+  # caller did not restrict them, so EKS applies its own default.
+  public_access_cidrs = var.endpoint_public_access ? var.public_access_cidrs : null
+}
+
+# The API endpoint is public by default, with private access always on;
+# endpoint_public_access and public_access_cidrs narrow it. EKS
+# encrypts Kubernetes secrets with an AWS owned key from Kubernetes 1.28 on.
+#trivy:ignore:AWS-0039
+#trivy:ignore:AWS-0040
+#trivy:ignore:AWS-0041
 resource "aws_eks_cluster" "this" {
   count = var.create_cluster ? 1 : 0
 
@@ -131,8 +147,9 @@ resource "aws_eks_cluster" "this" {
   vpc_config {
     subnet_ids              = var.subnet_ids
     security_group_ids      = var.security_group_ids
-    endpoint_public_access  = true
+    endpoint_public_access  = var.endpoint_public_access
     endpoint_private_access = true
+    public_access_cidrs     = local.public_access_cidrs
   }
 
   tags = merge(var.tags, {
@@ -177,6 +194,94 @@ resource "aws_eks_node_group" "this" {
 }
 
 # =============================================================================
+# EBS CSI Driver — required for gp3 PersistentVolumes
+#
+# EKS does not install the EBS CSI driver by default. Without it gp3-class
+# PVCs never bind and the Bifrost pod stays Pending indefinitely.
+#
+# AL2023 managed nodes set IMDSv2 hop limit = 1, which prevents pods from
+# reaching the node instance metadata endpoint.  IRSA (IAM Roles for Service
+# Accounts) is therefore required: the EBS CSI controller service account
+# assumes a dedicated IAM role via OIDC federation instead of relying on the
+# node instance profile.
+# =============================================================================
+
+# Fetch the OIDC TLS thumbprint so AWS can validate tokens issued by this cluster.
+data "tls_certificate" "eks_oidc" {
+  count = var.create_cluster ? 1 : 0
+  url   = aws_eks_cluster.this[0].identity[0].oidc[0].issuer
+}
+
+resource "aws_iam_openid_connect_provider" "eks" {
+  count = var.create_cluster ? 1 : 0
+
+  client_id_list  = ["sts.amazonaws.com"]
+  thumbprint_list = [data.tls_certificate.eks_oidc[0].certificates[0].sha1_fingerprint]
+  url             = aws_eks_cluster.this[0].identity[0].oidc[0].issuer
+
+  tags = var.tags
+}
+
+data "aws_iam_policy_document" "ebs_csi_assume_role" {
+  count = var.create_cluster ? 1 : 0
+
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    effect  = "Allow"
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.eks[0].arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "${replace(aws_iam_openid_connect_provider.eks[0].url, "https://", "")}:sub"
+      values   = ["system:serviceaccount:kube-system:ebs-csi-controller-sa"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "${replace(aws_iam_openid_connect_provider.eks[0].url, "https://", "")}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ebs_csi_driver" {
+  count = var.create_cluster ? 1 : 0
+
+  name               = "${var.name_prefix}-ebs-csi-driver-role"
+  assume_role_policy = data.aws_iam_policy_document.ebs_csi_assume_role[0].json
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "eks_ebs_csi_policy" {
+  count = var.create_cluster ? 1 : 0
+
+  role       = aws_iam_role.ebs_csi_driver[0].name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
+}
+
+resource "aws_eks_addon" "ebs_csi_driver" {
+  count = var.create_cluster ? 1 : 0
+
+  cluster_name             = aws_eks_cluster.this[0].name
+  addon_name               = "aws-ebs-csi-driver"
+  service_account_role_arn = aws_iam_role.ebs_csi_driver[0].arn
+
+  tags = merge(var.tags, {
+    Name = "${var.name_prefix}-ebs-csi-driver"
+  })
+
+  depends_on = [
+    aws_iam_role_policy_attachment.eks_ebs_csi_policy,
+    aws_eks_node_group.this,
+  ]
+}
+
+# =============================================================================
 # Kubernetes Namespace
 # =============================================================================
 
@@ -209,6 +314,21 @@ resource "kubernetes_secret" "bifrost_config" {
   type = "Opaque"
 
   depends_on = [kubernetes_namespace.bifrost]
+}
+
+# Runtime secrets injected as environment variables (database password,
+# encryption key, setup token) when the platform module manages them.
+resource "kubernetes_secret" "bifrost_runtime" {
+  count = length(var.extra_secret_environment) > 0 ? 1 : 0
+
+  metadata {
+    name      = "${var.name_prefix}-runtime"
+    namespace = kubernetes_namespace.bifrost.metadata[0].name
+    labels    = local.common_labels
+  }
+
+  data = var.extra_secret_environment
+  type = "Opaque"
 }
 
 # =============================================================================
@@ -319,6 +439,21 @@ resource "kubernetes_deployment" "bifrost" {
         labels = merge(local.common_labels, {
           app = local.service_name
         })
+        annotations = merge(
+          {
+            # A hash (not the content) of config.json. The file is a subPath
+            # mount, which Kubernetes never refreshes in a running pod, so a
+            # configuration change has to roll the pods through the template.
+            "bifrost.getbifrost.ai/config-hash" = sha256(var.config_json)
+          },
+          length(var.extra_secret_environment) > 0 ? {
+            # A hash (not the values) of the runtime Secret: when the database
+            # password or a generated secret rotates, the template changes and
+            # the pods restart with the new environment. Running containers do
+            # not see Secret updates otherwise.
+            "bifrost.getbifrost.ai/runtime-secret-hash" = nonsensitive(sha256(jsonencode(var.extra_secret_environment)))
+          } : {}
+        )
       }
 
       spec {
@@ -348,6 +483,30 @@ resource "kubernetes_deployment" "bifrost" {
         container {
           name  = "bifrost"
           image = var.image
+
+          # Managed database and generated secrets (plain values and
+          # Secret-backed values), see the platform module.
+          dynamic "env" {
+            for_each = var.extra_environment
+            content {
+              name  = env.key
+              value = env.value
+            }
+          }
+
+          # The map is sensitive, so iterate over its key names only.
+          dynamic "env" {
+            for_each = toset(nonsensitive(keys(var.extra_secret_environment)))
+            content {
+              name = env.value
+              value_from {
+                secret_key_ref {
+                  name = kubernetes_secret.bifrost_runtime[0].metadata[0].name
+                  key  = env.value
+                }
+              }
+            }
+          }
 
           port {
             container_port = var.container_port
@@ -460,7 +619,10 @@ resource "kubernetes_service" "bifrost" {
       protocol    = "TCP"
     }
 
-    type = "ClusterIP"
+    type = var.service_type
+
+    # Narrow the cloud load balancer itself, not only the node security rules.
+    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !contains(["0.0.0.0/0", "*"], var.allowed_cidr) ? [var.allowed_cidr] : null
   }
 
   depends_on = [kubernetes_deployment.bifrost]

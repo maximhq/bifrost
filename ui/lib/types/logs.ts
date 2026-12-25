@@ -1,7 +1,6 @@
 // Types for the logs interface based on BifrostResponse schema
 
 import { DBKey, VirtualKey } from "./governance";
-import { RoutingRule } from "./routingRules";
 
 // Speech and Transcription types
 export interface VoiceConfig {
@@ -458,6 +457,7 @@ export interface ToolCall {
 	type?: string;
 	id?: string;
 	function: FunctionCall;
+	custom?: { name?: string; input?: string };
 }
 
 // Model parameters types
@@ -519,6 +519,7 @@ export interface OutputCostDetails {
 	reasoning_cost?: number;
 	citation_cost?: number;
 	search_queries_cost?: number;
+	avatar_cost?: number; // Azure Voice Live avatar time
 }
 
 export interface AdditionalCostDetails {
@@ -614,6 +615,11 @@ export interface GuardrailJudgeCall {
 	prompt_tokens?: number;
 	completion_tokens?: number;
 	total_tokens?: number;
+	// External guardrail service calls report vendor usage units instead of
+	// tokens, plus their USD cost at the vendor's list price. The cost is
+	// display-only: it is never part of the request cost or budgets.
+	usage_units?: Record<string, number>;
+	estimated_cost?: number;
 }
 
 // GuardrailMatch is one rule match recorded in guardrail_debug: a detect-only
@@ -623,6 +629,7 @@ export interface GuardrailMatch {
 	phase?: string;
 	rule_id?: number;
 	rule_name?: string;
+	profile_id?: number; // Guardrail profile that matched; guardrail_name is its name.
 	guardrail_name?: string;
 	guardrail_provider?: string;
 	reason?: string;
@@ -642,8 +649,9 @@ export interface GuardrailMetadata {
 	interventions?: GuardrailMatch[];
 }
 
-// GuardrailOutcome values accepted by the logs API's guardrail_outcomes filter.
-export type GuardrailOutcome = "blocked" | "detected";
+// GuardrailMatchAction is what a guardrail did for one recorded match, as shown
+// to users; the logs API's guardrail_actions filter takes the same values.
+export type GuardrailMatchAction = "blocked" | "redacted" | "monitored" | "detected";
 
 export interface RoutingCall {
 	request_type?: string;
@@ -757,6 +765,17 @@ export interface PassthroughLogParams {
 	multipart_summary?: boolean; // request body is a summary of the form fields and file sizes, not the raw upload
 }
 
+export type SafeguardVerdict = "flagged" | "not_flagged" | "unavailable";
+
+export interface LogSafeguards {
+	requested?: boolean; // Tool calls in this response were sent for review
+	stage?: number; // 1 classifier, 2 reviewer; set on classifier rows only
+	outcome?: SafeguardVerdict;
+	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
+	safeguards_sent?: boolean; // The request sent to the provider carried safeguards
+	safeguard_results_received?: boolean; // The provider's response carried safeguard_results
+}
+
 export interface LogEntry {
 	id: string;
 	object: string; // text.completion, chat.completion, embedding, audio.speech, audio.transcription
@@ -800,17 +819,16 @@ export interface LogEntry {
 	virtual_key_id?: string;
 	virtual_key_name?: string;
 	routing_engines_used?: string[];
-	routing_rule_id?: string;
-	routing_rule_name?: string;
-	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no routing rule referenced complexity_tier
-	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no routing rule referenced complexity_tier
+	model_router_id?: string; // The model router that took the request
+	model_router_name?: string;
+	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no router classified the request
+	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no router classified the request
 	complexity_score?: number; // Classifier score: the semantic classifier's similarity to the nearest reference phrase
 	session_id?: string; // Raw opaque session ID resolved by Bifrost for key stickiness and request correlation
 	routing_engine_logs?: string; // Human-readable routing decision logs
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	selected_key?: DBKey;
 	virtual_key?: VirtualKey;
-	routing_rule?: RoutingRule;
 	input_history: ChatMessage[];
 	responses_input_history: ResponsesMessage[];
 	content_summary?: string;
@@ -865,11 +883,13 @@ export interface LogEntry {
 	raw_request?: string; // Raw provider request
 	raw_response?: string; // Raw provider response
 	content_hidden?: boolean; // true when content logging was disabled for this request, so no content is served back
+	content_withheld?: boolean; // true when the caller lacks Logs:ViewContent, so the server stripped content from this response
 	is_large_payload_request?: boolean; // true if request used large payload streaming
 	is_large_payload_response?: boolean; // true if response used large payload streaming
 	passthrough_request_body?: string; // Raw passthrough request body (UTF-8)
 	passthrough_response_body?: string; // Raw passthrough response body (UTF-8)
 	metadata?: Record<string, string>; // JSON metadata (e.g., isAsyncRequest)
+	safeguards?: LogSafeguards; // Gateway safeguard review: verdicts on a reviewed row, the stage on a classifier row
 	redaction_mapping?: RedactionMapping; // Phase-scoped placeholder-to-original mappings, present only when caller has Logs:Reveal
 	user_agent?: string; // Raw HTTP User-Agent of the calling client
 	client_ip?: string; // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
@@ -905,6 +925,8 @@ export type DisplayLogEntry = LogEntry & {
 };
 
 export interface LogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	providers?: string[];
 	models?: string[];
 	aliases?: string[];
@@ -913,12 +935,18 @@ export interface LogFilters {
 	parent_request_id?: string;
 	selected_key_ids?: string[];
 	virtual_key_ids?: string[];
-	routing_rule_ids?: string[];
+	routing_rule_ids?: string[]; // Routing rule IDs from older links; the API filters by the router each ID maps to
+	model_router_ids?: string[]; // Requests a model router took
 	routing_engine_used?: string[]; // For filtering by routing engine (routing-rule, governance, loadbalancing)
 	status?: string[];
 	stop_reasons?: string[]; // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
 	tool_call_names?: string[]; // Requests whose response called any of these function names
-	guardrail_outcomes?: GuardrailOutcome[]; // Requests a guardrail blocked and/or flagged (detect-only)
+	// Requests with one recorded guardrail match meeting every guardrail filter set: what the guardrail did,
+	// its rule and profile ids, and the phase. Values within one filter are OR-ed.
+	guardrail_actions?: GuardrailMatchAction[];
+	guardrail_rule_ids?: string[];
+	guardrail_profile_ids?: string[];
+	guardrail_phases?: string[];
 	complexity_tiers?: string[]; // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
 	complexity_mechanisms?: string[]; // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
 	agent_names?: string[]; // Registered Agents whose context IDs correlate the matching logs
@@ -935,6 +963,7 @@ export interface LogFilters {
 	min_tokens?: number;
 	max_tokens?: number;
 	missing_cost_only?: boolean;
+	safeguard_classifier_only?: boolean; // Only safeguard classifier calls
 	cache_hit_types?: string[]; // For filtering by local-cache hit type ("direct", "semantic")
 	content_search?: string;
 	metadata_filters?: Record<string, string[]>; // metadata key to accepted values: any value per key, every key
@@ -1036,6 +1065,7 @@ export interface CostHistogramResponse {
 	buckets: CostHistogramBucket[];
 	bucket_size_seconds: number;
 	models: string[];
+	canonical_model_names?: Record<string, string>; // model key -> canonical name from the resolved alias
 }
 
 // Model usage histogram types
@@ -1055,6 +1085,7 @@ export interface ModelHistogramResponse {
 	buckets: ModelHistogramBucket[];
 	bucket_size_seconds: number;
 	models: string[];
+	canonical_model_names?: Record<string, string>; // model key -> canonical name from the resolved alias
 }
 
 // Latency histogram types
@@ -1220,6 +1251,14 @@ export type ResponsesMessageType =
 	| "shell_call_output"
 	| "apply_patch_call"
 	| "apply_patch_call_output"
+	| "video_read_call"
+	| "video_read_call_output"
+	| "video_metadata_call"
+	| "video_metadata_call_output"
+	| "reasoning_deadline"
+	| "current_time_reminder"
+	| "clock_call"
+	| "clock_call_output"
 	| "mcp_call"
 	| "custom_tool_call"
 	| "custom_tool_call_output"
@@ -1258,6 +1297,8 @@ export interface ResponsesMessageContentBlock {
 		format: string; // "mp3" or "wav"
 		data: string; // base64 encoded audio data
 	};
+	audio_url?: string; // flat input_audio: data URL (gpt-6.3-astra)
+	format?: { type: string; sample_rate?: number }; // flat input_audio raw PCM format
 	annotations?: Array<{
 		type: string;
 		index?: number;
@@ -1514,6 +1555,7 @@ export interface MCPToolLogEntry {
 	metadata?: Record<string, unknown>;
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	redaction_mapping?: RedactionMapping; // Present on detail responses only when the caller has Logs:Reveal
+	content_withheld?: boolean; // true when the caller lacks MCPLogs:ViewContent, so arguments and results were stripped
 	created_at: string; // ISO string format
 	virtual_key?: VirtualKey;
 	user_agent?: string; // Raw HTTP User-Agent of the calling client
@@ -1523,6 +1565,8 @@ export interface MCPToolLogEntry {
 
 // MCP Tool Log Filters
 export interface MCPToolLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	user_ids?: string[];
 	team_ids?: string[];
 	customer_ids?: string[];
@@ -1646,10 +1690,16 @@ export interface ModelRankingTrend {
 	throughput_trend: number;
 }
 
+// How model rankings and the model histogram group rows: per wire model and
+// provider, or merged across providers by canonical model name.
+export type ModelGroupBy = "model_provider" | "model";
+
 export interface ModelRankingEntry {
 	model: string;
 	canonical_model_name?: string;
 	provider: string;
+	// Sorted providers behind a row; set only for group_by=model, where provider is empty.
+	providers?: string[];
 	total_requests: number;
 	success_count: number;
 	success_rate: number;
@@ -1683,7 +1733,17 @@ export interface UserRankingsResponse {
 	rankings: UserRankingEntry[];
 }
 
-export type RankingDimension = "team" | "customer" | "business_unit" | "project" | "user" | "app" | "user_agent" | "virtual_key";
+export type RankingDimension =
+	| "team"
+	| "customer"
+	| "business_unit"
+	| "project"
+	| "user"
+	| "app"
+	| "user_agent"
+	| "virtual_key"
+	| "model_router"
+	| "complexity_tier";
 
 export interface DimensionRankingTrend {
 	has_previous_period: boolean;

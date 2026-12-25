@@ -1,5 +1,5 @@
 // Unified async team selector — the single way to pick a governance team
-// (routing rules, model limits, pricing overrides).
+// (model routers, model limits, pricing overrides).
 //
 // Lives in OSS because the governance teams endpoint (/governance/teams) is
 // OSS. It reads the same teams table as the enterprise /teams list — the ids
@@ -52,8 +52,7 @@ export function TeamSelector({ limit = ENTITY_SELECTOR_PAGE_SIZE, filters, ...pr
 		{ skip: search.skip },
 	);
 
-	// Memoized because multi mode hands the merged list to react-select as
-	// defaultOptions, which re-syncs on identity change.
+	// Memoized so EntitySelector's effects don't re-run every render.
 	const entries = useMemo(
 		() =>
 			currentData?.teams?.map((team) => ({

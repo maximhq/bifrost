@@ -731,5 +731,158 @@ test("Azure live session rows run only in the azure partition", () => {
   assert.deepEqual(runFilter(["--provider", "azure"], { source }), ["azure-live-native", "azure-live-openai-route", "azure-sdk-live", "azure-sdk-bare-ua-live", "azure-chat-openai-route"]);
 });
 
+// A Baseten model sent through the Anthropic Messages ingress names "anthropic" only in its route,
+// and a Hugging Face row routed to Baseten-hosted models ("huggingface/baseten/...") names
+// "baseten" only in its model id. Each upstream call goes to the model's own provider, so the
+// anthropic partition must not claim the first and the baseten partition must not claim the second.
+test("Baseten partition excludes Hugging Face rows and the anthropic partition excludes Baseten rows", () => {
+  const post = (name, url, model) => ({
+    name,
+    request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify({ model, max_tokens: 16, messages: [] }) } },
+  });
+  const source = join(WORK, "source-baseten.json");
+  writeFileSync(
+    source,
+    JSON.stringify({
+      info: { name: "providers" },
+      item: [
+        {
+          name: "routes folder",
+          item: [
+            post("baseten-anthropic-route", "http://localhost:8080/anthropic/v1/messages", "baseten/zai-org/GLM-5.3"),
+            post("anthropic-native", "http://localhost:8080/anthropic/v1/messages", "claude-opus-4-7"),
+            post("baseten-chat", "http://localhost:8080/v1/chat/completions", "baseten/zai-org/GLM-5.3"),
+            post("huggingface-baseten-chat", "http://localhost:8080/v1/chat/completions", "huggingface/baseten/zai-org/GLM-5.3"),
+            // Prose in a prompt is not the row's identity: this row calls Baseten.
+            {
+              name: "baseten-chat-prompt-names-other-hub",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/v1/chat/completions",
+                body: { mode: "raw", raw: JSON.stringify({ model: "baseten/zai-org/GLM-5.3", messages: [{ role: "user", content: "Is this model on huggingface?" }] }) },
+              },
+            },
+          ],
+        },
+        {
+          name: "61. Hugging Face Baseten model discovery",
+          item: [{ name: "list-models", request: { method: "GET", url: "http://localhost:8080/v1/models?provider=huggingface" } }],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(runFilter(["--provider", "anthropic"], { source }), ["anthropic-native"]);
+  assert.deepEqual(runFilter(["--provider", "baseten"], { source }), ["baseten-anthropic-route", "baseten-chat", "baseten-chat-prompt-names-other-hub"]);
+  assert.deepEqual(runFilter(["--provider", "huggingface"], { source }), ["huggingface-baseten-chat", "list-models"]);
+});
+
+// Soniox's OpenAI drop-in rows travel /openai/v1/audio/..., so the openai keywords claim them even
+// though the upstream call goes to Soniox. An openai-only sweep would then call Soniox without its
+// key, and a sweep with the key would run those rows (and bill them) twice.
+test("Soniox rows run only in the soniox partition", () => {
+  const speech = (name, url, model) => ({
+    name,
+    request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify({ model, input: "hello", voice: "Maya" }) } },
+  });
+  const source = join(WORK, "source-soniox.json");
+  writeFileSync(
+    source,
+    JSON.stringify({
+      info: { name: "providers" },
+      item: [
+        {
+          name: "Soniox provider folder",
+          item: [
+            speech("soniox-speech-native", "http://localhost:8080/v1/audio/speech", "soniox/tts-rt-v2"),
+            speech("soniox-speech-openai-route", "http://localhost:8080/openai/v1/audio/speech", "soniox/tts-rt-v2"),
+            {
+              name: "soniox-transcription-openai-route",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/openai/v1/audio/transcriptions",
+                body: { mode: "formdata", formdata: [{ key: "model", value: "soniox/stt-async-v6", type: "text" }] },
+              },
+            },
+            { name: "soniox-models", request: { method: "GET", url: "http://localhost:8080/v1/models?provider=soniox" } },
+          ],
+        },
+        {
+          name: "OpenAI folder",
+          item: [
+            speech("openai-speech-openai-route", "http://localhost:8080/openai/v1/audio/speech", "tts-1"),
+            // Prose in a prompt is not the row's identity: this row calls OpenAI.
+            {
+              name: "openai-speech-prompt-names-another-vendor",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/openai/v1/audio/speech",
+                body: { mode: "raw", raw: JSON.stringify({ model: "tts-1", input: "Say soniox", voice: "alloy" }) },
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-speech-openai-route", "openai-speech-prompt-names-another-vendor"]);
+  assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
+});
+
+// Alchemy rows can name upstream vendors inside model ids (such as alchemy/openai/whisper-large-v3-turbo)
+// and mention OpenAI shapes in folder descriptions. They call Alchemy, so the openai partition must
+// not claim them and the alchemy partition must own them all.
+test("Alchemy rows run only in the alchemy partition and openai excludes alchemy/openai whisper rows", () => {
+  const post = (name, url, model) => ({
+    name,
+    request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify({ model, max_tokens: 16, messages: [] }) } },
+  });
+  const source = join(WORK, "source-alchemy.json");
+  writeFileSync(
+    source,
+    JSON.stringify({
+      info: { name: "providers" },
+      item: [
+        {
+          name: "451. Alchemy provider (alchemy provider)",
+          description: "These cases pin OpenAI shape responses from the alchemy provider.",
+          item: [
+            post("alchemy-chat", "http://localhost:8080/v1/chat/completions", "alchemy/zai-org/GLM-5.3"),
+            {
+              name: "alchemy-whisper-transcription",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/v1/audio/transcriptions",
+                body: {
+                  mode: "formdata",
+                  formdata: [{ key: "model", value: "alchemy/openai/whisper-large-v3-turbo", type: "text" }],
+                },
+              },
+            },
+          ],
+        },
+        {
+          name: "OpenAI folder",
+          item: [
+            post("openai-chat", "http://localhost:8080/v1/chat/completions", "openai/gpt-4o-mini"),
+            {
+              name: "openai-chat-prompt-names-another-vendor",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/v1/chat/completions",
+                body: {
+                  mode: "raw",
+                  raw: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "Explain alchemy." }] }),
+                },
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(runFilter(["--provider", "alchemy"], { source }), ["alchemy-chat", "alchemy-whisper-transcription"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-chat", "openai-chat-prompt-names-another-vendor"]);
+});
+
 rmSync(WORK, { recursive: true, force: true });
 console.log(`\n${passed} passed`);
