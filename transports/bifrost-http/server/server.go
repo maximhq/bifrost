@@ -72,6 +72,7 @@ var enterprisePlugins = []string{
 	"bigquery",
 	"pubsub",
 	"kafka",
+	"proxy",
 }
 
 // Managers is every manager the server hands its handlers, one per handler domain. Each
