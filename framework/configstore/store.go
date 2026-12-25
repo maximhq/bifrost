@@ -415,6 +415,10 @@ type ConfigStore interface {
 
 	// Governance config CRUD
 	GetVirtualKeys(ctx context.Context) ([]tables.TableVirtualKey, error)
+	// GetVirtualKeyOwnerRefs returns every virtual key with only the columns that identify it and its
+	// owner (id, name, team_id, customer_id, business_unit_id) and no relations, for callers that
+	// only compare names and owners.
+	GetVirtualKeyOwnerRefs(ctx context.Context) ([]tables.TableVirtualKey, error)
 	GetVirtualKeysPaginated(ctx context.Context, params VirtualKeyQueryParams) ([]tables.TableVirtualKey, int64, error)
 	// ListExpiredVirtualKeysForDeletion returns keys whose expiry has passed and whose
 	// delete_after_expire is true, or unset when includeUnset is true.

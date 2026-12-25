@@ -304,6 +304,14 @@ func (s *failingGovernanceReadStore) GetVirtualKeys(ctx context.Context) ([]conf
 	return s.ConfigStore.GetVirtualKeys(ctx)
 }
 
+// GetVirtualKeyOwnerRefs fails when failing names virtual keys.
+func (s *failingGovernanceReadStore) GetVirtualKeyOwnerRefs(ctx context.Context) ([]configstoreTables.TableVirtualKey, error) {
+	if s.failing == "virtual keys" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetVirtualKeyOwnerRefs(ctx)
+}
+
 // GetTeams fails when failing names teams.
 func (s *failingGovernanceReadStore) GetTeams(ctx context.Context, customerID string) ([]configstoreTables.TableTeam, error) {
 	if s.failing == "teams" {

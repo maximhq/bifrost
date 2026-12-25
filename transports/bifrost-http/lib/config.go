@@ -1452,6 +1452,11 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := initStores(ctx, config, &configData, configDBPath, logsDBPath); err != nil {
 		return nil, err
 	}
+	// 2a. Refuse a config.json with an ambiguous id-less virtual key before any
+	// step below writes to the store, so a failed load leaves it unchanged.
+	if err := checkConfigVirtualKeysResolvable(ctx, config, &configData); err != nil {
+		return nil, err
+	}
 	// 4. Client config (store → file → defaults)
 	if err := loadClientConfig(ctx, config, &configData); err != nil {
 		return nil, err
@@ -1497,7 +1502,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	// 7a. Relays (before governance, whose virtual keys may grant them)
 	loadRelaysConfig(ctx, config, &configData)
 	// 8. Governance config
-	loadGovernanceConfig(ctx, config, &configData)
+	if err := loadGovernanceConfig(ctx, config, &configData); err != nil {
+		return nil, err
+	}
 	// 8a. Model routers
 	syncModelRoutersFromFile(ctx, config, &configData)
 	// 8b. Agent Gateway registrations (after governance so file-declared virtual
@@ -4600,7 +4607,7 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 }
 
 // loadGovernanceConfig loads and merges governance config from file
-func loadGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData) {
+func loadGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData) error {
 	if configData.Governance != nil {
 		if err := resolveGovernanceKeyReferences(ctx, config, configData.Governance); err != nil {
 			logger.Fatal("failed to resolve governance key references: %v", err)
@@ -4637,8 +4644,9 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	}
 
 	if governanceConfig != nil && configData.Governance != nil {
-		mergeGovernanceConfig(ctx, config, configData, governanceConfig)
+		return mergeGovernanceConfig(ctx, config, configData, governanceConfig)
 	}
+	return nil
 }
 
 func resolveGovernanceKeyReferences(ctx context.Context, config *Config, governanceConfig *configstore.GovernanceConfig) error {
@@ -4717,6 +4725,154 @@ func entityIDSet[T any](existing []T, id func(T) string, toAdd []T) map[string]b
 		set[id(e)] = true
 	}
 	return set
+}
+
+// virtualKeyMatches is the result of matchConfigVirtualKeys. idx[i] is the index in stored of the
+// row config.json entry i refers to, or -1 when it refers to none. ambiguous[i] reports that entry i
+// has no id and several stored keys could be the one it means; mergeGovernanceConfig refuses to sync
+// such a file (see ambiguousConfigVirtualKeysError).
+type virtualKeyMatches struct {
+	idx       []int
+	ambiguous []bool
+}
+
+// matchConfigVirtualKeys pairs config.json virtual key entries with stored rows.
+//
+// An entry with an id matches by id only, and those matches claim their rows first. An entry
+// without an id then falls back to its name: names are unique per owner (team, customer, business
+// unit, or none), so the unclaimed stored key with the same name and owner is the match, and it
+// claims that row. A row already claimed by an id match (for example a key renamed by id) is never
+// taken by an id-less entry still using its old name; that entry is a new key.
+//
+// An entry still unmatched after that may take the one remaining unclaimed key with its name, as it
+// would have when names were globally unique (e.g. the key's owner was changed in the UI), but only
+// when it is the only unmatched entry with that name: another owner's entry for the same name never
+// lands on a key that is already spoken for. The entry is ambiguous, and must set its id, when
+// several unclaimed keys have its name, or when several unmatched entries want the one that does.
+func matchConfigVirtualKeys(stored, entries []configstoreTables.TableVirtualKey) virtualKeyMatches {
+	m := virtualKeyMatches{
+		idx:       make([]int, len(entries)),
+		ambiguous: make([]bool, len(entries)),
+	}
+	// Index the stored rows once so each lookup below is O(1): by id, and by name then owner.
+	// Each list is in stored order, so "the first unclaimed row" is the first list entry not yet claimed.
+	byID := make(map[string]int, len(stored))
+	byName := make(map[string][]int)
+	for j := range stored {
+		if _, dup := byID[stored[j].ID]; !dup {
+			byID[stored[j].ID] = j
+		}
+		byName[stored[j].Name] = append(byName[stored[j].Name], j)
+	}
+	claimed := make(map[int]bool, len(entries))
+	// Id matches claim their rows first, so a row renamed by id can't also be taken by an id-less
+	// entry that still uses its old name.
+	for i, entry := range entries {
+		m.idx[i] = -1
+		if entry.ID == "" {
+			continue
+		}
+		if j, ok := byID[entry.ID]; ok {
+			m.idx[i] = j
+			claimed[j] = true
+		}
+	}
+	// Then id-less entries take the unclaimed row with their name and owner.
+	for i, entry := range entries {
+		if entry.ID != "" {
+			continue
+		}
+		for _, j := range byName[entry.Name] {
+			if !claimed[j] && sameVirtualKeyOwner(stored[j], entry) {
+				m.idx[i] = j
+				claimed[j] = true
+				break
+			}
+		}
+	}
+	unmatched := make(map[string][]int)
+	for i, entry := range entries {
+		if entry.ID == "" && m.idx[i] < 0 {
+			unmatched[entry.Name] = append(unmatched[entry.Name], i)
+		}
+	}
+	for name, entryIdxs := range unmatched {
+		candidates := make([]int, 0, 1)
+		for _, j := range byName[name] {
+			if !claimed[j] {
+				candidates = append(candidates, j)
+			}
+		}
+		switch {
+		case len(candidates) == 0:
+			// A new key.
+		case len(candidates) == 1 && len(entryIdxs) == 1:
+			m.idx[entryIdxs[0]] = candidates[0]
+		default:
+			for _, i := range entryIdxs {
+				m.ambiguous[i] = true
+			}
+		}
+	}
+	return m
+}
+
+// ambiguousConfigVirtualKeysError returns an error naming every ambiguous id-less config.json
+// virtual key (see matchConfigVirtualKeys: its name matches several unclaimed keys of other owners,
+// or several id-less entries want the one such key), or nil when there is none. Bifrost cannot tell
+// which stored key such an entry means: updating one would take over another owner's key, and
+// keeping or skipping them would leave keys live that the file no longer declares. So the sync
+// stops until the operator sets the entry's id.
+func ambiguousConfigVirtualKeysError(entries []configstoreTables.TableVirtualKey, m virtualKeyMatches) error {
+	var names []string
+	for i, entry := range entries {
+		if m.ambiguous[i] {
+			names = append(names, fmt.Sprintf("%q (%s)", entry.Name, describeVirtualKeyOwner(entry)))
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return fmt.Errorf("config.json virtual key %s has no id, and its name matches existing virtual keys of other owners that more than one key or entry could claim, so Bifrost cannot tell which key it refers to; set the entry's id to the key it should update (or to a new id to create one)", strings.Join(names, ", "))
+}
+
+// checkConfigVirtualKeysResolvable fails the load when an id-less config.json virtual key is
+// ambiguous against the stored keys (see ambiguousConfigVirtualKeysError). LoadConfig runs it before
+// the client, provider and webhook steps write anything, since governance is only merged after them.
+func checkConfigVirtualKeysResolvable(ctx context.Context, config *Config, configData *ConfigData) error {
+	if config.ConfigStore == nil || configData.Governance == nil || len(configData.Governance.VirtualKeys) == 0 {
+		return nil
+	}
+	stored, err := config.ConfigStore.GetVirtualKeyOwnerRefs(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to read stored virtual keys: %w", err)
+	}
+	return ambiguousConfigVirtualKeysError(configData.Governance.VirtualKeys,
+		matchConfigVirtualKeys(stored, configData.Governance.VirtualKeys))
+}
+
+// describeVirtualKeyOwner names a virtual key's owner for error messages.
+func describeVirtualKeyOwner(vk configstoreTables.TableVirtualKey) string {
+	switch {
+	case configstoreTables.NormalizeVirtualKeyOwnerID(vk.TeamID) != nil:
+		return "team " + *vk.TeamID
+	case configstoreTables.NormalizeVirtualKeyOwnerID(vk.CustomerID) != nil:
+		return "customer " + *vk.CustomerID
+	case configstoreTables.NormalizeVirtualKeyOwnerID(vk.BusinessUnitID) != nil:
+		return "business unit " + *vk.BusinessUnitID
+	default:
+		return "no owner"
+	}
+}
+
+// sameVirtualKeyOwner reports whether a and b have the same owner: the same team, customer or
+// business unit, or none.
+func sameVirtualKeyOwner(a, b configstoreTables.TableVirtualKey) bool {
+	same := func(x, y *string) bool {
+		x, y = configstoreTables.NormalizeVirtualKeyOwnerID(x), configstoreTables.NormalizeVirtualKeyOwnerID(y)
+		return (x == nil && y == nil) || (x != nil && y != nil && *x == *y)
+	}
+	return same(a.TeamID, b.TeamID) && same(a.CustomerID, b.CustomerID) && same(a.BusinessUnitID, b.BusinessUnitID)
 }
 
 // reconcileFileResetEpochs keeps runtime reset evidence by limit ID. A limit
@@ -4813,7 +4969,13 @@ func reconcileFileResetEpochs(file, stored *configstore.GovernanceConfig) {
 }
 
 // mergeGovernanceConfig merges governance config from file with store
-func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) {
+func mergeGovernanceConfig(ctx context.Context, config *Config, configData *ConfigData, governanceConfig *configstore.GovernanceConfig) error {
+	// Refuse an ambiguous file before anything is written, so a failed sync changes nothing.
+	// The match is computed once and reused by the virtual key merge below.
+	vkMatches := matchConfigVirtualKeys(governanceConfig.VirtualKeys, configData.Governance.VirtualKeys)
+	if err := ambiguousConfigVirtualKeysError(configData.Governance.VirtualKeys, vkMatches); err != nil {
+		return err
+	}
 	logger.Debug("merging governance config from config file with store")
 	reconcileFileResetEpochs(configData.Governance, governanceConfig)
 	// When config.json is the source of truth, file-present entities must be
@@ -4998,93 +5160,91 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		// Hashed as written; from here on the key's relay access is one list.
 		configData.Governance.VirtualKeys[i].PromoteDeprecatedRelayGrants()
 		// Preparing hash
+		matchIdx := vkMatches.idx[i]
 		found := false
-		for j, existingVirtualKey := range governanceConfig.VirtualKeys {
-			idMatch := existingVirtualKey.ID == newVirtualKey.ID
-			nameMatch := newVirtualKey.ID == "" && existingVirtualKey.Name == newVirtualKey.Name
-			if idMatch || nameMatch {
-				if nameMatch {
-					// Config file has no ID; adopt the DB record's ID so updates use the right primary key.
-					configData.Governance.VirtualKeys[i].ID = existingVirtualKey.ID
+		if matchIdx >= 0 {
+			j := matchIdx
+			existingVirtualKey := governanceConfig.VirtualKeys[j]
+			if newVirtualKey.ID == "" {
+				// Config file has no ID; adopt the DB record's ID so updates use the right primary key.
+				configData.Governance.VirtualKeys[i].ID = existingVirtualKey.ID
+			}
+			found = true
+			if forceFileSync || existingVirtualKey.ConfigHash != fileVKHash {
+				logger.Debug("config hash mismatch for virtual key %s, syncing from config file", existingVirtualKey.ID)
+				configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
+				// Preserve stored value when config doesn't supply one
+				if configData.Governance.VirtualKeys[i].Value.ShouldPreserveStored() && existingVirtualKey.Value.IsSet() {
+					configData.Governance.VirtualKeys[i].Value = existingVirtualKey.Value
 				}
-				found = true
-				if forceFileSync || existingVirtualKey.ConfigHash != fileVKHash {
-					logger.Debug("config hash mismatch for virtual key %s, syncing from config file", existingVirtualKey.ID)
-					configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
-					// Preserve stored value when config doesn't supply one
-					if configData.Governance.VirtualKeys[i].Value.ShouldPreserveStored() && existingVirtualKey.Value.IsSet() {
-						configData.Governance.VirtualKeys[i].Value = existingVirtualKey.Value
-					}
-					resolvedVal := configData.Governance.VirtualKeys[i].Value.GetValue()
-					if resolvedVal == "" && configData.Governance.VirtualKeys[i].Value.IsFromSecret() {
-						logger.Warn("virtual key %s: env/vault ref %q could not be resolved, skipping update", newVirtualKey.ID, configData.Governance.VirtualKeys[i].Value.GetRawRef())
-						break
-					}
-					if !strings.HasPrefix(resolvedVal, governance.VirtualKeyPrefix) {
-						logger.Warn("virtual key %s has a value in the config file that does not have %s prefix. We are generating a new one for you.", newVirtualKey.ID, governance.VirtualKeyPrefix)
-						configData.Governance.VirtualKeys[i].Value = *schemas.NewSecretVar(governance.GenerateVirtualKey())
-					}
-					// Reconcile the file value against the stored rotation state.
-					// ConfigHash stays fileVKHash (set above, derived from the raw
-					// file struct) in every branch, so the next boot recomputes the
-					// same hash and no-ops - even when the stored Value is kept in
-					// place of the file's.
-					finalVal := configData.Governance.VirtualKeys[i].Value.GetValue()
-					currentVal := existingVirtualKey.Value.GetValue()
-					// Carries the stored grace state onto the update struct so the
-					// merged in-memory config (which seeds the governance store at
-					// boot) keeps an in-flight grace window; the rotation branch
-					// below overwrites it.
-					carryRotationState := func() {
-						configData.Governance.VirtualKeys[i].PreviousValue = existingVirtualKey.PreviousValue
-						configData.Governance.VirtualKeys[i].PreviousValueHash = existingVirtualKey.PreviousValueHash
-						configData.Governance.VirtualKeys[i].PreviousValueExpiresAt = existingVirtualKey.PreviousValueExpiresAt
-						configData.Governance.VirtualKeys[i].RotatedAt = existingVirtualKey.RotatedAt
-					}
-					switch {
-					case finalVal == currentVal:
-						// Value unchanged; only other fields differ.
-						carryRotationState()
-					case existingVirtualKey.PreviousValueHash != "" && encrypt.HashSHA256(finalVal) == existingVirtualKey.PreviousValueHash:
-						// The file still holds the pre-rotation value (rotated via
-						// API/UI after the file was written): keep the active value,
-						// no rotation.
-						logger.Info("virtual key %s (%s): config.json value matches the previously rotated-out value; keeping the active value", existingVirtualKey.ID, existingVirtualKey.Name)
-						configData.Governance.VirtualKeys[i].Value = existingVirtualKey.Value
-						carryRotationState()
-					default:
-						// The file supplies a value that matches neither the active
-						// nor the previous value: treat it as an explicit rotation.
-						cooldown := config.ClientSettings().VKRotationCooldown.D()
-						logger.Warn("virtual key %s (%s): value in config.json differs from the active value; rotating - active value moves to previous (grace %s), config.json value is now active", existingVirtualKey.ID, existingVirtualKey.Name, cooldown)
-						now := time.Now().UTC()
-						configData.Governance.VirtualKeys[i].RotatedAt = &now
-						if cooldown > 0 {
-							configData.Governance.VirtualKeys[i].PreviousValue = existingVirtualKey.Value
-							expiresAt := now.Add(cooldown)
-							configData.Governance.VirtualKeys[i].PreviousValueExpiresAt = &expiresAt
-						}
-					}
-					// Resolve MCP client names to IDs for config file mcp_configs
-					configData.Governance.VirtualKeys[i].MCPConfigs = resolveMCPConfigClientIDs(
-						ctx, config.ConfigStore, configData.Governance.VirtualKeys[i].MCPConfigs, newVirtualKey.ID)
-					// An entry without a metadata field keeps the metadata already stored (set
-					// through the API); only an explicit {} clears it. The store's UpdateVirtualKey
-					// keeps it too, and carrying it here keeps the in-memory copy in step.
-					if configData.Governance.VirtualKeys[i].Metadata == nil {
-						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
-					}
-					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
-					// The queued write resolves an omitted state under the row lock.
-					// Use the current snapshot for the in-memory config.
-					if newVirtualKey.IsActive == nil {
-						configData.Governance.VirtualKeys[i].IsActive = schemas.Ptr(existingVirtualKey.IsActiveValue())
-					}
-					governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
-				} else {
-					logger.Debug("config hash matches for virtual key %s, keeping DB config", newVirtualKey.ID)
+				resolvedVal := configData.Governance.VirtualKeys[i].Value.GetValue()
+				if resolvedVal == "" && configData.Governance.VirtualKeys[i].Value.IsFromSecret() {
+					logger.Warn("virtual key %s: env/vault ref %q could not be resolved, skipping update", newVirtualKey.ID, configData.Governance.VirtualKeys[i].Value.GetRawRef())
+					continue
 				}
-				break
+				if !strings.HasPrefix(resolvedVal, governance.VirtualKeyPrefix) {
+					logger.Warn("virtual key %s has a value in the config file that does not have %s prefix. We are generating a new one for you.", newVirtualKey.ID, governance.VirtualKeyPrefix)
+					configData.Governance.VirtualKeys[i].Value = *schemas.NewSecretVar(governance.GenerateVirtualKey())
+				}
+				// Reconcile the file value against the stored rotation state.
+				// ConfigHash stays fileVKHash (set above, derived from the raw
+				// file struct) in every branch, so the next boot recomputes the
+				// same hash and no-ops - even when the stored Value is kept in
+				// place of the file's.
+				finalVal := configData.Governance.VirtualKeys[i].Value.GetValue()
+				currentVal := existingVirtualKey.Value.GetValue()
+				// Carries the stored grace state onto the update struct so the
+				// merged in-memory config (which seeds the governance store at
+				// boot) keeps an in-flight grace window; the rotation branch
+				// below overwrites it.
+				carryRotationState := func() {
+					configData.Governance.VirtualKeys[i].PreviousValue = existingVirtualKey.PreviousValue
+					configData.Governance.VirtualKeys[i].PreviousValueHash = existingVirtualKey.PreviousValueHash
+					configData.Governance.VirtualKeys[i].PreviousValueExpiresAt = existingVirtualKey.PreviousValueExpiresAt
+					configData.Governance.VirtualKeys[i].RotatedAt = existingVirtualKey.RotatedAt
+				}
+				switch {
+				case finalVal == currentVal:
+					// Value unchanged; only other fields differ.
+					carryRotationState()
+				case existingVirtualKey.PreviousValueHash != "" && encrypt.HashSHA256(finalVal) == existingVirtualKey.PreviousValueHash:
+					// The file still holds the pre-rotation value (rotated via
+					// API/UI after the file was written): keep the active value,
+					// no rotation.
+					logger.Info("virtual key %s (%s): config.json value matches the previously rotated-out value; keeping the active value", existingVirtualKey.ID, existingVirtualKey.Name)
+					configData.Governance.VirtualKeys[i].Value = existingVirtualKey.Value
+					carryRotationState()
+				default:
+					// The file supplies a value that matches neither the active
+					// nor the previous value: treat it as an explicit rotation.
+					cooldown := config.ClientSettings().VKRotationCooldown.D()
+					logger.Warn("virtual key %s (%s): value in config.json differs from the active value; rotating - active value moves to previous (grace %s), config.json value is now active", existingVirtualKey.ID, existingVirtualKey.Name, cooldown)
+					now := time.Now().UTC()
+					configData.Governance.VirtualKeys[i].RotatedAt = &now
+					if cooldown > 0 {
+						configData.Governance.VirtualKeys[i].PreviousValue = existingVirtualKey.Value
+						expiresAt := now.Add(cooldown)
+						configData.Governance.VirtualKeys[i].PreviousValueExpiresAt = &expiresAt
+					}
+				}
+				// Resolve MCP client names to IDs for config file mcp_configs
+				configData.Governance.VirtualKeys[i].MCPConfigs = resolveMCPConfigClientIDs(
+					ctx, config.ConfigStore, configData.Governance.VirtualKeys[i].MCPConfigs, newVirtualKey.ID)
+				// An entry without a metadata field keeps the metadata already stored (set
+				// through the API); only an explicit {} clears it. The store's UpdateVirtualKey
+				// keeps it too, and carrying it here keeps the in-memory copy in step.
+				if configData.Governance.VirtualKeys[i].Metadata == nil {
+					configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
+				}
+				virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
+				// The queued write resolves an omitted state under the row lock.
+				// Use the current snapshot for the in-memory config.
+				if newVirtualKey.IsActive == nil {
+					configData.Governance.VirtualKeys[i].IsActive = schemas.Ptr(existingVirtualKey.IsActiveValue())
+				}
+				governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
+			} else {
+				logger.Debug("config hash matches for virtual key %s, keeping DB config", newVirtualKey.ID)
 			}
 		}
 		if !found {
@@ -5271,6 +5431,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	if configData.isConfigJSONSourceOfTruth() {
 		pruneGovernanceConfigToFile(ctx, config, configData)
 	}
+	return nil
 }
 
 // VirtualKeyPruneGuard reports which of the candidate virtual keys must survive
@@ -5687,6 +5848,7 @@ func markInlineGovernanceLimits(governance *configstore.GovernanceConfig, budget
 	}
 }
 
+// pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections.
 // pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections.
 func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) {
 	if config.ConfigStore == nil || config.boot.governance == nil || configData.Governance == nil {
@@ -6208,6 +6370,44 @@ func updateGovernanceConfigInStore(
 			return storedRelayNames, nil
 		}
 
+		// Update virtual keys (config.json changed) before creating new ones: a key renamed by id
+		// frees its old name, which a new key in the same file may reuse under the per-owner index.
+		for _, virtualKey := range virtualKeysToUpdate {
+			if governed.skipKeyUpdate(virtualKey.ID) {
+				continue
+			}
+			if governed.skipKeyLimits(virtualKey.ID) {
+				// The associations are left as they stand - the profile's adopt has already cleared them,
+				// or will - and the save keeps the links the row has, like a governed team's.
+				virtualKey.RateLimitID = governed.rateLimitOfKey[virtualKey.ID]
+				virtualKey.AllowAllProviders = false
+			} else if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, virtualKey.ID, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.CalendarAligned, func(pending virtualKeyTierState) error {
+				pendingVKLimits = append(pendingVKLimits, pending)
+				return nil
+			}, fileModelConfigIDs, fileTiers, fileRateLimitIDs, isConfigJSONSourceOfTruth, virtualKey.ProviderConfigs, virtualKey.MCPConfigs, budgetIDsInConfigJSON); err != nil {
+				return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", virtualKey.ID, err)
+			}
+			if err := config.ConfigStore.UpdateVirtualKey(ctx, &virtualKey, tx); err != nil {
+				return fmt.Errorf("failed to update virtual key %s: %w", virtualKey.ID, err)
+			}
+			// UpdateVirtualKey writes scalar columns only. A key synced from the file takes the file's
+			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
+			// stored ones, and a key that lists none is left with none.
+			if !governed.skipKeyLimits(virtualKey.ID) {
+				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
+				if len(virtualKey.RelayConfigs) > 0 {
+					stored, err := relayNamesForGrants()
+					if err != nil {
+						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
+					}
+					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
+				}
+				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
+					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
+				}
+			}
+		}
+
 		// Create virtual keys with explicit association handling
 		for i := range virtualKeysToAdd {
 			virtualKey := &virtualKeysToAdd[i]
@@ -6301,43 +6501,6 @@ func updateGovernanceConfigInStore(
 
 			virtualKey.ProviderConfigs = providerConfigs
 			virtualKey.MCPConfigs = mcpConfigs
-		}
-
-		// Update virtual keys (config.json changed)
-		for _, virtualKey := range virtualKeysToUpdate {
-			if governed.skipKeyUpdate(virtualKey.ID) {
-				continue
-			}
-			if governed.skipKeyLimits(virtualKey.ID) {
-				// The associations are left as they stand - the profile's adopt has already cleared them,
-				// or will - and the save keeps the links the row has, like a governed team's.
-				virtualKey.RateLimitID = governed.rateLimitOfKey[virtualKey.ID]
-				virtualKey.AllowAllProviders = false
-			} else if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, virtualKey.ID, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.CalendarAligned, func(pending virtualKeyTierState) error {
-				pendingVKLimits = append(pendingVKLimits, pending)
-				return nil
-			}, fileModelConfigIDs, fileTiers, fileRateLimitIDs, isConfigJSONSourceOfTruth, virtualKey.ProviderConfigs, virtualKey.MCPConfigs, budgetIDsInConfigJSON); err != nil {
-				return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", virtualKey.ID, err)
-			}
-			if err := config.ConfigStore.UpdateVirtualKey(ctx, &virtualKey, tx); err != nil {
-				return fmt.Errorf("failed to update virtual key %s: %w", virtualKey.ID, err)
-			}
-			// UpdateVirtualKey writes scalar columns only. A key synced from the file takes the file's
-			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
-			// stored ones, and a key that lists none is left with none.
-			if !governed.skipKeyLimits(virtualKey.ID) {
-				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
-				if len(virtualKey.RelayConfigs) > 0 {
-					stored, err := relayNamesForGrants()
-					if err != nil {
-						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
-					}
-					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
-				}
-				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
-					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
-				}
-			}
 		}
 
 		// virtual_key_id names the key a budget funds; the key's tier owns the row.

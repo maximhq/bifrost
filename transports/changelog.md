@@ -26,6 +26,7 @@
 
 ## ✨ Features
 
+- **Virtual Key Names Scoped to Owner** - Virtual key names only need to be unique within their team, customer or business unit (keys with no owner stay globally unique), so several teams can each have a `prod` key. The 409 now reads "A virtual key with this name already exists for this owner", and a config.json entry without an `id` matches the key of that name with the same owner (an id-less entry that could match several keys fails the config load until it sets its `id`) [@jimseiwert](https://github.com/jimseiwert)
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
@@ -159,6 +160,7 @@
 
 ## 🗄️ Database Migrations
 
+- `scope_virtual_key_name_uniqueness` - Replaces the global unique index on `governance_virtual_keys.name` with unique indexes per team, customer and business unit (plus one for keys with no owner). The new indexes are built before the old one is dropped, concurrently on PostgreSQL, and existing rows need no cleanup. Non-rollbackable: once two owners share a key name, the global index cannot be rebuilt.
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.

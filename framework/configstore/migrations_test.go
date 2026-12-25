@@ -7239,11 +7239,13 @@ func TestRoutingRulesMigrationMergesTargetsHeaviestFirst(t *testing.T) {
 
 // TestRoutingRulesBecomeModelRoutersAtStartUp pins the upgrade itself: a database that holds
 // routing rules and has not run the migration yet gets its routers from the ordinary migration
-// run at start-up, the migration being the last step of the list.
+// run at start-up, the migration being the last step of the list that runs before the virtual key
+// name uniqueness step, which is kept at the very end.
 func TestRoutingRulesBecomeModelRoutersAtStartUp(t *testing.T) {
 	ctx := context.Background()
 	const step = "routing_rules_to_model_routers"
-	assert.Equal(t, []string{step}, configstoreMigrationSteps[len(configstoreMigrationSteps)-1].IDs)
+	assert.Equal(t, []string{"scope_virtual_key_name_uniqueness"}, configstoreMigrationSteps[len(configstoreMigrationSteps)-1].IDs)
+	assert.Equal(t, []string{step}, configstoreMigrationSteps[len(configstoreMigrationSteps)-2].IDs)
 
 	store, db := setupFullMigrationDB(t)
 	// The state of a gateway on the release before: rules stored, the step not applied.
