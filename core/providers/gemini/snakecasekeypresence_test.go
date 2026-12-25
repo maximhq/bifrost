@@ -218,6 +218,23 @@ func TestFunctionDeclaration_JSONSchemaKeySpellings(t *testing.T) {
 		assert.Nil(t, fd.ParametersJSONSchema)
 	})
 
+	t.Run("unicode-escaped snake_case keys bind", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t, `{"functionDeclarations":[{"name":"get_weather",
+			"parameters\u005fjson_schema":`+weatherSchema+`,
+			"response\u005fjson_schema":{"type":"string"}}]}`)
+		assert.NotNil(t, fd.ParametersJSONSchema)
+		assert.NotNil(t, fd.ResponseJSONSchema)
+	})
+
+	t.Run("unicode-escaped camelCase key wins over a snake_case value", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t, `{"functionDeclarations":[{"name":"get_weather",
+			"parameters\u004asonSchema":{"type":"object","marker":"camel"},
+			"parameters_json_schema":{"type":"object","marker":"snake"}}]}`)
+		schema, ok := fd.ParametersJSONSchema.(map[string]interface{})
+		require.True(t, ok, "expected a schema object, got %T", fd.ParametersJSONSchema)
+		assert.Equal(t, "camel", schema["marker"])
+	})
+
 	t.Run("plain parameters still binds", func(t *testing.T) {
 		fd := unmarshalSingleDeclTool(t, `{"function_declarations":[{"name":"get_weather",
 			"parameters":{"type":"OBJECT","properties":{"location":{"type":"STRING"}},"required":["location"]}}]}`)

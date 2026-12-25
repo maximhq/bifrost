@@ -477,19 +477,20 @@ func (fd *FunctionDeclaration) UnmarshalJSON(data []byte) error {
 		Alias: (*Alias)(fd),
 	}
 
+	reused := fd.ParametersJSONSchema != nil || fd.ResponseJSONSchema != nil
 	if err := sonic.Unmarshal(data, aux); err != nil {
 		return err
 	}
 
 	// Presence, not the decoded value, decides on both sides: a camelCase null must
 	// not be overridden by the snake_case sibling, and a snake_case null must clear
-	// a stale value on a reused declaration. The byte scan runs first because
-	// hasJSONKey copies the value it finds, which here is a whole schema.
-	if bytes.Contains(data, []byte(`"parameters_json_schema"`)) &&
+	// a stale value on a reused declaration. hasJSONKey copies the value it finds, here
+	// a whole schema, so it only runs when the snake_case key can change the result.
+	if (aux.ParametersJSONSchemaSnake != nil || reused) &&
 		!hasJSONKey(data, "parametersJsonSchema") && hasJSONKey(data, "parameters_json_schema") {
 		fd.ParametersJSONSchema = aux.ParametersJSONSchemaSnake
 	}
-	if bytes.Contains(data, []byte(`"response_json_schema"`)) &&
+	if (aux.ResponseJSONSchemaSnake != nil || reused) &&
 		!hasJSONKey(data, "responseJsonSchema") && hasJSONKey(data, "response_json_schema") {
 		fd.ResponseJSONSchema = aux.ResponseJSONSchemaSnake
 	}
