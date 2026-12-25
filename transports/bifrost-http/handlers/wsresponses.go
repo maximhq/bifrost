@@ -335,8 +335,11 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		upstreamEvent = message
 	}
 
-	// Try native WS upstream first
-	if h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
+	// A turn with MCP tools to inject takes the HTTP bridge: the native WS upstream
+	// forwards the client's event as written, so it never sees the tools core
+	// injects into an HTTP Responses request, and no agent loop auto-executes them.
+	// The bridge runs the same injection and loop as POST /v1/responses.
+	if !h.client.HasMCPToolsToInject(bifrostCtx) && h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
 		cancel()
 		return
 	}
@@ -1068,6 +1071,26 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 				if b, err := strconv.ParseBool(v); err == nil {
 					ctx.SetValue(schemas.BifrostContextKeyStoreRawRequestResponse, b)
 				}
+			case k == "x-bf-mcp-include-clients" || k == "x-bf-mcp-include-tools":
+				// The MCP include filters, parsed as ConvertToBifrostContext parses
+				// them on HTTP: comma-separated, trimmed, an empty value kept as one
+				// empty entry. Without them a session could not opt into injection
+				// when auto tool injection is disabled, nor scope it when it is not.
+				key := schemas.MCPContextKeyIncludeClients
+				if k == "x-bf-mcp-include-tools" {
+					key = schemas.MCPContextKeyIncludeTools
+				}
+				var parsed []string
+				if v != "" {
+					for _, part := range strings.Split(v, ",") {
+						if trimmed := strings.TrimSpace(part); trimmed != "" {
+							parsed = append(parsed, trimmed)
+						}
+					}
+				} else {
+					parsed = []string{""}
+				}
+				ctx.SetValue(key, parsed)
 			case strings.HasPrefix(k, "x-bf-eh-"):
 				addForwardedHeader(extraHeaders, matcher, strings.TrimPrefix(k, "x-bf-eh-"), v)
 			case matcher != nil && matcher.HasAllowlist() && matcher.MatchesAllow(k):

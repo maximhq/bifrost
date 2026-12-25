@@ -1,3 +1,4 @@
+[fix]: inject MCP tools on WebSocket Responses turns: a turn with MCP tools to inject now takes the HTTP bridge, where core injects them and auto-executes calls, instead of the native WebSocket upstream that forwards the client's event as written; the `x-bf-mcp-include-clients` and `x-bf-mcp-include-tools` setup headers are honoured as on HTTP [@ZYZ666-RGB](https://github.com/ZYZ666-RGB)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
 
@@ -27,6 +28,7 @@
 ## ✨ Features
 
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
+- **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>

@@ -243,6 +243,8 @@ func TestCreateBifrostContextFromHeaders_MatchesHTTPContext(t *testing.T) {
 		"x-bf-session-affinity":           "off",
 		"x-bf-dim-env":                    "prod",
 		"x-bf-dim-path":                   "ignored",
+		"x-bf-mcp-include-clients":        "calculator, weather",
+		"x-bf-mcp-include-tools":          "calculator-add",
 		"x-bf-maxim-trace-id":             "trace-1",
 		"x-bf-maxim-feature":              "voice",
 	} {
@@ -270,6 +272,8 @@ func TestCreateBifrostContextFromHeaders_MatchesHTTPContext(t *testing.T) {
 		schemas.BifrostContextKeySessionTTL,
 		schemas.BifrostContextKeySessionAffinity,
 		schemas.BifrostContextKeyDimensions,
+		schemas.MCPContextKeyIncludeClients,
+		schemas.MCPContextKeyIncludeTools,
 		schemas.BifrostContextKey(maxim.TraceIDKey),
 		schemas.BifrostContextKey(maxim.TagsKey),
 		schemas.BifrostContextKeyClientIP,
@@ -788,6 +792,11 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 // providers as the handler's provider configs, and opens a client session whose relayed messages
 // arrive on the returned channel.
 func newWSResponsesHarness(t *testing.T, account schemas.Account, plugins []schemas.LLMPlugin, providers map[schemas.ModelProvider]configstore.ProviderConfig) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+	return newWSResponsesHarnessWithMCP(t, account, plugins, providers, nil)
+}
+
+// newWSResponsesHarnessWithMCP is newWSResponsesHarness with an MCP configuration for the client.
+func newWSResponsesHarnessWithMCP(t *testing.T, account schemas.Account, plugins []schemas.LLMPlugin, providers map[schemas.ModelProvider]configstore.ProviderConfig, mcpConfig *schemas.MCPConfig) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
@@ -813,6 +822,7 @@ func newWSResponsesHarness(t *testing.T, account schemas.Account, plugins []sche
 		Account:    account,
 		LLMPlugins: plugins,
 		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+		MCPConfig:  mcpConfig,
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
@@ -1095,6 +1105,37 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 	openRouter.mu.Unlock()
 	assert.Zero(t, openAIHits.Load(), "A was routed away and must not be called")
 	assert.Zero(t, xAIHits.Load(), "a second pass of the rules would have moved the turn on to C")
+}
+
+// TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge pins MCP tool injection on a WebSocket
+// Responses turn. The native WS upstream forwards the client's event as written, so it never sees
+// the tools core injects into an HTTP Responses request, and the model cannot call them. A turn
+// with MCP tools to inject must take the HTTP bridge instead, where injection and the agent loop
+// run, even though the provider speaks native WebSocket.
+func TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	upstreamSrv := httptest.NewServer(fake)
+	t.Cleanup(upstreamSrv.Close)
+	h, session, relayed := newWSResponsesHarnessWithMCP(t,
+		wsTwoKeyAccount{baseURL: upstreamSrv.URL}, nil,
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}},
+		&schemas.MCPConfig{},
+	)
+	echo := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+		Name:       "echo",
+		Parameters: &schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMapFromPairs(schemas.KV("message", map[string]interface{}{"type": "string"}))},
+	}}
+	require.NoError(t, h.client.RegisterMCPTool("echo", "Echoes the message", func(args any) (string, error) { return "echoed", nil }, echo))
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"response.completed"`, "the turn should complete: %s", msg)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Empty(t, fake.wsEvents, "a turn with MCP tools to inject must not take the native WS path")
+	require.Len(t, fake.httpBodies, 1, "the turn should reach the provider through the HTTP bridge")
+	assert.Contains(t, fake.httpBodies[0], "bifrostInternal-echo", "the bridge request must carry the injected MCP tool")
 }
 
 // requestReplacingPlugin routes the way a hook may: it replaces the Responses request with an
