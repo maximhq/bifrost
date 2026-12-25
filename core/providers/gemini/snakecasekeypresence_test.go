@@ -218,6 +218,14 @@ func TestFunctionDeclaration_JSONSchemaKeySpellings(t *testing.T) {
 		assert.Nil(t, fd.ParametersJSONSchema)
 	})
 
+	t.Run("snake_case keys bind under the snake_case envelope", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t, `{"function_declarations":[{"name":"get_weather",
+			"parameters_json_schema":`+weatherSchema+`,
+			"response_json_schema":{"type":"string"}}]}`)
+		assert.NotNil(t, fd.ParametersJSONSchema)
+		assert.NotNil(t, fd.ResponseJSONSchema)
+	})
+
 	t.Run("unicode-escaped snake_case keys bind", func(t *testing.T) {
 		fd := unmarshalSingleDeclTool(t, `{"functionDeclarations":[{"name":"get_weather",
 			"parameters\u005fjson_schema":`+weatherSchema+`,
