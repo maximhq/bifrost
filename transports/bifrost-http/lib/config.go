@@ -5002,12 +5002,20 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	// hash is not updated on UI/API edits, so a hash match cannot prove the DB row
 	// is unchanged; forcing the sync reverts UI drift back to the file values.
 	forceFileSync := configData.isConfigJSONSourceOfTruth()
+	// The limits of the global scope have windows and are saved by globalLimits; nil without a store, whose boot copy
+	// keeps the file's entries for the live store to read.
+	var globalLimits *globalLimitSync
+	if tx != nil {
+		var err error
+		if globalLimits, err = newGlobalLimitSync(ctx, tx, governanceConfig); err != nil {
+			return nil, err
+		}
+	}
+	changes := &governanceChanges{}
 	// before keeps each changed owner's stored row, taken before the diff overwrites its snapshot entry:
 	// the limits it held are among those the sync may relink or delete.
 	before := &configstore.GovernanceConfig{}
 	// Merge Budgets by ID with hash comparison
-	budgetsToAdd := make([]configstoreTables.TableBudget, 0)
-	budgetsToUpdate := make([]configstoreTables.TableBudget, 0)
 	for i, newBudget := range configData.Governance.Budgets {
 		fileBudgetHash, err := configstore.GenerateBudgetHash(newBudget)
 		if err != nil {
@@ -5031,7 +5039,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 					// to UpdateBudget and the merged snapshot below.
 					configData.Governance.Budgets[i].CurrentUsage = existingBudget.CurrentUsage
 					configData.Governance.Budgets[i].LastReset = existingBudget.LastReset
-					budgetsToUpdate = append(budgetsToUpdate, configData.Governance.Budgets[i])
+					changes.budgetsToUpdate = append(changes.budgetsToUpdate, configData.Governance.Budgets[i])
 					governanceConfig.Budgets[j] = configData.Governance.Budgets[i]
 				} else {
 					logger.Debug("config hash matches for budget %s, keeping DB config", newBudget.ID)
@@ -5041,12 +5049,10 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		}
 		if !found {
 			configData.Governance.Budgets[i].ConfigHash = fileBudgetHash
-			budgetsToAdd = append(budgetsToAdd, configData.Governance.Budgets[i])
+			changes.budgetsToAdd = append(changes.budgetsToAdd, configData.Governance.Budgets[i])
 		}
 	}
 	// Merge RateLimits by ID with hash comparison
-	rateLimitsToAdd := make([]configstoreTables.TableRateLimit, 0)
-	rateLimitsToUpdate := make([]configstoreTables.TableRateLimit, 0)
 	for i, newRateLimit := range configData.Governance.RateLimits {
 		fileRLHash, err := configstore.GenerateRateLimitHash(newRateLimit)
 		if err != nil {
@@ -5067,7 +5073,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 					configData.Governance.RateLimits[i].TokenLastReset = existingRateLimit.TokenLastReset
 					configData.Governance.RateLimits[i].RequestCurrentUsage = existingRateLimit.RequestCurrentUsage
 					configData.Governance.RateLimits[i].RequestLastReset = existingRateLimit.RequestLastReset
-					rateLimitsToUpdate = append(rateLimitsToUpdate, configData.Governance.RateLimits[i])
+					changes.rateLimitsToUpdate = append(changes.rateLimitsToUpdate, configData.Governance.RateLimits[i])
 					governanceConfig.RateLimits[j] = configData.Governance.RateLimits[i]
 				} else {
 					logger.Debug("config hash matches for rate limit %s, keeping DB config", newRateLimit.ID)
@@ -5077,12 +5083,10 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		}
 		if !found {
 			configData.Governance.RateLimits[i].ConfigHash = fileRLHash
-			rateLimitsToAdd = append(rateLimitsToAdd, configData.Governance.RateLimits[i])
+			changes.rateLimitsToAdd = append(changes.rateLimitsToAdd, configData.Governance.RateLimits[i])
 		}
 	}
 	// Merge Customers by ID with hash comparison
-	customersToAdd := make([]configstoreTables.TableCustomer, 0)
-	customersToUpdate := make([]configstoreTables.TableCustomer, 0)
 	for i, newCustomer := range configData.Governance.Customers {
 		fileCustomerHash, err := configstore.GenerateCustomerHash(newCustomer)
 		if err != nil {
@@ -5104,7 +5108,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				if forceFileSync || existingCustomer.ConfigHash != fileCustomerHash {
 					logger.Debug("config hash mismatch for customer %s, syncing from config file", newCustomer.ID)
 					configData.Governance.Customers[i].ConfigHash = fileCustomerHash
-					customersToUpdate = append(customersToUpdate, configData.Governance.Customers[i])
+					changes.customersToUpdate = append(changes.customersToUpdate, configData.Governance.Customers[i])
 					before.Customers = append(before.Customers, existingCustomer)
 					governanceConfig.Customers[j] = configData.Governance.Customers[i]
 				} else {
@@ -5118,12 +5122,10 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			if configData.Governance.Customers[i].ID == "" {
 				configData.Governance.Customers[i].ID = uuid.NewString()
 			}
-			customersToAdd = append(customersToAdd, configData.Governance.Customers[i])
+			changes.customersToAdd = append(changes.customersToAdd, configData.Governance.Customers[i])
 		}
 	}
 	// Merge Teams by ID with hash comparison
-	teamsToAdd := make([]configstoreTables.TableTeam, 0)
-	teamsToUpdate := make([]configstoreTables.TableTeam, 0)
 	for i, newTeam := range configData.Governance.Teams {
 		fileTeamHash, err := configstore.GenerateTeamHash(newTeam)
 		if err != nil {
@@ -5145,7 +5147,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				if forceFileSync || existingTeam.ConfigHash != fileTeamHash {
 					logger.Debug("config hash mismatch for team %s, syncing from config file", newTeam.ID)
 					configData.Governance.Teams[i].ConfigHash = fileTeamHash
-					teamsToUpdate = append(teamsToUpdate, configData.Governance.Teams[i])
+					changes.teamsToUpdate = append(changes.teamsToUpdate, configData.Governance.Teams[i])
 					before.Teams = append(before.Teams, existingTeam)
 					governanceConfig.Teams[j] = configData.Governance.Teams[i]
 				} else {
@@ -5159,15 +5161,13 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			if configData.Governance.Teams[i].ID == "" {
 				configData.Governance.Teams[i].ID = uuid.NewString()
 			}
-			teamsToAdd = append(teamsToAdd, configData.Governance.Teams[i])
+			changes.teamsToAdd = append(changes.teamsToAdd, configData.Governance.Teams[i])
 		}
 	}
 	// Merge VirtualKeys by ID with hash comparison
-	virtualKeysToAdd := make([]configstoreTables.TableVirtualKey, 0)
-	virtualKeysToUpdate := make([]configstoreTables.TableVirtualKey, 0)
 	// skippedNewVirtualKeyIDs tracks brand-new VKs whose secret-backed Value failed
 	// to resolve: an ID is assigned before that check runs, but the entry is never
-	// added to virtualKeysToAdd, so it never gets a DB row. Existing VKs whose
+	// added to changes.virtualKeysToAdd, so it never gets a DB row. Existing VKs whose
 	// update was skipped for the same reason aren't tracked here — their prior DB
 	// row is untouched and still valid, so their ID stays a legitimate reference.
 	skippedNewVirtualKeyIDs := make(map[string]bool)
@@ -5257,7 +5257,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 					if configData.Governance.VirtualKeys[i].Metadata == nil {
 						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
 					}
-					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
+					changes.virtualKeysToUpdate = append(changes.virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
 					// The queued write resolves an omitted state under the row lock.
 					// Use the current snapshot for the in-memory config.
 					if newVirtualKey.IsActive == nil {
@@ -5292,7 +5292,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			// Resolve MCP client names to IDs for config file mcp_configs
 			configData.Governance.VirtualKeys[i].MCPConfigs = resolveMCPConfigClientIDs(
 				ctx, config.ConfigStore, configData.Governance.VirtualKeys[i].MCPConfigs, newVirtualKey.ID)
-			virtualKeysToAdd = append(virtualKeysToAdd, configData.Governance.VirtualKeys[i])
+			changes.virtualKeysToAdd = append(changes.virtualKeysToAdd, configData.Governance.VirtualKeys[i])
 		}
 	}
 	// Merge PricingOverrides by ID with hash comparison
@@ -5335,8 +5335,6 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		}
 	}
 	// Merge ModelConfigs by ID (governance model-level budget/rate-limit bindings)
-	modelConfigsToAdd := make([]configstoreTables.TableModelConfig, 0)
-	modelConfigsToUpdate := make([]configstoreTables.TableModelConfig, 0)
 	for i, newModelConfig := range configData.Governance.ModelConfigs {
 		fileModelConfigHash, err := configstore.GenerateModelConfigHash(newModelConfig)
 		if err != nil {
@@ -5351,7 +5349,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				found = true
 				if forceFileSync || existingModelConfig.ConfigHash != fileModelConfigHash {
 					logger.Debug("config hash mismatch for model config %s, syncing from config file", newModelConfig.ID)
-					modelConfigsToUpdate = append(modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
+					changes.modelConfigsToUpdate = append(changes.modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
 					before.ModelConfigs = append(before.ModelConfigs, existingModelConfig)
 					governanceConfig.ModelConfigs[j] = configData.Governance.ModelConfigs[i]
 				} else {
@@ -5365,24 +5363,22 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			if j, adopted := virtualKeyTierIndex(governanceConfig.ModelConfigs, newModelConfig); adopted {
 				// The declared id is never written, so anything the file pointed at it must follow.
 				remapModelConfigBudgetRefs(newModelConfig.ID, governanceConfig.ModelConfigs[j].ID,
-					configData.Governance.Budgets, budgetsToAdd, budgetsToUpdate)
+					configData.Governance.Budgets, changes.budgetsToAdd, changes.budgetsToUpdate)
 				adoptedHash := governanceConfig.ModelConfigs[j].ConfigHash
 				configData.Governance.ModelConfigs[i].ID = governanceConfig.ModelConfigs[j].ID
 				// The id never matches, so without the hash check every boot would rewrite the row
 				// from the file and revert what the dashboard changed.
 				if forceFileSync || adoptedHash != fileModelConfigHash {
-					modelConfigsToUpdate = append(modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
+					changes.modelConfigsToUpdate = append(changes.modelConfigsToUpdate, configData.Governance.ModelConfigs[i])
 					before.ModelConfigs = append(before.ModelConfigs, governanceConfig.ModelConfigs[j])
 					governanceConfig.ModelConfigs[j] = configData.Governance.ModelConfigs[i]
 				}
 			} else {
-				modelConfigsToAdd = append(modelConfigsToAdd, configData.Governance.ModelConfigs[i])
+				changes.modelConfigsToAdd = append(changes.modelConfigsToAdd, configData.Governance.ModelConfigs[i])
 			}
 		}
 	}
 	// Merge provider governance bindings by provider name.
-	providersToAdd := make([]configstoreTables.TableProvider, 0)
-	providersToUpdate := make([]configstoreTables.TableProvider, 0)
 	for i, newProvider := range configData.Governance.Providers {
 		fileProviderGovHash, err := configstore.GenerateProviderGovernanceHash(newProvider)
 		if err != nil {
@@ -5400,7 +5396,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 				}
 				if existingProviderGovHash != fileProviderGovHash {
 					logger.Debug("config hash mismatch for provider governance %s, syncing from config file", newProvider.Name)
-					providersToUpdate = append(providersToUpdate, configData.Governance.Providers[i])
+					changes.providersToUpdate = append(changes.providersToUpdate, configData.Governance.Providers[i])
 					before.Providers = append(before.Providers, existingProvider)
 					governanceConfig.Providers[j] = configData.Governance.Providers[i]
 				} else {
@@ -5410,37 +5406,51 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			}
 		}
 		if !found {
-			providersToAdd = append(providersToAdd, configData.Governance.Providers[i])
+			changes.providersToAdd = append(changes.providersToAdd, configData.Governance.Providers[i])
 		}
 	}
 	// The boot copy is the snapshot plus the adds, which the writes and the prune below read; with a
 	// store, memory is loaded from the database after the commit.
-	config.boot.governance.Budgets = append(governanceConfig.Budgets, budgetsToAdd...)
-	config.boot.governance.RateLimits = append(governanceConfig.RateLimits, rateLimitsToAdd...)
-	config.boot.governance.Customers = append(governanceConfig.Customers, customersToAdd...)
-	config.boot.governance.Teams = append(governanceConfig.Teams, teamsToAdd...)
-	config.boot.governance.VirtualKeys = append(governanceConfig.VirtualKeys, virtualKeysToAdd...)
+	config.boot.governance.Budgets = append(governanceConfig.Budgets, changes.budgetsToAdd...)
+	config.boot.governance.RateLimits = append(governanceConfig.RateLimits, changes.rateLimitsToAdd...)
+	config.boot.governance.Customers = append(governanceConfig.Customers, changes.customersToAdd...)
+	config.boot.governance.Teams = append(governanceConfig.Teams, changes.teamsToAdd...)
+	config.boot.governance.VirtualKeys = append(governanceConfig.VirtualKeys, changes.virtualKeysToAdd...)
 	config.boot.governance.PricingOverrides = append(governanceConfig.PricingOverrides, pricingOverridesToAdd...)
-	config.boot.governance.ModelConfigs = append(governanceConfig.ModelConfigs, modelConfigsToAdd...)
-	config.boot.governance.Providers = append(governanceConfig.Providers, providersToAdd...)
+	config.boot.governance.ModelConfigs = append(governanceConfig.ModelConfigs, changes.modelConfigsToAdd...)
+	config.boot.governance.Providers = append(governanceConfig.Providers, changes.providersToAdd...)
+	if globalLimits != nil {
+		var protected map[string]bool
+		if guard != nil {
+			protected = guard.protected
+		}
+		if err := globalLimits.split(ctx, tx, configData, protected, changes); err != nil {
+			return nil, err
+		}
+		// Locked with the others: they are deleted once their owners no longer name them.
+		for _, id := range globalLimits.takenBudgets {
+			before.Budgets = append(before.Budgets, configstoreTables.TableBudget{ID: id})
+		}
+		for _, id := range globalLimits.takenRateLimits {
+			before.RateLimits = append(before.RateLimits, configstoreTables.TableRateLimit{ID: id})
+		}
+	}
 	// Update store with merged config items
-	hasChanges := len(budgetsToAdd) > 0 || len(budgetsToUpdate) > 0 ||
-		len(rateLimitsToAdd) > 0 || len(rateLimitsToUpdate) > 0 ||
-		len(customersToAdd) > 0 || len(customersToUpdate) > 0 ||
-		len(teamsToAdd) > 0 || len(teamsToUpdate) > 0 ||
-		len(virtualKeysToAdd) > 0 || len(virtualKeysToUpdate) > 0 ||
+	hasChanges := len(changes.budgetsToAdd) > 0 || len(changes.budgetsToUpdate) > 0 ||
+		len(changes.rateLimitsToAdd) > 0 || len(changes.rateLimitsToUpdate) > 0 ||
+		len(changes.customersToAdd) > 0 || len(changes.customersToUpdate) > 0 ||
+		len(changes.teamsToAdd) > 0 || len(changes.teamsToUpdate) > 0 ||
+		len(changes.virtualKeysToAdd) > 0 || len(changes.virtualKeysToUpdate) > 0 ||
 		len(pricingOverridesToAdd) > 0 || len(pricingOverridesToUpdate) > 0 ||
-		len(modelConfigsToAdd) > 0 || len(modelConfigsToUpdate) > 0 ||
-		len(providersToAdd) > 0 || len(providersToUpdate) > 0
+		len(changes.modelConfigsToAdd) > 0 || len(changes.modelConfigsToUpdate) > 0
 	// Taken before the writes, which strip inline budgets from the change sets in place.
 	changed := &configstore.GovernanceConfig{
-		Budgets:      slices.Concat(budgetsToAdd, budgetsToUpdate),
-		RateLimits:   slices.Concat(rateLimitsToAdd, rateLimitsToUpdate),
-		Customers:    slices.Concat(customersToAdd, customersToUpdate),
-		Teams:        slices.Concat(teamsToAdd, teamsToUpdate),
-		VirtualKeys:  slices.Concat(virtualKeysToAdd, virtualKeysToUpdate),
-		ModelConfigs: slices.Concat(modelConfigsToAdd, modelConfigsToUpdate),
-		Providers:    slices.Concat(providersToAdd, providersToUpdate),
+		Budgets:      slices.Concat(changes.budgetsToAdd, changes.budgetsToUpdate),
+		RateLimits:   slices.Concat(changes.rateLimitsToAdd, changes.rateLimitsToUpdate),
+		Customers:    slices.Concat(changes.customersToAdd, changes.customersToUpdate),
+		Teams:        slices.Concat(changes.teamsToAdd, changes.teamsToUpdate),
+		VirtualKeys:  slices.Concat(changes.virtualKeysToAdd, changes.virtualKeysToUpdate),
+		ModelConfigs: slices.Concat(changes.modelConfigsToAdd, changes.modelConfigsToUpdate),
 	}
 	// Calendar alignment the writes switch on is applied after them, prune included; nil when nothing is
 	// written, since nothing can then switch on.
@@ -5456,14 +5466,13 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		fileSync := GovernanceFileSync{Teams: changed.Teams, Customers: changed.Customers}
 		afterCommit = func() { config.GovernanceFileSync = fileSync }
 		err = updateGovernanceConfigInStore(ctx, config, tx, locks, changed, before,
-			budgetsToAdd, budgetsToUpdate,
-			rateLimitsToAdd, rateLimitsToUpdate,
-			customersToAdd, customersToUpdate,
-			teamsToAdd, teamsToUpdate,
-			virtualKeysToAdd, virtualKeysToUpdate,
+			changes.budgetsToAdd, changes.budgetsToUpdate,
+			changes.rateLimitsToAdd, changes.rateLimitsToUpdate,
+			changes.customersToAdd, changes.customersToUpdate,
+			changes.teamsToAdd, changes.teamsToUpdate,
+			changes.virtualKeysToAdd, changes.virtualKeysToUpdate,
 			pricingOverridesToAdd, pricingOverridesToUpdate,
-			modelConfigsToAdd, modelConfigsToUpdate,
-			providersToAdd, providersToUpdate,
+			changes.modelConfigsToAdd, changes.modelConfigsToUpdate,
 			forceFileSync,
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance,
@@ -5471,6 +5480,15 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		if err != nil {
 			return nil, err
 		}
+	}
+	if globalLimits != nil {
+		if err := globalLimits.removeTakenRows(ctx, config.ConfigStore, tx, locks); err != nil {
+			return nil, err
+		}
+		if err := globalLimits.save(ctx, config.ConfigStore, tx); err != nil {
+			return nil, err
+		}
+		globalLimits.withoutGlobal(config.boot.governance)
 	}
 	if configData.isConfigJSONSourceOfTruth() {
 		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx, locks, guard); err != nil {
@@ -6154,23 +6172,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 			}
 		}
 	}
-	if configData.governanceSectionPresent("providers") {
-		keep := make(map[string]configstoreTables.TableProvider, len(configData.Governance.Providers))
-		for _, row := range configData.Governance.Providers {
-			keep[row.Name] = row
-		}
-		for _, existing := range config.boot.governance.Providers {
-			if existing.Name == "" || keep[existing.Name].Name != "" {
-				continue
-			}
-			if err := tx.Model(&configstoreTables.TableProvider{}).
-				Where("name = ?", existing.Name).
-				Select("budget_id", "rate_limit_id").
-				Updates(map[string]interface{}{"budget_id": nil, "rate_limit_id": nil}).Error; err != nil {
-				return fmt.Errorf("failed to clear provider governance mapping for %s: %w", existing.Name, err)
-			}
-		}
-	}
 	if configData.governanceSectionPresent("budgets") {
 		keep := make(map[string]bool, len(configData.Governance.Budgets))
 		for _, row := range configData.Governance.Budgets {
@@ -6232,8 +6233,6 @@ func updateGovernanceConfigInStore(
 	pricingOverridesToUpdate []configstoreTables.TablePricingOverride,
 	modelConfigsToAdd []configstoreTables.TableModelConfig,
 	modelConfigsToUpdate []configstoreTables.TableModelConfig,
-	providersToAdd []configstoreTables.TableProvider,
-	providersToUpdate []configstoreTables.TableProvider,
 	isConfigJSONSourceOfTruth bool,
 	budgetIDsInConfigJSON map[string]bool,
 	governanceInConfigJSON *configstore.GovernanceConfig,
@@ -6277,6 +6276,15 @@ func updateGovernanceConfigInStore(
 		changed, before, governed.preservedRateLimitIDs())
 	if err := lockGovernanceLimits(ctx, tx, locks, budgetIDs, rateLimitIDs); err != nil {
 		return err
+	}
+	// What this sync writes as rows no longer belongs to a kept row of the global scope.
+	if tx != nil {
+		written := newLimitIDSet()
+		written.addGovernance(changed)
+		releaseBudgets, releaseRateLimits := written.sorted()
+		if err := configstore.ReleaseKeptLimits(ctx, tx, releaseBudgets, releaseRateLimits); err != nil {
+			return fmt.Errorf("failed to release the budgets and rate limits config.json moved: %w", err)
+		}
 	}
 	// The links governed owners keep are read only now, with the owners locked, so their alignment joins
 	// the set compared after the writes; a link changed since the snapshot is then seen too.
@@ -6808,64 +6816,6 @@ func updateGovernanceConfigInStore(
 		}
 	}
 
-	// Upsert provider governance links (budget_id/rate_limit_id) for newly added mappings.
-	for _, provider := range providersToAdd {
-		if provider.Name == "" {
-			continue
-		}
-		if err := validateProviderGovernanceOwnership(tx, provider); err != nil {
-			return err
-		}
-		updates := map[string]interface{}{
-			"budget_id":     provider.BudgetID,
-			"rate_limit_id": provider.RateLimitID,
-		}
-		result := tx.Model(&configstoreTables.TableProvider{}).
-			Where("name = ?", provider.Name).
-			Select("budget_id", "rate_limit_id").
-			Updates(updates)
-		if result.Error != nil {
-			return fmt.Errorf("failed to create provider governance mapping for %s: %w", provider.Name, result.Error)
-		}
-		if result.RowsAffected == 0 {
-			return fmt.Errorf(
-				"failed to create provider governance mapping for %s: no provider row found (budget_id=%v, rate_limit_id=%v)",
-				provider.Name,
-				provider.BudgetID,
-				provider.RateLimitID,
-			)
-		}
-	}
-
-	// Update provider governance links when config file values changed.
-	for _, provider := range providersToUpdate {
-		if provider.Name == "" {
-			continue
-		}
-		if err := validateProviderGovernanceOwnership(tx, provider); err != nil {
-			return err
-		}
-		updates := map[string]interface{}{
-			"budget_id":     provider.BudgetID,
-			"rate_limit_id": provider.RateLimitID,
-		}
-		result := tx.Model(&configstoreTables.TableProvider{}).
-			Where("name = ?", provider.Name).
-			Select("budget_id", "rate_limit_id").
-			Updates(updates)
-		if result.Error != nil {
-			return fmt.Errorf("failed to update provider governance mapping for %s: %w", provider.Name, result.Error)
-		}
-		if result.RowsAffected == 0 {
-			return fmt.Errorf(
-				"failed to update provider governance mapping for %s: no provider row found (budget_id=%v, rate_limit_id=%v)",
-				provider.Name,
-				provider.BudgetID,
-				provider.RateLimitID,
-			)
-		}
-	}
-
 	return nil
 }
 
@@ -7375,18 +7325,6 @@ func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error 
 			UpdateColumn("model_config_id", mcID).Error; err != nil {
 			return fmt.Errorf("failed to link budget %q to model config %q: %w", id, mcID, err)
 		}
-	}
-	return nil
-}
-
-// validateProviderGovernanceOwnership checks that the budget and rate limit a provider links exist and belong
-// to no other governance entity.
-func validateProviderGovernanceOwnership(tx *gorm.DB, provider configstoreTables.TableProvider) error {
-	if err := validateBudgetLinkOwnership(tx, provider.BudgetID, "provider", provider.Name); err != nil {
-		return err
-	}
-	if err := validateRateLimitLinkOwnership(tx, provider.RateLimitID, "provider", provider.Name); err != nil {
-		return err
 	}
 	return nil
 }

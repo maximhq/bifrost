@@ -4,8 +4,10 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +67,16 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 	}{{"config store", withStore, true}, {"file only", fileOnly, false}} {
 		c := tc.config.LiveStore.Collections
 		_, providerLoaded := c.Providers.Get(string(schemas.OpenAI))
+		providerLimits, modelLimits := 0, 0
+		c.Limits.Range(func(limit *registry.Limit) bool {
+			switch limit.Model {
+			case configstoreTables.ModelConfigAllModels:
+				providerLimits++
+			case "gpt-4o":
+				modelLimits++
+			}
+			return true
+		})
 		_, key := c.VirtualKeys.Get("vk-1")
 		_, team := c.Teams.Get("team-1")
 		_, customer := c.Customers.Get("customer-1")
@@ -73,6 +85,7 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)
 		require.True(t, key && team && customer && budget && pricingOverride, "%s: governance loads", tc.mode)
+		require.Equal(t, [2]int{1, 1}, [2]int{providerLimits, modelLimits}, "%s: provider governance and model configs load as limits", tc.mode)
 		plugin, pluginLoaded := c.Plugins.Get("audit-hook")
 		require.True(t, pluginLoaded, "%s: plugins load", tc.mode)
 		require.Equal(t, map[string]any{"level": "info"}, plugin.Config, "%s: a plugin record holds its config", tc.mode)

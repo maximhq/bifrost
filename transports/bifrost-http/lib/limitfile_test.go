@@ -7,11 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // These tests state what the limits written in config.json become when a gateway starts on it. The text of
@@ -55,44 +61,80 @@ func (f *limitFile) start(governance string, then func(*Config)) map[string][]st
 	return limits
 }
 
-// storedLimits lists the caps stored at each place as "ID cap/period used usage".
+// storedLimits lists the caps stored at each place, and the budgets of teams, as "ID cap/period used usage". A model's or
+// provider's are read from its limit, each under the ID its entry in the file has; a provider's own are the ones its
+// providers entry links.
 func storedLimits(t *testing.T, config *Config) map[string][]string {
 	t.Helper()
 	db := config.ConfigStore.DB()
 	out := map[string][]string{}
-	budget := func(place string, b *tables.TableBudget) {
-		out[place] = append(out[place], fmt.Sprintf("%s %v/%s used %v", b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage))
-	}
-	rateLimit := func(place string, id *string) {
-		if id == nil {
-			return
+	placeOf := func(scopeID, provider *string, model string) string {
+		place := model
+		if provider != nil {
+			place += " on " + *provider
 		}
-		var rl tables.TableRateLimit
-		require.NoError(t, db.First(&rl, "id = ?", *id).Error)
-		out[place] = append(out[place], fmt.Sprintf("%s %d tokens/%s used %d", rl.ID, *rl.TokenMaxLimit, *rl.TokenResetDuration, rl.TokenCurrentUsage))
+		if scopeID != nil {
+			place = *scopeID + ": " + place
+		}
+		return place
 	}
 	var configs []tables.TableModelConfig
-	require.NoError(t, db.Preload("Budgets").Find(&configs).Error)
+	require.NoError(t, db.Preload("Budgets").Where("scope <> ?", tables.ModelConfigScopeGlobal).Find(&configs).Error)
 	for _, mc := range configs {
-		place := mc.ModelName
-		if mc.Provider != nil {
-			place += " on " + *mc.Provider
+		place := placeOf(mc.ScopeID, mc.Provider, mc.ModelName)
+		for _, b := range mc.Budgets {
+			out[place] = append(out[place], fmt.Sprintf("%s %v/%s used %v", b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage))
 		}
-		if mc.ScopeID != nil {
-			place = *mc.ScopeID + ": " + place
+		if mc.RateLimitID == nil {
+			continue
 		}
-		for i := range mc.Budgets {
-			budget(place, &mc.Budgets[i])
-		}
-		rateLimit(place, mc.RateLimitID)
+		var rl tables.TableRateLimit
+		require.NoError(t, db.First(&rl, "id = ?", *mc.RateLimitID).Error)
+		out[place] = append(out[place], fmt.Sprintf("%s %d tokens/%s used %d", rl.ID, *rl.TokenMaxLimit, *rl.TokenResetDuration, rl.TokenCurrentUsage))
 	}
-	var providers []tables.TableProvider
-	require.NoError(t, db.Preload("Budget").Find(&providers).Error)
-	for _, p := range providers {
-		if p.Budget != nil {
-			budget(p.Name, p.Budget)
+
+	var teams []tables.TableTeam
+	require.NoError(t, db.Preload("Budgets").Find(&teams).Error)
+	for _, team := range teams {
+		for _, b := range team.Budgets {
+			out["team "+team.ID] = append(out["team "+team.ID], fmt.Sprintf("%s %v/%s used %v", b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage))
 		}
-		rateLimit(p.Name, p.RateLimitID)
+	}
+
+	var limits []tables.TableLimit
+	require.NoError(t, db.Find(&limits).Error)
+	for _, limit := range limits {
+		var windows []tables.TableLimitWindow
+		require.NoError(t, db.Where("limit_id = ?", limit.ID).Find(&windows).Error)
+		var rows []tables.TableLimitV2Row
+		require.NoError(t, db.Where("limit_id = ?", limit.ID).Order("v2_id").Find(&rows).Error)
+		for _, w := range windows {
+			var counter tables.TableLimitCounter
+			require.NoError(t, db.Where("window_id = ?", w.ID).Limit(1).Find(&counter).Error)
+			if w.UsageResetAt != nil && (counter.UsageResetAt == nil || counter.UsageResetAt.Before(*w.UsageResetAt)) {
+				counter = tables.TableLimitCounter{} // left from an earlier window with this ID, and cleared
+			}
+			// named is the entry the window's cap of this kind came from, the window itself for none.
+			named := func(kind string, of func(tables.TableLimitV2Row) *string) (string, string) {
+				for _, row := range rows {
+					if id := of(row); row.Kind == kind && id != nil && *id == w.ID {
+						if row.Link == tables.V2LinkConfigProvider {
+							return row.V2ID, *limit.Provider
+						}
+						return row.V2ID, placeOf(nil, limit.Provider, limit.Model)
+					}
+				}
+				return w.ID, placeOf(nil, limit.Provider, limit.Model)
+			}
+			if w.MaxCost != nil {
+				id, place := named(tables.V2KindBudget, func(row tables.TableLimitV2Row) *string { return row.WindowID })
+				out[place] = append(out[place], fmt.Sprintf("%s %v/%s used %v", id, *w.MaxCost, w.ResetPeriod, counter.Cost))
+			}
+			if w.MaxTokens != nil {
+				id, place := named(tables.V2KindRateLimit, func(row tables.TableLimitV2Row) *string { return row.TokenWindowID })
+				out[place] = append(out[place], fmt.Sprintf("%s %d tokens/%s used %d", id, *w.MaxTokens, w.ResetPeriod, counter.Tokens))
+			}
+		}
 	}
 	for _, caps := range out {
 		slices.Sort(caps)
@@ -152,6 +194,68 @@ func useLimits(t *testing.T, config *Config) {
 	db := config.ConfigStore.DB()
 	require.NoError(t, db.Model(&tables.TableBudget{}).Where("1 = 1").UpdateColumn("current_usage", 3).Error)
 	require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("1 = 1").UpdateColumn("token_current_usage", 4).Error)
+	var windows []tables.TableLimitWindow
+	require.NoError(t, db.Find(&windows).Error)
+	for _, w := range windows {
+		counter := tables.TableLimitCounter{WindowID: w.ID, WindowStart: &w.CreatedAt}
+		if w.MaxCost != nil {
+			counter.Cost = 3
+		}
+		if w.MaxTokens != nil {
+			counter.Tokens = 4
+		}
+		require.NoError(t, db.Create(&counter).Error)
+	}
+}
+
+// backToVersion2 stores the limits of config as version 2 has them: a model config for each, with its budgets and rate
+// limit, and the links of a provider's entry, each with the hash of its entry. The next start upgrades them.
+func backToVersion2(t *testing.T, config *Config) {
+	t.Helper()
+	ctx, db, now := context.Background(), config.ConfigStore.DB(), time.Now()
+	rows := &configstore.GovernanceConfig{}
+	require.NoError(t, db.Select("name").Find(&rows.Providers).Error)
+	limits, err := configstore.LockScopeLimits(ctx, db, tables.ModelConfigScopeGlobal)
+	require.NoError(t, err)
+	for i := range limits {
+		showStoredLimit(&limits[i], rows)
+	}
+	ofProvider, inUse := map[string]bool{}, map[string]bool{}
+	for _, p := range rows.Providers {
+		if p.BudgetID != nil {
+			ofProvider[*p.BudgetID] = true
+		}
+	}
+	for i := range rows.Budgets {
+		if b := &rows.Budgets[i]; ofProvider[b.ID] {
+			b.ModelConfigID = nil
+		} else {
+			inUse[*b.ModelConfigID] = true
+		}
+	}
+	rows.ModelConfigs = slices.DeleteFunc(rows.ModelConfigs, func(mc tables.TableModelConfig) bool {
+		return !inUse[mc.ID] && mc.ConfigHash == "" && mc.RateLimitID == nil // stands for a provider's own caps
+	})
+	for i := range rows.RateLimits {
+		rl := &rows.RateLimits[i]
+		rl.TokenLastReset, rl.RequestLastReset = now, now
+		require.NoError(t, db.Create(rl).Error)
+	}
+	for i := range rows.ModelConfigs {
+		require.NoError(t, db.Omit("Budgets", "RateLimit").Create(&rows.ModelConfigs[i]).Error)
+	}
+	for i := range rows.Budgets {
+		rows.Budgets[i].LastReset = now
+		require.NoError(t, db.Create(&rows.Budgets[i]).Error)
+	}
+	for _, p := range rows.Providers {
+		require.NoError(t, db.Model(&tables.TableProvider{}).Where("name = ?", p.Name).
+			UpdateColumns(map[string]any{"budget_id": p.BudgetID, "rate_limit_id": p.RateLimitID}).Error)
+	}
+	for _, of := range []any{&tables.TableLimitV2Row{}, &tables.TableLimitCounter{}, &tables.TableLimitWindow{}, &tables.TableLimit{}} {
+		require.NoError(t, db.Where("1 = 1").Delete(of).Error)
+	}
+	require.NoError(t, db.Table("migrations").Where("id IN ?", []string{"convert_global_model_configs_to_limits", "drop_global_model_config_limit_keys"}).Delete(map[string]any{}).Error)
 }
 
 // editLimits does what the dashboard does to a file's limits: every cap set to 50, and a limit on
@@ -161,8 +265,13 @@ func editLimits(t *testing.T, config *Config) {
 	ctx, db := context.Background(), config.ConfigStore.DB()
 	require.NoError(t, db.Model(&tables.TableBudget{}).Where("1 = 1").UpdateColumn("max_limit", 50).Error)
 	require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("1 = 1").UpdateColumn("token_max_limit", 50).Error)
-	require.NoError(t, config.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "dashboard-limit", ModelName: "gpt-4o-mini", Scope: tables.ModelConfigScopeGlobal}))
-	require.NoError(t, config.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: "dashboard-budget", MaxLimit: 7, ResetDuration: "1M", ModelConfigID: schemas.Ptr("dashboard-limit")}))
+	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("max_cost IS NOT NULL").UpdateColumn("max_cost", 50).Error)
+	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("max_tokens IS NOT NULL").UpdateColumn("max_tokens", 50).Error)
+	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		_, err := config.ConfigStore.SaveLimit(ctx, tx, tables.ModelConfigScopeGlobal, "", "", configstore.PlacedLimit{Model: "gpt-4o-mini", NewID: "dashboard-limit", NewWindowsTakeTheirIDs: true,
+			Config: tables.LimitConfig{Windows: []tables.LimitWindowConfig{{ID: "dashboard-budget", Reset: "1M", Cost: schemas.Ptr(7.0)}}}})
+		return err
+	}))
 }
 
 // What the limits in a file become over starts, in both modes. A start keeps the usage of every cap the
@@ -210,6 +319,955 @@ func TestLimitsInAFileFollowItAcrossStarts(t *testing.T) {
 				require.Equal(t, want, f.start(tc.file, nil))
 				require.Equal(t, want, f.start(tc.file, nil), "started again on the same file")
 			})
+		}
+	}
+}
+
+// TestAStartGoesOnWithoutWhatAnEntryNamesInVain checks an entry that names a budget or a rate limit that is gone, or
+// a budget another entry has: each start says so in a line that names both, and has the other limits.
+func TestAStartGoesOnWithoutWhatAnEntryNamesInVain(t *testing.T) {
+	section := func(name string, entries ...string) string {
+		return fmt.Sprintf("%q: [%s]", name, strings.Join(entries, ","))
+	}
+	budgets := func(ids ...string) string {
+		var rows []string
+		for i, id := range ids {
+			rows = append(rows, fmt.Sprintf(`{"id": %q, "max_limit": %d, "reset_duration": "%dd"}`, id, 10*(i+1), i+1))
+		}
+		return section("budgets", rows...)
+	}
+	rates := func(ids ...string) string {
+		var rows []string
+		for _, id := range ids {
+			rows = append(rows, fmt.Sprintf(`{"id": %q, "token_max_limit": 100, "token_reset_duration": "1h"}`, id))
+		}
+		return section("rate_limits", rows...)
+	}
+	config := func(more string) string {
+		return section("model_configs", `{"id": "m", "model_name": "gpt-4o", `+more+`}`)
+	}
+	const both, provider = `"budget_ids": ["a", "b"], "rate_limit_id": "r"`, `"providers": [{"name": "openai", "budget_id": "b"}]`
+	for _, tc := range []struct {
+		name, mode    string
+		first, second []string
+		want          map[string][]string // storedLimits after each start with second
+		errors        []string
+	}{
+		{"a model config's budget is gone", SourceOfTruthConfigJSON, []string{budgets("a", "b"), rates("r"), config(both)}, []string{budgets("a"), rates("r"), config(both)},
+			map[string][]string{"gpt-4o": {"a 10/1d used 3", "r 100 tokens/1h used 4"}}, []string{`model config "m" (global model gpt-4o) names budget "b"`}},
+		{"a model config's rate limit is gone", SourceOfTruthConfigJSON, []string{budgets("a", "b"), rates("r"), config(both)}, []string{budgets("a", "b"), rates(), config(both)},
+			map[string][]string{"gpt-4o": {"a 10/1d used 3", "b 20/2d used 3"}}, []string{`model config "m" (global model gpt-4o) names rate limit "r"`}},
+		{"a provider's budget is gone", SourceOfTruthConfigJSON, []string{budgets("a", "b"), provider}, []string{budgets("a"), provider},
+			map[string][]string{}, []string{`global provider openai names budget "b"`}},
+		{"a provider names the budget a key's entry states", "", nil, []string{section("virtual_keys", `{"id": "ci", "name": "ci", "value": "sk-bf-ci", `+budgets("b")+`}`), provider},
+			map[string][]string{"ci: *": {"b 10/1d used 0"}}, []string{`budget "b" for more than one owner: virtual_key ci has it, and global provider openai has no budget from it`}},
+		{"a provider names a budget of a model config", "", nil, []string{budgets("a", "b"), rates("r"), config(both), provider},
+			map[string][]string{"gpt-4o": {"a 10/1d used 0", "b 20/2d used 0", "r 100 tokens/1h used 0"}}, []string{`budget "b" for more than one owner: global model gpt-4o has it, and global provider openai has no budget from it`}},
+	} {
+		t.Run("source_of_truth="+tc.mode+"/"+tc.name, func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: tc.mode}
+			if tc.first != nil {
+				f.start("{"+strings.Join(tc.first, ",")+"}", func(config *Config) { useLimits(t, config) })
+			}
+			for range 2 {
+				log := initTestLogger() // a start that fails says so as a fatal line, which ends the process
+				require.Equal(t, tc.want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
+				require.Empty(t, log.fatals)
+				for _, line := range tc.errors {
+					require.Contains(t, strings.Join(log.Errors(), " ")+strings.Join(log.Warnings(), " "), line)
+				}
+			}
+		})
+	}
+}
+
+// A start refuses a file in which a model's or provider's limit names a budget or rate limit another owner has, or one
+// that does not exist, and says which.
+func TestAFileNamingALimitTwiceIsRefused(t *testing.T) {
+	const budget, rate = `"budgets": [{"id": "b", "max_limit": 5, "reset_duration": "1d"%s}]`, `"rate_limits": [{"id": "r", "token_max_limit": 5, "token_reset_duration": "1h"}]`
+	owned := func(owner string) string { return fmt.Sprintf(budget, owner) }
+	for _, tc := range []struct{ name, file, want string }{
+		{"a budget of two model configs", `{` + owned("") + `, "model_configs": [{"id": "one", "model_name": "gpt-4o", "budget_id": "b"}, {"id": "two", "model_name": "gpt-5", "budget_id": "b"}]}`,
+			`budget_id "b" is already linked to model config`},
+		{"a rate limit of two model configs", `{` + rate + `, "model_configs": [{"id": "one", "model_name": "gpt-4o", "rate_limit_id": "r"}, {"id": "two", "model_name": "gpt-5", "rate_limit_id": "r"}]}`,
+			`rate_limit_id "r" is already linked to model config`},
+		{"a budget of a model config and a provider", `{` + owned("") + `, "model_configs": [{"id": "one", "model_name": "gpt-4o", "budget_id": "b"}], "providers": [{"name": "openai", "budget_id": "b"}]}`,
+			`budget_id "b" is already linked to`},
+		{"a rate limit of a model config and a provider", `{` + rate + `, "model_configs": [{"id": "one", "model_name": "gpt-4o", "rate_limit_id": "r"}], "providers": [{"name": "openai", "rate_limit_id": "r"}]}`,
+			`rate_limit_id "r" is already linked to`},
+		{"a rate limit of a team and a model config", `{` + rate + `, "teams": [{"id": "team", "name": "team", "rate_limit_id": "r"}], "model_configs": [{"id": "one", "model_name": "gpt-4o", "rate_limit_id": "r"}]}`,
+			`rate_limit_id "r" is already linked to team "team"; cannot link to model config "one"`},
+		{"a team's budget on a model config", `{` + owned(`, "team_id": "team"`) + `, "teams": [{"id": "team", "name": "team"}], "model_configs": [{"id": "one", "model_name": "gpt-4o", "budget_ids": ["b"]}]}`,
+			`budget_id "b" is already owned by another governance entity and cannot be linked to model config "one"`},
+		{"a budget there is none of", `{"model_configs": [{"id": "one", "model_name": "gpt-4o", "budget_ids": ["b"]}]}`,
+			`budget_id "b" referenced by model config "one" does not exist`},
+		{"a rate limit there is none of", `{"providers": [{"name": "openai", "rate_limit_id": "r"}]}`,
+			`rate_limit_id "r" referenced by provider "openai" does not exist`},
+		{"a provider there is none of", `{` + owned("") + `, "providers": [{"name": "groq", "budget_id": "b"}]}`,
+			`failed to create provider governance mapping for groq: no provider row found`},
+	} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run("source_of_truth="+mode+"/"+tc.name, func(t *testing.T) {
+				log := initTestLogger() // a start that fails says so as a fatal line, which ends the process
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				f.start(tc.file, nil)
+				require.Contains(t, strings.Join(log.fatals, " "), tc.want)
+			})
+		}
+	}
+}
+
+// TestACapWithoutAPeriodIsRefused checks a file that gives a cap no period: a start refuses it in governance.budgets, in
+// governance.rate_limits and in a new entry, and says which it is. Where a start goes on, an ERROR line names the cap and
+// what the entry had stays. A period of "never" is one, and a cap that was stored without a period goes on counting.
+func TestACapWithoutAPeriodIsRefused(t *testing.T) {
+	const tokens, requests, noPeriod = `"token_max_limit": 100`, `"request_max_limit": 5`, `"max_limit": 10`
+	listed := func(section, caps, more string) string {
+		return fmt.Sprintf(`{"%s": [{"id": "x", %s}], %s}`, section, caps, more)
+	}
+	config := func(more string) string { return `"model_configs": [{"id": "m", "model_name": "gpt-4o"` + more + `}]` }
+	// With these a file that decides removes each cap that no entry states.
+	const empty = `"budgets": [], "rate_limits": [], `
+	both := []string{"", SourceOfTruthConfigJSON}
+	for _, tc := range []struct {
+		name          string
+		modes         []string
+		first, second string
+		refused       string
+		want          map[string][]string // storedLimits after a start with second that goes on
+		line          string
+	}{
+		{"a model's listed token cap", both, "", listed("rate_limits", tokens, config(`, "rate_limit_id": "x"`)), `rate limit "x": token_reset_duration is required when token_max_limit is set`, nil, ""},
+		{"a provider's listed request cap", both, "", listed("rate_limits", requests, `"providers": [{"name": "openai", "rate_limit_id": "x"}]`), `rate limit "x": request_reset_duration is required when request_max_limit is set`, nil, ""},
+		{"a model's listed budget", both, "", listed("budgets", noPeriod, config(`, "budget_ids": ["x"]`)), `budget "x": invalid reset duration format`, nil, ""},
+		{"a listed token cap loses its period", both, listed("rate_limits", tokens+`, "token_reset_duration": "1h"`, config(`, "rate_limit_id": "x"`)), listed("rate_limits", tokens, config(`, "rate_limit_id": "x"`)), `rate limit "x": token_reset_duration is required`, nil, ""},
+		{"a new model config's own token cap", both, "", `{` + config(`, "rate_limit": {"id": "x", `+tokens+`}`) + `}`, `the rate limit of model config "m": token_reset_duration is required`, nil, ""},
+		{"a new model config's own budget", both, "", `{` + config(`, "budgets": [{"id": "x", `+noPeriod+`}]`) + `}`, `budget "x" of model config "m": invalid reset duration format`, nil, ""},
+		{"a model config gets a token cap of its own", []string{SourceOfTruthConfigJSON}, listed("budgets", noPeriod+`, "reset_duration": "1d"`, config(`, "budget_ids": ["x"]`)),
+			listed("budgets", noPeriod+`, "reset_duration": "1d"`, config(`, "budget_ids": ["x"], "rate_limit": {"id": "r", `+tokens+`}`)), "",
+			map[string][]string{"gpt-4o": {"x 10/1d used 3"}}, `the rate limit of model config "m" is left out: token_reset_duration is required`},
+		{"a model config's own caps lose their periods", []string{SourceOfTruthConfigJSON}, "{" + empty + config(`, "budgets": [{"id": "x", `+noPeriod+`, "reset_duration": "1d"}], "rate_limit": {"id": "r", `+tokens+`, "token_reset_duration": "1h"}`) + `}`,
+			`{` + empty + config(`, "budgets": [{"id": "x", `+noPeriod+`}], "rate_limit": {"id": "r", `+tokens+`}`) + `}`, "",
+			map[string][]string{"gpt-4o": {"r 100 tokens/1h used 4", "x 10/1d used 3"}}, `budget "x" of model config "m" stays as it was: invalid reset duration format`},
+		{"a cap that never resets", both, "", listed("rate_limits", tokens+`, "token_reset_duration": "never"`, config(`, "rate_limit_id": "x"`)), "", map[string][]string{"gpt-4o": {"x 100 tokens/never used 0"}}, ""},
+	} {
+		for _, mode := range tc.modes {
+			t.Run("source_of_truth="+mode+"/"+tc.name, func(t *testing.T) {
+				initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				if tc.first != "" {
+					f.start(tc.first, func(config *Config) { useLimits(t, config) })
+				}
+				for start := range 2 {
+					log := initTestLogger()
+					got := f.start(tc.second, nil)
+					if tc.refused != "" {
+						require.Contains(t, strings.Join(log.fatals, " "), tc.refused)
+						continue
+					}
+					require.Empty(t, log.fatals)
+					require.Equal(t, tc.want, got)
+					if start == 0 || mode == SourceOfTruthConfigJSON { // else the entry is as the start before left it
+						require.Contains(t, strings.Join(log.Errors(), " "), tc.line)
+					}
+				}
+			})
+		}
+	}
+	t.Run("stored without a period", func(t *testing.T) {
+		initTestLogger()
+		f := &limitFile{t: t, dir: createTempDir(t)}
+		stored := listed("rate_limits", tokens, config(`, "rate_limit_id": "x"`))
+		f.start(listed("rate_limits", tokens+`, "token_reset_duration": "1h"`, config(`, "rate_limit_id": "x"`)), func(config *Config) {
+			backToVersion2(t, config)
+			hash, err := configstore.GenerateRateLimitHash(tables.TableRateLimit{ID: "x", TokenMaxLimit: schemas.Ptr(int64(100))})
+			require.NoError(t, err)
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "x").
+				UpdateColumns(map[string]any{"token_reset_duration": nil, "config_hash": hash, "token_current_usage": 4}).Error)
+		})
+		for range 2 {
+			log := initTestLogger()
+			require.Equal(t, map[string][]string{"gpt-4o": {"x 100 tokens/never used 4"}}, f.start(stored, nil))
+			require.Empty(t, log.fatals)
+		}
+	})
+	for _, mode := range both { // the upgrade makes no limit of a model config without a cap and leaves its row
+		t.Run("source_of_truth="+mode+"/of a model config that had no cap before the upgrade", func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			f.start("{}", func(config *Config) {
+				require.NoError(t, config.ConfigStore.DB().Create(&tables.TableModelConfig{ID: "m", ModelName: "gpt-4o", Scope: "global"}).Error)
+			})
+			for range 2 {
+				log := initTestLogger()
+				own := `, "budgets": [{"id": "b", ` + noPeriod + `}], "rate_limit": {"id": "x", ` + tokens + `}`
+				require.Empty(t, f.start(`{`+config(own)+`}`, nil))
+				require.Empty(t, log.fatals)
+				require.Contains(t, strings.Join(log.Errors(), " "), `budget "b" of model config "m" is left out: invalid reset duration format`)
+				require.Contains(t, strings.Join(log.Errors(), " "), `the rate limit of model config "m" is left out: token_reset_duration is required`)
+			}
+		})
+	}
+}
+
+// A provider's own budget and rate limit, named in its config.json entry or stored that way before an upgrade, hold
+// every request to the provider: alone, and beside a model config for all of the provider's models, where the lower cap
+// of each period counts. The refusal reads as the dashboard's limit on the provider does, and routing leaves a spent
+// provider out.
+func TestAProviderWithABudgetAndARateLimitHoldsItsRequests(t *testing.T) {
+	initTestLogger()
+	tokens := func(id string, limit int64) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &limit, TokenResetDuration: schemas.Ptr("1h")}
+	}
+	alone := configstore.GovernanceConfig{
+		Budgets:    []tables.TableBudget{{ID: "b-provider", MaxLimit: 10, ResetDuration: "1d"}},
+		RateLimits: []tables.TableRateLimit{tokens("rl-provider", 5000)},
+		Providers:  []tables.TableProvider{{Name: "openai", BudgetID: schemas.Ptr("b-provider"), RateLimitID: schemas.Ptr("rl-provider")}},
+	}
+	// The model config has the lower cost cap and the provider the lower token cap.
+	beside := alone
+	beside.Budgets = append(slices.Clone(alone.Budgets), tables.TableBudget{ID: "b-model", MaxLimit: 4, ResetDuration: "1d"})
+	beside.RateLimits = append(slices.Clone(alone.RateLimits), tokens("rl-model", 9000))
+	beside.ModelConfigs = []tables.TableModelConfig{{ID: "mc", ModelName: tables.ModelConfigAllModels, Provider: schemas.Ptr("openai"), BudgetIDs: []string{"b-model"}, RateLimitID: schemas.Ptr("rl-model")}}
+
+	// inFile starts on a config.json with these entries.
+	inFile := func(t *testing.T, gov configstore.GovernanceConfig) *Config {
+		config, log := bootGovernance(t, createTempDir(t), "", gov, nil)
+		require.Empty(t, log.Fatals())
+		return config
+	}
+	// upgraded starts on a database that holds them as rows no step has moved yet.
+	upgraded := func(t *testing.T, gov configstore.GovernanceConfig) *Config {
+		ctx, dir := context.Background(), createTempDir(t)
+		config, log := bootGovernance(t, dir, "", configstore.GovernanceConfig{}, nil)
+		require.Empty(t, log.Fatals())
+		store, db := config.ConfigStore, config.ConfigStore.DB()
+		for i := range gov.Budgets {
+			require.NoError(t, store.CreateBudget(ctx, &gov.Budgets[i]))
+		}
+		for i := range gov.RateLimits {
+			require.NoError(t, store.CreateRateLimit(ctx, &gov.RateLimits[i]))
+		}
+		for i := range gov.ModelConfigs {
+			require.NoError(t, store.CreateModelConfig(ctx, &gov.ModelConfigs[i]))
+			require.NoError(t, db.Model(&tables.TableBudget{}).Where("id IN ?", gov.ModelConfigs[i].BudgetIDs).UpdateColumn("model_config_id", gov.ModelConfigs[i].ID).Error)
+		}
+		require.NoError(t, db.Model(&tables.TableProvider{}).Where("name = ?", "openai").
+			UpdateColumns(map[string]any{"budget_id": "b-provider", "rate_limit_id": "rl-provider"}).Error)
+		require.NoError(t, db.Table("migrations").Where("id IN ?", []string{"convert_global_model_configs_to_limits", "drop_global_model_config_limit_keys"}).Delete(map[string]any{}).Error)
+		config.Close(ctx)
+		config, log = bootGovernance(t, dir, "", configstore.GovernanceConfig{}, nil)
+		require.Empty(t, log.Fatals())
+		return config
+	}
+
+	for how, start := range map[string]func(*testing.T, configstore.GovernanceConfig) *Config{"in config.json": inFile, "in an upgraded database": upgraded} {
+		for _, tc := range []struct {
+			name string
+			gov  configstore.GovernanceConfig
+			cost float64
+		}{{"alone", alone, 10}, {"beside a model config", beside, 4}} {
+			for _, spent := range []struct {
+				unit     string
+				almost   governance.CounterUsage
+				rest     governance.CounterUsage
+				decision governance.Decision
+				message  string
+			}{
+				{"cost", governance.CounterUsage{Cost: tc.cost - 1}, governance.CounterUsage{Cost: 1}, governance.DecisionBudgetExceeded,
+					fmt.Sprintf("Budget exceeded: model_config * on openai budget exceeded: %.4f >= %.4f dollars", tc.cost, tc.cost)},
+				{"tokens", governance.CounterUsage{Tokens: 4999}, governance.CounterUsage{Tokens: 1}, governance.DecisionTokenLimited, "model_config * on openai"},
+			} {
+				t.Run(how+"/"+tc.name+"/"+spent.unit, func(t *testing.T) {
+					config := start(t, tc.gov)
+					ctx, log := context.Background(), governance.NewMockLogger()
+					store, err := governance.NewLocalGovernanceStore(ctx, log, config.ConfigStore, config.LiveStore, nil)
+					require.NoError(t, err)
+					plugin, err := governance.InitFromStore(ctx, &governance.Config{}, log, store, nil, nil, nil, config.LiveStore)
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+					ask := func(provider schemas.ModelProvider) *schemas.BifrostError {
+						t.Helper()
+						request := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+						request.SetGrant(grant.New())
+						req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: provider, Model: "gpt-4o"}}
+						require.NoError(t, plugin.PreRequestHook(request, req))
+						_, refused, err := plugin.PreLLMHook(request, req)
+						require.NoError(t, err)
+						if refused == nil {
+							return nil
+						}
+						return refused.Error
+					}
+					routes := func(provider schemas.ModelProvider) governance.Decision {
+						decision, _ := store.CheckProviderCandidateExclusion(schemas.NewBifrostContext(ctx, schemas.NoDeadline), nil, schemas.ProviderCandidate{Provider: string(provider)}, "gpt-4o")
+						return decision
+					}
+					charge := func(used governance.CounterUsage) {
+						_, _, limits := store.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
+						require.Len(t, limits, 1, "the two are one limit")
+						store.ChargeLimits(ctx, limits, used)
+					}
+
+					charge(spent.almost)
+					require.Nil(t, ask(schemas.OpenAI), "there is room left")
+					require.Equal(t, governance.DecisionAllow, routes(schemas.OpenAI))
+					charge(spent.rest)
+					refused := ask(schemas.OpenAI)
+					require.NotNil(t, refused)
+					require.Contains(t, refused.Error.Message, spent.message)
+					require.Equal(t, string(spent.decision), *refused.Type)
+					require.Equal(t, spent.decision, routes(schemas.OpenAI))
+					require.Nil(t, ask(schemas.Anthropic), "another provider is not held")
+					require.Equal(t, governance.DecisionAllow, routes(schemas.Anthropic))
+				})
+			}
+		}
+	}
+}
+
+// A budget or rate limit config.json gives to another owner starts at zero there, whether it goes from a model's limit to
+// a team or back, and also when a row with its ID is still stored from before the upgrade. It belongs to one owner only.
+func TestABudgetAFileGivesToAnotherOwnerStartsAtZero(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	file := func(teams bool) configstore.GovernanceConfig {
+		gov := configstore.GovernanceConfig{
+			Budgets:      []tables.TableBudget{{ID: "b", MaxLimit: 10, ResetDuration: "1M"}, {ID: "b-stays", MaxLimit: 10, ResetDuration: "1M"}},
+			RateLimits:   []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1M")}},
+			Teams:        []tables.TableTeam{{ID: "team", Name: "team"}},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", BudgetIDs: []string{"b", "b-stays"}, RateLimitID: schemas.Ptr("rl")}},
+		}
+		gov.Budgets[1].ResetDuration = "1d"
+		if teams {
+			gov.Budgets[0].TeamID, gov.Teams[0].RateLimitID = schemas.Ptr("team"), schemas.Ptr("rl")
+			gov.Teams[0].Name = "team with limits" // a team's hash leaves out its rate limit
+			gov.ModelConfigs[0].BudgetIDs, gov.ModelConfigs[0].RateLimitID = []string{"b-stays"}, nil
+		}
+		return gov
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		for _, kept := range []bool{false, true} {
+			t.Run(fmt.Sprintf("source_of_truth=%s/old rows=%t", mode, kept), func(t *testing.T) {
+				dir := createTempDir(t)
+				start := func(teams bool) *Config {
+					t.Helper()
+					config, log := bootGovernance(t, dir, mode, file(teams), nil)
+					require.Empty(t, log.Fatals())
+					return config
+				}
+				config := start(false)
+				useLimits(t, config)
+				if kept {
+					db := config.ConfigStore.DB()
+					require.NoError(t, db.Omit("Budgets", "RateLimit").Create(&tables.TableRateLimit{ID: "rl", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1M"), TokenCurrentUsage: 9}).Error)
+					require.NoError(t, db.Omit("Budgets", "RateLimit").Create(&tables.TableModelConfig{ID: "mc", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeGlobal, RateLimitID: schemas.Ptr("rl")}).Error)
+					require.NoError(t, db.Create(&tables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1M", CurrentUsage: 9, ModelConfigID: schemas.Ptr("mc")}).Error)
+				}
+				config.Close(ctx)
+
+				for range 2 { // the second start on a file changes nothing
+					config = start(true)
+					team, err := config.ConfigStore.GetTeam(ctx, "team")
+					require.NoError(t, err)
+					require.Len(t, team.Budgets, 1)
+					require.Equal(t, "b", team.Budgets[0].ID)
+					require.Zero(t, team.Budgets[0].CurrentUsage)
+					require.NotNil(t, team.RateLimit)
+					require.Zero(t, team.RateLimit.TokenCurrentUsage)
+					require.Equal(t, map[string][]string{"gpt-4o": {"b-stays 10/1d used 3"}, "team team": {"b 10/1M used 0"}}, storedLimits(t, config))
+					config.Close(ctx)
+				}
+				config = start(true)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b").UpdateColumn("current_usage", 5).Error)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl").UpdateColumn("token_current_usage", 5).Error)
+				config.Close(ctx)
+
+				for range 2 {
+					config = start(false)
+					team, err := config.ConfigStore.GetTeam(ctx, "team")
+					require.NoError(t, err)
+					require.Empty(t, team.Budgets)
+					require.Nil(t, team.RateLimit)
+					require.ElementsMatch(t, []string{"b 10/1M used 0", "b-stays 10/1d used 3", "rl 10 tokens/1M used 0"}, storedLimits(t, config)["gpt-4o"])
+					config.Close(ctx)
+				}
+			})
+		}
+	}
+}
+
+// An edit of config.json leaves the limits it does not touch as they are: their caps, and what was used of every cap that
+// stays, also when it shares its place and period with one that comes, goes or moves. The gateway starts on the edited
+// file, and a second start on it changes nothing.
+func TestAnEditedFileKeepsTheCapsAndUsageItDoesNotTouch(t *testing.T) {
+	initTestLogger()
+	budget := func(id string, cost int, period string) string {
+		return fmt.Sprintf(`{"id":%q,"max_limit":%d,"reset_duration":%q}`, id, cost, period)
+	}
+	tokens := func(id string, limit int, period string) string {
+		return fmt.Sprintf(`{"id":%q,"token_max_limit":%d,"token_reset_duration":%q}`, id, limit, period)
+	}
+	section := func(name string, entries ...string) string {
+		return fmt.Sprintf("%q:[%s]", name, strings.Join(entries, ","))
+	}
+	budgets := func(entries ...string) string { return section("budgets", entries...) }
+	rates := func(entries ...string) string { return section("rate_limits", entries...) }
+	model := func(links string) string {
+		return section("model_configs", `{"id":"m","model_name":"gpt-4o"`+links+`}`)
+	}
+	provider := func(links string) string { return section("providers", `{"name":"openai"`+links+`}`) }
+	star := func(links string) string { // the provider's model config for every model, at the provider's own place
+		return section("model_configs", `{"id":"s","model_name":"*","provider":"openai"`+links+`}`)
+	}
+	at := func(id, provider, model, budget string) string {
+		return fmt.Sprintf(`{"id":%q,"provider":%q,"model_name":%q,"budget_ids":[%q]}`, id, provider, model, budget)
+	}
+	own := func(entries ...string) string { return "," + budgets(entries...) }
+	both, split, file := []string{"", SourceOfTruthConfigJSON}, []string{""}, []string{SourceOfTruthConfigJSON}
+	const onProvider, onStar, onModel = "openai", "* on openai", "gpt-4o"
+	for _, tc := range []struct {
+		name          string
+		modes         []string
+		first, second []string
+		want          map[string][]string
+	}{
+		// The start.
+		{"a model config takes the place of a provider's dropped entry", split,
+			[]string{budgets(budget("b1", 10, "1d")), provider(`,"budget_id":"b1"`)},
+			[]string{budgets(budget("b2", 20, "1d")), star(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b1 10/1d used 3"}}},
+		{"a provider's entry takes the place of a dropped model config", split,
+			[]string{budgets(budget("b1", 10, "1d")), star(`,"budget_ids":["b1"]`)},
+			[]string{budgets(budget("b2", 20, "1d")), provider(`,"budget_id":"b2"`)},
+			map[string][]string{onStar: {"b1 10/1d used 3"}}},
+		// Usage.
+		{"a model's token cap gets another period", both,
+			[]string{rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
+			[]string{rates(tokens("r", 100, "1d")), model(`,"rate_limit_id":"r"`)},
+			map[string][]string{onModel: {"r 100 tokens/1d used 4"}}},
+		{"a provider's token cap gets another period", both,
+			[]string{rates(tokens("r", 100, "1h")), provider(`,"rate_limit_id":"r"`)},
+			[]string{rates(tokens("r", 100, "1d")), provider(`,"rate_limit_id":"r"`)},
+			map[string][]string{onProvider: {"r 100 tokens/1d used 4"}}},
+		{"a budget joins the period of a token cap", both,
+			[]string{rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
+			[]string{rates(tokens("r", 100, "1h")), budgets(budget("b", 10, "1h")), model(`,"rate_limit_id":"r","budget_ids":["b"]`)},
+			map[string][]string{onModel: {"b 10/1h used 0", "r 100 tokens/1h used 4"}}},
+		{"a budget leaves the period of a token cap", both,
+			[]string{rates(tokens("r", 100, "1d")), budgets(budget("b", 10, "1d")), model(`,"rate_limit_id":"r","budget_ids":["b"]`)},
+			[]string{rates(tokens("r", 100, "1d")), budgets(budget("b", 10, "1M")), model(`,"rate_limit_id":"r","budget_ids":["b"]`)},
+			map[string][]string{onModel: {"b 10/1M used 3", "r 100 tokens/1d used 4"}}},
+		{"a budget joins a provider's", both,
+			[]string{budgets(budget("b1", 10, "1d")), provider(`,"budget_id":"b1"`)},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1d")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b1 10/1d used 3"}}},
+		{"one of two budgets on a period gets another", both,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b1 10/1d used 3"}, onStar: {"b2 30/1M used 3"}}},
+		// Caps.
+		{"the lower of two caps is raised above the other", both,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			[]string{budgets(budget("b1", 50, "1M"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b1 30/1M used 3"}}},
+		{"the lower of a model config's two caps is raised", both,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 30, "1M")), model(`,"budget_ids":["b1","b2"]`)},
+			[]string{budgets(budget("b1", 20, "1M"), budget("b2", 30, "1M")), model(`,"budget_ids":["b1","b2"]`)},
+			map[string][]string{onModel: {"b1 20/1M used 3"}}},
+		{"the lower of two token caps is raised", both,
+			[]string{rates(tokens("r1", 10, "1h"), tokens("r2", 30, "1h")), provider(`,"rate_limit_id":"r1"`), star(`,"rate_limit_id":"r2"`)},
+			[]string{rates(tokens("r1", 50, "1h"), tokens("r2", 30, "1h")), provider(`,"rate_limit_id":"r1"`), star(`,"rate_limit_id":"r2"`)},
+			map[string][]string{onProvider: {"r1 30 tokens/1h used 4"}}},
+		{"the lower of two caps is replaced on another period", both,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			[]string{budgets(budget("b2", 30, "1M"), budget("b3", 25, "1d")), provider(`,"budget_id":"b3"`), star(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b3 25/1d used 0"}, onStar: {"b2 30/1M used 3"}}},
+		{"the higher of two caps goes to another model", both,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 30, "1M")), provider(`,"budget_id":"b1"`), model(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b1 10/1M used 3"}, onModel: {"b2 30/1M used 0"}}},
+		{"the providers section is left out", file,
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1d")), provider(`,"budget_id":"b1"`), star(`,"budget_ids":["b2"]`)},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1d")), star(`,"budget_ids":["b2"]`)},
+			map[string][]string{onProvider: {"b1 10/1d used 3"}}},
+		// A budget a model config's entry states itself, which only a file that decides can change.
+		{"a model config's own budget gets another cap", file,
+			[]string{model(own(budget("a", 10, "1d")))},
+			[]string{model(own(budget("a", 20, "1d")))},
+			map[string][]string{onModel: {"a 20/1d used 3"}}},
+		{"a model config's own budget gets another period", file,
+			[]string{model(own(budget("a", 10, "1d")))},
+			[]string{model(own(budget("a", 10, "1M")))},
+			map[string][]string{onModel: {"a 10/1M used 3"}}},
+		{"a provider's budget that shares a window with a model config's own gets another cap", both,
+			[]string{budgets(budget("p", 10, "1d")), provider(`,"budget_id":"p"`), star(own(budget("a", 20, "1d")))},
+			[]string{budgets(budget("p", 15, "1d")), provider(`,"budget_id":"p"`), star(own(budget("a", 20, "1d")))},
+			map[string][]string{onStar: {"a 15/1d used 3"}}},
+		{"a model config's own budget that shares a window gets another cap", file,
+			[]string{budgets(budget("p", 20, "1d")), provider(`,"budget_id":"p"`), star(own(budget("a", 10, "1d")))},
+			[]string{budgets(budget("p", 20, "1d")), provider(`,"budget_id":"p"`), star(own(budget("a", 15, "1d")))},
+			map[string][]string{onStar: {"a 15/1d used 3"}}},
+		{"a model config's own budget leaves a window it named", file,
+			[]string{budgets(budget("p", 20, "1d")), provider(`,"budget_id":"p"`), star(own(budget("a", 10, "1d")))},
+			[]string{budgets(budget("p", 20, "1d")), provider(`,"budget_id":"p"`), star(own(budget("a", 10, "1M")))},
+			map[string][]string{onStar: {"a 10/1M used 3"}, onProvider: {"p 20/1d used 3"}}},
+		// A model config that names another model.
+		{"a model config goes to a model another one leaves", both,
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1d"), budget("b3", 30, "1d")),
+				section("model_configs", at("m1", "openai", "gpt-4o", "b1"), at("m2", "openai", "gpt-4o-mini", "b2"), at("m3", "openai", "a-model", "b3"))},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1d"), budget("b3", 30, "1d")),
+				section("model_configs", at("m1", "openai", "gpt-4.1", "b1"), at("m2", "openai", "gpt-4o", "b2"), at("m3", "openai", "gpt-4o-mini", "b3"))},
+			map[string][]string{"gpt-4.1 on openai": {"b1 10/1d used 3"}, "gpt-4o on openai": {"b2 20/1d used 3"}, "gpt-4o-mini on openai": {"b3 30/1d used 3"}}},
+		{"two model configs change places", both,
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), rates(tokens("r", 100, "1h")),
+				section("model_configs", `{"id":"m1","provider":"openai","model_name":"gpt-4o","budget_ids":["b1"],"rate_limit_id":"r"}`, at("m2", "openai", "gpt-4o-mini", "b2"))},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), rates(tokens("r", 100, "1h")),
+				section("model_configs", `{"id":"m1","provider":"openai","model_name":"gpt-4o-mini","budget_ids":["b1"],"rate_limit_id":"r"}`, at("m2", "openai", "gpt-4o", "b2"))},
+			map[string][]string{"gpt-4o-mini on openai": {"b1 10/1d used 3", "r 100 tokens/1h used 4"}, "gpt-4o on openai": {"b2 20/1M used 3"}}},
+		{"a model config goes to a model the file no longer limits", split,
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), section("model_configs", at("m1", "openai", "gpt-4o", "b1"), at("m2", "openai", "gpt-4o-mini", "b2"))},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), section("model_configs", at("m2", "openai", "gpt-4o", "b2"))},
+			map[string][]string{"gpt-4o on openai": {"b1 10/1d used 3", "b2 20/1M used 3"}}},
+		{"a model config joins a provider's own budget", both,
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), provider(`,"budget_id":"b1"`), section("model_configs", at("s", "openai", "gpt-4o", "b2"))},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), provider(`,"budget_id":"b1"`), section("model_configs", at("s", "openai", "*", "b2"))},
+			map[string][]string{onProvider: {"b1 10/1d used 3"}, "* on openai": {"b2 20/1M used 3"}}},
+		{"a model config leaves a provider's own budget", both,
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), provider(`,"budget_id":"b1"`), section("model_configs", at("s", "openai", "*", "b2"))},
+			[]string{budgets(budget("b1", 10, "1d"), budget("b2", 20, "1M")), provider(`,"budget_id":"b1"`), section("model_configs", at("s", "openai", "gpt-4o", "b2"))},
+			map[string][]string{onProvider: {"b1 10/1d used 3"}, "gpt-4o on openai": {"b2 20/1M used 3"}}},
+		{"a model config leaves a provider's own budget on its period", both,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 20, "1M")), provider(`,"budget_id":"b1"`), section("model_configs", at("s", "openai", "*", "b2"))},
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 20, "1M")), provider(`,"budget_id":"b1"`), section("model_configs", at("s", "openai", "gpt-4o", "b2"))},
+			map[string][]string{onProvider: {"b1 10/1M used 3"}, "gpt-4o on openai": {"b2 20/1M used 3"}}},
+		{"a model config leaves a provider the file has no entry for", split,
+			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 20, "1M")), rates(tokens("r", 100, "1h")), provider(`,"budget_id":"b1","rate_limit_id":"r"`), section("model_configs", at("s", "openai", "*", "b2"))},
+			[]string{budgets(budget("b2", 20, "1M")), section("model_configs", at("s", "openai", "gpt-4o", "b2"))},
+			map[string][]string{onProvider: {"b1 10/1M used 3", "r 100 tokens/1h used 4"}, "gpt-4o on openai": {"b2 20/1M used 3"}}},
+		// A budget or rate limit nothing links any more.
+		{"a provider's budget changes with its section left out", both,
+			[]string{budgets(budget("b1", 10, "1d")), provider(`,"budget_id":"b1"`)},
+			[]string{budgets(budget("b1", 15, "1M"))},
+			map[string][]string{onProvider: {"b1 15/1M used 3"}}},
+		{"a model's rate limit changes with its section left out", both,
+			[]string{rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
+			[]string{rates(tokens("r", 200, "1d"))},
+			map[string][]string{onModel: {"r 200 tokens/1d used 4"}}},
+	} {
+		for _, mode := range tc.modes {
+			for _, upgrade := range []string{"no upgrade", "upgraded by the edited file", "upgraded by the old file"} {
+				t.Run(fmt.Sprintf("%s/source_of_truth=%s/%s", tc.name, mode, upgrade), func(t *testing.T) {
+					log := initTestLogger()
+					f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+					first, second := "{"+strings.Join(tc.first, ",")+"}", "{"+strings.Join(tc.second, ",")+"}"
+					f.start(first, func(config *Config) {
+						if upgrade != "no upgrade" {
+							backToVersion2(t, config)
+						}
+						useLimits(t, config)
+					})
+					if upgrade == "upgraded by the old file" {
+						f.start(first, nil)
+					}
+					for range 2 {
+						require.Equal(t, tc.want, f.start(second, nil))
+						require.Empty(t, log.fatals)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestABudgetMovedToTheMonthOfAnotherCountsTheMonth checks a file that gives one budget the period of another of its model
+// config: they are one window with the lower cap, and it goes on with what was used of that period.
+func TestABudgetMovedToTheMonthOfAnotherCountsTheMonth(t *testing.T) {
+	const file = `{"budgets":[{"id":"b1","max_limit":10,"reset_duration":%q},{"id":"b2","max_limit":20,"reset_duration":"1M"}],"model_configs":[{"id":"m","model_name":"gpt-4o","budget_ids":["b1","b2"]}]}`
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			log := initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			f.start(fmt.Sprintf(file, "1d"), func(config *Config) {
+				useLimits(t, config)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitCounter{}).Where("window_id = ?", "b2").UpdateColumn("cost", 9).Error)
+			})
+			for range 2 {
+				require.Equal(t, map[string][]string{"gpt-4o": {"b1 10/1M used 9"}}, f.start(fmt.Sprintf(file, "1M"), nil))
+				require.Empty(t, log.Fatals())
+			}
+		})
+	}
+}
+
+// TestABudgetThatJoinsASharedMonthCountsTheMonth checks a file that takes away one of two budgets that share a month and
+// gives another budget of the model config that period: the month goes on with what was used of it, whichever of the two
+// its window is named after.
+func TestABudgetThatJoinsASharedMonthCountsTheMonth(t *testing.T) {
+	file := func(day, gone string) string {
+		listed, named := fmt.Sprintf(`{"id":"b1","max_limit":10,"reset_duration":%q}`, day), `"b1"`
+		for _, id := range []string{"b2", "b3"} {
+			if id != gone {
+				listed, named = listed+fmt.Sprintf(`,{"id":%q,"max_limit":20,"reset_duration":"1M"}`, id), named+fmt.Sprintf(`,%q`, id)
+			}
+		}
+		return `{"budgets":[` + listed + `],"model_configs":[{"id":"m","model_name":"gpt-4o","budget_ids":[` + named + `]}]}`
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		for _, gone := range []string{"b2", "b3"} {
+			t.Run("source_of_truth="+mode+"/without "+gone, func(t *testing.T) {
+				initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				f.start(file("1d", ""), func(config *Config) {
+					useLimits(t, config)
+					month := config.ConfigStore.DB().Model(&tables.TableLimitWindow{}).Select("id").Where("reset_period = ?", "1M")
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitCounter{}).Where("window_id IN (?)", month).UpdateColumn("cost", 9).Error)
+				})
+				for range 2 {
+					log := initTestLogger()
+					require.Equal(t, map[string][]string{"gpt-4o": {"b1 10/1M used 9"}}, f.start(file("1M", gone), nil))
+					require.Empty(t, log.fatals)
+				}
+			})
+		}
+	}
+}
+
+// TestARaiseGoesAlongWithItsModelConfig checks what becomes of the raised caps when a file gives a model config the place
+// of another: each budget keeps its own raise, also when two change places or the other one is gone, and one whose period
+// changes too has none.
+func TestARaiseGoesAlongWithItsModelConfig(t *testing.T) {
+	config := func(id, model string) string {
+		return fmt.Sprintf(`{"id":"m%[1]s","model_name":%[2]q,"budget_ids":["b%[1]s"]}`, id, model)
+	}
+	file := func(period string, configs ...string) string {
+		return fmt.Sprintf(`{"budgets":[{"id":"b1","max_limit":10,"reset_duration":%q},{"id":"b2","max_limit":20,"reset_duration":"1d"}],"model_configs":[%s]}`, period, strings.Join(configs, ","))
+	}
+	for name, tc := range map[string]struct {
+		second string
+		want   map[string]float64 // the cap with its raise, by model
+	}{
+		"they change places":             {file("1d", config("1", "gpt-5"), config("2", "gpt-4o")), map[string]float64{"gpt-5": 15, "gpt-4o": 26}},
+		"one goes to a free place":       {file("1d", config("1", "o3"), config("2", "gpt-5")), map[string]float64{"o3": 15, "gpt-5": 26}},
+		"one takes the place of another": {file("1d", config("1", "gpt-5")), map[string]float64{"gpt-5": 15}},
+		"its period changes too":         {file("1M", config("1", "gpt-5"), config("2", "gpt-4o")), map[string]float64{"gpt-5": 10, "gpt-4o": 26}},
+	} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run("source_of_truth="+mode+"/"+name, func(t *testing.T) {
+				initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				f.start(file("1d", config("1", "gpt-4o"), config("2", "gpt-5")), func(config *Config) {
+					require.NoError(t, config.ConfigStore.DB().Create([]tables.TableLimitOverride{{WindowID: "b1", Amount: 5, Mode: tables.BudgetOverrideModeForever}, {WindowID: "b2", Amount: 6, Mode: tables.BudgetOverrideModeForever}}).Error)
+				})
+				for range 2 {
+					log := initTestLogger()
+					f.start(tc.second, func(config *Config) {
+						var caps []struct {
+							Model string
+							Cap   float64
+						}
+						require.NoError(t, config.ConfigStore.DB().Table("governance_limits AS l").Joins("JOIN governance_limit_windows w ON w.limit_id = l.id").
+							Joins("LEFT JOIN governance_limit_overrides o ON o.window_id = w.id").Select("l.model, w.max_cost + COALESCE(o.amount, 0) AS cap").Scan(&caps).Error)
+						got := map[string]float64{}
+						for _, c := range caps {
+							got[c.Model] = c.Cap
+						}
+						require.Equal(t, tc.want, got)
+					})
+					require.Empty(t, log.fatals)
+				}
+			})
+		}
+	}
+}
+
+// TestAModelConfigAFilePutsBackCountsAgain checks a model config that a file changes and changes back: without its links, or
+// on every model, where the provider's own caps are. It has its caps again each time, and what the dashboard
+// gives it while it has no links stays on the next starts. The file does not decide.
+func TestAModelConfigAFilePutsBackCountsAgain(t *testing.T) {
+	const caps, links = `"budgets": [{"id": "b", "max_limit": 10, "reset_duration": "1M"}, {"id": "own", "max_limit": 10, "reset_duration": "1d"}],
+		"rate_limits": [{"id": "r", "token_max_limit": 1000, "token_reset_duration": "1h"}, {"id": "all", "token_max_limit": 9000, "token_reset_duration": "1h"}], `, `, "budget_ids": ["b"], "rate_limit_id": "r"`
+	for _, owner := range []struct{ name, file, narrow, place, wide, widePlace string }{
+		{"everyone", `{` + caps + `"providers": [{"name": "openai", "budget_id": "own", "rate_limit_id": "all"}], "model_configs": [{"id": "m", %s}]}`,
+			`"model_name": "gpt-4o"`, "gpt-4o", `"model_name": "*", "provider": "openai"`, "openai"},
+	} {
+		linked, without, wide := fmt.Sprintf(owner.file, owner.narrow+links), fmt.Sprintf(owner.file, owner.narrow), fmt.Sprintf(owner.file, owner.wide+links)
+		start := func(t *testing.T, files ...string) *limitFile {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t)}
+			for _, file := range files {
+				log := initTestLogger()
+				f.start(file, nil)
+				require.Empty(t, log.fatals)
+			}
+			return f
+		}
+		t.Run(owner.name+"/its links", func(t *testing.T) {
+			f := start(t, linked, without)
+			require.Equal(t, []string{"b 10/1M used 0", "r 1000 tokens/1h used 0"}, f.start(linked, nil)[owner.place])
+		})
+		t.Run(owner.name+"/no links, a cap of the dashboard", func(t *testing.T) {
+			f := start(t, linked)
+			f.start(without, func(config *Config) {
+				require.NoError(t, config.ConfigStore.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
+					return tx.Omit("Limit").Create(&tables.TableLimitWindow{ID: "mine", LimitID: "m", ResetPeriod: "1h", MaxTokens: schemas.Ptr(int64(777))}).Error
+				}))
+			})
+			for range 2 {
+				require.Contains(t, strings.Join(f.start(without, nil)[owner.place], ", "), "777 tokens/1h")
+			}
+		})
+		t.Run(owner.name+"/the place of its owner's caps", func(t *testing.T) {
+			f := start(t, linked, wide)
+			for range 2 {
+				limits := f.start(linked, nil)
+				require.Equal(t, []string{"b 10/1M used 0", "r 1000 tokens/1h used 0"}, limits[owner.place])
+				require.Equal(t, []string{"all 9000 tokens/1h used 0", "own 10/1d used 0"}, limits[owner.widePlace])
+			}
+		})
+	}
+}
+
+// A budget whose entry in the file only names a team instead of its model config or provider has one owner after the start:
+// the team when the file decides, where it starts at zero, else the one that had it, since the entry did not change. That
+// also holds while the provider's own entry still names the budget.
+func TestABudgetWhoseEntryNamesATeamHasOneOwner(t *testing.T) {
+	log := initTestLogger()
+	file := func(owner string) string {
+		return fmt.Sprintf(`{"teams":[{"id":"t","name":"t"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d",%s}],"model_configs":[{"id":"m","model_name":"gpt-4o"}]}`, owner)
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			require.Equal(t, map[string][]string{"gpt-4o": {"b 10/1d used 0"}}, f.start(file(`"model_config_id":"m"`), func(config *Config) { useLimits(t, config) }))
+			after := map[string][]string{"gpt-4o": {"b 10/1d used 3"}}
+			if mode == SourceOfTruthConfigJSON {
+				after = map[string][]string{"team t": {"b 10/1d used 0"}}
+			}
+			for range 2 {
+				require.Equal(t, after, f.start(file(`"team_id":"t"`), nil))
+			}
+		})
+	}
+	t.Run("a provider's", func(t *testing.T) {
+		f := &limitFile{t: t, dir: createTempDir(t)}
+		file := func(owner string) string {
+			return fmt.Sprintf(`{"teams":[{"id":"t","name":"t"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d"%s}],"providers":[{"name":"openai","budget_id":"b"}]}`, owner)
+		}
+		first := f.start(file(""), func(config *Config) { useLimits(t, config) })
+		require.Len(t, first, 1)
+		for place, caps := range first {
+			require.Equal(t, []string{"b 10/1d used 0"}, caps)
+			first[place] = []string{"b 10/1d used 3"}
+		}
+		for range 2 {
+			require.Equal(t, first, f.start(file(`,"team_id":"t"`), nil))
+			require.Empty(t, log.fatals)
+		}
+	})
+}
+
+// A model config whose scope the file changes, from everyone's to a key's or back, holds only where the file puts it now,
+// also when a row with its ID is still stored from before the upgrade. Its caps start at zero there.
+func TestAModelConfigTheFileGivesAnotherScopeLeavesTheOldOne(t *testing.T) {
+	file := func(scope string) string {
+		return fmt.Sprintf(`{"virtual_keys":[{"id":"k","name":"k","value":"sk-bf-moved-config","is_active":true}],
+			"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d"}],"rate_limits":[{"id":"r","token_max_limit":100,"token_reset_duration":"1h"}],
+			"model_configs":[{"id":"m","model_name":"gpt-4o","budget_ids":["b"],"rate_limit_id":"r"%s}]}`, scope)
+	}
+	everyone, key := file(""), file(`,"scope":"virtual_key","scope_id":"k"`)
+	for _, tc := range []struct {
+		name, first, second, place string
+		kept                       bool
+	}{
+		{"everyone's to a key's", everyone, key, "k: gpt-4o", false},
+		{"everyone's to a key's after the upgrade", everyone, key, "k: gpt-4o", true},
+		{"a key's to everyone's", key, everyone, "gpt-4o", false},
+	} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(fmt.Sprintf("%s/source_of_truth=%s", tc.name, mode), func(t *testing.T) {
+				log := initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				f.start(tc.first, func(config *Config) {
+					useLimits(t, config)
+					if tc.kept {
+						db := config.ConfigStore.DB()
+						require.NoError(t, db.Create(&tables.TableRateLimit{ID: "r", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h"), TokenCurrentUsage: 9}).Error)
+						require.NoError(t, db.Omit("Budgets", "RateLimit").Create(&tables.TableModelConfig{ID: "m", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeGlobal, RateLimitID: schemas.Ptr("r")}).Error)
+						require.NoError(t, db.Create(&tables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", CurrentUsage: 9, ModelConfigID: schemas.Ptr("m")}).Error)
+					}
+				})
+				for range 2 {
+					limits := f.start(tc.second, nil)
+					require.Empty(t, log.fatals)
+					require.Equal(t, map[string][]string{tc.place: {"b 10/1d used 0", "r 100 tokens/1h used 0"}}, limits)
+				}
+			})
+		}
+	}
+}
+
+// A dashboard edit of a cap two entries of the file share outlasts every start on the same file, and an edit of the file
+// that touches neither.
+func TestADashboardEditOfASharedCapStays(t *testing.T) {
+	initTestLogger()
+	file := func(other int) string {
+		return fmt.Sprintf(`{"budgets":[{"id":"b1","max_limit":10,"reset_duration":"1M"},{"id":"b2","max_limit":30,"reset_duration":"1M"},{"id":"b3","max_limit":%d,"reset_duration":"1M"}],
+			"providers":[{"name":"openai","budget_id":"b1"}],
+			"model_configs":[{"id":"s","model_name":"*","provider":"openai","budget_ids":["b2"]},{"id":"m","model_name":"gpt-4o","budget_ids":["b3"]}]}`, other)
+	}
+	for _, edited := range []float64{5, 77} {
+		f := &limitFile{t: t, dir: createTempDir(t)}
+		f.start(file(10), func(config *Config) {
+			useLimits(t, config)
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitWindow{}).Where("max_cost = 10 AND id <> ?", "b3").UpdateColumn("max_cost", edited).Error)
+		})
+		for _, other := range []int{10, 20, 20} {
+			require.Equal(t, map[string][]string{"openai": {fmt.Sprintf("b1 %v/1M used 3", edited)}, "gpt-4o": {fmt.Sprintf("b3 %d/1M used 3", other)}}, f.start(file(other), nil))
+		}
+	}
+}
+
+// A cap set in the dashboard outlasts an entry of the file that shares its place and period for a while, when the file
+// may leave it: the window has the lower cap of the two, and the dashboard's own again once the entry goes elsewhere, is
+// raised or is dropped.
+func TestADashboardCapOutlastsAnEntryThatJoinsIt(t *testing.T) {
+	initTestLogger()
+	file := func(cost int, period string) string {
+		return fmt.Sprintf(`{"budgets":[{"id":"b","max_limit":%d,"reset_duration":%q}],"providers":[{"name":"openai","budget_id":"b"}]}`, cost, period)
+	}
+	for name, tc := range map[string]struct {
+		then string
+		want []string
+	}{
+		"the entry gets another period": {file(25, "1d"), []string{"77/1M used 3", "25/1d used 3"}},
+		"the entry drops it":            {`{"providers":[{"name":"openai"}]}`, []string{"77/1M used 3"}},
+		"the entry is raised":           {file(50, "1M"), []string{"50/1M used 3"}},
+		"the entry is raised above it":  {file(90, "1M"), []string{"77/1M used 3"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &limitFile{t: t, dir: createTempDir(t)}
+			f.start("{}", func(config *Config) {
+				db := config.ConfigStore.DB()
+				openai, cost := "openai", 77.0
+				require.NoError(t, db.Create(&tables.TableLimit{ID: "own", Scope: tables.ModelConfigScopeGlobal, Provider: &openai, Model: tables.ModelConfigAllModels}).Error)
+				require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "own-month", LimitID: "own", ResetPeriod: "1M", MaxCost: &cost}).Error)
+				useLimits(t, config)
+			})
+			caps := func(governance string) []string {
+				var out []string
+				for _, of := range f.start(governance, nil) {
+					for _, c := range of {
+						out = append(out, c[strings.Index(c, " ")+1:])
+					}
+				}
+				return out
+			}
+			for range 2 {
+				require.Equal(t, []string{"20/1M used 3"}, caps(file(20, "1M")))
+			}
+			for range 2 {
+				require.ElementsMatch(t, tc.want, caps(tc.then))
+			}
+		})
+	}
+}
+
+// A model config's calendar switch holds for the cap its place keeps, also when the entry no longer states that cap.
+func TestACalendarSwitchReachesACapItsEntryNoLongerStates(t *testing.T) {
+	initTestLogger()
+	f := &limitFile{t: t, dir: createTempDir(t)}
+	file := func(model string) string {
+		return `{"budgets":[{"id":"b","max_limit":10,"reset_duration":"1M"}],"model_configs":[{"id":"m","model_name":"gpt-4o"` + model + `}]}`
+	}
+	f.start(file(`,"budget_ids":["b"]`), nil)
+	for range 2 {
+		limits := f.start(file(`,"calendar_aligned":true`), func(config *Config) {
+			var aligned []bool
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimit{}).Pluck("calendar_aligned", &aligned).Error)
+			require.Equal(t, []bool{true}, aligned)
+		})
+		require.Equal(t, map[string][]string{"gpt-4o": {"b 10/1M used 0"}}, limits)
+	}
+}
+
+// A model config that names another model leaves the raise of the provider's own cap where it is.
+func TestARaiseOfAProvidersCapStaysWhenAModelConfigLeaves(t *testing.T) {
+	initTestLogger()
+	file := func(model string) string {
+		return fmt.Sprintf(`{"budgets":[{"id":"b1","max_limit":10,"reset_duration":"1d"},{"id":"b2","max_limit":20,"reset_duration":"1M"}],
+			"providers":[{"name":"openai","budget_id":"b1"}],"model_configs":[{"id":"s","model_name":%q,"provider":"openai","budget_ids":["b2"]}]}`, model)
+	}
+	f := &limitFile{t: t, dir: createTempDir(t)}
+	f.start(file("*"), func(config *Config) {
+		require.NoError(t, config.ConfigStore.DB().Create([]tables.TableLimitOverride{{WindowID: "b1", Amount: 5, Mode: tables.BudgetOverrideModeForever}, {WindowID: "b2", Amount: 6, Mode: tables.BudgetOverrideModeForever}}).Error)
+	})
+	f.start(file("gpt-4o"), func(config *Config) {
+		raised := map[string]float64{}
+		var rows []tables.TableLimitOverride
+		require.NoError(t, config.ConfigStore.DB().Find(&rows).Error)
+		for _, o := range rows {
+			raised[o.WindowID] = o.Amount
+		}
+		require.Equal(t, map[string]float64{"b1": 5, "b2": 6}, raised)
+	})
+}
+
+// A limit of the file on a provider that is not configured is named, with the provider, when the gateway starts: it
+// cannot be stored, so nobody is held to it.
+func TestALimitOnAProviderThatIsNotConfiguredIsNamed(t *testing.T) {
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		for cap, links := range map[string]string{"budget": `"budget_ids":["b"]`, "rate limit": `"rate_limit_id":"r"`} {
+			t.Run(fmt.Sprintf("%s/source_of_truth=%s", cap, mode), func(t *testing.T) {
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				log := initTestLogger()
+				require.Empty(t, f.start(`{"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d"}],"rate_limits":[{"id":"r","token_max_limit":10,"token_reset_duration":"1d"}],
+					"model_configs":[{"id":"groq-limit","model_name":"gpt-4o","provider":"groq",`+links+`}]}`, nil))
+				require.True(t, slices.ContainsFunc(log.Warnings(), func(w string) bool {
+					return strings.Contains(w, `limit "groq-limit"`) && strings.Contains(w, `provider "groq" is not configured`)
+				}), log.Warnings())
+			})
+		}
+	}
+}
+
+// Without a database, what config.json says was already used of a model's or provider's limit counts.
+func TestUsageAFileStatesCountsWithoutADatabase(t *testing.T) {
+	log, dir, ctx := initTestLogger(), createTempDir(t), context.Background()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{
+		"$schema": "https://www.getbifrost.ai/schema", "config_store": {"enabled": false},
+		"providers": {"openai": {"keys": [{"name": "k", "value": "sk-1", "models": ["*"], "weight": 1}]}},
+		"governance": {
+			"budgets": [{"id": "b-provider", "max_limit": 10, "reset_duration": "1d", "current_usage": 10}, {"id": "b-model", "max_limit": 10, "reset_duration": "1d", "current_usage": 9, "model_config_id": "m"}],
+			"rate_limits": [{"id": "r", "token_max_limit": 100, "token_reset_duration": "1h", "token_current_usage": 100}],
+			"providers": [{"name": "openai", "budget_id": "b-provider"}],
+			"model_configs": [{"id": "m", "model_name": "gpt-4o"}, {"id": "n", "model_name": "o3", "rate_limit_id": "r"}]
+		}}`), 0o600))
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { config.Close(ctx) })
+	require.Nil(t, config.ConfigStore)
+	require.Empty(t, log.Fatals())
+	store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), nil, config.LiveStore, nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		want     governance.Decision
+	}{
+		{schemas.OpenAI, "gpt-3.5", governance.DecisionBudgetExceeded},
+		{schemas.Anthropic, "o3", governance.DecisionTokenLimited},
+		{schemas.Anthropic, "gpt-4o", governance.DecisionAllow},
+	} {
+		_, _, limits := store.GlobalModelLimits(ctx, tc.provider, tc.model)
+		require.Len(t, limits, 1)
+		decision, _ := store.CheckLimits(ctx, limits, nil)
+		require.Equal(t, tc.want, decision, "%s %s", tc.provider, tc.model)
+		if tc.want == governance.DecisionAllow {
+			store.ChargeLimits(ctx, limits, governance.CounterUsage{Cost: 1})
+			decision, _ = store.CheckLimits(ctx, limits, nil)
+			require.Equal(t, governance.DecisionBudgetExceeded, decision, "the 9 dollars stated and the one charged")
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // storedCap is a budget or rate limit in the database, at the place it limits and through the column that ties it there.
@@ -41,7 +42,9 @@ func storedCaps(t *testing.T, governance *configstore.GovernanceConfig) []stored
 	is := func(id *string, want string) bool { return id != nil && *id == want }
 	for i := range governance.ModelConfigs {
 		mc := &governance.ModelConfigs[i]
-		add(modelConfigPlace(mc), tables.V2LinkModelConfig, mc.RateLimitID, func(b *tables.TableBudget) bool { return is(b.ModelConfigID, mc.ID) })
+		add(modelConfigPlace(mc), tables.V2LinkModelConfig, mc.RateLimitID, func(b *tables.TableBudget) bool {
+			return is(b.ModelConfigID, mc.ID) && !slices.ContainsFunc(governance.Providers, func(p tables.TableProvider) bool { return is(p.BudgetID, b.ID) })
+		})
 	}
 	for i := range governance.Providers {
 		p := &governance.Providers[i]
@@ -77,12 +80,16 @@ func fileAgainst(t *testing.T, mode, governance string, stored *configstore.Gove
 	return data
 }
 
-// governanceOf reads the governance rows of a running gateway.
+// governanceOf reads the governance rows of a running gateway as the next start compares config.json with them.
 func governanceOf(t *testing.T, config *Config) *configstore.GovernanceConfig {
 	t.Helper()
 	stored, err := config.ConfigStore.GetGovernanceConfig(context.Background())
 	require.NoError(t, err)
 	require.NotNil(t, stored)
+	require.NoError(t, config.ConfigStore.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
+		_, err := newGlobalLimitSync(context.Background(), tx, stored)
+		return err
+	}))
 	return stored
 }
 
@@ -342,12 +349,17 @@ const startWithEveryCap = `{
 // model config of its own with a budget.
 func addLimitsBesideTheFile(t *testing.T, config *Config) {
 	t.Helper()
-	ctx := context.Background()
-	require.NoError(t, config.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "added", ModelName: "gpt-4o-mini", Scope: tables.ModelConfigScopeGlobal}))
+	ctx, db := context.Background(), config.ConfigStore.DB()
+	require.NoError(t, db.Create(&tables.TableLimit{ID: "added", Scope: tables.ModelConfigScopeGlobal, Model: "gpt-4o-mini"}).Error)
 	for _, mc := range governanceOf(t, config).ModelConfigs {
 		place := modelConfigPlace(&mc)
 		id := strings.Join(strings.Fields("added "+place.ScopeID+" "+place.Provider+" "+strings.Trim(place.Model, "*")), "-")
-		require.NoError(t, config.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: id, MaxLimit: 7, ResetDuration: "1w", ModelConfigID: &mc.ID}))
+		switch {
+		case place.Scope != tables.ModelConfigScopeGlobal:
+			require.NoError(t, config.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: id, MaxLimit: 7, ResetDuration: "1w", ModelConfigID: &mc.ID}))
+		case place.Model != tables.ModelConfigAllModels:
+			require.NoError(t, db.Omit("Limit").Create(&tables.TableLimitWindow{ID: id, LimitID: mc.ID, ResetPeriod: "1w", MaxCost: bifrost.Ptr(7.0)}).Error)
+		}
 	}
 }
 

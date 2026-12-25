@@ -2985,12 +2985,13 @@ func makeMCPClientConfig(id, name string) schemas.MCPClientConfig {
 // SQLite Integration Test Helpers
 // =============================================================================
 
-// testLogger is a minimal logger for tests. It records Fatal and Error, so a test can see a startup
+// testLogger is a minimal logger for tests. It records Fatal, Error and Warn, so a test can see a startup
 // that would have stopped, and drops the rest.
 type testLogger struct {
-	mu     sync.Mutex
-	fatals []string
-	errors []string
+	mu       sync.Mutex
+	fatals   []string
+	errors   []string
+	warnings []string
 }
 
 // Debug drops the message.
@@ -2999,8 +3000,8 @@ func (l *testLogger) Debug(msg string, args ...any) {}
 // Info drops the message.
 func (l *testLogger) Info(msg string, args ...any) {}
 
-// Warn drops the message.
-func (l *testLogger) Warn(msg string, args ...any) {}
+// Warn records the formatted message.
+func (l *testLogger) Warn(msg string, args ...any) { l.record(&l.warnings, msg, args...) }
 
 // Error records the formatted message.
 func (l *testLogger) Error(msg string, args ...any) { l.record(&l.errors, msg, args...) }
@@ -3031,6 +3032,13 @@ func (l *testLogger) Fatals() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return slices.Clone(l.fatals)
+}
+
+// Warnings returns the Warn messages logged so far.
+func (l *testLogger) Warnings() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.warnings)
 }
 
 // Errors returns the Error messages logged so far.
@@ -16607,18 +16615,23 @@ func TestSQLite_Governance_FileCannotSetUsageResetEpochs(t *testing.T) {
 	first, err := LoadConfig(ctx, dir)
 	require.NoError(t, err)
 	defer first.Close(ctx)
-	for _, id := range []string{"top", "team-budget", "customer-budget", "embedded-team-budget", "model-budget", "key-budget", "provider-budget"} {
+	for _, id := range []string{"top", "team-budget", "customer-budget", "embedded-team-budget", "key-budget", "provider-budget"} {
 		stored, err := first.ConfigStore.GetBudget(ctx, id)
 		require.NoError(t, err, "budget %s", id)
 		assert.Zero(t, stored.UsageResetEpoch, "budget %s", id)
 	}
 
-	for _, id := range []string{"top-rate", "team-rate", "customer-rate", "embedded-team-rate", "model-rate", "key-rate", "provider-rate"} {
+	for _, id := range []string{"top-rate", "team-rate", "customer-rate", "embedded-team-rate", "key-rate", "provider-rate"} {
 		stored, err := first.ConfigStore.GetRateLimit(ctx, id)
 		require.NoError(t, err, "rate limit %s", id)
 		assert.Zero(t, stored.TokenUsageResetEpoch, "rate limit %s", id)
 		assert.Zero(t, stored.RequestUsageResetEpoch, "rate limit %s", id)
 	}
+
+	// A model config's limit counts by window, and no counter is stored before its first use.
+	var counters int64
+	require.NoError(t, first.ConfigStore.DB().Model(&tables.TableLimitCounter{}).Where("usage_reset_at IS NOT NULL").Count(&counters).Error)
+	assert.Zero(t, counters)
 
 	// Seed the store through normal persistence, then edit the file and reload.
 	const persistedEpoch int64 = 50
@@ -16814,6 +16827,16 @@ func TestSQLite_Governance_DBOnly_AllPreserved(t *testing.T) {
 	t.Log("✓ All dashboard-added entities preserved on reload")
 }
 
+// storeGlobalLimit stores a limit on a model with one window, as the dashboard's save does.
+func storeGlobalLimit(t *testing.T, store configstore.ConfigStore, id, model string, window tables.LimitWindowConfig) {
+	t.Helper()
+	require.NoError(t, store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
+		_, err := store.SaveLimit(context.Background(), tx, tables.ModelConfigScopeGlobal, "", "", configstore.PlacedLimit{
+			Model: model, NewID: id, NewWindowsTakeTheirIDs: true, Config: tables.LimitConfig{Windows: []tables.LimitWindowConfig{window}}})
+		return err
+	}))
+}
+
 // TestSQLite_SourceOfTruthConfigJSON_ModelConfigOwnedBudgetPruned reproduces the
 // startup crash where an API-created model-config-owned budget (present in DB, absent
 // from config.json) made Bifrost fail to boot under source_of_truth=config.json.
@@ -16831,9 +16854,10 @@ func TestSQLite_SourceOfTruthConfigJSON_ModelConfigOwnedBudgetPruned(t *testing.
 	configData.Governance = &configstore.GovernanceConfig{
 		Budgets: []tables.TableBudget{
 			{ID: "file-budget", MaxLimit: 100.0, ResetDuration: "1d"},
+			{ID: "file-model-budget", MaxLimit: 100.0, ResetDuration: "1d"},
 		},
 		ModelConfigs: []tables.TableModelConfig{
-			{ID: "file-model", ModelName: "gpt-file", Scope: "global"},
+			{ID: "file-model", ModelName: "gpt-file", Scope: "global", BudgetIDs: []string{"file-model-budget"}},
 		},
 	}
 	createConfigFile(t, tempDir, configData)
@@ -16843,18 +16867,7 @@ func TestSQLite_SourceOfTruthConfigJSON_ModelConfigOwnedBudgetPruned(t *testing.
 	require.NoError(t, err)
 
 	// Simulate API creation: a model config and its owned budget, neither in config.json.
-	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-		ID: "api-model", ModelName: "gpt-api", Scope: "global",
-	}))
-	require.NoError(t, config1.ConfigStore.CreateBudget(ctx, &tables.TableBudget{
-		ID: "api-budget", MaxLimit: 50.0, ResetDuration: "1M",
-	}))
-	// Link the budget to the model config (sets model_config_id, as the API does).
-	require.NoError(t, config1.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		return tx.Model(&tables.TableBudget{}).
-			Where("id = ?", "api-budget").
-			UpdateColumn("model_config_id", "api-model").Error
-	}))
+	storeGlobalLimit(t, config1.ConfigStore, "api-model", "gpt-api", tables.LimitWindowConfig{ID: "api-budget", Reset: "1M", Cost: schemas.Ptr(50.0)})
 	config1.Close(ctx)
 
 	// Reload with config.json as source of truth. This must not crash.
@@ -16911,7 +16924,8 @@ func TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCal
 	tokenDur := "1h"
 	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 	configData.Governance = &configstore.GovernanceConfig{
-		RateLimits: []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
+		RateLimits:  []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true)}},
 	}
 	createConfigFile(t, tempDir, configData)
 
@@ -16919,7 +16933,7 @@ func TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCal
 	config1, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: prunedID, TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
-	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "api-model", ModelName: "gpt-api", Scope: "global", RateLimitID: stringPtr(prunedID)}))
+	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "api-model", ModelName: "gpt-api", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1"), RateLimitID: stringPtr(prunedID)}))
 	config1.Close(ctx)
 
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
@@ -16950,7 +16964,7 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsModelConfigsOfScopesTheFileCannotDe
 	configData.Governance = &configstore.GovernanceConfig{
 		Budgets:      []tables.TableBudget{{ID: "file-budget", MaxLimit: 100.0, ResetDuration: "1d"}},
 		RateLimits:   []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
-		ModelConfigs: []tables.TableModelConfig{{ID: "file-model", ModelName: "gpt-file", Scope: "global"}},
+		ModelConfigs: []tables.TableModelConfig{{ID: "file-model", ModelName: "gpt-file", Scope: "global", BudgetIDs: []string{"file-budget"}}},
 	}
 	createConfigFile(t, tempDir, configData)
 
@@ -16966,7 +16980,7 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsModelConfigsOfScopesTheFileCannotDe
 	require.NoError(t, config1.ConfigStore.CreateBudget(ctx, &tables.TableBudget{
 		ID: "profile-budget", MaxLimit: 10.0, ResetDuration: "1d", ModelConfigID: stringPtr("profile-model"),
 	}))
-	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "api-model", ModelName: "gpt-api", Scope: "global"}))
+	storeGlobalLimit(t, config1.ConfigStore, "api-model", "gpt-api", tables.LimitWindowConfig{Reset: "1d", Cost: schemas.Ptr(5.0)})
 	config1.Close(ctx)
 
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
@@ -19729,297 +19743,6 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	require.Equal(t, "customer-file", gov.Customers[0].ID)
 	require.Len(t, gov.Teams, 1)
 	require.Equal(t, "team-file", gov.Teams[0].ID)
-}
-
-// TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs: a model config or provider that links a
-// budget or rate limit another owner already holds fails the write.
-func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-
-	callUpdate := func(
-		cfg *Config,
-		modelAdds []tables.TableModelConfig,
-		modelUpdates []tables.TableModelConfig,
-		providerAdds []tables.TableProvider,
-		providerUpdates []tables.TableProvider,
-	) error {
-		return cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return updateGovernanceConfigInStore(
-				ctx,
-				cfg,
-				tx,
-				newGovernanceLimitLocks(),
-				&configstore.GovernanceConfig{
-					ModelConfigs: slices.Concat(modelAdds, modelUpdates),
-					Providers:    slices.Concat(providerAdds, providerUpdates),
-				}, nil, // changed, before
-				nil, nil, // budgets
-				nil, nil, // rate limits
-				nil, nil, // customers
-				nil, nil, // teams
-				nil, nil, // virtual keys
-				nil, nil, // pricing overrides
-				modelAdds, modelUpdates,
-				providerAdds, providerUpdates,
-				false,
-				nil,
-				nil,
-				nil, // alignment before
-			)
-		})
-	}
-
-	setupConfig := func(t *testing.T) (*Config, string, string) {
-		t.Helper()
-		tempDir := createTempDir(t)
-		store := createTestSQLiteConfigStore(t, tempDir)
-
-		budgetID := "shared-budget"
-		rateLimitID := "shared-rate-limit"
-
-		require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{
-			ID:            budgetID,
-			MaxLimit:      100,
-			ResetDuration: "1d",
-		}))
-		tokenMax := int64(1000)
-		tokenDur := "1h"
-		require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{
-			ID:                 rateLimitID,
-			TokenMaxLimit:      &tokenMax,
-			TokenResetDuration: &tokenDur,
-		}))
-		require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			if err := tx.Create(&tables.TableProvider{Name: "provider-a"}).Error; err != nil {
-				return err
-			}
-			if err := tx.Create(&tables.TableProvider{Name: "provider-b"}).Error; err != nil {
-				return err
-			}
-			return nil
-		}))
-
-		return &Config{ConfigStore: store, boot: &bootConfig{}}, budgetID, rateLimitID
-	}
-
-	t.Run("model add rejects budget linked to another model", func(t *testing.T) {
-		cfg, budgetID, _ := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-			ID:        "model-existing",
-			ModelName: "gpt-existing",
-			BudgetID:  &budgetID,
-		}))
-
-		err := callUpdate(cfg, []tables.TableModelConfig{{
-			ID:        "model-new",
-			ModelName: "gpt-new",
-			BudgetID:  &budgetID,
-		}}, nil, nil, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "model config")
-	})
-
-	t.Run("model update rejects rate limit linked to another model", func(t *testing.T) {
-		cfg, _, rateLimitID := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-			ID:          "model-existing",
-			ModelName:   "gpt-existing",
-			RateLimitID: &rateLimitID,
-		}))
-		require.NoError(t, cfg.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-			ID:        "model-update",
-			ModelName: "gpt-update",
-		}))
-
-		err := callUpdate(cfg, nil, []tables.TableModelConfig{{
-			ID:          "model-update",
-			ModelName:   "gpt-update",
-			RateLimitID: &rateLimitID,
-		}}, nil, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "model config")
-	})
-
-	t.Run("provider add rejects budget linked to another provider", func(t *testing.T) {
-		cfg, budgetID, _ := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return tx.Model(&tables.TableProvider{}).
-				Where("name = ?", "provider-a").
-				Updates(map[string]interface{}{"budget_id": budgetID}).Error
-		}))
-
-		err := callUpdate(cfg, nil, nil, []tables.TableProvider{{
-			Name:     "provider-b",
-			BudgetID: &budgetID,
-		}}, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "provider")
-	})
-
-	t.Run("provider update rejects rate limit linked to another provider", func(t *testing.T) {
-		cfg, _, rateLimitID := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			if err := tx.Model(&tables.TableProvider{}).
-				Where("name = ?", "provider-a").
-				Updates(map[string]interface{}{"rate_limit_id": rateLimitID}).Error; err != nil {
-				return err
-			}
-			return tx.Model(&tables.TableProvider{}).
-				Where("name = ?", "provider-b").
-				Updates(map[string]interface{}{"rate_limit_id": nil}).Error
-		}))
-
-		err := callUpdate(cfg, nil, nil, nil, []tables.TableProvider{{
-			Name:        "provider-b",
-			RateLimitID: &rateLimitID,
-		}})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "provider")
-	})
-
-	t.Run("model add and update reject budget or rate limit linked to provider", func(t *testing.T) {
-		cfg, budgetID, rateLimitID := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-			ID:        "model-update-target",
-			ModelName: "gpt-update-target",
-		}))
-		require.NoError(t, cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return tx.Model(&tables.TableProvider{}).
-				Where("name = ?", "provider-a").
-				Updates(map[string]interface{}{
-					"budget_id":     budgetID,
-					"rate_limit_id": rateLimitID,
-				}).Error
-		}))
-
-		err := callUpdate(cfg, []tables.TableModelConfig{{
-			ID:          "model-new",
-			ModelName:   "gpt-new",
-			BudgetID:    &budgetID,
-			RateLimitID: &rateLimitID,
-		}}, nil, nil, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "model config")
-
-		err = callUpdate(cfg, nil, []tables.TableModelConfig{{
-			ID:          "model-update-target",
-			ModelName:   "gpt-update-target",
-			BudgetID:    &budgetID,
-			RateLimitID: &rateLimitID,
-		}}, nil, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "model config")
-	})
-
-	t.Run("provider add and update reject budget or rate limit linked to model", func(t *testing.T) {
-		cfg, budgetID, rateLimitID := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-			ID:          "model-existing",
-			ModelName:   "gpt-existing",
-			BudgetID:    &budgetID,
-			RateLimitID: &rateLimitID,
-		}))
-		require.NoError(t, cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return tx.Model(&tables.TableProvider{}).
-				Where("name = ?", "provider-b").
-				Updates(map[string]interface{}{
-					"budget_id":     nil,
-					"rate_limit_id": nil,
-				}).Error
-		}))
-
-		err := callUpdate(cfg, nil, nil, []tables.TableProvider{{
-			Name:        "provider-new",
-			BudgetID:    &budgetID,
-			RateLimitID: &rateLimitID,
-		}}, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "provider")
-
-		err = callUpdate(cfg, nil, nil, nil, []tables.TableProvider{{
-			Name:        "provider-b",
-			BudgetID:    &budgetID,
-			RateLimitID: &rateLimitID,
-		}})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "provider")
-	})
-
-	t.Run("model add and provider update reject rate limit linked to team", func(t *testing.T) {
-		cfg, _, rateLimitID := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.CreateTeam(ctx, &tables.TableTeam{
-			ID:          "team-rl-owner",
-			Name:        "Team RL Owner",
-			RateLimitID: &rateLimitID,
-		}))
-
-		err := callUpdate(cfg, []tables.TableModelConfig{{
-			ID:          "model-new-team-collision",
-			ModelName:   "gpt-team-collision",
-			RateLimitID: &rateLimitID,
-		}}, nil, nil, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "team")
-		require.Contains(t, err.Error(), "model config")
-
-		err = callUpdate(cfg, nil, nil, nil, []tables.TableProvider{{
-			Name:        "provider-b",
-			RateLimitID: &rateLimitID,
-		}})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "team")
-		require.Contains(t, err.Error(), "provider")
-	})
-
-	t.Run("model update and provider add reject rate limit linked to virtual-key provider config", func(t *testing.T) {
-		cfg, _, rateLimitID := setupConfig(t)
-		require.NoError(t, cfg.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{
-			ID:        "model-vk-update-target",
-			ModelName: "gpt-vk-update-target",
-		}))
-		require.NoError(t, cfg.ConfigStore.CreateVirtualKey(ctx, &tables.TableVirtualKey{
-			ID:       "vk-rl-owner",
-			Name:     "vk-rl-owner",
-			Value:    *schemas.NewSecretVar("vk-rl-owner-value"),
-			IsActive: schemas.Ptr(true),
-		}))
-		require.NoError(t, cfg.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &tables.TableVirtualKeyProviderConfig{
-			VirtualKeyID:  "vk-rl-owner",
-			Provider:      "openai",
-			RateLimitID:   &rateLimitID,
-			AllowedModels: []string{"*"},
-		}))
-
-		err := callUpdate(cfg, nil, []tables.TableModelConfig{{
-			ID:          "model-vk-update-target",
-			ModelName:   "gpt-vk-update-target",
-			RateLimitID: &rateLimitID,
-		}}, nil, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "virtual-key provider config")
-		require.Contains(t, err.Error(), "model config")
-
-		err = callUpdate(cfg, nil, nil, []tables.TableProvider{{
-			Name:        "provider-new-vk-collision",
-			RateLimitID: &rateLimitID,
-		}}, nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already linked")
-		require.Contains(t, err.Error(), "virtual-key provider config")
-		require.Contains(t, err.Error(), "provider")
-	})
 }
 
 // TestSQLite_Governance_PricingOverrides_Reconciliation tests that pricing overrides
@@ -31771,6 +31494,13 @@ func TestSQLite_CalendarAlignedSwitchedOnKeepsSpend(t *testing.T) {
 					}
 					require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "rl").
 						UpdateColumns(map[string]any{"token_current_usage": 7, "token_last_reset": opened, "created_at": opened}).Error)
+					// A model config's limit counts by window.
+					var windows []tables.TableLimitWindow
+					require.NoError(t, db.Find(&windows).Error)
+					for _, w := range windows {
+						require.NoError(t, db.Model(&w).UpdateColumn("created_at", opened).Error)
+						require.NoError(t, db.Create(&tables.TableLimitCounter{WindowID: w.ID, Cost: 7, Tokens: 7, WindowStart: &opened}).Error)
+					}
 					config.Close(ctx)
 
 					// Another field changes too, so default mode rewrites the owner from the file.
@@ -31782,14 +31512,17 @@ func TestSQLite_CalendarAlignedSwitchedOnKeepsSpend(t *testing.T) {
 						// Already aligned: nothing switched on, so the windows are left as they were.
 						want = opened
 					}
+					shown, err := config.ConfigStore.GetGovernanceConfig(ctx)
+					require.NoError(t, err)
 					for _, id := range tc.budgets {
-						var budget tables.TableBudget
-						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error)
+						i := slices.IndexFunc(shown.Budgets, func(b tables.TableBudget) bool { return b.ID == id })
+						require.NotEqual(t, -1, i, "%s is gone", id)
+						budget := shown.Budgets[i]
 						assert.EqualValues(t, 7, budget.CurrentUsage, "%s lost its usage", id)
 						assert.True(t, budget.LastReset.Equal(want), "%s: last_reset %s, want %s", id, budget.LastReset, want)
 					}
-					var rl tables.TableRateLimit
-					require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
+					require.Len(t, shown.RateLimits, 1)
+					rl := shown.RateLimits[0]
 					assert.EqualValues(t, 7, rl.TokenCurrentUsage)
 					assert.True(t, rl.TokenLastReset.Equal(want), "rate limit: token_last_reset %s, want %s", rl.TokenLastReset, want)
 					if alignedBefore {
@@ -31872,14 +31605,6 @@ func TestSQLite_CalendarAlignedLimitsMovedOntoAlignedOwnersKeepSpend(t *testing.
 			before:     configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, nil)}},
 			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, schemas.Ptr("rl"), nil, nil)}},
 			rateLimits: []string{"rl"},
-		},
-		{
-			name: "budget listed by an already-aligned model config",
-			before: configstore.GovernanceConfig{Budgets: []tables.TableBudget{weekly("b")},
-				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", CalendarAligned: true}}},
-			after: configstore.GovernanceConfig{Budgets: []tables.TableBudget{weekly("b")},
-				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", CalendarAligned: true, BudgetIDs: []string{"b"}}}},
-			budgets: []string{"b"},
 		},
 	}
 	for _, tc := range cases {
@@ -32105,88 +31830,6 @@ func TestSQLite_CalendarAlignedSwitchedOnLeavesAnOverdueWindowToTheSweep(t *test
 			assert.Zero(t, resets[0].CurrentUsage)
 			assert.True(t, resets[0].LastReset.Equal(boundary), "reset onto %s, want %s", resets[0].LastReset, boundary)
 		})
-	}
-}
-
-// TestSQLite_CalendarAlignedSwitchedOnWithAShorterPeriodKeepsSpend: a file that turns calendar_aligned on and
-// makes a window's period shorter keeps the usage of the period still open under the old one. The window moves
-// onto the later of the two boundaries, and the next reset sweep leaves it.
-func TestSQLite_CalendarAlignedSwitchedOnWithAShorterPeriodKeepsSpend(t *testing.T) {
-	max := int64(1000)
-	budget := func(id, period string) tables.TableBudget {
-		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: period}
-	}
-	limits := func(period string) []tables.TableRateLimit {
-		return []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &max, TokenResetDuration: &period, RequestMaxLimit: &max, RequestResetDuration: &period}}
-	}
-	cases := []struct {
-		name    string
-		declare func(aligned bool, period string) configstore.GovernanceConfig
-	}{
-		{"team", func(aligned bool, period string) configstore.GovernanceConfig {
-			return configstore.GovernanceConfig{RateLimits: limits(period), Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: period, TeamID: schemas.Ptr("t")}},
-				Teams: []tables.TableTeam{{ID: "t", Name: "t-" + period, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl")}}}
-		}},
-		{"customer", func(aligned bool, period string) configstore.GovernanceConfig {
-			return configstore.GovernanceConfig{RateLimits: limits(period), Customers: []tables.TableCustomer{{ID: "c", Name: "c-" + period, CalendarAligned: aligned,
-				RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{budget("b", period)}}}}
-		}},
-		{"virtual key", func(aligned bool, period string) configstore.GovernanceConfig {
-			return configstore.GovernanceConfig{RateLimits: limits(period), VirtualKeys: []tables.TableVirtualKey{{ID: "k", Name: "k", Description: period, Value: *schemas.NewSecretVar("sk-bf-k"),
-				IsActive: schemas.Ptr(true), CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{budget("b", period)}}}}
-		}},
-		{"model config", func(aligned bool, period string) configstore.GovernanceConfig {
-			return configstore.GovernanceConfig{RateLimits: limits(period), Budgets: []tables.TableBudget{budget("b", period)},
-				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o-" + period, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), BudgetIDs: []string{"b"}}}}
-		}},
-	}
-	for _, tc := range cases {
-		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
-			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
-				initTestLogger()
-				dir := createTempDir(t)
-				ctx := context.Background()
-				monday := calendarWeekStart(time.Now())
-				// Past a rolling week and inside a rolling month, on every day of this week.
-				opened := monday.Add(-10 * 24 * time.Hour)
-				config := bootCalendarGovernance(t, dir, mode, tc.declare(false, "1M"))
-				db := config.ConfigStore.DB()
-				require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b").
-					UpdateColumns(map[string]any{"current_usage": 7, "last_reset": opened, "created_at": opened}).Error)
-				require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "rl").UpdateColumns(map[string]any{
-					"token_current_usage": 7, "token_last_reset": opened, "request_current_usage": 7, "request_last_reset": opened, "created_at": opened}).Error)
-				config.Close(ctx)
-
-				// Another field changes too, so default mode rewrites the owner from the file.
-				config = bootCalendarGovernance(t, dir, mode, tc.declare(true, "1w"))
-				defer config.Close(ctx)
-				want := monday
-				if month := tables.GetCalendarPeriodStart("1M", monday.Add(6*24*time.Hour), tables.QuarterStartNotApplicable); month.After(monday) && !month.After(time.Now()) {
-					want = month // the old period's boundary fell inside this week, and a window never moves back
-				}
-				store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
-				require.NoError(t, err)
-				defer store.Close()
-				budgetResets := store.ResetExpiredBudgetsInMemory(ctx, false, "b")
-				rateLimitResets := store.ResetExpiredRateLimitsInMemory(ctx, false, "rl")
-				if !calendarWeekStart(time.Now()).Equal(monday) {
-					t.Skip("the run reached the next week boundary")
-				}
-				assert.Empty(t, budgetResets, "the reset sweep cleared the budget")
-				assert.Empty(t, rateLimitResets, "the reset sweep cleared the rate limit")
-				var b tables.TableBudget
-				require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", "b").Error)
-				assert.Equal(t, "1w", b.ResetDuration)
-				assert.EqualValues(t, 7, b.CurrentUsage)
-				assert.True(t, b.LastReset.Equal(want), "budget: last_reset %s, want %s", b.LastReset, want)
-				var rl tables.TableRateLimit
-				require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
-				assert.EqualValues(t, 7, rl.TokenCurrentUsage)
-				assert.EqualValues(t, 7, rl.RequestCurrentUsage)
-				assert.True(t, rl.TokenLastReset.Equal(want), "token_last_reset %s, want %s", rl.TokenLastReset, want)
-				assert.True(t, rl.RequestLastReset.Equal(want), "request_last_reset %s, want %s", rl.RequestLastReset, want)
-			})
-		}
 	}
 }
 

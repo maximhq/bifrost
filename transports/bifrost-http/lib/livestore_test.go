@@ -728,13 +728,14 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		require.Equal(t, "budget-team", budgets[0].ID, name)
 		require.Equal(t, 50.0, budgets[0].MaxLimit, name)
 
-		_, rateLimits, _ := gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
-		require.Len(t, rateLimits, 1, "%s: the model config holds its rate limit", name)
-		require.Equal(t, "rl-mc", rateLimits[0].ID, name)
-		require.Equal(t, "mc-1", rateLimits[0].OwnerID, name)
-		rateLimit := gs.LoadRateLimit(ctx, "rl-mc")
-		require.NotNil(t, rateLimit, name)
-		require.Equal(t, int64(10), *rateLimit.RequestMaxLimit, name)
+		_, rateLimits, limits := gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
+		require.Empty(t, rateLimits, name)
+		require.Len(t, limits, 1, "%s: the model config holds its limit", name)
+		limit, ok := config.LiveStore.Collections.Limits.Get(limits[0].ID)
+		require.True(t, ok, name)
+		require.Equal(t, "mc-1", limit.ID, name)
+		require.Len(t, limit.Windows, 1, name)
+		require.Equal(t, int64(10), *limit.Windows[0].MaxRequests, name)
 	}
 }
 
