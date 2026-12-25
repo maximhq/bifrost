@@ -395216,6 +395216,117 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Azure count_tokens falls back to NetworkConfig.BaseURL without a key endpoint (#11556)",
+      "description": "Local fixture regression for #11556. Start tests/e2e/api/runners/azure-stream-preamble-fixture.mjs and an isolated gateway using tests/e2e/api/provider_config/azure-count-tokens-baseurl.config.json, then run with azureStreamPreambleFixture=1. The Azure provider has network_config.base_url on the fixture's /base path and its configured key has an explicit endpoint at the fixture root. 600.1 supplies a direct key with no azure_key_config, so CountTokens must use the provider BaseURL and return 13 tokens. 600.2 uses the configured key, so its explicit endpoint must still win over the BaseURL and return 29 tokens.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('azureStreamPreambleFixture') !== '1') {",
+              "  pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "600.1 azure/claude-sonnet-4-5 /v1/responses/input_tokens keyless direct key uses NetworkConfig.BaseURL (azure count tokens baseurl) - #11556",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer test-key"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-sonnet-4-5\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.1 Azure count_tokens returned the expected fixture count', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.equal(13);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.2 azure/claude-sonnet-4-5 /v1/responses/input_tokens explicit key endpoint wins over NetworkConfig.BaseURL (azure count tokens baseurl) - #11556",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-sonnet-4-5\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the capital of France?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.2 Azure count_tokens returned the expected fixture count', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var j = pm.response.json() || {};",
+                  "  pm.expect(j.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.equal(29);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -97,3 +97,140 @@ func BenchmarkAzureChatCompletionURL(b *testing.B) {
 		_ = azureChatCompletionURL(nil, endpoint, request)
 	}
 }
+
+func TestResolveAzureEndpointFallback(t *testing.T) {
+	const (
+		aliasEndpoint = "https://alias.openai.azure.com"
+		keyEndpoint   = "https://key.openai.azure.com"
+		baseURL       = "https://provider.openai.azure.com"
+	)
+	withAliasEndpoint := func(endpoint string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+			Key: "claude-alias",
+			Config: &schemas.AliasConfig{
+				AzureAliasCfg: &schemas.AzureAliasCfg{Endpoint: schemas.NewSecretVar(endpoint)},
+			},
+		})
+		return ctx
+	}
+	withKeyEndpoint := func(endpoint string) schemas.Key {
+		return schemas.Key{AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar(endpoint)}}
+	}
+	const unresolvedEnv = "BIFROST11556_UNSET_AZURE_ENDPOINT"
+	t.Setenv(unresolvedEnv, "")
+	unresolvedKeyEndpoint := schemas.Key{
+		AzureKeyConfig: &schemas.AzureKeyConfig{
+			Endpoint: *schemas.NewSecretVar("env." + unresolvedEnv),
+		},
+	}
+
+	cases := []struct {
+		name    string
+		ctx     *schemas.BifrostContext
+		key     schemas.Key
+		baseURL string
+		want    string
+	}{
+		{
+			name:    "alias endpoint beats key and base URL",
+			ctx:     withAliasEndpoint(aliasEndpoint),
+			key:     withKeyEndpoint(keyEndpoint),
+			baseURL: baseURL,
+			want:    aliasEndpoint,
+		},
+		{
+			name:    "key endpoint beats base URL",
+			key:     withKeyEndpoint(keyEndpoint),
+			baseURL: baseURL,
+			want:    keyEndpoint,
+		},
+		{
+			name:    "empty alias endpoint falls through to key",
+			ctx:     withAliasEndpoint(""),
+			key:     withKeyEndpoint(keyEndpoint),
+			baseURL: baseURL,
+			want:    keyEndpoint,
+		},
+		{
+			name:    "empty key endpoint falls back to base URL",
+			key:     withKeyEndpoint(""),
+			baseURL: baseURL,
+			want:    baseURL,
+		},
+		{
+			name:    "unresolved key endpoint reference fails closed",
+			key:     unresolvedKeyEndpoint,
+			baseURL: baseURL,
+			want:    "",
+		},
+		{
+			name:    "keyless call falls back to trimmed base URL",
+			key:     schemas.Key{},
+			baseURL: "  " + baseURL + "///  ",
+			want:    baseURL,
+		},
+		{
+			name:    "empty alias and key endpoints fall back to base URL",
+			ctx:     withAliasEndpoint(""),
+			key:     withKeyEndpoint(""),
+			baseURL: baseURL,
+			want:    baseURL,
+		},
+		{
+			name:    "no endpoint and no base URL",
+			key:     schemas.Key{},
+			baseURL: "",
+			want:    "",
+		},
+		{
+			name:    "whitespace-only base URL is unset",
+			key:     schemas.Key{},
+			baseURL: "  /  ",
+			want:    "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveAzureEndpoint(tc.ctx, tc.key, tc.baseURL); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkResolveAzureEndpoint(b *testing.B) {
+	const (
+		aliasEndpoint = "https://alias.openai.azure.com"
+		keyEndpoint   = "https://key.openai.azure.com"
+		baseURL       = "https://provider.openai.azure.com"
+	)
+	aliasCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	aliasCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key: "claude-alias",
+		Config: &schemas.AliasConfig{
+			AzureAliasCfg: &schemas.AzureAliasCfg{Endpoint: schemas.NewSecretVar(aliasEndpoint)},
+		},
+	})
+	key := schemas.Key{
+		AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar(keyEndpoint)},
+	}
+	cases := []struct {
+		name    string
+		ctx     *schemas.BifrostContext
+		key     schemas.Key
+		baseURL string
+	}{
+		{name: "alias", ctx: aliasCtx, key: key, baseURL: baseURL},
+		{name: "key", key: key, baseURL: baseURL},
+		{name: "baseURL", key: schemas.Key{}, baseURL: baseURL},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = resolveAzureEndpoint(tc.ctx, tc.key, tc.baseURL)
+			}
+		})
+	}
+}

@@ -50,7 +50,7 @@ func (provider *AzureProvider) SupportsRealtimeAPI() bool {
 func (provider *AzureProvider) RealtimeWebSocketURL(ctx *schemas.BifrostContext, key schemas.Key, model, intent string) (string, *schemas.BifrostError) {
 	if useVoiceLiveEndpoints(ctx, key) {
 		// A Voice Live alias can name its own resource, so its endpoint wins over the key's.
-		endpoint := strings.TrimRight(strings.TrimSpace(resolveAzureEndpoint(ctx, key)), "/")
+		endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 		if endpoint == "" {
 			return "", newAzureRealtimeError(fasthttp.StatusBadRequest, "invalid_request_error", "azure realtime requires a configured endpoint", nil)
 		}

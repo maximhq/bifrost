@@ -398,7 +398,7 @@ func (provider *AzureProvider) getAzureSpeechAuthHeaders(ctx *schemas.BifrostCon
 
 // listSpeechVoices returns the text to speech voices the key's Azure AI Speech region serves.
 func (provider *AzureProvider) listSpeechVoices(ctx *schemas.BifrostContext, key schemas.Key) ([]AzureSpeechVoice, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -442,7 +442,7 @@ func (provider *AzureProvider) listSpeechVoices(ctx *schemas.BifrostContext, key
 // prepareSpeechSynthesisRequest writes an Azure AI Speech text to speech call onto req and
 // returns the SSML body it carries and the model Azure serves when it differs from the requested one.
 func (provider *AzureProvider) prepareSpeechSynthesisRequest(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostSpeechRequest, req *fasthttp.Request) ([]byte, *string, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -689,7 +689,7 @@ func (provider *AzureProvider) speechSynthesisStream(ctx *schemas.BifrostContext
 // speechTranscription serves speech to text on Azure AI Speech fast transcription: the audio and a
 // JSON definition go out as multipart, and the phrases come back with offsets in milliseconds.
 func (provider *AzureProvider) speechTranscription(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostTranscriptionRequest) (*schemas.BifrostTranscriptionResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
@@ -1022,7 +1022,7 @@ func azureSpeechAudioSeconds(audio []byte) (float64, bool) {
 // speechShortAudioTranscription serves the "short-audio" model on the Azure AI Speech short audio
 // endpoint: the audio is the body and the options go in the query string.
 func (provider *AzureProvider) speechShortAudioTranscription(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostTranscriptionRequest) (*schemas.BifrostTranscriptionResponse, *schemas.BifrostError) {
-	endpoint := resolveAzureEndpoint(ctx, key)
+	endpoint := resolveAzureEndpoint(ctx, key, provider.networkConfig.BaseURL)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
 	}
