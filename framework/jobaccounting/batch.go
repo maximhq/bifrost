@@ -812,6 +812,9 @@ func usageFromValue(value interface{}) (*schemas.BifrostLLMUsage, error) {
 		PromptTokensDetails struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		InputTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
 		Cost *schemas.BifrostCost `json:"cost,omitempty"`
 	}
 	if err := sonic.Unmarshal(bytes, &usage); err != nil {
@@ -843,7 +846,9 @@ func usageFromValue(value interface{}) (*schemas.BifrostLLMUsage, error) {
 	//     discount applies at pricing time.
 	// A provider emits one convention or the other, never both.
 	cacheReadTokens := usage.CacheReadInputTokens + usage.CacheReadInputTokensCamel
-	inclusiveCacheReadTokens := usage.PromptTokensDetails.CachedTokens
+	// Responses uses input_tokens_details instead. Both fields describe the
+	// same inclusive breakdown, so never sum them when both are present.
+	inclusiveCacheReadTokens := firstNonZero(usage.PromptTokensDetails.CachedTokens, usage.InputTokensDetails.CachedTokens)
 
 	promptTokens := firstNonZero(usage.PromptTokens, usage.InputTokensSnake, usage.InputTokensCamel) + cacheReadTokens + cacheWriteTokens
 	completionTokens := firstNonZero(usage.CompletionTokens, usage.OutputTokensSnake, usage.OutputTokensCamel)

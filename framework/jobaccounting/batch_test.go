@@ -1617,6 +1617,21 @@ func TestUsageFromValue_CacheTokenConventions(t *testing.T) {
 		assert.Equal(t, 400, usage.PromptTokensDetails.CachedReadTokens)
 	})
 
+	t.Run("openai responses cached_tokens is inclusive of input_tokens", func(t *testing.T) {
+		usage, err := usageFromValue(map[string]interface{}{
+			"input_tokens":         1932,
+			"output_tokens":        187,
+			"total_tokens":         2119,
+			"input_tokens_details": map[string]interface{}{"cached_tokens": 1929},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1932, usage.PromptTokens)
+		assert.Equal(t, 187, usage.CompletionTokens)
+		assert.Equal(t, 2119, usage.TotalTokens)
+		require.NotNil(t, usage.PromptTokensDetails)
+		assert.Equal(t, 1929, usage.PromptTokensDetails.CachedReadTokens)
+	})
+
 	t.Run("anthropic cache_read_input_tokens is exclusive of input_tokens", func(t *testing.T) {
 		usage, err := usageFromValue(map[string]interface{}{
 			"input_tokens":            600, // excludes the 400 cached
