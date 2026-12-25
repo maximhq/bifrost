@@ -44,19 +44,19 @@ func TestProviderKeyReloadsBringTheirWriteIntoMemory(t *testing.T) {
 
 	added := reloadTestKey("k2", 1)
 	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
-	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, added))
 	rec, ok := server.Config.LiveStore.Collections.ProviderKeys.Get("k2")
 	require.True(t, ok, "the added key is in memory")
 	require.Equal(t, "sk-k2", rec.Key.Value.GetValue())
 
 	updated := reloadTestKey("k2", 3)
 	require.NoError(t, store.UpdateProviderKey(ctx, reloadTestProvider, "k2", updated))
-	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, updated))
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, updated))
 	weight, _ := heldKeyWeight(server, "k2")
 	require.Equal(t, 3.0, weight, "memory holds the update as written")
 
 	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 	_, ok = heldKeyWeight(server, "k2")
 	require.False(t, ok, "the deleted key is gone from memory")
 	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
@@ -77,14 +77,14 @@ func TestProviderKeyReloadsRetryAFailedReread(t *testing.T) {
 	added := reloadTestKey("k2", 1)
 	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
 	reads.left.Store(1)
-	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added), "the retry reads the key")
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, added), "the retry reads the key")
 	_, ok := heldKeyWeight(server, "k2")
 	require.True(t, ok, "the retried read is published")
 
 	updated := reloadTestKey("k2", 5)
 	require.NoError(t, store.UpdateProviderKey(ctx, reloadTestProvider, "k2", updated))
 	reads.left.Store(-1)
-	err := server.OnKeyUpdated(shortDeadline(t), reloadTestProvider, updated)
+	err := server.ReloadProviderKey(shortDeadline(t), reloadTestProvider, updated)
 	reads.left.Store(0)
 	require.Error(t, err)
 	require.True(t, lib.IsSavedNotApplied(err), "the update is saved but not loaded: %v", err)
@@ -106,7 +106,7 @@ func TestProviderKeyDeleteDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 		_ = tx.AddError(errors.New("database unreachable"))
 	}))
 
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 	require.Zero(t, failed.Load(), "the removal read nothing")
 	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
 	require.NoError(t, err)
@@ -141,16 +141,14 @@ func TestProviderAndKeyReloadsRearmTheComplexityClassifier(t *testing.T) {
 	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{recorder})
 	store := server.Config.ConfigStore
 
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true))
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, false))
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider))
 	added := reloadTestKey("k2", 1)
 	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
-	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
-	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, added))
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, added))
 	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 
-	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
+	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
 }
 
 // TestReloadProviderBuildsAnAddedOrEditedProvider checks the provider reload builds the provider's
@@ -161,12 +159,12 @@ func TestReloadProviderBuildsAnAddedOrEditedProvider(t *testing.T) {
 	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, nil, true)
 	require.NoError(t, server.Client.RemoveProvider(reloadTestProvider))
 
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true))
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider))
 	require.Contains(t, runningProviders(t, server), reloadTestProvider, "an added provider is built at once")
 
 	// A client that is shutting down refuses every build.
 	server.Client.Shutdown()
-	err := server.ReloadProvider(ctx, reloadTestProvider, false)
+	err := server.ReloadProvider(ctx, reloadTestProvider)
 	require.True(t, lib.IsNotApplied(err), "a refused build is not applied: %v", err)
 	require.True(t, lib.IsSavedNotApplied(err), "the route answers it as saved but not applied: %v", err)
 	require.Contains(t, err.Error(), "shutting down")
@@ -194,7 +192,7 @@ func TestReloadProviderStopsAProviderWhoseRowIsGone(t *testing.T) {
 	require.Contains(t, configured, reloadTestProvider, "fixture check: the client runs the provider")
 
 	require.NoError(t, server.Config.ConfigStore.DeleteProvider(ctx, reloadTestProvider))
-	require.ErrorIs(t, server.ReloadProvider(ctx, reloadTestProvider, false), lib.ErrNotFound)
+	require.ErrorIs(t, server.ReloadProvider(ctx, reloadTestProvider), lib.ErrNotFound)
 	require.False(t, server.Config.IsProviderConfigured(reloadTestProvider), "the record leaves memory")
 	configured, err = server.Client.GetConfiguredProviders()
 	require.NoError(t, err)

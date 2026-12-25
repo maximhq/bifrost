@@ -484,7 +484,7 @@ func withUserLimitsGuidance(out map[string]any) map[string]any {
 	if profiles, _ := out["profiles"].([]map[string]any); len(profiles) == 0 {
 		out["guidance"] = "No access profile is attached to this user, so nothing caps their spend at the user level. A budget on a key they use, or on their team, customer or business unit, may still apply."
 	} else {
-		out["guidance"] = "remaining_usd is max_limit_usd minus current_usage_usd, per budget, in US dollars, and resets reset_duration after last_reset. An inactive or expired profile does not cap anything. Report each profile by name."
+		out["guidance"] = "remaining_usd is max_limit_usd minus current_usage_usd, per budget, in US dollars, and resets reset_duration after last_reset; a budget whose reset_duration is never does not reset. An inactive or expired profile does not cap anything. Report each profile by name."
 	}
 	return out
 }

@@ -44,17 +44,25 @@ const (
 // is nil (see defaultModelRouterRouting). A config.json entry that omits
 // either leaves the stored one as it is.
 type ModelRouter struct {
-	ID                       string                  `json:"id"`
-	Name                     string                  `json:"name"`
-	Description              string                  `json:"description,omitempty"`
-	Mode                     string                  `json:"mode,omitempty"`                        // "classifier" (the default) or "conditional"
-	Meta                     *tables.ModelRouterMeta `json:"-"`                                     // set by the upgrade from routing rules; see tables.ModelRouterMeta
-	MigratedFromRoutingRules bool                    `json:"migrated_from_routing_rules,omitempty"` // read-only, derived from Meta on every read
+	ID                       string                    `json:"id"`
+	Name                     string                    `json:"name"`
+	Description              string                    `json:"description,omitempty"`
+	Mode                     string                    `json:"mode,omitempty"`                        // "classifier" (the default) or "conditional"
+	Migration                *ModelRouterFileMigration `json:"migration,omitempty"`                   // consumed only when loading config.json
+	Meta                     *tables.ModelRouterMeta   `json:"-"`                                     // immutable migration metadata, see tables.ModelRouterMeta
+	MigratedFromRoutingRules bool                      `json:"migrated_from_routing_rules,omitempty"` // read-only, derived from Meta on every read
 	// Classifier settings, flattened into the router's JSON; a conditional router keeps the defaults.
 	ComplexityAnalyzerConfig
 	Targets    []tables.TableModelRouterTarget `json:"targets,omitempty"` // a classifier router's model per tier, or a conditional router's targets; written by SetModelRouterTargets
 	Routing    *ModelRouterRouting             `json:"routing,omitempty"` // which requests it takes; written by SetModelRouterRouting
 	ConfigHash string                          `json:"-"`                 // hash of the config.json entry's name, description, targets and routing last applied
+}
+
+// ModelRouterFileMigration carries the migration CLI's hints across a file
+// reload. Neither field is part of the router's settings or its file hash.
+type ModelRouterFileMigration struct {
+	PreviousPriority *int   `json:"previous_priority,omitempty"`
+	ChainGroup       string `json:"chain_group,omitempty"`
 }
 
 // ValidateModelRouterIdentity trims a router's id, name and description in
@@ -250,6 +258,10 @@ func modelRouterToTable(r *ModelRouter) (*tables.TableModelRouter, error) {
 				row.SuggestionsTierCriteriaJSON = bifrost.Ptr(string(criteria))
 			}
 		}
+		if e := g.Embedding; e != nil {
+			row.SuggestionsEmbeddingProvider = bifrost.Ptr(string(e.Provider))
+			row.SuggestionsEmbeddingModel = bifrost.Ptr(e.Model)
+		}
 		if sc := g.Schedule; sc != nil {
 			row.SuggestionsScheduleEvery = bifrost.Ptr(sc.Every)
 			if sc.StartAt != nil {
@@ -366,6 +378,16 @@ func modelRouterFromTable(row *tables.TableModelRouter) (*ModelRouter, error) {
 				if err := json.Unmarshal([]byte(raw), &suggestions.Tier.Criteria); err != nil {
 					return nil, fmt.Errorf("%w: model router %q suggestions tier criteria: %w", ErrConfigUnreadable, row.ID, err)
 				}
+			}
+		}
+		// Released gateways do not know the embedding columns, so one that
+		// moves a decision router to another classifier leaves them as they
+		// were; they are read only while the router is a decision router, the
+		// only kind an embedding model is valid on.
+		if row.SuggestionsEmbeddingProvider != nil && row.Classifier == ComplexityClassifierDecision {
+			suggestions.Embedding = &ComplexitySuggestionsEmbedding{
+				Provider: schemas.ModelProvider(*row.SuggestionsEmbeddingProvider),
+				Model:    valueOrZero(row.SuggestionsEmbeddingModel),
 			}
 		}
 		cfg.Suggestions = suggestions
@@ -588,7 +610,7 @@ func prepareModelRouter(router *ModelRouter) (ModelRouter, error) {
 		return r, nil
 	}
 	normalized := r.ComplexityAnalyzerConfig.Normalized()
-	if err := normalized.Validate(); err != nil {
+	if err := normalized.ValidateForSave(); err != nil {
 		return ModelRouter{}, err
 	}
 	r.ComplexityAnalyzerConfig = normalized

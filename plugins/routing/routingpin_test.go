@@ -494,10 +494,10 @@ func TestRouterTarget_SkippedFallbackIsLogged(t *testing.T) {
 // not read as a fallback that silently never ran. The chain itself is left as the router wrote it,
 // and a request carrying no access has nothing to report.
 func TestPreRequestHook_FallbackOutsideAccessIsLogged(t *testing.T) {
-	vkAccess := grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, []schemas.ProviderPermit{
+	vkAccess := grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
 		{Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"}, KeyIDs: schemas.WhiteList{"*"}},
 		{Provider: "anthropic", AllowedModels: schemas.WhiteList{"claude-sonnet-4"}, KeyIDs: schemas.WhiteList{"*"}},
-	}, nil)}, "", nil, grant.Union, nil)
+	}))}, "", nil, grant.Union, nil)
 	cases := []struct {
 		name         string
 		access       schemas.Access
@@ -549,9 +549,9 @@ func TestPreRequestHook_FallbackOutsideAccessIsLogged(t *testing.T) {
 // will be refused.
 func TestPreRequestHook_LargePayloadDoesNotWarnAboutDroppedFallbacks(t *testing.T) {
 	governance := NewMockGovernance()
-	governance.Access = grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, []schemas.ProviderPermit{
+	governance.Access = grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
 		{Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"}, KeyIDs: schemas.WhiteList{"*"}},
-	}, nil)}, "", nil, grant.Union, nil)
+	}))}, "", nil, grant.Union, nil)
 	plugin, _ := pinRouterPlugin(t, governance, "Large Payload Router", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
 		Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1,
 	}, configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Groq, Model: "llama-3.1-8b-instant"}})
@@ -575,10 +575,10 @@ func TestPreRequestHook_LargePayloadDoesNotWarnAboutDroppedFallbacks(t *testing.
 // runs, on a chain the access allows in full: the common case, which logs nothing.
 func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 	governance := NewMockGovernance()
-	governance.Access = grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, []schemas.ProviderPermit{
+	governance.Access = grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
 		{Provider: "anthropic", AllowedModels: schemas.WhiteList{"claude-sonnet-4"}, KeyIDs: schemas.WhiteList{"*"}},
 		{Provider: "groq", AllowedModels: schemas.WhiteList{"llama-3.1-8b-instant"}, KeyIDs: schemas.WhiteList{"*"}},
-	}, nil)}, "", nil, grant.Union, nil)
+	}))}, "", nil, grant.Union, nil)
 	plugin := &RoutingPlugin{governance: governance}
 	fallbacks := []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude-sonnet-4"}, {Provider: schemas.Groq, Model: "llama-3.1-8b-instant"}}
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now())

@@ -1477,6 +1477,76 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// ── Model catalog wiring / list-models-timeout aggregate assertion ────────────
+const modelCatalogWiring = JSON.parse(
+  readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),
+);
+
+// The /v1/models assertion of the list-models-timeout scenario, run against a canned response.
+// It returns whether the step's pm.test passed and the request it jumped to on failure.
+const aggregateAssertion = (() => {
+  const folder = modelCatalogWiring.item.find((item) => item.name.startsWith("List-models upstream cut off by the page deadline"));
+  assert.ok(folder, "no list-models-timeout scenario in the model-catalog wiring collection");
+  const request = folder.item.find((item) => !item.item && item.name.includes("aggregate keeps last-known models"));
+  assert.ok(request, "no aggregate assertion in the list-models-timeout scenario");
+  return listenScript(request, "test");
+})();
+const timeoutModel = JSON.parse(aggregateAssertion.match(/var expectSubset = (\[.*\]);/)[1])[0];
+const timeoutProvider = "catwiring-list-models-timeout-run7";
+
+function runAggregateAssertion({ responseTime, body, variables = {} }) {
+  const vars = { run_id: "run7", ...variables };
+  const result = { passed: null, nextRequest: null };
+  const pm = {
+    variables: { get: (key) => vars[key] },
+    response: { code: 200, responseTime, text: () => JSON.stringify(body), json: () => body },
+    test: (name, fn) => {
+      try {
+        fn();
+        result.passed = true;
+      } catch {
+        result.passed = false;
+      }
+    },
+    execution: { setNextRequest: (name) => { result.nextRequest = name; } },
+  };
+  new Function("pm", aggregateAssertion)(pm);
+  return result;
+}
+
+const failedStatus = (provider) => ({ provider, status: "list_models_failed", error: { error: { message: "page deadline" } } });
+const validAggregate = {
+  data: [{ id: `${timeoutProvider}/${timeoutModel}` }, { id: "openai/gpt-4o" }],
+  key_statuses: [failedStatus(timeoutProvider)],
+};
+
+test("model-catalog-wiring: a 10s aggregate with the last-known model and a failed status passes", () => {
+  const result = runAggregateAssertion({ responseTime: 10050, body: validAggregate, variables: { clean_server: "true" } });
+  assert.strictEqual(result.passed, true);
+  assert.strictEqual(result.nextRequest, null);
+});
+
+test("model-catalog-wiring: an aggregate faster than the page deadline is rejected", () => {
+  const result = runAggregateAssertion({ responseTime: 40, body: validAggregate, variables: { clean_server: "true" } });
+  assert.strictEqual(result.passed, false);
+  assert.ok(result.nextRequest, "a failed assertion must jump to the scenario cleanup");
+});
+
+test("model-catalog-wiring: an aggregate past the upper bound is rejected on a clean server only", () => {
+  assert.strictEqual(runAggregateAssertion({ responseTime: 14000, body: validAggregate, variables: { clean_server: "true" } }).passed, false);
+  assert.strictEqual(runAggregateAssertion({ responseTime: 14000, body: validAggregate }).passed, true);
+});
+
+test("model-catalog-wiring: an aggregate missing the last-known model is rejected", () => {
+  const body = { ...validAggregate, data: [{ id: "openai/gpt-4o" }] };
+  assert.strictEqual(runAggregateAssertion({ responseTime: 10050, body, variables: { clean_server: "true" } }).passed, false);
+});
+
+test("model-catalog-wiring: a failed status for another provider does not satisfy the assertion", () => {
+  const body = { ...validAggregate, key_statuses: [failedStatus("openai")] };
+  assert.strictEqual(runAggregateAssertion({ responseTime: 10050, body, variables: { clean_server: "true" } }).passed, false);
+});
+
 // Exercise provider-harness assertions with valid and misleading wire responses.
 // A no-op expect chain would hide these regressions, so this sandbox evaluates
 // the small Chai subset used by the scripts and records real assertion failures.
@@ -1761,6 +1831,39 @@ test("provider-prefix-registration: wrong provider, unexpected status, and non-J
     ctx.run("test");
     assert.ok(ctx.state.failures.length > 0, `${failure} silently passed`);
     assert.strictEqual(ctx.state.calls.filter((call) => call.method === "DELETE").length, 3);
+  }
+});
+
+// The streamed replay rows of the responses-required-replay folder, run against a stream body;
+// returns the names of the pm.test blocks that failed.
+const replayFolder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find((item) => item.name.includes("(responses-required-replay)"));
+function replayStreamRow(prefix, body) {
+  assert.ok(replayFolder, "the responses-required-replay folder is missing");
+  const row = replayFolder.item.find((item) => item.name.startsWith(prefix));
+  assert.ok(row, `row ${prefix} is missing`);
+  const failures = [];
+  const expect = (actual, message) => {
+    const c = {};
+    c.to = c.be = c.that = c.is = c;
+    c.equal = (want) => assert.strictEqual(actual, want, message);
+    c.eql = (want) => assert.deepStrictEqual(actual, want, message);
+    c.an = (type) => { assert.ok(type === "array" ? Array.isArray(actual) : actual !== null && typeof actual === type, message); return c; };
+    Object.defineProperty(c, "not", { get: () => ({ empty: assert.ok(actual.length > 0, message) }) });
+    return c;
+  };
+  const pm = { response: { code: 200, text: () => body }, expect, test: (name, fn) => { try { fn(); } catch (error) { failures.push(name); } } };
+  new Function("pm", listenScript(row, "test"))(pm);
+  return failures;
+}
+
+test("responses-required-replay: a streamed replay must end with [DONE]", () => {
+  const raw = { input: [], reasoning: { effort: "low" }, tools: [{ type: "function", name: "get_weather" }] };
+  const tool = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "get_weather", arguments: "" } }] } }], extra_fields: { converted_request_type: "responses" } })}\n\n`;
+  const args = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "{}" } }] } }], extra_fields: { converted_request_type: "responses", raw_request: raw } })}\n\n`;
+  for (const prefix of ["590.2 ", "590.4 "]) {
+    const tag = prefix.trim();
+    assert.deepStrictEqual(replayStreamRow(prefix, tool + args + "data: [DONE]\n\n\n"), [], `${tag}: a complete stream`);
+    assert.deepStrictEqual(replayStreamRow(prefix, tool + "data: [DONE]\n\n" + args), [`${tag} stream terminates with [DONE]`], `${tag}: a delta after [DONE]`);
   }
 });
 

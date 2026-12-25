@@ -38,3 +38,8 @@ func (r *clientCredentialsResolver) ForceRefresh(ctx *schemas.BifrostContext, co
 func (r *clientCredentialsResolver) AdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig) (http.Header, error) {
 	return sharedAdminConnectionHeaders(ctx, config, schemas.MCPAuthTypeClientCredentials, r.ConnectionHeaders)
 }
+
+// TryAdminConnectionHeaders: see tryAdminHeadersOnce.
+func (r *clientCredentialsResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	return tryAdminHeadersOnce(ctx, config, r.AdminConnectionHeaders, try)
+}

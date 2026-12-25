@@ -1,0 +1,39 @@
+---
+title: "v1.1.1"
+description: "Edge v1.1.1 changelog - 2026-12-17"
+---
+
+<Update label="Bifrost Edge" description="v1.1.1">
+
+## Changelog
+
+v1.1.1 routes Antigravity Desktop model calls from business seats and Cloud-billed projects through the gateway, and adds effort levels to the Antigravity model list. It also adds Remote Desktop support on Windows and ships a broad set of security hardening fixes for the local service, its keys and its files.
+
+## ✨ Features
+
+- **Antigravity Desktop Business and Cloud-Billed Accounts** - Model calls from Antigravity Desktop business seats and Cloud-billed projects now go through the gateway, not only Cloud Code calls. Edge recognises the business, single-region and region-label Google endpoints in both TUN and TRP modes, and maps native Google model IDs to gateway models. Licence, quota and search calls stay on the native route.
+- **Antigravity Business Seat Models** - Edge learns each seat's model table from Antigravity's config call and picks the gateway model by model member or experience. Each turn stays pinned to its catalog entry and the session that admitted it. Seat config outcomes are logged.
+- **Antigravity Effort Levels** - The Antigravity Desktop model list offers effort levels for each model, and Cloud Code model calls accept the effort level keys Antigravity sends.
+- **Windows Logs Details Pane** - The Logs page in the Windows Edge window shows a details pane beside the list, with the request timeline, the parsed fields and the raw line. The level filter is a dropdown that shows a count for each level.
+
+## 🐞 Fixed
+
+- **Windows Remote Desktop** - Edge on Windows works for a user signed in through Remote Desktop. The tray starts in that session, and requests are no longer refused when nobody is at the physical console.
+- **Local Service Access** - Each allowed user is admitted to the background service by name, the Windows connection list names only the signed-in user, a client is identified from its connection, and a client talks only to the signed Edge service.
+- **MCP Tool Policy Answers** - The background service signs each MCP tool policy answer, the MCP helper refuses any other, and an answer is kept only for a limited time. MCP tool listing requests stay on the configured server.
+- **Developer Toggles** - Developer toggles can be changed only by an administrator when the service runs with elevated rights.
+- **Saved Configuration Keys** - The saved configuration is accepted only under a secret key. Key files are private, verified on the file that is read, and never replaced when they cannot be read. On macOS, Edge keychain items are readable only by Edge.
+- **File Ownership and Access** - Shell startup files keep their mode, owner and group. Existing user directories are left alone. On Windows, users get no access to the data directory, and each log file states its own access.
+- **Uninstall Cleanup** - Uninstall removes only what Edge recorded at install. On Windows, uninstall stops and reports it when it cannot undo a system change Edge made, instead of finishing half done.
+- **Aborted macOS Uninstall** - A macOS uninstall that stops before removing Edge restarts the Edge service and tray, so Edge keeps working until the uninstall is retried.
+- **MCP Endpoint Start** - The local MCP endpoint starts even when its policy key file cannot be replaced.
+- **Denied MCP Server Backups** - A denied MCP server is removed from a client's config only after its backup is saved to disk, and an existing backup Edge cannot read is kept, never overwritten.
+- **Legacy MCP Helper Cleanup** - Client configs written as JSON with comments are read correctly when Edge decides whether old MCP helpers can be removed.
+- **Saved Session Rekeying** - Rekeying saved gateway chats and sessions closes each old file before replacing it.
+- **Claude Model List in Pass-Through Mode** - Claude Desktop's Code tab model picker follows the `claude-code-desktop` routing key, so a tab in pass-through mode keeps its own model list.
+- **Cursor Chat Window Model Picker** - The model picker in Cursor's separate chat window is no longer locked to one model on a free Cursor plan while Cursor routing is on.
+- **Linux Route Selection** - Large Linux route priorities are no longer read as negative values, so they can no longer win route selection.
+- **Proxy Buffer Sizing** - Buffers for Claude chat history, Claude Desktop chat lists and the Codex request stream are sized safely.
+- **Dependency Updates** - Edge builds with Go 1.27.5 and updates `golang.org/x` packages and `pion/dtls` (v3.1.16). The release gate also checks forked dependencies against upstream advisories.
+
+</Update>
