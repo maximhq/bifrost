@@ -1689,6 +1689,23 @@ expect_render_failure "gateways: enabled telemetry needs a destination" "destina
   --set "$GW.issuerUrl=https://bifrost.example.com" --set "$GW.gateways.claudeCode.enabled=true" \
   --set "$GW.gateways.claudeCode.telemetry.enabled=true"
 
+# Weaviate's HTTP client expects host:port. The bundled Service listens on 8080,
+# while an external host must be preserved exactly as configured.
+echo ""
+echo -e "${CYAN}🧭 Testing Weaviate vector store...${NC}"
+echo "---------------------------------------------------"
+check_config "Weaviate: bundled Service includes its HTTP port" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "bifrost-weaviate:8080", "config: %r" % c' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.enabled=true
+check_config "Weaviate: external host is preserved unchanged" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "weaviate.example.com:443", "config: %r" % c' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true \
+  --set vectorStore.weaviate.external.host=weaviate.example.com:443
+
 # pgvector renders its own Postgres connection: the external block when enabled,
 # otherwise the chart's PostgreSQL, and refuses to render with neither.
 echo ""
