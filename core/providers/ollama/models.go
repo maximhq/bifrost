@@ -113,6 +113,9 @@ func ollamaModelCapabilities(capabilities []string) ([]string, []string, bool) {
 	for _, capability := range capabilities {
 		switch capability {
 		case "completion":
+			if methods == nil {
+				methods = make([]string, 0, 7)
+			}
 			methods = appendUniqueString(methods, string(schemas.ChatCompletionRequest))
 			methods = appendUniqueString(methods, string(schemas.ChatCompletionStreamRequest))
 			methods = appendUniqueString(methods, string(schemas.ResponsesRequest))
