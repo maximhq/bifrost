@@ -8761,6 +8761,14 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			baseProvider = cfg.BaseProviderType
 		}
 		req.Context.SetValue(schemas.BifrostContextKeyIsCustomProvider, !IsStandardProvider(baseProvider))
+		// A custom provider whose base type is a known provider keeps its own name here: without
+		// it, nothing downstream can tell that provider from the built-in one it wraps, and the
+		// OpenAI-specific defaults are applied to an upstream that is not OpenAI.
+		if cfg := config.CustomProviderConfig; cfg != nil {
+			req.Context.SetValue(schemas.BifrostContextKeyCustomProviderKey, string(provider.GetProviderKey()))
+		} else {
+			req.Context.ClearValue(schemas.BifrostContextKeyCustomProviderKey)
+		}
 		// Lets downstream converters resolve a custom provider key back to the built-in provider it wraps.
 		req.Context.SetValue(schemas.BifrostContextKeyBaseProviderType, baseProvider)
 		// Re-stamped per attempt so a fallback cannot inherit the previous provider's opt-in.
