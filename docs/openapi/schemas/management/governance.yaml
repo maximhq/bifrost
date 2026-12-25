@@ -957,7 +957,11 @@ UpdateVirtualKeyRequest:
               additionalProperties: false
           key_ids:
             type: array
-            description: Provider API key IDs allowed for this config. `["*"]` allows every key for the provider; an empty or omitted array denies all keys.
+            description: >-
+              Provider API key IDs allowed for this config. When updating an existing config by `id`,
+              omit `key_ids` to preserve its current key selection. For a new config (no `id`),
+              omitting `key_ids` denies all keys. Send `[]` to deny all keys or `["*"]` to allow
+              every key for the provider.
             items:
               type: string
     mcp_configs:
