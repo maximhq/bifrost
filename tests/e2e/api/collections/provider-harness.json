@@ -395216,6 +395216,310 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Custom provider keeps reasoning_effort on the Responses wire (#11590 / PR #11698)",
+      "description": "Regression for the custom-provider side of #11590: the OpenAI effort ladder is OpenAI's catalog and must not rewrite a custom provider's reasoning.effort, because that upstream names its own levels.\n\nProduction path: POST /v1/responses -> ToOpenAIResponsesRequest -> normalizeReasoningEffortForRequest; before the fix a custom provider with base_provider_type openai and no datasheet row for the model left with minimal rewritten to low, max to xhigh, and none rewritten back to low by the can-disable check.\n\nCases 600.1-600.4 (openai_effort_custom, an OpenAI-based custom provider, model effort-echo, which has no datasheet row) pin that the client's level reaches the upstream unchanged, non-streamed and streamed.\n\nCases 600.5 and 600.6 are the controls: a built-in openai provider with the same row-less model still normalizes minimal to low, and a custom provider whose model does have a datasheet row (gpt-5.1) still follows that row, so the pass-through never overrides an operator's or the catalog's statement of what the model takes.\n\nServed by tests/e2e/api/runners/responses-effort-fixture.mjs on an isolated profile, tests/e2e/api/provider_config/responses-effort.config.json; skipped unless responsesEffortFixture=1.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('responsesEffortFixture') !== '1') {",
+              "  pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "600.1 openai_effort_custom/effort-echo /v1/responses reasoning.effort=minimal reaches the upstream unchanged - #11590",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effort_custom/effort-echo\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"max_output_tokens\": 128\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.1 request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "// The fixture answers \"effort=<value>\" with the effort its request body carried, so the",
+                  "// assistant text is the outgoing reasoning.effort as the upstream saw it.",
+                  "pm.test('600.1 minimal reached the upstream unchanged', function () {",
+                  "  var text = '';",
+                  "  try { text = pm.response.json().output[0].content[0].text || ''; } catch (e) {}",
+                  "  pm.expect(text, 'the upstream received: ' + pm.response.text()).to.eql('effort=minimal');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.2 openai_effort_custom/effort-echo /v1/responses reasoning.effort=max reaches the upstream unchanged - #11590",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effort_custom/effort-echo\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"max\"\n  },\n  \"max_output_tokens\": 128\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.2 request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "// The fixture answers \"effort=<value>\" with the effort its request body carried, so the",
+                  "// assistant text is the outgoing reasoning.effort as the upstream saw it.",
+                  "pm.test('600.2 max reached the upstream unchanged', function () {",
+                  "  var text = '';",
+                  "  try { text = pm.response.json().output[0].content[0].text || ''; } catch (e) {}",
+                  "  pm.expect(text, 'the upstream received: ' + pm.response.text()).to.eql('effort=max');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.3 openai_effort_custom/effort-echo /v1/responses reasoning.effort=none reaches the upstream unchanged - #11590",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effort_custom/effort-echo\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 128\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.3 request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "// The fixture answers \"effort=<value>\" with the effort its request body carried, so the",
+                  "// assistant text is the outgoing reasoning.effort as the upstream saw it.",
+                  "pm.test('600.3 none reached the upstream unchanged', function () {",
+                  "  var text = '';",
+                  "  try { text = pm.response.json().output[0].content[0].text || ''; } catch (e) {}",
+                  "  pm.expect(text, 'the upstream received: ' + pm.response.text()).to.eql('effort=none');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.4 openai_effort_custom/effort-echo /v1/responses streaming reasoning.effort=minimal reaches the upstream unchanged - #11590",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effort_custom/effort-echo\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"max_output_tokens\": 128,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.4 request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('600.4 streamed the reply', function () {",
+                  "  pm.expect(pm.response.headers.get('Content-Type') || '').to.include('text/event-stream');",
+                  "});",
+                  "// The fixture answers \"effort=<value>\" with the effort its request body carried, so the",
+                  "// accumulated delta text is the outgoing reasoning.effort as the upstream saw it.",
+                  "pm.test('600.4 minimal reached the upstream unchanged on the stream', function () {",
+                  "  var text = '';",
+                  "  (pm.response.text() || '').split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') { return; }",
+                  "    var event; try { event = JSON.parse(data); } catch (e) { return; }",
+                  "    if (event.type === 'response.output_text.delta' && event.delta) { text += event.delta; }",
+                  "  });",
+                  "  pm.expect(text, 'the upstream received: ' + pm.response.text()).to.eql('effort=minimal');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.5 openai/o3-local /v1/responses reasoning.effort=minimal is still normalized to low - #11590",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/o3-local\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"max_output_tokens\": 128\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.5 request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "// The fixture answers \"effort=<value>\" with the effort its request body carried, so the",
+                  "// assistant text is the outgoing reasoning.effort as the upstream saw it.",
+                  "pm.test('600.5 the built-in ladder still normalizes minimal to low', function () {",
+                  "  var text = '';",
+                  "  try { text = pm.response.json().output[0].content[0].text || ''; } catch (e) {}",
+                  "  pm.expect(text, 'the upstream received: ' + pm.response.text()).to.eql('effort=low');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.6 openai_effort_custom/gpt-5.1 /v1/responses reasoning.effort=max still follows the datasheet row - #11590",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effort_custom/gpt-5.1\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"max\"\n  },\n  \"max_output_tokens\": 128\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('600.6 request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "// The fixture answers \"effort=<value>\" with the effort its request body carried, so the",
+                  "// assistant text is the outgoing reasoning.effort as the upstream saw it.",
+                  "pm.test('600.6 the datasheet row still downgrades max to high', function () {",
+                  "  var text = '';",
+                  "  try { text = pm.response.json().output[0].content[0].text || ''; } catch (e) {}",
+                  "  pm.expect(text, 'the upstream received: ' + pm.response.text()).to.eql('effort=high');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
