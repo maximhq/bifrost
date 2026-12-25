@@ -41,17 +41,21 @@ type WSResponsesHandler struct {
 	pool         *bfws.Pool
 	sessions     *bfws.SessionManager
 	upgrader     ws.FastHTTPUpgrader
+	pingInterval time.Duration
 }
+
+// defaultPingInterval is the default interval for sending downstream WebSocket ping frames.
+const defaultPingInterval = 15 * time.Second
 
 // NewWSResponsesHandler creates a new WebSocket Responses handler. client, config and pool are
 // required.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSResponsesHandler, error) {
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool, opts ...SetWSResponsesHandler) (*WSResponsesHandler, error) {
 	if err := requireWSDependencies("ws responses", client, config, pool); err != nil {
 		return nil, err
 	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
-	return &WSResponsesHandler{
+	h := &WSResponsesHandler{
 		client:       client,
 		config:       config,
 		handlerStore: config,
@@ -68,7 +72,26 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 				return IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
-	}, nil
+		pingInterval: defaultPingInterval,
+	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h, nil
+}
+
+// SetWSResponsesHandler defines a functional option for configuring a WSResponsesHandler.
+type SetWSResponsesHandler func(handler *WSResponsesHandler)
+
+// WithSetPingInterval overrides the interval between server-side WebSocket ping
+// control frames sent to keep downstream connections alive.
+func WithSetPingInterval(interval time.Duration) SetWSResponsesHandler {
+	return func(handler *WSResponsesHandler) {
+		if interval > 0 {
+			handler.pingInterval = interval
+		}
+
+	}
 }
 
 // requireWSDependencies returns the missing-dependency error for the first of a WebSocket
@@ -138,13 +161,37 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		}
 		defer h.endSession(conn)
 
-		// Capture session headers from the upgrade request for per-event context creation
+		pingCtx, cancelPing := context.WithCancel(context.Background())
+		defer cancelPing()
+		go func() {
+			if err := h.runDownstreamPingLoop(pingCtx, session); err != nil {
+				logger.Debug("downstream ping loop stopped: %v", err)
+			}
+
+		}()
 		sessionHeaders := captureSessionHeaders(ctx)
 
 		h.eventLoop(conn, session, sessionHeaders)
 	})
 	if err != nil {
 		logger.Warn("websocket upgrade failed for /v1/responses: %v", err)
+	}
+}
+
+// runDownstreamPingLoop periodically sends WebSocket ping frames to the downstream client
+// at h.pingInterval until the context is canceled or writing a ping frame fails
+func (h *WSResponsesHandler) runDownstreamPingLoop(ctx context.Context, session *bfws.Session) error {
+	ticker := time.NewTicker(h.pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := session.WritePing(); err != nil {
+				return err
+			}
+		}
 	}
 }
 
