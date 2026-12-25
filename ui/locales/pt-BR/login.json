@@ -50,6 +50,10 @@
 		"recognizeApplication": "Continue somente se você reconhecer este aplicativo e o destino do callback dele:",
 		"publishedBy": "Publicado por <code0>{{host}}</code0>",
 		"localhostWarning": "Este aplicativo só retorna para seu próprio computador, então não é possível verificar o nome dele. Qualquer app em execução local poderia usá-lo.",
+		"deviceSignInConfirm": "Continue só se você mesmo iniciou este login e o código que você digitou é igual ao do seu terminal.",
+		"deviceCodeLabel": "Código do seu terminal",
+		"deviceCodeEnter": "Digite o código exibido no seu terminal",
+		"denyButton": "Não fui eu - negar",
 		"signInRedirectBody": "Esta autorização requer login em uma conta do Bifrost. Vamos levar você para fazer login e depois você volta direto para cá.",
 		"signInToBifrost": "Entrar no Bifrost"
 	},
@@ -68,5 +72,19 @@
 		"continue": "Continuar",
 		"whereToFind": "Onde encontro o token de configuração?",
 		"notConfigured": "Nenhum token de configuração foi definido neste servidor, então a configuração ainda não pode continuar."
+	},
+	"device": {
+		"title": "Faça login no Bifrost",
+		"subtitle": "Confirme se o código exibido no seu terminal é igual ao abaixo.",
+		"codeLabel": "Código do dispositivo",
+		"checking": "Verificando…",
+		"continue": "Continuar",
+		"signedInTitle": "Login concluído",
+		"signedInBody": "Volte ao terminal para terminar. Você pode fechar esta janela.",
+		"deniedTitle": "Login negado",
+		"deniedBody": "O login foi cancelado e o seu terminal não vai ficar conectado. Você pode fechar esta janela.",
+		"verifyFailed": "Não foi possível verificar este código. Faça o login de novo pelo terminal.",
+		"invalidLink": "O link de login não é um endereço web válido. Verifique a configuração de URL do emissor no gateway.",
+		"unreachable": "Não foi possível acessar o Bifrost. Verifique sua conexão e tente novamente."
 	}
 }

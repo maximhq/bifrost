@@ -77,7 +77,8 @@
 		"modelLimits": "limites de modelo",
 		"agent": "agente",
 		"relay": "relay",
-		"relays": "relays"
+		"relays": "relays",
+		"modelRouters": "roteadores"
 	},
 	"aboutField": "Sobre {{field}}",
 	"thisField": "este campo",
@@ -121,7 +122,8 @@
 		"searching": "Buscando…",
 		"loadingMore": "Carregando mais…",
 		"useModel": "Usar <name>{{name}}</name>",
-		"grantSummaryBlocked": "{{allowed}} · bloqueados: {{blocked}}"
+		"grantSummaryBlocked": "{{allowed}} · bloqueados: {{blocked}}",
+		"templateUnknownGroup": "Faz referência ao grupo de captura {{group}}, que o padrão não define"
 	},
 	"providerSelect": {
 		"select": "Selecionar provedor",
@@ -190,8 +192,7 @@
 		"toggle": "Alternar barra lateral"
 	},
 	"sheet": {
-		"collapse": "Recolher",
-		"expand": "Expandir"
+		"resizeHandle": "Redimensionar painel"
 	},
 	"tabs": {
 		"showMore_one": "Mostrar mais {{count}} aba",
@@ -263,7 +264,8 @@
 	"budgetDisplay": {
 		"usageAria": "Uso do orçamento",
 		"override": "substituição",
-		"baseTooltip": "Base {{base}} + substituição de {{override}}"
+		"baseTooltip": "Base {{base}} + substituição de {{override}}",
+		"sharedTag": "compartilhado"
 	},
 	"rateLimit": {
 		"tokens": "tokens",
@@ -290,6 +292,31 @@
 		"stopJob": "Parar tarefa",
 		"keep": "Manter"
 	},
+	"listSort": {
+		"sortBy": "Ordenar por",
+		"usedDesc": "% usado, do maior para o menor",
+		"usedAsc": "% usado, do menor para o maior",
+		"usedTag": "% usado",
+		"spentDesc": "Valor gasto, do maior para o menor",
+		"spentAsc": "Valor gasto, do menor para o maior",
+		"spentTag": "gasto",
+		"limitDesc": "Limite do orçamento, do maior para o menor",
+		"limitAsc": "Limite do orçamento, do menor para o maior",
+		"limitTag": "limite",
+		"tokensDesc": "Tokens usados, do maior para o menor",
+		"tokensAsc": "Tokens usados, do menor para o maior",
+		"tokensTag": "tokens",
+		"requestsDesc": "Requisições usadas, do maior para o menor",
+		"requestsAsc": "Requisições usadas, do menor para o maior",
+		"requestsTag": "requisições",
+		"tokenLimitDesc": "Limite de tokens, do maior para o menor",
+		"tokenLimitAsc": "Limite de tokens, do menor para o maior",
+		"tokenLimitTag": "limite de tokens",
+		"requestLimitDesc": "Limite de requisições, do maior para o menor",
+		"requestLimitAsc": "Limite de requisições, do menor para o maior",
+		"requestLimitTag": "limite de requisições",
+		"clear": "Limpar ordenação"
+	},
 	"tableColumns": {
 		"configAria": "Configuração de colunas",
 		"toggle": "Alternar colunas",
@@ -302,6 +329,11 @@
 	},
 	"configSyncAlert": {
 		"message": "Esta configuração é sincronizada do <code0>config.json</code0>. Qualquer atualização futura no config.json vai sobrescrever as alterações feitas na UI. Se você usa o config.json para criar a configuração inicial, pode ignorar este alerta."
+	},
+	"configIssuesAlert": {
+		"title": "Parte da declaração do config.json não foi aplicada",
+		"badge": "Problemas de configuração",
+		"hint": "O restante da declaração foi aplicado. Cada item acima some sozinho quando o que ele cita passa a existir, por exemplo quando o cliente MCP que falta é registrado."
 	},
 	"breadcrumb": {
 		"label": "trilha de navegação",
@@ -483,18 +515,14 @@
 		"authorizationServerUrlMustStartWithHttpOrHttps": "A URL do servidor de autorização deve começar com http:// ou https://",
 		"declareAtLeastOneHeaderNameUsersMustSupply": "Declare pelo menos um nome de cabeçalho que os usuários devem fornecer.",
 		"proxyUrlIsRequiredWhenProxyIsEnabled": "A URL do proxy é obrigatória quando o proxy está ativado",
-		"ruleNameIsRequired": "O nome da regra é obrigatório",
-		"ruleNameMustBeLessThan255Characters": "O nome da regra deve ter menos de 255 caracteres",
-		"descriptionMustBeLessThan1000Characters": "A descrição deve ter menos de 1000 caracteres",
 		"providerIsRequired": "O provedor é obrigatório",
-		"priorityMustBe0OrGreater": "A prioridade deve ser 0 ou maior",
-		"priorityMustBe1000OrLess": "A prioridade deve ser 1000 ou menor",
-		"scopeIdIsRequiredWhenScopeIsNotGlobal": "O ID do escopo é obrigatório quando o escopo não é global",
 		"additionalBudgetMustBeGreaterThan0": "O orçamento adicional deve ser maior que 0.",
 		"resetCyclesMustBeAPositiveWholeNumber": "Os ciclos de redefinição devem ser um número inteiro positivo.",
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "Insira o token de configuração definido para esta instância do Bifrost",
 		"giveTheFeedAName": "Dê um nome ao feed",
 		"nameMustBe120CharactersOrFewer": "O nome deve ter no máximo 120 caracteres",
+		"descriptionMustBe200CharactersOrFewer": "A descrição deve ter no máximo 200 caracteres",
+		"descriptionMustBeASingleLine": "A descrição deve ter uma única linha, sem tabulações nem outros caracteres de controle",
 		"enterTheFeedUrl": "Insira a URL do feed",
 		"urlIsTooLong": "A URL é muito longa",
 		"urlMustStartWithHttpOrHttps": "A URL deve começar com http:// ou https://",
@@ -509,10 +537,14 @@
 		"maxNumber": "Deve ser no máximo {{maximum}}",
 		"maxChars": "Deve ter no máximo {{maximum}} caracteres",
 		"validUrl": "Deve ser uma URL válida",
+		"publicUrlNoUserinfoQueryOrFragment": "Não pode conter userinfo, query nem fragmento",
+		"openapiUrlMustBeHttpUrlOrRelativePath": "Deve ser uma URL http(s) ou um caminho relativo ao diretório do app",
+		"openapiUrlMustStayInAppDir": "Deve ser um caminho relativo ao diretório do app que fique dentro dele",
 		"validEmail": "Deve ser um e-mail válido",
 		"grpcHostPortFormat": "Deve estar no formato <host>:<port> para gRPC (ex.: {{example}})",
 		"invalidInput": "Entrada inválida",
 		"vertexEndpointId": "Insira um ID de endpoint do Vertex ou cole uma URL de endpoint compatível",
+		"basetenDeploymentUrl": "A URL da implantação deve ser uma URL https absoluta, sem credenciais, query nem fragmento",
 		"mcp": {
 			"privateKeyRequired": "Uma chave privada é obrigatória para private_key_jwt",
 			"secretRequiredForMethod": "Um segredo do cliente é obrigatório para escolher como ele será enviado",
@@ -529,7 +561,8 @@
 			"absoluteUrl": "Insira uma URL http(s) absoluta",
 			"pathRequired": "O caminho é obrigatório",
 			"pathMustStartWithSlash": "O caminho deve começar com /",
-			"doubleStarLast": "** só é permitido como último segmento",
+			"doubleStarOnce": "** só pode aparecer uma vez em um caminho",
+			"malformedPattern": "Este caminho tem um padrão malformado: feche cada [ ], coloque um caractere ou intervalo dentro e escape uma \\ no final",
 			"headerNameRequired": "O nome do cabeçalho é obrigatório para autenticação por cabeçalho",
 			"queryParamRequired": "O parâmetro de query é obrigatório para autenticação por query",
 			"awsServiceRequired": "O serviço da AWS é obrigatório para autenticação SigV4",
@@ -543,7 +576,27 @@
 			"statusPathRequired": "Insira onde a resposta do polling traz o status",
 			"succeededRequired": "Insira pelo menos um status de sucesso",
 			"atLeastOneSecond": "Pelo menos 1 segundo",
+			"pollNeedsJobId": "Coloque {{token}} no caminho, em um cabeçalho ou no corpo; senão, nenhuma verificação consulta um job",
+			"pollHeaderValueRequired": "Informe um valor para o cabeçalho de polling {{name}}",
+			"jobTimeoutMax": "No máximo 604800 segundos (7 dias)",
+			"jobIntervalOverTimeout": "Não pode passar do tempo limite ({{timeout}} segundos), senão o job nunca é verificado",
+			"jobRequestUnits": "O preço de um job vem da resposta da última verificação de status, então ele não pode cobrar unidades da requisição. Em Unidades lidas de, escolha a resposta.",
+			"jobStatusBoth": "{{status}} também é um status de sucesso",
 			"headerMatchedDup": "Este cabeçalho já tem correspondência nesta rota",
+			"bodyOverrideNeedsPath": "Um campo imposto precisa de um caminho",
+			"bodyOverrideNeedsValue": "Um campo imposto precisa de um valor JSON",
+			"bodyOverrideValueJson": "Insira um valor JSON, como true, 5 ou \"advanced\" (texto precisa de aspas)",
+			"bodyOverridePathFormat": "Use chaves de objeto separadas por pontos, como options.depth: letras ASCII, dígitos, _ ou -, sem chave formada só por dígitos e sem a chave -1",
+			"bodyOverrideDup": "Este campo já está definido (os caminhos não diferenciam maiúsculas de minúsculas)",
+			"bodyOverrideNested": "{{path}} está dentro de {{parent}}, que também está definido",
+			"bodyOverrideParentCase": "{{parent}} aparece com maiúsculas e minúsculas diferentes em outro campo; use uma só grafia",
+			"bodyOverrideFiniteNumber": "Um número neste valor é grande demais para ser enviado; use um número menor ou coloque-o entre aspas",
+			"bodyOverrideTinyNumber": "Um número neste valor é pequeno demais para ser enviado com exatidão; use um número maior ou coloque-o entre aspas",
+			"bodyOverrideUnsafeInteger": "Este número é grande demais para ser salvo com exatidão. Use um número menor ou envie-o como string",
+			"bodyOverrideRounded": "Este relay tem um número grande demais para este navegador manter exato, então salvar aqui o alteraria. Use um navegador atualizado ou a API",
+			"routeRepeated": "Outra rota já tem este método, caminho e cabeçalhos, então esta nunca seria escolhida",
+			"bodyOverrideRouteConflict": "Conflita com {{other}} na rota {{route}}: um define um campo dentro do outro, ou os dois só diferem em maiúsculas e minúsculas",
+			"bodyOverrideRelayConflict": "Conflita com {{other}} do relay: um define um campo dentro do outro, ou os dois só diferem em maiúsculas e minúsculas",
 			"relayNameFormat": "Use de 1 a 64 letras, dígitos, pontos, hifens ou sublinhados",
 			"relayNameDots": "Um relay não pode se chamar . ou ..",
 			"baseUrlFormat": "Insira uma URL http(s) absoluta sem query, fragmento ou informações de usuário",
@@ -582,7 +635,8 @@
 		"baseUrlIsRequiredForThisProvider": "A URL base é obrigatória para este provedor",
 		"baseUrlMustStartWithHttpOrHttps": "A URL base deve começar com http:// ou https://",
 		"atLeastOneApiKeyIsRequired": "Pelo menos uma chave de API é obrigatória",
-		"apiKeyValueCannotBeEmpty": "O valor da chave de API não pode ficar vazio"
+		"apiKeyValueCannotBeEmpty": "O valor da chave de API não pode ficar vazio",
+		"deploymentPatternInvalid": "Um padrão de implantação é inválido ou o ID do modelo dele usa um grupo de captura que o padrão não define"
 	},
 	"permissionDenied": {
 		"create": "Você não tem permissão para criar {{entity}}.",
@@ -592,6 +646,7 @@
 	},
 	"duration": {
 		"unknown": "Desconhecido",
+		"never": "nunca",
 		"second_one": "{{count}} segundo",
 		"second_other": "{{count}} segundos",
 		"minute_one": "{{count}} minuto",
@@ -637,6 +692,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Erro de rede: não foi possível se conectar ao servidor",
+		"savedNotApplied": "Sua alteração foi salva, mas este servidor ainda não a carregou. Ela entra em vigor quando o servidor a carregar ou quando ele reiniciar.",
 		"unexpected": "Ocorreu um erro inesperado",
 		"requestTimeout": "Tempo limite da requisição esgotado",
 		"network": "Erro de rede"

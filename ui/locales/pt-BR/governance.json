@@ -50,7 +50,8 @@
 			"budgetLimits": "Limites de orçamento",
 			"updateAction": "Atualizar cliente",
 			"createAction": "Criar cliente",
-			"calendarAlignHelp": "Ativar o alinhamento ao calendário vai zerar o uso do orçamento para <bold0>$0.00</bold0> e os contadores de limite de taxa de tokens/requisições para <bold1>0</bold1> neste cliente e, em seguida, ajustar cada data de redefinição ao início do período atual (ex.: início do dia, da semana, do mês ou do ano). A redefinição do uso não pode ser desfeita, mas o alinhamento ao calendário pode ser desativado depois. A alteração entra em vigor quando você salvar."
+			"calendarAlignHelp": "Ativar o alinhamento ao calendário vai zerar o uso do orçamento para <bold0>$0.00</bold0> e os contadores de limite de taxa de tokens/requisições para <bold1>0</bold1> neste cliente e, em seguida, ajustar cada data de redefinição ao início do período atual (ex.: início do dia, da semana, do mês ou do ano). A redefinição do uso não pode ser desfeita, mas o alinhamento ao calendário pode ser desativado depois. A alteração entra em vigor quando você salvar.",
+			"limitsCheckFailed": "Não foi possível verificar o que rege os gastos deste cliente, então o orçamento e o limite de taxa dele ainda não podem ser exibidos."
 		},
 		"detail": {
 			"title": "Detalhes do cliente",
@@ -211,6 +212,7 @@
 		"rotateDescription": "O segredo atual de <b0>{{name}}</b0> para de funcionar imediatamente e, a partir de agora, as entregas serão assinadas com o novo. Atualize seu receptor logo após a rotação.",
 		"deleted": "Endpoint de webhook excluído com sucesso",
 		"rotated": "Segredo de assinatura rotacionado com sucesso",
+		"rotatedNotLoaded": "O segredo de assinatura foi rotacionado, mas ainda não foi aplicado, então as entregas podem continuar assinadas com o segredo anterior. Ele entra em vigor na próxima vez que o endpoint for salvo com uma alteração ou quando o servidor reiniciar.",
 		"enabledSuccess": "Endpoint ativado com sucesso",
 		"disabledSuccess": "Endpoint desativado com sucesso",
 		"testDelivered": "Teste entregue, o receptor respondeu {{code}}",
@@ -258,6 +260,7 @@
 			"createEndpoint": "Criar endpoint",
 			"updated": "Endpoint de webhook atualizado com sucesso",
 			"created": "Endpoint de webhook criado com sucesso",
+			"createdNotLoaded": "O endpoint de webhook foi criado, mas ainda não foi aplicado e não recebe eventos. Edite e salve o endpoint para aplicá-lo.",
 			"nameRequired": "O nome é obrigatório",
 			"urlRequired": "A URL é obrigatória",
 			"urlInvalid": "Insira uma URL HTTP(S) válida",
@@ -409,6 +412,24 @@
 		"unlockTitle": "Desbloqueie projetos para ter acesso e gastos com escopo",
 		"unlockDescription": "Este recurso faz parte da licença enterprise do Bifrost. Um projeto é algo que a requisição escolhe usar: ele concede acesso além do que o chamador já tem e decide na conta de quem o gasto é lançado."
 	},
+	"finops": {
+		"overview": {
+			"unlockTitle": "Veja os gastos com IA de todos os provedores em um só lugar",
+			"unlockDescription": "Este recurso faz parte da licença Enterprise do Bifrost. O FinOps lê os custos faturados das suas contas nos provedores e mostra quanto desse gasto passou pelo Bifrost."
+		},
+		"connections": {
+			"unlockTitle": "Conecte as contas de faturamento dos provedores",
+			"unlockDescription": "Este recurso faz parte da licença Enterprise do Bifrost. Conecte o faturamento da OpenAI, Anthropic, AWS Bedrock, Vertex AI e Azure OpenAI com acesso somente leitura."
+		},
+		"explorer": {
+			"unlockTitle": "Detalhe os gastos com IA por modelo e por conta",
+			"unlockDescription": "Este recurso faz parte da licença Enterprise do Bifrost. Compare o gasto faturado com o que o Bifrost registrou, modelo a modelo."
+		},
+		"forecast": {
+			"unlockTitle": "Preveja os gastos com IA e detecte anomalias",
+			"unlockDescription": "Este recurso faz parte da licença Enterprise do Bifrost. Faça a previsão do mês em relação aos seus orçamentos e receba alertas quando o gasto disparar."
+		}
+	},
 	"userRankings": {
 		"unlockTitle": "Desbloqueie os rankings de usuários para ter mais visibilidade"
 	},
@@ -475,13 +496,19 @@
 		"maximumSpend": "Gasto máximo (USD)",
 		"noBudgetLimits": "Nenhum limite de orçamento configurado.",
 		"removeBudgetAria": "Remover orçamento {{number}}",
-		"duplicateResetPeriod": "Período de redefinição duplicado; cada linha de orçamento deve usar um intervalo diferente."
+		"duplicateResetPeriod": "Período de redefinição duplicado; cada linha de orçamento deve usar um intervalo diferente.",
+		"contentLogging": "Log de conteúdo",
+		"contentLoggingInherit": "Herdar",
+		"contentLoggingOff": "Desativado para esta equipe",
+		"contentLoggingOn": "Ativado para esta equipe",
+		"contentLoggingHelp": "Define se o conteúdo de requisições e respostas é armazenado em logs para o tráfego desta equipe. A equipe tem prioridade sobre as chaves virtuais e as chaves de provedor dela, então uma chave não pode reativar o conteúdo que a equipe desativou. \"Desativado\" também remove o conteúdo das exportações dos conectores. O cabeçalho por requisição continua valendo quando as substituições por requisição são permitidas."
 	},
 	"filters": {
 		"filters": "Filtros",
 		"hideFilters": "Ocultar filtros",
 		"reset": "Redefinir",
 		"noResults": "Nenhum resultado",
+		"unassigned": "Sem atribuição",
 		"search": "Buscar...",
 		"useValue": "Usar <medium0>\"{{value}}\"</medium0>",
 		"status": "Status",
@@ -532,8 +559,6 @@
 			"dashboard": "painel",
 			"custom pricing": "preços personalizados",
 			"configuration": "configuração",
-			"complexity router": "roteador de complexidade",
-			"routing rules": "regras de roteamento",
 			"relays": "relays",
 			"Agent gateway configuration": "configuração do gateway de agentes",
 			"guardrail incidents": "incidentes de guardrail",

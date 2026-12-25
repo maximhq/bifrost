@@ -17,11 +17,16 @@
 		"datasheet": "Editor da ficha técnica",
 		"modelProviders": "Provedores de modelos",
 		"budgetsLimits": "Orçamentos e limites",
-		"routingRules": "Regras de roteamento",
-		"complexityRouter": "Roteador por complexidade",
+		"routers": "Roteadores",
 		"circuitBreaker": "Circuit breaker",
 		"pricingOverrides": "Substituições de preços",
 		"modelSettings": "Configurações de modelos",
+		"finops": "FinOps",
+		"finopsOverview": "Visão geral",
+		"finopsConnections": "Conexões",
+		"finopsExplorer": "Explorador de custos",
+		"finopsForecast": "Previsão",
+		"finopsAnomalies": "Anomalias",
 		"mcpGateway": "Servidores MCP",
 		"mcpCatalog": "Catálogo MCP",
 		"mcpLibrary": "Biblioteca MCP",
@@ -66,6 +71,7 @@
 		"caching": "Cache",
 		"security": "Segurança",
 		"warp": "Warp",
+		"gateways": "Gateways",
 		"proxy": "Proxy",
 		"apiKeys": "Chaves de API",
 		"performanceTuning": "Ajuste de desempenho",
@@ -79,9 +85,10 @@
 		"agentSettings": "Configurações de agentes",
 		"orgChart": "Organograma",
 		"incidents": "Incidentes",
-		"cluster": "Cluster",
+		"systemHealth": "Saúde do sistema",
 		"clusterNodes": "Nós",
 		"clusterStorage": "Armazenamento",
+		"inMemoryData": "Dados em memória",
 		"skills": "Skills",
 		"skillsSettings": "Configurações de skills"
 	},
@@ -100,11 +107,10 @@
 		"datasheet": "Edite limites, capacidades e preços dos modelos",
 		"modelProviders": "Configure modelos",
 		"budgetsLimits": "Orçamentos e limites de taxa",
-		"routingRules": "Regras de roteamento inteligente",
-		"complexityRouter": "Roteamento por nível de complexidade",
 		"circuitBreaker": "Fallback automático quando os endpoints primários falham",
 		"pricingOverrides": "Substituições de preços com escopo",
 		"modelSettings": "Configuração de modelos e roteamento",
+		"finops": "Gastos com IA em todas as contas de provedores",
 		"mcpGateway": "Configuração de MCP",
 		"mcpCatalog": "Catálogo de ferramentas MCP",
 		"mcpLibrary": "Instale servidores MCP selecionados",
@@ -149,6 +155,7 @@
 		"caching": "Configuração de cache",
 		"security": "Configurações de segurança",
 		"warp": "Configuração do agente Warp",
+		"gateways": "Login de clientes de programação",
 		"proxy": "Configuração de proxy",
 		"apiKeys": "Gerenciamento de chaves de API",
 		"performanceTuning": "Configurações de ajuste de desempenho",
@@ -162,11 +169,12 @@
 		"agentSettings": "Configuração do Agent Gateway",
 		"orgChart": "Orçamentos e uso por unidades de negócio, equipes e usuários",
 		"guardrailIncidents": "Requisições bloqueadas ou sinalizadas por guardrails",
-		"cluster": "Monitore o cluster do Bifrost",
+		"systemHealth": "Monitore nós, armazenamento e dados em memória",
 		"clusterNodes": "Saúde dos nós, CPU, memória e taxa de requisições",
 		"clusterStorage": "Bancos de dados de configuração e de logs, pools e queries lentas",
+		"inMemoryData": "Entradas e tamanho estimado do que cada nó mantém em memória",
 		"clusterIncidents": "Incidentes de memória, entrega de mensagens e banco de dados",
-		"clusterSettings": "Monitoramento, retenção de amostras e limite de memória",
+		"clusterSettings": "Snapshots, monitoramento, retenção de amostras e limite de memória",
 		"adaptiveRoutingIncidents": "Incidentes de roteamento adaptativo",
 		"skills": "Gerencie skills e as configurações do marketplace",
 		"skillsSettings": "Configuração do marketplace de skills"
@@ -217,7 +225,6 @@
 			"team": "Criar equipe",
 			"customer": "Criar cliente",
 			"user": "Criar usuário",
-			"routingRule": "Criar regra de roteamento",
 			"mcpServer": "Adicionar servidor MCP",
 			"modelLimit": "Criar limite de modelo",
 			"webhook": "Criar webhook",
@@ -235,7 +242,8 @@
 			"prompt": "Criar prompt",
 			"promptFolder": "Criar pasta de prompts",
 			"skill": "Criar skill",
-			"apiKey": "Criar chave de API"
+			"apiKey": "Criar chave de API",
+			"modelRouter": "Criar roteador"
 		},
 		"toast": {
 			"linkCopied": "Link copiado",
@@ -321,6 +329,7 @@
 		"promptRepository": "Repositório de prompts",
 		"modelProviders": "Provedores de modelos",
 		"routingTree": "Árvore de roteamento",
+		"systemHealthSettings": "Configurações de saúde do sistema",
 		"userProvisioning": "Provisionamento de usuários"
 	},
 	"error": {
@@ -352,6 +361,12 @@
 		"descriptionWaitingEnterprise": "Sua organização decidiu implantar uma nova versão do Bifrost. A implantação avança uma instância por vez. Esta página vai recarregar automaticamente quando a implantação terminar em todas as instâncias.",
 		"descriptionStuckEnterprise": "A implantação ainda está em andamento. Recarregue para verificar de novo em um minuto. Se isso não funcionar, fale com o administrador da sua implantação do Bifrost.",
 		"waitingEnterprise": "Aguardando a conclusão da implantação…"
+	},
+	"assetLoadFailed": {
+		"bannerTitle": "Não foi possível carregar parte do painel",
+		"bannerDescription": "Verifique sua rede, seu proxy ou as extensões do navegador e recarregue.",
+		"screenTitle": "Não foi possível carregar esta página",
+		"screenDescription": "Seu navegador não conseguiu baixar alguns arquivos do painel. Um proxy, um firewall ou uma extensão do navegador pode estar bloqueando esses arquivos. Verifique sua rede e recarregue."
 	},
 	"onboarding": {
 		"expandSetupChecklist": "Expandir checklist de configuração",
@@ -423,6 +438,10 @@
 			"indexStatusUnavailable": "Status do índice indisponível",
 			"askAdminTurnOn": "Peça a um administrador para ativar o Warp.",
 			"askAdminSetUp": "Peça a um administrador para configurar o Warp.",
+			"needsBifrostMCP": "O Warp precisa do Bifrost MCP",
+			"needsBifrostMCPHint": "Defina a URL do Bifrost para que o Warp possa ler a configuração desta implantação.",
+			"setUpBifrostMCP": "Configurar",
+			"askAdminBifrostMCP": "Peça a um administrador para configurar o Bifrost MCP para o Warp.",
 			"sendsWhenFinished": "Será enviada quando esta resposta terminar",
 			"remove": "Remover"
 		},
@@ -446,7 +465,15 @@
 			"label": "Pergunta",
 			"skip": "Pular",
 			"orType": "Ou digite sua própria resposta abaixo.",
-			"skipAnswer": "Use seu bom senso e diga o que você presumiu."
+			"skipAnswer": "Use seu bom senso e diga o que você presumiu.",
+			"confirm": {
+				"subtitle": "O Warp vai fazer esta alteração assim que você confirmar.",
+				"destructiveSubtitle": "O Warp vai fazer esta alteração assim que você confirmar. Revise com cuidado.",
+				"cannotUndo": "Esta ação não pode ser desfeita.",
+				"noArguments": "Sem argumentos.",
+				"cancel": "Cancelar",
+				"confirm": "Confirmar"
+			}
 		},
 		"message": {
 			"whatThisCovers": "O que isto abrange",
@@ -537,6 +564,11 @@
 			}
 		},
 		"errors": {
+			"no_bifrost_mcp": {
+				"summary": "O Warp não está configurado nesta implantação.",
+				"cause": "O Warp precisa do Bifrost MCP para ler a configuração desta implantação, e ele não está carregado.",
+				"suggestions": ["Peça a um administrador para definir a URL do Bifrost em Configurações do cliente."]
+			},
 			"not_configured": {
 				"summary": "O Warp ainda não foi configurado.",
 				"cause": "Nenhum provedor e modelo foram definidos, ou o Warp está desativado nas configurações.",
