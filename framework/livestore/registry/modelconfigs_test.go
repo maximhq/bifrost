@@ -26,8 +26,9 @@ func TestModelConfigsPageAndScope(t *testing.T) {
 	db := newProviderDB(t, nil).DB()
 	insert(t, db,
 		rateLimitRow("rl-mc", 1), budgetRow("legacy-b", 9),
-		&tables.TableModelConfig{ID: "mc-c", ModelName: "claude-3", Provider: ptr("anthropic")},
-		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", RateLimitID: ptr("rl-mc"), BudgetID: ptr("legacy-b"), CalendarAligned: true},
+		&tables.TableModelConfig{ID: "mc-c", ModelName: "claude-3", Provider: ptr("anthropic"), Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1")},
+		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"), RateLimitID: ptr("rl-mc"), BudgetID: ptr("legacy-b"), CalendarAligned: true},
+		&tables.TableModelConfig{ID: "mc-global", ModelName: "gpt-4o"},
 		&tables.TableModelConfig{ID: "mc-b", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1")},
 	)
 	held := budgetRow("mcb-1", 5)
@@ -46,12 +47,12 @@ func TestModelConfigsPageAndScope(t *testing.T) {
 		after = next
 	}
 	require.Equal(t, []string{"mc-a", "mc-b", "mc-c"}, modelConfigIDsOf(walked))
-	global, keyScoped, anthropic := walked[0], walked[1], walked[2]
+	project, keyScoped, anthropic := walked[0], walked[1], walked[2]
 	require.Equal(t, &ModelConfig{
-		ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeGlobal, RateLimitID: "rl-mc",
+		ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: "p-1", RateLimitID: "rl-mc",
 		BudgetIDs: []string{"mcb-1"}, CalendarAligned: true, BudgetID: "legacy-b",
-	}, global, "the record carries the legacy budget_id column as read")
-	require.Equal(t, ModelConfigScopeKey(tables.ModelConfigScopeGlobal, ""), ModelConfigScope(global))
+	}, project, "the record carries the legacy budget_id column as read")
+	require.Equal(t, ModelConfigScopeKey(tables.ModelConfigScopeProject, "p-1"), ModelConfigScope(project))
 	require.Equal(t, ptr("openai"), keyScoped.Provider)
 	require.Equal(t, "vk-1", keyScoped.ScopeID)
 	require.Equal(t, tables.ModelConfigScopeVirtualKey+"\x00vk-1", ModelConfigScope(keyScoped))

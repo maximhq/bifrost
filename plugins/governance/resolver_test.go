@@ -474,7 +474,7 @@ func TestBudgetResolver_EvaluateRequest_MultiLevelBudgetHierarchy(t *testing.T) 
 
 	// Test: VK budget exceeds should fail
 	// Get the governance data to update the budget directly
-	governanceData := store.GetGovernanceData(context.Background())
+	governanceData := limitsShown(t, store)
 	vkBudgetToUpdate := governanceData.Budgets["vk-budget"]
 	if vkBudgetToUpdate != nil {
 		vkBudgetToUpdate.CurrentUsage = 100.0
@@ -1677,7 +1677,7 @@ func TestModelLimitOnAliasTargetGovernsTheAliasThroughTheHookChain(t *testing.T)
 		require.NoError(t, err)
 		plugin.wg.Wait()
 
-		rl := local.GetGovernanceData(context.Background()).RateLimits["rl-gpt-4o"]
+		rl := limitsShown(t, local).RateLimits["rl-gpt-4o"]
 		require.NotNil(t, rl)
 		assert.Positive(t, rl.TokenCurrentUsage, "the alias request's tokens count against gpt-4o's limit")
 		assert.Equal(t, int64(1), rl.RequestCurrentUsage, "the alias request counts against gpt-4o's request limit")
@@ -1733,7 +1733,7 @@ func TestAliasRequestIsChargedOnlyAgainstTheTargetThatRan(t *testing.T) {
 		plugin.wg.Wait()
 		usage := map[string]int64{}
 		for _, id := range []string{"rl-gpt-4o", "rl-gpt-4o-mini"} {
-			rl := local.GetGovernanceData(context.Background()).RateLimits[id]
+			rl := limitsShown(t, local).RateLimits[id]
 			require.NotNil(t, rl)
 			usage[id] = rl.RequestCurrentUsage
 		}
@@ -1773,7 +1773,7 @@ func TestAliasRequestIsChargedOnlyAgainstTheTargetThatRan(t *testing.T) {
 		plugin.wg.Wait()
 		tokens := map[string]int64{}
 		for _, id := range []string{"rl-gpt-4o", "rl-gpt-4o-mini"} {
-			rl := local.GetGovernanceData(context.Background()).RateLimits[id]
+			rl := limitsShown(t, local).RateLimits[id]
 			require.NotNil(t, rl)
 			tokens[id] = rl.TokenCurrentUsage
 		}

@@ -76,11 +76,10 @@ const (
 	LimitOwnerProjectProviderConfig LimitOwnerKind = "project_provider_config"
 	LimitOwnerProjectModelConfig    LimitOwnerKind = "project_model_config"
 
-	// Owned by no one in the organization. A provider's limits are the deployment's own, and a model
-	// config's are scoped to a (model, provider) pattern. Neither is anybody's allowance, so a
-	// refusal naming one of these is telling the caller about the deployment rather than about
-	// themselves.
-	LimitOwnerProvider    LimitOwnerKind = "provider"
+	// Owned by no one in the organization: the deployment's own limits, on a (model, provider)
+	// pattern, a limit on a provider being the one on every model of it. They are nobody's
+	// allowance, so a refusal naming one is telling the caller about the deployment rather than
+	// about themselves.
 	LimitOwnerModelConfig LimitOwnerKind = "model_config"
 )
 

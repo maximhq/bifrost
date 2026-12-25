@@ -651,6 +651,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"add_governance_limit_tables"}, run: migrationAddGovernanceLimitTables},
 	{IDs: []string{"add_batch_jobs_limit_refs_column"}, run: migrationAddBatchJobsLimitRefsColumn},
+	{IDs: []string{"convert_global_model_configs_to_limits"}, run: migrationConvertGlobalModelConfigsToLimits},
+	{IDs: []string{"drop_global_model_config_limit_keys"}, run: migrationDropGlobalModelConfigLimitKeys},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -9228,22 +9230,9 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 	return nil
 }
 
-// migrationAddModelConfigBudgetsFKConstraint adds the missing
-// governance_budgets.model_config_id -> governance_model_configs(id)
-// ON DELETE CASCADE foreign key (defined on TableModelConfig.Budgets via
-// foreignKey:ModelConfigID;constraint:OnDelete:CASCADE).
-//
-// migrationAddMultiBudgetTables created the equivalent cascade FKs for VK- and
-// ProviderConfig-owned budgets but never the model-config edge, and
-// migrationAddBudgetModelConfigIDColumn added the column without a constraint.
-// As a result deleting a model config never cascaded to its multi-budget rows,
-// so they leaked (orphaned governance_budgets whose model_config_id points at a
-// since-deleted config). This makes that cleanup structurally sound at the DB
-// level, underneath the existing application-level cleanup in
-// DeleteModelConfigsForScope/DeleteModelConfig. (The single owned rate-limit is
-// intentionally left to application cleanup — rate-limits use the opposite
-// owner.rate_limit_id convention, so reversing it just for model configs would
-// introduce a one-off ownership split for a one-row-per-config leak surface.)
+// migrationAddModelConfigBudgetsFKConstraint removes the budgets whose model_config_id names a model config that is gone,
+// which a delete of the config left behind. The step once added a cascading foreign key after that; a later one takes it
+// off again on the databases that have it, and a new database never gets it.
 func migrationAddModelConfigBudgetsFKConstraint(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_model_config_budgets_fk_constraint"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -9252,13 +9241,7 @@ func migrationAddModelConfigBudgetsFKConstraint(ctx context.Context, db *gorm.DB
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			mg := tx.Migrator()
-
-			// Pre-clean: budgets whose model_config_id already references a
-			// missing config would violate the FK we're about to add and block
-			// its creation. They are exactly the rows the cascade would have
-			// removed, so delete them — but only when nothing live still
-			// references them via the legacy governance_model_configs.budget_id
+			// Only when nothing live still references them via the legacy governance_model_configs.budget_id
 			// (a NO ACTION FK), so this DELETE can't trip that constraint.
 			if err := tx.Exec(`
 				DELETE FROM governance_budgets
@@ -9268,39 +9251,16 @@ func migrationAddModelConfigBudgetsFKConstraint(ctx context.Context, db *gorm.DB
 				      SELECT budget_id FROM governance_model_configs WHERE budget_id IS NOT NULL
 				  )
 			`).Error; err != nil {
-				return fmt.Errorf("failed to pre-clean orphaned model-config budgets: %w", err)
-			}
-
-			// Create the cascade FK (no-op if a prior fresh-DB migrate already made it).
-			if !mg.HasConstraint(&tables.TableModelConfig{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableModelConfig{}, "Budgets"); err != nil {
-					return fmt.Errorf("failed to create FK constraint for ModelConfig -> Budgets: %w", err)
-				}
+				return fmt.Errorf("failed to remove orphaned model-config budgets: %w", err)
 			}
 			return nil
 		},
-		// Partially non-rollbackable: dropping the FK restores the previous
-		// schema, but the orphaned governance_budgets rows removed by the
-		// pre-clean are gone permanently. That loss is intentional — they were
-		// exactly the dead rows the missing cascade had leaked — so the schema
-		// rollback below is still provided rather than hard-failing.
-		Rollback: func(tx *gorm.DB) error {
-			tx = tx.WithContext(ctx)
-			mg := tx.Migrator()
-			if mg.HasConstraint(&tables.TableModelConfig{}, "Budgets") {
-				if err := mg.DropConstraint(&tables.TableModelConfig{}, "Budgets"); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
+		// The removed rows named nothing that exists.
+		Rollback: func(*gorm.DB) error { return nil },
 	}})
-	// SQLite workaround — same reasoning as migrationAddMultiBudgetTables:
-	// CreateConstraint rebuilds governance_budgets via DROP+RENAME inside a
-	// transaction, which fails while other tables hold FKs into it and
-	// foreign_keys is ON. PRAGMA foreign_keys can't change inside a transaction,
-	// so disable it (pinned to one connection) before the migrator opens its tx.
-	// Postgres supports ALTER TABLE ADD CONSTRAINT natively and needs none of this.
+	// The rows removed may still be named by an old column with a foreign key, which SQLite would check. PRAGMA
+	// foreign_keys can't change inside a transaction, so it is off (pinned to one connection) before the migrator
+	// opens its tx.
 	if db.Dialector.Name() == "sqlite" {
 		sqlDB, err := db.DB()
 		if err != nil {

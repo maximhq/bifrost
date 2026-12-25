@@ -152,7 +152,7 @@ type Collections struct {
 // loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
-		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides)+len(fc.Plugins))
+		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.Limits)+len(fc.PricingOverrides)+len(fc.Plugins))
 	for _, p := range fc.Providers {
 		recs = append(recs, Rec(c.Providers, p))
 	}
@@ -176,6 +176,9 @@ func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	}
 	for _, m := range fc.ModelConfigs {
 		recs = append(recs, Rec(c.ModelConfigs, m))
+	}
+	for _, l := range fc.Limits {
+		recs = append(recs, Rec(c.Limits, l))
 	}
 	for _, o := range fc.PricingOverrides {
 		recs = append(recs, Rec(c.PricingOverrides, o))
@@ -425,7 +428,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	if c.grantSets, err = s.RegisterInterned[registry.GrantSet](KindGrantSet, func(g *registry.GrantSet) Hash { return Hash(g.PoolKey()) }); err != nil {
 		return nil, err
 	}
-	if c.Providers, err = s.Register(KindProvider, []Kind{KindBudget, KindRateLimit}, Loader[registry.Provider]{
+	if c.Providers, err = s.Register(KindProvider, nil, Loader[registry.Provider]{
 		ID:   registry.ProviderName,
 		Page: registry.ProvidersPage,
 		ByID: registry.ProvidersByName,
@@ -647,7 +650,7 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 }
 
 // registerGovernance registers the governance collections on s. A limit follows its holder: a
-// refresh of a key, team, customer, model config or provider re-reads the budgets and rate limits
+// refresh of a key, team, customer or model config re-reads the budgets and rate limits
 // it holds, and removing the holder removes them. Keys and teams keep their records when the
 // team or customer above them is removed, re-read with the reference cleared, and key-scoped
 // model configs go with their key. Every read of keys goes through o's keyReads, interning the
@@ -724,7 +727,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ChildOf(KindTeam, registry.BudgetTeamID, o.limits.BudgetsByTeams, Cascade),
 		ChildOf(KindCustomer, registry.BudgetCustomerID, o.limits.BudgetsByCustomers, Cascade),
 		ChildOf(KindModelConfig, registry.BudgetModelConfigID, o.limits.BudgetsByModelConfigs, Cascade),
-		ChildOf(KindProvider, registry.BudgetProvider, o.limits.BudgetsByProviders, Cascade),
 	}, buildLimitLinks(budgetLinks)...)...); err != nil {
 		return err
 	}
@@ -737,7 +739,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ChildOf(KindTeam, registry.RateLimitTeamID, o.limits.RateLimitsByTeams, Cascade),
 		ChildOf(KindCustomer, registry.RateLimitCustomerID, o.limits.RateLimitsByCustomers, Cascade),
 		ChildOf(KindModelConfig, registry.RateLimitModelConfigID, o.limits.RateLimitsByModelConfigs, Cascade),
-		ChildOf(KindProvider, registry.RateLimitProvider, o.limits.RateLimitsByProviders, Cascade),
 	}, buildLimitLinks(rateLimitLinks)...)...); err != nil {
 		return err
 	}

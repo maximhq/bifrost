@@ -2,7 +2,10 @@ package registry
 
 import (
 	"context"
+	"slices"
 
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
 )
@@ -43,6 +46,42 @@ type orgRow struct {
 	DisableContentLogging *bool
 }
 
+// dropLostRateLimits takes the rate limit off rows that share it with an owner whose limits are windows now: that
+// owner kept it, so it holds them to nothing.
+func dropLostRateLimits(ctx context.Context, db *gorm.DB, rows []orgRow) error {
+	named := make([]*string, len(rows))
+	for i := range rows {
+		named[i] = rows[i].RateLimitID
+	}
+	held, err := HeldRateLimits(ctx, db, named)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		if r := &rows[i]; r.RateLimitID != nil && !slices.Contains(held, *r.RateLimitID) {
+			r.RateLimitID = nil
+		}
+	}
+	return nil
+}
+
+// HeldRateLimits returns which of the rate limits named, nil for none, belong to who names them: one an owner whose
+// limits are windows now kept is left out.
+func HeldRateLimits(ctx context.Context, db *gorm.DB, named []*string) ([]string, error) {
+	var ids, held []string
+	for _, id := range named {
+		if id != nil {
+			ids = append(ids, *id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	q := configstore.WithoutKeptRateLimits(db.WithContext(ctx).Model(&tables.TableRateLimit{}))
+	err := q.Where(queryscope.InStrings(q, "id", ids)).Pluck("id", &held).Error
+	return held, err
+}
+
 // TeamID is a team record's primary key.
 func TeamID(t *Team) string { return t.ID }
 
@@ -76,6 +115,9 @@ func readTeams(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) 
 	var rows []orgRow
 	q := db.WithContext(ctx).Table("governance_teams").Select("id, name, customer_id, rate_limit_id, calendar_aligned, disable_content_logging")
 	if err := where(q).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if err := dropLostRateLimits(ctx, db, rows); err != nil {
 		return nil, err
 	}
 	budgets, err := budgetIDsBy(ctx, db, "team_id", orgIDs(rows))
@@ -120,6 +162,9 @@ func readCustomers(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.
 	var rows []orgRow
 	q := db.WithContext(ctx).Table("governance_customers").Select("id, name, rate_limit_id, calendar_aligned")
 	if err := where(q).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if err := dropLostRateLimits(ctx, db, rows); err != nil {
 		return nil, err
 	}
 	budgets, err := budgetIDsBy(ctx, db, "customer_id", orgIDs(rows))

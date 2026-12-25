@@ -127,9 +127,9 @@ func (g deleteContractGovernance) RemoveCustomer(ctx context.Context, id string)
 	return g.e.refresh(ctx, removeRef(livestore.KindCustomer, id))
 }
 
-// RemoveModelConfig drops the model config.
+// RemoveModelConfig drops the model config, or the limit it is stored as.
 func (g deleteContractGovernance) RemoveModelConfig(ctx context.Context, id string) error {
-	return g.e.refresh(ctx, removeRef(livestore.KindModelConfig, id))
+	return g.e.refresh(ctx, removeRef(livestore.KindModelConfig, id), removeRef(livestore.KindLimit, id))
 }
 
 // RemovePricingOverride drops the pricing override.
@@ -368,13 +368,13 @@ func deleteContractRoutes() []deleteContractRoute {
 		{
 			name: "model config", noun: "Model config deleted", event: "model_config.deleted",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-del", ModelName: "gpt-4o"}))
+				seedModelLimit(t, store, "mc-del", "gpt-4o", nil)
 			},
 			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
 				ctx.SetUserValue("mc_id", "mc-del")
 				governance(e).deleteModelConfig(ctx)
 			},
-			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.ModelConfigs.Get("mc-del"); return ok },
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Limits.Get("mc-del"); return ok },
 			stored: func(t *testing.T, e *deleteContractEnv) bool {
 				_, err := e.store.GetModelConfigByID(context.Background(), "mc-del")
 				return exists(err)
@@ -387,14 +387,14 @@ func deleteContractRoutes() []deleteContractRoute {
 			name: "provider governance", noun: "Provider governance deleted", event: "provider_governance.deleted",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
 				require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
-				require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-provider", ModelName: configstoreTables.ModelConfigAllModels, Provider: schemas.Ptr("openai")}))
+				seedModelLimit(t, store, "mc-provider", configstoreTables.ModelConfigAllModels, schemas.Ptr("openai"))
 			},
 			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
 				ctx.SetUserValue("provider_name", "openai")
 				governance(e).deleteProviderGovernance(ctx)
 			},
 			held: func(e *deleteContractEnv) bool {
-				_, ok := e.live.Collections.ModelConfigs.Get("mc-provider")
+				_, ok := e.live.Collections.Limits.Get("mc-provider")
 				return ok
 			},
 			stored: func(t *testing.T, e *deleteContractEnv) bool {
@@ -539,7 +539,7 @@ func deleteContractRoutes() []deleteContractRoute {
 				require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 				seedVirtualKey(t, ctx, store, "vk-provider", "", "")
 				require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-provider", Provider: "openai"}))
-				require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-openai", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
+				seedModelLimit(t, store, "mc-openai", "gpt-4o", schemas.Ptr("openai"))
 			},
 			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
 				ctx.SetUserValue("provider", "openai")
@@ -547,7 +547,7 @@ func deleteContractRoutes() []deleteContractRoute {
 			},
 			held: func(e *deleteContractEnv) bool {
 				_, provider := e.live.Collections.Providers.Get("openai")
-				_, modelConfig := e.live.Collections.ModelConfigs.Get("mc-openai")
+				_, modelConfig := e.live.Collections.Limits.Get("mc-openai")
 				return provider || modelConfig
 			},
 			names: func(e *deleteContractEnv) bool {

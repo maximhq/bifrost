@@ -236,7 +236,7 @@ reviews:
           ahead of the database. Node-owned state (usage, reset times and epochs, discovery status) is exempt. A new partial
           update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
         - Limit owners behave alike (AGENTS.md "Limit owners behave alike"): every owner of budgets and rate limits (a
-          virtual key and each of its tiers, team, customer, model config, provider governance, a holder a build adds)
+          virtual key and each of its tiers, team, customer, a holder a build adds)
           takes one adoption step and one overlay. A write that switches calendar alignment on moves the open windows of
           the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
           store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
@@ -248,6 +248,12 @@ reviews:
           owner or tier a switch does not reach, a flag written through a path that can reset usage, a response
           computing a limit's usage another way, showing the stored figure or overlaid before a usage reset the same
           write makes, and a new owner or write route with no row or stated skip in limitownercontract_test.go.
+        - The deployment's own limits, a model's and a provider's, are limits with windows of scope global (AGENTS.md
+          "The deployment's own limits are limits with windows"). The API and config.json keep the shape of a model
+          config with budgets and a rate limit, translated only by tables.V2FromLimit and LimitConfig.EditV2. Flag a
+          budget, rate limit or model config row written for that scope or for a provider, a read of those tables
+          without the WithoutKept* filters, and a refresh of a limit before the saved counters of its new windows are loaded, or a load of those of a window memory holds. A model
+          limit without a cap is not stored, on purpose.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its

@@ -1029,10 +1029,19 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && modelConfig != nil {
+	kind := livestore.KindModelConfig
+	if modelConfig != nil && configstore.ModelConfigsAreLimits(modelConfig.Scope) {
+		kind = livestore.KindLimit
+		if pluginErr == nil {
+			if err := s.loadLimitUsage(readCtx, governancePlugin.GetGovernanceStore(), id, opts...); err != nil {
+				logger.Error("failed to load the usage of model config %s: %v", id, err)
+				return &lib.SavedNotAppliedError{Err: err}
+			}
+		}
+	} else if pluginErr == nil && modelConfig != nil {
 		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), modelConfig.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), modelConfig.Budgets, modelConfig.RateLimitID)
 	}
-	refreshErr := s.refreshRow(readCtx, livestore.KindModelConfig, id, opts...)
+	refreshErr := s.refreshRow(readCtx, kind, id, opts...)
 	if pluginErr != nil {
 		return pluginErr
 	}
@@ -1043,10 +1052,33 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	return nil
 }
 
-// RemoveModelConfig drops a deleted model config from memory, without reading its row, with its
-// budgets and rate limit; see removeGoverned.
+// loadLimitUsage loads the saved usage of the windows of limit id that memory does not hold yet. A window that a save
+// made can begin with usage, so it runs before the refresh that brings the window in, or a request would be counted from
+// zero first. One that memory holds is left out also when this node counts nothing on it: its saved usage is then what
+// other nodes counted, which their messages bring too.
+func (s *BifrostHTTPServer) loadLimitUsage(ctx context.Context, store governance.GovernanceStore, id string, opts ...livestore.RefreshOption) error {
+	_, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*struct{}, error) {
+		var windows []tables.TableLimitWindow
+		db := s.Config.ConfigStore.DB().WithContext(ctx)
+		if err := db.Select("id", "limit_id").Where("limit_id = ?", id).Find(&windows).Error; err != nil {
+			return nil, err
+		}
+		var added []string
+		for _, w := range windows {
+			held, ok := s.Config.LiveStore.Collections.Limits.Get(w.LimitID)
+			if !ok || !slices.ContainsFunc(held.Windows, func(h registry.LimitWindow) bool { return h.ID == w.ID }) {
+				added = append(added, w.ID)
+			}
+		}
+		return &struct{}{}, store.LoadLimitCounters(ctx, "", "", added)
+	}, opts...)
+	return err
+}
+
+// RemoveModelConfig drops a deleted model config from memory, without reading its row, with its budgets and rate limit,
+// or its windows when it was stored as a limit; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindModelConfig, id)
+	return errors.Join(s.removeGoverned(ctx, livestore.KindModelConfig, id), s.removeGoverned(ctx, livestore.KindLimit, id))
 }
 
 // ReloadProvider makes memory and the runtime follow a provider write the caller committed, an add
@@ -1380,7 +1412,7 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 	if snapshot == nil {
 		return nil
 	}
-	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, snapshot.Budgets, snapshot.RateLimits)
+	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, snapshot.Budgets, snapshot.RateLimits, governancePlugin.GetGovernanceStore().OverlayLiveUsage)
 	if err != nil {
 		logger.Error("failed to read governance rows for the governance snapshot: %v", err)
 		return nil

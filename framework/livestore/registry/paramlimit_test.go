@@ -160,7 +160,6 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		{"by teams", lr.BudgetsByTeams, "team-a", []string{"b-team"}},
 		{"by customers", lr.BudgetsByCustomers, "cust-a", []string{"b-cust"}},
 		{"by model configs", lr.BudgetsByModelConfigs, "mc-a", []string{"b-mc"}},
-		{"by providers", lr.BudgetsByProviders, "openai", []string{"b-prov"}},
 	}
 	for _, c := range budgetReads {
 		rows, err := c.read(ctx, db, withMissingIDs(c.id))
@@ -178,7 +177,6 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		{"by teams", lr.RateLimitsByTeams, "team-a", []string{"rl-team"}},
 		{"by customers", lr.RateLimitsByCustomers, "cust-a", []string{"rl-cust"}},
 		{"by model configs", lr.RateLimitsByModelConfigs, "mc-a", []string{"rl-mc"}},
-		{"by providers", lr.RateLimitsByProviders, "openai", []string{"rl-prov"}},
 	}
 	for _, c := range rateLimitReads {
 		rows, err := c.read(ctx, db, withMissingIDs(c.id))

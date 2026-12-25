@@ -675,16 +675,19 @@ func TestGovernanceStore_NestedLimitsLoadWithoutConfigStore(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	for id, keyHeld := range map[string]bool{"vk-nested-budget": true, "pc-nested-budget": true, providerBudget.ID: false} {
+	for id, keyHeld := range map[string]bool{"vk-nested-budget": true, "pc-nested-budget": true} {
 		budget := store.LoadBudget(context.Background(), id)
 		require.NotNil(t, budget, "budget %s written under its holder is loaded", id)
 		assert.Equal(t, keyHeld, budget.IsCalendarAligned, "budget %s takes its holder's calendar flag", id)
 	}
-	for id, keyHeld := range map[string]bool{keyRateLimit.ID: true, configRateLimit.ID: true, providerRateLimit.ID: false, customerRateLimit.ID: true} {
+	for id, keyHeld := range map[string]bool{keyRateLimit.ID: true, configRateLimit.ID: true, customerRateLimit.ID: true} {
 		rateLimit := store.LoadRateLimit(context.Background(), id)
 		require.NotNil(t, rateLimit, "rate limit %s written under its holder is loaded", id)
 		assert.Equal(t, keyHeld, rateLimit.IsCalendarAligned, "rate limit %s takes its holder's calendar flag", id)
 	}
+	shown := limitsShown(t, store)
+	assert.Contains(t, shown.Budgets, providerBudget.ID, "a provider's budget is loaded as its limit")
+	assert.Contains(t, shown.RateLimits, providerRateLimit.ID, "and its rate limit")
 }
 
 func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
@@ -1464,9 +1467,8 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 	limit := int64(1000)
 	rateLimitID := "provider:openai:ratelimit"
 	rl := &configstoreTables.TableRateLimit{
-		ID:                rateLimitID,
-		TokenMaxLimit:     &limit,
-		TokenCurrentUsage: 500,
+		ID:            rateLimitID,
+		TokenMaxLimit: &limit,
 	}
 
 	// Create a provider config that references the rate limit
@@ -1474,24 +1476,25 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 		Name:        "openai",
 		RateLimitID: &rateLimitID,
 	}
-	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Providers:  []configstoreTables.TableProvider{*providerConfig},
-		RateLimits: []configstoreTables.TableRateLimit{storeTestRateLimitRow(rl)},
-	}, nil, nil)
-	require.NoError(t, err)
-
-	putRateLimit(t, store, rateLimitID, rl)
+	statusAt := func(used int64) *BudgetAndRateLimitStatus {
+		row := storeTestRateLimitRow(rl)
+		row.TokenCurrentUsage, row.TokenLastReset, row.CreatedAt = used, time.Now(), time.Now()
+		store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+			Providers:  []configstoreTables.TableProvider{*providerConfig},
+			RateLimits: []configstoreTables.TableRateLimit{row},
+		}, nil, nil)
+		require.NoError(t, err)
+		return store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+	}
 
 	// Get status
-	status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+	status := statusAt(500)
 
 	assert.NotNil(t, status)
 	assert.Equal(t, 50.0, status.RateLimitTokenPercentUsed)
 
 	// Update usage to exhausted state
-	rl.TokenCurrentUsage = 1000
-	putRateLimit(t, store, rateLimitID, rl)
-	status = store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+	status = statusAt(1000)
 
 	assert.Equal(t, 100.0, status.RateLimitTokenPercentUsed)
 }
@@ -1500,9 +1503,6 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 // and must not panic: the deployment's own limits still apply, and there is simply no owner to add.
 func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
 	logger := NewMockLogger()
-	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
-	store := h.mustGovernanceStore(logger, nil)
-
 	limit := int64(1000)
 	rateLimitID := "provider:openai:ratelimit"
 	rl := &configstoreTables.TableRateLimit{
@@ -1511,10 +1511,11 @@ func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
 		TokenCurrentUsage: 500,
 	}
 	row := storeTestRateLimitRow(rl)
-	h.putRateLimit(&row)
-
-	h.putProvider(&configstoreTables.TableProvider{Name: "openai", RateLimitID: &rateLimitID})
-	putRateLimit(t, store, rateLimitID, rl)
+	row.TokenLastReset, row.CreatedAt = time.Now(), time.Now()
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		Providers: []configstoreTables.TableProvider{{Name: "openai", RateLimit: &row}},
+	}, nil, nil)
+	require.NoError(t, err)
 
 	ctx := emptyCtx()
 	require.Nil(t, ctx.Grant().Access(), "nothing resolved on this request")
@@ -1533,9 +1534,8 @@ func TestGovernanceStore_BudgetStatus(t *testing.T) {
 
 	budgetID := "provider:openai:budget"
 	budget := &configstoreTables.TableBudget{
-		ID:           budgetID,
-		MaxLimit:     100.0,
-		CurrentUsage: 60.0,
+		ID:       budgetID,
+		MaxLimit: 100.0,
 	}
 
 	// Create a provider config that references the budget
@@ -1544,26 +1544,25 @@ func TestGovernanceStore_BudgetStatus(t *testing.T) {
 		BudgetID: &budgetID,
 	}
 	// The row needs a reset duration to be stored; the status reads usage alone.
-	row := *budget
-	row.ResetDuration = "1d"
-	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Providers: []configstoreTables.TableProvider{*providerConfig},
-		Budgets:   []configstoreTables.TableBudget{row},
-	}, nil, nil)
-	require.NoError(t, err)
-
-	putBudget(t, store, budgetID, budget)
+	statusAt := func(used float64) *BudgetAndRateLimitStatus {
+		row := *budget
+		row.ResetDuration, row.CurrentUsage, row.LastReset, row.CreatedAt = "1d", used, time.Now(), time.Now()
+		store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+			Providers: []configstoreTables.TableProvider{*providerConfig},
+			Budgets:   []configstoreTables.TableBudget{row},
+		}, nil, nil)
+		require.NoError(t, err)
+		return store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+	}
 
 	// Get status
-	status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+	status := statusAt(60)
 
 	assert.NotNil(t, status)
 	assert.Equal(t, 60.0, status.BudgetPercentUsed)
 
 	// Update usage to exhausted state
-	budget.CurrentUsage = 100.0
-	putBudget(t, store, budgetID, budget)
-	status = store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+	status = statusAt(100)
 
 	assert.Equal(t, 100.0, status.BudgetPercentUsed)
 }
@@ -1891,6 +1890,11 @@ func TestCollectModelScopedGovernanceIDs_FindsExactModelConfigMissedAtCreateTime
 // ghosts, and one that nothing debits invents usage on replay.
 func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 	logger := NewMockLogger()
+	providerLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: "openai"}.DerivedLimitID()
+	// Every limit settled, whichever form it is held in.
+	settledIDs := func(limits schemas.Limits) []string {
+		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
+	}
 
 	vkBudget := buildBudget("b-vk", 1000, "1d")
 	teamBudget := buildBudget("b-team", 1000, "1d")
@@ -1932,25 +1936,26 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 	}
 
 	t.Run("every limit the access answers to, and the attempt's own", func(t *testing.T) {
-		budgetIDs := limitIDsOf(settle(t, schemas.OpenAI, "gpt-4o").Budgets())
+		budgetIDs := settledIDs(settle(t, schemas.OpenAI, "gpt-4o"))
 
 		assert.ElementsMatch(t,
-			[]string{"b-provider", "b-model", "b-vk", "b-team", "b-customer"}, budgetIDs,
+			[]string{providerLimit, "mc1", "b-vk", "b-team", "b-customer"}, budgetIDs,
 			"the owner chain, plus the provider and model config this attempt draws on")
 	})
 
 	t.Run("dropping what the owner funds keeps what the deployment does", func(t *testing.T) {
 		// What a request whose owner is deliberately not being counted is billed. The provider and
 		// the model config are owed whatever granted the request, so they stay.
-		budgets := grant.LimitsFrom(settle(t, schemas.OpenAI, "gpt-4o").Budgets(), untrackedOwnerKinds...)
+		settled := settle(t, schemas.OpenAI, "gpt-4o")
+		kept := append(grant.LimitsFrom(settled.Budgets(), untrackedOwnerKinds...), grant.LimitsFrom(settled.Limits(), untrackedOwnerKinds...)...)
 
-		assert.ElementsMatch(t, []string{"b-provider", "b-model"}, limitIDsOf(budgets))
+		assert.ElementsMatch(t, []string{providerLimit, "mc1"}, limitIDsOf(kept))
 	})
 
 	t.Run("a limit reached twice is accounted once", func(t *testing.T) {
 		// The same budget row can cover a request by more than one route. Billing it twice would
 		// charge one budget twice and have reconciliation replay its usage twice.
-		budgetIDs := limitIDsOf(settle(t, schemas.OpenAI, "gpt-4o").Budgets())
+		budgetIDs := settledIDs(settle(t, schemas.OpenAI, "gpt-4o"))
 
 		seen := map[string]int{}
 		for _, id := range budgetIDs {
@@ -1963,10 +1968,10 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 
 	t.Run("an attempt with no model still answers to its provider", func(t *testing.T) {
 		// Tool execution and other modelless attempts still spend against the provider.
-		budgetIDs := limitIDsOf(settle(t, schemas.OpenAI, "").Budgets())
+		budgetIDs := settledIDs(settle(t, schemas.OpenAI, ""))
 
-		assert.Contains(t, budgetIDs, "b-provider")
-		assert.NotContains(t, budgetIDs, "b-model", "no model means no model config applies")
+		assert.Contains(t, budgetIDs, providerLimit)
+		assert.NotContains(t, budgetIDs, "mc1", "no model means no model config applies")
 	})
 }
 
@@ -1975,6 +1980,11 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 // named for the log, the usage charged) reads that set, so what lands here is what gets enforced.
 func TestResolveLimits(t *testing.T) {
 	logger := NewMockLogger()
+	providerLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: "openai"}.DerivedLimitID()
+	// Every limit settled, whichever form it is held in.
+	settledIDs := func(limits schemas.Limits) []string {
+		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
+	}
 
 	keyBudget := buildBudget("b-key", 1000, "1d")
 	openaiBudget := buildBudget("b-key-openai", 1000, "1d")
@@ -2027,9 +2037,9 @@ func TestResolveLimits(t *testing.T) {
 
 		require.NotNil(t, settled)
 		assert.ElementsMatch(t,
-			[]string{"b-provider", "b-model", "b-key", "b-key-openai", "b-team"},
-			limitIDsOf(settled.Budgets()))
-		assert.NotContains(t, limitIDsOf(settled.Budgets()), "b-key-bedrock",
+			[]string{providerLimit, "mc1", "b-key", "b-key-openai", "b-team"},
+			settledIDs(settled))
+		assert.NotContains(t, settledIDs(settled), "b-key-bedrock",
 			"a provider this request is not using is not funding it")
 	})
 
@@ -2054,8 +2064,8 @@ func TestResolveLimits(t *testing.T) {
 		assert.Same(t, access, ctx.Grant().Access(), "what the request may reach is unchanged")
 		assert.NotSame(t, first, second)
 		assert.Same(t, second, ctx.Grant().Limits())
-		assert.Contains(t, limitIDsOf(second.Budgets()), "b-key-bedrock")
-		assert.NotContains(t, limitIDsOf(second.Budgets()), "b-key-openai")
+		assert.Contains(t, settledIDs(second), "b-key-bedrock")
+		assert.NotContains(t, settledIDs(second), "b-key-openai")
 	})
 
 	t.Run("a request carrying no access still answers to the deployment", func(t *testing.T) {
@@ -2066,7 +2076,7 @@ func TestResolveLimits(t *testing.T) {
 		settled := settleAttemptLimits(ctx, store, schemas.OpenAI, "gpt-4o")
 
 		require.NotNil(t, settled)
-		assert.ElementsMatch(t, []string{"b-provider", "b-model"}, limitIDsOf(settled.Budgets()))
+		assert.ElementsMatch(t, []string{providerLimit, "mc1"}, settledIDs(settled))
 		assert.Nil(t, ctx.Grant().Access(), "nothing resolved is not access permitting nothing")
 	})
 
@@ -2084,9 +2094,9 @@ func TestResolveLimits(t *testing.T) {
 
 		settled := settleAttemptLimits(ctx, store, schemas.OpenAI, "")
 
-		ids := limitIDsOf(settled.Budgets())
-		assert.Contains(t, ids, "b-provider")
-		assert.NotContains(t, ids, "b-model", "no model means no model config applies")
+		ids := settledIDs(settled)
+		assert.Contains(t, ids, providerLimit)
+		assert.NotContains(t, ids, "mc1", "no model means no model config applies")
 	})
 }
 
@@ -2362,17 +2372,17 @@ func TestGovernanceStore_ProviderScopedModelLimitMatchesEverySpelling(t *testing
 		"openai/GPT-4o-2024-08-06 ",
 	} {
 		t.Run(model, func(t *testing.T) {
-			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, model, nil)
+			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, model)
 			require.Error(t, err, "request for %q must be governed by the (gpt-4o, openai) budget", model)
 			assert.Contains(t, err.Error(), "budget exceeded")
 		})
 	}
 
 	for _, model := range []string{"gpt-4o-mini", "gpt-4o-mini-2024-07-18", "gpt-4"} {
-		_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, model, nil)
+		_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, model)
 		assert.NoError(t, err, "sibling %q must not be charged to the gpt-4o budget", model)
 	}
-	_, err := checkDeploymentBudgets(store, ctx, schemas.Anthropic, "gpt-4o-2024-08-06", nil)
+	_, err := checkDeploymentBudgets(store, ctx, schemas.Anthropic, "gpt-4o-2024-08-06")
 	assert.NoError(t, err, "another provider must not be governed by the openai-scoped budget")
 }
 
@@ -2386,14 +2396,14 @@ func TestGovernanceStore_ProviderScopedModelConfigStoredUnderCanonicalKey(t *tes
 		t.Run("loaded:"+stored, func(t *testing.T) {
 			exhausted := buildBudgetWithUsage("b-"+stored, 100.0, 100.0, "1d")
 			store, _ := modelKeyStore(t, buildModelConfig("mc-"+stored, stored, &providerName, exhausted, nil))
-			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-2024-08-06", nil)
+			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-2024-08-06")
 			require.Error(t, err, "config stored as %q must govern gpt-4o-2024-08-06", stored)
 		})
 		t.Run("created:"+stored, func(t *testing.T) {
 			store, h := modelKeyStore(t)
 			exhausted := buildBudgetWithUsage("b-"+stored, 100.0, 100.0, "1d")
 			h.putModelConfig(buildModelConfig("mc-"+stored, stored, &providerName, exhausted, nil))
-			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-2024-08-06", nil)
+			_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-2024-08-06")
 			require.Error(t, err, "config created as %q must govern gpt-4o-2024-08-06", stored)
 		})
 	}
@@ -2406,22 +2416,22 @@ func TestGovernanceStore_UpdateModelConfigInMemoryEvictsPreviousKey(t *testing.T
 	openai := "openai"
 	exhausted := buildBudgetWithUsage("b-moved", 100.0, 100.0, "1d")
 	store, h := modelKeyStore(t, buildModelConfig("mc-moved", "gpt-4o", &openai, exhausted, nil))
-	_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o", nil)
+	_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o")
 	require.Error(t, err, "precondition: the config governs gpt-4o before the rename")
 
 	moved := buildModelConfig("mc-moved", "gpt-4o-mini", &openai, exhausted, nil)
 	h.putModelConfig(moved)
 
-	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini", nil)
+	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini")
 	require.Error(t, err, "the renamed config must govern gpt-4o-mini")
-	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o")
 	require.NoError(t, err, "the previous key must no longer resolve to the moved config")
 
 	azure := "azure"
 	h.putModelConfig(buildModelConfig("mc-moved", "gpt-4o-mini", &azure, exhausted, nil))
-	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini", nil)
+	_, err = checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini")
 	require.NoError(t, err, "re-scoping to another provider must evict the openai entry")
-	_, err = checkDeploymentBudgets(store, ctx, schemas.Azure, "gpt-4o-mini", nil)
+	_, err = checkDeploymentBudgets(store, ctx, schemas.Azure, "gpt-4o-mini")
 	require.Error(t, err, "the re-scoped config must govern azure")
 }
 
@@ -2434,11 +2444,11 @@ func TestGovernanceStore_ProviderlessModelLimitMatchesEverySpelling(t *testing.T
 
 	for _, model := range []string{"gpt-4o", "openai/gpt-4o", "GPT-4O", "gpt-4o-2024-08-06"} {
 		for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
-			_, err := checkDeploymentBudgets(store, ctx, provider, model, nil)
+			_, err := checkDeploymentBudgets(store, ctx, provider, model)
 			require.Error(t, err, "%q on %s must be governed by the provider-less gpt-4o budget", model, provider)
 		}
 	}
-	_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini", nil)
+	_, err := checkDeploymentBudgets(store, ctx, schemas.OpenAI, "gpt-4o-mini")
 	assert.NoError(t, err)
 }
 
@@ -2449,7 +2459,7 @@ func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
 	ctx := context.Background()
 	providerName := "openai"
 	mk := func(id, model string, provider *string) *configstoreTables.TableModelConfig {
-		return buildModelConfig(id, model, provider, buildBudget("b-"+id, 100.0, "1d"), nil)
+		return buildVKScopedModelConfig(id, model, provider, "vk-1", buildBudget("b-"+id, 100.0, "1d"), nil)
 	}
 	store, _ := modelKeyStore(t,
 		mk("exact-pair", "gpt-4o-2024-08-06", &providerName),
@@ -2466,28 +2476,28 @@ func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
 		}
 		return out
 	}
-	global := configstoreTables.ModelConfigScopeGlobal
+	const scope, vkID = configstoreTables.ModelConfigScopeVirtualKey, "vk-1"
 
 	// The dated alias on openai reaches every tier. "exact-any" shares its key with "base-any"
 	// (provider-less configs collapse to the base model), so whichever was indexed last answers.
-	got := ids(store.collectModelConfigsFor(ctx, global, "", "openai/GPT-4o-2024-08-06", &providerName, nil))
+	got := ids(store.collectModelConfigsFor(ctx, scope, vkID, "openai/GPT-4o-2024-08-06", &providerName, nil))
 	require.Len(t, got, 5)
 	assert.Equal(t, []string{"exact-pair", "base-pair"}, got[:2])
 	assert.Contains(t, []string{"exact-any", "base-any"}, got[2])
 	assert.Equal(t, []string{"all-openai", "all-any"}, got[3:])
 
 	// The base name skips the dated pair but still finds its own.
-	got = ids(store.collectModelConfigsFor(ctx, global, "", "gpt-4o", &providerName, nil))
+	got = ids(store.collectModelConfigsFor(ctx, scope, vkID, "gpt-4o", &providerName, nil))
 	require.Len(t, got, 4)
 	assert.Equal(t, "base-pair", got[0])
 	assert.Equal(t, []string{"all-openai", "all-any"}, got[2:])
 
 	// A sibling model only reaches the wildcards.
-	assert.Equal(t, []string{"all-openai", "all-any"}, ids(store.collectModelConfigsFor(ctx, global, "", "gpt-4o-mini", &providerName, nil)))
+	assert.Equal(t, []string{"all-openai", "all-any"}, ids(store.collectModelConfigsFor(ctx, scope, vkID, "gpt-4o-mini", &providerName, nil)))
 
 	// Another provider skips the openai-scoped tiers entirely.
 	anthropic := "anthropic"
-	got = ids(store.collectModelConfigsFor(ctx, global, "", "gpt-4o-2024-08-06", &anthropic, nil))
+	got = ids(store.collectModelConfigsFor(ctx, scope, vkID, "gpt-4o-2024-08-06", &anthropic, nil))
 	assert.NotContains(t, got, "exact-pair")
 	assert.NotContains(t, got, "base-pair")
 	assert.NotContains(t, got, "all-openai")
@@ -2503,7 +2513,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 	const sonnet, opus = "us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-opus-4-6"
 	anyModel := schemas.WhiteList{"*"}
 	mk := func(id, model string) *configstoreTables.TableModelConfig {
-		return buildModelConfig(id, model, &provider, buildBudget("b-"+id, 100.0, "1d"), nil)
+		return buildVKScopedModelConfig(id, model, &provider, "vk-1", buildBudget("b-"+id, 100.0, "1d"), nil)
 	}
 	ids := func(mcs []*registry.ModelConfig) []string {
 		out := make([]string, 0, len(mcs))
@@ -2512,7 +2522,8 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		}
 		return out
 	}
-	global := configstoreTables.ModelConfigScopeGlobal
+	const scope, vkID = configstoreTables.ModelConfigScopeVirtualKey, "vk-1"
+	key := permitWithProviders(grant.PermitVirtualKey, vkID, "key", provider)
 	// withKeys takes the subtest's t, so a fixture failure is reported by the subtest that hit it.
 	withKeys := func(t *testing.T, keys ...schemas.Key) *LocalGovernanceStore {
 		store, h := modelKeyStore(t, mk("sonnet-limit", sonnet), mk("opus-limit", opus))
@@ -2520,9 +2531,9 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		return store
 	}
 	off := false
-	// collect resolves the targets the way every entry point does, then walks the global scope.
+	// collect resolves the targets the way every entry point does, then walks the key's scope.
 	collect := func(store *LocalGovernanceStore, model string, prov *string) []*registry.ModelConfig {
-		return store.collectModelConfigsFor(ctx, global, "", model, prov, store.aliasTargets(ctx, prov, model))
+		return store.collectModelConfigsFor(ctx, scope, vkID, model, prov, store.aliasTargets(ctx, prov, model))
 	}
 
 	t.Run("the alias reaches the limit of the model it stands for", func(t *testing.T) {
@@ -2555,7 +2566,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 
 	t.Run("the real entry point finds the limit through the alias", func(t *testing.T) {
 		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
-		budgets, _, _ := store.GlobalModelLimits(ctx, schemas.Bedrock, "claude-sonnet")
+		budgets, _, _ := store.PermitModelLimits(ctx, key, schemas.Bedrock, "claude-sonnet")
 		require.Len(t, budgets, 1)
 		assert.Equal(t, "b-sonnet-limit", budgets[0].ID)
 	})
@@ -2574,18 +2585,14 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		assert.Equal(t, []string{"alias-limit", "sonnet-limit"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
 	t.Run("a provider-less config on the target is found", func(t *testing.T) {
-		store, h := modelKeyStore(t, buildModelConfig("any-provider", sonnet, nil, buildBudget("b-any", 100.0, "1d"), nil))
+		store, h := modelKeyStore(t, buildVKScopedModelConfig("any-provider", sonnet, nil, vkID, buildBudget("b-any", 100.0, "1d"), nil))
 		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
 		})
 		assert.Equal(t, []string{"any-provider"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
 	t.Run("a virtual-key-scoped config on the target is found when charging", func(t *testing.T) {
-		scoped := mk("vk-sonnet", sonnet)
-		scoped.Scope = configstoreTables.ModelConfigScopeVirtualKey
-		vkID := "vk-1"
-		scoped.ScopeID = &vkID
-		store, h := modelKeyStore(t, scoped)
+		store, h := modelKeyStore(t, mk("vk-sonnet", sonnet))
 		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
 		})
@@ -2624,7 +2631,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 
 		routed := context.WithValue(pinned(schemas.BifrostContextKeyAPIKeyID, "k-alias"), schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "k-plain")
 		assert.Nil(t, store.aliasTargets(routed, &provider, "claude-sonnet"), "a routing-rule pin overrides the caller's pin")
-		assert.Empty(t, ids(store.collectModelConfigsFor(routed, global, "", "claude-sonnet", &provider, store.aliasTargets(routed, &provider, "claude-sonnet"))))
+		assert.Empty(t, ids(store.collectModelConfigsFor(routed, scope, vkID, "claude-sonnet", &provider, store.aliasTargets(routed, &provider, "claude-sonnet"))))
 	})
 
 	// A model that runs at the provider exactly as written is never resolved through a key alias,
@@ -2644,12 +2651,12 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 			"skip key selection":           bifrostCtx(schemas.BifrostContextKeySkipKeySelection, true),
 		} {
 			assert.Nil(t, store.aliasTargets(marked, &provider, "claude-sonnet"), name)
-			assert.Empty(t, ids(store.collectModelConfigsFor(marked, global, "", "claude-sonnet", &provider, store.aliasTargets(marked, &provider, "claude-sonnet"))), name)
+			assert.Empty(t, ids(store.collectModelConfigsFor(marked, scope, vkID, "claude-sonnet", &provider, store.aliasTargets(marked, &provider, "claude-sonnet"))), name)
 		}
 		assert.Equal(t, []string{sonnet}, store.aliasTargets(bifrostCtx(literalLimitsContextKey, false), &provider, "claude-sonnet"), "an unmarked literal flag leaves the alias in force")
 	})
 	t.Run("an exhausted limit on the alias target does not reach the aliased name when it runs as written", func(t *testing.T) {
-		sonnetCfg := buildModelConfig("sonnet-cfg", "claude-sonnet-4-6", &provider, buildBudget("b-sonnet-cfg", 100.0, "1d"), nil)
+		sonnetCfg := buildVKScopedModelConfig("sonnet-cfg", "claude-sonnet-4-6", &provider, vkID, buildBudget("b-sonnet-cfg", 100.0, "1d"), nil)
 		store, h := modelKeyStore(t, sonnetCfg)
 		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-opus-4-6": {ModelID: "claude-sonnet-4-6"}}}},
@@ -2658,16 +2665,17 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		literal := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		literal.SetValue(literalLimitsContextKey, true)
 
-		budgets, _, _, err := store.GatherLimits(normal, nil, schemas.Bedrock, "claude-opus-4-6")
+		access := grant.NewAccess([]schemas.Permit{key}, "", nil, "", nil)
+		budgets, _, _, err := store.GatherLimits(normal, access, schemas.Bedrock, "claude-opus-4-6")
 		require.NoError(t, err)
 		require.Len(t, budgets, 1, "the alias is resolved, so the target's limit applies")
-		budgets, _, _, err = store.GatherLimits(literal, nil, schemas.Bedrock, "claude-opus-4-6")
+		budgets, _, _, err = store.GatherLimits(literal, access, schemas.Bedrock, "claude-opus-4-6")
 		require.NoError(t, err)
 		assert.Empty(t, budgets, "the name runs as written, so the target's limit does not apply")
 
-		sonnetBudgets, _ := store.CollectModelScopedGovernanceIDs(normal, "", "", schemas.Bedrock, "claude-opus-4-6")
+		sonnetBudgets, _ := store.CollectModelScopedGovernanceIDs(normal, vkID, "", schemas.Bedrock, "claude-opus-4-6")
 		assert.Equal(t, []string{"b-sonnet-cfg"}, sonnetBudgets)
-		sonnetBudgets, _ = store.CollectModelScopedGovernanceIDs(literal, "", "", schemas.Bedrock, "claude-opus-4-6")
+		sonnetBudgets, _ = store.CollectModelScopedGovernanceIDs(literal, vkID, "", schemas.Bedrock, "claude-opus-4-6")
 		assert.Empty(t, sonnetBudgets)
 	})
 }
@@ -2698,26 +2706,26 @@ func TestGovernanceStore_KeyAliasTargetsResolvedOncePerAttempt(t *testing.T) {
 	})
 
 	t.Run("GatherLimits with no access", func(t *testing.T) {
-		budgets, _, _, err := store.GatherLimits(ctx, nil, schemas.Bedrock, "claude-sonnet")
+		_, _, limits, err := store.GatherLimits(ctx, nil, schemas.Bedrock, "claude-sonnet")
 		require.NoError(t, err)
-		require.Len(t, budgets, 1)
+		require.Len(t, limits, 1)
 	})
 	t.Run("GatherLimits with two permits", func(t *testing.T) {
 		access := grant.NewAccess([]schemas.Permit{
 			permitWithProviders(grant.PermitVirtualKey, "vk-a", "a", "bedrock"),
 			permitWithProviders(grant.PermitVirtualKey, "vk-b", "b", "bedrock"),
 		}, "", nil, "", nil)
-		budgets, _, _, err := store.GatherLimits(ctx, access, schemas.Bedrock, "claude-sonnet")
+		budgets, _, limits, err := store.GatherLimits(ctx, access, schemas.Bedrock, "claude-sonnet")
 		require.NoError(t, err)
 		var got []string
-		for _, b := range budgets {
+		for _, b := range append(budgets, limits...) {
 			got = append(got, b.ID)
 		}
-		assert.ElementsMatch(t, []string{"b-global-sonnet", "b-vk-a-sonnet", "b-vk-b-sonnet"}, got)
+		assert.ElementsMatch(t, []string{"global-sonnet", "b-vk-a-sonnet", "b-vk-b-sonnet"}, got)
 	})
 	t.Run("CollectModelScopedGovernanceIDs", func(t *testing.T) {
 		budgetIDs, _ := store.CollectModelScopedGovernanceIDs(ctx, "vk-a", "", schemas.Bedrock, "claude-sonnet")
-		assert.ElementsMatch(t, []string{"b-global-sonnet", "b-vk-a-sonnet"}, budgetIDs)
+		assert.ElementsMatch(t, []string{"b-vk-a-sonnet"}, budgetIDs)
 	})
 }
 
@@ -3300,7 +3308,7 @@ func TestModelConfigRefreshPreservesRateLimitResetEvidence(t *testing.T) {
 	ctx := context.Background()
 	h := newLiveHarness(t, nil, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	h.putModelConfig(buildModelConfig("mc-1", "gpt-4o", nil, nil, buildRateLimit("rate", 1000, 1000)))
+	h.putModelConfig(buildVKScopedModelConfig("mc-1", "gpt-4o", nil, "vk-1", nil, buildRateLimit("rate", 1000, 1000)))
 	rate := buildRateLimit("rate", 1000, 1000)
 	rate.TokenLastReset = time.Now().UTC().Truncate(time.Hour)
 	rate.RequestLastReset = rate.TokenLastReset.Add(-time.Hour)
@@ -3317,7 +3325,7 @@ func TestModelConfigRefreshPreservesRateLimitResetEvidence(t *testing.T) {
 	})
 
 	incoming := buildRateLimit(rate.ID, 2000, 3000)
-	h.putModelConfig(buildModelConfig("mc-1", "gpt-4o", nil, nil, incoming))
+	h.putModelConfig(buildVKScopedModelConfig("mc-1", "gpt-4o", nil, "vk-1", nil, incoming))
 	live := store.LoadRateLimit(ctx, rate.ID)
 	require.NotNil(t, live, "the model config refresh delivers its rate limit")
 	require.Equal(t, incoming.TokenMaxLimit, live.TokenMaxLimit)
@@ -3330,12 +3338,12 @@ func TestModelConfigRefreshPreservesRateLimitResetEvidence(t *testing.T) {
 	require.Equal(t, rate.RequestUsageResetEpoch, live.RequestUsageResetEpoch)
 }
 
-// TestConfigRefreshPreservesBudgetAndProviderAccounting checks that stale
+// TestConfigRefreshPreservesBudgetAndTeamAccounting checks that stale
 // persisted settings can change limits without changing the live accounting tuple.
 // A model config's and a provider's budgets and rate limit are re-read with them
 // and handed to the store as limit rows, which take the row's settings and the
 // holder's calendar flag and keep the usage counted in memory.
-func TestConfigRefreshPreservesBudgetAndProviderAccounting(t *testing.T) {
+func TestConfigRefreshPreservesBudgetAndTeamAccounting(t *testing.T) {
 	ctx := context.Background()
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
@@ -3346,7 +3354,7 @@ func TestConfigRefreshPreservesBudgetAndProviderAccounting(t *testing.T) {
 	putBudget(t, store, modelBudget.ID, modelBudget)
 	staleModelBudget := buildBudgetWithUsage(modelBudget.ID, 200, 42, "1M")
 	h.putModelConfig(&configstoreTables.TableModelConfig{
-		ID: "model", ModelName: "gpt-4o", CalendarAligned: true, Budgets: []configstoreTables.TableBudget{*staleModelBudget},
+		ID: "model", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: storeTestDuration("vk-1"), CalendarAligned: true, Budgets: []configstoreTables.TableBudget{*staleModelBudget},
 	})
 	expectedModelBudget := *modelBudget
 	expectedModelBudget.MaxLimit = staleModelBudget.MaxLimit
@@ -3354,24 +3362,24 @@ func TestConfigRefreshPreservesBudgetAndProviderAccounting(t *testing.T) {
 	requireLimitAccounting(t, &expectedModelBudget, nil, liveModelBudget, nil)
 	require.True(t, liveModelBudget.IsCalendarAligned, "the budget follows its model config's calendar flag")
 
-	providerBudget := buildBudgetWithUsage("provider-budget", 100, 9, "1M")
-	providerBudget.LastReset, providerBudget.UsageResetEpoch = boundary, boundary.UnixNano()
-	putBudget(t, store, providerBudget.ID, providerBudget)
-	rate := buildRateLimit("provider-rate", 1000, 1000)
+	teamBudget := buildBudgetWithUsage("team-budget", 100, 9, "1M")
+	teamBudget.LastReset, teamBudget.UsageResetEpoch = boundary, boundary.UnixNano()
+	putBudget(t, store, teamBudget.ID, teamBudget)
+	rate := buildRateLimit("team-rate", 1000, 1000)
 	rate.TokenLastReset = boundary
 	rate.RequestLastReset = boundary.Add(-time.Hour)
 	rate.TokenUsageResetEpoch, rate.RequestUsageResetEpoch = rate.TokenLastReset.UnixNano(), rate.RequestLastReset.UnixNano()
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
 	putRateLimit(t, store, rate.ID, rate)
 
-	staleBudget := buildBudgetWithUsage(providerBudget.ID, 200, 42, "1M")
+	staleBudget := buildBudgetWithUsage(teamBudget.ID, 200, 42, "1M")
 	staleRate := buildRateLimit(rate.ID, 2000, 3000)
-	h.putProvider(&configstoreTables.TableProvider{Name: "provider", Budget: staleBudget, RateLimit: staleRate})
-	expectedProviderBudget := *providerBudget
-	expectedProviderBudget.MaxLimit = staleBudget.MaxLimit
+	h.putTeam(&configstoreTables.TableTeam{ID: "team", Name: "team", Budgets: []configstoreTables.TableBudget{*staleBudget}, RateLimitID: &staleRate.ID, RateLimit: staleRate})
+	expectedTeamBudget := *teamBudget
+	expectedTeamBudget.MaxLimit = staleBudget.MaxLimit
 	expectedRate := *rate
 	expectedRate.TokenMaxLimit, expectedRate.RequestMaxLimit = staleRate.TokenMaxLimit, staleRate.RequestMaxLimit
-	requireLimitAccounting(t, &expectedProviderBudget, &expectedRate, store.LoadBudget(ctx, providerBudget.ID), store.LoadRateLimit(ctx, rate.ID))
+	requireLimitAccounting(t, &expectedTeamBudget, &expectedRate, store.LoadBudget(ctx, teamBudget.ID), store.LoadRateLimit(ctx, rate.ID))
 }
 
 // TestUsageResetEpochsIgnoreAdoption verifies retained usage never produces reset
@@ -3565,7 +3573,7 @@ func calendarOwners() map[string]calendarOwner {
 			h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "owner", Name: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: aligned, ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{ID: 1, Provider: "openai", Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate}}})
 		},
 		"model config": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			h.putModelConfig(&configstoreTables.TableModelConfig{ID: "owner", ModelName: "gpt-4o", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
+			h.putModelConfig(&configstoreTables.TableModelConfig{ID: "owner", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: storeTestDuration("vk-1"), CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},
 	}
 }

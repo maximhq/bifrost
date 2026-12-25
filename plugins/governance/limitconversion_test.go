@@ -16,7 +16,7 @@ import (
 )
 
 // convertedStore writes rows, converts the global model configs among them and returns a store that starts on the
-// result. It holds the budgets and rate limits as well, so a test can ask both engines about one limit.
+// result.
 func convertedStore(t *testing.T, rows ...any) (*LocalGovernanceStore, *gorm.DB) {
 	t.Helper()
 	ctx := context.Background()
@@ -27,12 +27,18 @@ func convertedStore(t *testing.T, rows ...any) (*LocalGovernanceStore, *gorm.DB)
 		require.NoError(t, db.CreateInBatches(row, 200).Error)
 	}
 	require.NoError(t, configstore.ConvertV2Limits(ctx, configStore.DB(), NewMockLogger(), "test_convert_global", "global", ""))
+	return storeOver(t, configStore), db
+}
+
+// storeOver returns a governance store that starts on what configStore holds.
+func storeOver(t *testing.T, configStore configstore.ConfigStore) *LocalGovernanceStore {
+	t.Helper()
 	h, err := openLiveHarness(t, configStore, nil, nil)
 	require.NoError(t, err)
-	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), h.configStore, h.live, nil)
+	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), h.configStore, h.live, nil)
 	require.NoError(t, err)
 	t.Cleanup(store.Close)
-	return store, db
+	return store
 }
 
 // TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid converts budgets and rate limits of every period kind, age,
@@ -101,7 +107,10 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 			}
 		}
 	}
-	store, _ := convertedStore(t, rateLimits, configs, budgets)
+	converted, db := convertedStore(t, rateLimits, configs, budgets)
+	// Given to a key, the rows hold somebody again, so one store holds both forms of each limit.
+	require.NoError(t, db.Model(&configstoreTables.TableModelConfig{}).Where("scope = ?", "global").UpdateColumns(map[string]any{"scope": "virtual_key", "scope_id": "vk"}).Error)
+	store := storeOver(t, converted.configStore)
 
 	// requireSame checks that a request is answered the same by both engines.
 	requireSame := func(tc conversionCase, held []schemas.Limit, when string) {
@@ -201,8 +210,6 @@ func TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce(t *testing.T) {
 		require.NoError(t, plugin.ReportUsage(ctx, report))
 	}
 	require.Equal(t, CounterUsage{Cost: 4, Tokens: 60, Requests: 1}, counterOf(t, store, "b", schemas.LimitRef{}).TotalUsage)
-	budget, _ := store.budgetUsage.Get("b")
-	require.Equal(t, 1.0, budget.Usage[BudgetSlot].Dollars(), "the kept budget is charged nothing")
-	rate, _ := store.rateLimitUsage.Get("r")
-	require.EqualValues(t, 10, rate.Usage[TokenSlot].Whole(), "the kept rate limit is charged nothing")
+	require.Nil(t, store.LoadBudget(ctx, "b"), "the kept budget holds nobody")
+	require.Nil(t, store.LoadRateLimit(ctx, "r"), "the kept rate limit holds nobody")
 }

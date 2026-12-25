@@ -36,7 +36,6 @@ func (p *GovernancePlugin) AttributeRoutingEmbeddingCost(provider schemas.ModelP
 	// Warmup has no permit to bill, so only the deployment's own limits apply. It is billed its cost
 	// alone, so rate limits are left out and limits with windows count no tokens and no request.
 	var held GatheredLimits
-	held.Add(p.store.GlobalProviderLimits(ctx, provider))
 	held.Add(p.store.GlobalModelLimits(ctx, provider, model))
 	limits := grant.NewLimits(held.Budgets, nil, held.Limits...)
 	budgets, windowed := limits.Budgets(), limits.Limits()

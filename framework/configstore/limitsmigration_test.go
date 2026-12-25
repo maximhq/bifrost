@@ -448,6 +448,9 @@ func TestConvertV2Limits(t *testing.T) {
 		require.Contains(t, shared[0], "virtual_key shared-a keeps it; no rate limit from it for virtual_key shared-b, team ml")
 		limitAtPlace(t, db, "global", "", "", "taken").requireWindow(t, "1d", "b-taken", 4.0, nil, nil, [3]float64{1, 0, 0}, s.ago(hour), "b-taken", "")
 		require.Nil(t, limitAtPlace(t, db, "global", "", "groq", "*"))
+		unconfigured := log.with("model config mc-gone-provider")
+		require.Len(t, unconfigured, 1, "the limit left out is named, with its provider")
+		require.Contains(t, unconfigured[0], "provider nobody is not configured")
 		require.Len(t, log.with("budget b-taken is named by more than one owner"), 1)
 
 		for _, place := range [][4]string{{"global", "", "", "empty"}, {"global", "", "nobody", "*"}, {"virtual_key", "a-gone", "", "*"}, {"user", "bob", "", "*"},

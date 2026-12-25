@@ -857,7 +857,7 @@ func TestCommitPoint_GovernanceCreates(t *testing.T) {
 		{"virtual key", "ReloadVirtualKey", `{"name":"audit-vk","customer_id":"cust-audit",` + rateLimit + `,"budgets":[{"max_limit":5,"reset_duration":"1M"}]}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createVirtualKey }, "virtual_key.created", "name", "audit-vk", true},
 		{"team", "ReloadTeam", `{"name":"audit-team",` + rateLimit + `}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createTeam }, "team.created", "name", "audit-team", true},
 		{"customer", "ReloadCustomer", `{"name":"audit-customer",` + rateLimit + `}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createCustomer }, "customer.created", "name", "audit-customer", true},
-		{"model config", "ReloadModelConfig", `{"model_name":"gpt-4.1"}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }, "model_config.created", "model_name", "gpt-4.1", false},
+		{"model config", "ReloadModelConfig", `{"model_name":"gpt-4.1","budgets":[{"max_limit":10,"reset_duration":"1d"}]}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }, "model_config.created", "model_name", "gpt-4.1", false},
 	} {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s reload fails=%v", tc.name, fail), func(t *testing.T) {
@@ -914,9 +914,7 @@ func TestCommitPoint_ModelConfigUpdate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, manager, store := newCommitPointGovernanceHandler(t)
-			if err := store.CreateModelConfig(context.Background(), &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}); err != nil {
-				t.Fatalf("create model config: %v", err)
-			}
+			seedModelLimit(t, store, "mc-1", "gpt-4o", nil)
 			manager.fail = tc.fail
 			ctx := newTestRequestCtx(`{"model_name":"gpt-4.1"}`)
 			ctx.SetUserValue("mc_id", "mc-1")
@@ -930,7 +928,9 @@ func TestCommitPoint_ModelConfigUpdate(t *testing.T) {
 	}
 }
 
-func TestCommitPoint_ProviderGovernanceRecordedWhenUsageResetFails(t *testing.T) {
+// TestCommitPoint_ProviderGovernanceResetRecordedWhenReloadFails checks a provider governance save that asks for a usage
+// reset, which the save itself does, records the change with the limit as saved when the in-memory reload fails.
+func TestCommitPoint_ProviderGovernanceResetRecordedWhenReloadFails(t *testing.T) {
 	h, manager, store := newCommitPointGovernanceHandler(t)
 	if err := store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}); err != nil {
 		t.Fatalf("add provider: %v", err)
@@ -940,7 +940,7 @@ func TestCommitPoint_ProviderGovernanceRecordedWhenUsageResetFails(t *testing.T)
 	h.updateProviderGovernance(seed)
 	requireStatus(t, seed, fasthttp.StatusOK)
 
-	manager.fail = "ResetBudgetUsageInMemory"
+	manager.fail = "ReloadModelConfig"
 	ctx := newTestRequestCtx(`{"budgets":[{"max_limit":20,"reset_duration":"1d"}],"reset_budget_usage":true}`)
 	ctx.SetUserValue("provider_name", "openai")
 	h.updateProviderGovernance(ctx)
@@ -2251,9 +2251,9 @@ func TestGovernanceWritesAnswerAFailedReadBackAsSavedNotApplied(t *testing.T) {
 		}, request(`{"name":"after"}`, map[string]string{"team_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateTeam }), "Team updated", "team.updated"},
 		{"customer create", nil, request(`{"name":"read-back-customer"}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createCustomer }), "Customer created", "customer.created"},
 		{"customer update", nil, request(`{"name":"Renamed Customer"}`, map[string]string{"customer_id": "cust-audit"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateCustomer }), "Customer updated", "customer.updated"},
-		{"model config create", nil, request(`{"model_name":"gpt-4.1"}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }), "Model config created", "model_config.created"},
+		{"model config create", nil, request(`{"model_name":"gpt-4.1","budgets":[{"max_limit":10,"reset_duration":"1d"}]}`, nil, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }), "Model config created", "model_config.created"},
 		{"model config update", func(t *testing.T, store configstore.ConfigStore) {
-			require.NoError(t, store.CreateModelConfig(context.Background(), &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+			seedModelLimit(t, store, "mc-1", "gpt-4o", nil)
 		}, request(`{"model_name":"gpt-4.1"}`, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }), "Model config updated", "model_config.updated"},
 		{"provider governance update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}))
@@ -2286,8 +2286,8 @@ func TestGovernanceWritesAnswerAFailedReadBackAsSavedNotApplied(t *testing.T) {
 // TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack checks that an update asking
 // for a usage reset and switching calendar alignment on clears the usage and adopts its windows in
 // memory even when the row it reads back for its answer cannot be read: both are part of memory
-// following the write, and the read-back only builds the answer. A model config update adopts inside
-// its reload, so its handler adopts nothing.
+// following the write, and the read-back only builds the answer. The save of a model's or a provider's
+// limit clears usage and aligns its windows itself, so their handlers do neither.
 func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, tc := range []struct {
@@ -2296,7 +2296,7 @@ func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *te
 		params    map[string]string
 		route     func(h *GovernanceHandler) fasthttp.RequestHandler
 		saved     string
-		adoptions int32
+		followUps int32 // the usage resets the handler asks memory for, and the calendar adoptions
 	}{
 		{"team update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateTeam(context.Background(), &configstoreTables.TableTeam{ID: "team-1", Name: "Team"}))
@@ -2305,11 +2305,11 @@ func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *te
 			require.NoError(t, store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-1", Name: "Customer"}))
 		}, map[string]string{"customer_id": "cust-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateCustomer }, "Customer updated", 1},
 		{"model config update", func(t *testing.T, store configstore.ConfigStore) {
-			require.NoError(t, store.CreateModelConfig(context.Background(), &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+			seedModelLimit(t, store, "mc-1", "gpt-4o", nil)
 		}, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }, "Model config updated", 0},
 		{"provider governance update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}))
-		}, map[string]string{"provider_name": "openai"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateProviderGovernance }, "Provider governance updated", 1},
+		}, map[string]string{"provider_name": "openai"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateProviderGovernance }, "Provider governance updated", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -2335,14 +2335,14 @@ func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *te
 			h := &GovernanceHandler{configStore: failing, manager: readBackArmingManager{commitPointTestManager: &commitPointTestManager{}, store: failing, resets: &resets, adoptions: &adoptions}}
 			ctx := send(h, `{"budgets":[{"max_limit":20,"reset_duration":"1d"}],"reset_budget_usage":true,"calendar_aligned":true}`)
 			requireSavedNotLoaded(t, ctx, tc.saved)
-			if resetsAtRead != 1 || adoptionsAtRead != tc.adoptions {
-				t.Fatalf("when the read-back started: usage resets = %d, calendar adoptions = %d; want 1 and %d (-1: no read-back)", resetsAtRead, adoptionsAtRead, tc.adoptions)
+			if resetsAtRead != tc.followUps || adoptionsAtRead != tc.followUps {
+				t.Fatalf("when the read-back started: usage resets = %d, calendar adoptions = %d; want %d of each (-1: no read-back)", resetsAtRead, adoptionsAtRead, tc.followUps)
 			}
-			if got := resets.Load(); got != 1 {
-				t.Fatalf("in-memory usage resets = %d, want 1 before the failed read-back", got)
+			if got := resets.Load(); got != tc.followUps {
+				t.Fatalf("in-memory usage resets = %d, want %d before the failed read-back", got, tc.followUps)
 			}
-			if got := adoptions.Load(); got != tc.adoptions {
-				t.Fatalf("in-memory calendar adoptions = %d, want %d before the failed read-back", got, tc.adoptions)
+			if got := adoptions.Load(); got != tc.followUps {
+				t.Fatalf("in-memory calendar adoptions = %d, want %d before the failed read-back", got, tc.followUps)
 			}
 		})
 	}

@@ -226,7 +226,6 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 	if limits != nil {
 		held = GatheredLimits{Budgets: limits.Budgets(), RateLimits: limits.RateLimits(), Limits: limits.Limits()}
 	} else {
-		held.Add(r.store.GlobalProviderLimits(ctx, evaluationRequest.Provider))
 		held.Add(r.store.GlobalModelLimits(ctx, evaluationRequest.Provider, evaluationRequest.Model))
 	}
 
@@ -355,7 +354,6 @@ func checkLists(ctx context.Context, store GovernanceStore, held GatheredLimits)
 // never who gets checked: everything on the grant is enforced, so asking for usage not to be counted
 // cannot buy a request past a limit it could not otherwise afford.
 var untrackedOwnerKinds = []grant.LimitOwnerKind{
-	grant.LimitOwnerProvider,
 	grant.LimitOwnerModelConfig,
 	grant.LimitOwnerUserModelConfig,
 }

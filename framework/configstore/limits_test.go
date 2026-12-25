@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -771,4 +772,254 @@ func testASaveMakesLimitsUnderTheIDsItsCallerChose(t *testing.T, s *RDBConfigSto
 	require.NoError(t, s.DB().Where("window_id = ?", "b-1").Take(&counter).Error)
 	require.Equal(t, 5.0, counter.Cost)
 	require.WithinDuration(t, *windowsOf(t, s, "mc-1")["1M"].UsageResetAt, *counter.UsageResetAt, 0, "so the reset does not clear it")
+}
+
+// saveModelConfig saves a global model config as a limit in a transaction of its own.
+func saveModelConfig(t *testing.T, s *RDBConfigStore, mc *tables.TableModelConfig, edit ModelConfigLimitEdit, create bool) *tables.TableModelConfig {
+	t.Helper()
+	var saved *tables.TableModelConfig
+	require.NoError(t, s.DB().Transaction(func(tx *gorm.DB) (err error) {
+		saved, err = SaveModelConfigLimit(context.Background(), s, tx, mc, edit, create)
+		return err
+	}))
+	return saved
+}
+
+// TestAModelConfigStoredAsALimit checks a global model config is saved to and read from the limit tables with the budgets
+// and rate limit it was given, by every read there is, and writes none of the tables that held them before.
+func TestAModelConfigStoredAsALimit(t *testing.T) {
+	onEachLimitStore(t, testAModelConfigStoredAsALimit)
+}
+
+// testAModelConfigStoredAsALimit is TestAModelConfigStoredAsALimit on one store.
+func testAModelConfigStoredAsALimit(t *testing.T, s *RDBConfigStore) {
+	ctx, openai, day := context.Background(), "openai", "1d"
+	tokens := int64(5000)
+	budgets := func(b ...tables.TableBudget) *[]tables.TableBudget { return &b }
+	mc := &tables.TableModelConfig{ID: "mc-1", ModelName: "*", Provider: &openai}
+	saved := saveModelConfig(t, s, mc, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{
+		Budgets:   budgets(tables.TableBudget{MaxLimit: 10, ResetDuration: "1d"}, tables.TableBudget{MaxLimit: 100, ResetDuration: "1w"}),
+		RateLimit: &tables.TableRateLimit{TokenMaxLimit: &tokens, TokenResetDuration: &day},
+	}}, true)
+	require.Equal(t, "mc-1", saved.ID)
+	require.Equal(t, "global", saved.Scope)
+	require.Len(t, saved.Budgets, 2)
+	require.Equal(t, []string{"1d", "1w"}, []string{saved.Budgets[0].ResetDuration, saved.Budgets[1].ResetDuration}, "in the order given")
+	require.Equal(t, "mc-1", *saved.Budgets[0].ModelConfigID)
+	require.Equal(t, "mc-1", *saved.RateLimitID)
+
+	dayID, weekID := saved.Budgets[0].ID, saved.Budgets[1].ID
+	start := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	require.NoError(t, s.DB().Create(&[]tables.TableLimitCounter{
+		{WindowID: dayID, Cost: 4, Tokens: 300, Requests: 2, WindowStart: &start}, {WindowID: weekID, Cost: 6, WindowStart: &start},
+		{WindowID: dayID, ConsumerType: "x", ConsumerID: "1", Cost: 99, WindowStart: &start},
+	}).Error)
+
+	byID, err := s.GetModelConfigByID(ctx, "mc-1")
+	require.NoError(t, err)
+	require.Equal(t, []any{4.0, 6.0, int64(300)}, []any{byID.Budgets[0].CurrentUsage, byID.Budgets[1].CurrentUsage, byID.RateLimit.TokenCurrentUsage})
+	byPlace, err := s.GetModelConfig(ctx, "global", nil, "*", &openai)
+	require.NoError(t, err)
+	require.Equal(t, byID, byPlace)
+	_, err = s.GetModelConfig(ctx, "global", nil, "*", nil)
+	require.ErrorIs(t, err, ErrNotFound)
+	for name, read := range map[string]func() ([]tables.TableModelConfig, error){
+		"all":      func() ([]tables.TableModelConfig, error) { return s.GetModelConfigs(ctx) },
+		"provider": func() ([]tables.TableModelConfig, error) { return s.GetProviderGovernanceModelConfigs(ctx) },
+		"page": func() ([]tables.TableModelConfig, error) {
+			page, total, err := s.GetModelConfigsPaginated(ctx, ModelConfigsQueryParams{Provider: "openai", Scopes: []string{"global"}, Search: "*"})
+			require.EqualValues(t, 1, total)
+			return page, err
+		},
+	} {
+		got, err := read()
+		require.NoError(t, err, name)
+		require.Equal(t, []tables.TableModelConfig{*byID}, got, name)
+	}
+	listed, err := s.GetBudgets(ctx)
+	require.NoError(t, err)
+	require.Equal(t, byID.Budgets, listed)
+	rates, err := s.GetRateLimits(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []tables.TableRateLimit{*byID.RateLimit}, rates)
+
+	t.Run("a reset clears the windows that cap cost alone", func(t *testing.T) {
+		requests, hour := int64(50), "1h"
+		saveModelConfig(t, s, byID, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{RateLimit: &tables.TableRateLimit{
+			TokenMaxLimit: &tokens, TokenResetDuration: &day, RequestMaxLimit: &requests, RequestResetDuration: &hour}}}, false)
+		hourly := windowsOf(t, s, "mc-1")["1h"]
+		require.NoError(t, s.DB().Save(&tables.TableLimitCounter{WindowID: hourly.ID, Requests: 9, WindowStart: &start}).Error)
+		got := saveModelConfig(t, s, byID, ModelConfigLimitEdit{ResetUsage: true, V2LimitEdit: tables.V2LimitEdit{
+			Budgets: budgets(tables.TableBudget{ID: dayID, MaxLimit: 20, ResetDuration: "1d"}, tables.TableBudget{MaxLimit: 500, ResetDuration: "1M"})}}, false)
+		require.Equal(t, []any{dayID, 20.0, 0.0, 0.0}, []any{got.Budgets[0].ID, got.Budgets[0].MaxLimit, got.Budgets[0].CurrentUsage, got.Budgets[1].CurrentUsage})
+		require.Zero(t, got.RateLimit.TokenCurrentUsage, "the tokens of a day share its window with the cost")
+		require.EqualValues(t, 9, got.RateLimit.RequestCurrentUsage)
+	})
+	t.Run("one without a cap is gone", func(t *testing.T) {
+		require.Nil(t, saveModelConfig(t, s, byID, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: budgets(), RateLimit: &tables.TableRateLimit{}}}, false))
+		_, err := s.GetModelConfigByID(ctx, "mc-1")
+		require.ErrorIs(t, err, ErrNotFound)
+		require.ErrorIs(t, s.DB().Transaction(func(tx *gorm.DB) error {
+			_, err := SaveModelConfigLimit(ctx, s, tx, byID, ModelConfigLimitEdit{}, false)
+			return err
+		}), ErrNotFound)
+	})
+	t.Run("deleted", func(t *testing.T) {
+		saveModelConfig(t, s, mc, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: budgets(tables.TableBudget{MaxLimit: 1, ResetDuration: "1d"})}}, true)
+		require.NoError(t, s.DeleteModelConfig(ctx, "mc-1"))
+		require.ErrorIs(t, s.DeleteModelConfig(ctx, "mc-1"), ErrNotFound)
+		require.Empty(t, windowsOf(t, s, "mc-1"))
+	})
+	for _, model := range []any{&tables.TableModelConfig{}, &tables.TableBudget{}, &tables.TableRateLimit{}} {
+		var rows int64
+		require.NoError(t, s.DB().Model(model).Count(&rows).Error)
+		require.Zero(t, rows, "%T", model)
+	}
+}
+
+// TestPagesOfModelConfigsHoldLimitsAndRowsOnce checks the pages of the model config list give every config of either
+// table once, newest first, and count them all.
+func TestPagesOfModelConfigsHoldLimitsAndRowsOnce(t *testing.T) {
+	onEachLimitStore(t, func(t *testing.T, s *RDBConfigStore) {
+		ctx, now := context.Background(), time.Now().UTC().Truncate(time.Second)
+		var want []string
+		for i := range 7 {
+			id, model, at := "config-"+strconv.Itoa(i), "model-"+strconv.Itoa(i), now.Add(-time.Duration(i/2)*time.Minute)
+			if i%2 == 0 {
+				saveModelConfig(t, s, &tables.TableModelConfig{ID: id, ModelName: model}, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: &[]tables.TableBudget{{MaxLimit: 1, ResetDuration: "1d"}}}}, true)
+				require.NoError(t, s.DB().Model(&tables.TableLimit{}).Where("id = ?", id).UpdateColumn("created_at", at).Error)
+			} else {
+				project := "p"
+				require.NoError(t, s.DB().Create(&tables.TableModelConfig{ID: id, ModelName: model, Scope: "project", ScopeID: &project, CreatedAt: at}).Error)
+			}
+			want = append(want, id)
+		}
+		// Two of one time come by ID, the higher first.
+		want[0], want[1], want[2], want[3], want[4], want[5] = want[1], want[0], want[3], want[2], want[5], want[4]
+		var got []string
+		for offset := 0; offset < 9; offset += 3 {
+			page, total, err := s.GetModelConfigsPaginated(ctx, ModelConfigsQueryParams{Limit: 3, Offset: offset})
+			require.NoError(t, err)
+			require.EqualValues(t, 7, total)
+			for _, mc := range page {
+				got = append(got, mc.ID)
+			}
+		}
+		require.Equal(t, want, got)
+		page, total, err := s.GetModelConfigsPaginated(ctx, ModelConfigsQueryParams{Scope: "project", ScopeID: "p"})
+		require.NoError(t, err)
+		require.EqualValues(t, 3, total)
+		require.Len(t, page, 3)
+	})
+}
+
+// TestKeptRowsAreInNoList checks the rows limits were made from are in no list of model configs, budgets or rate limits,
+// also once the limit is deleted, while a row nobody ever held still is.
+func TestKeptRowsAreInNoList(t *testing.T) {
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		s.rate("r-shared", "1d", 0, "", 0, time.Hour)
+		s.rate("r-openai", "1h", 0, "", 0, time.Minute)
+		s.rate("r-alone", "1d", 0, "", 0, time.Hour)
+		s.budget("b-openai", "1d", 1, 0, time.Hour)
+		s.budget("b-alone", "1d", 1, 0, time.Hour)
+		require.NoError(t, db.Table("config_providers").Create(map[string]any{"name": "openai", "budget_id": "b-openai", "rate_limit_id": "r-openai", "created_at": s.now, "updated_at": s.now}).Error)
+		s.config("mc-model", "global", "", "", "gpt-4o", withRate("r-shared"))
+		s.budget("b-model", "1d", 5, 2, time.Hour, ofConfig("mc-model"))
+		s.config("mc-project", "project", "bot", "", "*")
+		s.budget("b-project", "1d", 1, 0, time.Hour, ofConfig("mc-project"))
+		require.NoError(t, ConvertV2Limits(ctx, raw, testMigrationLogger, "test_kept", "global", ""))
+
+		store := &RDBConfigStore{logger: testMigrationLogger}
+		store.db.Store(raw)
+		lists := func() (configs, budgets, rates []string) {
+			cs, err := store.GetModelConfigs(ctx)
+			require.NoError(t, err)
+			for _, c := range cs {
+				configs = append(configs, c.ID)
+			}
+			bs, err := store.GetBudgets(ctx)
+			require.NoError(t, err)
+			for _, b := range bs {
+				budgets = append(budgets, b.ID)
+			}
+			rs, err := store.GetRateLimits(ctx)
+			require.NoError(t, err)
+			for _, r := range rs {
+				rates = append(rates, r.ID)
+			}
+			return configs, budgets, rates
+		}
+		openai := tables.LimitPlace{Scope: "global", Provider: "openai", Model: "*"}.DerivedLimitID()
+		configs, budgets, rates := lists()
+		require.ElementsMatch(t, []string{openai, "mc-model", "mc-project"}, configs)
+		require.ElementsMatch(t, []string{"b-openai", "b-model", "b-alone", "b-project"}, budgets)
+		require.ElementsMatch(t, []string{openai, "mc-model", "r-alone"}, rates)
+
+		require.NoError(t, store.DeleteModelConfig(ctx, "mc-model"))
+		require.NoError(t, store.DeleteModelConfig(ctx, openai))
+		require.ErrorIs(t, store.DeleteModelConfig(ctx, "mc-model"), ErrNotFound)
+		_, err := store.GetModelConfigByID(ctx, "mc-model")
+		require.ErrorIs(t, err, ErrNotFound)
+		configs, budgets, rates = lists()
+		require.Equal(t, []string{"mc-project"}, configs)
+		require.ElementsMatch(t, []string{"b-alone", "b-project"}, budgets)
+		require.Equal(t, []string{"r-alone"}, rates)
+	})
+}
+
+// TestATeamAndACustomerLoseARateLimitTheyShareWithAModel checks a team and a customer read without a rate limit that is
+// a model's limit with windows now, by every read, keep one of their own, and leave the shared row where it is.
+func TestATeamAndACustomerLoseARateLimitTheyShareWithAModel(t *testing.T) {
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		s.rate("r-shared", "1d", 0, "", 0, time.Hour)
+		s.rate("r-team", "1d", 0, "", 0, time.Hour)
+		s.rate("r-customer", "1d", 0, "", 0, time.Hour)
+		s.config("mc-model", "global", "", "", "gpt-4o", withRate("r-shared"))
+		for table, own := range map[string]string{"governance_teams": "r-team", "governance_customers": "r-customer"} {
+			for id, rate := range map[string]string{"shares": "r-shared", "own": own} {
+				require.NoError(t, db.Table(table).Create(map[string]any{"id": id, "name": id, "rate_limit_id": rate, "created_at": s.now, "updated_at": s.now}).Error)
+			}
+		}
+		require.NoError(t, ConvertV2Limits(ctx, raw, testMigrationLogger, "test_shared", "global", ""))
+
+		store := &RDBConfigStore{logger: testMigrationLogger}
+		store.db.Store(raw)
+		check := func(read, id, own string, rateLimitID *string, rateLimit *tables.TableRateLimit) {
+			if id == "shares" {
+				require.Nil(t, rateLimitID, read)
+				require.Nil(t, rateLimit, read)
+				return
+			}
+			require.NotNil(t, rateLimitID, read)
+			require.Equal(t, own, *rateLimitID, read)
+			require.NotNil(t, rateLimit, read)
+		}
+		teams, err := store.GetTeams(ctx, "")
+		require.NoError(t, err)
+		require.Len(t, teams, 2)
+		for i := range teams {
+			check("the list of teams", teams[i].ID, "r-team", teams[i].RateLimitID, teams[i].RateLimit)
+		}
+		customers, err := store.GetCustomers(ctx)
+		require.NoError(t, err)
+		require.Len(t, customers, 2)
+		for i := range customers {
+			check("the list of customers", customers[i].ID, "r-customer", customers[i].RateLimitID, customers[i].RateLimit)
+		}
+		for _, id := range []string{"shares", "own"} {
+			team, err := store.GetTeam(ctx, id)
+			require.NoError(t, err)
+			check("one team", id, "r-team", team.RateLimitID, team.RateLimit)
+			customer, err := store.GetCustomer(ctx, id)
+			require.NoError(t, err)
+			check("one customer", id, "r-customer", customer.RateLimitID, customer.RateLimit)
+		}
+
+		require.NoError(t, store.DeleteTeam(ctx, "shares"))
+		var kept int64
+		require.NoError(t, db.Table("governance_rate_limits").Where("id = ?", "r-shared").Count(&kept).Error)
+		require.EqualValues(t, 1, kept)
+	})
 }

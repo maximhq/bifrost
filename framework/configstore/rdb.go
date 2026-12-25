@@ -3752,7 +3752,7 @@ func preloadCustomerRelationsWithoutVirtualKeys(db *gorm.DB, prefix string) *gor
 		Preload(relation("Teams")).
 		Preload(relation("Teams.Budgets")).
 		Preload(relation("Budgets")).
-		Preload(relation("RateLimit"))
+		Preload(relation("RateLimit"), WithoutKeptRateLimits)
 }
 
 // attachCustomerVirtualKeyCounts populates VirtualKeyCount on each customer
@@ -5475,6 +5475,15 @@ func (s *RDBConfigStore) DeleteVirtualKeyMCPConfig(ctx context.Context, id uint,
 
 const teamSelectWithVKCount = "governance_teams.*, (SELECT COUNT(*) FROM governance_virtual_keys WHERE team_id = governance_teams.id) AS virtual_key_count"
 
+// LoadedRateLimitID is the ID of the rate limit read with a team, customer or another owner. One the owner names and the read left out
+// was kept by a limit with windows, so it is not the owner's: shown, or saved with the owner, it would seem to hold.
+func LoadedRateLimitID(loaded *tables.TableRateLimit) *string {
+	if loaded == nil {
+		return nil
+	}
+	return &loaded.ID
+}
+
 // GetTeams retrieves all teams from the database.
 //
 // When ctx carries a QueryScope, the query is narrowed to teams the
@@ -5483,7 +5492,7 @@ func (s *RDBConfigStore) GetTeams(ctx context.Context, customerID string) ([]tab
 	// Preload relationships for complete information
 	query := s.ScopedDB(ctx).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit")
+		Preload("Customer").Preload("Budgets").Preload("RateLimit", WithoutKeptRateLimits)
 	// Optional filtering by customer
 	if customerID != "" {
 		query = query.Where("customer_id = ?", customerID)
@@ -5491,6 +5500,9 @@ func (s *RDBConfigStore) GetTeams(ctx context.Context, customerID string) ([]tab
 	var teams []tables.TableTeam
 	if err := query.Order("created_at ASC").Find(&teams).Error; err != nil {
 		return nil, err
+	}
+	for i := range teams {
+		teams[i].RateLimitID = LoadedRateLimitID(teams[i].RateLimit)
 	}
 	return teams, nil
 }
@@ -5527,13 +5539,16 @@ func (s *RDBConfigStore) GetTeamsPaginated(ctx context.Context, params TeamsQuer
 	var teams []tables.TableTeam
 	if err := baseQuery.
 		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
+		Preload("Customer").Preload("Budgets").Preload("RateLimit", WithoutKeptRateLimits).
 		Order("created_at ASC, id ASC").
 		Offset(offset).Limit(limit).
 		Find(&teams).Error; err != nil {
 		return nil, 0, err
 	}
 
+	for i := range teams {
+		teams[i].RateLimitID = LoadedRateLimitID(teams[i].RateLimit)
+	}
 	return teams, totalCount, nil
 }
 
@@ -5547,13 +5562,14 @@ func (s *RDBConfigStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB)
 	var team tables.TableTeam
 	if err := s.ScopedDB(ctx, tx...).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
+		Preload("Customer").Preload("Budgets").Preload("RateLimit", WithoutKeptRateLimits).
 		First(&team, "governance_teams.id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	team.RateLimitID = LoadedRateLimitID(team.RateLimit)
 	return &team, nil
 }
 
@@ -5562,7 +5578,7 @@ func (s *RDBConfigStore) GetTeamByName(ctx context.Context, name string, custome
 	var team tables.TableTeam
 	q := s.DB().WithContext(ctx).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
+		Preload("Customer").Preload("Budgets").Preload("RateLimit", WithoutKeptRateLimits).
 		Where("name = ?", name)
 	if customerID != "" {
 		q = q.Where("customer_id = ?", customerID)
@@ -5574,6 +5590,7 @@ func (s *RDBConfigStore) GetTeamByName(ctx context.Context, name string, custome
 		}
 		return nil, err
 	}
+	team.RateLimitID = LoadedRateLimitID(team.RateLimit)
 	return &team, nil
 }
 
@@ -5586,7 +5603,7 @@ func (s *RDBConfigStore) GetTeamBySourceID(ctx context.Context, sourceID string)
 	var team tables.TableTeam
 	if err := s.DB().WithContext(ctx).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
+		Preload("Customer").Preload("Budgets").Preload("RateLimit", WithoutKeptRateLimits).
 		Where("source_id = ?", sourceID).
 		First(&team).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -5594,6 +5611,7 @@ func (s *RDBConfigStore) GetTeamBySourceID(ctx context.Context, sourceID string)
 		}
 		return nil, err
 	}
+	team.RateLimitID = LoadedRateLimitID(team.RateLimit)
 	return &team, nil
 }
 
@@ -5673,7 +5691,7 @@ func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.
 	}
 	// Delete the team's rate limit if it exists
 	if rateLimitID != nil {
-		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
+		if err := WithoutKeptRateLimits(txDB.WithContext(ctx)).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
 			return err
 		}
 	}
@@ -5693,6 +5711,7 @@ func (s *RDBConfigStore) GetCustomers(ctx context.Context) ([]tables.TableCustom
 	}
 	for i := range customers {
 		customers[i].VirtualKeyCount = len(customers[i].VirtualKeys)
+		customers[i].RateLimitID = LoadedRateLimitID(customers[i].RateLimit)
 	}
 	return customers, nil
 }
@@ -5725,7 +5744,7 @@ func (s *RDBConfigStore) GetCustomersPaginated(ctx context.Context, params Custo
 	var customers []tables.TableCustomer
 	if err := baseQuery.
 		Preload("Budgets").
-		Preload("RateLimit").
+		Preload("RateLimit", WithoutKeptRateLimits).
 		Order("created_at ASC, id ASC").
 		Offset(offset).Limit(limit).
 		Find(&customers).Error; err != nil {
@@ -5736,6 +5755,9 @@ func (s *RDBConfigStore) GetCustomersPaginated(ctx context.Context, params Custo
 	}
 	if err := s.attachCustomerTeamCounts(ctx, customers); err != nil {
 		return nil, 0, err
+	}
+	for i := range customers {
+		customers[i].RateLimitID = LoadedRateLimitID(customers[i].RateLimit)
 	}
 	return customers, totalCount, nil
 }
@@ -5756,6 +5778,7 @@ func (s *RDBConfigStore) GetCustomer(ctx context.Context, id string, tx ...*gorm
 		return nil, err
 	}
 	customer.VirtualKeyCount = len(customer.VirtualKeys)
+	customer.RateLimitID = LoadedRateLimitID(customer.RateLimit)
 	return &customer, nil
 }
 
@@ -5840,19 +5863,26 @@ func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*g
 		return err
 	}
 	if rateLimitID != nil {
-		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
+		if err := WithoutKeptRateLimits(txDB.WithContext(ctx)).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// GetRateLimits retrieves all rate limits from the database.
+// GetRateLimits retrieves all rate limits from the database, those of model configs that are stored as limits
+// included.
 func (s *RDBConfigStore) GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error) {
 	var rateLimits []tables.TableRateLimit
-	if err := s.DB().WithContext(ctx).Order("created_at ASC").Find(&rateLimits).Error; err != nil {
+	if err := WithoutKeptRateLimits(s.DB().WithContext(ctx)).Find(&rateLimits).Error; err != nil {
 		return nil, err
 	}
+	ofLimits, err := RateLimitsOfLimits(ctx, s.DB())
+	if err != nil {
+		return nil, err
+	}
+	rateLimits = append(rateLimits, ofLimits...)
+	slices.SortStableFunc(rateLimits, func(a, b tables.TableRateLimit) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return rateLimits, nil
 }
 
@@ -5973,12 +6003,18 @@ func (s *RDBConfigStore) DeleteRateLimit(ctx context.Context, id string, tx ...*
 	return nil
 }
 
-// GetBudgets retrieves all budgets from the database.
+// GetBudgets retrieves all budgets from the database, those of model configs that are stored as limits included.
 func (s *RDBConfigStore) GetBudgets(ctx context.Context) ([]tables.TableBudget, error) {
 	var budgets []tables.TableBudget
-	if err := s.DB().WithContext(ctx).Order("created_at ASC").Find(&budgets).Error; err != nil {
+	if err := WithoutKeptBudgets(s.DB().WithContext(ctx)).Find(&budgets).Error; err != nil {
 		return nil, err
 	}
+	ofLimits, err := BudgetsOfLimits(ctx, s.DB())
+	if err != nil {
+		return nil, err
+	}
+	budgets = append(budgets, ofLimits...)
+	slices.SortStableFunc(budgets, func(a, b tables.TableBudget) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return budgets, nil
 }
 
@@ -6628,15 +6664,25 @@ func (s *RDBConfigStore) UpdateBudgetUsage(ctx context.Context, id string, curre
 	return nil
 }
 
-// GetModelConfigs retrieves all model configs from the database.
+// WithoutKeptModelConfigs narrows a query of model configs to the scopes whose configs are stored in that table. The rows
+// of the other scopes are what limits with windows were made from.
+func WithoutKeptModelConfigs(q *gorm.DB) *gorm.DB {
+	return q.Where("governance_model_configs.scope NOT IN ?", limitModelConfigScopes)
+}
+
+// GetModelConfigs retrieves all model configs from the database, in ID order.
 func (s *RDBConfigStore) GetModelConfigs(ctx context.Context) ([]tables.TableModelConfig, error) {
-	var allModelConfigs []tables.TableModelConfig
+	allModelConfigs, err := ModelConfigsFromLimits(ctx, s.DB(), nil)
+	if err != nil {
+		return nil, err
+	}
+	inIDOrder := func(a, b tables.TableModelConfig) int { return strings.Compare(a.ID, b.ID) }
 	lastID := ""
 	hasCursor := false
 
 	for {
 		var page []tables.TableModelConfig
-		query := s.DB().WithContext(ctx).Preload("Budgets").Preload("Budget").Preload("RateLimit")
+		query := WithoutKeptModelConfigs(s.DB().WithContext(ctx)).Preload("Budgets").Preload("Budget").Preload("RateLimit")
 		if hasCursor {
 			query = query.Where("governance_model_configs.id > ?", lastID)
 		}
@@ -6647,12 +6693,14 @@ func (s *RDBConfigStore) GetModelConfigs(ctx context.Context) ([]tables.TableMod
 			return nil, err
 		}
 		if len(page) == 0 {
+			slices.SortFunc(allModelConfigs, inIDOrder)
 			return allModelConfigs, nil
 		}
 		allModelConfigs = append(allModelConfigs, page...)
 		lastID = page[len(page)-1].ID
 		hasCursor = true
 		if len(page) < modelConfigInternalPageSize {
+			slices.SortFunc(allModelConfigs, inIDOrder)
 			return allModelConfigs, nil
 		}
 	}
@@ -6795,73 +6843,85 @@ func loadModelConfigRelations(db *gorm.DB, configs []tables.TableModelConfig) er
 
 // GetProviderGovernanceModelConfigs retrieves the wildcard "all models on a provider" configs
 func (s *RDBConfigStore) GetProviderGovernanceModelConfigs(ctx context.Context) ([]tables.TableModelConfig, error) {
-	var modelConfigs []tables.TableModelConfig
-	if err := s.DB().WithContext(ctx).
-		Preload("Budgets").Preload("Budget").Preload("RateLimit").
-		Where("scope = ? AND model_name = ? AND provider IS NOT NULL", tables.ModelConfigScopeGlobal, tables.ModelConfigAllModels).
-		Find(&modelConfigs).Error; err != nil {
-		return nil, err
-	}
-	return modelConfigs, nil
+	return ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB {
+		return q.Where("model = ? AND provider IS NOT NULL", tables.ModelConfigAllModels)
+	})
 }
 
-// GetModelConfigsPaginated retrieves model configs with pagination, filtering, and search support.
+// GetModelConfigsPaginated retrieves model configs with pagination, filtering, and search support, newest first. Those of
+// a scope stored as limits and those of the model config table come as one list. The limits have no owner, so a caller
+// whose row visibility is restricted sees them all.
 func (s *RDBConfigStore) GetModelConfigsPaginated(ctx context.Context, params ModelConfigsQueryParams) ([]tables.TableModelConfig, int64, error) {
-	baseQuery := s.ScopedDB(ctx).Model(&tables.TableModelConfig{})
+	rows := WithoutKeptModelConfigs(s.ScopedDB(ctx).Model(&tables.TableModelConfig{}))
+	limits := s.DB().WithContext(ctx).Model(&tables.TableLimit{}).Where("scope = ?", tables.ModelConfigScopeGlobal)
 
 	if params.Search != "" {
 		search := "%" + strings.ToLower(params.Search) + "%"
-		baseQuery = baseQuery.Where("LOWER(model_name) LIKE ?", search)
+		rows, limits = rows.Where("LOWER(model_name) LIKE ?", search), limits.Where("LOWER(model) LIKE ?", search)
 	}
 	// Scope (deprecated, single) and Scopes are OR-ed together, so a caller still
 	// setting only Scope filters exactly as it always did.
-	if scopes := params.effectiveScopes(); len(scopes) == 1 {
-		baseQuery = baseQuery.Where("scope = ?", scopes[0])
-	} else if len(scopes) > 1 {
-		baseQuery = baseQuery.Where("scope IN ?", scopes)
+	if scopes := params.effectiveScopes(); len(scopes) > 0 {
+		rows, limits = rows.Where("scope IN ?", scopes), limits.Where("scope IN ?", scopes)
 	}
 	if params.ScopeID != "" {
-		baseQuery = baseQuery.Where("scope_id = ?", params.ScopeID)
+		rows, limits = rows.Where("scope_id = ?", params.ScopeID), limits.Where("COALESCE(scope_id, '') = ?", params.ScopeID)
 	}
 	if params.Provider != "" {
-		baseQuery = baseQuery.Where("provider = ?", params.Provider)
+		rows, limits = rows.Where("provider = ?", params.Provider), limits.Where("provider = ?", params.Provider)
 	}
+	rows, limits = rows.Session(&gorm.Session{}), limits.Session(&gorm.Session{})
 
-	var totalCount int64
-	if err := baseQuery.Count(&totalCount).Error; err != nil {
+	var rowCount, limitCount int64
+	if err := rows.Count(&rowCount).Error; err != nil {
+		return nil, 0, err
+	}
+	if err := limits.Count(&limitCount).Error; err != nil {
 		return nil, 0, err
 	}
 
 	limit := params.Limit
-	offset := params.Offset
-
+	offset := max(params.Offset, 0)
 	if limit <= 0 {
 		limit = 25
 	} else if limit > 100 {
 		limit = 100
 	}
 
-	if offset < 0 {
-		offset = 0
-	}
-
-	var modelConfigs []tables.TableModelConfig
-	if err := baseQuery.
-		Preload("Budgets").
-		Preload("Budget").
-		Preload("RateLimit").
-		Order("created_at DESC, id DESC").
-		Offset(offset).
-		Limit(limit).
-		Find(&modelConfigs).Error; err != nil {
+	// Each half is ordered and cut off by itself: a database can then read it in the order of an index and stop, which it
+	// does not do across both.
+	var ids []string
+	if err := s.DB().WithContext(ctx).Table("(SELECT * FROM (?) AS listed_rows UNION ALL SELECT * FROM (?) AS listed_limits) AS listed",
+		rows.Select("governance_model_configs.id, governance_model_configs.created_at").Order("governance_model_configs.created_at DESC, governance_model_configs.id DESC").Limit(offset+limit),
+		limits.Select("id, created_at").Order("created_at DESC, id DESC").Limit(offset+limit)).
+		Order("created_at DESC, id DESC").Offset(offset).Limit(limit).Pluck("id", &ids).Error; err != nil {
 		return nil, 0, err
 	}
-	return modelConfigs, totalCount, nil
+	modelConfigs := make([]tables.TableModelConfig, 0, len(ids))
+	if len(ids) > 0 {
+		if err := rows.Preload("Budgets").Preload("Budget").Preload("RateLimit").Where("governance_model_configs.id IN ?", ids).Find(&modelConfigs).Error; err != nil {
+			return nil, 0, err
+		}
+		ofLimits, err := ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB { return q.Where("id IN ?", ids) })
+		if err != nil {
+			return nil, 0, err
+		}
+		modelConfigs = append(modelConfigs, ofLimits...)
+		slices.SortFunc(modelConfigs, func(a, b tables.TableModelConfig) int {
+			return cmp.Compare(slices.Index(ids, a.ID), slices.Index(ids, b.ID))
+		})
+	}
+	return modelConfigs, rowCount + limitCount, nil
 }
 
 // GetModelConfig retrieves a specific model config from the database by its identity:
 // scope, optional scope ID, model name, and optional provider.
 func (s *RDBConfigStore) GetModelConfig(ctx context.Context, scope string, scopeID *string, modelName string, provider *string) (*tables.TableModelConfig, error) {
+	if ModelConfigsAreLimits(scope) {
+		return firstModelConfig(ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB {
+			return q.Where("model = ? AND COALESCE(provider, '') = ?", modelName, derefStr(provider))
+		}))
+	}
 	var modelConfig tables.TableModelConfig
 	query := s.DB().WithContext(ctx).Where("model_name = ?", modelName).Where("scope = ?", scope)
 	if scopeID != nil {
@@ -6883,12 +6943,27 @@ func (s *RDBConfigStore) GetModelConfig(ctx context.Context, scope string, scope
 	return &modelConfig, nil
 }
 
+// firstModelConfig is the first config of a read, ErrNotFound when it found none.
+func firstModelConfig(configs []tables.TableModelConfig, err error) (*tables.TableModelConfig, error) {
+	if err != nil {
+		return nil, err
+	}
+	if len(configs) == 0 {
+		return nil, ErrNotFound
+	}
+	return &configs[0], nil
+}
+
 // GetModelConfigByID retrieves a specific model config from the database by ID. It reads
 // through ScopedDB, so a caller whose row visibility is restricted reads a config it may not
-// see as not found.
+// see as not found. One stored as a limit belongs to nobody, and every caller may see it.
 func (s *RDBConfigStore) GetModelConfigByID(ctx context.Context, id string) (*tables.TableModelConfig, error) {
+	ofLimit, err := firstModelConfig(ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB { return q.Where("id = ?", id) }))
+	if err == nil || !errors.Is(err, ErrNotFound) {
+		return ofLimit, err
+	}
 	var modelConfig tables.TableModelConfig
-	if err := s.ScopedDB(ctx).Preload("Budgets").Preload("Budget").Preload("RateLimit").First(&modelConfig, "id = ?", id).Error; err != nil {
+	if err := WithoutKeptModelConfigs(s.ScopedDB(ctx)).Preload("Budgets").Preload("Budget").Preload("RateLimit").First(&modelConfig, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -7111,7 +7186,7 @@ func (s *RDBConfigStore) UpdateModelConfigs(ctx context.Context, modelConfigs []
 	return nil
 }
 
-// DeleteModelConfig deletes a model config from the database.
+// DeleteModelConfig deletes a model config from the database, with its limit when it is stored as one.
 func (s *RDBConfigStore) DeleteModelConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
 	if len(tx) == 0 || tx[0] == nil {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
@@ -7120,9 +7195,16 @@ func (s *RDBConfigStore) DeleteModelConfig(ctx context.Context, id string, tx ..
 	}
 
 	txDB := tx[0]
+	var limits []tables.TableLimit
+	if err := dbForUpdate(txDB.WithContext(ctx)).Where("id = ? AND scope = ?", id, tables.ModelConfigScopeGlobal).Find(&limits).Error; err != nil {
+		return err
+	}
+	if len(limits) > 0 {
+		return s.deleteLimits(ctx, txDB, []string{id})
+	}
 	// Fetch the model config with its owned budgets to collect all IDs to clean up.
 	var modelConfig tables.TableModelConfig
-	if err := dbForUpdate(txDB.WithContext(ctx)).Preload("Budgets").First(&modelConfig, "id = ?", id).Error; err != nil {
+	if err := WithoutKeptModelConfigs(dbForUpdate(txDB.WithContext(ctx))).Preload("Budgets").First(&modelConfig, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
 		}
@@ -7192,17 +7274,30 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB
 	if err := db.WithContext(ctx).Find(&customers).Error; err != nil {
 		return nil, err
 	}
-	if err := db.WithContext(ctx).Find(&budgets).Error; err != nil {
+	if err := WithoutKeptBudgets(db.WithContext(ctx)).Find(&budgets).Error; err != nil {
 		return nil, err
 	}
-	if err := db.WithContext(ctx).Find(&rateLimits).Error; err != nil {
+	if err := WithoutKeptRateLimits(db.WithContext(ctx)).Find(&rateLimits).Error; err != nil {
 		return nil, err
 	}
-	if err := db.WithContext(ctx).Find(&modelConfigs).Error; err != nil {
+	if err := WithoutKeptModelConfigs(db.WithContext(ctx)).Find(&modelConfigs).Error; err != nil {
 		return nil, err
+	}
+	fromLimits, err := ModelConfigsFromLimits(ctx, db, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, mc := range fromLimits {
+		modelConfigs, budgets = append(modelConfigs, mc), append(budgets, mc.Budgets...)
+		if mc.RateLimit != nil {
+			rateLimits = append(rateLimits, *mc.RateLimit)
+		}
 	}
 	if err := db.WithContext(ctx).Find(&providers).Error; err != nil {
 		return nil, err
+	}
+	for i := range providers {
+		providers[i].BudgetID, providers[i].RateLimitID = nil, nil // kept rows: the limit is among the model configs
 	}
 	if err := db.WithContext(ctx).Find(&pricingOverrides).Error; err != nil {
 		return nil, err

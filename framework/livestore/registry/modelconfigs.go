@@ -3,12 +3,14 @@ package registry
 import (
 	"context"
 
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
 )
 
-// ModelConfig is one model config as request handling reads it: the model and provider it covers,
+// ModelConfig is one model config of a scope whose configs are not stored as limits with windows
+// (configstore.ModelConfigsAreLimits), as request handling reads it: the model and provider it covers,
 // the scope it belongs to, and its budgets and rate limit by ID. The keys governance looks configs
 // up by depend on the model catalog, so governance builds that index itself from this collection.
 type ModelConfig struct {
@@ -84,10 +86,11 @@ func ModelConfigFromTable(t *tables.TableModelConfig, budgetIDs []string) *Model
 	}
 }
 
-// readModelConfigs loads the model config rows where selects, with the IDs of their budgets.
+// readModelConfigs loads the model config rows where selects, with the IDs of their budgets. Those limits with windows
+// were made from are left out.
 func readModelConfigs(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*ModelConfig, error) {
 	var rows []tables.TableModelConfig
-	q := db.WithContext(ctx).Select("id, model_name, provider, scope, scope_id, rate_limit_id, budget_id, calendar_aligned")
+	q := configstore.WithoutKeptModelConfigs(db.WithContext(ctx)).Select("id, model_name, provider, scope, scope_id, rate_limit_id, budget_id, calendar_aligned")
 	if err := where(q).Find(&rows).Error; err != nil {
 		return nil, err
 	}

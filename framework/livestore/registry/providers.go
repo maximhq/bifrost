@@ -21,9 +21,6 @@ type Provider struct {
 	Name   schemas.ModelProvider
 	RowID  uint
 	Config configstore.ProviderConfig
-	// BudgetID and RateLimitID name the limits governance holds every request to this provider
-	// to; "" for none.
-	BudgetID, RateLimitID string
 }
 
 // ProviderName is a provider record's primary key.
@@ -57,7 +54,6 @@ func readProviders(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.
 	for i := range rows {
 		out = append(out, &Provider{
 			Name: schemas.ModelProvider(rows[i].Name), RowID: rows[i].ID, Config: configstore.ProviderConfigFromTable(&rows[i]),
-			BudgetID: deref(rows[i].BudgetID), RateLimitID: deref(rows[i].RateLimitID),
 		})
 	}
 	return out, nil

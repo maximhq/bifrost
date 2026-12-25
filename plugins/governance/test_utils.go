@@ -519,18 +519,22 @@ func settleTestIdentity(ctx *schemas.BifrostContext) {
 // is shared.
 
 // checkDeploymentBudgets checks the limits that apply to every request regardless of what granted
-// it: the provider's own and the global model configs that cover the pair.
-func checkDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	budgets, _, _ := gs.GlobalProviderLimits(ctx, provider)
-	modelBudgets, _, _ := gs.GlobalModelLimits(ctx, provider, model)
-	return gs.CheckBudgets(ctx, append(budgets, modelBudgets...), baselines)
+// it, and reports only a spent cost cap.
+func checkDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string) (Decision, error) {
+	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	if decision, err := gs.CheckLimits(ctx, limits, nil); isBudgetViolation(decision) {
+		return decision, err
+	}
+	return DecisionAllow, nil
 }
 
-// checkDeploymentRateLimits is checkDeploymentBudgets for rate limits.
-func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string, tokens, requests map[string]int64) (Decision, error) {
-	_, rateLimits, _ := gs.GlobalProviderLimits(ctx, provider)
-	_, modelRateLimits, _ := gs.GlobalModelLimits(ctx, provider, model)
-	return gs.CheckRateLimits(ctx, append(rateLimits, modelRateLimits...), tokens, requests)
+// checkDeploymentRateLimits is checkDeploymentBudgets for token and request caps.
+func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string) (Decision, error) {
+	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	if decision, err := gs.CheckLimits(ctx, limits, nil); decision != DecisionAllow && !isBudgetViolation(decision) {
+		return decision, err
+	}
+	return DecisionAllow, nil
 }
 
 // checkScopedBudgets checks the model configs a named holder set for its own traffic, which is what
@@ -552,16 +556,22 @@ func checkScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, permit
 
 // chargeDeploymentBudgets bills a cost to the limits every request to this provider and model
 // answers to regardless of what granted it, and chargeDeploymentRateLimits counts one against them.
-func chargeDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, cost float64) error {
-	budgets, _, _ := gs.GlobalProviderLimits(ctx, provider)
-	modelBudgets, _, _ := gs.GlobalModelLimits(ctx, provider, model)
-	return gs.ChargeBudgets(ctx, append(budgets, modelBudgets...), cost)
+func chargeDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, cost float64) {
+	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	gs.ChargeLimits(ctx, limits, CounterUsage{Cost: cost})
 }
 
-func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	_, rateLimits, _ := gs.GlobalProviderLimits(ctx, provider)
-	_, modelRateLimits, _ := gs.GlobalModelLimits(ctx, provider, model)
-	return gs.ChargeRateLimits(ctx, append(rateLimits, modelRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
+// chargeDeploymentRateLimits counts tokens and a request, each when asked to.
+func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) {
+	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	var used CounterUsage
+	if shouldUpdateTokens {
+		used.Tokens = tokensUsed
+	}
+	if shouldUpdateRequests {
+		used.Requests = 1
+	}
+	gs.ChargeLimits(ctx, limits, used)
 }
 
 // scopedModelLimits is what one named scope's model configs impose on a request to this provider

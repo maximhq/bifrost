@@ -15,11 +15,13 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm/clause"
 )
 
 // These tests state what saving a limit through its owner's route does to the limit and its usage:
@@ -183,13 +185,33 @@ func (s *limitSaves) spend(limit shownLimit, cost float64, tokens int64) {
 	ctx := context.Background()
 	db := s.server.Config.ConfigStore.DB()
 	for _, c := range limit.costs {
+		if countOnLimit(s.gs, []string{c.id}, governance.CounterUsage{Cost: cost - c.usage}) {
+			s.saveCounter(c.id)
+			continue
+		}
 		require.NoError(s.t, s.gs.BumpBudgetUsage(ctx, c.id, cost-c.usage))
 		require.NoError(s.t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", c.id).UpdateColumn("current_usage", cost).Error)
 	}
 	if limit.tokens != nil {
+		if windows := limitWindowIDs(s.gs, limit.tokens.id); countOnLimit(s.gs, windows, governance.CounterUsage{Tokens: tokens - int64(limit.tokens.usage)}) {
+			for _, id := range windows {
+				s.saveCounter(id)
+			}
+			return
+		}
 		require.NoError(s.t, s.gs.BumpRateLimitUsage(ctx, limit.tokens.id, tokens-int64(limit.tokens.usage), true, false))
 		require.NoError(s.t, db.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", limit.tokens.id).UpdateColumn("token_current_usage", tokens).Error)
 	}
+}
+
+// saveCounter writes what memory counts for a window's owner, as the periodic save does.
+func (s *limitSaves) saveCounter(windowID string) {
+	s.t.Helper()
+	st, ok := s.gs.LimitCounter(governance.CounterKey{WindowID: windowID})
+	require.True(s.t, ok)
+	require.NoError(s.t, s.server.Config.ConfigStore.DB().Clauses(clause.OnConflict{UpdateAll: true}).Create(&configstoreTables.TableLimitCounter{
+		WindowID: windowID, Cost: st.TotalUsage.Cost, Tokens: st.TotalUsage.Tokens, Requests: st.TotalUsage.Requests, WindowStart: schemas.Ptr(time.Unix(0, st.Start).UTC()),
+	}).Error)
 }
 
 // limitsLeft names every cap held in memory and every cap stored, sorted. Both lists are the same when
@@ -204,12 +226,33 @@ func (s *limitSaves) limitsLeft() []string {
 	for id := range data.RateLimits {
 		held = append(held, id)
 	}
+	s.server.Config.LiveStore.Collections.Limits.Range(func(limit *registry.Limit) bool {
+		_, windows := s.gs.LimitUse(schemas.LimitRef{ID: limit.ID}, nil)
+		uses := make([]configstoreTables.LimitWindowUse, len(windows))
+		for i, w := range windows {
+			uses[i].TableLimitWindow = w.TableLimitWindow
+		}
+		shown := configstoreTables.V2FromLimit(&limit.TableLimit, uses)
+		for i := range shown.Budgets {
+			held = append(held, shown.Budgets[i].ID)
+		}
+		if shown.RateLimit != nil {
+			held = append(held, shown.RateLimit.ID)
+		}
+		return true
+	})
 	slices.Sort(held)
-	var budgetIDs, rateLimitIDs []string
-	db := s.server.Config.ConfigStore.DB()
-	require.NoError(s.t, db.Model(&configstoreTables.TableBudget{}).Pluck("id", &budgetIDs).Error)
-	require.NoError(s.t, db.Model(&configstoreTables.TableRateLimit{}).Pluck("id", &rateLimitIDs).Error)
-	stored := append(append([]string{}, budgetIDs...), rateLimitIDs...)
+	budgets, err := s.server.Config.ConfigStore.GetBudgets(context.Background())
+	require.NoError(s.t, err)
+	rateLimits, err := s.server.Config.ConfigStore.GetRateLimits(context.Background())
+	require.NoError(s.t, err)
+	stored := []string{}
+	for i := range budgets {
+		stored = append(stored, budgets[i].ID)
+	}
+	for i := range rateLimits {
+		stored = append(stored, rateLimits[i].ID)
+	}
 	slices.Sort(stored)
 	require.Equal(s.t, stored, held, "memory holds the limits the database does")
 	return held
@@ -309,7 +352,12 @@ var limitOwners = []struct {
 				return s.call(fasthttp.MethodPut, "model-configs/"+id, "{"+fields+"}")
 			},
 			read: func() shownLimit {
-				return under[limitInAnswer](s.t, s.must(fasthttp.MethodGet, "model-configs/"+id, ""), "model_config").shown()
+				status, answer := s.call(fasthttp.MethodGet, "model-configs/"+id, "")
+				if status == fasthttp.StatusNotFound { // a model whose last cap was cleared has no limit left to show
+					return shownLimit{costs: map[string]shownCap{}}
+				}
+				require.Equal(s.t, fasthttp.StatusOK, status, answer)
+				return under[limitInAnswer](s.t, answer, "model_config").shown()
 			},
 		}
 	}},
@@ -613,4 +661,61 @@ func TestTurningTheCalendarOffClearsACapAtTheSweepOnlyWhenItsRollingPeriodIsNewe
 			require.Equal(t, []float64{tc.left, tc.left, tc.left}, usage(), "until the sweep")
 		})
 	}
+}
+
+// TestAModelLimitWithoutACapIsNotKept checks a model limit asked for without a cap is answered 200 and leaves no limit,
+// window or counter, in the database or in memory: a request of that model finds nothing to charge, a save of usage
+// writes nothing, and its ID is not found.
+func TestAModelLimitWithoutACapIsNotKept(t *testing.T) {
+	s, ctx := newLimitSaves(t), context.Background()
+	model := under[struct {
+		ID string `json:"id"`
+	}](t, s.must(fasthttp.MethodPost, "model-configs", `{"model_name":"gpt-4o","provider":"openai"}`), "model_config")
+	require.NotEmpty(t, model.ID)
+
+	budgets, rateLimits, limits := s.gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
+	require.Empty(t, budgets)
+	require.Empty(t, rateLimits)
+	require.Empty(t, limits)
+	s.gs.ChargeLimits(ctx, []schemas.Limit{{ID: model.ID}}, governance.CounterUsage{Cost: 1, Tokens: 1, Requests: 1})
+	require.NoError(t, s.gs.GetLimitCounterDumper(ctx, nil, nil)(ctx))
+	for _, rows := range []any{&configstoreTables.TableLimit{}, &configstoreTables.TableLimitWindow{}, &configstoreTables.TableLimitCounter{}, &configstoreTables.TableModelConfig{}} {
+		var count int64
+		require.NoError(t, s.server.Config.ConfigStore.DB().Model(rows).Count(&count).Error)
+		require.Zero(t, count, "%T", rows)
+	}
+	require.Empty(t, s.limitsLeft())
+	status, answer := s.call(fasthttp.MethodGet, "model-configs/"+model.ID, "")
+	require.Equal(t, fasthttp.StatusNotFound, status, answer)
+}
+
+// unseenModelConfigs is a config store that shows no model config, as one another request makes at the same time.
+type unseenModelConfigs struct{ configstore.ConfigStore }
+
+// GetModelConfig finds none.
+func (unseenModelConfigs) GetModelConfig(context.Context, string, *string, string, *string) (*configstoreTables.TableModelConfig, error) {
+	return nil, configstore.ErrNotFound
+}
+
+// GetModelConfigs lists none.
+func (unseenModelConfigs) GetModelConfigs(context.Context) ([]configstoreTables.TableModelConfig, error) {
+	return nil, nil
+}
+
+// TestTwoCreatesOfOneModelLimitAnswerAConflict checks the second of two creates of one model's limit at once is answered
+// as one that comes later, 409 with the model's name, and leaves the first one's limit as it is.
+func TestTwoCreatesOfOneModelLimitAnswerAConflict(t *testing.T) {
+	s := newLimitSaves(t)
+	const body = `{"model_name":"gpt-4o","provider":"openai","budgets":[{"max_limit":10,"reset_duration":"1d"}]}`
+	s.must(fasthttp.MethodPost, "model-configs", body)
+	left := s.limitsLeft()
+	status, later := s.call(fasthttp.MethodPost, "model-configs", body)
+	require.Equal(t, fasthttp.StatusConflict, status, later)
+
+	s.server.Config.ConfigStore = unseenModelConfigs{s.server.Config.ConfigStore}
+	s.routes = limitOwnerRouter(t, s.server, s.gs)
+	status, atOnce := s.call(fasthttp.MethodPost, "model-configs", body)
+	require.Equal(t, fasthttp.StatusConflict, status, atOnce)
+	require.Equal(t, later, atOnce)
+	require.Equal(t, left, s.limitsLeft())
 }

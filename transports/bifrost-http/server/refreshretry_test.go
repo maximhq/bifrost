@@ -330,7 +330,7 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 				libtest.SetProvider(t, server.Config, schemas.OpenAI, configstore.ProviderConfig{}, nil)
 				storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 				require.NoError(t, server.Config.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai"}))
-				require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-openai", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
+				storeModelConfigLimit(t, server.Config.ConfigStore, configstoreTables.TableModelConfig{ID: "mc-openai", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")})
 				err := server.ReloadModelConfig(ctx, "mc-openai")
 				require.NoError(t, err)
 				err = server.ReloadVirtualKey(ctx, "vk-1")
@@ -675,7 +675,7 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 			name: "model config", method: "GetModelConfigByID",
 			seed: func(t *testing.T, server *BifrostHTTPServer) {
 				ctx := context.Background()
-				require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")}))
+				storeModelConfigLimit(t, server.Config.ConfigStore, configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Provider: schemas.Ptr("openai")})
 				err := server.ReloadModelConfig(ctx, "mc-1")
 				require.NoError(t, err)
 			},
@@ -684,9 +684,9 @@ func TestReloadPreReadsFollowTheirOptions(t *testing.T) {
 				return err
 			},
 			record: func(server *BifrostHTTPServer) any {
-				mc, ok := server.Config.LiveStore.Collections.ModelConfigs.Get("mc-1")
+				limit, ok := server.Config.LiveStore.Collections.Limits.Get("mc-1")
 				require.True(t, ok)
-				return mc
+				return limit
 			},
 		},
 	} {
