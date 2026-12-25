@@ -395273,7 +395273,7 @@
           }
         },
         {
-          "name": "600.2 gemini/gemini-3.5-transcribe OpenAI drop-in /openai/v1/audio/transcriptions returns the audioTranscription transcript (gemini audio transcription) - #10266",
+          "name": "600.2 gemini/gemini-3.5-transcribe OpenAI drop-in /openai/v1/audio/transcriptions returns the audioTranscription transcript (gemini audio transcription) [PROVIDER:gemini] - #10266",
           "event": [
             {
               "listen": "test",
