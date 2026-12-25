@@ -271,3 +271,92 @@ func TestPlacesOfV2LimitsHaveAnOrderAndAnID(t *testing.T) {
 		assert.Equal(t, uuid.UUID(md5.Sum([]byte(text))).String(), place.DerivedLimitID(), text)
 	}
 }
+
+// TestARateLimitShowsTheUseOfAUnitItDoesNotCap checks a rate limit that caps only tokens, or only requests, still shows
+// what was used of the other in the same period, with no cap and no period of its own for it.
+func TestARateLimitShowsTheUseOfAUnitItDoesNotCap(t *testing.T) {
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	tokenCap, requestCap := int64(2000), int64(10)
+	window := func(period string, tokens, requests *int64) LimitWindowUse {
+		return LimitWindowUse{TableLimitWindow: TableLimitWindow{ID: "w-" + period, ResetPeriod: period, MaxTokens: tokens, MaxRequests: requests},
+			Tokens: 420, Requests: 3, Start: start, ClearedAt: start.UnixNano()}
+	}
+	for name, w := range map[string]LimitWindowUse{"tokens": window("1d", &tokenCap, nil), "requests": window("1d", nil, &requestCap)} {
+		t.Run("caps "+name, func(t *testing.T) {
+			r := V2FromLimit(&TableLimit{ID: "l"}, []LimitWindowUse{w}).RateLimit
+			require.NotNil(t, r)
+			require.Equal(t, []int64{420, 3}, []int64{r.TokenCurrentUsage, r.RequestCurrentUsage})
+			require.Equal(t, []time.Time{start, start}, []time.Time{r.TokenLastReset, r.RequestLastReset})
+			require.Equal(t, w.MaxTokens, r.TokenMaxLimit)
+			require.Equal(t, w.MaxRequests, r.RequestMaxLimit)
+			require.Equal(t, w.MaxTokens == nil, r.TokenResetDuration == nil)
+			require.Equal(t, w.MaxRequests == nil, r.RequestResetDuration == nil)
+		})
+	}
+}
+
+// TestALimitShownAsBudgetsAndARateLimit checks V2FromLimit gives a budget per window that caps cost, with its usage
+// and raised cap, and one rate limit under the limit's ID, and that LimitFromV2 makes the same limit of them.
+func TestALimitShownAsBudgetsAndARateLimit(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	ten, hundred, tokens, requests := 10.0, 100.0, int64(5000), int64(50)
+	quarter := &BudgetResetConfig{QuarterStartMonth: 4}
+	limit := &TableLimit{ID: "l", CalendarAligned: true, ExcludeCachedReadTokens: true, CreatedAt: now, UpdatedAt: now.Add(time.Hour)}
+	windows := []LimitWindowUse{
+		{TableLimitWindow: TableLimitWindow{ID: "day", ResetPeriod: "1d", MaxCost: &ten, MaxTokens: &tokens, CreatedAt: now}, Cost: 4, Tokens: 900, Requests: 7, Start: now, ClearedAt: 5,
+			Override: &TableLimitOverride{Amount: 3, Mode: BudgetOverrideModeCycles, CyclesTotal: 4, AnchorReset: ptr(now.AddDate(0, 0, -1))}},
+		{TableLimitWindow: TableLimitWindow{ID: "quarter", ResetPeriod: "1Q", ResetConfig: quarter, MaxCost: &hundred, CreatedAt: now}, Cost: 40, Start: now},
+		{TableLimitWindow: TableLimitWindow{ID: "hour", ResetPeriod: "1h", MaxRequests: &requests, CreatedAt: now}, Requests: 2, Start: now, ClearedAt: 6},
+	}
+	shown := V2FromLimit(limit, windows)
+	require.True(t, shown.CalendarAligned)
+	require.Len(t, shown.Budgets, 2)
+	day, last := shown.Budgets[0], shown.Budgets[1]
+	require.Equal(t, []any{"day", 10.0, "1d", 4.0, now, int64(5), true, now}, []any{day.ID, day.MaxLimit, day.ResetDuration, day.CurrentUsage, day.LastReset, day.UsageResetEpoch, day.IsCalendarAligned, day.CreatedAt})
+	require.Equal(t, []any{3.0, BudgetOverrideModeCycles, 4, 3}, []any{day.OverrideAmount, day.OverrideMode, day.OverrideCyclesTotal, day.OverrideCyclesRemaining}, "one of four days is over")
+	require.Equal(t, []any{"quarter", quarter, 40.0}, []any{last.ID, last.ResetConfig, last.CurrentUsage})
+	r := shown.RateLimit
+	require.Equal(t, []any{"l", tokens, "1d", int64(900), int64(5), requests, "1h", int64(2), int64(6), true}, []any{r.ID, *r.TokenMaxLimit, *r.TokenResetDuration,
+		r.TokenCurrentUsage, r.TokenUsageResetEpoch, *r.RequestMaxLimit, *r.RequestResetDuration, r.RequestCurrentUsage, r.RequestUsageResetEpoch, r.ExcludeCachedReadTokens})
+
+	require.Equal(t, LimitConfig{CalendarAligned: true, ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+		{ID: "day", Reset: "1d", Cost: &ten, Tokens: &tokens}, {ID: "quarter", Reset: "1Q", ResetConfig: quarter, Cost: &hundred}, {Reset: "1h", Requests: &requests},
+	}}, LimitFromV2(shown))
+
+	windows[0].Override.AnchorReset = ptr(now.AddDate(0, 0, -4))
+	require.Empty(t, V2FromLimit(limit, windows).Budgets[0].OverrideMode, "a raised cap whose days are over is not shown")
+	require.Nil(t, V2FromLimit(limit, windows[1:2]).RateLimit, "no token or request cap is no rate limit")
+}
+
+// ptr is a pointer to v.
+func ptr[T any](v T) *T { return &v }
+
+// TestAnEditOfALimitKeepsWhatItLeavesOut checks an edit in budgets and a rate limit changes only the parts it names, and
+// keeps token and request windows that a rate limit cannot show.
+func TestAnEditOfALimitKeepsWhatItLeavesOut(t *testing.T) {
+	ten, twenty, few, many, requests := 10.0, 20.0, int64(100), int64(9000), int64(50)
+	hour, day := "1h", "1d"
+	stored := LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+		{ID: "d", Reset: "1d", Cost: &ten, Tokens: &many}, {ID: "h", Reset: "1h", Tokens: &few, Requests: &requests},
+	}}
+	for name, tc := range map[string]struct {
+		edit V2LimitEdit
+		want LimitConfig
+	}{
+		"nothing": {V2LimitEdit{}, LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+			{ID: "d", Reset: "1d", Cost: &ten, Tokens: &many}, {Reset: "1h", Tokens: &few, Requests: &requests}}}},
+		"the calendar": {V2LimitEdit{CalendarAligned: ptr(true)}, LimitConfig{CalendarAligned: true, ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+			{ID: "d", Reset: "1d", Cost: &ten, Tokens: &many}, {Reset: "1h", Tokens: &few, Requests: &requests}}}},
+		"a budget moved to another period": {V2LimitEdit{Budgets: &[]TableBudget{{ID: "d", MaxLimit: 20, ResetDuration: "1M"}}}, LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+			{ID: "d", Reset: "1M", Cost: &twenty}, {Reset: "1d", Tokens: &many}, {Reset: "1h", Tokens: &few, Requests: &requests}}}},
+		"no budget": {V2LimitEdit{Budgets: &[]TableBudget{}}, LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
+			{Reset: "1d", Tokens: &many}, {Reset: "1h", Tokens: &few, Requests: &requests}}}},
+		"a rate limit": {V2LimitEdit{RateLimit: &TableRateLimit{TokenMaxLimit: &few, TokenResetDuration: &day}}, LimitConfig{Windows: []LimitWindowConfig{
+			{ID: "d", Reset: "1d", Cost: &ten, Tokens: &few}}}},
+		"a rate limit that says nothing of cached reads": {V2LimitEdit{RateLimit: &TableRateLimit{RequestMaxLimit: &requests, RequestResetDuration: &hour, KeepStoredExcludeCachedReadTokens: true}},
+			LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}, {Reset: "1h", Requests: &requests}}}},
+		"no rate limit": {V2LimitEdit{RateLimit: &TableRateLimit{}}, LimitConfig{Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}}}},
+	} {
+		t.Run(name, func(t *testing.T) { require.Equal(t, tc.want, stored.EditV2(tc.edit)) })
+	}
+}
