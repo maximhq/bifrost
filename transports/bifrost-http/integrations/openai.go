@@ -474,8 +474,12 @@ func CreateOpenAIRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) 
 					TextCompletionRequest: openaiReq.ToBifrostTextCompletionRequest(ctx),
 				}, nil
 			} else if openaiReq, ok := req.(*openai.OpenAIEmbeddingRequest); ok {
+				embReq, err := openaiReq.ToBifrostEmbeddingRequest(ctx)
+				if err != nil {
+					return nil, err
+				}
 				return &schemas.BifrostRequest{
-					EmbeddingRequest: openaiReq.ToBifrostEmbeddingRequest(ctx),
+					EmbeddingRequest: embReq,
 				}, nil
 			} else if openaiReq, ok := req.(*openai.OpenAISpeechRequest); ok {
 				return &schemas.BifrostRequest{
@@ -1049,8 +1053,12 @@ func CreateOpenAIRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) 
 			},
 			RequestConverter: func(ctx *schemas.BifrostContext, req interface{}) (*schemas.BifrostRequest, error) {
 				if embeddingReq, ok := req.(*openai.OpenAIEmbeddingRequest); ok {
+					embReq, err := embeddingReq.ToBifrostEmbeddingRequest(ctx)
+					if err != nil {
+						return nil, err
+					}
 					return &schemas.BifrostRequest{
-						EmbeddingRequest: embeddingReq.ToBifrostEmbeddingRequest(ctx),
+						EmbeddingRequest: embReq,
 					}, nil
 				}
 				return nil, errors.New("invalid embedding request type")

@@ -57,11 +57,33 @@ func (req *OpenAITextCompletionRequest) IsStreamingRequested() bool {
 	return req.Stream != nil && *req.Stream
 }
 
+// OpenAIEmbeddingContentPart is one part of a multimodal embedding input item,
+// in the content-array shape OpenAI-compatible multimodal embedding servers
+// (e.g. llama.cpp llama-server) accept: {"type":"text","text":...} or
+// {"type":"image_url","image_url":{"url":...}}.
+type OpenAIEmbeddingContentPart struct {
+	Type     string                   `json:"type"`
+	Text     *string                  `json:"text,omitempty"`
+	ImageURL *OpenAIEmbeddingImageURL `json:"image_url,omitempty"`
+}
+
+// OpenAIEmbeddingImageURL carries an image as an http(s) URL or a base64 data URI.
+type OpenAIEmbeddingImageURL struct {
+	URL string `json:"url"`
+}
+
+// OpenAIEmbeddingContentItem is one multimodal embedding input: its content
+// parts are fused into a single embedding by the upstream.
+type OpenAIEmbeddingContentItem struct {
+	Content []OpenAIEmbeddingContentPart `json:"content"`
+}
+
 type OpenAIEmbeddingInput struct {
-	Text       *string
-	Texts      []string
-	Embedding  []int
-	Embeddings [][]int
+	Text         *string
+	Texts        []string
+	Embedding    []int
+	Embeddings   [][]int
+	ContentItems []OpenAIEmbeddingContentItem
 }
 
 func (e *OpenAIEmbeddingInput) MarshalJSON() ([]byte, error) {
@@ -79,11 +101,14 @@ func (e *OpenAIEmbeddingInput) MarshalJSON() ([]byte, error) {
 	if e.Embeddings != nil {
 		set++
 	}
+	if e.ContentItems != nil {
+		set++
+	}
 	if set == 0 {
 		return nil, fmt.Errorf("embedding input is empty")
 	}
 	if set > 1 {
-		return nil, fmt.Errorf("embedding input must set exactly one of: text, texts, embedding, embeddings")
+		return nil, fmt.Errorf("embedding input must set exactly one of: text, texts, embedding, embeddings, content items")
 	}
 
 	if e.Text != nil {
@@ -98,6 +123,9 @@ func (e *OpenAIEmbeddingInput) MarshalJSON() ([]byte, error) {
 	if e.Embeddings != nil {
 		return providerUtils.MarshalSorted(e.Embeddings)
 	}
+	if e.ContentItems != nil {
+		return providerUtils.MarshalSorted(e.ContentItems)
+	}
 
 	return nil, fmt.Errorf("invalid embedding input")
 }
@@ -107,6 +135,7 @@ func (e *OpenAIEmbeddingInput) UnmarshalJSON(data []byte) error {
 	e.Texts = nil
 	e.Embedding = nil
 	e.Embeddings = nil
+	e.ContentItems = nil
 	// Try string
 	var s string
 	if err := sonic.Unmarshal(data, &s); err == nil {
@@ -117,6 +146,12 @@ func (e *OpenAIEmbeddingInput) UnmarshalJSON(data []byte) error {
 	var ss []string
 	if err := sonic.Unmarshal(data, &ss); err == nil {
 		e.Texts = ss
+		return nil
+	}
+	// Try multimodal content items: [{"content":[{"type":"text",...},{"type":"image_url",...}]}]
+	var items []OpenAIEmbeddingContentItem
+	if err := sonic.Unmarshal(data, &items); err == nil && len(items) > 0 && items[0].Content != nil {
+		e.ContentItems = items
 		return nil
 	}
 	// Try []int
