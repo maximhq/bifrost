@@ -177,6 +177,12 @@
 		"fiscalYearStarts": "会計年度の開始",
 		"nextReset": "次回のリセットは <date>{{reset}}</date> です。現在の四半期は {{end}} に終了します。"
 	},
+	"authScheme": {
+		"label": "認証スキーム",
+		"raw": "そのまま",
+		"token": "トークン",
+		"refSentAsIs": "参照はそのまま送信されるため、参照先の値にスキームを含める必要があります（例: \"Bearer <token>\"）。"
+	},
 	"headersTable": {
 		"headerName": "ヘッダー名",
 		"headerValue": "ヘッダー値",

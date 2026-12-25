@@ -177,6 +177,12 @@
 		"fiscalYearStarts": "财年开始于",
 		"nextReset": "下次重置于 <date>{{reset}}</date>。当前季度结束于 {{end}}。"
 	},
+	"authScheme": {
+		"label": "认证方案",
+		"raw": "原始",
+		"token": "令牌",
+		"refSentAsIs": "引用会原样发送，因此引用的值必须包含方案（例如 \"Bearer <token>\"）。"
+	},
 	"headersTable": {
 		"headerName": "请求头名称",
 		"headerValue": "请求头值",

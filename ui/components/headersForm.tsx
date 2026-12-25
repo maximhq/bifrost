@@ -15,11 +15,20 @@
 // optional prefill of previously-submitted key NAMES (never values), and
 // Test/Submit handlers.
 
+import { AuthSchemeSelect } from "@/components/authSchemeSelect";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+	applyAuthScheme,
+	authValueFromToken,
+	type AuthSchemeChoice,
+	isAuthorizationHeader,
+	resolveAuthScheme,
+	stripAuthScheme,
+} from "@/lib/utils/authScheme";
 import { Eye, EyeOff, Info, Loader2 } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -87,6 +96,8 @@ export default function HeadersForm({
 	const { t: tCommon } = useTranslation("common");
 	const [values, setValues] = useState<Record<string, string>>(() => buildInitialValues(requiredKeys, initialValues));
 	const [reveal, setReveal] = useState<Record<string, boolean>>({});
+	// Scheme the user picked per key; see resolveAuthScheme for why it is not re-derived from the value.
+	const [pickedSchemes, setPickedSchemes] = useState<Record<string, AuthSchemeChoice>>({});
 
 	// If the schema changes mid-form (e.g. admin adds a key), reset state
 	// so we don't leak stale entries for removed keys.
@@ -98,7 +109,7 @@ export default function HeadersForm({
 	const newKeySet = useMemo(() => new Set(newKeys ?? []), [newKeys]);
 
 	const canSubmit = useMemo(
-		() => requiredKeys.every((k) => previouslySubmittedSet.has(k) || (values[k] ?? "").trim() !== ""),
+		() => requiredKeys.every((k) => previouslySubmittedSet.has(k) || !isEffectivelyBlank(k, values[k] ?? "")),
 		[previouslySubmittedSet, requiredKeys, values],
 	);
 
@@ -157,6 +168,21 @@ export default function HeadersForm({
 					requiredKeys.map((key) => {
 						const isRevealed = reveal[key] === true;
 						const wasSubmitted = previouslySubmittedSet.has(key);
+						const showAuthScheme = isAuthorizationHeader(key);
+						const rawValue = values[key] ?? "";
+						const authScheme = showAuthScheme ? resolveAuthScheme(rawValue, pickedSchemes[key]) : "none";
+						const displayValue = authScheme === "none" ? rawValue : stripAuthScheme(rawValue);
+						const pickScheme = (scheme: AuthSchemeChoice) => setPickedSchemes((p) => ({ ...p, [key]: scheme }));
+						const handleTokenChange = (newToken: string) => {
+							if (!showAuthScheme) return handleChange(key, newToken);
+							const next = authValueFromToken(authScheme, newToken);
+							pickScheme(next.scheme);
+							handleChange(key, next.value);
+						};
+						const handleSchemeChange = (newScheme: AuthSchemeChoice) => {
+							pickScheme(newScheme);
+							handleChange(key, applyAuthScheme(newScheme, stripAuthScheme(rawValue)));
+						};
 						return (
 							<div key={key} className="space-y-1.5">
 								<div className="flex items-center justify-between gap-2">
@@ -172,26 +198,36 @@ export default function HeadersForm({
 									</span>
 									{wasSubmitted && <span className="text-muted-foreground text-xs">{t("headersForm.previouslySubmitted")}</span>}
 								</div>
-								<div className="relative">
-									<Input
-										id={`${testIdPrefix}-${key}`}
-										type={isRevealed ? "text" : "password"}
-										autoComplete="off"
-										value={values[key] ?? ""}
-										onChange={(e) => handleChange(key, e.target.value)}
-										placeholder={wasSubmitted ? t("headersForm.overwritePlaceholder") : t("headersForm.valuePlaceholder", { key })}
-										disabled={busy}
-										data-testid={`${testIdPrefix}-input-${key}`}
-									/>
-									<button
-										type="button"
-										onClick={() => setReveal((r) => ({ ...r, [key]: !r[key] }))}
-										className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
-										aria-label={isRevealed ? t("headersForm.hideValue") : t("headersForm.showValue")}
-										data-testid={`${testIdPrefix}-reveal-${key}`}
-									>
-										{isRevealed ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-									</button>
+								<div className="flex items-center gap-1.5">
+									{showAuthScheme && (
+										<AuthSchemeSelect
+											value={authScheme}
+											onValueChange={handleSchemeChange}
+											disabled={busy}
+											data-testid={`${testIdPrefix}-scheme-${key}`}
+										/>
+									)}
+									<div className="relative flex-1">
+										<Input
+											id={`${testIdPrefix}-${key}`}
+											type={isRevealed ? "text" : "password"}
+											autoComplete="off"
+											value={displayValue}
+											onChange={(e) => handleTokenChange(e.target.value)}
+											placeholder={wasSubmitted ? t("headersForm.overwritePlaceholder") : t("headersForm.valuePlaceholder", { key })}
+											disabled={busy}
+											data-testid={`${testIdPrefix}-input-${key}`}
+										/>
+										<button
+											type="button"
+											onClick={() => setReveal((r) => ({ ...r, [key]: !r[key] }))}
+											className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
+											aria-label={isRevealed ? t("headersForm.hideValue") : t("headersForm.showValue")}
+											data-testid={`${testIdPrefix}-reveal-${key}`}
+										>
+											{isRevealed ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+										</button>
+									</div>
 								</div>
 							</div>
 						);
@@ -228,6 +264,13 @@ export default function HeadersForm({
 	);
 }
 
+// Treats a scheme-only Authorization value (e.g. "Bearer " typed in Raw mode)
+// as blank, so it can't count as "filled" and overwrite a stored credential.
+function isEffectivelyBlank(key: string, value: string): boolean {
+	const relevant = isAuthorizationHeader(key) ? stripAuthScheme(value) : value;
+	return relevant.trim() === "";
+}
+
 function buildSubmissionValues(
 	keys: string[],
 	values: Record<string, string>,
@@ -236,7 +279,7 @@ function buildSubmissionValues(
 	const out: Record<string, string> = {};
 	for (const k of keys) {
 		const value = values[k] ?? "";
-		if (value.trim() !== "" || !previouslySubmittedSet.has(k)) {
+		if (!isEffectivelyBlank(k, value) || !previouslySubmittedSet.has(k)) {
 			out[k] = value;
 		}
 	}

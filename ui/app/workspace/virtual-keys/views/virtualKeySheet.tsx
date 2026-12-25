@@ -1594,6 +1594,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 												onChange={field.onChange}
 												keyPlaceholder={t("virtualKeys.metadataKeyPlaceholder")}
 												valuePlaceholder={t("virtualKeys.metadataValuePlaceholder")}
+												authSchemes={false}
 												useSecretVarInput={false}
 											/>
 											<p className="text-muted-foreground text-xs">{t("virtualKeys.metadataHelp")}</p>

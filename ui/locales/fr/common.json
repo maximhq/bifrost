@@ -177,6 +177,12 @@
 		"fiscalYearStarts": "Début de l’exercice fiscal",
 		"nextReset": "Prochaine réinitialisation le <date>{{reset}}</date>. Le trimestre en cours se termine le {{end}}."
 	},
+	"authScheme": {
+		"label": "Schéma d'authentification",
+		"raw": "Brut",
+		"token": "Jeton",
+		"refSentAsIs": "Les références sont envoyées telles quelles : la valeur référencée doit inclure le schéma (par ex. \"Bearer <token>\")."
+	},
 	"headersTable": {
 		"headerName": "Nom de l’en-tête",
 		"headerValue": "Valeur de l’en-tête",

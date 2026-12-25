@@ -48,6 +48,7 @@ export function MetadataTableEditor({
 				onChange={handleChange}
 				keyPlaceholder={t("skillsRepo.metadataKeyPlaceholder")}
 				valuePlaceholder={t("skillsRepo.metadataValuePlaceholder")}
+				authSchemes={false}
 			/>
 			{error && (
 				<p className="text-destructive mt-1 text-xs" role="alert">
