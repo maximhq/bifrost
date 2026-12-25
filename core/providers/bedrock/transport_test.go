@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -2037,40 +2038,47 @@ func TestConverseSyntheticStructuredOutput_StreamCallerToolAfterSyntheticTool(t 
 }
 
 // TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped pins GH #11683: when the model
-// calls bf_so_* twice in one turn, every path answers with the first call's JSON, once. A stream has
-// already sent the first call when the second arrives, so the unary paths keep the first one too.
+// calls bf_so_* more than once in one turn, every path answers with the first call's JSON, once, and a
+// caller tool call stays a tool call wherever it sits. A stream has already sent the first call when a
+// later one arrives, so the unary paths keep the first one too.
 func TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped(t *testing.T) {
 	const answer = `{"city":"Canberra"}`
+	const callerArgs = `{"country":"Australia"}`
 	schema := map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}, "required": []string{"city"}}
 	callerTool := schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMapFromPairs(schemas.KV("country", map[string]any{"type": "string"}))}
-	type event struct{ kind, payload string }
-	twoCalls := []event{
-		{"messageStart", `{"role":"assistant"}`},
-		{"contentBlockStart", `{"start":{"toolUse":{"toolUseId":"t0","name":"bf_so_capital"}},"contentBlockIndex":0}`},
-		{"contentBlockDelta", `{"delta":{"toolUse":{"input":"{\"city\":\"Canberra\"}"}},"contentBlockIndex":0}`},
-		{"contentBlockStop", `{"contentBlockIndex":0}`},
-		{"contentBlockStart", `{"start":{"toolUse":{"toolUseId":"t1","name":"bf_so_capital"}},"contentBlockIndex":1}`},
-		{"contentBlockDelta", `{"delta":{"toolUse":{"input":"{\"city\":\"Sydney\"}"}},"contentBlockIndex":1}`},
-		{"contentBlockStop", `{"contentBlockIndex":1}`},
-	}
-	end := []event{
-		{"messageStop", `{"stopReason":"tool_use"}`},
-		{"metadata", `{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`},
-	}
-	callerToolAfter := []event{
-		{"contentBlockStart", `{"start":{"toolUse":{"toolUseId":"t2","name":"lookup_capital"}},"contentBlockIndex":2}`},
-		{"contentBlockDelta", `{"delta":{"toolUse":{"input":"{\"country\":\"Australia\"}"}},"contentBlockIndex":2}`},
-		{"contentBlockStop", `{"contentBlockIndex":2}`},
-	}
-	serve := func(groups ...[]event) *httptest.Server {
+	// call is one tool call of the turn; an empty input sends no input at all.
+	type call struct{ name, input string }
+	so := func(city string) call { return call{"bf_so_capital", fmt.Sprintf(`{"city":%q}`, city)} }
+	caller := call{"lookup_capital", callerArgs}
+	serve := func(calls []call) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
-			for _, events := range groups {
-				for _, e := range events {
-					writeEventStreamEvent(t, w, e.kind, []byte(e.payload))
+			writeEventStreamEvent(t, w, "messageStart", []byte(`{"role":"assistant"}`))
+			for i, c := range calls {
+				writeEventStreamEvent(t, w, "contentBlockStart", fmt.Appendf(nil, `{"start":{"toolUse":{"toolUseId":"t%d","name":%q}},"contentBlockIndex":%d}`, i, c.name, i))
+				if c.input != "" {
+					writeEventStreamEvent(t, w, "contentBlockDelta", fmt.Appendf(nil, `{"delta":{"toolUse":{"input":%q}},"contentBlockIndex":%d}`, c.input, i))
 				}
+				writeEventStreamEvent(t, w, "contentBlockStop", fmt.Appendf(nil, `{"contentBlockIndex":%d}`, i))
 			}
+			writeEventStreamEvent(t, w, "messageStop", []byte(`{"stopReason":"tool_use"}`))
+			writeEventStreamEvent(t, w, "metadata", []byte(`{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`))
 		}))
+	}
+	unary := func(t *testing.T, calls []call) *BedrockConverseResponse {
+		t.Helper()
+		blocks := make([]string, len(calls))
+		for i, c := range calls {
+			input := ""
+			if c.input != "" {
+				input = `,"input":` + c.input
+			}
+			blocks[i] = fmt.Sprintf(`{"toolUse":{"toolUseId":"t%d","name":%q%s}}`, i, c.name, input)
+		}
+		var resp BedrockConverseResponse
+		require.NoError(t, json.Unmarshal([]byte(`{"output":{"message":{"role":"assistant","content":[`+
+			strings.Join(blocks, ",")+`]}},"stopReason":"tool_use"}`), &resp))
+		return &resp
 	}
 	chatRequest := func(withCallerTool bool) *schemas.BifrostChatRequest {
 		req := testChatRequest()
@@ -2082,7 +2090,7 @@ func TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped(t *testing
 		}
 		return req
 	}
-	responsesRequest := func() *schemas.BifrostResponsesRequest {
+	responsesRequest := func(withCallerTool bool) *schemas.BifrostResponsesRequest {
 		req := testResponsesRequest()
 		req.Model = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 		req.Params = &schemas.ResponsesParameters{
@@ -2090,6 +2098,10 @@ func TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped(t *testing
 				Type: "json_schema", Name: schemas.Ptr("capital"), JSONSchema: schemas.JSONSchemaFromMap(schema),
 			}},
 			Reasoning: &schemas.ResponsesParametersReasoning{MaxTokens: schemas.Ptr(1024)},
+		}
+		if withCallerTool {
+			req.Params.Tools = []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("lookup_capital"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &callerTool}}}
 		}
 		return req
 	}
@@ -2123,33 +2135,11 @@ func TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped(t *testing
 		}
 		return contentB.String(), argsB.String(), toolNames, finish
 	}
-
-	t.Run("chat stream", func(t *testing.T) {
-		ts := serve(twoCalls, end)
-		defer ts.Close()
-		content, _, toolNames, finish := chatStream(t, ts, chatRequest(false))
-		assert.Equal(t, answer, content)
-		assert.Empty(t, toolNames, "the second bf_so_* call leaked as a tool call")
-		assert.Equal(t, "stop", finish)
-	})
-
-	t.Run("chat stream keeps a caller tool after the second call", func(t *testing.T) {
-		ts := serve(twoCalls, callerToolAfter, end)
-		defer ts.Close()
-		content, args, toolNames, finish := chatStream(t, ts, chatRequest(true))
-		assert.Equal(t, answer, content)
-		assert.Equal(t, []string{"lookup_capital"}, toolNames)
-		assert.Equal(t, `{"country":"Australia"}`, args)
-		assert.Equal(t, "tool_calls", finish)
-	})
-
-	t.Run("responses stream", func(t *testing.T) {
-		ts := serve(twoCalls, end)
-		defer ts.Close()
-		stream, bifrostErr := newTestProviderWithServer(t, ts).ResponsesStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), responsesRequest())
+	responsesStream := func(t *testing.T, ts *httptest.Server, req *schemas.BifrostResponsesRequest) (text, args string, messages, calls int) {
+		t.Helper()
+		stream, bifrostErr := newTestProviderWithServer(t, ts).ResponsesStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
 		require.Nil(t, bifrostErr)
-		var text strings.Builder
-		messages, calls := 0, 0
+		var textB, argsB strings.Builder
 		for chunk := range stream {
 			require.Nil(t, chunk.BifrostError)
 			resp := chunk.BifrostResponsesStreamResponse
@@ -2158,7 +2148,9 @@ func TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped(t *testing
 			}
 			switch resp.Type {
 			case schemas.ResponsesStreamResponseTypeOutputTextDelta:
-				text.WriteString(*resp.Delta)
+				textB.WriteString(*resp.Delta)
+			case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
+				argsB.WriteString(*resp.Delta)
 			case schemas.ResponsesStreamResponseTypeOutputItemAdded:
 				if resp.Item != nil && resp.Item.Type != nil {
 					switch *resp.Item.Type {
@@ -2170,59 +2162,132 @@ func TestConverseSyntheticStructuredOutput_SecondSyntheticCallDropped(t *testing
 				}
 			}
 		}
-		assert.Equal(t, answer, text.String())
-		assert.Equal(t, 1, messages, "only the first bf_so_* call may open a message item")
-		assert.Zero(t, calls, "the second bf_so_* call leaked as a function call")
-	})
-
-	t.Run("anthropic messages stream", func(t *testing.T) {
-		ts := serve(twoCalls, end)
-		defer ts.Close()
-		stream, bifrostErr := newTestProviderWithServer(t, ts).ResponsesStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), responsesRequest())
-		require.Nil(t, bifrostErr)
-		blocks, orphan := anthropicTextBlocks(t, stream)
-		assert.Empty(t, orphan)
-		assert.Equal(t, []string{answer}, blocks)
-	})
-
-	unary := func(t *testing.T) *BedrockConverseResponse {
-		t.Helper()
-		var resp BedrockConverseResponse
-		require.NoError(t, json.Unmarshal([]byte(`{"output":{"message":{"role":"assistant","content":[`+
-			`{"toolUse":{"toolUseId":"t0","name":"bf_so_capital","input":{"city":"Canberra"}}},`+
-			`{"toolUse":{"toolUseId":"t1","name":"bf_so_capital","input":{"city":"Sydney"}}}]}},"stopReason":"tool_use"}`), &resp))
-		return &resp
+		return textB.String(), argsB.String(), messages, calls
 	}
-
-	t.Run("chat", func(t *testing.T) {
+	soCtx := func() *schemas.BifrostContext {
 		ctx := testBedrockCtx()
 		ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, "bf_so_capital")
-		chat, err := unary(t).ToBifrostChatResponse(ctx, testConverseStreamModel)
+		return ctx
+	}
+
+	for _, sc := range []struct {
+		name  string
+		calls []call
+	}{
+		{"two calls", []call{so("Canberra"), so("Sydney")}},
+		{"caller tool after the second call", []call{so("Canberra"), so("Sydney"), caller}},
+		{"caller tool between the calls", []call{so("Canberra"), caller, so("Sydney")}},
+		{"three calls", []call{so("Canberra"), so("Sydney"), so("Perth")}},
+	} {
+		withCaller := slices.Contains(sc.calls, caller)
+		var wantTools []string
+		wantArgs, wantFinish, wantCalls := "", "stop", 0
+		if withCaller {
+			wantTools, wantArgs, wantFinish, wantCalls = []string{"lookup_capital"}, callerArgs, "tool_calls", 1
+		}
+
+		t.Run(sc.name+"/chat stream", func(t *testing.T) {
+			ts := serve(sc.calls)
+			defer ts.Close()
+			content, args, toolNames, finish := chatStream(t, ts, chatRequest(withCaller))
+			assert.Equal(t, answer, content)
+			assert.Equal(t, wantTools, toolNames, "a later bf_so_* call leaked as a tool call, or the caller tool was lost")
+			assert.Equal(t, wantArgs, args)
+			assert.Equal(t, wantFinish, finish)
+		})
+
+		t.Run(sc.name+"/responses stream", func(t *testing.T) {
+			ts := serve(sc.calls)
+			defer ts.Close()
+			text, args, messages, calls := responsesStream(t, ts, responsesRequest(withCaller))
+			assert.Equal(t, answer, text)
+			assert.Equal(t, 1, messages, "only the first bf_so_* call may open a message item")
+			assert.Equal(t, wantCalls, calls, "a later bf_so_* call leaked as a function call, or the caller tool was lost")
+			assert.Equal(t, wantArgs, args)
+		})
+
+		t.Run(sc.name+"/anthropic messages stream", func(t *testing.T) {
+			ts := serve(sc.calls)
+			defer ts.Close()
+			stream, bifrostErr := newTestProviderWithServer(t, ts).ResponsesStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), responsesRequest(withCaller))
+			require.Nil(t, bifrostErr)
+			blocks, orphan := anthropicTextBlocks(t, stream)
+			assert.Empty(t, orphan)
+			assert.Equal(t, []string{answer}, blocks)
+		})
+
+		t.Run(sc.name+"/chat", func(t *testing.T) {
+			chat, err := unary(t, sc.calls).ToBifrostChatResponse(soCtx(), testConverseStreamModel)
+			require.NoError(t, err)
+			msg := chat.Choices[0].Message
+			require.NotNil(t, msg.Content.ContentStr)
+			assert.JSONEq(t, answer, *msg.Content.ContentStr, "the unary path must keep the call a stream has already sent")
+			var toolNames []string
+			var args string
+			if msg.ChatAssistantMessage != nil {
+				for _, tc := range msg.ChatAssistantMessage.ToolCalls {
+					toolNames = append(toolNames, *tc.Function.Name)
+					args += tc.Function.Arguments
+				}
+			}
+			assert.Equal(t, wantTools, toolNames)
+			assert.Equal(t, wantArgs, args)
+			assert.Equal(t, wantFinish, *chat.Choices[0].FinishReason)
+		})
+
+		t.Run(sc.name+"/responses", func(t *testing.T) {
+			result, err := unary(t, sc.calls).ToBifrostResponsesResponse(soCtx())
+			require.NoError(t, err)
+			var texts, toolNames []string
+			for _, item := range result.Output {
+				require.NotNil(t, item.Type)
+				switch *item.Type {
+				case schemas.ResponsesMessageTypeMessage:
+					for _, block := range item.Content.ContentBlocks {
+						texts = append(texts, *block.Text)
+					}
+				case schemas.ResponsesMessageTypeFunctionCall:
+					toolNames = append(toolNames, *item.ResponsesToolMessage.Name)
+				default:
+					t.Fatalf("unexpected output item %s", *item.Type)
+				}
+			}
+			require.Len(t, texts, 1, "only the first bf_so_* call may become a message item")
+			assert.JSONEq(t, answer, texts[0])
+			assert.Equal(t, wantTools, toolNames, "a later bf_so_* call leaked as a function call, or the caller tool was lost")
+		})
+	}
+
+	// A first call without input is still the answer: the call after it must not take its place.
+	noInputFirst := []call{{name: "bf_so_capital"}, so("Sydney")}
+
+	t.Run("first call without input/chat stream", func(t *testing.T) {
+		ts := serve(noInputFirst)
+		defer ts.Close()
+		content, _, toolNames, finish := chatStream(t, ts, chatRequest(false))
+		assert.Empty(t, content)
+		assert.Empty(t, toolNames)
+		assert.Equal(t, "stop", finish)
+	})
+
+	t.Run("first call without input/chat", func(t *testing.T) {
+		chat, err := unary(t, noInputFirst).ToBifrostChatResponse(soCtx(), testConverseStreamModel)
 		require.NoError(t, err)
 		msg := chat.Choices[0].Message
-		require.NotNil(t, msg.Content.ContentStr)
-		assert.JSONEq(t, answer, *msg.Content.ContentStr, "the unary path must keep the call a stream has already sent")
+		assert.Nil(t, msg.Content.ContentStr, "the second bf_so_* call replaced the first")
+		assert.Empty(t, msg.Content.ContentBlocks)
 		if msg.ChatAssistantMessage != nil {
 			assert.Empty(t, msg.ChatAssistantMessage.ToolCalls)
 		}
 		assert.Equal(t, "stop", *chat.Choices[0].FinishReason)
 	})
 
-	t.Run("responses", func(t *testing.T) {
-		ctx := testBedrockCtx()
-		ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, "bf_so_capital")
-		result, err := unary(t).ToBifrostResponsesResponse(ctx)
+	t.Run("first call without input/responses", func(t *testing.T) {
+		result, err := unary(t, noInputFirst).ToBifrostResponsesResponse(soCtx())
 		require.NoError(t, err)
-		var texts []string
-		for _, item := range result.Output {
-			require.NotNil(t, item.Type)
-			require.Equal(t, schemas.ResponsesMessageTypeMessage, *item.Type, "the second bf_so_* call leaked as %s", *item.Type)
-			for _, block := range item.Content.ContentBlocks {
-				texts = append(texts, *block.Text)
-			}
-		}
-		require.Len(t, texts, 1, "only the first bf_so_* call may become a message item")
-		assert.JSONEq(t, answer, texts[0])
+		require.Len(t, result.Output, 1)
+		require.Len(t, result.Output[0].Content.ContentBlocks, 1)
+		assert.JSONEq(t, "{}", *result.Output[0].Content.ContentBlocks[0].Text)
 	})
 }
 
