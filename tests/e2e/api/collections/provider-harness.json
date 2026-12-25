@@ -395428,7 +395428,7 @@
           ]
         },
         {
-          "name": "600.5 openai/effort-echo /v1/responses reasoning.effort=minimal is still normalized to low - #11590",
+          "name": "600.5 openai/o3-local /v1/responses reasoning.effort=minimal is still normalized to low - #11590",
           "request": {
             "method": "POST",
             "header": [
@@ -395439,7 +395439,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"openai/effort-echo\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"max_output_tokens\": 128\n}"
+              "raw": "{\n  \"model\": \"openai/o3-local\",\n  \"input\": \"Reply with the single word: ok\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"max_output_tokens\": 128\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",

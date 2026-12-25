@@ -29,7 +29,7 @@
         {
           "name": "local-effort-fixture",
           "value": "test-key",
-          "models": ["effort-echo"],
+          "models": ["o3-local"],
           "weight": 1
         }
       ],
