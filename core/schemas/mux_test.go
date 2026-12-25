@@ -3420,6 +3420,8 @@ func TestToBifrostResponsesStreamResponse_CarriesLogProbs(t *testing.T) {
 		choice.FinishReason = &reason
 		return choice
 	}
+	finishWithScores := finish("stop")
+	finishWithScores.LogProbs = chatLogProbs("lo")
 	// done lists the events that repeat the finished text, all with the same logprobs.
 	done := func(terminal, tokens string) []string {
 		return []string{"text.done=" + tokens, "part.done=" + tokens, "item.done=" + tokens, terminal + "=" + tokens}
@@ -3432,6 +3434,10 @@ func TestToBifrostResponsesStreamResponse_CarriesLogProbs(t *testing.T) {
 		"completed": {
 			chunks: []BifrostResponseChoice{role, text("Hel", "Hel"), text("lo", "lo"), finish("stop")},
 			want:   append([]string{"delta(Hel)=Hel", "delta(lo)=lo"}, done("response.completed", "Hel|lo")...),
+		},
+		"finish chunk with logprobs and no content": {
+			chunks: []BifrostResponseChoice{role, text("Hello", "Hel"), finishWithScores},
+			want:   append([]string{"delta(Hello)=Hel"}, done("response.completed", "Hel|lo")...),
 		},
 		"incomplete": {
 			chunks: []BifrostResponseChoice{role, text("Hel", "Hel"), finish("length")},

@@ -2350,10 +2350,10 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		state.SequenceNumber++
 	}
 
-	// A token can arrive with empty content (part of a multi-byte character, say), so
-	// its logprob is kept here and sent with the next text delta.
+	// A token logprob can arrive without text. Keep it for the next text delta
+	// or the finished text item.
 	if choice.LogProbs != nil && !state.TextItemClosed &&
-		(hasContent || (delta.Content != nil && !hasReasoning && len(delta.ToolCalls) == 0)) {
+		(hasContent || (!hasReasoning && len(delta.ToolCalls) == 0)) {
 		for _, lp := range choice.LogProbs.Content {
 			state.TextLogProbs = append(state.TextLogProbs, ResponsesOutputMessageContentTextLogProb(lp))
 		}
