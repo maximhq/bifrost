@@ -2537,6 +2537,25 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Roam Virtual Office",
+      "description": "Connect AI tools to your virtual office: chat, meetings, transcripts, recordings, calendar, and people. Hosted remotely by Roam.",
+      "category": "Communication",
+      "connection_type": "http",
+      "connection_url": "https://api.ro.am/mcp",
+      "auth_type": "per_user_oauth",
+      "docs_url": "https://developer.ro.am/docs/integrations/mcp",
+      "publisher": "Roam",
+      "tags": [
+        "roam",
+        "chat",
+        "meetings",
+        "transcripts",
+        "calendar",
+        "virtual-office"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/WonderInventions/roam-plugins/main/assets/logo.svg"
     }
   ]
 }
