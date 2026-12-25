@@ -503,6 +503,8 @@ helm install bifrost bifrost/bifrost -f bedrock-assumerole-values.yaml
 
 **Batch API - S3 configuration**
 
+`batch_s3_config` also decides which S3 locations a request made with a virtual key may name, because Bifrost signs S3 requests with the key's own AWS credentials. A key that lists buckets accepts only those buckets, inside the `prefix` when one is set. A key that lists no buckets refuses every S3 location a virtual-key request names with a `403`, unless it sets `allow_any_bucket: true`. Requests without a virtual key can still name any bucket on a key that lists none. See [Provider Setup for config.json](/deployment-guides/config-json/providers) for the full rules.
+
 ```yaml
 bedrock_key_config:
   region: "us-east-1"
@@ -513,6 +515,17 @@ bedrock_key_config:
       - bucket_name: "my-bedrock-batch-bucket"
         prefix: "batch/"
         is_default: true
+```
+
+To let virtual-key requests name any bucket on a key that lists none:
+
+```yaml
+bedrock_key_config:
+  region: "us-east-1"
+  access_key: "env.AWS_ACCESS_KEY_ID"
+  secret_key: "env.AWS_SECRET_ACCESS_KEY"
+  batch_s3_config:
+    allow_any_bucket: true
 ```
 
 </Tab>
