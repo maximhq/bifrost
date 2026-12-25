@@ -179,6 +179,16 @@ func ofKeyProvider(id uint) func(*tables.TableBudget) {
 	return func(b *tables.TableBudget) { b.ProviderConfigID = &id }
 }
 
+// ofTeam makes a budget a team's.
+func ofTeam(id string) func(*tables.TableBudget) {
+	return func(b *tables.TableBudget) { b.TeamID = &id }
+}
+
+// ofCustomer makes a budget a customer's.
+func ofCustomer(id string) func(*tables.TableBudget) {
+	return func(b *tables.TableBudget) { b.CustomerID = &id }
+}
+
 // withRate gives a model config its rate limit.
 func withRate(id string) func(*tables.TableModelConfig) {
 	return func(mc *tables.TableModelConfig) { mc.RateLimitID = &id }
@@ -276,6 +286,14 @@ func convertBoth(ctx context.Context, db *gorm.DB, log schemas.Logger) error {
 		return err
 	}
 	return ConvertV2Limits(ctx, db, log, "test_convert_keys", tables.ModelConfigScopeVirtualKey, "governance_virtual_keys")
+}
+
+// convertOrganization converts the teams and then the customers.
+func convertOrganization(ctx context.Context, db *gorm.DB, log schemas.Logger) error {
+	if err := ConvertV2Limits(ctx, db, log, "test_convert_teams", tables.LimitScopeTeam, "governance_teams"); err != nil {
+		return err
+	}
+	return ConvertV2Limits(ctx, db, log, "test_convert_customers", tables.LimitScopeCustomer, "governance_customers")
 }
 
 // TestConvertV2Limits converts one place per way v2 can hold the limits of a provider, a model or a virtual key, and
@@ -497,6 +515,154 @@ func TestConvertV2Limits(t *testing.T) {
 	})
 }
 
+// TestConvertV2TeamAndCustomerLimits converts teams and customers with one owner per way v2 can hold their limits, and
+// one per conflict with each other or with an owner converted before them, with pages smaller than the data.
+func TestConvertV2TeamAndCustomerLimits(t *testing.T) {
+	page := v2LimitsPage
+	v2LimitsPage = 2
+	t.Cleanup(func() { v2LimitsPage = page })
+	const hour, day = time.Hour, 24 * time.Hour
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		s := v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		month := tables.GetCalendarPeriodStart("1M", s.now, time.January)
+		team := func(id, rate string, aligned bool) {
+			t.Helper()
+			s.create(&tables.TableTeam{ID: id, Name: id, RateLimitID: notEmpty(rate), CalendarAligned: aligned, CreatedAt: s.now, UpdatedAt: s.now})
+		}
+		customer := func(id, rate string, aligned bool) {
+			t.Helper()
+			s.create(&tables.TableCustomer{ID: id, Name: id, RateLimitID: notEmpty(rate), CalendarAligned: aligned, CreatedAt: s.now, UpdatedAt: s.now})
+		}
+		// The token cap shares the budget's month and the request cap gets a window of its own.
+		s.rate("r-ml", "1M", 300, "1m", 7, 20*time.Second, func(r *tables.TableRateLimit) { r.ConfigHash = "rate-hash" })
+		team("ml", "r-ml", false)
+		s.budget("b-ml", "1M", 100, 80, 9*day, ofTeam("ml"), func(b *tables.TableBudget) {
+			b.ConfigHash = "budget-hash"
+			b.OverrideAmount, b.OverrideMode = 5, tables.BudgetOverrideModeForever
+		})
+		// A customer on the calendar with two budgets, one on quarters that start in February.
+		customer("acme", "", true)
+		s.budget("b-acme", "1M", 50, 20, 40*day, ofCustomer("acme"), func(b *tables.TableBudget) { b.LastReset = month })
+		s.budget("b-acme-quarter", "1Q", 250, 60, 400*day, ofCustomer("acme"), func(b *tables.TableBudget) {
+			b.ResetConfigJSON, b.LastReset = `{"quarter_start_month":2}`, tables.GetCalendarPeriodStart("1Q", s.now, time.February)
+		})
+		// One owner of each kind with a rate limit alone, under one ID, which names two owners.
+		s.rate("r-same-team", "1h", 1, "", 0, 10*time.Minute)
+		s.rate("r-same-customer", "1h", 2, "", 0, 10*time.Minute)
+		team("same", "r-same-team", false)
+		customer("same", "r-same-customer", false)
+		// No cap, so no limit, whatever the calendar says.
+		s.rate("r-empty", "", 0, "", 0, hour)
+		team("empty", "r-empty", true)
+		customer("empty", "", true)
+		// A rate limit a key, a team and a customer name, and one of two teams and two customers.
+		s.rate("r-key", "1h", 11, "", 0, 10*time.Minute)
+		require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": "zz", "name": "zz", "value": "sk", "value_hash": "zz", "rate_limit_id": "r-key", "created_at": s.now, "updated_at": s.now}).Error)
+		team("a-key", "r-key", false)
+		s.budget("b-a-key", "1d", 3, 1, hour, ofTeam("a-key"))
+		customer("a-key", "r-key", false)
+		s.rate("r-shared", "1h", 12, "", 0, 10*time.Minute)
+		customer("a-shared", "r-shared", false)
+		customer("b-shared", "r-shared", false)
+		team("z-shared", "r-shared", false)
+		team("y-shared", "r-shared", false)
+		s.rate("r-customers", "1h", 13, "", 0, 10*time.Minute)
+		customer("d-customer", "r-customers", false)
+		customer("c-customer", "r-customers", false)
+		// Budgets that name two owners.
+		team("two", "", false)
+		customer("two", "", false)
+		s.budget("b-two", "1d", 6, 2, hour, ofTeam("two"), ofCustomer("two"))
+		s.budget("b-key-team", "1w", 6, 2, hour, ofKey("zz"), ofTeam("two"))
+		s.config("mc-gpt", "global", "", "", "gpt")
+		s.budget("b-config-customer", "1w", 6, 2, hour, ofConfig("mc-gpt"), ofCustomer("two"))
+		// Model configs of the two scopes, which limited nobody, one naming the rate limit of a customer.
+		s.rate("r-config", "1h", 14, "", 0, 10*time.Minute)
+		s.config("mc-team", "team", "ml", "", "gpt", withRate("r-config"))
+		s.budget("b-mc-team", "1d", 1, 1, hour, ofConfig("mc-team"))
+		s.config("mc-team-2", "team", "gone", "", "*")
+		s.config("mc-customer", "customer", "acme", "", "*")
+		customer("config", "r-config", false)
+
+		before := contentOf(t, db, v2Tables)
+		log := newFormattingLogger()
+		require.NoError(t, convertBoth(t.Context(), raw, log))
+		require.NoError(t, convertOrganization(t.Context(), raw, log))
+		require.Equal(t, before, contentOf(t, db, v2Tables), "v2's rows are as they were")
+
+		ml := limitAtPlace(t, db, "team", "ml", "", "*")
+		ml.requireWindow(t, "1M", "b-ml", 100.0, 1000, nil, [3]float64{80, 300, 0}, s.ago(9*day), "b-ml", "r-ml")
+		ml.requireWindow(t, "1m", tables.DerivedWindowID(ml.ID, "1m"), nil, nil, 50, [3]float64{0, 0, 7}, s.ago(20*time.Second), "", "r-ml")
+		require.Equal(t, tables.LimitPlace{Scope: "team", ScopeID: "ml", Model: "*"}.DerivedLimitID(), ml.ID)
+		require.False(t, ml.CalendarAligned)
+		require.WithinDuration(t, s.ago(9*day), ml.CreatedAt, 0)
+		require.Equal(t, 5.0, ml.overrides["1M"].Amount)
+
+		acme := limitAtPlace(t, db, "customer", "acme", "", "*")
+		require.True(t, acme.CalendarAligned)
+		require.Len(t, acme.windows, 2)
+		acme.requireWindow(t, "1M", "b-acme", 50.0, nil, nil, [3]float64{20, 0, 0}, month, "b-acme", "")
+		acme.requireWindow(t, "1Q", "b-acme-quarter", 250.0, nil, nil, [3]float64{60, 0, 0}, tables.GetCalendarPeriodStart("1Q", s.now, time.February), "b-acme-quarter", "")
+		require.Equal(t, &tables.BudgetResetConfig{QuarterStartMonth: 2}, acme.windows["1Q"].ResetConfig)
+
+		onlyTokens := func(scope, id, rate string, used float64) {
+			t.Helper()
+			limit := limitAtPlace(t, db, scope, id, "", "*")
+			require.NotNil(t, limit, "%s %s", scope, id)
+			require.Len(t, limit.windows, 1)
+			limit.requireWindow(t, "1h", tables.DerivedWindowID(limit.ID, "1h"), nil, 1000, nil, [3]float64{0, used, 0}, s.ago(10*time.Minute), "", rate)
+		}
+		onlyTokens("team", "same", "r-same-team", 1)
+		onlyTokens("customer", "same", "r-same-customer", 2)
+		onlyTokens("customer", "config", "r-config", 14)
+		onlyTokens("team", "y-shared", "r-shared", 12)
+		onlyTokens("customer", "c-customer", "r-customers", 13)
+		withoutTheKeys := limitAtPlace(t, db, "team", "a-key", "", "*")
+		require.Len(t, withoutTheKeys.windows, 1, "its budget, without the key's rate limit")
+		withoutTheKeys.requireWindow(t, "1d", "b-a-key", 3.0, nil, nil, [3]float64{1, 0, 0}, s.ago(hour), "b-a-key", "")
+		two := limitAtPlace(t, db, "team", "two", "", "*")
+		require.Len(t, two.windows, 1)
+		two.requireWindow(t, "1d", "b-two", 6.0, nil, nil, [3]float64{2, 0, 0}, s.ago(hour), "b-two", "")
+
+		for rate, kept := range map[string]string{
+			"r-key":       "virtual_key zz keeps it; no rate limit from it for team a-key, customer a-key",
+			"r-shared":    "team y-shared keeps it; no rate limit from it for team z-shared, customer a-shared, customer b-shared",
+			"r-customers": "customer c-customer keeps it; no rate limit from it for customer d-customer",
+		} {
+			lines := log.with("rate limit " + rate + " is named by more than one owner")
+			require.Len(t, lines, 1, "one warning names them all")
+			require.True(t, strings.HasSuffix(lines[0], kept), lines[0])
+		}
+		require.Empty(t, log.with("rate limit r-config "), "a model config that is not converted keeps nothing")
+		for budget, loser := range map[string]string{"b-two": "customer two", "b-key-team": "team two", "b-config-customer": "customer two"} {
+			lines := log.with("budget " + budget + " is named by more than one owner")
+			require.Len(t, lines, 1, budget)
+			require.True(t, strings.HasSuffix(lines[0], "no budget from it for "+loser), lines[0])
+		}
+		require.Empty(t, log.with("team ml has a budget or rate limit outside"), "that is where a team's limits are")
+		require.Len(t, log.with("2 model configs of scope team"), 1)
+		require.Len(t, log.with("1 model configs of scope customer"), 1)
+		require.Len(t, log.with("test_convert_teams: 5 limits with 6 windows and 1 raised caps"), 1, "%v", log.with("test_convert_teams:"))
+		require.Len(t, log.with("test_convert_customers: 4 limits with 5 windows and 0 raised caps"), 1, "%v", log.with("test_convert_customers:"))
+		var limits []tables.TableLimit
+		require.NoError(t, db.Where("scope IN ?", []string{"team", "customer"}).Find(&limits).Error)
+		require.Len(t, limits, 9, "no other owner has one")
+
+		rates, budgets := v2RowsOf(t, db, "rate_limit"), v2RowsOf(t, db, "budget")
+		require.Equal(t, []string{ml.ID, "b-ml", ml.windows["1m"].ID, "team", "rate-hash"},
+			[]string{rates["r-ml"].LimitID, *rates["r-ml"].TokenWindowID, *rates["r-ml"].RequestWindowID, rates["r-ml"].Link, *rates["r-ml"].ConfigHash})
+		require.Equal(t, []string{"customer", "team", "customer", "virtual_key"}, []string{rates["r-same-customer"].Link, rates["r-shared"].Link, rates["r-config"].Link, rates["r-key"].Link})
+		require.Equal(t, []string{"team", "budget-hash", "customer", "team"}, []string{budgets["b-ml"].Link, *budgets["b-ml"].ConfigHash, budgets["b-acme-quarter"].Link, budgets["b-two"].Link})
+
+		after := contentOf(t, db, limitTables)
+		require.NoError(t, convertOrganization(t.Context(), raw, log))
+		forgetMigration(t, db, "test_convert_teams")
+		forgetMigration(t, db, "test_convert_customers")
+		require.NoError(t, convertOrganization(t.Context(), raw, log))
+		require.Equal(t, after, contentOf(t, db, limitTables), "a second run changes nothing")
+	})
+}
+
 // TestConvertV2LimitsRefusesProfileScopes checks that the scopes of access profiles, which are converted from other
 // tables, and a scope without its owners' table, are refused before anything is written.
 func TestConvertV2LimitsRefusesProfileScopes(t *testing.T) {
@@ -525,6 +691,20 @@ func TestAFailedConversionLeavesNothing(t *testing.T) {
 		require.NoError(t, ConvertV2Limits(t.Context(), raw, testMigrationLogger, "test_convert_global", "global", ""))
 		require.NotNil(t, limitAtPlace(t, db, "global", "", "", "one"))
 		require.NotNil(t, limitAtPlace(t, db, "global", "", "", "two"))
+
+		for _, id := range []string{"a", "b"} {
+			s.create(&tables.TableTeam{ID: id, Name: id, CreatedAt: s.now, UpdatedAt: s.now})
+			s.budget("b-team-"+id, "1d", 1, 1, time.Hour, ofTeam(id))
+		}
+		taken := tables.LimitPlace{Scope: "team", ScopeID: "b", Model: "*"}.DerivedLimitID()
+		s.create(&tables.TableLimit{ID: taken, Scope: "user", ScopeID: schemas.Ptr("x"), Model: "*"})
+		before = contentOf(t, db, limitTables)
+		require.Error(t, convertOrganization(t.Context(), raw, testMigrationLogger))
+		require.Equal(t, before, contentOf(t, db, limitTables))
+		require.NoError(t, db.Where("id = ?", taken).Delete(&tables.TableLimit{}).Error)
+		require.NoError(t, convertOrganization(t.Context(), raw, testMigrationLogger))
+		require.NotNil(t, limitAtPlace(t, db, "team", "a", "", "*"))
+		require.NotNil(t, limitAtPlace(t, db, "team", "b", "", "*"))
 	})
 }
 
@@ -548,23 +728,32 @@ func TestConvertedLimitsTakeOverProviderJobs(t *testing.T) {
 		require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": "ci", "name": "ci", "value": "sk", "value_hash": "ci", "created_at": s.now, "updated_at": s.now}).Error)
 		s.config("mc-ci", "virtual_key", "ci", "", "*")
 		s.budget("b-ci", "1d", 1, 0, time.Hour, ofConfig("mc-ci"))
+		s.rate("r-team", "1d", 0, "", 0, time.Hour)
+		s.create(&tables.TableTeam{ID: "ml", Name: "ml", RateLimitID: schemas.Ptr("r-team"), CreatedAt: s.now, UpdatedAt: s.now},
+			&tables.TableCustomer{ID: "acme", Name: "acme", CreatedAt: s.now, UpdatedAt: s.now})
+		s.budget("b-team", "1d", 1, 0, time.Hour, ofTeam("ml"))
+		s.budget("b-customer", "1d", 1, 0, time.Hour, ofCustomer("acme"))
 		job := func(id, status, budgets, rates string, refs ...schemas.LimitRef) {
 			s.create(&tables.TableProviderJob{ID: id, JobID: id, Kind: "batch", Provider: "openai", AccountingStatus: status, BudgetIDs: notEmpty(budgets), RateLimitIDs: notEmpty(rates), LimitRefs: refs, CreatedAt: s.now, UpdatedAt: s.now})
 		}
 		kept := schemas.LimitRef{ID: "profile", ConsumerType: "assignment", ConsumerID: "7"}
-		job("all", "pending", `["b-1","b-2","b-provider","b-ci","b-team"]`, `["r-1","r-team"]`, kept)
+		job("all", "pending", `["b-1","b-2","b-provider","b-ci","b-team","b-unit"]`, `["r-1","r-team","r-unit"]`, kept)
 		job("global-only", "pending", `["b-1"]`, `["r-1"]`)
-		job("none", "pending", `["b-team"]`, "")
+		job("none", "pending", `["b-unit"]`, "")
+		job("customer", "pending", `["b-customer"]`, "")
 		job("odd", "pending", "b-1", "")
 		job("settled", tables.ProviderJobAccountingStatusAccounted, `["b-1"]`, `["r-1"]`)
 		require.NoError(t, convertBoth(t.Context(), raw, testMigrationLogger))
+		require.NoError(t, convertOrganization(t.Context(), raw, testMigrationLogger))
+		ofTeam, ofCustomer := tables.LimitPlace{Scope: "team", ScopeID: "ml", Model: "*"}.DerivedLimitID(), tables.LimitPlace{Scope: "customer", ScopeID: "acme", Model: "*"}.DerivedLimitID()
 		for _, want := range []struct {
 			id, budgets, rates string
 			refs               schemas.LimitRefs
 		}{
-			{"all", `["b-team"]`, `["r-team"]`, schemas.LimitRefs{kept, {ID: "mc-1"}, {ID: "mc-openai"}, {ID: "mc-ci"}}},
+			{"all", `["b-unit"]`, `["r-unit"]`, schemas.LimitRefs{kept, {ID: "mc-1"}, {ID: "mc-openai"}, {ID: "mc-ci"}, {ID: ofTeam}}},
 			{"global-only", "", "", schemas.LimitRefs{{ID: "mc-1"}}},
-			{"none", `["b-team"]`, "", nil},
+			{"none", `["b-unit"]`, "", nil},
+			{"customer", "", "", schemas.LimitRefs{{ID: ofCustomer}}},
 			{"odd", "b-1", "", nil},
 			{"settled", `["b-1"]`, `["r-1"]`, nil},
 		} {
@@ -577,7 +766,7 @@ func TestConvertedLimitsTakeOverProviderJobs(t *testing.T) {
 }
 
 // TestKeptV2LimitsRefuseNoDelete drops the foreign keys of converted limits and checks that no row, column or index
-// went with them, that a key and a provider can be deleted beside their kept rows, and that a project's model config
+// went with them, that a key, a provider, a team and a customer can be deleted beside their kept rows, and that a project's model config
 // still takes its budgets and rate limit along.
 func TestKeptV2LimitsRefuseNoDelete(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
@@ -593,6 +782,12 @@ func TestKeptV2LimitsRefuseNoDelete(t *testing.T) {
 		s.budget("b-key-openai", "1d", 1, 0, time.Hour, ofKeyProvider(1))
 		s.config("mc-project", "project", "bot", "", "*", withRate("r-project"))
 		s.budget("b-project", "1d", 1, 0, time.Hour, ofConfig("mc-project"))
+		s.rate("r-team", "1d", 0, "", 0, time.Hour)
+		s.rate("r-customer", "1d", 0, "", 0, time.Hour)
+		s.create(&tables.TableTeam{ID: "ml", Name: "ml", RateLimitID: schemas.Ptr("r-team"), CreatedAt: s.now, UpdatedAt: s.now},
+			&tables.TableCustomer{ID: "acme", Name: "acme", RateLimitID: schemas.Ptr("r-customer"), CreatedAt: s.now, UpdatedAt: s.now})
+		s.budget("b-team", "1d", 1, 0, time.Hour, ofTeam("ml"))
+		s.budget("b-customer", "1d", 1, 0, time.Hour, ofCustomer("acme"))
 		indexes := func() []string {
 			var out []string
 			q := db.Table("pg_indexes").Where("schemaname = ?", limitConversionPGSchema).Order("indexname")
@@ -605,12 +800,14 @@ func TestKeptV2LimitsRefuseNoDelete(t *testing.T) {
 		}
 		before, indexed := contentOf(t, db, v2Tables), indexes()
 		for range 2 {
-			require.NoError(t, dropV2LimitKeys(t.Context(), raw, testMigrationLogger, "test_keys_global", "global"))
-			require.NoError(t, dropV2LimitKeys(t.Context(), raw, testMigrationLogger, "test_keys_keys", "virtual_key"))
+			for _, scope := range []string{"global", "virtual_key", "team", "customer"} {
+				require.NoError(t, dropV2LimitKeys(t.Context(), raw, testMigrationLogger, "test_keys_"+scope, scope))
+			}
 			require.Equal(t, before, contentOf(t, db, v2Tables))
 			require.Equal(t, indexed, indexes())
-			forgetMigration(t, db, "test_keys_global")
-			forgetMigration(t, db, "test_keys_keys")
+			for _, scope := range []string{"global", "virtual_key", "team", "customer"} {
+				forgetMigration(t, db, "test_keys_"+scope)
+			}
 		}
 		if db.Dialector.Name() == "sqlite" {
 			var enforced bool
@@ -622,12 +819,15 @@ func TestKeptV2LimitsRefuseNoDelete(t *testing.T) {
 		}
 		// Neither the rows an owner names nor the ones naming it are in the way of a delete, and none goes with it.
 		require.NoError(t, db.Table("governance_rate_limits").Where("id = ?", "r-openai").Delete(map[string]any{}).Error)
+		require.NoError(t, db.Table("governance_rate_limits").Where("id IN ?", []string{"r-team", "r-customer"}).Delete(map[string]any{}).Error)
+		require.NoError(t, db.Table("governance_teams").Where("id = ?", "ml").Delete(map[string]any{}).Error)
+		require.NoError(t, db.Table("governance_customers").Where("id = ?", "acme").Delete(map[string]any{}).Error)
 		require.NoError(t, db.Table("governance_virtual_key_provider_configs").Where("id = ?", 1).Delete(map[string]any{}).Error)
 		require.NoError(t, db.Table("governance_virtual_keys").Where("id = ?", "ci").Delete(map[string]any{}).Error)
 		require.NoError(t, db.Table("config_providers").Where("name = ?", "openai").Delete(map[string]any{}).Error)
 		var kept int64
 		require.NoError(t, db.Model(&tables.TableBudget{}).Count(&kept).Error)
-		require.EqualValues(t, 4, kept)
+		require.EqualValues(t, 6, kept)
 
 		store := &RDBConfigStore{logger: testMigrationLogger}
 		store.db.Store(raw)
