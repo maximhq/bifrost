@@ -3314,3 +3314,336 @@ func TestChatStreamWaitForUsageWaitsForEveryChoiceBeforeTrailingUsage(t *testing
 		t.Errorf("total_tokens = %d, want the trailing 1100 (usage after only one choice finished ended the wait)", got)
 	}
 }
+
+// A prompt_progress frame carries NO choices by design — the llama.cpp/vLLM
+// convention is an empty choices array beside the top-level prompt_progress
+// object. The chat-stream rebuild skips choiceless frames before the delta
+// machinery, so without an explicit pass-through the frames die here and a
+// client rendering a prefill bar (pi-prefill) never sees them through the
+// gateway. Usage-only tails stay skipped: only PromptProgress-bearing frames
+// are forwarded.
+func TestChatStreamForwardsPromptProgressFrames(t *testing.T) {
+	const frame = `{"id":"chatcmpl-repro","object":"chat.completion.chunk","created":1,"model":"repro-model",`
+	body :=
+		`data: ` + frame + `"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}` + "\n\n" +
+			`data: ` + frame + `"choices":[],"prompt_progress":{"total":100,"cache":20,"processed":60,"time_ms":300}}` + "\n\n" +
+			`data: ` + frame + `"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}` + "\n\n" +
+			`data: ` + frame + `"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+			`data: ` + frame + `"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}` + "\n\n" +
+			`data: [DONE]` + "\n\n"
+
+	server := completeSSEServer(t, body)
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+
+	var roleIdx, progressIdx, contentIdx = -1, -1, -1
+	progressCount := 0
+	for i, chunk := range chunks {
+		if chunk.BifrostError != nil {
+			t.Fatalf("unexpected stream error at chunk %d: %+v", i, chunk.BifrostError)
+		}
+		resp := chunk.BifrostChatResponse
+		if resp == nil {
+			continue
+		}
+		if resp.PromptProgress != nil {
+			progressCount++
+			progressIdx = i
+			pp := resp.PromptProgress
+			if pp.Total == nil || *pp.Total != 100 ||
+				pp.Cache == nil || *pp.Cache != 20 ||
+				pp.Processed == nil || *pp.Processed != 60 ||
+				pp.TimeMs == nil || *pp.TimeMs != 300 {
+				t.Errorf("prompt_progress values not preserved verbatim: total=%v cache=%v processed=%v time_ms=%v",
+					pp.Total, pp.Cache, pp.Processed, pp.TimeMs)
+			}
+			if len(resp.Choices) != 0 {
+				t.Errorf("progress frame grew choices: %d", len(resp.Choices))
+			}
+			continue
+		}
+		// Only progress frames may travel choiceless; a usage-only tail must
+		// stay skipped exactly as before.
+		if len(resp.Choices) == 0 {
+			t.Errorf("chunk %d: choiceless frame leaked through (only prompt_progress frames may)", i)
+			continue
+		}
+		delta := resp.Choices[0].ChatStreamResponseChoice
+		if delta != nil && delta.Delta != nil {
+			if delta.Delta.Role != nil && roleIdx < 0 {
+				roleIdx = i
+			}
+			if delta.Delta.Content != nil && *delta.Delta.Content == "hi" && contentIdx < 0 {
+				contentIdx = i
+			}
+		}
+	}
+
+	if progressCount != 1 {
+		t.Fatalf("expected exactly 1 prompt_progress frame through the stream, got %d (chunks: %d)", progressCount, len(chunks))
+	}
+	if !(roleIdx >= 0 && roleIdx < progressIdx && progressIdx < contentIdx) {
+		t.Errorf("progress frame out of order: role=%d progress=%d content=%d", roleIdx, progressIdx, contentIdx)
+	}
+	if contentIdx < 0 {
+		t.Errorf("the content frame after the progress frame never arrived")
+	}
+}
+
+// A progress-first stream used to lose its first content delta from the
+// accumulated and logged answer: the forwarding bypass skipped the emission
+// bookkeeping, so the progress frame went out with no ChunkIndex assigned and
+// the next content frame then reused index 0. Regular bookkeeping applies -
+// progress frames consume an index like any other emitted frame, keeping
+// indexes unique and increasing across the stream.
+func TestChatStreamProgressFramesConsumeUniqueChunkIndexes(t *testing.T) {
+	const frame = `{"id":"chatcmpl-idx","object":"chat.completion.chunk","created":1,"model":"repro-model",`
+	body :=
+		`data: ` + frame + `"choices":[],"prompt_progress":{"total":50,"cache":0,"processed":10,"time_ms":100}}` + "\n\n" +
+			`data: ` + frame + `"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}` + "\n\n" +
+			`data: ` + frame + `"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+			`data: [DONE]` + "\n\n"
+
+	server := completeSSEServer(t, body)
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectChunks(t, stream)
+
+	progressIdxSeen, contentIdxSeen := -1, -1
+	for _, chunk := range chunks {
+		resp := chunk.BifrostChatResponse
+		if resp == nil {
+			continue
+		}
+		if resp.PromptProgress != nil && progressIdxSeen < 0 {
+			progressIdxSeen = resp.ExtraFields.ChunkIndex
+		}
+		if len(resp.Choices) > 0 {
+			delta := resp.Choices[0].ChatStreamResponseChoice
+			if delta != nil && delta.Delta != nil && delta.Delta.Content != nil &&
+				*delta.Delta.Content == "hello" && contentIdxSeen < 0 {
+				contentIdxSeen = resp.ExtraFields.ChunkIndex
+			}
+		}
+	}
+	if progressIdxSeen < 0 || contentIdxSeen < 0 {
+		t.Fatalf("expected a progress frame and the content delta, got progress=%d content=%d", progressIdxSeen, contentIdxSeen)
+	}
+	if contentIdxSeen <= progressIdxSeen {
+		t.Errorf("chunk indexes not unique/increasing: progress=%d content=%d (a progress-first stream must not reuse index 0 for the first content delta)", progressIdxSeen, contentIdxSeen)
+	}
+}
+
+// Review findings on this check: (1) the original fix recorded Latency but the
+// first cut of this test left timing bookkeeping unverified below the retry
+// loop; (2) a sleep-only fixture is scheduler-dependent - the provider's
+// 256-slot channel lets it enqueue progress and content back to back, and a
+// descheduled receiver then timestamps both within the asserted gap and fails
+// spuriously. The fixture therefore HANDSHAKES with the consumer, the same
+// determinism scheme as the core-pipeline hold test: content is written only
+// after the consumer has observed the progress frame, so the incremental
+// delivery assertion is structural - those bytes cannot exist on the wire
+// earlier. The role-first row acknowledges the role frame before the
+// producer-side delay starts: without it a late-starting provider could
+// batch-read role and progress from the socket buffer and process them back
+// to back, resetting lastChunkTime for the role just before measuring the
+// progress latency and collapsing the floor. Every latency lower bound rests on a producer-side sleep between
+// controlled points (which only ever ADDS time, never subtracts), waits are
+// bounded, and cleanup order (defers run LIFO) unblocks the gated handler
+// before the server closes.
+func TestChatStreamProgressFramesRecordTiming(t *testing.T) {
+	const frame = `{"id":"chatcmpl-timing","object":"chat.completion.chunk","created":1,"model":"repro-model",`
+	roleFrame := `"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`
+	progressFrame := `"choices":[],"prompt_progress":{"total":100,"cache":0,"processed":50,"time_ms":500}}`
+	contentFrame := `"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`
+	finishFrame := `"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+	usageFrame := `"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`
+
+	run := func(t *testing.T, withRole bool) {
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		roleSeen := make(chan struct{})
+		var roleOnce sync.Once
+		closeRoleSeen := func() { roleOnce.Do(func() { close(roleSeen) }) }
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("test server ResponseWriter must support Flush")
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			write := func(payload string) bool {
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+					return false
+				}
+				flusher.Flush()
+				return true
+			}
+			if withRole {
+				if !write(frame + roleFrame) {
+					return
+				}
+				// The delay starts only once the consumer has observed the role:
+				// batched reading must not be able to reset lastChunkTime for the
+				// role after the progress bytes already exist.
+				select {
+				case <-roleSeen:
+				case <-r.Context().Done():
+					return
+				case <-time.After(15 * time.Second): // bounded wait; the test fails far sooner
+					return
+				}
+			}
+			time.Sleep(40 * time.Millisecond) // pins the progress frame's Latency floor
+			if !write(frame + progressFrame) {
+				return
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			case <-time.After(15 * time.Second): // bounded wait; the test fails far sooner
+				return
+			}
+			time.Sleep(40 * time.Millisecond) // pins the content frame's Latency floor
+			if !write(frame+contentFrame) || !write(frame+finishFrame) || !write(frame+usageFrame) {
+				return
+			}
+			write("[DONE]")
+		}))
+		defer server.Close()
+		defer closeRelease()  // unblock a still-gated handler before Close waits
+		defer closeRoleSeen() // likewise for the role handshake
+
+		provider := newStreamTestProvider(server.URL)
+		stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+
+		// Receive-time stamping: the assertions measure what the consumer saw,
+		// not what the provider enqueued.
+		var progressWall, contentWall time.Time
+		progressLatency, contentLatency := int64(-1), int64(-1)
+		released := false
+		deadline := time.After(15 * time.Second)
+	collect:
+		for {
+			select {
+			case chunk, ok := <-stream:
+				if !ok {
+					break collect
+				}
+				if chunk == nil {
+					continue
+				}
+				if chunk.BifrostError != nil {
+					t.Fatalf("unexpected stream error: %+v", chunk.BifrostError)
+				}
+				if chunk.BifrostChatResponse == nil {
+					continue
+				}
+				resp := chunk.BifrostChatResponse
+				now := time.Now()
+				if resp.PromptProgress != nil && progressLatency < 0 {
+					progressLatency = resp.ExtraFields.Latency
+					progressWall = now
+					if !released {
+						released = true
+						closeRelease() // content is released ONLY after progress was observed
+					}
+				}
+				if len(resp.Choices) > 0 {
+					delta := resp.Choices[0].ChatStreamResponseChoice
+					if delta != nil && delta.Delta != nil {
+						if delta.Delta.Role != nil {
+							closeRoleSeen() // release the producer-side delay
+						}
+						if delta.Delta.Content != nil &&
+							*delta.Delta.Content == "hello" && contentLatency < 0 {
+							contentLatency = resp.ExtraFields.Latency
+							contentWall = now
+						}
+					}
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for the progress/content chunks through the provider loop")
+			}
+		}
+		if progressLatency < 0 || contentLatency < 0 {
+			t.Fatalf("expected a progress frame and the content delta (progress=%d content=%d)", progressLatency, contentLatency)
+		}
+		if progressLatency < 25 || contentLatency < 25 {
+			t.Errorf("timing bookkeeping missing on progress frames: progress.Latency=%dms content.Latency=%dms (want >= 25 behind the fixture's producer-side gaps)", progressLatency, contentLatency)
+		}
+		if gap := contentWall.Sub(progressWall); gap < 25*time.Millisecond {
+			t.Errorf("progress and content surfaced %v apart - the provider loop batched them instead of delivering incrementally", gap)
+		}
+	}
+	t.Run("progress first", func(t *testing.T) { run(t, false) })
+	t.Run("role first", func(t *testing.T) { run(t, true) })
+}
+
+// With raw capture on, every frame is queued before it is dispatched. The progress branch
+// must drain that queue before it sends: otherwise the next content chunk attaches the
+// queued progress frame to its own raw bundle and the integration emits the progress frame
+// twice - once as the normalized progress response and again inside the content raw bundle.
+func TestChatStreamProgressRawResponseIsDrainedByTheProgressChunk(t *testing.T) {
+	frame := func(payload string) string {
+		return `data: {"id":"chatcmpl-raw","object":"chat.completion.chunk","created":1,"model":"repro-model",` + payload + `}` + "\n\n"
+	}
+	server := completeSSEServer(t, frame(`"choices":[],"prompt_progress":{"total":100,"cache":0,"processed":50,"time_ms":500}`)+
+		frame(`"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]`)+
+		frame(`"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]`)+
+		"data: [DONE]\n\n")
+	defer server.Close()
+
+	provider := rawCaptureStreamProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	var progressRaw string
+	var allRaw []string
+	for _, chunk := range collectChunks(t, stream) {
+		if chunk.BifrostChatResponse == nil || chunk.BifrostChatResponse.ExtraFields.RawResponse == nil {
+			continue
+		}
+		raw := fmt.Sprintf("%v", chunk.BifrostChatResponse.ExtraFields.RawResponse)
+		allRaw = append(allRaw, raw)
+		if chunk.BifrostChatResponse.PromptProgress != nil {
+			progressRaw = raw
+		}
+	}
+
+	if progressRaw == "" {
+		t.Fatal("the progress chunk carried no raw response: the progress branch did not drain the queued frame")
+	}
+	if !strings.Contains(progressRaw, "prompt_progress") {
+		t.Errorf("the progress chunk's raw response does not carry the progress frame: %s", progressRaw)
+	}
+	// Each upstream frame must appear exactly once across all raw responses: a progress
+	// frame left queued would ride on the next content chunk and be emitted twice.
+	joined := strings.Join(allRaw, "\n\n")
+	if n := strings.Count(joined, "prompt_progress"); n != 1 {
+		t.Errorf("the progress frame should appear exactly once across all raw responses, got %d: %s", n, joined)
+	}
+	if n := strings.Count(joined, `"content":"hello"`); n != 1 {
+		t.Errorf("the content frame should appear exactly once across all raw responses, got %d: %s", n, joined)
+	}
+}

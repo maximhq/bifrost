@@ -353,6 +353,28 @@ const server = http.createServer((req, res) => {
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 			return res.end(payload);
 		}
+		if (model === "upstream-progress-stream") {
+			// llama.cpp/vLLM prefill progress convention: while a long prompt forwards,
+			// the stream interleaves prompt_progress frames - an EMPTY choices array beside
+			// the top-level object - and reports none unless return_progress opts in.
+			const base = { id: "chatcmpl-progress", object: "chat.completion.chunk", created: 1, model };
+			const frames = [
+				{ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
+			];
+			if (parsed.return_progress === true) {
+				for (const processed of [25, 60]) {
+					frames.push({ ...base, choices: [], prompt_progress: { total: 100, cache: 0, processed, time_ms: processed * 10 } });
+				}
+			}
+			frames.push(
+				{ ...base, choices: [{ index: 0, delta: { content: "hello" }, finish_reason: null }] },
+				{ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+				{ ...base, choices: [], usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 } },
+			);
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			return res.end(frames.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n");
+		}
+
 		// The model's behaviour picks the response, so only an own entry may be looked up: "constructor" or
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
