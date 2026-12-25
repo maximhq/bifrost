@@ -170,6 +170,8 @@ tags:
     description: Configuration for Warp, the dashboard agent that answers questions about the deployment's own telemetry
   - name: Relays
     description: Relays to non-LLM HTTP APIs - endpoint management, usage preview, Relay Logs and the /relay data plane
+  - name: User Provisioning
+    description: SSO / SCIM identity provider configuration, mapping rules and identity reconcile (Enterprise)
 
 paths:
   # ==================== Unified Inference API ====================
@@ -1079,6 +1081,20 @@ paths:
     $ref: "./paths/management/projects.yaml#/users-projects"
   /api/scim/providers/{name}/attribute-mappings/project:
     $ref: "./paths/management/projects.yaml#/scim-provider-project-rules"
+
+  # User Provisioning - SCIM identity providers and reconcile (Enterprise)
+  /api/scim/providers:
+    $ref: "./paths/management/scimproviders.yaml#/scim-providers"
+  /api/scim/providers/{name}:
+    $ref: "./paths/management/scimproviders.yaml#/scim-provider-by-name"
+  /api/scim/provision/reconcile/preview:
+    $ref: "./paths/management/scimproviders.yaml#/scim-reconcile-preview"
+  /api/scim/provision/reconcile/preview/user:
+    $ref: "./paths/management/scimproviders.yaml#/scim-reconcile-preview-user"
+  /api/scim/provision/reconcile:
+    $ref: "./paths/management/scimproviders.yaml#/scim-reconcile"
+  /api/scim/provision/jobs/{operation_id}:
+    $ref: "./paths/management/scimproviders.yaml#/scim-provision-job"
 
   # Deprecated Governance aliases (Enterprise compatibility; remove in the following major release)
   /api/virtual-keys/{vk_id}/users:
