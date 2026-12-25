@@ -12,7 +12,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import i18n from "@/lib/i18n";
-import { getErrorMessage, usePreviewOpenAPISpecMutation } from "@/lib/store";
+import { getErrorMessage, useGetCoreConfigQuery, usePreviewOpenAPISpecMutation } from "@/lib/store";
 import {
 	CreateMCPClientRequest,
 	MCPAuthType,
@@ -36,7 +36,7 @@ import {
 	secretRequiredForMethodMessage,
 } from "@/lib/types/schemas";
 import { parseArrayFromText } from "@/lib/utils/array";
-import { supportsPerUserDiscovery } from "@/lib/utils/mcpPerUserDiscovery";
+import { supportsLastUserCredential, supportsPerUserDiscovery } from "@/lib/utils/mcpPerUserDiscovery";
 import { buildOAuthConfigPayload } from "./mcpClientOAuthPayload";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
@@ -64,6 +64,7 @@ import { CodeModeServerLabel, ServerTypeOnSlugLabel } from "./codeModeFields";
 import { authScopeOf, type MCPAuthScope } from "./mcpClientsTable.utils";
 import { SectionHeader } from "./sectionHeader";
 import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
+import { LastUserCredentialSelect } from "./lastUserCredentialSelect";
 import { TLSConfigFields } from "./tlsConfigFields";
 import { AWSSigV4Fields, awsSigV4Payload } from "./awsSigV4Fields";
 import { ClientCredentialsFields, clientCredentialsPayload } from "./clientCredentialsFields";
@@ -575,6 +576,11 @@ export function buildMCPClientPayload(data: CreateMCPClientRequest, satellites: 
 		// The switch only renders where the flag applies; a value chosen before
 		// switching to an auth type it does not apply to is dropped here.
 		per_user_discovery: supportsPerUserDiscovery(authType, connectionType) ? data.per_user_discovery : undefined,
+		// Dropped with per-caller discovery on, which keeps no admin credential.
+		last_user_credential:
+			supportsLastUserCredential(authType) && !(supportsPerUserDiscovery(authType, connectionType) && data.per_user_discovery === true)
+				? data.last_user_credential
+				: undefined,
 		token_exchange:
 			authType === "token_exchange"
 				? {
@@ -650,6 +656,11 @@ export function MCPClientFormFields({ form, satellites, headersValidationError, 
 	const authType = watch("auth_type");
 	const endpointSlug = watch("endpoint_slug");
 	const codeModeServer = watch("is_code_mode_client");
+	// No effect with per-caller discovery on, which keeps no admin credential.
+	const showLastUserCredential =
+		supportsLastUserCredential(authType) && !(supportsPerUserDiscovery(authType, connectionType) && watch("per_user_discovery") === true);
+	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true });
+	const globalLastUserCredential = bifrostConfig?.client_config?.mcp_last_user_credential === true;
 
 	// Token exchange is backed by the deployment's identity-provider
 	// integration, so the option only renders when one is enabled. The exact
@@ -1528,6 +1539,37 @@ export function MCPClientFormFields({ form, satellites, headersValidationError, 
 											data-testid="mcp-per-user-discovery"
 											checked={field.value === true}
 											onCheckedChange={field.onChange}
+										/>
+									</FormControl>
+								</FormItem>
+							)}
+						/>
+					)}
+					{showLastUserCredential && (
+						<FormField
+							control={control}
+							name="last_user_credential"
+							render={({ field }) => (
+								<FormItem className="flex flex-row items-center justify-between gap-4 px-4 py-3">
+									<div className="flex items-center gap-2">
+										<FormLabel>{t("registry.form.lastUserCredential")}</FormLabel>
+										<TooltipProvider>
+											<Tooltip>
+												<TooltipTrigger asChild>
+													<Info className="text-muted-foreground h-4 w-4 cursor-help" />
+												</TooltipTrigger>
+												<TooltipContent className="max-w-xs">
+													<p>{t("registry.form.lastUserCredentialHelp")}</p>
+												</TooltipContent>
+											</Tooltip>
+										</TooltipProvider>
+									</div>
+									<FormControl>
+										<LastUserCredentialSelect
+											value={field.value}
+											onChange={field.onChange}
+											globalOn={globalLastUserCredential}
+											data-testid="mcp-last-user-credential-select"
 										/>
 									</FormControl>
 								</FormItem>

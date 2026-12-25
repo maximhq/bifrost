@@ -24,7 +24,7 @@ func NormalizeAnthropicToolInputSchema(input *schemas.ToolFunctionParameters) (*
 // every custom tool and accepts only "object", so a typeless root — a bare
 // `properties`, `description` or `$ref` object, or a raw `{}` — is sent as an
 // object schema with every other key kept. A root composition never reaches
-// here typeless: normalizeAnthropicToolInputSchema already rewrote it into an
+// here typeless: NormalizeAnthropicToolInputSchema already rewrote it into an
 // object schema. A root with any other `type` is returned unchanged, since
 // rewriting it would change what the client asked for. When it injects the
 // type it writes a shallow copy, so the caller-owned schema is not mutated.

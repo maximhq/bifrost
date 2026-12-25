@@ -124,6 +124,7 @@ const VertexKeyConfigSchema = z.object({
 		}),
 	force_single_region: z.boolean().optional(),
 	use_session_routing: z.boolean().optional(),
+	use_native_structured_output: z.boolean().optional(),
 	aws_workload_identity: VertexAWSWorkloadIdentitySchema.optional(),
 	batch_gcs_config: BatchGCSConfigSchema.optional(),
 });
