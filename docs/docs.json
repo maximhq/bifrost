@@ -1950,6 +1950,22 @@
                   "DELETE /api/circuit-breaker/policies/{name}",
                   "GET /api/circuit-breaker/state"
                 ]
+              },
+              {
+                "group": "Cluster",
+                "expanded": false,
+                "pages": [
+                  "GET /api/cluster/governance-usage-sync",
+                  "POST /api/cluster/governance-usage-sync/start",
+                  "POST /api/cluster/governance-usage-sync/abort",
+                  "POST /api/cluster/governance-usage-sync/acknowledge",
+                  "GET /api/cluster/governance-diagnostics",
+                  "GET /api/cluster/governance-diagnostics/preflight",
+                  "POST /api/cluster/governance-diagnostics/start",
+                  "GET /api/cluster/governance-diagnostics/{id}/download",
+                  "POST /api/cluster/governance-diagnostics/{id}/acknowledge",
+                  "POST /api/cluster/governance-diagnostics/{id}/cancel"
+                ]
               }
             ]
           },

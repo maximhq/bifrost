@@ -186,6 +186,10 @@
       "description": "Log search and management endpoints"
     },
     {
+      "name": "Cluster",
+      "description": "Usage sync and governance diagnostics across the gateway cluster"
+    },
+    {
       "name": "Cache",
       "description": "Cache management endpoints"
     },
@@ -94722,6 +94726,1831 @@
         }
       }
     },
+    "/api/cluster/governance-usage-sync": {
+      "get": {
+        "operationId": "getGovernanceUsageSync",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Cluster:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get usage sync status",
+        "description": "**Enterprise only.**\n\nReturns the latest usage sync, with its progress while it runs and its result once it ends. The result stays until\nsomeone acknowledges it or a new sync starts. Any gateway instance can answer.\n\nPoll this every few seconds to follow a sync.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "available",
+                    "locked",
+                    "status",
+                    "open"
+                  ],
+                  "properties": {
+                    "available": {
+                      "type": "boolean",
+                      "description": "False when a sync cannot start because request logging is off."
+                    },
+                    "locked": {
+                      "type": "boolean",
+                      "description": "True while a sync holds the gateway instance that answered. Edits to budgets, limits, virtual keys and\nother governance settings wait until it ends. Requests to models do not.\n"
+                    },
+                    "status": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "operation_id": {
+                              "type": "string",
+                              "description": "ID of the sync. Abort and acknowledge take it."
+                            },
+                            "number": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Sequence number of the sync. A higher number started later."
+                            },
+                            "phase": {
+                              "type": "string",
+                              "enum": [
+                                "reading",
+                                "settling",
+                                "committing",
+                                "completed"
+                              ],
+                              "description": "What the sync is doing. `reading` adds up the logs, `settling` waits for requests that were already in\nflight, `committing` writes the counters in batches. A sync that stopped early keeps the phase it stopped in.\n"
+                            },
+                            "coordinator_node_id": {
+                              "type": "string",
+                              "description": "Gateway instance running the sync."
+                            },
+                            "started_at": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Unix time in milliseconds."
+                            },
+                            "updated_at": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Unix time in milliseconds."
+                            },
+                            "finished_at": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Unix time in milliseconds. 0 while the sync runs."
+                            },
+                            "counters_total": {
+                              "type": "integer",
+                              "description": "Budget and rate limit counters the sync recalculates."
+                            },
+                            "counters_committed": {
+                              "type": "integer",
+                              "description": "Counters already saved and live on every gateway instance."
+                            },
+                            "counters_skipped": {
+                              "type": "integer",
+                              "description": "Counters left as they were. `summary.skipped_by_reason` says why."
+                            },
+                            "batches": {
+                              "type": "integer"
+                            },
+                            "batches_committed": {
+                              "type": "integer"
+                            },
+                            "batch": {
+                              "type": "integer",
+                              "description": "Batch in progress, counting from 1. 0 outside the `committing` phase."
+                            },
+                            "batches_busy": {
+                              "type": "integer",
+                              "description": "Batches put aside because their requests did not finish in time. The sync tries them again at the end."
+                            },
+                            "drain_timeout_ms": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "How long an instance may take to finish a batch's running requests, in milliseconds."
+                            },
+                            "rows_read": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Log rows read so far."
+                            },
+                            "rows_total": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Log rows expected when the read started. 0 when unknown. `rows_read` can pass it, since new rows arrive during the sync."
+                            },
+                            "rows_per_second": {
+                              "type": "number"
+                            },
+                            "eta_ms": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ],
+                              "format": "int64",
+                              "description": "Estimated time left in the current phase, in milliseconds. Null when it cannot be estimated."
+                            },
+                            "nodes": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "node_id": {
+                                    "type": "string"
+                                  },
+                                  "is_leader": {
+                                    "type": "boolean"
+                                  },
+                                  "state": {
+                                    "type": "string",
+                                    "enum": [
+                                      "pending",
+                                      "frozen",
+                                      "applied",
+                                      "thawed",
+                                      "ended",
+                                      "failed"
+                                    ],
+                                    "description": "Where the instance is in the current batch. `frozen` means it is holding the batch's requests, `applied`\nthat it has the new values, and `thawed` that it let the requests go on.\n"
+                                  },
+                                  "detail": {
+                                    "type": "string",
+                                    "description": "What went wrong, when `state` is `failed`."
+                                  }
+                                }
+                              }
+                            },
+                            "summary": {
+                              "type": "object",
+                              "description": "What the sync changed. Present once the sync finished, or stopped after it committed something.",
+                              "properties": {
+                                "budgets": {
+                                  "type": "object",
+                                  "properties": {
+                                    "counters": {
+                                      "type": "integer",
+                                      "description": "Counters recalculated."
+                                    },
+                                    "changed": {
+                                      "type": "integer",
+                                      "description": "Counters whose value changed."
+                                    },
+                                    "before_total": {
+                                      "type": "number"
+                                    },
+                                    "after_total": {
+                                      "type": "number"
+                                    },
+                                    "delta": {
+                                      "type": "number"
+                                    }
+                                  }
+                                },
+                                "rate_limit_tokens": {
+                                  "type": "object",
+                                  "properties": {
+                                    "counters": {
+                                      "type": "integer",
+                                      "description": "Counters recalculated."
+                                    },
+                                    "changed": {
+                                      "type": "integer",
+                                      "description": "Counters whose value changed."
+                                    },
+                                    "before_total": {
+                                      "type": "number"
+                                    },
+                                    "after_total": {
+                                      "type": "number"
+                                    },
+                                    "delta": {
+                                      "type": "number"
+                                    }
+                                  }
+                                },
+                                "rate_limit_requests": {
+                                  "type": "object",
+                                  "properties": {
+                                    "counters": {
+                                      "type": "integer",
+                                      "description": "Counters recalculated."
+                                    },
+                                    "changed": {
+                                      "type": "integer",
+                                      "description": "Counters whose value changed."
+                                    },
+                                    "before_total": {
+                                      "type": "number"
+                                    },
+                                    "after_total": {
+                                      "type": "number"
+                                    },
+                                    "delta": {
+                                      "type": "number"
+                                    }
+                                  }
+                                },
+                                "skipped": {
+                                  "type": "integer",
+                                  "description": "Counters left as they were."
+                                },
+                                "skipped_by_reason": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "integer"
+                                  },
+                                  "description": "Skipped counters by reason:\n\n- `short_window`: the limit resets more often than once a day.\n- `no_window`: the limit has no reset period or start time on record.\n- `retention`: the current period started before the oldest log that is kept.\n- `rolled`: the limit reset during the sync.\n- `busy`: the requests using the limit did not finish in time.\n"
+                                },
+                                "top_changes": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "type": "string",
+                                        "description": "ID of the budget or rate limit."
+                                      },
+                                      "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "budget",
+                                          "rate_limit_tokens",
+                                          "rate_limit_requests"
+                                        ]
+                                      },
+                                      "before": {
+                                        "type": "number"
+                                      },
+                                      "after": {
+                                        "type": "number"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "short_window",
+                                          "no_window",
+                                          "retention",
+                                          "rolled",
+                                          "busy"
+                                        ],
+                                        "description": "Why a skipped counter was left as it was."
+                                      },
+                                      "owner_kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "virtual_key",
+                                          "team",
+                                          "customer",
+                                          "business_unit",
+                                          "project",
+                                          "user",
+                                          "provider",
+                                          "model"
+                                        ],
+                                        "description": "What the limit belongs to. The owner fields are absent when the owner no longer exists."
+                                      },
+                                      "owner_id": {
+                                        "type": "string"
+                                      },
+                                      "owner_name": {
+                                        "type": "string"
+                                      },
+                                      "access_profile_id": {
+                                        "type": "string"
+                                      },
+                                      "access_profile": {
+                                        "type": "string"
+                                      },
+                                      "provider": {
+                                        "type": "string"
+                                      },
+                                      "model": {
+                                        "type": "string"
+                                      },
+                                      "window": {
+                                        "type": "string",
+                                        "description": "Reset period of the limit.",
+                                        "example": "1M"
+                                      },
+                                      "calendar_aligned": {
+                                        "type": "boolean"
+                                      }
+                                    }
+                                  },
+                                  "description": "Counters that changed the most."
+                                },
+                                "skipped_counters": {
+                                  "type": "array",
+                                  "maxItems": 50,
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": {
+                                        "type": "string",
+                                        "description": "ID of the budget or rate limit."
+                                      },
+                                      "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "budget",
+                                          "rate_limit_tokens",
+                                          "rate_limit_requests"
+                                        ]
+                                      },
+                                      "before": {
+                                        "type": "number"
+                                      },
+                                      "after": {
+                                        "type": "number"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "short_window",
+                                          "no_window",
+                                          "retention",
+                                          "rolled",
+                                          "busy"
+                                        ],
+                                        "description": "Why a skipped counter was left as it was."
+                                      },
+                                      "owner_kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "virtual_key",
+                                          "team",
+                                          "customer",
+                                          "business_unit",
+                                          "project",
+                                          "user",
+                                          "provider",
+                                          "model"
+                                        ],
+                                        "description": "What the limit belongs to. The owner fields are absent when the owner no longer exists."
+                                      },
+                                      "owner_id": {
+                                        "type": "string"
+                                      },
+                                      "owner_name": {
+                                        "type": "string"
+                                      },
+                                      "access_profile_id": {
+                                        "type": "string"
+                                      },
+                                      "access_profile": {
+                                        "type": "string"
+                                      },
+                                      "provider": {
+                                        "type": "string"
+                                      },
+                                      "model": {
+                                        "type": "string"
+                                      },
+                                      "window": {
+                                        "type": "string",
+                                        "description": "Reset period of the limit.",
+                                        "example": "1M"
+                                      },
+                                      "calendar_aligned": {
+                                        "type": "boolean"
+                                      }
+                                    }
+                                  },
+                                  "description": "Skipped counters with the highest usage."
+                                },
+                                "slowest_freeze_ms": {
+                                  "type": "integer",
+                                  "format": "int64",
+                                  "description": "Longest time a batch held its requests, in milliseconds."
+                                },
+                                "late_charges": {
+                                  "type": "integer",
+                                  "description": "Charges added after a batch was committed, for log rows that arrived late."
+                                },
+                                "late_charge_error": {
+                                  "type": "string",
+                                  "description": "Why late log rows may be missing from the counters. Another sync picks them up."
+                                },
+                                "end_unconfirmed": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "description": "Instances that did not confirm the end of the sync."
+                                }
+                              }
+                            },
+                            "error": {
+                              "type": "string",
+                              "description": "Why the sync stopped early. Batches committed before that stay committed."
+                            },
+                            "report_lost": {
+                              "type": "boolean",
+                              "description": "True when the coordinating instance went away before it saved its report. Only the number of committed\nbatches is known then.\n"
+                            },
+                            "stopped_by_operator": {
+                              "type": "boolean",
+                              "description": "True when someone aborted the sync."
+                            },
+                            "nodes_outside": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "Instances that left the cluster during the sync. One that is still running may not have the recalculated counters.\n"
+                            },
+                            "commit_unconfirmed": {
+                              "type": "boolean",
+                              "description": "True when the last batch may or may not have been saved, so `batches_committed` can be one short."
+                            },
+                            "recorded": {
+                              "type": "boolean",
+                              "description": "True when the status was read from the database record of the sync."
+                            },
+                            "settle_deadline": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "When the `settling` wait ends, as Unix time in milliseconds. 0 once it has passed."
+                            },
+                            "settle_ms": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "Full length of the `settling` wait, in milliseconds."
+                            },
+                            "late_check_ms": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "How long the sync waits after its last batch before it checks the logs for rows that arrived late, in\nmilliseconds. 0 unless logs are stored in ClickHouse.\n"
+                            },
+                            "late_check_deadline": {
+                              "type": "integer",
+                              "format": "int64",
+                              "description": "When that wait ends, as Unix time in milliseconds. 0 before it begins."
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The latest sync, running or finished. Null when there is none, or when its result was acknowledged."
+                    },
+                    "open": {
+                      "type": "boolean",
+                      "description": "True when the database says the latest sync is still running and this instance has no recent update from it.\n`status` can be null in that case.\n"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The status could not be read right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-usage-sync/start": {
+      "post": {
+        "operationId": "startGovernanceUsageSync",
+        "x-bifrost-destructive": true,
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Start usage sync",
+        "description": "**Enterprise only.**\n\nRecalculates the current usage of budgets and rate limits from the request logs, and corrects them on every gateway\ninstance. Requests keep being served. A request waits only while its own limits are being updated, and governance edits\nwait until the sync ends.\n\nThe sync leaves these as they are:\n\n- Limits with no reset period. Logs are kept only for the retention period, so they cannot say what was used since\n  the limit was created. To start such a budget from zero, update it with\n  `reset_budget_usage` set to true.\n- Budgets and rate limits that were deleted.\n- Limits that reset more often than once a day.\n- Limits whose current period started before the oldest log that is kept.\n\nUsage that was cleared by hand in the current period comes back, because the logs still have it.\n\nThe call returns at once. Follow the sync with `GET /api/cluster/governance-usage-sync`.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "drain_timeout_ms": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 5000,
+                    "maximum": 600000,
+                    "default": 30000,
+                    "description": "How long a gateway instance may take to finish the requests of one batch before the sync puts that batch\naside, in milliseconds.\n"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Sync started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "operation_id",
+                    "number"
+                  ],
+                  "properties": {
+                    "operation_id": {
+                      "type": "string"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "format": "int64"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The sync cannot start now. For example another sync or a diagnostics job is running, a gateway instance is starting up or shutting down, or logging is off. The message says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Governance is not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-usage-sync/abort": {
+      "post": {
+        "operationId": "abortGovernanceUsageSync",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Abort usage sync",
+        "description": "**Enterprise only.**\n\nStops a running sync. Counters it already updated keep their new values, and the rest stay as they were. Start another\nsync to finish the job.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation_id"
+                ],
+                "properties": {
+                  "operation_id": {
+                    "type": "string",
+                    "description": "ID of the sync, from the start response or the status."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Abort accepted. `confirmed` says whether the sync is known to have stopped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "operation_id",
+                    "confirmed"
+                  ],
+                  "properties": {
+                    "operation_id": {
+                      "type": "string"
+                    },
+                    "confirmed": {
+                      "type": "boolean",
+                      "description": "True when the sync stopped. False when the coordinating instance did not answer, so the sync may still be\nrunning. Read the status to find out.\n"
+                    },
+                    "message": {
+                      "type": "string",
+                      "description": "What to do next, when `confirmed` is false."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "That sync is not running, or it is already finishing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Governance is not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-usage-sync/acknowledge": {
+      "post": {
+        "operationId": "acknowledgeGovernanceUsageSync",
+        "x-bifrost-destructive": true,
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Acknowledge usage sync result",
+        "description": "**Enterprise only.**\n\nClears the result of the latest finished sync for everyone. After this the status is null until a new sync starts.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation_id"
+                ],
+                "properties": {
+                  "operation_id": {
+                    "type": "string",
+                    "description": "ID of the sync, from the start response or the status."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Result cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "acknowledged"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A sync is running, or `operation_id` is not the latest result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Governance is not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-diagnostics": {
+      "get": {
+        "operationId": "getGovernanceDiagnostics",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Cluster:View` | RBAC role or API key scope |\n\nThe caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get diagnostics job",
+        "description": "**Enterprise only.**\n\nReturns the latest diagnostics job, with its progress while it runs and its report once it ends. Any gateway instance\ncan answer.\n\nPoll this every few seconds to follow a job.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "job"
+                  ],
+                  "properties": {
+                    "job": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "number",
+                            "status",
+                            "root",
+                            "coordinator_node_id",
+                            "started_at",
+                            "updated_at",
+                            "step",
+                            "steps",
+                            "nodes",
+                            "download_available"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "number": {
+                              "type": "integer",
+                              "format": "int64"
+                            },
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "running",
+                                "finished",
+                                "stopped"
+                              ],
+                              "description": "`stopped` means the job ended without a file. `stop_reason` and `error` say why.\n"
+                            },
+                            "root": {
+                              "type": "object",
+                              "required": [
+                                "kind"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "user",
+                                    "vk",
+                                    "provider",
+                                    "model"
+                                  ]
+                                },
+                                "id": {
+                                  "type": "string",
+                                  "description": "User or virtual key ID."
+                                },
+                                "provider": {
+                                  "type": "string"
+                                },
+                                "model": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "requested_by_user_id": {
+                              "type": "string",
+                              "description": "User who started the job. Absent when a local admin or an API key did."
+                            },
+                            "coordinator_node_id": {
+                              "type": "string",
+                              "description": "Gateway instance building the file."
+                            },
+                            "started_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updated_at": {
+                              "type": "string",
+                              "format": "date-time",
+                              "description": "Moves about once a second while the job runs."
+                            },
+                            "finished_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "step": {
+                              "type": "string",
+                              "description": "Key of the step that is running, or of the last one reached."
+                            },
+                            "steps": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "key": {
+                                    "type": "string",
+                                    "enum": [
+                                      "probe",
+                                      "walk",
+                                      "logs_root",
+                                      "nodes",
+                                      "db",
+                                      "logs_counters",
+                                      "logs_rows",
+                                      "cluster_db",
+                                      "package"
+                                    ]
+                                  },
+                                  "state": {
+                                    "type": "string",
+                                    "enum": [
+                                      "pending",
+                                      "running",
+                                      "done",
+                                      "failed"
+                                    ]
+                                  },
+                                  "started_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "finished_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "counts": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "integer"
+                                    },
+                                    "description": "What the step has counted so far, such as `rows` or `counters`."
+                                  }
+                                }
+                              },
+                              "description": "Every step of the job, in order."
+                            },
+                            "nodes": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "node_id": {
+                                    "type": "string"
+                                  },
+                                  "hostname": {
+                                    "type": "string",
+                                    "description": "Name the instance reported. Not included in the file."
+                                  },
+                                  "local": {
+                                    "type": "boolean",
+                                    "description": "True for the instance building the file."
+                                  },
+                                  "state": {
+                                    "type": "string",
+                                    "enum": [
+                                      "waiting",
+                                      "reading",
+                                      "sending",
+                                      "done",
+                                      "failed",
+                                      "not_asked"
+                                    ]
+                                  },
+                                  "bytes": {
+                                    "type": "integer"
+                                  },
+                                  "chunks": {
+                                    "type": "integer"
+                                  },
+                                  "elapsed_ms": {
+                                    "type": "integer",
+                                    "format": "int64"
+                                  },
+                                  "error": {
+                                    "type": "string"
+                                  },
+                                  "error_reason": {
+                                    "type": "string",
+                                    "enum": [
+                                      "older_build",
+                                      "unreachable",
+                                      "no_reply",
+                                      "partial",
+                                      "busy",
+                                      "not_waited",
+                                      "collect_failed",
+                                      "failed"
+                                    ]
+                                  }
+                                }
+                              },
+                              "description": "Each gateway instance's part of the file."
+                            },
+                            "error": {
+                              "type": "string",
+                              "description": "Why the job stopped."
+                            },
+                            "error_detail": {
+                              "type": "string",
+                              "description": "The underlying error text."
+                            },
+                            "stop_reason": {
+                              "type": "string",
+                              "enum": [
+                                "lapsed",
+                                "database",
+                                "shutdown",
+                                "timeout",
+                                "save",
+                                "failed",
+                                "busy"
+                              ],
+                              "description": "Why the job stopped:\n\n- `lapsed`: the instance building the file stopped responding.\n- `database`: that instance could not reach the database.\n- `shutdown`: that instance shut down.\n- `timeout`: the build took longer than 5 minutes.\n- `save`: the file was built but could not be saved.\n- `busy`: another instance was working on a different diagnostics file.\n- `failed`: any other failure.\n"
+                            },
+                            "report": {
+                              "type": "object",
+                              "description": "What the job collected. Absent while the job runs.",
+                              "properties": {
+                                "zip_bytes": {
+                                  "type": "integer"
+                                },
+                                "file_name": {
+                                  "type": "string"
+                                },
+                                "counters": {
+                                  "type": "integer",
+                                  "description": "Budget and rate limit counters in the file."
+                                },
+                                "counter_windows": {
+                                  "type": "integer"
+                                },
+                                "log_rows": {
+                                  "type": "integer"
+                                },
+                                "nodes_asked": {
+                                  "type": "integer"
+                                },
+                                "nodes_answered": {
+                                  "type": "integer"
+                                },
+                                "nodes_outdated": {
+                                  "type": "integer",
+                                  "description": "Instances left out because they run an older Bifrost version."
+                                },
+                                "notes": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "errors": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "step": {
+                                        "type": "string"
+                                      },
+                                      "error": {
+                                        "type": "string"
+                                      },
+                                      "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "skipped",
+                                          "capped",
+                                          "failed"
+                                        ],
+                                        "description": "`skipped` was too large to add up, `capped` holds only the newest rows, and `failed` could not be read.\n"
+                                      },
+                                      "deadline_exceeded": {
+                                        "type": "boolean"
+                                      }
+                                    }
+                                  },
+                                  "description": "Parts of the file that are missing or incomplete. The file is still usable without them."
+                                },
+                                "timings_ms": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "integer",
+                                    "format": "int64"
+                                  }
+                                },
+                                "files": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "name": {
+                                        "type": "string"
+                                      },
+                                      "bytes": {
+                                        "type": "integer"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "download_available": {
+                              "type": "boolean",
+                              "description": "True when the file is ready to download."
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The latest job. Null when there is none, or when it was acknowledged or cancelled."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The job could not be read right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-diagnostics/preflight": {
+      "get": {
+        "operationId": "getGovernanceDiagnosticsPreflight",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Cluster:View` | RBAC role or API key scope |\n\nThe caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Check readiness for diagnostics",
+        "description": "**Enterprise only.**\n\nAsks every gateway instance how it is doing, so you can see what could slow a diagnostics job down or stop it from\nstarting. It starts nothing.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "nodes"
+                  ],
+                  "properties": {
+                    "nodes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "node_id": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "local": {
+                            "type": "boolean"
+                          },
+                          "answered": {
+                            "type": "boolean",
+                            "description": "False when the instance did not answer in time or runs an older version."
+                          },
+                          "older_build": {
+                            "type": "boolean",
+                            "description": "True when the instance runs a version that cannot build diagnostics files. A job cannot start until it is upgraded."
+                          },
+                          "busy": {
+                            "type": "boolean",
+                            "description": "True when the instance is working on another diagnostics file. A job cannot start until it is done."
+                          },
+                          "health": {
+                            "type": "object",
+                            "properties": {
+                              "is_leader": {
+                                "type": "boolean"
+                              },
+                              "leader_state_applied": {
+                                "type": "boolean",
+                                "description": "True once the instance has loaded the leader's governance state."
+                              },
+                              "leader_state_sync_pending_ms": {
+                                "type": "integer",
+                                "format": "int64",
+                                "description": "How long the instance has been waiting for the leader's state. Absent when it is not waiting."
+                              },
+                              "leader_changed_ms_ago": {
+                                "type": "integer",
+                                "format": "int64",
+                                "description": "How long ago the instance last saw the leader change. Absent when it never has."
+                              },
+                              "go_memory_bytes": {
+                                "type": "integer",
+                                "format": "int64"
+                              },
+                              "go_live_heap_bytes": {
+                                "type": "integer",
+                                "format": "int64"
+                              },
+                              "memory_limit_bytes": {
+                                "type": "integer",
+                                "format": "int64",
+                                "description": "Memory limit set with `GOMEMLIMIT`. Absent when none is set."
+                              },
+                              "reset_scan_running_ms": {
+                                "type": "integer",
+                                "format": "int64",
+                                "description": "How long the current check for limits due a reset has run. Absent when none is running."
+                              },
+                              "recent_counter_resets": {
+                                "type": "integer",
+                                "description": "Budget and rate limit counters reset within `recent_counter_resets_window_ms`."
+                              },
+                              "recent_counter_resets_window_ms": {
+                                "type": "integer",
+                                "format": "int64"
+                              },
+                              "recent_counter_resets_per_second": {
+                                "type": "array",
+                                "items": {
+                                  "type": "integer"
+                                },
+                                "description": "The same count for each second, oldest first."
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "description": "The instance that answered first, then the others by ID."
+                    },
+                    "peers_unreachable": {
+                      "type": "boolean",
+                      "description": "True when no other instance could be asked."
+                    },
+                    "log_views_refreshing": {
+                      "type": "boolean",
+                      "description": "True while the log database is refreshing its summary tables, which slows a build down. Absent when unknown.\n"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-diagnostics/start": {
+      "post": {
+        "operationId": "startGovernanceDiagnostics",
+        "x-bifrost-destructive": true,
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\nThe caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Start diagnostics job",
+        "description": "**Enterprise only.**\n\nBuilds a ZIP file about one user, virtual key, provider or model. It records what the gateway instances, the database\nand the request logs hold for the budgets and rate limits that apply to it, so a wrong usage number can be traced.\nIt holds no prompts or responses.\n\nBuild the file before you run a usage sync, because the sync corrects the numbers the file is meant to show. A sync\ncannot start while a job runs.\n\nOne job runs at a time, and only the latest file is kept. Starting a job deletes the previous file.\n\nThe call returns at once. Follow the job with `GET /api/cluster/governance-diagnostics`, then download the file.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "root_kind"
+                ],
+                "oneOf": [
+                  {
+                    "title": "User or virtual key",
+                    "required": [
+                      "root_id"
+                    ],
+                    "properties": {
+                      "root_kind": {
+                        "type": "string",
+                        "enum": [
+                          "user",
+                          "vk"
+                        ]
+                      },
+                      "root_id": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "title": "Provider",
+                    "required": [
+                      "provider"
+                    ],
+                    "properties": {
+                      "root_kind": {
+                        "type": "string",
+                        "enum": [
+                          "provider"
+                        ]
+                      },
+                      "provider": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "title": "Model",
+                    "required": [
+                      "provider",
+                      "model"
+                    ],
+                    "properties": {
+                      "root_kind": {
+                        "type": "string",
+                        "enum": [
+                          "model"
+                        ]
+                      },
+                      "provider": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ],
+                "properties": {
+                  "root_kind": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "vk",
+                      "provider",
+                      "model"
+                    ],
+                    "description": "What the file is about. `vk` is a virtual key."
+                  },
+                  "root_id": {
+                    "type": "string",
+                    "description": "User ID or virtual key ID. Required when `root_kind` is `user` or `vk`."
+                  },
+                  "provider": {
+                    "type": "string",
+                    "description": "Provider name. Required when `root_kind` is `provider` or `model`.",
+                    "example": "openai"
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "Model name. Required when `root_kind` is `model`.",
+                    "example": "gpt-4o"
+                  },
+                  "raw_row_cap": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000,
+                    "default": 0,
+                    "description": "Most request log rows to include, newest first. 0 means 10000. The rows hold no prompts or responses."
+                  }
+                }
+              },
+              "example": {
+                "root_kind": "vk",
+                "root_id": "virtual-key-id"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "number"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "ID of the job."
+                    },
+                    "number": {
+                      "type": "integer",
+                      "format": "int64",
+                      "description": "Sequence number of the job."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another job is running, or a gateway instance is busy or runs an older version. The message says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-diagnostics/{id}/download": {
+      "get": {
+        "operationId": "downloadGovernanceDiagnostics",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Cluster:View` | RBAC role or API key scope |\n\nThe caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Download diagnostics file",
+        "description": "**Enterprise only.**\n\nDownloads the ZIP file of a finished job. It stays available after the job is acknowledged, until the next job starts.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "ID of the diagnostics job.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ZIP archive",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The job has no file, or a newer job replaced it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The file could not be read right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-diagnostics/{id}/acknowledge": {
+      "post": {
+        "operationId": "acknowledgeGovernanceDiagnostics",
+        "x-bifrost-destructive": true,
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\nThe caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Acknowledge diagnostics job",
+        "description": "**Enterprise only.**\n\nClears a finished or stopped job for everyone. The file can still be downloaded by its job ID until the next job starts.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "ID of the diagnostics job.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "acknowledged"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job is still running, was already cleared, or does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The job could not be cleared right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/governance-diagnostics/{id}/cancel": {
+      "post": {
+        "operationId": "cancelGovernanceDiagnostics",
+        "x-bifrost-destructive": true,
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Update` | RBAC role or API key scope |\n\nThe caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Cancel diagnostics job",
+        "description": "**Enterprise only.**\n\nStops a running job and clears it for everyone. No file is kept.\n",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "ID of the diagnostics job.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "cancelled"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The job is no longer running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The job could not be cancelled right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/adaptive-routing/config": {
       "get": {
         "operationId": "getAdaptiveRoutingConfig",
@@ -138630,7 +140459,7 @@
               },
               "supported": {
                 "type": "boolean",
-                "description": "Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it. Not returned on /openai/v1/models."
+                "description": "Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it."
               }
             }
           },

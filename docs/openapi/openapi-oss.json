@@ -186,6 +186,10 @@
       "description": "Log search and management endpoints"
     },
     {
+      "name": "Cluster",
+      "description": "Usage sync and governance diagnostics across the gateway cluster"
+    },
+    {
       "name": "Cache",
       "description": "Cache management endpoints"
     },
@@ -102419,7 +102423,7 @@
               },
               "supported": {
                 "type": "boolean",
-                "description": "Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it. Not returned on /openai/v1/models."
+                "description": "Whether the provider reports the model as reasoning-capable (Gemini's per-model thinking flag). Omitted when the provider does not report it."
               }
             }
           },

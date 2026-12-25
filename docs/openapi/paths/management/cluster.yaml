@@ -1,0 +1,585 @@
+# Paths for the cluster usage sync and governance diagnostics.
+
+governance-usage-sync:
+  get:
+    operationId: getGovernanceUsageSync
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Cluster:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get usage sync status
+    description: |
+      **Enterprise only.**
+
+      Returns the latest usage sync, with its progress while it runs and its result once it ends. The result stays until
+      someone acknowledges it or a new sync starts. Any gateway instance can answer.
+
+      Poll this every few seconds to follow a sync.
+    tags:
+      - Cluster
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/GovernanceUsageSyncResponse'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '503':
+        description: The status could not be read right now
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-usage-sync-start:
+  post:
+    operationId: startGovernanceUsageSync
+    x-bifrost-destructive: true
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Start usage sync
+    description: |
+      **Enterprise only.**
+
+      Recalculates the current usage of budgets and rate limits from the request logs, and corrects them on every gateway
+      instance. Requests keep being served. A request waits only while its own limits are being updated, and governance edits
+      wait until the sync ends.
+
+      The sync leaves these as they are:
+
+      - Limits with no reset period. Logs are kept only for the retention period, so they cannot say what was used since
+        the limit was created. To start such a budget from zero, update it with
+        `reset_budget_usage` set to true.
+      - Budgets and rate limits that were deleted.
+      - Limits that reset more often than once a day.
+      - Limits whose current period started before the oldest log that is kept.
+
+      Usage that was cleared by hand in the current period comes back, because the logs still have it.
+
+      The call returns at once. Follow the sync with `GET /api/cluster/governance-usage-sync`.
+    tags:
+      - Cluster
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/cluster.yaml#/StartGovernanceUsageSyncRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '202':
+        description: Sync started
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/StartGovernanceUsageSyncResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '409':
+        description: The sync cannot start now. For example another sync or a diagnostics job is running, a gateway instance is starting up or shutting down, or logging is off. The message says which.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: Governance is not available
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-usage-sync-abort:
+  post:
+    operationId: abortGovernanceUsageSync
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Abort usage sync
+    description: |
+      **Enterprise only.**
+
+      Stops a running sync. Counters it already updated keep their new values, and the rest stay as they were. Start another
+      sync to finish the job.
+    tags:
+      - Cluster
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/cluster.yaml#/GovernanceUsageSyncOperationRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '202':
+        description: Abort accepted. `confirmed` says whether the sync is known to have stopped.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/AbortGovernanceUsageSyncResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '409':
+        description: That sync is not running, or it is already finishing
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: Governance is not available
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-usage-sync-acknowledge:
+  post:
+    operationId: acknowledgeGovernanceUsageSync
+    x-bifrost-destructive: true
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Acknowledge usage sync result
+    description: |
+      **Enterprise only.**
+
+      Clears the result of the latest finished sync for everyone. After this the status is null until a new sync starts.
+    tags:
+      - Cluster
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/cluster.yaml#/GovernanceUsageSyncOperationRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Result cleared
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/ClusterJobAcknowledgedResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '409':
+        description: A sync is running, or `operation_id` is not the latest result
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: Governance is not available
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-diagnostics:
+  get:
+    operationId: getGovernanceDiagnostics
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Cluster:View` | RBAC role or API key scope |
+
+        The caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get diagnostics job
+    description: |
+      **Enterprise only.**
+
+      Returns the latest diagnostics job, with its progress while it runs and its report once it ends. Any gateway instance
+      can answer.
+
+      Poll this every few seconds to follow a job.
+    tags:
+      - Cluster
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/GovernanceDiagnosticsResponse'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '503':
+        description: The job could not be read right now
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-diagnostics-preflight:
+  get:
+    operationId: getGovernanceDiagnosticsPreflight
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Cluster:View` | RBAC role or API key scope |
+
+        The caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Check readiness for diagnostics
+    description: |
+      **Enterprise only.**
+
+      Asks every gateway instance how it is doing, so you can see what could slow a diagnostics job down or stop it from
+      starting. It starts nothing.
+    tags:
+      - Cluster
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/GovernanceDiagnosticsPreflight'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+
+governance-diagnostics-start:
+  post:
+    operationId: startGovernanceDiagnostics
+    x-bifrost-destructive: true
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Update` | RBAC role or API key scope |
+
+        The caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Start diagnostics job
+    description: |
+      **Enterprise only.**
+
+      Builds a ZIP file about one user, virtual key, provider or model. It records what the gateway instances, the database
+      and the request logs hold for the budgets and rate limits that apply to it, so a wrong usage number can be traced.
+      It holds no prompts or responses.
+
+      Build the file before you run a usage sync, because the sync corrects the numbers the file is meant to show. A sync
+      cannot start while a job runs.
+
+      One job runs at a time, and only the latest file is kept. Starting a job deletes the previous file.
+
+      The call returns at once. Follow the job with `GET /api/cluster/governance-diagnostics`, then download the file.
+    tags:
+      - Cluster
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/cluster.yaml#/StartGovernanceDiagnosticsRequest'
+          example:
+            root_kind: vk
+            root_id: virtual-key-id
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '202':
+        description: Job started
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/StartGovernanceDiagnosticsResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '409':
+        description: Another job is running, or a gateway instance is busy or runs an older version. The message says which.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '413':
+        description: Request body too large
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+governance-diagnostics-download:
+  get:
+    operationId: downloadGovernanceDiagnostics
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Cluster:View` | RBAC role or API key scope |
+
+        The caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Download diagnostics file
+    description: |
+      **Enterprise only.**
+
+      Downloads the ZIP file of a finished job. It stays available after the job is acknowledged, until the next job starts.
+    tags:
+      - Cluster
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID of the diagnostics job.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: ZIP archive
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: The job has no file, or a newer job replaced it
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: The file could not be read right now
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-diagnostics-acknowledge:
+  post:
+    operationId: acknowledgeGovernanceDiagnostics
+    x-bifrost-destructive: true
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Update` | RBAC role or API key scope |
+
+        The caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Acknowledge diagnostics job
+    description: |
+      **Enterprise only.**
+
+      Clears a finished or stopped job for everyone. The file can still be downloaded by its job ID until the next job starts.
+    tags:
+      - Cluster
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID of the diagnostics job.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Job cleared
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/ClusterJobAcknowledgedResponse'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '409':
+        description: The job is still running, was already cleared, or does not exist
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: The job could not be cleared right now
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+governance-diagnostics-cancel:
+  post:
+    operationId: cancelGovernanceDiagnostics
+    x-bifrost-destructive: true
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Update` | RBAC role or API key scope |
+
+        The caller also needs access to all data. A role or key limited to some teams, users or keys gets a `403`.
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Cancel diagnostics job
+    description: |
+      **Enterprise only.**
+
+      Stops a running job and clears it for everyone. No file is kept.
+    tags:
+      - Cluster
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID of the diagnostics job.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Job cancelled
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cluster.yaml#/GovernanceDiagnosticsCancelledResponse'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '409':
+        description: The job is no longer running
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '503':
+        description: The job could not be cancelled right now
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
