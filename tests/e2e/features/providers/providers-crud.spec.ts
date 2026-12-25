@@ -57,6 +57,21 @@ test.describe("Providers", () => {
   });
 
   test.afterEach(async ({ providersPage }) => {
+    // A test that fails with the key sheet open leaves it over the provider list, where it
+    // blocks the cleanup clicks below. Close it first.
+    const logSheetError = (step: string) => (error: unknown) => {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      console.error(`[CLEANUP ERROR] Failed to ${step} the key sheet: ${errorMsg}`);
+    };
+    const sheetOpen = await providersPage.keyForm.isVisible().catch((error: unknown) => {
+      logSheetError("check")(error);
+      return false;
+    });
+    if (sheetOpen) {
+      await providersPage.keyCancelBtn.click().catch(logSheetError("cancel"));
+      await providersPage.keyForm.waitFor({ state: "hidden", timeout: 5000 }).catch(logSheetError("close"));
+    }
+
     // Clean up any keys created during tests
     for (const { provider, keyName } of [...createdKeys]) {
       try {
@@ -758,6 +773,59 @@ test.describe("Providers", () => {
       expect(saved?.cloudflare_key_config?.account_id?.value).toBe(accountId);
     });
 
+    test("should save a CoreWeave Forge key with its project and persist it across reload", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("coreweave_forge"))) {
+        await providersPage.addKnownProviderFromDropdown("coreweave_forge");
+        createdProviders.push("coreweave_forge");
+      }
+      await expect(providersPage.getProviderItem("coreweave_forge")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("coreweave_forge");
+
+      const keyName = `CoreWeave-Forge-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const project = "acme-team/inference-prod";
+      createdKeys.push({ provider: "coreweave_forge", keyName });
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      await page.getByLabel("Name").fill(keyName);
+      await page.getByLabel("API Key").fill("e2e-coreweave-forge-api-key");
+      const projectInput = page.getByTestId("key-input-coreweave-forge-project");
+      await expect(projectInput).toBeVisible();
+      await projectInput.fill(project);
+
+      // Model discovery runs on save and fails against a fake token; the key must still save.
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/coreweave_forge/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; coreweave_forge_key_config?: { project?: string } }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.coreweave_forge_key_config?.project).toBe(project);
+
+      await page.reload();
+      await providersPage.selectProvider("coreweave_forge");
+      await providersPage.dismissToasts();
+      await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+      await page.getByRole("menuitem", { name: /Edit/i }).click();
+      await expect(providersPage.keyForm).toBeVisible();
+      await expect(page.getByTestId("key-input-coreweave-forge-project")).toHaveValue(project);
+      await providersPage.keyCancelBtn.click();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+    });
+
     test("should add MachGen from the provider list and save a key", async ({
       providersPage,
       page,
@@ -790,6 +858,56 @@ test.describe("Providers", () => {
       const saved = provider.keys.find((k) => k.name === keyData.name);
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
+    });
+
+    test("should add Alchemy from the provider list and persist a key across reload", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("alchemy"))) {
+        await providersPage.addKnownProviderFromDropdown("alchemy");
+        createdProviders.push("alchemy");
+      }
+      const providerItem = providersPage.getProviderItem("alchemy");
+      await expect(providerItem).toBeVisible({ timeout: 15000 });
+      await expect(providerItem).toContainText("Alchemy");
+      await providersPage.selectProvider("alchemy");
+
+      const keyName = `Alchemy-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const apiKey = "e2e-alchemy-api-key";
+      createdKeys.push({ provider: "alchemy", keyName });
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      await page.getByLabel("Name").fill(keyName);
+      await page.getByLabel("API Key").fill(apiKey);
+      await expect(page.getByTestId("api-keys-models-multiselect")).toBeVisible();
+
+      // Model discovery runs on save and fails against a fake key; the key must still save.
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/alchemy/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; models?: string[]; value?: { value?: string } }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.models).toEqual(["*"]);
+      // The API masks key values: first four characters, 24 asterisks, last four.
+      expect(saved?.value?.value).toBe(`${apiKey.slice(0, 4)}${"*".repeat(24)}${apiKey.slice(-4)}`);
+
+      await page.reload();
+      await expect(providersPage.getProviderItem("alchemy")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("alchemy");
+      expect(await providersPage.keyExists(keyName)).toBe(true);
     });
   });
 

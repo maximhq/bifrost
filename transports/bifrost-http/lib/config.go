@@ -5,6 +5,8 @@ package lib
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -948,9 +951,10 @@ var DefaultClientConfig = configstore.ClientConfig{
 	WhitelistedRoutes:               []string{},
 	MaxRequestBodySizeMB:            100,
 	MCPAgentDepth:                   10,
-	MCPToolExecutionTimeout:         30,
+	MCPToolExecutionTimeout:         180,
 	MCPCodeModeBindingLevel:         string(schemas.CodeModeBindingLevelServer),
 	MCPEnableTempTokenAuth:          false,
+	MCPLastUserCredential:           false,
 	HideDeletedVirtualKeysInFilters: false,
 	DeleteExpiredVirtualKeys:        false,
 	EnforceVKObjectOwnership:        true,
@@ -1121,6 +1125,53 @@ func ignoreBudgetBusinessUnitIDs(configData *ConfigData, warn func(string, ...an
 		}
 		warn("config.json sets business_unit_id on budget %q in governance.budgets, which is not read: declare a business unit's budgets on the business unit (business_units[].budgets)", budget.ID)
 		budget.BusinessUnitID = nil
+	}
+}
+
+// lockNeverBudgetOverrides makes, with a warning, every cycles override on a config.json budget
+// that never resets last until removed.
+func lockNeverBudgetOverrides(configData *ConfigData, warn func(string, ...any)) {
+	if configData == nil || configData.Governance == nil {
+		return
+	}
+	drop := func(budget *configstoreTables.TableBudget) {
+		if budget.LockNeverOverride() {
+			warn("config.json sets a cycles override on budget %q, which never resets, so the override lasts until removed instead", budget.ID)
+		}
+	}
+	dropAll := func(budgets []configstoreTables.TableBudget) {
+		for i := range budgets {
+			drop(&budgets[i])
+		}
+	}
+	governance := configData.Governance
+	dropAll(governance.Budgets)
+	for i := range governance.VirtualKeys {
+		vk := &governance.VirtualKeys[i]
+		dropAll(vk.Budgets)
+		for j := range vk.ProviderConfigs {
+			dropAll(vk.ProviderConfigs[j].Budgets)
+			for k := range vk.ProviderConfigs[j].ModelBudgets {
+				dropAll(vk.ProviderConfigs[j].ModelBudgets[k].Budgets)
+			}
+		}
+	}
+	for i := range governance.Teams {
+		dropAll(governance.Teams[i].Budgets)
+	}
+	for i := range governance.Customers {
+		dropAll(governance.Customers[i].Budgets)
+	}
+	for i := range governance.ModelConfigs {
+		dropAll(governance.ModelConfigs[i].Budgets)
+		if governance.ModelConfigs[i].Budget != nil {
+			drop(governance.ModelConfigs[i].Budget)
+		}
+	}
+	for i := range governance.Providers {
+		if governance.Providers[i].Budget != nil {
+			drop(governance.Providers[i].Budget)
+		}
 	}
 }
 
@@ -1378,6 +1429,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		// predates the v1/v2 allow-list split.
 		promoteDeprecatedCalendarAligned(&configData)
 		ignoreBudgetBusinessUnitIDs(&configData, logger.Warn)
+		lockNeverBudgetOverrides(&configData, logger.Warn)
 		// If version is 1, apply v1.4.x compatibility: empty allow-list arrays mean "allow all"
 		if configData.Version == 1 {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
@@ -1877,7 +1929,112 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	if _, err := network.ValidatePrivateTargetAllowlist(cc.A2APrivateAllowlist); err != nil {
 		return fmt.Errorf("a2a_private_allowlist: %w", err)
 	}
+	if err := ValidateMCPOAuthReturnURLAllowlist(cc.MCPOAuthReturnURLAllowlist); err != nil {
+		return fmt.Errorf("mcp_oauth_return_url_allowlist: %w", err)
+	}
 	return nil
+}
+
+// maxMCPOAuthReturnURLLength bounds a return_url, which is stored on the flow and sent back in a Location header.
+const maxMCPOAuthReturnURLLength = 2048
+
+// ValidateMCPOAuthReturnURLAllowlist checks the origins an MCP OAuth callback may return the browser
+// to. Each entry is scheme://host[:port] with nothing after it, https unless the host is loopback.
+func ValidateMCPOAuthReturnURLAllowlist(entries []string) error {
+	for _, entry := range entries {
+		if _, err := mcpOAuthReturnOrigin(entry, true); err != nil {
+			return fmt.Errorf("invalid entry %q: %w", entry, err)
+		}
+	}
+	return nil
+}
+
+// mcpOAuthReturnPathPrefix is the dashboard root a root-relative return_url must sit under.
+const mcpOAuthReturnPathPrefix = "/workspace/"
+
+// ResolveMCPOAuthReturnURL checks a caller's return_url and returns the form the callback redirects
+// to, re-serialized from the parsed URL so the browser reads what was checked. An absolute URL must
+// have its origin on allowlist; a root-relative one names a dashboard page and needs no entry.
+// "" stays "": the callback then keeps its Bifrost page.
+func ResolveMCPOAuthReturnURL(returnURL string, allowlist []string) (string, error) {
+	if returnURL == "" {
+		return "", nil
+	}
+	if len(returnURL) > maxMCPOAuthReturnURLLength {
+		return "", fmt.Errorf("return_url must be at most %d characters", maxMCPOAuthReturnURLLength)
+	}
+	if IsMCPOAuthReturnPath(returnURL) {
+		return mcpOAuthReturnPath(returnURL)
+	}
+	origin, err := mcpOAuthReturnOrigin(returnURL, false)
+	if err != nil {
+		return "", fmt.Errorf("return_url %w", err)
+	}
+	for _, entry := range allowlist {
+		if allowed, err := mcpOAuthReturnOrigin(entry, true); err == nil && allowed == origin {
+			parsed, _ := url.Parse(returnURL)
+			return parsed.String(), nil
+		}
+	}
+	return "", fmt.Errorf("return_url origin %s is not in mcp_oauth_return_url_allowlist", origin)
+}
+
+// IsMCPOAuthReturnPath reports whether a return_url is the root-relative form, a page on Bifrost itself.
+func IsMCPOAuthReturnPath(returnURL string) bool {
+	return strings.HasPrefix(returnURL, "/") && !strings.HasPrefix(returnURL, "//") && !strings.HasPrefix(returnURL, "/\\")
+}
+
+// mcpOAuthReturnPath checks a root-relative return_url: a dashboard path, written without
+// server.base_path, that a browser cannot read as another host or walk out of the dashboard with.
+func mcpOAuthReturnPath(value string) (string, error) {
+	refused := fmt.Errorf("return_url must be an absolute http(s) URL or a path under %s", mcpOAuthReturnPathPrefix)
+	if strings.ContainsFunc(value, func(r rune) bool { return r == '\\' || r == '#' || r < 0x20 || r == 0x7f }) {
+		return "", refused
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil || parsed.Opaque != "" {
+		return "", refused
+	}
+	// parsed.Path is decoded, so an encoded dot segment or backslash is caught here too.
+	if !strings.HasPrefix(parsed.Path, mcpOAuthReturnPathPrefix) || strings.Contains(parsed.Path, "\\") || path.Clean(parsed.Path) != strings.TrimSuffix(parsed.Path, "/") {
+		return "", refused
+	}
+	return parsed.String(), nil
+}
+
+// mcpOAuthReturnOrigin parses value as an absolute http(s) URL without userinfo or fragment and
+// returns its origin, lowercased and without a default port. originOnly also refuses a path or query.
+func mcpOAuthReturnOrigin(value string, originOnly bool) (string, error) {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || parsed.Opaque != "" {
+		return "", fmt.Errorf("must be an absolute http(s) URL")
+	}
+	scheme, host := strings.ToLower(parsed.Scheme), strings.ToLower(parsed.Hostname())
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("must be an absolute http(s) URL")
+	}
+	if host == "" || strings.ContainsAny(host, "*\\") {
+		return "", fmt.Errorf("must name one host, without wildcards")
+	}
+	if scheme == "http" && !network.IsLocalhost(host) {
+		return "", fmt.Errorf("must use https unless the host is localhost")
+	}
+	if parsed.User != nil || parsed.Fragment != "" || strings.Contains(value, "#") {
+		return "", fmt.Errorf("must not carry userinfo or a fragment")
+	}
+	if originOnly && ((parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || strings.Contains(value, "?")) {
+		return "", fmt.Errorf("must be an origin (scheme://host[:port]) without a path or query")
+	}
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host, nil
 }
 
 // ApplyMCPOAuthPrivateAllowlist publishes entries as the private-target
@@ -2084,6 +2241,14 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 			logger.Debug("mcp.tool_manager_config unchanged, keeping DB config")
 			return persistNormalizedClientConfig(ctx, config, defaulted)
 		}
+		// A row stored by a release before #10771 carries legacyToolManagerOnlyHash of the
+		// same file. The file did not change, so keep the DB config (and any dashboard
+		// edits) and only move the stored hash forward.
+		if !forceToolManagerSync && legacyToolManagerOnlyHashMatches(clientConfig.ConfigHash, toolManagerFromFile) {
+			logger.Debug("mcp.tool_manager_config unchanged since it was stored under the previous hash, keeping DB config")
+			config.boot.client.ConfigHash = tmHash
+			return persistReconciledClientConfig(ctx, config)
+		}
 		logger.Info("mcp.tool_manager_config was updated in config.json, syncing. Note that: file config takes precedence.")
 		applyToolManagerToClientConfig(config.boot.client, toolManagerFromFile)
 		config.boot.client.ConfigHash = tmHash
@@ -2208,12 +2373,52 @@ func persistReconciledClientConfig(ctx context.Context, config *Config) error {
 }
 
 // toolManagerOnlyHash is the config hash of a file with an mcp.tool_manager_config
-// and no client section: the default client config with tm applied. Case 1 of
-// loadClientConfig stores it and Case 2a compares against it.
+// and no client section. Case 1 of loadClientConfig stores it and Case 2a compares
+// against it. It hashes only what the file sets, so changing a DefaultClientConfig
+// default does not change it and cannot read as a file edit that overwrites
+// dashboard settings: a zero ClientConfig plus tm, which keeps the presence rules
+// GenerateClientConfigHashWithToolManager applies, and tm's own JSON, so every field
+// tm carries (the instruction caps included, and any field added later) is covered.
+// The result is tagged so it never equals the hash of a client section: a section
+// added later whose hashed values are all zero (an invalid negative limit, say) is
+// a file edit Case 2b must apply and validate, not a match that keeps the stored row.
 func toolManagerOnlyHash(tm *schemas.MCPToolManagerConfig) (string, error) {
+	base, err := new(configstore.ClientConfig).GenerateClientConfigHashWithToolManager(tm)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	h.Write([]byte("toolManagerOnly:" + base))
+	if tm != nil {
+		file := *tm
+		// The allowlist's order carries no meaning, as in the base hash.
+		file.OAuthPrivateAllowlist = slices.Clone(tm.OAuthPrivateAllowlist)
+		slices.Sort(file.OAuthPrivateAllowlist)
+		data, err := json.Marshal(file)
+		if err != nil {
+			return "", err
+		}
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// legacyDefaultMCPToolExecutionTimeout is the global MCP tool timeout default (seconds)
+// releases before #10771 used, and so the one legacyToolManagerOnlyHash applies.
+const legacyDefaultMCPToolExecutionTimeout = 30
+
+// legacyToolManagerOnlyHashMatches reports whether stored is toolManagerOnlyHash(tm) as
+// releases before #10771 computed it: the default client config, with the 30s tool
+// timeout default, and tm applied. Rows those releases stored carry it until their first
+// start under the current hash moves it forward.
+func legacyToolManagerOnlyHashMatches(stored string, tm *schemas.MCPToolManagerConfig) bool {
 	cc := new(DefaultClientConfig)
 	applyToolManagerToClientConfig(cc, tm)
-	return cc.GenerateClientConfigHashWithToolManager(tm)
+	if tm.ToolExecutionTimeout.D() <= 0 {
+		cc.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
+	}
+	legacy, err := cc.GenerateClientConfigHashWithToolManager(tm)
+	return err == nil && legacy == stored
 }
 
 // applyToolManagerToClientConfig copies tool manager settings from the file into ClientConfig.
@@ -2405,6 +2610,9 @@ func processProvider(
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		return fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
 	}
+	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
+		return fmt.Errorf("invalid on_client_disconnect for provider %s: %w", provider, err)
+	}
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
 		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
@@ -2456,6 +2664,9 @@ func processAuthoritativeProvider(
 	}
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		logger.Warn("invalid passthrough for provider %s (writing through): %v", provider, err)
+	}
+	if err := providerCfgInFile.OnClientDisconnect.Validate(); err != nil {
+		logger.Warn("invalid on_client_disconnect for provider %s (writing through): %v", provider, err)
 	}
 	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
 		logger.Warn("invalid raw_request_response_mode %q for provider %s (writing through): must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
@@ -2576,30 +2787,31 @@ func mergeProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbKeys 
 			} else {
 				// No stored hash (legacy) - fall back to generating fresh hash
 				dbKeyHash, err := configstore.GenerateKeyHash(schemas.Key{
-					Name:                   dbKey.Name,
-					Value:                  dbKey.Value,
-					Models:                 dbKey.Models,
-					BlacklistedModels:      dbKey.BlacklistedModels,
-					Weight:                 dbKey.Weight,
-					AzureKeyConfig:         dbKey.AzureKeyConfig,
-					VertexKeyConfig:        dbKey.VertexKeyConfig,
-					BedrockKeyConfig:       dbKey.BedrockKeyConfig,
-					BedrockMantleKeyConfig: dbKey.BedrockMantleKeyConfig,
-					SageMakerKeyConfig:     dbKey.SageMakerKeyConfig,
-					ReplicateKeyConfig:     dbKey.ReplicateKeyConfig,
-					Aliases:                dbKey.Aliases,
-					VLLMKeyConfig:          dbKey.VLLMKeyConfig,
-					OllamaKeyConfig:        dbKey.OllamaKeyConfig,
-					SGLKeyConfig:           dbKey.SGLKeyConfig,
-					DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
-					CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
-					AnthropicKeyConfig:     dbKey.AnthropicKeyConfig,
-					OAuthKeyConfig:         dbKey.OAuthKeyConfig,
-					Enabled:                dbKey.Enabled,
-					UseForBatchAPI:         dbKey.UseForBatchAPI,
-					UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
-					DisableContentLogging:  dbKey.DisableContentLogging,
-					ServiceTier:            dbKey.ServiceTier,
+					Name:                    dbKey.Name,
+					Value:                   dbKey.Value,
+					Models:                  dbKey.Models,
+					BlacklistedModels:       dbKey.BlacklistedModels,
+					Weight:                  dbKey.Weight,
+					AzureKeyConfig:          dbKey.AzureKeyConfig,
+					VertexKeyConfig:         dbKey.VertexKeyConfig,
+					BedrockKeyConfig:        dbKey.BedrockKeyConfig,
+					BedrockMantleKeyConfig:  dbKey.BedrockMantleKeyConfig,
+					SageMakerKeyConfig:      dbKey.SageMakerKeyConfig,
+					ReplicateKeyConfig:      dbKey.ReplicateKeyConfig,
+					Aliases:                 dbKey.Aliases,
+					VLLMKeyConfig:           dbKey.VLLMKeyConfig,
+					OllamaKeyConfig:         dbKey.OllamaKeyConfig,
+					SGLKeyConfig:            dbKey.SGLKeyConfig,
+					DatabricksKeyConfig:     dbKey.DatabricksKeyConfig,
+					CloudflareKeyConfig:     dbKey.CloudflareKeyConfig,
+					CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
+					AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
+					OAuthKeyConfig:          dbKey.OAuthKeyConfig,
+					Enabled:                 dbKey.Enabled,
+					UseForBatchAPI:          dbKey.UseForBatchAPI,
+					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					DisableContentLogging:   dbKey.DisableContentLogging,
+					ServiceTier:             dbKey.ServiceTier,
 				})
 				if err != nil {
 					logger.Warn("failed to generate key hash for db key %s (%s): %v, falling back to name comparison", dbKey.Name, provider, err)
@@ -2672,30 +2884,31 @@ func reconcileProviderKeys(provider schemas.ModelProvider, keysInConfigJSON, dbK
 			} else {
 				// No stored hash (legacy) - fall back to generating fresh hash for comparison
 				dbKeyHash, err := configstore.GenerateKeyHash(schemas.Key{
-					Name:                   dbKey.Name,
-					Value:                  dbKey.Value,
-					Models:                 dbKey.Models,
-					BlacklistedModels:      dbKey.BlacklistedModels,
-					Weight:                 dbKey.Weight,
-					AzureKeyConfig:         dbKey.AzureKeyConfig,
-					VertexKeyConfig:        dbKey.VertexKeyConfig,
-					BedrockKeyConfig:       dbKey.BedrockKeyConfig,
-					BedrockMantleKeyConfig: dbKey.BedrockMantleKeyConfig,
-					SageMakerKeyConfig:     dbKey.SageMakerKeyConfig,
-					ReplicateKeyConfig:     dbKey.ReplicateKeyConfig,
-					Aliases:                dbKey.Aliases,
-					VLLMKeyConfig:          dbKey.VLLMKeyConfig,
-					OllamaKeyConfig:        dbKey.OllamaKeyConfig,
-					SGLKeyConfig:           dbKey.SGLKeyConfig,
-					DatabricksKeyConfig:    dbKey.DatabricksKeyConfig,
-					CloudflareKeyConfig:    dbKey.CloudflareKeyConfig,
-					AnthropicKeyConfig:     dbKey.AnthropicKeyConfig,
-					OAuthKeyConfig:         dbKey.OAuthKeyConfig,
-					Enabled:                dbKey.Enabled,
-					UseForBatchAPI:         dbKey.UseForBatchAPI,
-					UseAnthropicEndpoints:  dbKey.UseAnthropicEndpoints,
-					DisableContentLogging:  dbKey.DisableContentLogging,
-					ServiceTier:            dbKey.ServiceTier,
+					Name:                    dbKey.Name,
+					Value:                   dbKey.Value,
+					Models:                  dbKey.Models,
+					BlacklistedModels:       dbKey.BlacklistedModels,
+					Weight:                  dbKey.Weight,
+					AzureKeyConfig:          dbKey.AzureKeyConfig,
+					VertexKeyConfig:         dbKey.VertexKeyConfig,
+					BedrockKeyConfig:        dbKey.BedrockKeyConfig,
+					BedrockMantleKeyConfig:  dbKey.BedrockMantleKeyConfig,
+					SageMakerKeyConfig:      dbKey.SageMakerKeyConfig,
+					ReplicateKeyConfig:      dbKey.ReplicateKeyConfig,
+					Aliases:                 dbKey.Aliases,
+					VLLMKeyConfig:           dbKey.VLLMKeyConfig,
+					OllamaKeyConfig:         dbKey.OllamaKeyConfig,
+					SGLKeyConfig:            dbKey.SGLKeyConfig,
+					DatabricksKeyConfig:     dbKey.DatabricksKeyConfig,
+					CloudflareKeyConfig:     dbKey.CloudflareKeyConfig,
+					CoreWeaveForgeKeyConfig: dbKey.CoreWeaveForgeKeyConfig,
+					AnthropicKeyConfig:      dbKey.AnthropicKeyConfig,
+					OAuthKeyConfig:          dbKey.OAuthKeyConfig,
+					Enabled:                 dbKey.Enabled,
+					UseForBatchAPI:          dbKey.UseForBatchAPI,
+					UseAnthropicEndpoints:   dbKey.UseAnthropicEndpoints,
+					DisableContentLogging:   dbKey.DisableContentLogging,
+					ServiceTier:             dbKey.ServiceTier,
 				})
 				if err != nil {
 					logger.Warn("failed to generate key hash for db key %s (%s): %v", dbKey.Name, provider, err)
@@ -2930,8 +3143,18 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			}
 			// Refused before anything is written: storing the flag on a client it
 			// cannot apply to would also apply what turning it on deletes.
-			if err := mcp.ValidatePerUserDiscovery(c); err != nil {
-				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
+			flagErr := c.ServerTypeOnSlug.Validate()
+			if flagErr == nil {
+				flagErr = c.LastUserCredential.Validate()
+			}
+			if flagErr == nil {
+				flagErr = mcp.ValidatePerUserDiscovery(c)
+			}
+			if flagErr == nil {
+				flagErr = mcp.ValidateLastUserCredential(c)
+			}
+			if flagErr != nil {
+				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, flagErr)
 				configData.rejectMCPClient(c)
 				continue
 			}
@@ -3467,6 +3690,7 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.PromptsToExpose = clientConfig.PromptsToExpose
 	row.ResourcesToExpose = clientConfig.ResourcesToExpose
 	row.PerUserDiscovery = clientConfig.PerUserDiscovery
+	row.LastUserCredential = clientConfig.LastUserCredential
 }
 
 // mcpClientPerUserDiscoveryOn reports whether c has per_user_discovery on.
@@ -3858,6 +4082,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		EndpointSlug:           clientConfig.EndpointSlug,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
+		LastUserCredential:     clientConfig.LastUserCredential,
 		ConnectionType:         string(clientConfig.ConnectionType),
 		ConnectionString:       clientConfig.ConnectionString,
 		StdioConfig:            clientConfig.StdioConfig,
@@ -7360,32 +7585,32 @@ func ResolveFrameworkPricingConfig(
 	}
 
 	return &configstoreTables.TableFrameworkConfig{
-			ID:                     configID,
-			PricingURL:             resolvedPricingURL,
-			PricingSyncInterval:    resolvedSyncSeconds,
-			ModelParametersURL:     resolvedModelParametersURL,
-			MCPLibraryURL:          resolvedMCPLibraryURL,
-			MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
-			LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
-			OpenAPIURL:             resolvedOpenAPIURL,
-			ConfigHash:             persistedHash,
+		ID:                     configID,
+		PricingURL:             resolvedPricingURL,
+		PricingSyncInterval:    resolvedSyncSeconds,
+		ModelParametersURL:     resolvedModelParametersURL,
+		MCPLibraryURL:          resolvedMCPLibraryURL,
+		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
+		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+		OpenAPIURL:             resolvedOpenAPIURL,
+		ConfigHash:             persistedHash,
 
-			PricingURLPublicOnly:         pricingURLPublicOnly,
-			ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
-			MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
-		}, &modelcatalog.Config{
-			PricingURL:             resolvedPricingURL,
-			PricingSyncInterval:    resolvedSyncSeconds,
-			ModelParametersURL:     resolvedModelParametersURL,
-			MCPLibraryURL:          resolvedMCPLibraryURL,
-			MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
-			LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
-			OpenAPIURL:             resolvedOpenAPIURL,
+		PricingURLPublicOnly:         pricingURLPublicOnly,
+		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
+		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
+	}, &modelcatalog.Config{
+		PricingURL:             resolvedPricingURL,
+		PricingSyncInterval:    resolvedSyncSeconds,
+		ModelParametersURL:     resolvedModelParametersURL,
+		MCPLibraryURL:          resolvedMCPLibraryURL,
+		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
+		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+		OpenAPIURL:             resolvedOpenAPIURL,
 
-			PricingURLPublicOnly:         pricingURLPublicOnly,
-			ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
-			MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
-		}, needsDBUpdate
+		PricingURLPublicOnly:         pricingURLPublicOnly,
+		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
+		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
+	}, needsDBUpdate
 }
 
 // nonEmptyOpenAPIURL is the stored form of an openapi_url: nil for the build's
@@ -8475,6 +8700,14 @@ func (c *Config) GetMCPExternalClientURL() string {
 	return value
 }
 
+// GetMCPOAuthReturnURLAllowlist returns the origins an MCP OAuth callback may return the browser to.
+func (c *Config) GetMCPOAuthReturnURLAllowlist() []string {
+	if c == nil {
+		return nil
+	}
+	return slices.Clone(c.ClientSettings().MCPOAuthReturnURLAllowlist)
+}
+
 // GetMCPClientMetadataURL returns where the admin hosts Bifrost's Client ID Metadata Document, or empty
 // string when it is served under the MCP external client URL. Resolves env var references automatically.
 func (c *Config) GetMCPClientMetadataURL() string {
@@ -9398,12 +9631,12 @@ func (c *Config) ReloadMCPClient(ctx context.Context, id string, opts ...livesto
 	return NotApplied(livestore.KindMCPClient, id, retryWhileMCPClientBusy(id, func() error { return c.client.ReloadMCPClient(ctx, id) }))
 }
 
-// UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller has
+// ReloadMCPClientCredentials reconnects an existing MCP client with the credentials the caller has
 // written: the live store re-reads its row, the discovery store takes the discovery the row holds
 // when it has none for the client, then the runtime reconnects from them, keeping the previous
 // connection when the new one fails, and asked again while another operation holds the client. A
 // failed re-read is a *SavedNotAppliedError; a reconnect that fails is a *NotAppliedError.
-func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+func (c *Config) ReloadMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -9417,7 +9650,7 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
-	if err := retryWhileMCPClientBusy(id, func() error { return c.client.UpdateMCPClientCredentials(id) }); err != nil {
+	if err := retryWhileMCPClientBusy(id, func() error { return c.client.ReloadMCPClientCredentials(id) }); err != nil {
 		return NotApplied(livestore.KindMCPClient, id, fmt.Errorf("failed to update MCP client credentials: %w", err))
 	}
 	return nil
@@ -10529,7 +10762,7 @@ func (g *governedConfigEntities) lookup(ctx context.Context, holderKind, holderI
 	if governedBy, asked := g.answers[key]; asked {
 		return governedBy
 	}
-	governedBy, err := governance.LegacyLimitsGovernedBy(ctx, holderKind, holderID)
+	governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, holderKind, holderID)
 	if err != nil {
 		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", holderKind, holderID, err)
 		governedBy = governorUnknown
@@ -10605,7 +10838,7 @@ const governorUnknown = "(unknown: the lookup failed)"
 // rare database error would cost more than one boot without a budget edit, which the next restart
 // applies.
 func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, holderKind, id string, warn bool) (governedBy string, rateLimitID *string, err error) {
-	governedBy, err = governance.LegacyLimitsGovernedBy(ctx, holderKind, id)
+	governedBy, err = governance.LegacyLimitsGovernedBy(ctx, tx, holderKind, id)
 	if err != nil {
 		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", holderKind, id, err)
 		governedBy = governorUnknown
@@ -10823,6 +11056,7 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
 // Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// a datasheet-marked model on Alchemy (decision model IDs are not public, so fallback is false),
 // a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
@@ -10886,6 +11120,9 @@ func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) b
 		fallback = schemas.IsDatabricksDecisionModel(model)
 	case provider == schemas.Baseten:
 		fallback = schemas.IsBasetenDecisionModel(model)
+	case provider == schemas.Alchemy:
+		// Alchemy's decision model IDs are not public, so only supports_decisions rows count.
+		fallback = false
 	case provider == schemas.Gemini:
 		fallback = schemas.IsGeminiDecisionModel(model)
 	case provider == schemas.Fireworks:

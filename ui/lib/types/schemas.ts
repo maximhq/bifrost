@@ -4,6 +4,7 @@ import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constan
 import i18n from "@/lib/i18n";
 import { msg } from "@/lib/i18n/validationMessage";
 import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
+import { exactJSONNumbers, parseJSONExact, roundsWholeNumber } from "@/lib/utils/jsonExact";
 import { isRedacted } from "@/lib/utils/validation";
 import { z } from "zod";
 
@@ -308,6 +309,7 @@ export const vertexKeyConfigSchema = z
 		auth_credentials: secretVarSchema.optional(),
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
+		use_native_structured_output: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
 		batch_gcs_config: batchGCSConfigSchema.optional(),
 	})
@@ -891,6 +893,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1029,6 +1041,7 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
@@ -1821,7 +1834,7 @@ export const coreConfigSchema = z.object({
 	allowed_origins: z.array(z.string()).default(["*"]),
 	max_request_body_size_mb: z.number().min(1).default(100),
 	mcp_agent_depth: z.number().min(1).default(10),
-	mcp_tool_execution_timeout: z.number().min(1).default(30),
+	mcp_tool_execution_timeout: z.number().min(1).default(180),
 	mcp_code_mode_binding_level: z.enum(["server", "tool"]).default("server"),
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
@@ -1845,7 +1858,9 @@ export const coreConfigSchema = z.object({
 		})
 		.optional(),
 	mcp_enable_temp_token_auth: z.boolean().default(false),
+	mcp_last_user_credential: z.boolean().default(false),
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
+	mcp_oauth_return_url_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
 	object_storage_tags: z
@@ -1909,8 +1924,12 @@ export const debuggingFormSchema = z.object({
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
 
 // Pricing tab (provider-reported cost handling)
+export const clientDisconnectModeSchema = z.enum(["cancel", "complete", "complete_if_billed"]);
+
 export const pricingFormSchema = z.object({
 	ignore_provider_cost: z.boolean(),
+	on_client_disconnect_unary: clientDisconnectModeSchema,
+	on_client_disconnect_stream: clientDisconnectModeSchema,
 });
 
 export type PricingFormSchema = z.infer<typeof pricingFormSchema>;
@@ -2252,6 +2271,7 @@ export const mcpClientUpdateSchema = z
 		is_ping_available: z.boolean().optional(),
 		needs_session_stickiness: z.boolean().optional(),
 		per_user_discovery: z.boolean().optional(),
+		last_user_credential: z.enum(["inherit", "enabled", "disabled"]).optional(),
 		allow_by_default: z.boolean().optional(),
 		disabled: z.boolean().optional(),
 		// openapi clients only; undefined = leave the stored document alone.
@@ -2876,54 +2896,7 @@ export function bodyOverrideMergeClash(relayPaths: string[], routePaths: string[
 }
 
 /** Whether JSON text holds a whole number JavaScript cannot keep exactly, which a save would round. */
-type RawJSON = { readonly rawJSON: string };
-const jsonWithRaw = JSON as unknown as { rawJSON?: (text: string) => RawJSON };
-
-/** Whether this browser can send a number's exact digits (JSON.rawJSON and the reviver's source text). */
-export const exactJSONNumbers = typeof jsonWithRaw.rawJSON === "function";
-
-/**
- * JSON.parse that keeps a number JSON would round (past 2^53, or written in more digits than a double
- * holds) as its exact digits; JSON.stringify writes them back unchanged. Without browser support it is
- * plain JSON.parse.
- */
-export function parseJSONExact(text: string): unknown {
-	if (!exactJSONNumbers) return JSON.parse(text);
-	const reviver = (_key: string, value: unknown, context?: { source?: string }) =>
-		typeof value === "number" && context?.source !== undefined && roundsWholeNumber(context.source)
-			? jsonWithRaw.rawJSON!(context.source)
-			: value;
-	return JSON.parse(text, reviver as (key: string, value: unknown) => unknown);
-}
-
-/**
- * Whether a JSON number denotes a whole number that JSON.parse cannot hold exactly, in any spelling
- * (1.0, 1e3). Past 1e21 a number is written as a float anyway (1e300), so it is left alone.
- */
-export function roundsWholeNumber(token: string): boolean {
-	const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
-	if (!m) return false;
-	const [, sign, whole, frac = "", exp = "0"] = m;
-	const digits = whole + frac;
-	const shift = Number(exp) - frac.length;
-	let exact: string;
-	if (shift >= 0) {
-		// A number typed in exponent form past 21 digits (1e300) is a float on purpose; one typed in full is checked.
-		if (m[4] !== undefined && digits.replace(/^0+/, "").length + shift > 21) return false;
-		exact = digits + "0".repeat(shift);
-	} else {
-		if (digits.length + shift <= 0) return false; // the point moves past every digit: below 1 (100e-4)
-		if (!/^0*$/.test(digits.slice(digits.length + shift))) return false; // a fraction, not a whole number
-		exact = digits.slice(0, digits.length + shift) || "0";
-	}
-	// Compared with the digits JSON writes out, not the double: 1000000000000000128 is exact but is sent as ...100.
-	const sent = String(Number(token));
-	// One that overflows to Infinity cannot be sent as typed either (a key written twice still reaches here).
-	if (!Number.isFinite(Number(token))) return true;
-	// A whole number that rounds to 1e21 or more is sent in exponent form (1e+21), so it changes too.
-	if (/e/i.test(sent)) return true;
-	return BigInt(sent) !== BigInt(sign + exact);
-}
+export { exactJSONNumbers, parseJSONExact, roundsWholeNumber };
 
 export function hasUnsafeInteger(text: string): boolean {
 	return someNumberToken(text, roundsWholeNumber);

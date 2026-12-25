@@ -1,6 +1,7 @@
 package routers
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -148,4 +149,48 @@ func TestJSONDocumentAddsAnOmittedPriority(t *testing.T) {
 	assert.Contains(t, string(out), `{"id": "inline", "routing": {"enabled": true, "scope": "global", "priority": 4}},`)
 	assert.Contains(t, string(out), "        \"scope\": \"global\",\n        \"priority\": 5\n      }")
 	assert.Contains(t, string(out), `{"id": "empty", "routing": {"priority": 6}}`)
+}
+
+// TestJSONDocumentMergesMigration checks the raw keys too, since a JSON decoder
+// can silently discard all but the last occurrence of a duplicate key.
+func TestJSONDocumentMergesMigration(t *testing.T) {
+	for _, migration := range []string{`{"chain_group":"split"}`, `{"chain_group":"split","previous_priority":9}`} {
+		in := `{"model_routers":[{"id":"old","migration":` + migration + `,"routing":{"priority":2}}]}`
+		doc, err := parseJSONDocument([]byte(in))
+		require.NoError(t, err)
+		out, err := doc.apply(&plan{moved: map[int]int{0: 4}, previousPriority: map[int]int{0: 2}})
+		require.NoError(t, err)
+		assert.Equal(t, `{"model_routers":[{"id":"old","migration":{"chain_group":"split","previous_priority":2},"routing":{"priority":4}}]}`, string(out))
+	}
+}
+
+func TestSpliceReplacesTheRangeInACopy(t *testing.T) {
+	data := []byte(`{"a":1,"b":2}`)
+	for _, tc := range []struct {
+		name       string
+		start, end int
+		insert     string
+		want       string
+	}{
+		{"replace", 5, 6, "10", `{"a":10,"b":2}`},
+		{"delete", 6, 12, "", `{"a":1}`},
+		{"insert", 12, 12, `,"c":3`, `{"a":1,"b":2,"c":3}`},
+		{"whole", 0, len(data), "{}", `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := splice(data, tc.start, tc.end, []byte(tc.insert))
+			assert.Equal(t, tc.want, string(got))
+			assert.Equal(t, `{"a":1,"b":2}`, string(data), "splice leaves its input as it was")
+		})
+	}
+}
+
+func BenchmarkSplice(b *testing.B) {
+	data := []byte(strings.Repeat(`{"name":"router","priority":1},`, 512))
+	insert := []byte(`{"name":"added","priority":2},`)
+	mid := len(data) / 2
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = splice(data, mid, mid+10, insert)
+	}
 }

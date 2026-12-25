@@ -3,7 +3,7 @@ title: "Migrating to v3.0.0"
 description: "Breaking changes and migration instructions for the v3.0.0 release"
 ---
 
-v3.0.0 replaces routing rules and the Complexity Router with [routers](/features/routers). This page covers the breaking changes in this release and how to migrate.
+v3.0.0 replaces routing rules and the Complexity Router with [routers](/features/routers), and Enterprise clusters keep their incidents in the logs store. This page covers the breaking changes in this release and how to migrate.
 
 <Note>
 **Running Bifrost Enterprise?** Each breaking change below ends with what it means for Enterprise features.
@@ -43,7 +43,7 @@ v3.0.0 replaces routing rules and the Complexity Router with [routers](/features
 
 The first time v3.0.0 starts, it turns every routing rule in the config store into a router:
 
-- A rule that converts to one router normally keeps its ID, name, scope, condition, and targets. The migration preserves evaluation order and keeps the priority when available. A router you already had moves back only when a rule's router takes its priority.
+- A rule that converts to one router normally keeps its ID, name, scope, condition, and targets. The migration preserves evaluation order and keeps the priority when available. Existing routers in the same scope follow the converted rules and keep their order.
 - A rule that reads `complexity_tier` becomes a classifier router set to **Try the next router**, so a request on another tier goes on to the next router, as it went on to the next rule. Neighbouring tier rules can share one classifier router, and a rule with a more involved tier condition can become up to four routers chained as one.
 - The routing rule rows stay in the store, unused, for a [rollback](#rolling-back-to-v29x). Routers made from rules carry a **Migrated** tag.
 
@@ -60,6 +60,8 @@ failed to load config: config.json declares governance.routing_rules, governance
 ```bash
 npx @maximhq/bifrost-migration-cli routers --config ./config.json
 ```
+
+Keep any `migration` fields the CLI writes. In split mode, `previous_priority` preserves dashboard edits when the CLI moves an existing router. For a chained rule split across routers, `chain_group` lets the pieces fire only once per request even when the gateway starts with an empty config store.
 
 The CLI (0.2.0 or later) reads the config store read-only, so each router gets the same ID and priority the upgrade gives it, and writes `config.migrated.json` next to the input. It prints a line for each change: `PLAN` (a rule conversion or custom role change), `MOVE` (a router whose priority moves), `REMOVE` (a key taken out), and `WARN` (something to check by hand).
 </Step>
@@ -116,6 +118,21 @@ Restore the config store backup and your original `config.json` or values file, 
 - **RBAC:** the **RoutingRules** resource was removed, and each role gets the same permissions on **Routers**. See [Role-Based Access Control](/enterprise/rbac).
 - **Data access control:** a role that could access only routing rules keeps that scope on **Routers**. If it could access both resources, the migration uses the narrower scope, or `own-data` when neither scope contains the other. The CLI applies the same rules to custom roles in `config.json` and Helm values. See [Data Access Control](/enterprise/data-access-control).
 - **Audit logs:** router changes are recorded as `model_router.*` events, in place of `routing_rule.*` and Complexity Router events. See [Audit Logs](/enterprise/audit-logs).
+
+---
+
+## Breaking Change 2: Cluster Incidents Moved to the Logs Store (Enterprise)
+
+**What changed:** [cluster incidents](/enterprise/clustering#cluster-incidents) are kept in the logs store instead of the config store, for 90 days after their last update. Before, they were kept forever.
+
+**Who is affected:** Enterprise deployments that use the cluster incidents page or API.
+
+- **With a PostgreSQL or ClickHouse logs store:** nothing to do. After the upgrade, a background job copies the earlier incidents over once per cluster, and continues where it stopped if its node goes down. Incidents still open at the upgrade are copied as closed, and a problem that is still there opens a new one.
+- **With `logs_store` disabled:** there is no incident history until you enable one. The first start with a logs store copies the earlier incidents.
+
+Incidents last updated more than 90 days ago are not copied. Nothing is deleted from the config store: its old incidents table stays, unused, and will be removed in a later major release. If you need older incidents, export that table (`enterprise_cluster_incidents`) before then.
+
+**Rolling back to v2.9.x:** the incidents page shows the config store's table again, without the incidents recorded on v3.0.0.
 
 ---
 

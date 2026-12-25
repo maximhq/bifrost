@@ -1143,7 +1143,8 @@ func TestChatStreamingKeepsChoicesSeparate(t *testing.T) {
 
 // TestChatStreamingTopLevelOutputIsEmptyWithoutChoiceZero covers an n>1 stream that has only emitted a later choice
 // (a paused snapshot taken before choice 0 spoke). The top-level output describes choice 0 alone, so it must stay
-// empty instead of borrowing choice 1's content, tool call, finish reason or logprobs.
+// empty instead of borrowing choice 1's content, tool call, finish reason or logprobs. An event that carries no
+// choice (a usage-only frame) belongs to no choice, so it must not add an empty choice 0 to OutputChoices.
 func TestChatStreamingTopLevelOutputIsEmptyWithoutChoiceZero(t *testing.T) {
 	accumulator := NewAccumulator(nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	t.Cleanup(accumulator.Cleanup)
@@ -1155,18 +1156,22 @@ func TestChatStreamingTopLevelOutputIsEmptyWithoutChoiceZero(t *testing.T) {
 	for _, event := range []*schemas.BifrostResponse{
 		newChatChoicesChunkResponse(0, nil, withLogProbs),
 		newChatChoicesChunkResponse(1, nil, chatToolCallChoice(1, bifrost.Ptr("send_email"), `{"to":"bob"}`)),
+		newChatChoicesChunkResponse(2, nil, chatStreamChoice(1, "", bifrost.Ptr("length"))),
 	} {
 		if _, err := accumulator.processChatStreamingResponse(ctx, event, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-	processed, err := accumulator.processChatStreamingResponse(ctx, newChatChoicesChunkResponse(2, nil, chatStreamChoice(1, "", bifrost.Ptr("length"))), nil)
+	processed, err := accumulator.processChatStreamingResponse(ctx, newChatChoicesChunkResponse(3, &schemas.BifrostLLMUsage{TotalTokens: 7}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	data := processed.Data
+	if data.TokenUsage == nil || data.TokenUsage.TotalTokens != 7 {
+		t.Fatalf("TokenUsage = %+v, want the usage-only event's 7 total tokens", data.TokenUsage)
+	}
 	if data.OutputMessage == nil || data.OutputMessage.Content == nil || data.OutputMessage.Content.ContentStr != nil || data.OutputMessage.ChatAssistantMessage != nil {
 		t.Fatalf("OutputMessage = %+v, want an empty assistant message", data.OutputMessage)
 	}
@@ -1225,8 +1230,14 @@ func TestTextStreamingKeepsChoicesSeparate(t *testing.T) {
 	textEvent := func(idx, choiceIndex int, text string, finishReason *string) *schemas.BifrostResponse {
 		return &schemas.BifrostResponse{TextCompletionResponse: &schemas.BifrostTextCompletionResponse{
 			Choices: []schemas.BifrostResponseChoice{{
-				Index:                        choiceIndex,
-				FinishReason:                 finishReason,
+				Index:        choiceIndex,
+				FinishReason: finishReason,
+				LogProbs: &schemas.BifrostLogProbs{TextCompletionLogProb: &schemas.TextCompletionLogProb{
+					TextOffset:    []int{idx},
+					TokenLogProbs: []float64{-float64(idx)},
+					Tokens:        []string{text},
+					TopLogProbs:   []map[string]float64{{text: -float64(idx)}},
+				}},
 				TextCompletionResponseChoice: &schemas.TextCompletionResponseChoice{Text: bifrost.Ptr(text)},
 			}},
 			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.TextCompletionStreamRequest, ChunkIndex: idx},
@@ -1255,6 +1266,16 @@ func TestTextStreamingKeepsChoicesSeparate(t *testing.T) {
 	for i, choice := range choices {
 		if choice.Index != i || *choice.Text != want[i].text || *choice.FinishReason != want[i].finishReason {
 			t.Fatalf("choice %d = index %d, text %q, finish %q; want %q, %q", i, choice.Index, *choice.Text, *choice.FinishReason, want[i].text, want[i].finishReason)
+		}
+	}
+	// A choice's text logprobs arrive a fragment per chunk, so every fragment is kept in chunk order.
+	wantLogProbs := []*schemas.TextCompletionLogProb{
+		{TextOffset: []int{0, 2}, TokenLogProbs: []float64{0, -2}, Tokens: []string{"Hello ", "world"}, TopLogProbs: []map[string]float64{{"Hello ": 0}, {"world": -2}}},
+		{TextOffset: []int{1, 3}, TokenLogProbs: []float64{-1, -3}, Tokens: []string{"SECRET ", "PASSWORD"}, TopLogProbs: []map[string]float64{{"SECRET ": -1}, {"PASSWORD": -3}}},
+	}
+	for i, choice := range choices {
+		if choice.LogProbs == nil || !reflect.DeepEqual(choice.LogProbs.TextCompletionLogProb, wantLogProbs[i]) {
+			t.Fatalf("choice %d text logprobs = %+v, want %+v", i, choice.LogProbs, wantLogProbs[i])
 		}
 	}
 }
@@ -1352,6 +1373,46 @@ func TestChatStreamingFinishReasonOnTerminalChunk(t *testing.T) {
 	}
 	if *processed.Data.FinishReason != "stop" {
 		t.Fatalf("accumulated finish_reason = %q, want %q", *processed.Data.FinishReason, "stop")
+	}
+}
+
+// The logged chat response is rebuilt from chunks, so it must keep the matched stop
+// sequence and refusal detail from the terminal chunk even when a usage-only tail follows.
+func TestChatStreamingKeepsStopSequenceAndStopDetails(t *testing.T) {
+	accumulator := NewAccumulator(nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "stop-sequence-request")
+
+	stop := "stop"
+	details := &schemas.ResponsesStopDetails{Type: "refusal", Category: bifrost.Ptr("cyber")}
+	if _, err := accumulator.processChatStreamingResponse(ctx, newChatChunkResponse(0, "1 2 3 4 ", nil, nil), nil); err != nil {
+		t.Fatalf("chunk 0: %v", err)
+	}
+	terminal := newChatChunkResponse(1, "", &stop, nil)
+	terminal.ChatResponse.Choices[0].StopSequence = bifrost.Ptr("5")
+	terminal.ChatResponse.Choices[0].StopDetails = details
+	if _, err := accumulator.processChatStreamingResponse(ctx, terminal, nil); err != nil {
+		t.Fatalf("chunk 1: %v", err)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	processed, err := accumulator.processChatStreamingResponse(ctx, newChatChunkResponse(2, "", nil, &schemas.BifrostLLMUsage{TotalTokens: 3}), nil)
+	if err != nil {
+		t.Fatalf("final chunk: %v", err)
+	}
+
+	resp := processed.ToBifrostResponse()
+	if resp == nil || resp.ChatResponse == nil || len(resp.ChatResponse.Choices) != 1 {
+		t.Fatal("expected one accumulated chat choice")
+	}
+	choice := resp.ChatResponse.Choices[0]
+	if choice.StopSequence == nil || *choice.StopSequence != "5" {
+		t.Fatalf("stop_sequence = %v, want 5", choice.StopSequence)
+	}
+	if choice.StopString == nil || *choice.StopString != "5" {
+		t.Fatalf("deprecated stop = %v, want 5", choice.StopString)
+	}
+	if choice.StopDetails == nil || choice.StopDetails.Category == nil || *choice.StopDetails.Category != "cyber" {
+		t.Fatalf("stop_details = %+v, want refusal/cyber", choice.StopDetails)
 	}
 }
 

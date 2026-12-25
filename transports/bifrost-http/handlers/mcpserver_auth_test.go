@@ -80,8 +80,8 @@ func stringFromCtx(ctx *schemas.BifrostContext, key schemas.BifrostContextKey) s
 
 // restrictedAccess is the access of a caller granted the listed tools of one client.
 func restrictedAccess(client string, tools ...string) schemas.Access {
-	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-1", "Caller Key", true, false, nil,
-		[]schemas.MCPPermit{{Client: client + "-id", ClientName: client, Tools: tools}})
+	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-1", "Caller Key", true, false,
+		grant.WithMCPPermits([]schemas.MCPPermit{{Client: client + "-id", ClientName: client, Tools: tools}}))
 	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 }
 
