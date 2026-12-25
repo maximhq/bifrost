@@ -1,0 +1,782 @@
+# Schemas for the cluster usage sync and governance diagnostics.
+
+GovernanceUsageSyncResponse:
+  type: object
+  required:
+    - available
+    - locked
+    - status
+    - open
+  properties:
+    available:
+      type: boolean
+      description: False when a sync cannot start because request logging is off.
+    locked:
+      type: boolean
+      description: |
+        True while a sync holds the gateway instance that answered. Edits to budgets, limits, virtual keys and
+        other governance settings wait until it ends. Requests to models do not.
+    status:
+      oneOf:
+        - $ref: '#/GovernanceUsageSyncStatus'
+        - type: 'null'
+      description: The latest sync, running or finished. Null when there is none, or when its result was acknowledged.
+    open:
+      type: boolean
+      description: |
+        True when the database says the latest sync is still running and this instance has no recent update from it.
+        `status` can be null in that case.
+
+GovernanceUsageSyncStatus:
+  type: object
+  properties:
+    operation_id:
+      type: string
+      description: ID of the sync. Abort and acknowledge take it.
+    number:
+      type: integer
+      format: int64
+      description: Sequence number of the sync. A higher number started later.
+    phase:
+      type: string
+      enum:
+        - reading
+        - settling
+        - committing
+        - completed
+      description: |
+        What the sync is doing. `reading` adds up the logs, `settling` waits for requests that were already in
+        flight, `committing` writes the counters in batches. A sync that stopped early keeps the phase it stopped in.
+    coordinator_node_id:
+      type: string
+      description: Gateway instance running the sync.
+    started_at:
+      type: integer
+      format: int64
+      description: Unix time in milliseconds.
+    updated_at:
+      type: integer
+      format: int64
+      description: Unix time in milliseconds.
+    finished_at:
+      type: integer
+      format: int64
+      description: Unix time in milliseconds. 0 while the sync runs.
+    counters_total:
+      type: integer
+      description: Budget and rate limit counters the sync recalculates.
+    counters_committed:
+      type: integer
+      description: Counters already saved and live on every gateway instance.
+    counters_skipped:
+      type: integer
+      description: Counters left as they were. `summary.skipped_by_reason` says why.
+    batches:
+      type: integer
+    batches_committed:
+      type: integer
+    batch:
+      type: integer
+      description: Batch in progress, counting from 1. 0 outside the `committing` phase.
+    batches_busy:
+      type: integer
+      description: Batches put aside because their requests did not finish in time. The sync tries them again at the end.
+    drain_timeout_ms:
+      type: integer
+      format: int64
+      description: How long an instance may take to finish a batch's running requests, in milliseconds.
+    rows_read:
+      type: integer
+      format: int64
+      description: Log rows read so far.
+    rows_total:
+      type: integer
+      format: int64
+      description: Log rows expected when the read started. 0 when unknown. `rows_read` can pass it, since new rows arrive during the sync.
+    rows_per_second:
+      type: number
+    eta_ms:
+      type:
+        - integer
+        - 'null'
+      format: int64
+      description: Estimated time left in the current phase, in milliseconds. Null when it cannot be estimated.
+    nodes:
+      type: array
+      items:
+        $ref: '#/GovernanceUsageSyncNode'
+    summary:
+      $ref: '#/GovernanceUsageSyncSummary'
+    error:
+      type: string
+      description: Why the sync stopped early. Batches committed before that stay committed.
+    report_lost:
+      type: boolean
+      description: |
+        True when the coordinating instance went away before it saved its report. Only the number of committed
+        batches is known then.
+    stopped_by_operator:
+      type: boolean
+      description: True when someone aborted the sync.
+    nodes_outside:
+      type: array
+      items:
+        type: string
+      description: |
+        Instances that left the cluster during the sync. One that is still running may not have the recalculated counters.
+    commit_unconfirmed:
+      type: boolean
+      description: True when the last batch may or may not have been saved, so `batches_committed` can be one short.
+    recorded:
+      type: boolean
+      description: True when the status was read from the database record of the sync.
+    settle_deadline:
+      type: integer
+      format: int64
+      description: When the `settling` wait ends, as Unix time in milliseconds. 0 once it has passed.
+    settle_ms:
+      type: integer
+      format: int64
+      description: Full length of the `settling` wait, in milliseconds.
+    late_check_ms:
+      type: integer
+      format: int64
+      description: |
+        How long the sync waits after its last batch before it checks the logs for rows that arrived late, in
+        milliseconds. 0 unless logs are stored in ClickHouse.
+    late_check_deadline:
+      type: integer
+      format: int64
+      description: When that wait ends, as Unix time in milliseconds. 0 before it begins.
+
+GovernanceUsageSyncNode:
+  type: object
+  properties:
+    node_id:
+      type: string
+    is_leader:
+      type: boolean
+    state:
+      type: string
+      enum:
+        - pending
+        - frozen
+        - applied
+        - thawed
+        - ended
+        - failed
+      description: |
+        Where the instance is in the current batch. `frozen` means it is holding the batch's requests, `applied`
+        that it has the new values, and `thawed` that it let the requests go on.
+    detail:
+      type: string
+      description: What went wrong, when `state` is `failed`.
+
+GovernanceUsageSyncSummary:
+  type: object
+  description: What the sync changed. Present once the sync finished, or stopped after it committed something.
+  properties:
+    budgets:
+      $ref: '#/GovernanceUsageSyncKindSummary'
+    rate_limit_tokens:
+      $ref: '#/GovernanceUsageSyncKindSummary'
+    rate_limit_requests:
+      $ref: '#/GovernanceUsageSyncKindSummary'
+    skipped:
+      type: integer
+      description: Counters left as they were.
+    skipped_by_reason:
+      type: object
+      additionalProperties:
+        type: integer
+      description: |
+        Skipped counters by reason:
+
+        - `short_window`: the limit resets more often than once a day.
+        - `no_window`: the limit has no reset period or start time on record.
+        - `retention`: the current period started before the oldest log that is kept.
+        - `rolled`: the limit reset during the sync.
+        - `busy`: the requests using the limit did not finish in time.
+    top_changes:
+      type: array
+      items:
+        $ref: '#/GovernanceUsageSyncChange'
+      description: Counters that changed the most.
+    skipped_counters:
+      type: array
+      maxItems: 50
+      items:
+        $ref: '#/GovernanceUsageSyncChange'
+      description: Skipped counters with the highest usage.
+    slowest_freeze_ms:
+      type: integer
+      format: int64
+      description: Longest time a batch held its requests, in milliseconds.
+    late_charges:
+      type: integer
+      description: Charges added after a batch was committed, for log rows that arrived late.
+    late_charge_error:
+      type: string
+      description: Why late log rows may be missing from the counters. Another sync picks them up.
+    end_unconfirmed:
+      type: array
+      items:
+        type: string
+      description: Instances that did not confirm the end of the sync.
+
+GovernanceUsageSyncKindSummary:
+  type: object
+  properties:
+    counters:
+      type: integer
+      description: Counters recalculated.
+    changed:
+      type: integer
+      description: Counters whose value changed.
+    before_total:
+      type: number
+    after_total:
+      type: number
+    delta:
+      type: number
+
+GovernanceUsageSyncChange:
+  type: object
+  properties:
+    id:
+      type: string
+      description: ID of the budget or rate limit.
+    kind:
+      type: string
+      enum:
+        - budget
+        - rate_limit_tokens
+        - rate_limit_requests
+    before:
+      type: number
+    after:
+      type: number
+    reason:
+      type: string
+      enum:
+        - short_window
+        - no_window
+        - retention
+        - rolled
+        - busy
+      description: Why a skipped counter was left as it was.
+    owner_kind:
+      type: string
+      enum:
+        - virtual_key
+        - team
+        - customer
+        - business_unit
+        - project
+        - user
+        - provider
+        - model
+      description: What the limit belongs to. The owner fields are absent when the owner no longer exists.
+    owner_id:
+      type: string
+    owner_name:
+      type: string
+    access_profile_id:
+      type: string
+    access_profile:
+      type: string
+    provider:
+      type: string
+    model:
+      type: string
+    window:
+      type: string
+      description: Reset period of the limit.
+      example: 1M
+    calendar_aligned:
+      type: boolean
+
+StartGovernanceUsageSyncRequest:
+  type: object
+  properties:
+    drain_timeout_ms:
+      type: integer
+      format: int64
+      minimum: 5000
+      maximum: 600000
+      default: 30000
+      description: |
+        How long a gateway instance may take to finish the requests of one batch before the sync puts that batch
+        aside, in milliseconds.
+
+StartGovernanceUsageSyncResponse:
+  type: object
+  required:
+    - operation_id
+    - number
+  properties:
+    operation_id:
+      type: string
+    number:
+      type: integer
+      format: int64
+
+GovernanceUsageSyncOperationRequest:
+  type: object
+  required:
+    - operation_id
+  properties:
+    operation_id:
+      type: string
+      description: ID of the sync, from the start response or the status.
+
+AbortGovernanceUsageSyncResponse:
+  type: object
+  required:
+    - operation_id
+    - confirmed
+  properties:
+    operation_id:
+      type: string
+    confirmed:
+      type: boolean
+      description: |
+        True when the sync stopped. False when the coordinating instance did not answer, so the sync may still be
+        running. Read the status to find out.
+    message:
+      type: string
+      description: What to do next, when `confirmed` is false.
+
+ClusterJobAcknowledgedResponse:
+  type: object
+  required:
+    - status
+  properties:
+    status:
+      type: string
+      enum:
+        - acknowledged
+
+GovernanceDiagnosticsRoot:
+  type: object
+  required:
+    - kind
+  properties:
+    kind:
+      type: string
+      enum:
+        - user
+        - vk
+        - provider
+        - model
+    id:
+      type: string
+      description: User or virtual key ID.
+    provider:
+      type: string
+    model:
+      type: string
+
+StartGovernanceDiagnosticsRequest:
+  type: object
+  required:
+    - root_kind
+  oneOf:
+    - title: User or virtual key
+      required: [root_id]
+      properties:
+        root_kind:
+          type: string
+          enum: [user, vk]
+        root_id:
+          type: string
+    - title: Provider
+      required: [provider]
+      properties:
+        root_kind:
+          type: string
+          enum: [provider]
+        provider:
+          type: string
+    - title: Model
+      required: [provider, model]
+      properties:
+        root_kind:
+          type: string
+          enum: [model]
+        provider:
+          type: string
+        model:
+          type: string
+  properties:
+    root_kind:
+      type: string
+      enum:
+        - user
+        - vk
+        - provider
+        - model
+      description: What the file is about. `vk` is a virtual key.
+    root_id:
+      type: string
+      description: User ID or virtual key ID. Required when `root_kind` is `user` or `vk`.
+    provider:
+      type: string
+      description: Provider name. Required when `root_kind` is `provider` or `model`.
+      example: openai
+    model:
+      type: string
+      description: Model name. Required when `root_kind` is `model`.
+      example: gpt-4o
+    raw_row_cap:
+      type: integer
+      minimum: 0
+      maximum: 10000
+      default: 0
+      description: Most request log rows to include, newest first. 0 means 10000. The rows hold no prompts or responses.
+
+StartGovernanceDiagnosticsResponse:
+  type: object
+  required:
+    - id
+    - number
+  properties:
+    id:
+      type: string
+      description: ID of the job.
+    number:
+      type: integer
+      format: int64
+      description: Sequence number of the job.
+
+GovernanceDiagnosticsResponse:
+  type: object
+  required:
+    - job
+  properties:
+    job:
+      oneOf:
+        - $ref: '#/GovernanceDiagnosticsJob'
+        - type: 'null'
+      description: The latest job. Null when there is none, or when it was acknowledged or cancelled.
+
+GovernanceDiagnosticsJob:
+  type: object
+  required:
+    - id
+    - number
+    - status
+    - root
+    - coordinator_node_id
+    - started_at
+    - updated_at
+    - step
+    - steps
+    - nodes
+    - download_available
+  properties:
+    id:
+      type: string
+    number:
+      type: integer
+      format: int64
+    status:
+      type: string
+      enum:
+        - running
+        - finished
+        - stopped
+      description: |
+        `stopped` means the job ended without a file. `stop_reason` and `error` say why.
+    root:
+      $ref: '#/GovernanceDiagnosticsRoot'
+    requested_by_user_id:
+      type: string
+      description: User who started the job. Absent when a local admin or an API key did.
+    coordinator_node_id:
+      type: string
+      description: Gateway instance building the file.
+    started_at:
+      type: string
+      format: date-time
+    updated_at:
+      type: string
+      format: date-time
+      description: Moves about once a second while the job runs.
+    finished_at:
+      type: string
+      format: date-time
+    step:
+      type: string
+      description: Key of the step that is running, or of the last one reached.
+    steps:
+      type: array
+      items:
+        $ref: '#/GovernanceDiagnosticsStep'
+      description: Every step of the job, in order.
+    nodes:
+      type: array
+      items:
+        $ref: '#/GovernanceDiagnosticsNode'
+      description: Each gateway instance's part of the file.
+    error:
+      type: string
+      description: Why the job stopped.
+    error_detail:
+      type: string
+      description: The underlying error text.
+    stop_reason:
+      type: string
+      enum:
+        - lapsed
+        - database
+        - shutdown
+        - timeout
+        - save
+        - failed
+        - busy
+      description: |
+        Why the job stopped:
+
+        - `lapsed`: the instance building the file stopped responding.
+        - `database`: that instance could not reach the database.
+        - `shutdown`: that instance shut down.
+        - `timeout`: the build took longer than 5 minutes.
+        - `save`: the file was built but could not be saved.
+        - `busy`: another instance was working on a different diagnostics file.
+        - `failed`: any other failure.
+    report:
+      $ref: '#/GovernanceDiagnosticsReport'
+    download_available:
+      type: boolean
+      description: True when the file is ready to download.
+
+GovernanceDiagnosticsStep:
+  type: object
+  properties:
+    key:
+      type: string
+      enum:
+        - probe
+        - walk
+        - logs_root
+        - nodes
+        - db
+        - logs_counters
+        - logs_rows
+        - cluster_db
+        - package
+    state:
+      type: string
+      enum:
+        - pending
+        - running
+        - done
+        - failed
+    started_at:
+      type: string
+      format: date-time
+    finished_at:
+      type: string
+      format: date-time
+    counts:
+      type: object
+      additionalProperties:
+        type: integer
+      description: What the step has counted so far, such as `rows` or `counters`.
+
+GovernanceDiagnosticsNode:
+  type: object
+  properties:
+    node_id:
+      type: string
+    hostname:
+      type: string
+      description: Name the instance reported. Not included in the file.
+    local:
+      type: boolean
+      description: True for the instance building the file.
+    state:
+      type: string
+      enum:
+        - waiting
+        - reading
+        - sending
+        - done
+        - failed
+        - not_asked
+    bytes:
+      type: integer
+    chunks:
+      type: integer
+    elapsed_ms:
+      type: integer
+      format: int64
+    error:
+      type: string
+    error_reason:
+      type: string
+      enum:
+        - older_build
+        - unreachable
+        - no_reply
+        - partial
+        - busy
+        - not_waited
+        - collect_failed
+        - failed
+
+GovernanceDiagnosticsReport:
+  type: object
+  description: What the job collected. Absent while the job runs.
+  properties:
+    zip_bytes:
+      type: integer
+    file_name:
+      type: string
+    counters:
+      type: integer
+      description: Budget and rate limit counters in the file.
+    counter_windows:
+      type: integer
+    log_rows:
+      type: integer
+    nodes_asked:
+      type: integer
+    nodes_answered:
+      type: integer
+    nodes_outdated:
+      type: integer
+      description: Instances left out because they run an older Bifrost version.
+    notes:
+      type: array
+      items:
+        type: string
+    errors:
+      type: array
+      items:
+        $ref: '#/GovernanceDiagnosticsIssue'
+      description: Parts of the file that are missing or incomplete. The file is still usable without them.
+    timings_ms:
+      type: object
+      additionalProperties:
+        type: integer
+        format: int64
+    files:
+      type: array
+      items:
+        type: object
+        properties:
+          name:
+            type: string
+          bytes:
+            type: integer
+
+GovernanceDiagnosticsIssue:
+  type: object
+  properties:
+    step:
+      type: string
+    error:
+      type: string
+    kind:
+      type: string
+      enum:
+        - skipped
+        - capped
+        - failed
+      description: |
+        `skipped` was too large to add up, `capped` holds only the newest rows, and `failed` could not be read.
+    deadline_exceeded:
+      type: boolean
+
+GovernanceDiagnosticsPreflight:
+  type: object
+  required:
+    - nodes
+  properties:
+    nodes:
+      type: array
+      items:
+        $ref: '#/GovernanceDiagnosticsPreflightNode'
+      description: The instance that answered first, then the others by ID.
+    peers_unreachable:
+      type: boolean
+      description: True when no other instance could be asked.
+    log_views_refreshing:
+      type: boolean
+      description: |
+        True while the log database is refreshing its summary tables, which slows a build down. Absent when unknown.
+
+GovernanceDiagnosticsPreflightNode:
+  type: object
+  properties:
+    node_id:
+      type: string
+    hostname:
+      type: string
+    local:
+      type: boolean
+    answered:
+      type: boolean
+      description: False when the instance did not answer in time or runs an older version.
+    older_build:
+      type: boolean
+      description: True when the instance runs a version that cannot build diagnostics files. A job cannot start until it is upgraded.
+    busy:
+      type: boolean
+      description: True when the instance is working on another diagnostics file. A job cannot start until it is done.
+    health:
+      $ref: '#/GovernanceDiagnosticsNodeHealth'
+
+GovernanceDiagnosticsNodeHealth:
+  type: object
+  properties:
+    is_leader:
+      type: boolean
+    leader_state_applied:
+      type: boolean
+      description: True once the instance has loaded the leader's governance state.
+    leader_state_sync_pending_ms:
+      type: integer
+      format: int64
+      description: How long the instance has been waiting for the leader's state. Absent when it is not waiting.
+    leader_changed_ms_ago:
+      type: integer
+      format: int64
+      description: How long ago the instance last saw the leader change. Absent when it never has.
+    go_memory_bytes:
+      type: integer
+      format: int64
+    go_live_heap_bytes:
+      type: integer
+      format: int64
+    memory_limit_bytes:
+      type: integer
+      format: int64
+      description: Memory limit set with `GOMEMLIMIT`. Absent when none is set.
+    reset_scan_running_ms:
+      type: integer
+      format: int64
+      description: How long the current check for limits due a reset has run. Absent when none is running.
+    recent_counter_resets:
+      type: integer
+      description: Budget and rate limit counters reset within `recent_counter_resets_window_ms`.
+    recent_counter_resets_window_ms:
+      type: integer
+      format: int64
+    recent_counter_resets_per_second:
+      type: array
+      items:
+        type: integer
+      description: The same count for each second, oldest first.
+
+GovernanceDiagnosticsCancelledResponse:
+  type: object
+  required:
+    - status
+  properties:
+    status:
+      type: string
+      enum:
+        - cancelled
