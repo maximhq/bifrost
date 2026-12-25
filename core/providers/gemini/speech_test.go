@@ -32,6 +32,7 @@ func TestToGeminiSpeechResponseLabelsTheAudio(t *testing.T) {
 		{"gemini tts without a format is raw pcm", schemas.Gemini, "gemini-2.5-flash-preview-tts", pcm, l16},
 		{"vertex gemini tts without a format is raw pcm", schemas.Vertex, "gemini-2.5-flash-tts", pcm, l16},
 		{"a models/ prefix on the model changes nothing", schemas.Gemini, "models/gemini-3.1-flash-tts-preview", pcm, l16},
+		{"a google/ prefix on a vertex model changes nothing", schemas.Vertex, "google/gemini-2.5-flash-tts", pcm, l16},
 		{"gemini tts as wav keeps its header's label", schemas.Gemini, "gemini-2.5-flash-preview-tts", wav, "audio/wav"},
 		{"vertex gemini tts as wav keeps its header's label", schemas.Vertex, "gemini-2.5-flash-tts", wav, "audio/wav"},
 		{"chirp mp3 with an id3 tag", schemas.Vertex, "chirp-3-hd", []byte("ID3\x04\x00\x00chirp-mp3-frames"), "audio/mp3"},

@@ -1660,7 +1660,7 @@ On `/v1/audio/speech`, extra parameters go at the top level of the request body,
 
 Gemini TTS models (`gemini-2.5-flash-tts`, `gemini-2.5-pro-tts` and the other `gemini-*-tts` models) are served by Vertex `generateContent`, and by `streamGenerateContent` for `stream_format: "sse"`. They are authenticated like Vertex chat, with an API key or the key's Google credentials, and they return the token usage billing reads.
 
-The request and parameters match the [Gemini provider](/providers/supported-providers/gemini): a prebuilt voice name such as `Kore`, optional multi-speaker voices, and `response_format` of `wav` (or none, which returns raw 24 kHz PCM).
+The request and parameters match the [Gemini provider](/providers/supported-providers/gemini): a prebuilt voice name such as `Kore`, optional multi-speaker voices, and `response_format` of `wav`, or `pcm` (or none) for raw 24 kHz PCM labelled `audio/L16;codec=pcm;rate=24000`.
 
 ```bash
 curl -X POST http://localhost:8080/v1/audio/speech \

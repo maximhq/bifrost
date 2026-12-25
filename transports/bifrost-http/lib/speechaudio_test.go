@@ -3,6 +3,7 @@ package lib
 import (
 	"testing"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -46,5 +47,61 @@ func TestSpeechAttachmentFilename(t *testing.T) {
 		"flac": "speech.flac", "wav": "speech.wav", "pcm_16000": "speech.pcm", "ulaw_8000": "speech.ulaw", "alaw_8000": "speech.alaw", "weird": "speech.mp3",
 	} {
 		assert.Equal(t, want, SpeechAttachmentFilename(format), "format %q", format)
+	}
+}
+
+func TestSpeechLabels(t *testing.T) {
+	pcm := []byte{0x14, 0x00, 0x0e, 0x00, 0x0a, 0x00, 0x07, 0x00}
+	mp3Lookalike := []byte{0xff, 0xfb, 0x01, 0x00, 0x02, 0x00} // headerless samples whose first bytes match an mp3 frame
+	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+	response := func(provider schemas.ModelProvider, model string, audio []byte) *schemas.BifrostSpeechResponse {
+		return &schemas.BifrostSpeechResponse{Audio: audio, ExtraFields: schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: provider, Model: model}}}
+	}
+	for _, tc := range []struct {
+		name, format       string
+		resp               *schemas.BifrostSpeechResponse
+		contentType, fname string
+	}{
+		{"gemini raw pcm without a format", "", response(schemas.Gemini, "gemini-2.5-flash-preview-tts", pcm), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"gemini raw pcm asked as pcm", "pcm", response(schemas.Gemini, "gemini-2.5-flash-preview-tts", pcm), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"gemini pcm that looks like mp3", "", response(schemas.Gemini, "gemini-2.5-flash-preview-tts", mp3Lookalike), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"vertex gemini raw pcm", "", response(schemas.Vertex, "gemini-2.5-flash-tts", pcm), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"vertex gemini raw pcm under the google/ prefix", "pcm", response(schemas.Vertex, "google/gemini-2.5-flash-tts", pcm), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"gemini raw pcm whose samples open like a wav header", "pcm", response(schemas.Gemini, "gemini-2.5-flash-preview-tts", wav), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"gemini raw pcm without a format whose samples open like a wav header", "", response(schemas.Gemini, "gemini-2.5-flash-preview-tts", wav), "audio/L16;codec=pcm;rate=24000", "speech.pcm"},
+		{"gemini wav", "wav", response(schemas.Gemini, "gemini-2.5-flash-preview-tts", wav), "audio/wav", "speech.wav"},
+		{"vertex gemini wav under the google/ prefix", "wav", response(schemas.Vertex, "google/gemini-2.5-flash-tts", wav), "audio/wav", "speech.wav"},
+		{"vertex chirp mp3 keeps the mp3 default", "", response(schemas.Vertex, "chirp-3-hd", pcm), "audio/mpeg", "speech.mp3"},
+		{"openai keeps the mp3 default", "", response(schemas.OpenAI, "tts-1", pcm), "audio/mpeg", "speech.mp3"},
+		{"no response", "opus", nil, "audio/opus", "speech.opus"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contentType, filename := SpeechLabels(tc.format, tc.resp)
+			assert.Equal(t, tc.contentType, contentType)
+			assert.Equal(t, tc.fname, filename)
+		})
+	}
+}
+
+func BenchmarkSpeechLabels(b *testing.B) {
+	pcm := make([]byte, 4096)
+	wav := append([]byte("RIFF\x24\x00\x00\x00WAVEfmt "), pcm...)
+	routed := func(provider schemas.ModelProvider, model string, audio []byte) *schemas.BifrostSpeechResponse {
+		return &schemas.BifrostSpeechResponse{Audio: audio, ExtraFields: schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: provider, Model: model}}}
+	}
+	for _, bc := range []struct {
+		name, format string
+		resp         *schemas.BifrostSpeechResponse
+	}{
+		{"gemini pcm", "", routed(schemas.Gemini, "gemini-2.5-flash-preview-tts", pcm)},
+		{"gemini wav", "wav", routed(schemas.Gemini, "gemini-2.5-flash-preview-tts", wav)},
+		{"openai mp3", "mp3", routed(schemas.OpenAI, "tts-1", pcm)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = SpeechLabels(bc.format, bc.resp)
+			}
+		})
 	}
 }
