@@ -395216,6 +395216,537 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Claude Haiku 5.5 keeps the current text editor tool (haiku55-text-editor) (#11602)",
+      "description": "Haiku 5.5 rejects text_editor_20250124 with a 400. TextEditorGeneration did not list Haiku 5+, so Bifrost rewrote text_editor_20250728 to the old version on every route. Each case pins the tool type and name on the upstream request. The Bedrock cases carry a defer_loading tool because that is what routes them to InvokeModel.",
+      "item": [
+        {
+          "name": "Anthropic /anthropic/v1/messages - text editor tool is not downgraded (anthropic/claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Anthropic unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-5-5\",\n  \"max_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Anthropic /v1/chat/completions - text editor tool is not downgraded (anthropic/claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Anthropic unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{anthropicKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-5-5\",\n  \"max_completion_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Anthropic /v1/responses - text editor tool is not downgraded (anthropic/claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Anthropic unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{anthropicKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-5-5\",\n  \"max_output_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Vertex /anthropic/v1/messages - text editor tool is not downgraded (vertex/claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Vertex unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-haiku-5-5\",\n  \"max_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Vertex /v1/chat/completions - text editor tool is not downgraded (vertex/claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Vertex unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{anthropicKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-haiku-5-5\",\n  \"max_completion_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Vertex /v1/responses - text editor tool is not downgraded (vertex/claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Vertex unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{anthropicKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-haiku-5-5\",\n  \"max_output_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock InvokeModel /anthropic/v1/messages - text editor tool is not downgraded (bedrock/global.anthropic.claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Bedrock InvokeModel unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.additionalModelRequestFields, 'went through Converse, not InvokeModel').to.be.undefined;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-5-5\",\n  \"max_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    },\n    {\n      \"name\": \"probe\",\n      \"description\": \"Harness probe tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        }\n      },\n      \"defer_loading\": true\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock InvokeModel /v1/chat/completions - text editor tool is not downgraded (bedrock/global.anthropic.claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Bedrock InvokeModel unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.additionalModelRequestFields, 'went through Converse, not InvokeModel').to.be.undefined;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{anthropicKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-5-5\",\n  \"max_completion_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"probe\",\n        \"description\": \"Harness probe tool\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"q\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      },\n      \"defer_loading\": true\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock InvokeModel /v1/responses - text editor tool is not downgraded (bedrock/global.anthropic.claude-haiku-5-5) - haiku55-text-editor - #11602",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('text_editor_20250728 reaches Bedrock InvokeModel unchanged', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.exist;",
+                  "  pm.expect(raw.additionalModelRequestFields, 'went through Converse, not InvokeModel').to.be.undefined;",
+                  "  pm.expect(raw.tools, 'tools dropped').to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(raw.tools[0].type, 'Haiku 5.5 rejects text_editor_20250124').to.eql('text_editor_20250728');",
+                  "  pm.expect(raw.tools[0].name).to.eql('str_replace_based_edit_tool');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{anthropicKey}}"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-5-5\",\n  \"max_output_tokens\": 64,\n  \"tools\": [\n    {\n      \"type\": \"text_editor_20250728\",\n      \"name\": \"str_replace_based_edit_tool\"\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"probe\",\n      \"description\": \"Harness probe tool\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        }\n      },\n      \"defer_loading\": true\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

@@ -319,6 +319,53 @@ func TestTextEditorGeneration_OverrideAbsent_FallbackTakesOver(t *testing.T) {
 	// sonnet-4-5 deliberately uses new-gen text_editor per docstring.
 	assert.Equal(t, ComputerUseGen20251124, TextEditorGeneration(schemas.ResolveModelCaps(schemas.Anthropic, "claude-sonnet-4-5-20241022")))
 	assert.Equal(t, ComputerUseGen20250124, TextEditorGeneration(schemas.ResolveModelCaps(schemas.Anthropic, "claude-3-5-sonnet-20241022")))
+	// Haiku 5.5 rejects text_editor_20250124; Haiku 4.5 is unchanged.
+	assert.Equal(t, ComputerUseGen20251124, TextEditorGeneration(schemas.ResolveModelCaps(schemas.Anthropic, "claude-haiku-5-5")))
+	assert.Equal(t, ComputerUseGen20251124, TextEditorGeneration(schemas.ResolveModelCaps(schemas.Anthropic, "claude-haiku-5.5")))
+	assert.Equal(t, ComputerUseGen20251124, TextEditorGeneration(schemas.ResolveModelCaps(schemas.Bedrock, "us.anthropic.claude-haiku-5-5")))
+	assert.Equal(t, ComputerUseGen20250124, TextEditorGeneration(schemas.ResolveModelCaps(schemas.Anthropic, "claude-haiku-4-5-20251001")))
+}
+
+func TestTextEditor_Haiku55KeepsNewGenOnEveryRoute(t *testing.T) {
+	const model = "claude-haiku-5-5"
+	caps := schemas.ResolveModelCaps(schemas.Anthropic, model)
+
+	t.Run("responses", func(t *testing.T) {
+		tool := convertBifrostToolToAnthropic(caps, &schemas.ResponsesTool{
+			Type: schemas.ResponsesToolType(AnthropicToolTypeTextEditor20250728),
+		}, schemas.Anthropic, false)
+		require.NotNil(t, tool)
+		require.NotNil(t, tool.Type)
+		assert.Equal(t, AnthropicToolTypeTextEditor20250728, *tool.Type)
+		assert.Equal(t, "str_replace_based_edit_tool", tool.Name)
+	})
+	t.Run("chat completions", func(t *testing.T) {
+		tool, ok := convertServerToolToAnthropic(schemas.ChatTool{
+			Type: schemas.ChatToolType(AnthropicToolTypeTextEditor20250728),
+			Name: "str_replace_based_edit_tool",
+		}, caps, schemas.Anthropic)
+		require.True(t, ok)
+		require.NotNil(t, tool.Type)
+		assert.Equal(t, AnthropicToolTypeTextEditor20250728, *tool.Type)
+		assert.Equal(t, "str_replace_based_edit_tool", tool.Name)
+	})
+	t.Run("raw messages body", func(t *testing.T) {
+		out, err := RemapRawToolVersionsForProvider([]byte(`{"model":"claude-haiku-5-5","tools":[{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}]}`), schemas.Anthropic, model)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"model":"claude-haiku-5-5","tools":[{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}]}`, string(out))
+	})
+}
+
+func BenchmarkTextEditorGeneration(b *testing.B) {
+	for _, model := range []string{"claude-haiku-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"} {
+		caps := schemas.ResolveModelCaps(schemas.Anthropic, model)
+		b.Run(model, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				TextEditorGeneration(caps)
+			}
+		})
+	}
 }
 
 // ---- server_tools now drives web_search / web_fetch too ----
