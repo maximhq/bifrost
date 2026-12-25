@@ -40,6 +40,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -2364,6 +2365,87 @@ type clientConfigOnlyStore struct {
 func (s *clientConfigOnlyStore) GetClientConfig(context.Context) (*configstore.ClientConfig, error) {
 	cc := s.clientConfig
 	return &cc, nil
+}
+
+// frameworkConfigOnlyStore serves a fixed framework config to ReloadFrameworkConfigFromConfigStore.
+type frameworkConfigOnlyStore struct {
+	configstore.ConfigStore
+	frameworkConfig *configstoreTables.TableFrameworkConfig
+	onRead          func()
+}
+
+func (s *frameworkConfigOnlyStore) GetFrameworkConfig(context.Context) (*configstoreTables.TableFrameworkConfig, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
+	return s.frameworkConfig, nil
+}
+
+// A cluster peer still holds the old URLs in memory when another node saves new ones.
+func TestReloadFrameworkConfigFromConfigStore_ReplacesInMemoryConfig(t *testing.T) {
+	store := &frameworkConfigOnlyStore{frameworkConfig: &configstoreTables.TableFrameworkConfig{
+		PricingURL: new("https://new.example/pricing"),
+		OpenAPIURL: new("https://new.example/openapi.json"),
+	}}
+	cfg := &lib.Config{ConfigStore: store, FrameworkConfig: &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
+		PricingURL: new("https://old.example/pricing"),
+		OpenAPIURL: new("https://old.example/openapi.json"),
+	}}}
+	server := &BifrostHTTPServer{Config: cfg}
+
+	require.NoError(t, server.ReloadFrameworkConfigFromConfigStore(context.Background()))
+	assert.Equal(t, "https://new.example/pricing", *cfg.FrameworkConfig.Pricing.PricingURL)
+	assert.Equal(t, "https://new.example/openapi.json", *cfg.FrameworkConfig.Pricing.OpenAPIURL)
+
+	store.frameworkConfig = nil
+	require.Error(t, server.ReloadFrameworkConfigFromConfigStore(context.Background()))
+	assert.Equal(t, "https://new.example/pricing", *cfg.FrameworkConfig.Pricing.PricingURL, "a failed reload keeps the live config")
+}
+
+// Without the lock, a save that finishes during the read would be overwritten by the older row.
+func TestReloadFrameworkConfigFromConfigStore_BlocksSavesWhileReading(t *testing.T) {
+	cfg := &lib.Config{}
+	cfg.ConfigStore = &frameworkConfigOnlyStore{
+		frameworkConfig: &configstoreTables.TableFrameworkConfig{},
+		onRead: func() {
+			assert.False(t, cfg.FrameworkConfigMu.TryLock(), "a save must wait for the reload")
+			if assert.True(t, cfg.Mu.TryRLock(), "requests must not wait for the store") {
+				cfg.Mu.RUnlock()
+			}
+		},
+	}
+	require.NoError(t, (&BifrostHTTPServer{Config: cfg}).ReloadFrameworkConfigFromConfigStore(context.Background()))
+	require.True(t, cfg.FrameworkConfigMu.TryLock(), "the reload releases the lock")
+	cfg.FrameworkConfigMu.Unlock()
+}
+
+// A second call must wait until the first has applied its config, or the older one could be applied last.
+func TestUpdateSyncConfig_RunsOneAtATime(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	file := filepath.Join(t.TempDir(), "empty.json")
+	require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
+	catalog := modelcatalog.NewTestCatalogWithDatasheet(datasheet.New(nil, noopTestLogger{}, datasheet.Config{}))
+	server := &BifrostHTTPServer{Config: &lib.Config{
+		ModelCatalog: catalog,
+		FrameworkConfig: &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
+			PricingURL:             new("file://" + file),
+			ModelParametersURL:     new("file://" + file),
+			LiveModelsSyncInterval: new(int64(0)),
+		}},
+	}}
+	applied := false
+	catalog.SetAfterSyncHook(func(context.Context) {
+		applied = true
+		assert.False(t, server.syncConfigMu.TryLock(), "the lock is held while the catalog applies the config")
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, server.UpdateSyncConfig(ctx))
+	require.True(t, applied)
+	require.True(t, server.syncConfigMu.TryLock(), "the lock is released afterwards")
+	server.syncConfigMu.Unlock()
 }
 
 // reloadSnapshotTracer hands a fixed accumulated response to cancelled-stream estimation.

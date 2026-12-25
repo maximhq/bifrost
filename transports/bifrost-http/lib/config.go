@@ -748,7 +748,10 @@ type Config struct {
 	muMCP           sync.RWMutex
 	muWebhooks      sync.RWMutex
 	muEnabledAgents sync.RWMutex
-	client          *bifrost.Bifrost
+
+	FrameworkConfigMu sync.Mutex // orders framework config store access with publication; take before Mu
+
+	client *bifrost.Bifrost
 
 	configPath string
 
