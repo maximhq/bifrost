@@ -335,7 +335,7 @@ func ptr[T any](v T) *T { return &v }
 // keeps token and request windows that a rate limit cannot show.
 func TestAnEditOfALimitKeepsWhatItLeavesOut(t *testing.T) {
 	ten, twenty, few, many, requests := 10.0, 20.0, int64(100), int64(9000), int64(50)
-	hour, day := "1h", "1d"
+	hour, day, week := "1h", "1d", "1w"
 	stored := LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{
 		{ID: "d", Reset: "1d", Cost: &ten, Tokens: &many}, {ID: "h", Reset: "1h", Tokens: &few, Requests: &requests},
 	}}
@@ -355,8 +355,17 @@ func TestAnEditOfALimitKeepsWhatItLeavesOut(t *testing.T) {
 			{ID: "d", Reset: "1d", Cost: &ten, Tokens: &few}}}},
 		"a rate limit that says nothing of cached reads": {V2LimitEdit{RateLimit: &TableRateLimit{RequestMaxLimit: &requests, RequestResetDuration: &hour, KeepStoredExcludeCachedReadTokens: true}},
 			LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}, {Reset: "1h", Requests: &requests}}}},
-		"no rate limit": {V2LimitEdit{RateLimit: &TableRateLimit{}}, LimitConfig{Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}}}},
+		"the token cap the rate limit shows": {V2LimitEdit{RateLimit: &TableRateLimit{TokenMaxLimit: &requests, TokenResetDuration: &hour}}, LimitConfig{Windows: []LimitWindowConfig{
+			{ID: "d", Reset: "1d", Cost: &ten, Tokens: &many}, {Reset: "1h", Tokens: &requests}}}},
+		"the token cap the rate limit shows, on another period": {V2LimitEdit{RateLimit: &TableRateLimit{TokenMaxLimit: &few, TokenResetDuration: &week}}, LimitConfig{Windows: []LimitWindowConfig{
+			{ID: "d", Reset: "1d", Cost: &ten, Tokens: &many}, {Reset: "1w", Tokens: &few}}}},
+		"no rate limit": {V2LimitEdit{RateLimit: &TableRateLimit{KeepStoredExcludeCachedReadTokens: true}}, LimitConfig{Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}}}},
 	} {
 		t.Run(name, func(t *testing.T) { require.Equal(t, tc.want, stored.EditV2(tc.edit)) })
 	}
+
+	// Without a token or request cap there is no rate limit whose way with cached reads a new one could keep.
+	budget := LimitConfig{ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}}}
+	require.Equal(t, LimitConfig{Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}, {Reset: "1h", Tokens: &few}}},
+		budget.EditV2(V2LimitEdit{RateLimit: &TableRateLimit{TokenMaxLimit: &few, TokenResetDuration: &hour, KeepStoredExcludeCachedReadTokens: true}}))
 }

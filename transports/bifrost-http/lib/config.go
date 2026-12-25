@@ -5002,12 +5002,12 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	// hash is not updated on UI/API edits, so a hash match cannot prove the DB row
 	// is unchanged; forcing the sync reverts UI drift back to the file values.
 	forceFileSync := configData.isConfigJSONSourceOfTruth()
-	// The limits of the global scope have windows and are saved by globalLimits; nil without a store, whose boot copy
+	// The limits of the global scope have windows and are saved by limits; nil without a store, whose boot copy
 	// keeps the file's entries for the live store to read.
-	var globalLimits *globalLimitSync
+	var limits *limitSync
 	if tx != nil {
 		var err error
-		if globalLimits, err = newGlobalLimitSync(ctx, tx, governanceConfig); err != nil {
+		if limits, err = newLimitSync(ctx, tx, governanceConfig, configData.Governance, forceFileSync); err != nil {
 			return nil, err
 		}
 	}
@@ -5419,19 +5419,19 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	config.boot.governance.PricingOverrides = append(governanceConfig.PricingOverrides, pricingOverridesToAdd...)
 	config.boot.governance.ModelConfigs = append(governanceConfig.ModelConfigs, changes.modelConfigsToAdd...)
 	config.boot.governance.Providers = append(governanceConfig.Providers, changes.providersToAdd...)
-	if globalLimits != nil {
+	if limits != nil {
 		var protected map[string]bool
 		if guard != nil {
 			protected = guard.protected
 		}
-		if err := globalLimits.split(ctx, tx, configData, protected, changes); err != nil {
+		if err := limits.split(ctx, tx, configData, protected, func(string, string) bool { return false }, changes); err != nil {
 			return nil, err
 		}
 		// Locked with the others: they are deleted once their owners no longer name them.
-		for _, id := range globalLimits.takenBudgets {
+		for _, id := range limits.takenBudgets {
 			before.Budgets = append(before.Budgets, configstoreTables.TableBudget{ID: id})
 		}
-		for _, id := range globalLimits.takenRateLimits {
+		for _, id := range limits.takenRateLimits {
 			before.RateLimits = append(before.RateLimits, configstoreTables.TableRateLimit{ID: id})
 		}
 	}
@@ -5481,14 +5481,14 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			return nil, err
 		}
 	}
-	if globalLimits != nil {
-		if err := globalLimits.removeTakenRows(ctx, config.ConfigStore, tx, locks); err != nil {
+	if limits != nil {
+		if err := limits.removeTakenRows(ctx, config.ConfigStore, tx, locks); err != nil {
 			return nil, err
 		}
-		if err := globalLimits.save(ctx, config.ConfigStore, tx); err != nil {
+		if err := limits.save(ctx, config.ConfigStore, tx); err != nil {
 			return nil, err
 		}
-		globalLimits.withoutGlobal(config.boot.governance)
+		limits.withoutLimits(config.boot.governance)
 	}
 	if configData.isConfigJSONSourceOfTruth() {
 		if err := pruneGovernanceConfigToFile(ctx, config, configData, tx, locks, guard); err != nil {

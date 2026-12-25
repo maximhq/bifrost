@@ -143,7 +143,7 @@ func storedLimits(t *testing.T, config *Config) map[string][]string {
 }
 
 // limitFileText is the governance section of a file that limits the openai provider, gpt-4o there, a key
-// and the key's openai, each to cap dollars and cap tokens. The key and its openai name one rate limit.
+// and the key's openai, each to cap cost and cap tokens. The key and its openai name one rate limit.
 // budgets says how the key and its openai state their budgets: "listed", "empty", or "left out".
 // description is the key's own.
 func limitFileText(cap int, budgets, description string) string {
@@ -215,10 +215,10 @@ func backToVersion2(t *testing.T, config *Config) {
 	ctx, db, now := context.Background(), config.ConfigStore.DB(), time.Now()
 	rows := &configstore.GovernanceConfig{}
 	require.NoError(t, db.Select("name").Find(&rows.Providers).Error)
-	limits, err := configstore.LockScopeLimits(ctx, db, configstore.LimitModelConfigScopes()...)
+	limits, err := configstore.LockScopeLimits(ctx, db, nil, configstore.LimitModelConfigScopes()...)
 	require.NoError(t, err)
 	for i := range limits {
-		showStoredLimit(&limits[i], rows)
+		showStoredLimit(&limits[i], rows, nil)
 	}
 	ofProvider, inUse := map[string]bool{}, map[string]bool{}
 	for _, p := range rows.Providers {
@@ -359,8 +359,6 @@ func TestAStartGoesOnWithoutWhatAnEntryNamesInVain(t *testing.T) {
 			map[string][]string{"gpt-4o": {"a 10/1d used 3", "b 20/2d used 3"}}, []string{`model config "m" (global model gpt-4o) names rate limit "r"`}},
 		{"a provider's budget is gone", SourceOfTruthConfigJSON, []string{budgets("a", "b"), provider}, []string{budgets("a"), provider},
 			map[string][]string{}, []string{`global provider openai names budget "b"`}},
-		{"a provider names the budget a key's entry states", "", nil, []string{section("virtual_keys", `{"id": "ci", "name": "ci", "value": "sk-bf-ci", `+budgets("b")+`}`), provider},
-			map[string][]string{"ci: *": {"b 10/1d used 0"}}, []string{`budget "b" for more than one owner: virtual_key ci has it, and global provider openai has no budget from it`}},
 		{"a provider names a budget of a model config", "", nil, []string{budgets("a", "b"), rates("r"), config(both), provider},
 			map[string][]string{"gpt-4o": {"a 10/1d used 0", "b 20/2d used 0", "r 100 tokens/1h used 0"}}, []string{`budget "b" for more than one owner: global model gpt-4o has it, and global provider openai has no budget from it`}},
 	} {
@@ -375,7 +373,7 @@ func TestAStartGoesOnWithoutWhatAnEntryNamesInVain(t *testing.T) {
 				require.Equal(t, tc.want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
 				require.Empty(t, log.fatals)
 				for _, line := range tc.errors {
-					require.Contains(t, strings.Join(log.Errors(), " ")+strings.Join(log.Warnings(), " "), line)
+					require.Contains(t, strings.Join(log.Errors(), " "), line)
 				}
 			}
 		})
@@ -718,6 +716,9 @@ func TestAnEditedFileKeepsTheCapsAndUsageItDoesNotTouch(t *testing.T) {
 		return section("model_configs", `{"id":"m","model_name":"gpt-4o"`+links+`}`)
 	}
 	provider := func(links string) string { return section("providers", `{"name":"openai"`+links+`}`) }
+	owned := func(id, field, owner string) string {
+		return fmt.Sprintf(`{"id":%q,"max_limit":10,"reset_duration":"1d",%q:%q}`, id, field, owner)
+	}
 	star := func(links string) string { // the provider's model config for every model, at the provider's own place
 		return section("model_configs", `{"id":"s","model_name":"*","provider":"openai"`+links+`}`)
 	}
@@ -846,6 +847,15 @@ func TestAnEditedFileKeepsTheCapsAndUsageItDoesNotTouch(t *testing.T) {
 			[]string{budgets(budget("b1", 10, "1M"), budget("b2", 20, "1M")), rates(tokens("r", 100, "1h")), provider(`,"budget_id":"b1","rate_limit_id":"r"`), section("model_configs", at("s", "openai", "*", "b2"))},
 			[]string{budgets(budget("b2", 20, "1M")), section("model_configs", at("s", "openai", "gpt-4o", "b2"))},
 			map[string][]string{onProvider: {"b1 10/1M used 3", "r 100 tokens/1h used 4"}, "gpt-4o on openai": {"b2 20/1M used 3"}}},
+		// A budget whose entry changed only in the owner it names stays where it is, unless the file decides.
+		{"a budget nobody has names a model config", split,
+			[]string{budgets(budget("b1", 10, "1d")), rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
+			[]string{budgets(owned("b1", "model_config_id", "m")), rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
+			map[string][]string{onModel: {"r 100 tokens/1h used 4"}}},
+		{"a model config takes a budget that names it to another model", both,
+			[]string{budgets(owned("b1", "model_config_id", "m")), model("")},
+			[]string{budgets(owned("b1", "model_config_id", "m")), section("model_configs", `{"id":"m","model_name":"gpt-4o-mini"}`)},
+			map[string][]string{"gpt-4o-mini": {"b1 10/1d used 3"}}},
 		// A budget or rate limit nothing links any more.
 		{"a provider's budget changes with its section left out", both,
 			[]string{budgets(budget("b1", 10, "1d")), provider(`,"budget_id":"b1"`)},

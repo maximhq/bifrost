@@ -30,7 +30,8 @@ import (
 // limit the save makes takes NewID, when it is set. NewWindowsTakeTheirIDs makes a window under an ID the limit
 // does not hold, which is refused otherwise. An ID that exists already is refused with ErrLimitIDTaken. Such a caller
 // also knows which caps each window was made from: with NewWindowUsage set, a window the save adds starts with what its
-// entry says, by reset period, and with nothing when it has none, in place of the rule for a cap that moves.
+// entry says, by reset period, and with nothing when it has none, in place of the rule for a cap that moves. MovedFrom is where
+// the saved limit is now, for a save that gives it to another owner; the caller has both owners locked.
 type PlacedLimit struct {
 	Provider                  *string
 	Model                     string
@@ -41,6 +42,7 @@ type PlacedLimit struct {
 	NewID                     string
 	NewWindowsTakeTheirIDs    bool
 	NewWindowUsage            map[string]WindowUsage
+	MovedFrom                 *tables.LimitPlace
 }
 
 // WindowUsage is where the usage of a new window comes from: for each unit it caps, a counter of the limit's owner, nil
@@ -142,8 +144,9 @@ func (s *RDBConfigStore) SaveLimit(ctx context.Context, tx *gorm.DB, scope, scop
 	}
 	var row *tables.TableLimit
 	if limitID != "" {
+		owner := cmp.Or(l.MovedFrom, &tables.LimitPlace{Scope: scope, ScopeID: scopeID})
 		var stored tables.TableLimit
-		if err := dbForUpdate(tx.WithContext(ctx)).First(&stored, "id = ? AND scope = ? AND COALESCE(scope_id, '') = ?", limitID, scope, scopeID).Error; err != nil {
+		if err := dbForUpdate(tx.WithContext(ctx)).First(&stored, "id = ? AND scope = ? AND COALESCE(scope_id, '') = ?", limitID, owner.Scope, owner.ScopeID).Error; err != nil {
 			return "", s.parseGormError(err)
 		}
 		row = &stored
@@ -163,10 +166,11 @@ func (s *RDBConfigStore) SaveLimit(ctx context.Context, tx *gorm.DB, scope, scop
 func (s *RDBConfigStore) saveLimitAt(ctx context.Context, tx *gorm.DB, scope, scopeID string, row *tables.TableLimit, l *PlacedLimit, now time.Time) (string, error) {
 	write := tx.WithContext(ctx).Save
 	if row == nil {
-		row, write = &tables.TableLimit{ID: cmp.Or(l.NewID, uuid.NewString()), Scope: scope, CreatedAt: now}, tx.WithContext(ctx).Create
-		if scopeID != "" {
-			row.ScopeID = &scopeID
-		}
+		row, write = &tables.TableLimit{ID: cmp.Or(l.NewID, uuid.NewString()), CreatedAt: now}, tx.WithContext(ctx).Create
+	}
+	row.Scope, row.ScopeID = scope, nil
+	if scopeID != "" {
+		row.ScopeID = &scopeID
 	}
 	switched := row.CalendarAligned != l.Config.CalendarAligned
 	row.Provider, row.Model = l.Provider, placeOf(l.Provider, l.Model).model
@@ -183,8 +187,8 @@ func (s *RDBConfigStore) saveLimitAt(ctx context.Context, tx *gorm.DB, scope, sc
 		return "", ErrLimitIDTaken
 	}
 	if switched {
-		if err := s.markCalendarSwitch(ctx, tx, row, now); err != nil {
-			return "", err
+		if err := markCalendarSwitch(tx.WithContext(ctx), row, now); err != nil {
+			return "", s.parseGormError(err)
 		}
 	}
 	if err := s.saveLimitWindows(ctx, tx, row, l, switched, now); err != nil {
@@ -196,12 +200,12 @@ func (s *RDBConfigStore) saveLimitAt(ctx context.Context, tx *gorm.DB, scope, sc
 // markCalendarSwitch writes on the stored windows of limit, whose calendar alignment was just changed, what the
 // counters on them read an open period by (TableLimitWindow.CarriedPeriod). It runs before the windows take their
 // new periods, so the period it writes is the one that was rolling.
-func (s *RDBConfigStore) markCalendarSwitch(ctx context.Context, tx *gorm.DB, limit *tables.TableLimit, now time.Time) error {
+func markCalendarSwitch(db *gorm.DB, limit *tables.TableLimit, now time.Time) error {
 	mark := map[string]any{"calendar_aligned_at": nil, "aligned_from_period": nil}
 	if limit.CalendarAligned {
 		mark = map[string]any{"calendar_aligned_at": now, "aligned_from_period": gorm.Expr("reset_period")}
 	}
-	return s.parseGormError(tx.WithContext(ctx).Model(&tables.TableLimitWindow{}).Where("limit_id = ?", limit.ID).UpdateColumns(mark).Error)
+	return db.Model(&tables.TableLimitWindow{}).Where("limit_id = ?", limit.ID).UpdateColumns(mark).Error
 }
 
 // saveLimitWindows makes the windows of limit those of l, as SaveOwnerLimits says. switched is whether the save
@@ -657,6 +661,53 @@ func (s *RDBConfigStore) DeleteLimitOverride(ctx context.Context, tx *gorm.DB, w
 		Delete(&tables.TableLimitOverride{}).Error)
 }
 
+// UpdateOwnerOverride changes the raised cap the owner of a limit has on its window windowID: change gets the window's cost
+// cap as a budget, read under the window's lock, and sets or clears the override on it. An override for a number of
+// cycles counts from the period open now, so every node derives the same number left. It returns the budget as saved, as
+// ModelConfigFromLimit shows it, or ErrNotFound when there is no such window or it caps no cost; a refusal of change saves
+// nothing and is returned as it is.
+func (s *RDBConfigStore) UpdateOwnerOverride(ctx context.Context, windowID string, change func(*tables.TableBudget) error, tx ...*gorm.DB) (*tables.TableBudget, error) {
+	if len(tx) == 0 || tx[0] == nil {
+		var saved *tables.TableBudget
+		err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var err error
+			saved, err = s.UpdateOwnerOverride(ctx, windowID, change, tx)
+			return err
+		})
+		return saved, err
+	}
+	db := tx[0].WithContext(ctx)
+	window, err := s.lockLimitWindow(ctx, db, windowID)
+	if err != nil {
+		return nil, err
+	}
+	var limit tables.TableLimit
+	if err := db.First(&limit, "id = ?", window.LimitID).Error; err != nil {
+		return nil, s.parseGormError(err)
+	}
+	uses, err := savedLimitUse(db, []tables.TableLimit{limit}, []string{limit.ID})
+	if err != nil {
+		return nil, err
+	}
+	budgets := ModelConfigFromLimit(&limit, uses[limit.ID]).Budgets
+	at := slices.IndexFunc(budgets, func(b tables.TableBudget) bool { return b.ID == windowID })
+	if at < 0 {
+		return nil, ErrNotFound
+	}
+	b := &budgets[at]
+	if err := change(b); err != nil {
+		return nil, err
+	}
+	if !b.HasActiveOverride() {
+		return b, s.DeleteLimitOverride(ctx, db, windowID, "", "")
+	}
+	if err := b.SetOverrideAt(b.OverrideAmount, b.OverrideMode, b.OverrideCyclesRemaining, b.WindowStart(time.Now())); err != nil {
+		return nil, err
+	}
+	return b, s.SaveLimitOverride(ctx, db, &tables.TableLimitOverride{WindowID: windowID, Amount: b.OverrideAmount, Mode: b.OverrideMode,
+		CyclesRemaining: b.OverrideCyclesRemaining, CyclesTotal: b.OverrideCyclesTotal, AnchorReset: b.OverrideAnchorReset})
+}
+
 // lockLimitWindow reads the window id and locks it for the rest of tx; ErrNotFound when it is gone.
 func (s *RDBConfigStore) lockLimitWindow(ctx context.Context, tx *gorm.DB, id string) (*tables.TableLimitWindow, error) {
 	var w tables.TableLimitWindow
@@ -907,15 +958,21 @@ type StoredLimit struct {
 // LockScopeLimits returns the limits of every owner of scopes in ID order, locked for the rest of tx. It is for a caller
 // that works out what all of them become from another source, as the config.json sync does. The provider rows are locked
 // first, as a save of a provider's limit and a provider delete lock theirs before the limit: the caller may write one
-// (ReleaseKeptLimits) with the limits locked, which would deadlock with them otherwise.
-func LockScopeLimits(ctx context.Context, tx *gorm.DB, scopes ...string) ([]StoredLimit, error) {
+// (ReleaseKeptLimits) with the limits locked, which would deadlock with them otherwise. Owners with a row of their own
+// are locked by the caller before, as in SaveOwnerLimits. Of scopes with many owners, scopeIDs names the ones wanted;
+// nil is all.
+func LockScopeLimits(ctx context.Context, tx *gorm.DB, scopeIDs []string, scopes ...string) ([]StoredLimit, error) {
 	db := tx.WithContext(ctx)
 	var providers []uint
 	if err := dbForUpdate(db).Model(&tables.TableProvider{}).Order("name").Pluck("id", &providers).Error; err != nil {
 		return nil, err
 	}
 	var limits []tables.TableLimit
-	if err := dbForUpdate(db).Where("scope IN ?", scopes).Order("id").Find(&limits).Error; err != nil {
+	q := dbForUpdate(db).Where("scope IN ?", scopes)
+	if scopeIDs != nil {
+		q = q.Where(queryscope.InStrings(db, "COALESCE(scope_id, '')", scopeIDs))
+	}
+	if err := q.Order("id").Find(&limits).Error; err != nil {
 		return nil, err
 	}
 	out, ids, at := make([]StoredLimit, len(limits)), make([]string, len(limits)), make(map[string]int, len(limits))
@@ -950,6 +1007,18 @@ func LockScopeLimits(ctx context.Context, tx *gorm.DB, scopes ...string) ([]Stor
 		}
 	}
 	return out, nil
+}
+
+// LimitScopeIDsOf returns the owners in scope whose limits have one of these IDs, or a window or an entry of version 2 with
+// one of them.
+func LimitScopeIDsOf(ctx context.Context, tx *gorm.DB, scope string, ids []string) ([]string, error) {
+	db := tx.WithContext(ctx)
+	named := db.Where(queryscope.InStrings(db, "id", ids)).
+		Or("id IN (?)", db.Model(&tables.TableLimitWindow{}).Select("limit_id").Where(queryscope.InStrings(db, "id", ids))).
+		Or("id IN (?)", db.Model(&tables.TableLimitV2Row{}).Select("limit_id").Where(queryscope.InStrings(db, "v2_id", ids)))
+	var owners []string
+	err := db.Model(&tables.TableLimit{}).Where("scope = ? AND scope_id IS NOT NULL", scope).Where(named).Distinct().Pluck("scope_id", &owners).Error
+	return owners, err
 }
 
 // ReleaseKeptLimits lets other owners have the budgets and rate limits with these IDs again: a kept row that names one
@@ -1161,23 +1230,32 @@ func savedLimitUse(db *gorm.DB, limits []tables.TableLimit, ids []string) (map[s
 	return out, nil
 }
 
-// savedWindowUse is w with what counter, the row saved for the limit's owner or nil, says was used. No row stands for no
-// usage in the period now is in, and a row last cleared before the window's Reset Usage for none in its own.
+// savedWindowUse is w with what counter, the row saved for the limit's owner or nil, says was used in the period now is
+// in: nothing without a row, once that period has ended, or when the row was last cleared before the window's Reset Usage.
 func savedWindowUse(w tables.TableLimitWindow, aligned bool, counter *tables.TableLimitCounter, override *tables.TableLimitOverride, now time.Time) tables.LimitWindowUse {
 	use := tables.LimitWindowUse{TableLimitWindow: w, Override: override}
 	calendar := aligned && tables.IsCalendarAlignableDuration(w.ResetPeriod)
+	anchor, length := w.CreatedAt, tables.ResetLength(w.ResetPeriod)
+	if counter != nil && counter.PeriodsFrom != nil {
+		anchor = *counter.PeriodsFrom
+	}
+	current := tables.RollingWindowStart(anchor, length, now)
+	if calendar {
+		current = tables.GetCalendarPeriodStart(w.ResetPeriod, now, w.ResetConfig.QuarterStart())
+	}
 	if counter != nil && counter.WindowStart != nil {
 		use.Cost, use.Tokens, use.Requests, use.Start = counter.Cost, counter.Tokens, counter.Requests, *counter.WindowStart
-		if _, boundary, ok := w.CarriedPeriod(w.CreatedAt); ok && use.Start.Before(boundary) {
+		if _, boundary, ok := w.CarriedPeriod(anchor); ok && use.Start.Before(boundary) {
 			use.Start = boundary
 		}
 		if counter.UsageResetAt != nil {
 			use.ClearedAt = counter.UsageResetAt.UnixNano()
 		}
-	} else if calendar {
-		use.Start = tables.GetCalendarPeriodStart(w.ResetPeriod, now, w.ResetConfig.QuarterStart())
+		if calendar && current.After(use.Start) || !calendar && length > 0 && tables.RollingResetDue(anchor, use.Start, current, length) {
+			use.Cost, use.Tokens, use.Requests, use.Start, use.ClearedAt = 0, 0, 0, current, max(use.ClearedAt, current.UnixNano())
+		}
 	} else {
-		use.Start = tables.RollingWindowStart(w.CreatedAt, tables.ResetLength(w.ResetPeriod), now)
+		use.Start = current
 	}
 	if w.UsageResetAt != nil && w.UsageResetAt.UnixNano() > use.ClearedAt {
 		use.Cost, use.Tokens, use.Requests, use.ClearedAt = 0, 0, 0, w.UsageResetAt.UnixNano()
@@ -1193,8 +1271,8 @@ type ModelConfigLimitEdit struct {
 }
 
 // SaveModelConfigLimit saves mc, whose scope ModelConfigsAreLimits names, as a limit in tx, and returns it as it is then
-// stored, or nil when edit leaves it no cap: a limit without one is deleted, or never made. mc gives the place, and
-// edit the caps. With create it is a new limit under mc's ID; without, the stored one mc.ID names, ErrNotFound when it is
+// stored, or nil when edit leaves it no cap: a limit without one is deleted, or never made. mc gives the owner and the
+// place, and edit the caps. With create it is a new limit under mc's ID; without, the stored one mc.ID names, ErrNotFound when it is
 // gone. What edit leaves out is taken from the limit as tx reads it, locked, so of two edits at once none undoes the other.
 // It errors as saving mc's own row did for a model config the table refuses, and saves limits by the rules of
 // SaveOwnerLimits otherwise.
@@ -1207,10 +1285,7 @@ func SaveModelConfigLimit(ctx context.Context, store ConfigStore, tx *gorm.DB, m
 	}
 	db := tx.WithContext(ctx)
 	if mc.Provider != nil {
-		// A delete of the provider takes the limits that name it along, so the two wait for each other. A provider
-		// set up through the environment has no row.
-		var provider tables.TableProvider
-		if err := dbForUpdate(db).Select("id").First(&provider, "name = ?", *mc.Provider).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := HoldProviders(ctx, tx, *mc.Provider); err != nil {
 			return nil, err
 		}
 	}
@@ -1238,6 +1313,39 @@ func SaveModelConfigLimit(ctx context.Context, store ConfigStore, tx *gorm.DB, m
 		return nil, ErrNotFound
 	}
 	return &shown[0], nil
+}
+
+// HoldProviders keeps the providers of these names from being deleted until tx ends: a delete takes the limits that name
+// its provider along, so it waits for a save of one, or the save for it. Saves do not wait for each other. A provider set
+// up through the environment has no row.
+func HoldProviders(ctx context.Context, tx *gorm.DB, names ...string) error {
+	q := tx.WithContext(ctx)
+	if q.Dialector.Name() == "postgres" {
+		q = q.Clauses(clause.Locking{Strength: "SHARE"})
+	}
+	var held []tables.TableProvider
+	return q.Select("id").Where(queryscope.InStrings(q, "name", names)).Order("name").Find(&held).Error
+}
+
+// SwitchOwnerLimitsCalendar turns the calendar alignment of every limit of the owner (scope, scopeID) on or off in the
+// transaction that saves the owner's own switch. An open period goes on in the new grid with its usage, as when the
+// limit itself is saved with the switch.
+func SwitchOwnerLimitsCalendar(ctx context.Context, tx *gorm.DB, scope, scopeID string, aligned bool) error {
+	db, now := tx.WithContext(ctx), time.Now().UTC().Truncate(time.Microsecond)
+	var limits []tables.TableLimit
+	if err := dbForUpdate(db).Where("scope = ? AND COALESCE(scope_id, '') = ? AND calendar_aligned <> ?", scope, scopeID, aligned).Order("id").Find(&limits).Error; err != nil {
+		return err
+	}
+	for i := range limits {
+		limits[i].CalendarAligned, limits[i].UpdatedAt = aligned, now
+		if err := db.Save(&limits[i]).Error; err != nil {
+			return err
+		}
+		if err := markCalendarSwitch(db, &limits[i], now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // lockLimitConfig locks the limit id and returns it as a save takes it, ErrNotFound when there is none.

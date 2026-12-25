@@ -87,7 +87,7 @@ func governanceOf(t *testing.T, config *Config) *configstore.GovernanceConfig {
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	require.NoError(t, config.ConfigStore.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
-		_, err := newGlobalLimitSync(context.Background(), tx, stored)
+		_, err := newLimitSync(context.Background(), tx, stored, stored, true)
 		return err
 	}))
 	return stored
@@ -136,11 +136,12 @@ func configText(c tables.LimitConfig) string {
 }
 
 // limitsInFiles are governance sections and the limits they declare, as limitText writes them. law is what they are when
-// the file decides, nil when that is the same. warns are parts of the warnings, in order.
+// the file decides, nil when that is the same. warns and fails are parts of the warnings and of the errors
+// for the log, in order.
 var limitsInFiles = []struct {
-	name, file string
-	want, law  []string
-	warns      []string
+	name, file   string
+	want, law    []string
+	warns, fails []string
 }{
 	{name: "a key's own budgets and rate limit, one window a period, and nothing from model_budgets",
 		file: `{"rate_limits": [{"id": "r", "token_max_limit": 9, "token_reset_duration": "1d", "request_max_limit": 3, "request_reset_duration": "1h"}],
@@ -164,7 +165,7 @@ var limitsInFiles = []struct {
 	{name: "a budget one key declares and the budgets section gives to another",
 		file: `{"budgets": [{"id": "b1", "max_limit": 2, "reset_duration": "1d", "virtual_key_id": "ci"}],
 			"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci"}, {"id": "zz", "name": "zz", "value": "sk-bf-zz", "budgets": [{"id": "b1", "max_limit": 7, "reset_duration": "1M"}]}]}`,
-		want: []string{"virtual_key ci = derived | b1 1d cost 2"}, law: []string{"virtual_key zz = derived | b1 1M cost 7"}, warns: []string{"more than one owner"}},
+		want: []string{"virtual_key ci = derived | b1 1d cost 2"}, law: []string{"virtual_key zz = derived | b1 1M cost 7"}, fails: []string{"more than one owner"}},
 	{name: "a key's model config, whose calendar and rate limit go before the key's",
 		file: `{"budgets": [{"id": "b1", "max_limit": 10, "reset_duration": "1d"}],
 			"rate_limits": [{"id": "r1", "token_max_limit": 9, "token_reset_duration": "1d"}, {"id": "r2", "token_max_limit": 5, "token_reset_duration": "1d"}],
@@ -183,6 +184,10 @@ var limitsInFiles = []struct {
 			"providers": [{"name": "openai", "budget_id": "pb", "rate_limit_id": "pr"}],
 			"model_configs": [{"id": "mc", "model_name": "*", "provider": "openai", "calendar_aligned": true, "budget_ids": ["mb", "mb2"], "rate_limit_id": "mr"}]}`,
 		want: []string{"global provider openai = mc calendar cached | mb 1d cost 7 tokens 9 | mb2 1M cost 80 |  1h tokens 5"}},
+	{name: "a budget a key and its model config for every model both name",
+		file: `{"budgets": [{"id": "b", "max_limit": 7, "reset_duration": "1d"}], "virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "budgets": [{"id": "b", "max_limit": 7, "reset_duration": "1d"}]}],
+			"model_configs": [{"id": "mc", "model_name": "*", "scope": "virtual_key", "scope_id": "ci", "budget_ids": ["b"]}]}`,
+		want: []string{"virtual_key ci = mc | b 1d cost 7"}},
 	{name: "a provider alone",
 		file: `{"budgets": [{"id": "pb", "max_limit": 10, "reset_duration": "1d"}], "rate_limits": [{"id": "pr", "token_max_limit": 9, "token_reset_duration": "1h"}],
 			"providers": [{"name": "openai", "budget_id": "pb", "rate_limit_id": "pr"}]}`,
@@ -200,7 +205,7 @@ var limitsInFiles = []struct {
 	{name: "a budget of two model configs, the last of which has it",
 		file:  `{"budgets": [{"id": "b1", "max_limit": 2, "reset_duration": "1d"}], "model_configs": [{"id": "m2", "model_name": "gpt-4o", "budget_ids": ["b1"]}, {"id": "m1", "model_name": "gpt-4", "budget_ids": ["b1", " b1 ", ""]}]}`,
 		want:  []string{"global model gpt-4 = m1 | b1 1d cost 2"},
-		warns: []string{"global model gpt-4 has it, and global model gpt-4o has no"}},
+		fails: []string{"global model gpt-4 has it, and global model gpt-4o has no"}},
 	{name: "two model configs of one place, of which the higher ID counts",
 		file: `{"budgets": [{"id": "b1", "max_limit": 2, "reset_duration": "1d"}, {"id": "b2", "max_limit": 3, "reset_duration": "1d"}],
 			"model_configs": [{"id": "m2", "model_name": "*", "budget_ids": ["b1"]}, {"id": "m1", "model_name": "*", "budget_ids": ["b2"]}]}`,
@@ -222,10 +227,11 @@ func TestLimitsAFileDeclares(t *testing.T) {
 	for _, c := range limitsInFiles {
 		for _, mode := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
 			t.Run(mode+"/"+c.name, func(t *testing.T) {
-				var warns []string
-				set, err := declaredLimits(fileAgainst(t, mode, c.file, configuredProviders()), configuredProviders(), nil, nil, func(format string, args ...any) {
-					warns = append(warns, fmt.Sprintf(format, args...))
-				}, t.Logf)
+				var warns, fails []string
+				into := func(lines *[]string) func(string, ...any) {
+					return func(format string, args ...any) { *lines = append(*lines, fmt.Sprintf(format, args...)) }
+				}
+				set, err := declaredLimits(fileAgainst(t, mode, c.file, configuredProviders()), configuredProviders(), nil, nil, nil, into(&warns), into(&fails))
 				require.NoError(t, err)
 				want := c.want
 				if mode == SourceOfTruthConfigJSON && c.law != nil {
@@ -240,6 +246,10 @@ func TestLimitsAFileDeclares(t *testing.T) {
 				for i := range warns {
 					assert.Contains(t, warns[i], c.warns[i])
 				}
+				require.Len(t, fails, len(c.fails), "%v", fails)
+				for i := range fails {
+					assert.Contains(t, fails[i], c.fails[i])
+				}
 			})
 		}
 	}
@@ -251,7 +261,7 @@ func TestAFileLimitNamesTheEntriesItWasMadeFrom(t *testing.T) {
 	data := fileAgainst(t, SourceOfTruthSplit, `{"budgets": [{"id": "pb", "max_limit": 7, "reset_duration": "1d"}, {"id": "mb", "max_limit": 8, "reset_duration": "1d"}],
 		"rate_limits": [{"id": "pr", "token_max_limit": 9, "token_reset_duration": "1d"}], "providers": [{"name": "openai", "budget_id": "pb", "rate_limit_id": "pr"}],
 		"model_configs": [{"id": "mc", "model_name": "*", "provider": "openai", "budget_ids": ["mb"]}]}`, configuredProviders())
-	set, err := declaredLimits(data, configuredProviders(), nil, nil, t.Logf, t.Logf)
+	set, err := declaredLimits(data, configuredProviders(), nil, nil, nil, t.Logf, t.Logf)
 	require.NoError(t, err)
 	require.Len(t, set.Limits, 1)
 	g := data.Governance
@@ -310,7 +320,7 @@ func TestWhatAFileTakesFromTheDatabase(t *testing.T) {
 	} {
 		t.Run(c.mode+"/"+c.name, func(t *testing.T) {
 			var fails []string
-			set, err := declaredLimits(fileAgainst(t, c.mode, c.file, stored), stored, c.protected, c.governed, t.Logf,
+			set, err := declaredLimits(fileAgainst(t, c.mode, c.file, stored), stored, c.protected, c.governed, nil, t.Logf,
 				func(format string, args ...any) { fails = append(fails, fmt.Sprintf(format, args...)) })
 			if c.err != "" {
 				require.ErrorContains(t, err, c.err)
@@ -326,7 +336,7 @@ func TestWhatAFileTakesFromTheDatabase(t *testing.T) {
 			assert.Equal(t, c.want, got)
 		})
 	}
-	_, err := declaredLimits(&ConfigData{}, stored, nil, nil, t.Logf, t.Logf)
+	_, err := declaredLimits(&ConfigData{}, stored, nil, nil, nil, t.Logf, t.Logf)
 	require.Error(t, err, "a file without a governance section")
 }
 
@@ -493,7 +503,7 @@ func TestCapsAFileLeavesOut(t *testing.T) {
 					stored = governanceOf(t, config)
 				})
 				data := fileAgainst(t, mode, c.file, stored)
-				set, err := declaredLimits(data, stored, nil, nil, t.Logf, t.Logf)
+				set, err := declaredLimits(data, stored, nil, nil, nil, t.Logf, t.Logf)
 				require.NoError(t, err)
 				f.start(c.file, func(config *Config) { after = governanceOf(t, config) })
 				require.Empty(t, log.fatals)
@@ -534,7 +544,7 @@ func TestWindowsAFileMoves(t *testing.T) {
 		"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "budgets": [{"id": "stays", "max_limit": 1, "reset_duration": "1d"}, {"id": "new", "max_limit": 1, "reset_duration": "1M"}],
 			"rate_limit": {"id": "r", "token_max_limit": 9, "token_reset_duration": "1w"},
 			"provider_configs": [{"provider": "openai", "allowed_models": ["*"], "budgets": [{"id": "to-its-provider", "max_limit": 1, "reset_duration": "1d"}]}]}]}`, configuredProviders()),
-		configuredProviders(), nil, nil, t.Logf, t.Logf)
+		configuredProviders(), nil, nil, nil, t.Logf, t.Logf)
 	require.NoError(t, err)
 	ci, model := "ci", func(name string) tables.LimitPlace {
 		return tables.LimitPlace{Scope: tables.ModelConfigScopeGlobal, Model: name}
@@ -573,11 +583,57 @@ func TestCapsAFileHasNoSayIn(t *testing.T) {
 		{name: "a model", place: tables.LimitPlace{Scope: tables.ModelConfigScopeGlobal, Model: "gpt-4o"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			set, err := declaredLimits(file, stored, c.protected, c.governed, t.Logf, t.Logf)
+			set, err := declaredLimits(file, stored, c.protected, c.governed, nil, t.Logf, t.Logf)
 			require.NoError(t, err)
 			for _, kind := range []string{"budget", "rate_limit"} {
 				assert.Equal(t, c.want, set.keeps(c.place, tables.TableLimitV2Row{Kind: kind}, false, false), kind)
 			}
+		})
+	}
+}
+
+// TestADescribedOwnersLimitsAreStoredWithWindows checks that the description of a kind of owner is all that decides how its
+// limits are stored: described with windows, a team's and a customer's entries become limits with windows, which a start on
+// the same file leaves alone, an edited cap changes in place, and an entry that is left out takes along.
+func TestADescribedOwnersLimitsAreStoredWithWindows(t *testing.T) {
+	was := slices.Clone(limitOwners)
+	t.Cleanup(func() { limitOwners = was })
+	limitOwners = slices.Clone(limitOwners)
+	for i := range limitOwners {
+		limitOwners[i].windows = true
+	}
+	file := func(cap int) string {
+		return fmt.Sprintf(`{
+	"budgets": [{"id": "listed", "max_limit": %[1]d, "reset_duration": "1M", "team_id": "ml"}, {"id": "linked", "max_limit": %[1]d, "reset_duration": "1M"}],
+	"rate_limits": [{"id": "team-rate", "token_max_limit": %[1]d, "token_reset_duration": "1h"}, {"id": "customer-rate", "token_max_limit": %[1]d, "token_reset_duration": "1h"}],
+	"teams": [{"id": "ml", "name": "ml %[1]d", "rate_limit_id": "team-rate", "budgets": [{"id": "own", "max_limit": %[1]d, "reset_duration": "1d"}]}],
+	"customers": [{"id": "acme", "name": "acme", "budget_id": "linked", "rate_limit_id": "customer-rate"}]
+}`, cap)
+	}
+	team := func(cap, cost, tokens int) []string {
+		return []string{fmt.Sprintf("listed %d/1M used %d", cap, cost), fmt.Sprintf("own %d/1d used %d", cap, cost), fmt.Sprintf("team-rate %d tokens/1h used %d", cap, tokens)}
+	}
+	customer := func(cap, cost, tokens int) []string {
+		return []string{fmt.Sprintf("customer-rate %d tokens/1h used %d", cap, tokens), fmt.Sprintf("linked %d/1M used %d", cap, cost)}
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			require.Equal(t, map[string][]string{"ml: *": team(10, 0, 0), "acme: *": customer(10, 0, 0)}, f.start(file(10), func(config *Config) { useLimits(t, config) }))
+			require.Equal(t, map[string][]string{"ml: *": team(10, 3, 4), "acme: *": customer(10, 3, 4)}, f.start(file(10), nil), "the same file again")
+			require.Equal(t, map[string][]string{"ml: *": team(20, 3, 4), "acme: *": customer(20, 3, 4)}, f.start(file(20), func(config *Config) {
+				var rows int64
+				for _, table := range []any{&tables.TableBudget{}, &tables.TableRateLimit{}} {
+					require.NoError(t, config.ConfigStore.DB().Model(table).Count(&rows).Error)
+					require.Zero(t, rows, "a cap was written as a row of its own")
+				}
+			}), "edited caps")
+			want := map[string][]string{"ml: *": team(20, 3, 4), "acme: *": customer(20, 3, 4)}
+			if mode == SourceOfTruthConfigJSON {
+				delete(want, "acme: *")
+			}
+			dropped := strings.Replace(strings.Replace(file(20), `"customers": [{`, `"customers": [], "were": [{`, 1), `, {"id": "linked", "max_limit": 20, "reset_duration": "1M"}`, ``, 1)
+			require.Equal(t, want, f.start(dropped, nil), "the customer left out")
 		})
 	}
 }
