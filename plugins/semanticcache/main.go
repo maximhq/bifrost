@@ -405,12 +405,13 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	performDirectSearch, performSemanticSearch := plugin.resolveCacheTypes(ctx)
 
 	// An agent turn's answer depends on the tools it may call and the results they returned, which an
-	// embedding of its text does not capture, so such a request is served only an exact repeat.
-	if performSemanticSearch && isAgentTurn(req) {
+	// embedding of its text does not capture, so such a request is served only an exact repeat. The same
+	// goes for a request with media the cache key cannot see.
+	if performSemanticSearch && (isAgentTurn(req) || plugin.hasUnkeyedMedia(state, req)) {
 		performSemanticSearch = false
 		if !performDirectSearch {
 			plugin.clearCacheState(requestID)
-			plugin.logger.Debug("skipping cache: semantic-only lookup requested for a request that uses tools")
+			plugin.logger.Debug("skipping cache: semantic-only lookup requested for a request that uses tools or media the key cannot see")
 			return req, nil, nil
 		}
 	}

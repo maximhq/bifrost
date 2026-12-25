@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -564,52 +566,299 @@ func isResponsesToolCallItem(t schemas.ResponsesMessageType) bool {
 	return false
 }
 
-// extractAttachmentsForCaching collects image/file URLs referenced by the
-// request input in document order. Attachments are part of the cache key —
-// two messages with identical text but different images must not collide.
-// Honors ExcludeSystemPrompt via getInputForCaching. Returns nil for
-// request types without attachment-bearing content blocks.
+// extractAttachmentsForCaching collects the media a request input carries, in
+// document order, as strings that go into the cache key. Attachments are part
+// of the cache key: two messages with identical text but different images,
+// files or audio must not collide. Image and file URLs are kept as they are;
+// inline data, file IDs and anything that changes how a URL is read (detail,
+// media resolution, citations) are folded into a digest, so a large base64
+// payload is hashed without being copied. Honors ExcludeSystemPrompt via
+// getInputForCaching. Returns nil for request types without attachment-bearing
+// content blocks.
 func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schemas.BifrostRequest) []string {
+	var attachments []string
+	plugin.walkMediaBlocks(state, req, func(keys []string, _ bool) {
+		attachments = append(attachments, keys...)
+	})
+	return attachments
+}
+
+// hasUnkeyedMedia reports whether the request carries a media block the cache key cannot fully see: a
+// block that adds nothing to the key, or one with a field this plugin does not read. Its text alone
+// cannot tell it from another request, so it is served only an exact repeat, as an agent turn is.
+func (plugin *Plugin) hasUnkeyedMedia(state *cacheState, req *schemas.BifrostRequest) bool {
+	unkeyed := false
+	plugin.walkMediaBlocks(state, req, func(keys []string, unread bool) {
+		if len(keys) == 0 || unread {
+			unkeyed = true
+		}
+	})
+	return unkeyed
+}
+
+// walkMediaBlocks calls visit once for every media block of a chat or Responses input, in document
+// order, with the cache key strings that block contributes and whether it holds a field the key
+// does not read.
+func (plugin *Plugin) walkMediaBlocks(state *cacheState, req *schemas.BifrostRequest, visit func(keys []string, unread bool)) {
 	switch req.RequestType {
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
 		messages, ok := plugin.getInputForCaching(state, req).([]schemas.ChatMessage)
 		if !ok {
-			return nil
+			return
 		}
-		var attachments []string
 		for _, msg := range messages {
-			if msg.Content == nil || msg.Content.ContentBlocks == nil {
+			if msg.Content == nil {
 				continue
 			}
 			for _, block := range msg.Content.ContentBlocks {
-				if block.ImageURLStruct != nil && block.ImageURLStruct.URL != "" {
-					attachments = append(attachments, block.ImageURLStruct.URL)
+				if isChatMediaBlock(block) {
+					visit(chatMediaKeys(block))
 				}
 			}
 		}
-		return attachments
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
 		messages, ok := plugin.getInputForCaching(state, req).([]schemas.ResponsesMessage)
 		if !ok {
-			return nil
+			return
 		}
-		var attachments []string
 		for _, msg := range messages {
-			if msg.Content == nil || msg.Content.ContentBlocks == nil {
+			if msg.Content == nil {
 				continue
 			}
 			for _, block := range msg.Content.ContentBlocks {
-				if block.ResponsesInputMessageContentBlockImage != nil && block.ResponsesInputMessageContentBlockImage.ImageURL != nil {
-					attachments = append(attachments, *block.ResponsesInputMessageContentBlockImage.ImageURL)
-				}
-				if block.ResponsesInputMessageContentBlockFile != nil && block.ResponsesInputMessageContentBlockFile.FileURL != nil {
-					attachments = append(attachments, *block.ResponsesInputMessageContentBlockFile.FileURL)
+				if isResponsesMediaBlock(block) {
+					visit(responsesMediaKeys(block))
 				}
 			}
 		}
-		return attachments
 	}
-	return nil
+}
+
+func isChatMediaBlock(block schemas.ChatContentBlock) bool {
+	switch block.Type {
+	case schemas.ChatContentBlockTypeImage, schemas.ChatContentBlockTypeFile, schemas.ChatContentBlockTypeInputAudio:
+		return true
+	}
+	return block.ImageURLStruct != nil || block.File != nil || block.InputAudio != nil
+}
+
+func isResponsesMediaBlock(block schemas.ResponsesMessageContentBlock) bool {
+	if isResponsesMediaType(block.Type) {
+		return true
+	}
+	return block.ResponsesInputMessageContentBlockImage != nil || block.ResponsesInputMessageContentBlockFile != nil ||
+		block.Audio != nil || block.AudioURL != nil
+}
+
+// isResponsesMediaType reports whether t is an input block type that carries media, and so may carry a file ID.
+func isResponsesMediaType(t schemas.ResponsesMessageContentBlockType) bool {
+	switch t {
+	case schemas.ResponsesInputMessageContentBlockTypeFile,
+		schemas.ResponsesInputMessageContentBlockTypeImage,
+		schemas.ResponsesInputMessageContentBlockTypeAudio,
+		schemas.ResponsesInputMessageContentBlockTypeVideoReference,
+		schemas.ResponsesInputMessageContentBlockTypeContainer:
+		return true
+	}
+	return false
+}
+
+// hasUnreadFields reports whether a media struct still holds a field after the caller cleared every
+// field the cache key reads. It catches a field a newer core adds to the struct, such as custom file
+// content, which this build cannot name: the block then falls back to exact matching.
+func hasUnreadFields[T any](rest T) bool {
+	return !reflect.ValueOf(rest).IsZero()
+}
+
+func deref(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+// chatMediaKeys returns the cache key strings of one chat media block and whether it holds a field
+// the key does not read. An image URL is kept as it is, so existing image entries keep their key;
+// everything else is a digest. The file name and cache_control are left out: neither changes the
+// answer, and both would split identical content.
+func chatMediaKeys(block schemas.ChatContentBlock) ([]string, bool) {
+	var keys []string
+	unread := false
+	if image := block.ImageURLStruct; image != nil {
+		if image.URL != "" {
+			keys = append(keys, image.URL)
+		}
+		h := newMediaHasher("image")
+		h.url("image_url", image.URL)
+		h.payload("file_id", deref(image.FileID))
+		h.qualifier("detail", deref(image.Detail))
+		if digest := h.sum(); digest != "" {
+			keys = append(keys, digest)
+		}
+		rest := *image
+		rest.URL, rest.FileID, rest.Detail = "", nil, nil
+		unread = unread || hasUnreadFields(rest)
+	}
+	if file := block.File; file != nil {
+		h := newMediaHasher("file")
+		h.payload("file_data", deref(file.FileData))
+		h.payload("file_id", deref(file.FileID))
+		h.payload("file_url", deref(file.FileURL))
+		h.qualifier("file_type", deref(file.FileType))
+		h.citations(block.Citations)
+		if digest := h.sum(); digest != "" {
+			keys = append(keys, digest)
+		}
+		rest := *file
+		rest.FileData, rest.FileID, rest.FileURL, rest.FileType, rest.Filename = nil, nil, nil, nil, nil
+		unread = unread || hasUnreadFields(rest)
+	}
+	if audio := block.InputAudio; audio != nil {
+		h := newMediaHasher("input_audio")
+		h.payload("data", audio.Data)
+		h.qualifier("format", deref(audio.Format))
+		if digest := h.sum(); digest != "" {
+			keys = append(keys, digest)
+		}
+		rest := *audio
+		rest.Data, rest.Format = "", nil
+		unread = unread || hasUnreadFields(rest)
+	}
+	return keys, unread
+}
+
+// responsesMediaKeys returns the cache key strings of one Responses media block and whether it holds
+// a field the key does not read. Image and file URLs are kept as they are, so existing entries keep
+// their key; inline data, IDs and anything that changes how a URL is read are a digest. The ID fields
+// are read only on block types that hold media, so a text or output block never adds an attachment.
+func responsesMediaKeys(block schemas.ResponsesMessageContentBlock) ([]string, bool) {
+	var keys []string
+	unread := false
+	h := newMediaHasher(string(block.Type))
+	if isResponsesMediaType(block.Type) {
+		h.payload("file_id", deref(block.FileID))
+		h.payload("video_id", deref(block.VideoID))
+		h.qualifier("execution", deref(block.Execution))
+	}
+	if image := block.ResponsesInputMessageContentBlockImage; image != nil {
+		if url := deref(image.ImageURL); url != "" {
+			keys = append(keys, url)
+			h.url("image_url", url)
+		}
+		h.qualifier("detail", deref(image.Detail))
+		rest := *image
+		rest.ImageURL, rest.Detail = nil, nil
+		unread = unread || hasUnreadFields(rest)
+	}
+	if file := block.ResponsesInputMessageContentBlockFile; file != nil {
+		if url := deref(file.FileURL); url != "" {
+			keys = append(keys, url)
+			h.url("file_url", url)
+		}
+		h.payload("file_data", deref(file.FileData))
+		h.qualifier("file_type", deref(file.FileType))
+		rest := *file
+		rest.FileData, rest.FileURL, rest.FileType, rest.Filename = nil, nil, nil, nil
+		unread = unread || hasUnreadFields(rest)
+	}
+	if audio := block.Audio; audio != nil {
+		h.payload("data", audio.Data)
+		h.qualifier("format", audio.Format)
+		rest := *audio
+		rest.Data, rest.Format = "", ""
+		unread = unread || hasUnreadFields(rest)
+	}
+	h.payload("audio_url", deref(block.AudioURL))
+	if format := block.AudioFormat; format != nil {
+		h.qualifier("audio_type", format.Type)
+		if format.SampleRate != nil {
+			h.qualifier("audio_sample_rate", strconv.Itoa(*format.SampleRate))
+		}
+	}
+	if resolution := block.MediaResolution; resolution != nil {
+		h.qualifier("media_resolution", resolution.Level)
+		if resolution.NumTokens != nil {
+			h.qualifier("media_resolution_tokens", strconv.Itoa(int(*resolution.NumTokens)))
+		}
+	}
+	if clip := block.VideoMetadata; clip != nil {
+		if clip.FPS != nil {
+			h.qualifier("video_fps", strconv.FormatFloat(*clip.FPS, 'g', -1, 64))
+		}
+		h.qualifier("video_start", deref(clip.StartOffset))
+		h.qualifier("video_end", deref(clip.EndOffset))
+	}
+	h.citations(block.Citations)
+	if digest := h.sum(); digest != "" {
+		keys = append(keys, digest)
+	}
+	return keys, unread
+}
+
+// mediaHasher streams the fields of one media block into an xxhash digest. A
+// payload field says which bytes or which stored file the block points at; a
+// url field is an address that the block's raw URL key already stands for; a
+// qualifier field changes how the model reads the media (format, detail,
+// citations, media resolution). A block with no payload and no URL has no
+// media, and a URL block with no qualifier is covered by its raw URL key, so
+// neither gets a digest. Values are length-prefixed, so two fields can never
+// run into each other.
+type mediaHasher struct {
+	kind         string
+	digest       *xxhash.Digest
+	hasPayload   bool
+	hasURL       bool
+	hasQualifier bool
+}
+
+func newMediaHasher(kind string) *mediaHasher {
+	return &mediaHasher{kind: kind, digest: xxhash.New()}
+}
+
+func (h *mediaHasher) write(name, value string) {
+	_, _ = h.digest.WriteString(name)
+	_, _ = h.digest.WriteString(":")
+	_, _ = h.digest.WriteString(strconv.Itoa(len(value)))
+	_, _ = h.digest.WriteString(":")
+	_, _ = h.digest.WriteString(value)
+}
+
+func (h *mediaHasher) payload(name, value string) {
+	if value == "" {
+		return
+	}
+	h.hasPayload = true
+	h.write(name, value)
+}
+
+func (h *mediaHasher) url(name, value string) {
+	if value == "" {
+		return
+	}
+	h.hasURL = true
+	h.write(name, value)
+}
+
+func (h *mediaHasher) qualifier(name, value string) {
+	if value == "" {
+		return
+	}
+	h.hasQualifier = true
+	h.write(name, value)
+}
+
+func (h *mediaHasher) citations(citations *schemas.Citations) {
+	if citations != nil && citations.Enabled != nil {
+		h.qualifier("citations", strconv.FormatBool(*citations.Enabled))
+	}
+}
+
+// sum returns the digest, or "" when the raw URL key or no key at all stands for the block.
+func (h *mediaHasher) sum() string {
+	if !h.hasPayload && !(h.hasURL && h.hasQualifier) {
+		return ""
+	}
+	return fmt.Sprintf("%s:%x", h.kind, h.digest.Sum64())
 }
 
 // extractChatMessageContent flattens a ChatMessage's content (string or
