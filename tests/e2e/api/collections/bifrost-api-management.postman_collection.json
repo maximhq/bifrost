@@ -11731,7 +11731,16 @@
               "        provider: provider,",
               "        concurrency_and_buffer_size: {concurrency: 1, buffer_size: 1}",
               "      }, function (err, res) {",
-              "        if (!status('temporary standard provider create', err, res, 200)) { return; }",
+              "        if (!status('temporary standard provider create', err, res, 200)) {",
+              "          try {",
+              "            var createErr = res && res.code === 500 ? res.json().error : null;",
+              "            if (createErr && createErr.code === 'saved_not_applied') {",
+              "              providerCreated = true;",
+              "              cleanupProvider();",
+              "            }",
+              "          } catch (e) {}",
+              "          return;",
+              "        }",
               "        providerCreated = true;",
               "        exerciseKey();",
               "      });",
@@ -12928,6 +12937,34 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"coreweave_forge\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            }
+          }
+        },
+        {
+          "name": "uncensoredlabs - provider key secret redaction",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set(\"secret_redaction_fixture\", JSON.stringify({\n  \"provider\": \"uncensoredlabs\",\n  \"key\": {\n    \"value\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n    \"models\": [],\n    \"weight\": 1,\n    \"enabled\": false,\n    \"aliases\": {\n      \"probe\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"env.BIFROST_SECRET_REDACTION_CANARY\",\n        \"project_id\": \"env.BIFROST_SECRET_REDACTION_CANARY\"\n      },\n      \"literal\": {\n        \"model_id\": \"secretvar-test-model\",\n        \"region\": \"us-east-1\",\n        \"project_id\": \"literal-project\"\n      }\n    }\n  }\n}));"
                 ]
               }
             }

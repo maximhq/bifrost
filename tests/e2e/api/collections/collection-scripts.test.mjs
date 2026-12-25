@@ -968,6 +968,21 @@ function simulateRedaction(fixture, mode = "masked", existing = false, auth = fa
       const path = req.url.slice("http://local".length);
       const providerPath = "/api/providers/" + fixture.provider;
       if (req.method === "POST" && path === "/api/providers") {
+        if (mode === "provider-saved-not-applied") {
+          providerExists = true;
+          callback(
+            null,
+            response(
+              { error: { code: "saved_not_applied", message: "Provider saved in database but failed to reload in-memory state" } },
+              500,
+            ),
+          );
+          return;
+        }
+        if (mode === "provider-create-500-non-json") {
+          callback(null, { code: 500, json() { throw new Error("invalid JSON"); }, text: () => SPA_FALLBACK });
+          return;
+        }
         providerExists = true;
         callback(null, response(providerResponse()));
       } else if (req.method === "POST" && path.endsWith("/keys")) {
@@ -1008,7 +1023,12 @@ function simulateRedaction(fixture, mode = "masked", existing = false, auth = fa
     },
   };
   new Function("pm", redactionScript)(pm);
-  assert.ok(state.calls.some((r) => r.method === "DELETE" && r.url.includes("/keys/")), "must attempt key cleanup");
+  const expectKeyCleanup = mode !== "provider-saved-not-applied" && mode !== "provider-create-500-non-json";
+  if (expectKeyCleanup) {
+    assert.ok(state.calls.some((r) => r.method === "DELETE" && r.url.includes("/keys/")), "must attempt key cleanup");
+  } else {
+    assert.ok(!state.calls.some((r) => r.url.includes("/keys")), "must not touch keys when provider create fails");
+  }
   if (mode !== "cleanup-error") assert.strictEqual(savedKey, null, "test key must be removed");
   assert.strictEqual(providerExists, existing, "original provider state must be preserved");
   return state;
@@ -1033,6 +1053,42 @@ for (const mode of ["leaked", "unset", "missing", "missing-ref", "http-error", "
     assert.ok(state.failures.length > 0, `${mode} was falsely accepted`);
   });
 }
+test("redaction cleans up a temporary provider after a 500 saved_not_applied create response", () => {
+  const fixture = redactionFixtures.find((f) => f.provider === "uncensoredlabs");
+  assert.ok(fixture, "uncensoredlabs secret-redaction fixture must exist");
+  const state = simulateRedaction(fixture, "provider-saved-not-applied", false, false);
+  const providerPath = `/api/providers/${fixture.provider}`;
+  assert.ok(
+    state.failures.some((f) => f.name === `${fixture.provider}: temporary standard provider create status`),
+    "failed create assertion must still be recorded",
+  );
+  assert.strictEqual(
+    state.failures.length,
+    1,
+    `only the create status assertion should fail; got ${JSON.stringify(state.failures)}`,
+  );
+  assert.ok(
+    state.calls.some((r) => r.method === "DELETE" && r.url.endsWith(providerPath)),
+    "must DELETE the persisted temporary provider",
+  );
+  assert.ok(
+    state.calls.some((r) => r.method === "GET" && r.url.endsWith(providerPath)),
+    "must verify the temporary provider is removed with a follow-up GET 404",
+  );
+  assert.ok(
+    state.assertions.includes(`${fixture.provider}: temporary provider removed status`),
+    "must assert the follow-up GET returns 404",
+  );
+  assert.ok(!state.calls.some((r) => r.url.includes("/keys")), "must not send any key request");
+});
+test("redaction records create failure without deleting an unpersisted provider on non-JSON 500", () => {
+  const fixture = redactionFixtures.find((f) => f.provider === "uncensoredlabs");
+  assert.ok(fixture, "uncensoredlabs secret-redaction fixture must exist");
+  const state = simulateRedaction(fixture, "provider-create-500-non-json", false, false);
+  assert.ok(state.failures.some((f) => f.name === `${fixture.provider}: temporary standard provider create status`));
+  assert.ok(!state.calls.some((r) => r.method === "DELETE"), "must not DELETE when provider was not saved");
+  assert.ok(!state.calls.some((r) => r.url.includes("/keys")), "must not send any key request");
+});
 // ── Request guards - restore steps for a stored rejected value ───────────────
 // The guards assert that a refused proxy change or catalog URL was not persisted. If a
 // guard regresses and the value is stored, the check fails loudly and a skip-gated PUT
