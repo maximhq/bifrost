@@ -1,8 +1,11 @@
 package gemini
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -155,4 +158,99 @@ func TestGeminiCountTokensRequest_AcceptsSnakeCaseEnvelope(t *testing.T) {
 		assert.Nil(t, r.GenerateContentRequest, "no envelope was sent, so none should be synthesised")
 		assert.Equal(t, "models/gemini-pro", r.Model)
 	})
+}
+
+func unmarshalSingleDeclTool(t *testing.T, payload string) *FunctionDeclaration {
+	t.Helper()
+	var tool Tool
+	require.NoError(t, sonic.Unmarshal([]byte(payload), &tool))
+	require.Len(t, tool.FunctionDeclarations, 1)
+	return tool.FunctionDeclarations[0]
+}
+
+// A function declaration's JSON-schema fields follow the same rule, decoded through the enclosing
+// tool with sonic as the /genai ingress does.
+func TestFunctionDeclaration_JSONSchemaKeySpellings(t *testing.T) {
+	const weatherSchema = `{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}`
+
+	t.Run("camelCase parametersJsonSchema binds", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t,
+			`{"functionDeclarations":[{"name":"get_weather","parametersJsonSchema":`+weatherSchema+`}]}`)
+		assert.NotNil(t, fd.ParametersJSONSchema)
+	})
+
+	t.Run("snake_case parameters_json_schema binds", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t,
+			`{"functionDeclarations":[{"name":"get_weather","parameters_json_schema":`+weatherSchema+`}]}`)
+		schema, ok := fd.ParametersJSONSchema.(map[string]interface{})
+		require.True(t, ok, "expected a schema object, got %T", fd.ParametersJSONSchema)
+		assert.Equal(t, "object", schema["type"])
+		assert.Equal(t, []interface{}{"location"}, schema["required"])
+	})
+
+	t.Run("snake_case response_json_schema binds", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t,
+			`{"functionDeclarations":[{"name":"get_weather","response_json_schema":{"type":"string"}}]}`)
+		assert.NotNil(t, fd.ResponseJSONSchema)
+	})
+
+	t.Run("camelCase wins when both spellings are present", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t, `{"functionDeclarations":[{"name":"get_weather",
+			"parametersJsonSchema":{"type":"object","marker":"camel"},
+			"parameters_json_schema":{"type":"object","marker":"snake"}}]}`)
+		schema, ok := fd.ParametersJSONSchema.(map[string]interface{})
+		require.True(t, ok, "expected a schema object, got %T", fd.ParametersJSONSchema)
+		assert.Equal(t, "camel", schema["marker"])
+	})
+
+	t.Run("explicit camelCase null wins over a snake_case value", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t, `{"functionDeclarations":[{"name":"get_weather",
+			"parametersJsonSchema":null,
+			"parameters_json_schema":{"type":"object","marker":"snake"}}]}`)
+		assert.Nil(t, fd.ParametersJSONSchema)
+	})
+
+	t.Run("explicit snake_case null clears a reused declaration", func(t *testing.T) {
+		var fd FunctionDeclaration
+		require.NoError(t, sonic.Unmarshal([]byte(`{"name":"a","parameters_json_schema":{"type":"object"}}`), &fd))
+		require.NotNil(t, fd.ParametersJSONSchema)
+		require.NoError(t, sonic.Unmarshal([]byte(`{"name":"b","parameters_json_schema":null}`), &fd))
+		assert.Nil(t, fd.ParametersJSONSchema)
+	})
+
+	t.Run("plain parameters still binds", func(t *testing.T) {
+		fd := unmarshalSingleDeclTool(t, `{"function_declarations":[{"name":"get_weather",
+			"parameters":{"type":"OBJECT","properties":{"location":{"type":"STRING"}},"required":["location"]}}]}`)
+		require.NotNil(t, fd.Parameters)
+		assert.Len(t, fd.Parameters.Properties, 1)
+	})
+}
+
+// Decodes a /genai request whose tools use the camelCase schema key.
+func BenchmarkGenerationRequestDecodeCamelCaseTools(b *testing.B) {
+	for _, tools := range []int{1, 16} {
+		b.Run(fmt.Sprintf("tools=%d", tools), func(b *testing.B) {
+			var props []string
+			for i := range 20 {
+				props = append(props, fmt.Sprintf(`"field_%d":{"type":"string","description":"Value of field %d for this call"}`, i, i))
+			}
+			schema := `{"type":"object","properties":{` + strings.Join(props, ",") + `},"required":["field_0"]}`
+			var decls []string
+			for i := range tools {
+				decls = append(decls, fmt.Sprintf(`{"name":"tool_%d","description":"Test tool","parametersJsonSchema":%s}`, i, schema))
+			}
+			body := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[` +
+				strings.Join(decls, ",") + `]}]}`)
+
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				var r GeminiGenerationRequest
+				if err := sonic.Unmarshal(body, &r); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

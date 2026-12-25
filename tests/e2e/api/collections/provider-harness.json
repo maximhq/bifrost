@@ -395216,6 +395216,61 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. GenAI snake_case tool schema keys (genai snake case tool schema) (#6507)",
+      "description": "POST /genai/v1beta/models/{model}:generateContent accepts parameters_json_schema on a function declaration as well as parametersJsonSchema. The tool has one required argument whose name appears only in the schema, so the returned functionCall can carry it only when the schema reached the provider.",
+      "item": [
+        {
+          "name": "600.1 gemini-2.5-flash /genai generateContent parameters_json_schema fills the required argument (genai snake case tool schema) - #6507",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-goog-api-key",
+                "value": "{{genaiKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"My flight lands at Paris Charles de Gaulle (CDG). Look up the arrivals board.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"get_arrivals_board\",\n          \"description\": \"Get the arrivals board\",\n          \"parameters_json_schema\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"arrival_iata_code\": {\n                \"type\": \"string\",\n                \"description\": \"Three-letter IATA code of the arrival airport\"\n              }\n            },\n            \"required\": [\n              \"arrival_iata_code\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"ANY\"\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 128,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var cand = (j.candidates && j.candidates[0]) || {};",
+                  "var ps = (cand.content && cand.content.parts) || [];",
+                  "var calls = ps.filter(function (p) { return p.functionCall; });",
+                  "pm.test('the declared tool was called', function () { pm.expect(calls.length, pm.response.text()).to.be.above(0); pm.expect(calls[0].functionCall.name, pm.response.text()).to.equal('get_arrivals_board'); });",
+                  "pm.test('the required argument is filled in', function () { var args = (calls[0] && calls[0].functionCall.args) || {}; pm.expect(args.arrival_iata_code, pm.response.text()).to.be.a('string').and.to.match(/CDG/i); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
