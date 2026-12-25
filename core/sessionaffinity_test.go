@@ -930,6 +930,30 @@ func TestSessionAffinityFailureDropsWhatTheRequestFollowed(t *testing.T) {
 			SessionStateKey(ctx, SessionStateKindKey, "azure", "gpt-4o")
 	}
 
+	t.Run("a late failure keeps another request's replacement bindings", func(t *testing.T) {
+		kv := newMockKVStore()
+		a := testAffinity(kv)
+		ctx := sessionCtx("session-1")
+		route, openaiKey, _ := keys(ctx)
+		kv.PutWithTTL(route, "openai/gpt-4o", time.Minute)
+		kv.PutWithTTL(openaiKey, "key-b", time.Minute)
+		a.ResolveRoute(ctx, requested, chain)
+		if key, ok := a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool); !ok || key.ID != "key-b" {
+			t.Fatal("setup: the request did not follow key-b")
+		}
+
+		// Other requests finish while the first is still in flight.
+		kv.PutWithTTL(openaiKey, "key-a", time.Minute)
+		kv.PutWithTTL(route, "azure/gpt-4o", time.Minute)
+		a.Observe(ctx, requested, failed)
+		if got, _ := kv.Get(route); got != "azure/gpt-4o" {
+			t.Errorf("late failure changed the replacement route to %q", got)
+		}
+		if got, _ := kv.Get(openaiKey); got != "key-a" {
+			t.Errorf("late failure changed the replacement key to %q", got)
+		}
+	})
+
 	t.Run("a failed request drops the route and the key it followed", func(t *testing.T) {
 		kv := newMockKVStore()
 		a := testAffinity(kv)
@@ -2581,4 +2605,74 @@ func TestScenarioAffinityOffTurnsLeaveTheSession(t *testing.T) {
 	}
 	requireSessionState(t, kv, "off", SessionStateKindRoute, "", "m", "")
 	requireSessionState(t, kv, "off", SessionStateKindKey, provB, "m", "")
+}
+
+func BenchmarkSessionAffinityFailedRequest(b *testing.B) {
+	for _, current := range []string{"key-b", "replacement"} {
+		b.Run(current, func(b *testing.B) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			requested := routeOf(schemas.OpenAI, "gpt-4o")
+			failed := schemas.RouteOutcome{Err: &schemas.BifrostError{}}
+			key := SessionStateKey(sessionCtx("bench"), SessionStateKindKey, "openai", "gpt-4o")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := sessionCtx("bench")
+				kv.PutWithTTL(key, "key-b", time.Minute)
+				a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+				kv.PutWithTTL(key, current, time.Minute)
+				a.Observe(ctx, requested, failed)
+			}
+		})
+	}
+}
+
+// Between resolution and observation, a sibling follows the same session and moves
+// it. Check the next HTTP attempt rather than inferring routing from store contents.
+func TestScenarioLateFailureKeepsSiblingBinding(t *testing.T) {
+	for _, move := range []string{"key", "route"} {
+		t.Run(move, func(t *testing.T) {
+			u := newScenarioUpstream(t)
+			kv := newMockKVStore()
+			account := scenarioAccount(u, threeProviders())
+			client := scenarioClient(t, account, &scenarioRouter{route: chainOf(provA, provB)}, kv)
+			served, err := scenarioChat(client, sessionCtx("s"), "", "m")
+			requireServed(t, served, err, provA)
+
+			a := testAffinity(kv)
+			ctx := sessionCtx("s")
+			requested := routeOf("", "m")
+			a.ResolveRoute(ctx, requested, []schemas.Route{routeOf(provA, "m"), routeOf(provB, "m")})
+			first, ok := a.ResolveKey(ctx, provA, "m", threeProviders()[provA])
+			if !ok {
+				t.Fatal("first turn did not bind a key")
+			}
+
+			want := provA
+			if move == "key" {
+				u.answer("sk-"+first.ID, http.StatusUnauthorized)
+			} else {
+				want = provB
+				u.answer("sk-a1", http.StatusInternalServerError)
+				u.answer("sk-a2", http.StatusInternalServerError)
+			}
+			sibling, err := scenarioChatInfo(client, sessionCtx("s"), "", "m")
+			requireServed(t, sibling.Provider, err, want)
+			if sibling.Key == first.Name {
+				t.Fatal("sibling did not move")
+			}
+			u.heal("sk-a1")
+			u.heal("sk-a2")
+
+			a.Observe(ctx, requested, schemas.RouteOutcome{Err: &schemas.BifrostError{}})
+			u.clearHits()
+			next := sessionCtx("s")
+			served, err = scenarioChat(client, next, "", "m")
+			requireServed(t, served, err, want)
+			requireHits(t, u, map[string]int{"sk-" + sibling.Key: 1})
+			if move == "key" && !trailMentions(next, "Session reused key "+sibling.Key) {
+				t.Fatal("the next turn did not reuse the sibling's key")
+			}
+		})
+	}
 }
