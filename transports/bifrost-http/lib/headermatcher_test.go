@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"strings"
 	"testing"
 
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -268,4 +269,52 @@ func TestHeaderMatcher_NamesAllow(t *testing.T) {
 	if none.NamesAllow("x-exact") {
 		t.Error("a nil matcher should name nothing")
 	}
+}
+
+// TestHeaderMatcher_ParityWithPatternRules pins that the compiled global matcher agrees with
+// HeaderMatchesPattern for every allowlist and denylist shape, so building it on the shared
+// core matcher keeps the global filter's semantics.
+func TestHeaderMatcher_ParityWithPatternRules(t *testing.T) {
+	lists := [][]string{nil, {}, {""}, {"x-a"}, {"X-A", "x-b-*"}, {"*"}, {"x-*", "x-b-*"}, {"anthropic-*", "*"}}
+	names := []string{"x-a", "x-b-c", "x-c", "anthropic-beta", "content-type"}
+	matches := func(list []string, name string) bool {
+		for _, p := range list {
+			if strings.TrimSpace(p) != "" && HeaderMatchesPattern(p, name) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, allow := range lists {
+		for _, deny := range lists {
+			m := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: allow, Denylist: deny})
+			for _, name := range names {
+				hasAllow := len(nonEmpty(allow)) > 0
+				want := (!hasAllow || matches(allow, name)) && !matches(deny, name)
+				if got := m.ShouldAllow(name); got != want {
+					t.Errorf("allow=%v deny=%v ShouldAllow(%q)=%v want %v", allow, deny, name, got, want)
+				}
+				if got := m.MatchesAllow(name); got != matches(allow, name) {
+					t.Errorf("allow=%v MatchesAllow(%q)=%v", allow, name, got)
+				}
+				if got := m.MatchesDeny(name); got != matches(deny, name) {
+					t.Errorf("deny=%v MatchesDeny(%q)=%v", deny, name, got)
+				}
+			}
+			if m.HasAllowlist() != (len(nonEmpty(allow)) > 0) {
+				t.Errorf("allow=%v HasAllowlist=%v", allow, m.HasAllowlist())
+			}
+		}
+	}
+}
+
+// nonEmpty returns the entries of list that are not blank.
+func nonEmpty(list []string) []string {
+	var out []string
+	for _, p := range list {
+		if strings.TrimSpace(p) != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

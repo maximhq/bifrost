@@ -1776,30 +1776,16 @@ func validateHeaderFilterConfig(config *configstoreTables.GlobalHeaderFilterConf
 	}
 
 	// Validate pattern syntax and normalize entries (trim, lowercase, drop empties)
-	filteredAllow := config.Allowlist[:0]
-	for _, header := range config.Allowlist {
-		h := strings.ToLower(strings.TrimSpace(header))
-		if h == "" {
-			continue
-		}
-		if idx := strings.Index(h, "*"); idx != -1 && idx != len(h)-1 {
-			return fmt.Errorf("invalid pattern %q: wildcard (*) is only supported at the end of a pattern", h)
-		}
-		filteredAllow = append(filteredAllow, h)
+	allow, err := schemas.NormalizeHeaderPatterns(config.Allowlist)
+	if err != nil {
+		return err
 	}
-	config.Allowlist = filteredAllow
-	filteredDeny := config.Denylist[:0]
-	for _, header := range config.Denylist {
-		h := strings.ToLower(strings.TrimSpace(header))
-		if h == "" {
-			continue
-		}
-		if idx := strings.Index(h, "*"); idx != -1 && idx != len(h)-1 {
-			return fmt.Errorf("invalid pattern %q: wildcard (*) is only supported at the end of a pattern", h)
-		}
-		filteredDeny = append(filteredDeny, h)
+	deny, err := schemas.NormalizeHeaderPatterns(config.Denylist)
+	if err != nil {
+		return err
 	}
-	config.Denylist = filteredDeny
+	config.Allowlist = allow
+	config.Denylist = deny
 
 	var foundSecurityHeaders []string
 
