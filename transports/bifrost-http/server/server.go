@@ -28,6 +28,7 @@ import (
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
@@ -385,6 +386,8 @@ type BifrostHTTPServer struct {
 	// path or shutdown is touching it.
 	liveModelRefresherMu   sync.Mutex
 	liveModelRefresherStop func()
+
+	syncConfigMu sync.Mutex // serializes UpdateSyncConfig
 
 	// refreshInFlight coordinates on-demand model refreshes. Distinct keys for
 	// the same provider may refresh concurrently, while an all-keys refresh is
@@ -1730,6 +1733,29 @@ func (s *BifrostHTTPServer) FlushMCPHeaderCredentialCache(ctx context.Context) {
 	s.Config.MCPHeadersProvider.FlushCredentialCache()
 }
 
+// ReloadFrameworkConfigFromConfigStore replaces the in-memory framework config with the stored one. A cluster
+// peer calls it before UpdateSyncConfig, which applies whatever config is in memory. It holds FrameworkConfigMu
+// from the read until the swap, so it cannot publish a row older than a save that finished in between.
+func (s *BifrostHTTPServer) ReloadFrameworkConfigFromConfigStore(ctx context.Context) error {
+	if s.Config == nil || s.Config.ConfigStore == nil {
+		return fmt.Errorf("config store not found")
+	}
+	s.Config.FrameworkConfigMu.Lock()
+	defer s.Config.FrameworkConfigMu.Unlock()
+	stored, err := s.Config.ConfigStore.GetFrameworkConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get framework config: %w", err)
+	}
+	if stored == nil {
+		return fmt.Errorf("framework config not found")
+	}
+	_, pricing, _ := lib.ResolveFrameworkPricingConfig(stored, nil)
+	s.Config.Mu.Lock()
+	s.Config.FrameworkConfig = &framework.FrameworkConfig{Pricing: pricing}
+	s.Config.Mu.Unlock()
+	return nil
+}
+
 // ReloadClientConfigFromConfigStore reloads the client config from config store
 func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Context) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
@@ -1914,11 +1940,14 @@ func (s *BifrostHTTPServer) reloadObservabilityPlugins() {
 	s.TracingMiddleware.SetObservabilityPlugins(observabilityPlugins, s.CollectObservabilityLimits())
 }
 
-// ReloadPricingManager reloads the pricing manager
+// UpdateSyncConfig applies the in-memory framework config to the Bifrost MCP, the live model refresher and the
+// model catalog. Calls run one at a time, so one that read an older config cannot apply it after a newer one.
 func (s *BifrostHTTPServer) UpdateSyncConfig(ctx context.Context) error {
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
 	}
+	s.syncConfigMu.Lock()
+	defer s.syncConfigMu.Unlock()
 	// openapi_url lives in the framework config, so a save that changed it
 	// rebuilds /v1/mcp here; the rebuild is a no-op when nothing it reads changed.
 	s.reloadBifrostMCP(ctx)

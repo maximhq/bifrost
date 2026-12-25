@@ -749,6 +749,23 @@ func TestUpdateConfig_FrameworkOpenAPIURL(t *testing.T) {
 	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback), "cleared, the build's default is read again")
 }
 
+// The saving process uses the same minimum pricing interval as one that loads the saved row.
+func TestUpdateConfig_PricingSyncIntervalMinimum(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":8},"framework_config":{"pricing_sync_interval":60}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	row, err := store.GetFrameworkConfig(bgCtx())
+	require.NoError(t, err)
+	assert.EqualValues(t, 60, *row.PricingSyncInterval, "the saved value is stored as sent")
+	assert.Equal(t, modelcatalog.MinimumPricingSyncIntervalSec, *cfg.FrameworkConfig.Pricing.PricingSyncInterval)
+}
+
 // extra_fields_placement is copied only when sent, so a partial save keeps the stored value,
 // and anything other than body/headers is refused before any live mutation.
 func TestUpdateConfig_ExtraFieldsPlacement(t *testing.T) {

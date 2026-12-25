@@ -1353,7 +1353,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	if shouldReloadFrameworkConfig {
 		var syncSeconds int64
 		if frameworkConfig.PricingSyncInterval != nil {
-			syncSeconds = *frameworkConfig.PricingSyncInterval
+			// A restart or a reload from the store raises a lower stored value to this minimum too.
+			syncSeconds = max(*frameworkConfig.PricingSyncInterval, modelcatalog.MinimumPricingSyncIntervalSec)
 		} else {
 			syncSeconds = int64(modelcatalog.DefaultSyncInterval.Seconds())
 		}
@@ -1369,8 +1370,12 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			},
 		}
 		// Persist first so a failed store write leaves the runtime config
-		// untouched and in step with the database.
+		// untouched and in step with the database. FrameworkConfigMu stays held
+		// until the new config is published, so a concurrent reload cannot put
+		// back the row this save replaces.
+		h.store.FrameworkConfigMu.Lock()
 		if err := h.store.ConfigStore.UpdateFrameworkConfig(ctx, frameworkConfig); err != nil {
+			h.store.FrameworkConfigMu.Unlock()
 			logger.Warn("failed to save framework configuration: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to save framework configuration: %v", err))
 			return
@@ -1384,6 +1389,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		h.store.Mu.Lock()
 		h.store.FrameworkConfig = updatedFrameworkConfig
 		h.store.Mu.Unlock()
+		h.store.FrameworkConfigMu.Unlock()
 		// Reloading pricing manager
 		h.configManager.UpdateSyncConfig(ctx)
 	}
