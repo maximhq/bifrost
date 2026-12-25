@@ -84,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **Anthropic Messages Request Validation** - `/v1/messages` now rejects `max_tokens` below 1, an empty `messages` array and unknown message roles with a 400 `invalid_request_error`, where `max_tokens: 0` used to run with the model's full output budget [@jimseiwert](https://github.com/jimseiwert)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
