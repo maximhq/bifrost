@@ -265,7 +265,7 @@ describe("buildTrace", () => {
 	});
 });
 describe("artifact kind labels", () => {
-	const locales = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh-CN", "zh-TW"];
+	const locales = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "pt-BR", "ru", "zh-CN", "zh-TW"];
 
 	it("names the kind; only a file's media type is shown as-is", async () => {
 		const { artifactType } = await import("./agentTrace");

@@ -9,6 +9,7 @@ const DATE_LOCALE_LOADERS: Record<string, DateLocaleLoader> = {
 	ja: () => import("date-fns/locale/ja").then((m) => m.ja),
 	ko: () => import("date-fns/locale/ko").then((m) => m.ko),
 	es: () => import("date-fns/locale/es").then((m) => m.es),
+	"pt-BR": () => import("date-fns/locale/pt-BR").then((m) => m.ptBR),
 	pt: () => import("date-fns/locale/pt").then((m) => m.pt),
 	fr: () => import("date-fns/locale/fr").then((m) => m.fr),
 	de: () => import("date-fns/locale/de").then((m) => m.de),

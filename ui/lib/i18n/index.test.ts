@@ -50,6 +50,61 @@ describe("document language", () => {
 	});
 });
 
+describe("Portuguese variants", () => {
+	it("offers pt-BR and pt as separate, distinguishable languages", async () => {
+		const { SUPPORTED_LOCALES } = await loadI18n();
+		const labels = SUPPORTED_LOCALES.filter((locale) => locale.code.startsWith("pt")).map((locale) => [locale.code, locale.label]);
+		expect(labels).toEqual([
+			["pt-BR", "Português (Brasil)"],
+			["pt", "Português (Portugal)"],
+		]);
+	});
+
+	it.each([
+		[["pt-BR"], "pt-BR"],
+		[["pt-PT"], "pt"],
+		[["pt"], "pt"],
+	])("resolves a browser asking for %j to %s", async (languages, expected) => {
+		vi.stubGlobal("navigator", { languages, language: languages[0] });
+		const { getLocale, i18nReady, default: i18n } = await loadI18n();
+		await i18nReady;
+		// vi.resetModules() keeps the i18next singleton, so detection has to be re-run for this navigator.
+		await i18n.changeLanguage();
+		expect(getLocale()).toBe(expected);
+		expect(documentElement.lang).toBe(expected);
+	});
+
+	it("serves pt-BR from its own catalog, not the European one or English", async () => {
+		const { changeLocale, i18nReady, default: i18n } = await loadI18n();
+		await i18nReady;
+		const label = () => i18n.t("nav.modelProviders", { ns: "shell" });
+		await changeLocale("pt");
+		const european = label();
+		await changeLocale("pt-BR");
+		expect(i18n.resolvedLanguage).toBe("pt-BR");
+		expect(label()).not.toBe(european);
+	});
+
+	// CLDR puts 0 in the `one` category for pt-BR, so these read "0 ferramenta" without a `_zero` form.
+	it("uses the _zero form for a count of zero in pt-BR and keeps the singular for one", async () => {
+		const { changeLocale, ensureNamespaces, i18nReady, default: i18n } = await loadI18n();
+		await i18nReady;
+		await changeLocale("pt-BR");
+		// mcp and config are lazy: a language switch only loads the eager namespaces.
+		await ensureNamespaces(["mcp", "config"]);
+		expect(i18n.t("trialBanner.expiresIn", { ns: "common", count: 0 })).toContain("expira em 0 dias.");
+		expect(i18n.t("trialBanner.expiresIn", { ns: "common", count: 1 })).toContain("expira em 1 dia.");
+		expect(i18n.t("multiSelect.announce.found", { ns: "common", count: 0, query: "x" })).toBe('Nenhuma opção encontrada para "x"');
+		expect(i18n.t("multiSelect.announce.found", { ns: "common", count: 1, query: "x" })).toBe('1 opção encontrada para "x"');
+		expect(i18n.t("openapi.preview.toolCount", { ns: "mcp", count: 0 })).toBe("0 ferramentas");
+		expect(i18n.t("openapi.preview.toolCount", { ns: "mcp", count: 1 })).toBe("1 ferramenta");
+		expect(i18n.t("relays.openapiImport.routeCount", { ns: "config", count: 0 })).toBe("0 rotas");
+		expect(i18n.t("relays.openapiImport.routeCount", { ns: "config", count: 1 })).toBe("1 rota");
+		expect(i18n.t("relays.openapiImport.importCount", { ns: "config", count: 0 })).toBe("Importar 0 rotas");
+		expect(i18n.t("relays.openapiImport.importCount", { ns: "config", count: 1 })).toBe("Importar 1 rota");
+	});
+});
+
 describe("prefetchRemainingNamespaces", () => {
 	it("loads every namespace once the delay passes and the browser is idle", async () => {
 		vi.useFakeTimers();
@@ -148,6 +203,18 @@ describe("dateFnsLocale", () => {
 		expect(resolveDateLocaleKey("zh-TW")).toBe("zh-TW");
 		expect(resolveDateLocaleKey("zh-Hant")).toBe("zh-TW");
 		expect(resolveDateLocaleKey("zh-Hant-HK")).toBe("zh-TW");
+		expect(resolveDateLocaleKey("pt-BR")).toBe("pt-BR");
+		expect(resolveDateLocaleKey("pt")).toBe("pt");
+		expect(resolveDateLocaleKey("pt-PT")).toBe("pt");
+	});
+
+	it("loads the Brazilian locale for pt-BR, not the European one", async () => {
+		await loadI18n();
+		const { loadDateFnsLocale } = await import("./dateLocale");
+
+		expect((await loadDateFnsLocale("pt-BR"))?.code).toBe("pt-BR");
+		expect((await loadDateFnsLocale("pt"))?.code).toBe("pt");
+		expect((await loadDateFnsLocale("pt-PT"))?.code).toBe("pt");
 	});
 
 	it("returns undefined for English without loading a locale", async () => {
