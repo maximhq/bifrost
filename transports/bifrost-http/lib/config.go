@@ -6406,14 +6406,24 @@ func updateGovernanceConfigInStore(
 			}
 		}
 		// Release the budgets the file takes off a model config before any link below is checked, so a
-		// budget can change owner in one edit whatever order the two owners are declared in.
+		// budget can change owner in one edit whatever order the two owners are declared in. Under
+		// source_of_truth config.json that includes the model configs the file leaves out: the prune
+		// deletes them, but only after this sync.
+		modelConfigsToRelease := make([]configstoreTables.TableModelConfig, 0, len(modelConfigsToUpdate))
 		for i := range modelConfigsToUpdate {
-			if governed.skipModelConfig(&modelConfigsToUpdate[i]) {
-				continue
+			if !governed.skipModelConfig(&modelConfigsToUpdate[i]) {
+				modelConfigsToRelease = append(modelConfigsToRelease, modelConfigsToUpdate[i])
 			}
-			if err := releaseDroppedModelConfigBudgets(tx, &modelConfigsToUpdate[i], governanceInConfigJSON); err != nil {
-				return err
+		}
+		if isConfigJSONSourceOfTruth && governanceInConfigJSON != nil && governanceInConfigJSON.ModelConfigs != nil {
+			for _, stored := range config.boot.governance.ModelConfigs {
+				if !fileModelConfigIDs[stored.ID] && fileManagedModelConfigScope(stored.Scope) {
+					modelConfigsToRelease = append(modelConfigsToRelease, stored)
+				}
 			}
+		}
+		if err := releaseDroppedModelConfigBudgets(tx, modelConfigsToRelease, governanceInConfigJSON); err != nil {
+			return err
 		}
 
 		// Create model configs (new from config.json)
@@ -6552,7 +6562,7 @@ func validateModelConfigGovernanceOwnership(tx *gorm.DB, modelConfig configstore
 // unlinks any other budget previously owned by the customer (handles budget_id changes).
 func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale bool) error {
 	var existing configstoreTables.TableBudget
-	if err := tx.Select("id", "customer_id", "team_id", "virtual_key_id", "provider_config_id", "model_config_id").
+	if err := tx.Select("id", "customer_id", "team_id", "virtual_key_id", "provider_config_id", "model_config_id", "business_unit_id").
 		First(&existing, "id = ?", budgetID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("budget %s not found", budgetID)
@@ -6561,7 +6571,7 @@ func linkCustomerBudgetID(tx *gorm.DB, customerID, budgetID string, clearStale b
 	}
 	if (existing.CustomerID != nil && *existing.CustomerID != customerID) ||
 		existing.TeamID != nil || existing.VirtualKeyID != nil ||
-		existing.ProviderConfigID != nil || existing.ModelConfigID != nil {
+		existing.ProviderConfigID != nil || existing.ModelConfigID != nil || existing.BusinessUnitID != nil {
 		return fmt.Errorf("budget %s is already owned by another entity", budgetID)
 	}
 	if clearStale {
@@ -6621,39 +6631,65 @@ func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error 
 	return nil
 }
 
-// releaseDroppedModelConfigBudgets unlinks from modelConfig the budgets governance.budgets declares but
-// the file no longer gives it. A budget the file does not declare (added in the dashboard), or whose own
-// entry names an owner, is left as it is, and so is a virtual key's tier, whose budgets the key declares.
-func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfig *configstoreTables.TableModelConfig, governanceInConfigJSON *configstore.GovernanceConfig) error {
+// releaseDroppedModelConfigBudgets unlinks the budgets governance.budgets declares from any of modelConfigs
+// the file no longer gives them to. A budget the file does not declare (added in the dashboard) is left as
+// it is, and so is a virtual key's tier, whose budgets the key declares. One whose own entry names an owner
+// is released only when that owner is a model config that lists it too.
+func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTables.TableModelConfig, governanceInConfigJSON *configstore.GovernanceConfig) error {
 	if governanceInConfigJSON == nil {
 		return nil
 	}
-	if _, isTier := virtualKeyTierKey(*modelConfig); isTier {
+	releasing := make(map[string]bool, len(modelConfigs))
+	for _, mc := range modelConfigs {
+		if _, isTier := virtualKeyTierKey(mc); !isTier {
+			releasing[mc.ID] = true
+		}
+	}
+	if len(releasing) == 0 {
 		return nil
 	}
-	kept := make(map[string]bool, len(modelConfig.BudgetIDs)+1)
-	for _, id := range modelConfig.BudgetIDs {
-		kept[strings.TrimSpace(id)] = true
-	}
-	if modelConfig.BudgetID != nil {
-		kept[strings.TrimSpace(*modelConfig.BudgetID)] = true
-	}
-	dropped := make([]string, 0)
-	for i := range governanceInConfigJSON.Budgets {
-		b := &governanceInConfigJSON.Budgets[i]
-		namesOwner := b.TeamID != nil || b.VirtualKeyID != nil || b.ProviderConfigID != nil ||
-			b.ModelConfigID != nil || b.CustomerID != nil || b.BusinessUnitID != nil
-		if b.ID != "" && !kept[b.ID] && !namesOwner {
-			dropped = append(dropped, b.ID)
+
+	type budgetLink struct{ modelConfigID, budgetID string }
+	inFile := make(map[budgetLink]bool)
+	for _, mc := range governanceInConfigJSON.ModelConfigs {
+		for _, id := range mc.BudgetIDs {
+			inFile[budgetLink{mc.ID, strings.TrimSpace(id)}] = true
 		}
+		if mc.BudgetID != nil {
+			inFile[budgetLink{mc.ID, strings.TrimSpace(*mc.BudgetID)}] = true
+		}
+	}
+
+	var linked []configstoreTables.TableBudget
+	if err := tx.Select("id", "model_config_id").Where("model_config_id IS NOT NULL").Find(&linked).Error; err != nil {
+		return fmt.Errorf("failed to read budgets linked to model configs: %w", err)
+	}
+	holders := make(map[string]string, len(linked))
+	for _, b := range linked {
+		holders[b.ID] = *b.ModelConfigID
+	}
+
+	dropped := make([]string, 0)
+	for _, b := range governanceInConfigJSON.Budgets {
+		holder, held := holders[b.ID]
+		if !held || !releasing[holder] || inFile[budgetLink{holder, b.ID}] {
+			continue
+		}
+		if b.TeamID != nil || b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.CustomerID != nil || b.BusinessUnitID != nil {
+			continue
+		}
+		if b.ModelConfigID != nil && !inFile[budgetLink{*b.ModelConfigID, b.ID}] {
+			continue
+		}
+		dropped = append(dropped, b.ID)
 	}
 	if len(dropped) == 0 {
 		return nil
 	}
 	if err := tx.Model(&configstoreTables.TableBudget{}).
-		Where("model_config_id = ? AND id IN ?", modelConfig.ID, dropped).
+		Where("id IN ?", dropped).
 		UpdateColumn("model_config_id", nil).Error; err != nil {
-		return fmt.Errorf("failed to release budgets dropped from model config %q: %w", modelConfig.ID, err)
+		return fmt.Errorf("failed to release budgets dropped from model configs: %w", err)
 	}
 	return nil
 }

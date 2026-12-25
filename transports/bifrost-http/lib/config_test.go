@@ -29095,6 +29095,24 @@ func TestValidateBudgetLinkOwnershipCoversAllOwnerColumns(t *testing.T) {
 	})
 }
 
+func TestLinkCustomerBudgetIDRejectsBusinessUnitBudget(t *testing.T) {
+	initTestLogger()
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&configstoreTables.TableBudget{}))
+	require.NoError(t, db.Create(&configstoreTables.TableBudget{
+		ID:             "budget-bu",
+		MaxLimit:       100,
+		ResetDuration:  "1d",
+		BusinessUnitID: schemas.Ptr("bu-1"),
+	}).Error)
+
+	require.ErrorContains(t, linkCustomerBudgetID(db, "customer-1", "budget-bu", false), "already owned by another entity")
+
+	var budget configstoreTables.TableBudget
+	require.NoError(t, db.First(&budget, "id = ?", "budget-bu").Error)
+	assert.Nil(t, budget.CustomerID, "the budget got a second owner")
+}
+
 // A budget config.json moves off a model config follows the file to its new owner, whatever order the
 // two are declared in. One the file does not reassign stays where it is, and one the file gives to two
 // owners is refused.
@@ -29114,6 +29132,9 @@ func TestSQLite_ModelConfigBudgetFollowsConfigFile(t *testing.T) {
 		namedOwner string
 		wantOwner  string
 		wantFatal  bool
+		// removed is set when the last boot leaves mc-a out of the file. Without source_of_truth it stays
+		// stored and keeps the budget, so a second owner is refused.
+		removed bool
 	}{
 		{name: "only budget, old owner first", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", nil}, {"mc-b", []string{shared}}}}, wantOwner: "mc-b"},
 		{name: "only budget, new owner first", steps: [][]modelConfig{{{"mc-b", nil}, {"mc-a", []string{shared}}}, {{"mc-b", []string{shared}}, {"mc-a", nil}}}, wantOwner: "mc-b"},
@@ -29123,6 +29144,15 @@ func TestSQLite_ModelConfigBudgetFollowsConfigFile(t *testing.T) {
 		{name: "moved to a provider", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-a", nil}}}, provider: true},
 		{name: "listed by both", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", []string{shared}}, {"mc-b", []string{shared}}}}, wantOwner: "mc-a", wantFatal: true},
 		{name: "owner named on the budget entry", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-a", nil}}}, namedOwner: "mc-a", wantOwner: "mc-a"},
+		{name: "old owner removed, stored owner takes it", steps: [][]modelConfig{{{"mc-b", nil}, {"mc-a", []string{shared}}}, {{"mc-b", []string{shared}}}}, wantOwner: "mc-b", removed: true},
+		{name: "old owner removed, new owner added", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-b", []string{shared}}}}, wantOwner: "mc-b", removed: true},
+		{name: "old owner removed, moved to a provider", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-b", nil}}}, provider: true, removed: true},
+		{name: "old owner removed, nobody takes it", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-b", nil}}}, removed: true},
+		{name: "new owner named and listed, old owner first", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", nil}, {"mc-b", []string{shared}}}}, namedOwner: "mc-b", wantOwner: "mc-b"},
+		{name: "new owner named and listed, new owner first", steps: [][]modelConfig{{{"mc-b", nil}, {"mc-a", []string{shared}}}, {{"mc-b", []string{shared}}, {"mc-a", nil}}}, namedOwner: "mc-b", wantOwner: "mc-b"},
+		{name: "new owner named and listed, added by the same edit", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-a", nil}, {"mc-b", []string{shared}}}}, namedOwner: "mc-b", wantOwner: "mc-b"},
+		{name: "new owner named, old owner still lists it", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", []string{shared}}, {"mc-b", []string{shared}}}}, namedOwner: "mc-b", wantOwner: "mc-a", wantFatal: true},
+		{name: "new owner named but does not list it", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", nil}, {"mc-b", nil}}}, namedOwner: "mc-b", wantOwner: "mc-a"},
 	}
 	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
 		for _, tt := range tests {
@@ -29163,12 +29193,17 @@ func TestSQLite_ModelConfigBudgetFollowsConfigFile(t *testing.T) {
 					require.NoError(t, err)
 					if !last {
 						require.Empty(t, recorder.fatals, "setup boot %d failed", i+1)
+						require.NoError(t, config.ConfigStore.UpdateBudgetUsage(ctx, shared, 5))
 						config.Close(ctx)
 					}
 				}
 				defer config.Close(ctx)
 
-				if tt.wantFatal {
+				wantOwner, wantFatal := tt.wantOwner, tt.wantFatal
+				if tt.removed && sourceOfTruth == "" {
+					wantOwner, wantFatal = "mc-a", tt.provider || tt.wantOwner != ""
+				}
+				if wantFatal {
 					require.NotEmpty(t, recorder.fatals, "a budget with two owners was accepted")
 					assert.Contains(t, recorder.fatals[0], "already owned by another governance entity")
 				} else {
@@ -29176,11 +29211,18 @@ func TestSQLite_ModelConfigBudgetFollowsConfigFile(t *testing.T) {
 				}
 				budget, err := config.ConfigStore.GetBudget(ctx, shared)
 				require.NoError(t, err)
-				if tt.wantOwner == "" {
+				assert.Equal(t, 5.0, budget.CurrentUsage, "the budget lost its usage")
+				if wantOwner == "" {
 					assert.Nil(t, budget.ModelConfigID, "the old model config still holds the budget")
 				} else {
 					require.NotNil(t, budget.ModelConfigID, "the budget funds nothing")
-					assert.Equal(t, tt.wantOwner, *budget.ModelConfigID)
+					assert.Equal(t, wantOwner, *budget.ModelConfigID)
+				}
+				if tt.provider && !wantFatal {
+					provider, err := config.ConfigStore.GetProvider(ctx, "openai")
+					require.NoError(t, err)
+					require.NotNil(t, provider.BudgetID, "the provider did not get the budget")
+					assert.Equal(t, shared, *provider.BudgetID)
 				}
 			})
 		}
