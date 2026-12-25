@@ -71,6 +71,20 @@ func (response *OllamaListModelsResponse) ToBifrostListModelsResponse(providerKe
 		}
 
 		for _, result := range pipeline.FilterModel(modelID) {
+			key := strings.ToLower(result.ResolvedID)
+			if included[key] {
+				// A self-alias can arrive after its raw ID. Keep one entry with the alias.
+				if result.AliasValue != "" {
+					id := string(providerKey) + "/" + result.ResolvedID
+					for i := range bifrostResponse.Data {
+						if strings.EqualFold(bifrostResponse.Data[i].ID, id) {
+							bifrostResponse.Data[i].Alias = schemas.Ptr(result.AliasValue)
+							break
+						}
+					}
+				}
+				continue
+			}
 			supportedMethods, supportedParameters, supportsVision := ollamaModelCapabilities(model.Capabilities)
 			entry := schemas.Model{
 				ID:                  string(providerKey) + "/" + result.ResolvedID,
@@ -94,7 +108,7 @@ func (response *OllamaListModelsResponse) ToBifrostListModelsResponse(providerKe
 				entry.Alias = schemas.Ptr(result.AliasValue)
 			}
 			bifrostResponse.Data = append(bifrostResponse.Data, entry)
-			included[strings.ToLower(result.ResolvedID)] = true
+			included[key] = true
 		}
 	}
 

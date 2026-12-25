@@ -534,6 +534,7 @@ func TestOllamaListModelsMapsCapabilitiesToCallableMetadata(t *testing.T) {
 
 	genaiResponse := gemini.ToGeminiListModelsResponse(response)
 	require.Len(t, genaiResponse.Models, 1)
+	require.ElementsMatch(t, []string{"generateContent", "streamGenerateContent", "embedContent"}, genaiResponse.Models[0].SupportedGenerationMethods)
 	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "vision")
 	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "tools")
 	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "thinking")
@@ -875,4 +876,13 @@ func TestOllamaDecision_PassesOllamaErrorsThrough(t *testing.T) {
 		require.NotNil(t, bifrostErr.Error, name)
 		require.Equal(t, tc.want, bifrostErr.Error.Message, name)
 	}
+}
+
+func TestOllamaListModelsSelfAlias(t *testing.T) {
+	t.Parallel()
+	native := &ollama.OllamaListModelsResponse{Models: []ollama.OllamaListModel{{Name: "local"}, {Name: "local"}}}
+	response := native.ToBifrostListModelsResponse(schemas.Ollama, schemas.WhiteList{"*"}, nil, schemas.KeyAliases{"local": {ModelID: "local"}}, false)
+	require.Len(t, response.Data, 1)
+	require.Equal(t, "ollama/local", response.Data[0].ID)
+	require.Equal(t, schemas.Ptr("local"), response.Data[0].Alias)
 }

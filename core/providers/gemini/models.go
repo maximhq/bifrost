@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"slices"
 	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -102,7 +103,7 @@ func ToGeminiListModelsResponse(resp *schemas.BifrostListModelsResponse) *Gemini
 	for _, model := range resp.Data {
 		geminiModel := GeminiModel{
 			Name:                       toGeminiModelResourceName(model.ID),
-			SupportedGenerationMethods: model.SupportedMethods,
+			SupportedGenerationMethods: toGeminiGenerationMethods(model.SupportedMethods),
 		}
 		if model.Name != nil {
 			geminiModel.DisplayName = *model.Name
@@ -121,4 +122,26 @@ func ToGeminiListModelsResponse(resp *schemas.BifrostListModelsResponse) *Gemini
 	}
 
 	return geminiResponse
+}
+
+// Native Gemini methods pass through. Several Bifrost operations share a single GenAI method.
+func toGeminiGenerationMethods(methods []string) []string {
+	if len(methods) == 0 {
+		return methods
+	}
+	out := make([]string, 0, len(methods))
+	for _, method := range methods {
+		switch method {
+		case string(schemas.ChatCompletionRequest), string(schemas.TextCompletionRequest), string(schemas.ResponsesRequest):
+			method = "generateContent"
+		case string(schemas.ChatCompletionStreamRequest), string(schemas.TextCompletionStreamRequest), string(schemas.ResponsesStreamRequest):
+			method = "streamGenerateContent"
+		case string(schemas.EmbeddingRequest):
+			method = "embedContent"
+		}
+		if !slices.Contains(out, method) {
+			out = append(out, method)
+		}
+	}
+	return out
 }
