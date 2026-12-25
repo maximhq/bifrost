@@ -153,8 +153,9 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 			if contentBlock.ToolUse != nil {
 				// Check if this is the structured output tool
 				if structuredOutputToolName, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok && contentBlock.ToolUse.Name == structuredOutputToolName {
-					// This is structured output - set contentStr and skip adding to toolCalls
-					if contentBlock.ToolUse.Input != nil {
+					// This is structured output - set contentStr and skip adding to toolCalls.
+					// The first call is the answer, as on the streaming path, which has sent it before a second arrives.
+					if contentBlock.ToolUse.Input != nil && !usedStructuredOutputTool {
 						jsonStr := string(contentBlock.ToolUse.Input)
 						contentStr = &jsonStr
 						usedStructuredOutputTool = true
