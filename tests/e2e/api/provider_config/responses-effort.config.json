@@ -1,0 +1,44 @@
+{
+  "client": {
+    "enforce_auth_on_inference": false
+  },
+  "providers": {
+    "openai_effort_custom": {
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "is_key_less": false
+      },
+      "keys": [
+        {
+          "name": "local-effort-fixture",
+          "value": "test-key",
+          "models": ["effort-echo", "gpt-5.1"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8792",
+        "allow_private_network": true,
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10,
+        "stream_idle_timeout_in_seconds": 5
+      }
+    },
+    "openai": {
+      "keys": [
+        {
+          "name": "local-effort-fixture",
+          "value": "test-key",
+          "models": ["effort-echo"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8792",
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10,
+        "stream_idle_timeout_in_seconds": 5
+      }
+    }
+  }
+}
