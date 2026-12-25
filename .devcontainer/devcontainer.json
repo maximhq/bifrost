@@ -1,0 +1,81 @@
+// For format details, see https://aka.ms/devcontainer.json. For config options, see the
+// README at: https://github.com/devcontainers/templates/tree/main/src/go .
+{
+	"name": "bifrost",
+	// Or use a Dockerfile or Docker Compose file. More info: https://containers.dev/guide/dockerfile
+	"image": "mcr.microsoft.com/devcontainers/go:2-1.26-trixie",
+    "initializeCommand": "test -f .env || touch .env",
+	"runArgs": [
+		"--env-file",
+		".env"
+	],
+	// Declared explicitly so ${containerEnv:HOME} resolves in remoteEnv below;
+	// referencing HOME there without declaring it here resolves to empty.
+	"containerEnv": {
+		//"HOME": "/home/vscode"
+	},
+	"remoteEnv": {
+	},
+	// Features to add to the dev container. More info: https://containers.dev/features.
+	"features": {
+		"ghcr.io/devcontainers/features/git:1": {},
+		"ghcr.io/devcontainers-extra/features/ripgrep:1": {},
+		"ghcr.io/devcontainers-extra/features/actionlint:1": {},
+		"ghcr.io/devcontainers-extra/features/bun:1": {},
+		"ghcr.io/devcontainers-extra/features/tmux-apt-get:1": {},
+		"ghcr.io/devcontainers-extra/features/prek:1": {},
+		"ghcr.io/devcontainers/features/node:2": {}
+	},
+	// Use 'forwardPorts' to make a list of ports inside the container available locally.
+	"forwardPorts": [
+		3000,
+		8080
+	],
+	"portsAttributes": {
+		"3000": {
+			"label": "frontend",
+			"onAutoForward": "openBrowser"
+		},
+		"8080": {
+			"label": "backend"
+		}
+	},
+	// Use 'postCreateCommand' to run commands after the container is created.
+	"postCreateCommand": "",
+	"postStartCommand": "make build",
+	// Configure tool-specific properties.
+	"customizations": {
+		// Add the IDs of extensions you want installed when the container is created.
+		"vscode": {
+			// Set *default* container specific settings.json values on container create.
+			"settings": {
+				"editor.tabSize": 4,
+				"editor.renderWhitespace": "all",
+				"editor.formatOnPaste": false,
+				"editor.formatOnSave": true,
+				"editor.rulers": [
+					120
+				],
+				"git.addAICoAuthor": "off",
+				"files.eol": "\n",
+				"claudeCode.initialPermissionMode": "bypassPermissions",
+				"claudeCode.allowDangerouslySkipPermissions": true,
+				"claudeCode.hideOnboarding": true,
+				"claudeCode.disableLoginPrompt": true,
+				"remote.localPortHost": "allInterfaces"
+			},
+			"extensions": [
+				"GitHub.copilot-chat",
+				"Anthropic.claude-code",
+				"openai.chatgpt",
+				"golang.go",
+				"premparihar.gotestexplorer",
+				"ms-vscode.makefile-tools",
+				"github.vscode-github-actions",
+				"redhat.vscode-yaml"
+			]
+		}
+	}
+	// Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
+	// "remoteUser": "root"
+}
