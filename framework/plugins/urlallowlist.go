@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/maximhq/bifrost/core/network"
 )
 
 // PluginURLAllowlistEnv lists the hosts plugins may be downloaded from, comma
@@ -20,7 +22,7 @@ const PluginURLAllowlistEnv = "BIFROST_PLUGIN_URL_ALLOWLIST"
 func CheckPluginURLAllowed(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("invalid plugin URL: %w", err)
+		return fmt.Errorf("invalid plugin URL: %w", network.WithoutURL(err))
 	}
 	if !PluginHostAllowed(strings.ToLower(parsed.Hostname()), os.Getenv(PluginURLAllowlistEnv)) {
 		return fmt.Errorf("plugin host %q is not in %s; add the host there to allow downloads from it, or use a local plugin path", parsed.Hostname(), PluginURLAllowlistEnv)

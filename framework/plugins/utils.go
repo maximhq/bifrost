@@ -59,11 +59,12 @@ func NewProxiedPluginDownloadClient(allow *network.Allowlist, factory *network.H
 	}
 }
 
-// DownloadPlugin downloads a plugin from a URL using client and returns the local file path
+// DownloadPlugin downloads a plugin from a URL using client and returns the local file path. No error names
+// the URL, which can be a signed one.
 func DownloadPlugin(pluginURL string, extension string, client *http.Client) (string, error) {
 	parsed, err := url.Parse(pluginURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid plugin URL %q: %w", pluginURL, err)
+		return "", fmt.Errorf("invalid plugin URL: %w", network.WithoutURL(err))
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", fmt.Errorf("unsupported plugin URL scheme %q (only http/https allowed)", parsed.Scheme)
@@ -75,14 +76,14 @@ func DownloadPlugin(pluginURL string, extension string, client *http.Client) (st
 
 	req, err := http.NewRequest(http.MethodGet, pluginURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("invalid plugin URL %q: %w", pluginURL, err)
+		return "", fmt.Errorf("invalid plugin URL: %w", network.WithoutURL(err))
 	}
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to download plugin: %w", err)
+		return "", fmt.Errorf("failed to download plugin: %w", network.WithoutURL(err))
 	}
 	defer resp.Body.Close()
 
@@ -97,7 +98,7 @@ func DownloadPlugin(pluginURL string, extension string, client *http.Client) (st
 		return "", fmt.Errorf("failed to read plugin body: %w", err)
 	}
 	if int64(len(body)) > maxPluginDownloadBytes {
-		return "", fmt.Errorf("plugin at %q exceeds %d-byte limit", pluginURL, maxPluginDownloadBytes)
+		return "", fmt.Errorf("the plugin exceeds the %d-byte limit", maxPluginDownloadBytes)
 	}
 
 	// Create a unique temporary file for the plugin
