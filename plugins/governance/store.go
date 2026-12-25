@@ -219,6 +219,13 @@ type GovernanceStore interface {
 	// folded in, so a caller composing several holders can ask about each without gathering the
 	// same deployment rows once per holder.
 	PermitModelLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit)
+	// VirtualKeyLimitIDs reports the budgets and rate limits one virtual key answers to when it serves
+	// the given provider and model: what funds the key whichever provider serves (HolderLimits), the
+	// limits of its provider configs for that provider (PermitProviderLimits) and its own model
+	// limits covering the pair (PermitModelLimits). The deployment's own limits are left out because
+	// every key answers to them alike. found is false when the store holds no usable key by that ID.
+	// A request is charged to exactly these, so moving spend between keys moves it between these.
+	VirtualKeyLimitIDs(ctx context.Context, virtualKeyID string, provider schemas.ModelProvider, model string) (budgetIDs []string, rateLimitIDs []string, found bool)
 	// CheckBudgets reports whether any of the given budgets is exhausted, and CheckRateLimits the
 	// same for rate limits. What to check is the caller's to assemble; these only evaluate, so
 	// neither knows what kind of holder is paying.
@@ -247,6 +254,12 @@ type GovernanceStore interface {
 	// state; LoadBudget and LoadRateLimit return a copy of one as the store holds it.
 	LoadBudget(ctx context.Context, budgetID string) *configstoreTables.TableBudget
 	BumpBudgetUsage(ctx context.Context, budgetID string, cost float64) error
+	// BumpBudgetUsageBy adds a signed delta without a window reset, flooring usage at zero.
+	// Used to carry spend from one budget to another, e.g. when a session moves between keys.
+	BumpBudgetUsageBy(ctx context.Context, budgetID string, delta float64) error
+	// BumpRateLimitUsageBy adds signed token and request deltas without a window reset,
+	// flooring each counter at zero.
+	BumpRateLimitUsageBy(ctx context.Context, rateLimitID string, tokenDelta, requestDelta int64) error
 	LoadRateLimit(ctx context.Context, rateLimitID string) *configstoreTables.TableRateLimit
 	BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error
 	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
@@ -831,14 +844,14 @@ func (gs *LocalGovernanceStore) BumpBudgetUsageBy(_ context.Context, budgetID st
 // callers. No window-reset side effect, since carried deltas are not request
 // traffic. The deltas are already counted, so a limit that leaves cached reads
 // out takes them as given. No-op when the rate limit is absent or both deltas
-// are zero.
+// are zero. Each counter is floored at zero so a negative delta can never drive usage negative.
 func (gs *LocalGovernanceStore) BumpRateLimitUsageBy(ctx context.Context, rateLimitID string, tokenDelta, requestDelta int64) error {
 	if tokenDelta == 0 && requestDelta == 0 {
 		return nil
 	}
 	gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		s.Usage[TokenSlot] = WholeCount(s.Usage[TokenSlot].Whole() + tokenDelta)
-		s.Usage[RequestSlot] = WholeCount(s.Usage[RequestSlot].Whole() + requestDelta)
+		s.Usage[TokenSlot] = WholeCount(max(s.Usage[TokenSlot].Whole()+tokenDelta, 0))
+		s.Usage[RequestSlot] = WholeCount(max(s.Usage[RequestSlot].Whole()+requestDelta, 0))
 		return s, true
 	})
 	return nil
@@ -1928,6 +1941,20 @@ func (gs *LocalGovernanceStore) virtualKeyOf(ctx context.Context, permit schemas
 		return nil
 	}
 	return vk
+}
+
+// VirtualKeyLimitIDs implements GovernanceStore. It composes the same pieces GatherLimits composes
+// for a key's permit, so the answer names the limits a request on that key is charged to.
+func (gs *LocalGovernanceStore) VirtualKeyLimitIDs(ctx context.Context, virtualKeyID string, provider schemas.ModelProvider, model string) (budgetIDs []string, rateLimitIDs []string, found bool) {
+	vk, ok := gs.GetVirtualKeyByID(ctx, virtualKeyID)
+	if !ok {
+		return nil, nil, false
+	}
+	permit := grant.NewPermit(grant.PermitVirtualKey, vk.ID, vk.Name, vk.Active, false, nil, nil)
+	budgets, rateLimits := gs.HolderLimits(ctx, permit)
+	providerBudgets, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
+	modelBudgets, modelRateLimits := gs.PermitModelLimits(ctx, permit, provider, model)
+	return limitIDsOf(budgets, providerBudgets, modelBudgets), limitIDsOf(rateLimits, providerRateLimits, modelRateLimits), true
 }
 
 // PermitProviderLimits reports what funds a key's use of one provider: the limits of every provider config

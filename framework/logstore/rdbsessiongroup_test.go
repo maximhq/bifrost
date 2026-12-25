@@ -2,11 +2,13 @@ package logstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -312,4 +314,261 @@ func TestSearchLogsSessionGroupingTreatsEmptySessionIDAsNoSession(t *testing.T) 
 	require.ElementsMatch(t, []string{"empty-a", "empty-b", "null-c"}, logIDs(result.Logs),
 		"rows with an empty session_id were collapsed as though they shared a session")
 	require.EqualValues(t, 3, result.Pagination.TotalCount)
+}
+
+// newSessionMoveStore seeds one session split across two virtual keys, plus an
+// unrelated session on the source key.
+func newSessionMoveStore(t *testing.T) (*RDBLogStore, time.Time) {
+	t.Helper()
+
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.AutoMigrate(&Log{}))
+
+	now := time.Now()
+	strPtr := func(v string) *string { return &v }
+	floatPtr := func(v float64) *float64 { return &v }
+
+	seed := []Log{
+		{ID: "m1", Timestamp: now, Status: "success", Provider: "openai", Model: "gpt-4o", ParentRequestID: strPtr("sess-move"),
+			VirtualKeyID: strPtr("vk-a"), VirtualKeyName: strPtr("A"), TeamID: strPtr("team-a"), TeamName: strPtr("Team A"),
+			TeamIDs: strPtr(`["team-a"]`), Cost: floatPtr(0.5), TotalTokens: 100,
+			BudgetIDs: strPtr(`["b-vk-a","b-team-a","b-global"]`), RateLimitIDs: strPtr(`["rl-vk-a"]`)},
+		{ID: "m2", Timestamp: now.Add(time.Second), Status: "success", Provider: "anthropic", Model: "claude", ParentRequestID: strPtr("sess-move"),
+			VirtualKeyID: strPtr("vk-a"), VirtualKeyName: strPtr("A"), Cost: floatPtr(0.25), TotalTokens: 40,
+			BudgetIDs: strPtr(`["b-vk-a","b-global","b-vk-a-anthropic"]`)},
+		// Same session, but already on another key: must not move.
+		{ID: "m3", Timestamp: now, Status: "success", Provider: "openai", ParentRequestID: strPtr("sess-move"),
+			VirtualKeyID: strPtr("vk-c"), VirtualKeyName: strPtr("C"), Cost: floatPtr(9)},
+		// Different session on the source key: must not move.
+		{ID: "m4", Timestamp: now, Status: "success", Provider: "openai", ParentRequestID: strPtr("sess-other"),
+			VirtualKeyID: strPtr("vk-a"), VirtualKeyName: strPtr("A"), Cost: floatPtr(7)},
+	}
+	for i := range seed {
+		require.NoError(t, db.Create(&seed[i]).Error)
+	}
+	return &RDBLogStore{db: db, logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}, now
+}
+
+// MoveSessionVirtualKey reattributes only the session's rows on the source key,
+// rewrites their owner and budget columns, and reports the rows it changed.
+func TestMoveSessionVirtualKey(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	ctx := context.Background()
+	strPtr := func(v string) *string { return &v }
+
+	req := SessionMoveRequest{
+		SessionID:          "sess-move",
+		SourceVirtualKeyID: "vk-a",
+		Target:             SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B", TeamID: strPtr("team-b"), TeamName: strPtr("Team B")},
+		// What each key answers to differs per provider: the anthropic rows also carry the
+		// source key's anthropic provider-config budget, and the target's own.
+		LimitsFor: func(provider, model string) (SessionMoveLimits, error) {
+			limits := SessionMoveLimits{
+				RemoveBudgetIDs:    []string{"b-vk-a", "b-team-a"},
+				AddBudgetIDs:       []string{"b-vk-b"},
+				RemoveRateLimitIDs: []string{"rl-vk-a"},
+				AddRateLimitIDs:    []string{"rl-vk-b"},
+			}
+			if provider == "anthropic" {
+				limits.RemoveBudgetIDs = append(limits.RemoveBudgetIDs, "b-vk-a-anthropic")
+				limits.AddBudgetIDs = append(limits.AddBudgetIDs, "b-vk-b-anthropic")
+			}
+			return limits, nil
+		},
+	}
+
+	t.Run("dry run reports without writing", func(t *testing.T) {
+		dry := req
+		dry.DryRun = true
+		res, err := store.MoveSessionVirtualKey(ctx, dry)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), res.MovedCount)
+		require.InDelta(t, 0.75, res.TotalCost, 1e-9)
+		var count int64
+		require.NoError(t, store.db.Model(&Log{}).Where("virtual_key_id = ?", "vk-a").Count(&count).Error)
+		require.Equal(t, int64(3), count, "dry run must not change any row")
+	})
+
+	t.Run("move rewrites rows", func(t *testing.T) {
+		res, err := store.MoveSessionVirtualKey(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), res.MovedCount)
+		require.Equal(t, int64(140), res.Rows[0].TotalTokens+res.Rows[1].TotalTokens)
+		// Each row reports the limits that actually left and joined it, per provider.
+		require.Equal(t, []string{"b-vk-a", "b-team-a"}, res.Rows[0].RemovedBudgetIDs)
+		require.Equal(t, []string{"b-vk-b"}, res.Rows[0].AddedBudgetIDs)
+		require.Equal(t, []string{"rl-vk-a"}, res.Rows[0].RemovedRateLimitIDs)
+		require.Equal(t, []string{"b-vk-a", "b-vk-a-anthropic"}, res.Rows[1].RemovedBudgetIDs, "a limit the row never held is not reported as removed")
+		require.Equal(t, []string{"b-vk-b", "b-vk-b-anthropic"}, res.Rows[1].AddedBudgetIDs)
+		require.Empty(t, res.Rows[1].RemovedRateLimitIDs)
+
+		var m1, m2, m3, m4 Log
+		require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+		require.NoError(t, store.db.First(&m2, "id = ?", "m2").Error)
+		require.NoError(t, store.db.First(&m3, "id = ?", "m3").Error)
+		require.NoError(t, store.db.First(&m4, "id = ?", "m4").Error)
+
+		require.Equal(t, "vk-b", *m1.VirtualKeyID)
+		require.Equal(t, "B", *m1.VirtualKeyName)
+		require.Equal(t, "team-b", *m1.TeamID)
+		require.Nil(t, m1.TeamIDs, "the old owner's multi-valued column must be cleared")
+		require.JSONEq(t, `["b-global","b-vk-b"]`, *m1.BudgetIDs)
+		require.JSONEq(t, `["rl-vk-b"]`, *m1.RateLimitIDs)
+		require.JSONEq(t, `["b-global","b-vk-b","b-vk-b-anthropic"]`, *m2.BudgetIDs)
+		require.Equal(t, "team-b", *m2.TeamID, "a row with no team takes the target's team")
+
+		require.Equal(t, "vk-c", *m3.VirtualKeyID, "a row already on another key stays")
+		require.Equal(t, "vk-a", *m4.VirtualKeyID, "a different session stays")
+	})
+
+	t.Run("a target with no team clears the team", func(t *testing.T) {
+		res, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+			SessionID:          "sess-move",
+			SourceVirtualKeyID: "vk-b",
+			Target:             SessionMoveTarget{VirtualKeyID: "vk-d", VirtualKeyName: "D"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(2), res.MovedCount)
+		var m1 Log
+		require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+		require.Equal(t, "vk-d", *m1.VirtualKeyID)
+		require.Nil(t, m1.TeamID)
+		require.Nil(t, m1.TeamName)
+		// Put the rows back on vk-b so the remaining subtests see the state they expect.
+		_, err = store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+			SessionID: "sess-move", SourceVirtualKeyID: "vk-d", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"},
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("a refusing check rolls the move back", func(t *testing.T) {
+		before := req
+		refuse := errors.New("over limit")
+		before.Check = func(res *SessionMoveResult) error {
+			require.Equal(t, int64(2), res.MovedCount, "the check sees the rows the write would change")
+			return refuse
+		}
+		before.SourceVirtualKeyID = "vk-b"
+		before.Target = SessionMoveTarget{VirtualKeyID: "vk-e", VirtualKeyName: "E"}
+		_, err := store.MoveSessionVirtualKey(ctx, before)
+		require.ErrorIs(t, err, refuse)
+		var count int64
+		require.NoError(t, store.db.Model(&Log{}).Where("virtual_key_id = ?", "vk-b").Count(&count).Error)
+		require.Equal(t, int64(2), count, "the rows stay on the source key")
+	})
+
+	t.Run("a failing limit lookup aborts the move", func(t *testing.T) {
+		failing := req
+		failing.SourceVirtualKeyID = "vk-b"
+		failing.Target = SessionMoveTarget{VirtualKeyID: "vk-e", VirtualKeyName: "E"}
+		lookup := errors.New("governance unavailable")
+		failing.LimitsFor = func(string, string) (SessionMoveLimits, error) { return SessionMoveLimits{}, lookup }
+		_, err := store.MoveSessionVirtualKey(ctx, failing)
+		require.ErrorIs(t, err, lookup)
+		var count int64
+		require.NoError(t, store.db.Model(&Log{}).Where("virtual_key_id = ?", "vk-b").Count(&count).Error)
+		require.Equal(t, int64(2), count)
+	})
+
+	t.Run("second move finds nothing", func(t *testing.T) {
+		res, err := store.MoveSessionVirtualKey(ctx, req)
+		require.NoError(t, err)
+		require.Zero(t, res.MovedCount)
+	})
+
+	t.Run("rejects empty ids", func(t *testing.T) {
+		_, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{SessionID: " ", SourceVirtualKeyID: "a", Target: SessionMoveTarget{VirtualKeyID: "b"}})
+		require.Error(t, err)
+		_, err = store.MoveSessionVirtualKey(ctx, SessionMoveRequest{SessionID: "s", Target: SessionMoveTarget{VirtualKeyID: "b"}})
+		require.Error(t, err)
+	})
+}
+
+// rewriteIDList drops, appends and de-duplicates ids, and reports only the ids that really
+// left or joined the list.
+func TestRewriteIDList(t *testing.T) {
+	strPtr := func(v string) *string { return &v }
+	next, removed, added := rewriteIDList(strPtr(`["a","b"]`), []string{"a", "never-held"}, []string{"c", "b"})
+	require.JSONEq(t, `["b","c"]`, *next)
+	require.Equal(t, []string{"a"}, removed)
+	require.Equal(t, []string{"c"}, added)
+
+	same, removed, added := rewriteIDList(strPtr(`["a"]`), nil, []string{"a"})
+	require.JSONEq(t, `["a"]`, *same)
+	require.Empty(t, removed)
+	require.Empty(t, added)
+
+	cleared, removed, _ := rewriteIDList(strPtr(`["a"]`), []string{"a"}, nil)
+	require.Nil(t, cleared)
+	require.Equal(t, []string{"a"}, removed)
+
+	none, removed, added := rewriteIDList(nil, nil, nil)
+	require.Nil(t, none)
+	require.Empty(t, removed)
+	require.Empty(t, added)
+}
+
+// The move runs on the caller's query scope, like the preview does, so a caller who cannot see
+// a row cannot rewrite it either.
+func TestMoveSessionVirtualKeyHonorsQueryScope(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	ctx := queryscope.WithQueryScope(context.Background(), func(db *gorm.DB) *gorm.DB {
+		return db.Where("id <> ?", "m2")
+	})
+	res, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.MovedCount, "the rows outside the caller's scope are not matched")
+	var m1, m2 Log
+	require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+	require.NoError(t, store.db.First(&m2, "id = ?", "m2").Error)
+	require.Equal(t, "vk-b", *m1.VirtualKeyID)
+	require.Equal(t, "vk-a", *m2.VirtualKeyID, "a row outside the scope stays on the source key")
+}
+
+// A move whose target owner is outside the caller's query scope still rewrites each row's limit lists:
+// they are written while the row is in scope, before the attribution update moves it out.
+func TestMoveSessionVirtualKeyRewritesLimitListsWhenTheMoveLeavesTheScope(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	ctx := queryscope.WithQueryScope(context.Background(), func(db *gorm.DB) *gorm.DB {
+		return db.Where("team_id = ?", "team-a")
+	})
+	res, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a",
+		Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B", TeamID: func() *string { v := "team-b"; return &v }()},
+		LimitsFor: func(provider, model string) (SessionMoveLimits, error) {
+			return SessionMoveLimits{RemoveBudgetIDs: []string{"b-vk-a", "b-team-a"}, AddBudgetIDs: []string{"b-vk-b"}}, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.MovedCount)
+	var m1 Log
+	require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+	require.Equal(t, "vk-b", *m1.VirtualKeyID)
+	require.Equal(t, "team-b", *m1.TeamID)
+	require.NotNil(t, m1.BudgetIDs)
+	require.JSONEq(t, `["b-global","b-vk-b"]`, *m1.BudgetIDs, "the stored list follows the move even though the row left the caller's scope")
+}
+
+// The cached-read tokens of each moved row are reported, so a rate limit that excludes cached reads
+// can be charged the net figure.
+func TestMoveSessionVirtualKeyReportsCachedReadTokens(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	require.NoError(t, store.db.Model(&Log{}).Where("id = ?", "m1").Update("cached_read_tokens", 60).Error)
+	res, err := store.MoveSessionVirtualKey(context.Background(), SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"}, DryRun: true,
+	})
+	require.NoError(t, err)
+	var cached int64
+	for _, row := range res.Rows {
+		cached += row.CachedReadTokens
+	}
+	require.Equal(t, int64(60), cached)
 }

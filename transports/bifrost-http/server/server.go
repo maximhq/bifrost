@@ -857,6 +857,53 @@ func (s *BifrostHTTPServer) ResetBudgetUsageInMemory(ctx context.Context, owner 
 	return nil
 }
 
+// AdjustUsageInMemory applies signed usage deltas to the enforcing governance store.
+//
+// The in-memory store is what enforcement reads and what the dump tick persists, so
+// adjusting it is enough: the next dump writes the new values to the database. Unknown
+// budgets and rate limits are skipped, since one can have been deleted since the plan
+// was made.
+func (s *BifrostHTTPServer) AdjustUsageInMemory(ctx context.Context, budgetDeltas map[string]float64, rateLimitDeltas map[string]handlers.RateLimitUsageDelta) error {
+	if len(budgetDeltas) == 0 && len(rateLimitDeltas) == 0 {
+		return nil
+	}
+	governancePlugin, err := s.getGovernancePlugin()
+	if err != nil {
+		return err
+	}
+	store := governancePlugin.GetGovernanceStore()
+	for id, delta := range budgetDeltas {
+		if err := store.BumpBudgetUsageBy(ctx, id, delta); err != nil {
+			return err
+		}
+	}
+	for id, delta := range rateLimitDeltas {
+		if err := store.BumpRateLimitUsageBy(ctx, id, delta.Tokens, delta.Requests); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VirtualKeyLimitIDs reports the budgets and rate limits a virtual key answers to for a provider and
+// model, through the governance plugin's store. It errors when the plugin or its store is not loaded
+// or holds no usable key by that ID.
+func (s *BifrostHTTPServer) VirtualKeyLimitIDs(ctx context.Context, virtualKeyID string, provider schemas.ModelProvider, model string) ([]string, []string, error) {
+	governancePlugin, err := s.getGovernancePlugin()
+	if err != nil {
+		return nil, nil, err
+	}
+	store := governancePlugin.GetGovernanceStore()
+	if store == nil {
+		return nil, nil, fmt.Errorf("governance store is not loaded")
+	}
+	budgetIDs, rateLimitIDs, found := store.VirtualKeyLimitIDs(ctx, virtualKeyID, provider, model)
+	if !found {
+		return nil, nil, fmt.Errorf("governance holds no usable virtual key %q", virtualKeyID)
+	}
+	return budgetIDs, rateLimitIDs, nil
+}
+
 // AdoptCalendarAlignmentInMemory re-anchors an owner's budgets and rate limits
 // onto their calendar boundaries after alignment was switched on.
 //

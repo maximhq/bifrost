@@ -68,6 +68,17 @@ type GovernanceManager interface {
 	// re-reading the records that named it; the caches bound to the record are evicted on every exit.
 	// A failure means memory did not follow the saved delete.
 	RemoveVirtualKey(ctx context.Context, id string) error
+	// AdjustUsageInMemory adds signed usage deltas to the given budgets and rate limits in
+	// the store that enforces spend, without touching any reset boundary. Used when spend is
+	// carried from one key to another, e.g. a session moved between virtual keys. Enterprise
+	// also propagates the adjustment to cluster peers.
+	AdjustUsageInMemory(ctx context.Context, budgetDeltas map[string]float64, rateLimitDeltas map[string]RateLimitUsageDelta) error
+	// VirtualKeyLimitIDs reports the budgets and rate limits a virtual key answers to when it serves
+	// the given provider and model, as the governance store settles them for a request: the key's
+	// own and its team's and customer's, its provider configs for that provider, and its model
+	// limits covering the pair, plus whatever a deployment adds to them. An error means governance
+	// holds no usable key by that ID or is not loaded.
+	VirtualKeyLimitIDs(ctx context.Context, virtualKeyID string, provider schemas.ModelProvider, model string) (budgetIDs []string, rateLimitIDs []string, err error)
 	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
 	// database, the usage the governance store counts for them (see GovernanceStore.OverlayLiveUsage),
 	// changing them in place, and reports whether a governance store was loaded to read it from;
@@ -96,6 +107,12 @@ type GovernanceManager interface {
 	// cluster peers. An error means nothing was reloaded, and the caller falls
 	// back to ReloadVirtualKey per key.
 	ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error
+}
+
+// RateLimitUsageDelta is a signed change to one rate limit's token and request counters.
+type RateLimitUsageDelta struct {
+	Tokens   int64
+	Requests int64
 }
 
 // BudgetUsageResetOwner identifies the entity whose budgets had their usage reset.
@@ -2023,6 +2040,7 @@ func (h *GovernanceHandler) RegisterRoutesWithOverrides(r *router.Router, overri
 	r.GET("/api/governance/virtual-keys", lib.ChainMiddlewares(h.getVirtualKeys, middlewares...))
 	r.POST("/api/governance/virtual-keys", lib.ChainMiddlewares(h.createVirtualKey, middlewares...))
 	r.POST("/api/governance/virtual-keys/rotate", lib.ChainMiddlewares(h.rotateVirtualKeys, middlewares...))
+	r.POST("/api/governance/sessions/{session_id}/move-virtual-key", lib.ChainMiddlewares(h.moveSessionVirtualKey, middlewares...))
 	r.GET("/api/governance/virtual-keys/{vk_id}", lib.ChainMiddlewares(h.getVirtualKey, middlewares...))
 	r.PUT("/api/governance/virtual-keys/{vk_id}", lib.ChainMiddlewares(h.updateVirtualKey, middlewares...))
 	r.POST("/api/governance/virtual-keys/{vk_id}/rotate", lib.ChainMiddlewares(h.rotateVirtualKey, middlewares...))

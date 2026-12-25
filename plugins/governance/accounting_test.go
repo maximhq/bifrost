@@ -1629,6 +1629,22 @@ func TestBumpRateLimitUsageByTakesCarriedDeltasAsGiven(t *testing.T) {
 	assert.Equal(t, int64(9000), store.LoadRateLimit(ctx, rl.ID).TokenCurrentUsage, "a negative delta is taken as given too")
 }
 
+// TestBumpUsageByFloorsAtZero pins the carry primitives a session move relies on: a negative delta
+// larger than the usage leaves zero, never a negative counter, on budgets and on both rate limit
+// counters.
+func TestBumpUsageByFloorsAtZero(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	rl := buildRateLimit("rl-floor", 1_000_000, 1_000)
+	putRateLimit(t, store, rl.ID, rl)
+
+	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rl.ID, 10, 2))
+	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rl.ID, -100, -100))
+	got := store.LoadRateLimit(ctx, rl.ID)
+	assert.Equal(t, int64(0), got.TokenCurrentUsage, "token usage floors at zero")
+	assert.Equal(t, int64(0), got.RequestCurrentUsage, "request usage floors at zero")
+}
+
 // TestUsageSettlementKeepsTheRequestStartForResetChecks pins what the settlement value hands the
 // reset check: the start instant to the nanosecond whatever its location, the zero time as no start,
 // the same instant after truncation to the log timestamp precision, and the same answer from

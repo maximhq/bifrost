@@ -1980,3 +1980,87 @@ pricing-overrides-by-id:
         $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+governance-sessions-move-virtual-key:
+  post:
+    operationId: moveSessionVirtualKey
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `VirtualKeys:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Move a session to another virtual key
+    description: |
+      Moves a session's logs from a source virtual key to a target virtual key and carries the
+      spend with them. Usage leaves the budgets and rate limits only the source key answers to
+      and lands on those only the target answers to, worked out per log row from its provider and
+      model: the key's own, its team's and customer's, its provider configs' and its per-model
+      limits. Budgets both keys share are left untouched, since the same budget paid either way.
+      Only spend inside a budget's current window is moved. The limit check runs on the rows the
+      move changes, so rows that arrive after a preview are checked too. Records a
+      `virtual_key.session_moved` audit event once the logs have moved.
+
+      Use `dry_run` to see the plan without changing anything. If the move would leave a target
+      budget over its limit the request is refused with `409` and the same plan; send `force` to
+      move it anyway. Log stores that cannot rewrite rows in place return `501`.
+    tags:
+      - Governance
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        description: Parent request ID identifying the session
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/governance.yaml#/MoveSessionVirtualKeyRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Session moved (or the plan, when `dry_run` is set)
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/governance.yaml#/MoveSessionVirtualKeyResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        $ref: "../../openapi.yaml#/components/responses/NotFound"
+      "409":
+        description: The move would leave a target budget over its limit (the body is the plan), or another move of the same session changed its rows first (a `BifrostError` body; nothing was changed)
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/governance.yaml#/MoveSessionVirtualKeyResponse"
+      "500":
+        description: |
+          The move failed. When `error.code` is `saved_not_applied`, the logs already moved and the
+          `virtual_key.session_moved` audit event was recorded, but the budget and rate-limit usage
+          could not be adjusted. Replaying the move returns 404, because no rows are left under the
+          source key, so it does not repair the usage. Any other 500 means nothing was moved.
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/inference/common.yaml#/BifrostError"
+      "501":
+        description: The configured log store cannot move a session between virtual keys
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/inference/common.yaml#/BifrostError"
+      "503":
+        description: Logging is not enabled, or governance cannot answer for the virtual keys involved (nothing was moved)
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/inference/common.yaml#/BifrostError"

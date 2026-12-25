@@ -407,6 +407,47 @@ func TestGovernanceStore_MultiBudget_ProviderConfigBudgets(t *testing.T) {
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
 
+// TestGovernanceStore_VirtualKeyLimitIDs checks that a key reports the limits a request on it is
+// charged to for one provider: its own and its provider config's for that provider, and not the
+// provider configs it holds for another.
+func TestGovernanceStore_VirtualKeyLimitIDs(t *testing.T) {
+	keyBudget := buildBudgetWithUsage("vk-own", 100, 0, "1d")
+	openaiBudget := buildBudgetWithUsage("pc-openai", 100, 0, "1d")
+	anthropicBudget := buildBudgetWithUsage("pc-anthropic", 100, 0, "1d")
+	openai := buildProviderConfigWithBudgets("openai", []string{"*"}, []configstoreTables.TableBudget{*openaiBudget})
+	anthropic := buildProviderConfigWithBudgets("anthropic", []string{"*"}, []configstoreTables.TableBudget{*anthropicBudget})
+	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK", []configstoreTables.TableVirtualKeyProviderConfig{openai, anthropic})
+	vk.Budgets = []configstoreTables.TableBudget{*keyBudget}
+
+	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		Budgets:     []configstoreTables.TableBudget{*keyBudget, *openaiBudget, *anthropicBudget},
+	}, nil, nil)
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	budgets, _, found := store.VirtualKeyLimitIDs(ctx, "vk1", schemas.OpenAI, "gpt-4o")
+	require.True(t, found)
+	assert.Equal(t, []string{"pc-openai", "vk-own"}, sortedStrings(budgets), "the key's own budget and its openai provider budget")
+
+	budgets, _, found = store.VirtualKeyLimitIDs(ctx, "vk1", schemas.Anthropic, "claude")
+	require.True(t, found)
+	assert.Equal(t, []string{"pc-anthropic", "vk-own"}, sortedStrings(budgets))
+
+	budgets, _, found = store.VirtualKeyLimitIDs(ctx, "vk1", "", "")
+	require.True(t, found)
+	assert.Equal(t, []string{"vk-own"}, sortedStrings(budgets), "no provider, no provider-config limits")
+
+	_, _, found = store.VirtualKeyLimitIDs(ctx, "missing", schemas.OpenAI, "gpt-4o")
+	assert.False(t, found)
+}
+
+func sortedStrings(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return out
+}
+
 // TestGovernanceStore_MultiBudget_VKAndProviderConfigCombined tests budgets at both VK and provider config levels
 func TestGovernanceStore_MultiBudget_VKAndProviderConfigCombined(t *testing.T) {
 	logger := NewMockLogger()

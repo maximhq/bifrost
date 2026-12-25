@@ -9,6 +9,7 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -7269,4 +7270,497 @@ func TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag(t *testing.T) {
 			assert.False(t, storedExcludeCachedReads(t, rl))
 		})
 	}
+}
+
+// sessionMoveLogManager stands in for the log store: it serves canned rows and applies the request's
+// LimitsFor and Check the way the real store does, so a handler test sees per-row limit changes.
+type sessionMoveLogManager struct {
+	logging.LogManager
+	rows  []logstore.SessionMoveRow
+	calls []logstore.SessionMoveRequest
+	err   error
+	// writeErr fails only the real move, after a preview that succeeded.
+	writeErr error
+	// arrivals are rows that reach the session after the preview, so only the real move sees them.
+	arrivals []logstore.SessionMoveRow
+}
+
+func (m *sessionMoveLogManager) MoveSessionVirtualKey(_ context.Context, req logstore.SessionMoveRequest) (*logstore.SessionMoveResult, error) {
+	m.calls = append(m.calls, req)
+	if m.err != nil {
+		return nil, m.err
+	}
+	if !req.DryRun && m.writeErr != nil {
+		return nil, m.writeErr
+	}
+	source := m.rows
+	if !req.DryRun {
+		source = append(append([]logstore.SessionMoveRow{}, m.rows...), m.arrivals...)
+	}
+	res := &logstore.SessionMoveResult{MovedCount: int64(len(source))}
+	for _, in := range source {
+		row := in
+		if req.LimitsFor != nil {
+			limits, err := req.LimitsFor(row.Provider, row.Model)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range row.BudgetIDs {
+				if slices.Contains(limits.RemoveBudgetIDs, id) {
+					row.RemovedBudgetIDs = append(row.RemovedBudgetIDs, id)
+				}
+			}
+			for _, id := range limits.AddBudgetIDs {
+				if !slices.Contains(row.BudgetIDs, id) {
+					row.AddedBudgetIDs = append(row.AddedBudgetIDs, id)
+				}
+			}
+			for _, id := range row.RateLimitIDs {
+				if slices.Contains(limits.RemoveRateLimitIDs, id) {
+					row.RemovedRateLimitIDs = append(row.RemovedRateLimitIDs, id)
+				}
+			}
+			for _, id := range limits.AddRateLimitIDs {
+				if !slices.Contains(row.RateLimitIDs, id) {
+					row.AddedRateLimitIDs = append(row.AddedRateLimitIDs, id)
+				}
+			}
+		}
+		res.TotalCost += row.Cost
+		res.Rows = append(res.Rows, row)
+	}
+	if req.Check != nil {
+		if err := req.Check(res); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+// sessionMoveGovernanceManager answers which limits each key answers to per provider, holds live
+// usage that adjustments change, and records them.
+type sessionMoveGovernanceManager struct {
+	GovernanceManager
+	// limits is keyed by "<key>/<provider>".
+	limits          map[string][2][]string
+	unreachable     map[string]bool
+	liveBudgets     map[string]float64
+	liveTokens      map[string]int64
+	liveRequests    map[string]int64
+	budgetDeltas    map[string]float64
+	rateLimitDeltas map[string]RateLimitUsageDelta
+	adjustCalls     int
+	// adjustErr fails the usage adjustment. afterAdjust runs once it has been applied, to stand in for
+	// traffic that lands between the plan and the answer.
+	adjustErr   error
+	afterAdjust func()
+}
+
+func (m *sessionMoveGovernanceManager) VirtualKeyLimitIDs(_ context.Context, vkID string, provider schemas.ModelProvider, _ string) ([]string, []string, error) {
+	if m.unreachable[vkID] {
+		return nil, nil, errors.New("governance does not hold the key")
+	}
+	l := m.limits[vkID+"/"+string(provider)]
+	return l[0], l[1], nil
+}
+
+func (m *sessionMoveGovernanceManager) AdjustUsageInMemory(_ context.Context, b map[string]float64, r map[string]RateLimitUsageDelta) error {
+	m.adjustCalls++
+	if m.adjustErr != nil {
+		return m.adjustErr
+	}
+	m.budgetDeltas, m.rateLimitDeltas = b, r
+	for id, d := range b {
+		m.liveBudgets[id] = max(m.liveBudgets[id]+d, 0)
+	}
+	for id, d := range r {
+		m.liveTokens[id] = max(m.liveTokens[id]+d.Tokens, 0)
+		m.liveRequests[id] = max(m.liveRequests[id]+d.Requests, 0)
+	}
+	if m.afterAdjust != nil {
+		m.afterAdjust()
+	}
+	return nil
+}
+
+func (m *sessionMoveGovernanceManager) OverlayLiveUsage(_ context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool {
+	for _, group := range budgets {
+		for i := range group {
+			if v, ok := m.liveBudgets[group[i].ID]; ok {
+				group[i].CurrentUsage = v
+			}
+		}
+	}
+	for _, rl := range rateLimits {
+		if rl == nil {
+			continue
+		}
+		if v, ok := m.liveTokens[rl.ID]; ok {
+			rl.TokenCurrentUsage = v
+		}
+		if v, ok := m.liveRequests[rl.ID]; ok {
+			rl.RequestCurrentUsage = v
+		}
+	}
+	return true
+}
+
+// sessionMoveConfigStore serves virtual keys, budgets and rate limits by id.
+type sessionMoveConfigStore struct {
+	configstore.ConfigStore
+	vks        map[string]*configstoreTables.TableVirtualKey
+	budgets    map[string]*configstoreTables.TableBudget
+	rateLimits map[string]*configstoreTables.TableRateLimit
+}
+
+func (s *sessionMoveConfigStore) GetVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+	if vk, ok := s.vks[id]; ok {
+		clone := *vk
+		return &clone, nil
+	}
+	return nil, configstore.ErrNotFound
+}
+
+func (s *sessionMoveConfigStore) GetBudget(_ context.Context, id string, _ ...*gorm.DB) (*configstoreTables.TableBudget, error) {
+	if b, ok := s.budgets[id]; ok {
+		clone := *b
+		return &clone, nil
+	}
+	return nil, configstore.ErrNotFound
+}
+
+func (s *sessionMoveConfigStore) GetRateLimit(_ context.Context, id string, _ ...*gorm.DB) (*configstoreTables.TableRateLimit, error) {
+	if rl, ok := s.rateLimits[id]; ok {
+		clone := *rl
+		return &clone, nil
+	}
+	return nil, configstore.ErrNotFound
+}
+
+// newSessionMoveFixture builds two keys that share a customer budget. Each has its own budget and
+// rate limit, the source also sits under a team with a budget, and each holds an openai provider
+// config with a budget of its own (the anthropic calls of both keys have none).
+func newSessionMoveFixture(rows []logstore.SessionMoveRow, targetUsage float64) (*GovernanceHandler, *sessionMoveLogManager, *sessionMoveGovernanceManager) {
+	windowStart := time.Now().Add(-24 * time.Hour)
+	budget := func(id string, usage, limit float64) *configstoreTables.TableBudget {
+		return &configstoreTables.TableBudget{ID: id, CurrentUsage: usage, MaxLimit: limit, LastReset: windowStart}
+	}
+	budgets := map[string]*configstoreTables.TableBudget{
+		"b-vk-a":        budget("b-vk-a", 5, 100),
+		"b-team-a":      budget("b-team-a", 5, 100),
+		"b-vk-b":        budget("b-vk-b", targetUsage, 10),
+		"b-cust":        budget("b-cust", 5, 100),
+		"b-vk-a-openai": budget("b-vk-a-openai", 5, 100),
+		"b-vk-b-openai": budget("b-vk-b-openai", targetUsage, 10),
+	}
+	rateLimits := map[string]*configstoreTables.TableRateLimit{
+		"rl-a": {ID: "rl-a", TokenCurrentUsage: 500, RequestCurrentUsage: 5, TokenLastReset: windowStart, RequestLastReset: windowStart},
+		"rl-b": {ID: "rl-b", TokenCurrentUsage: 10, RequestCurrentUsage: 1, TokenLastReset: windowStart, RequestLastReset: windowStart},
+	}
+	gov := &sessionMoveGovernanceManager{
+		limits: map[string][2][]string{
+			"vk-a/openai":    {{"b-cust", "b-team-a", "b-vk-a", "b-vk-a-openai"}, {"rl-a"}},
+			"vk-b/openai":    {{"b-cust", "b-vk-b", "b-vk-b-openai"}, {"rl-b"}},
+			"vk-a/anthropic": {{"b-cust", "b-team-a", "b-vk-a"}, {"rl-a"}},
+			"vk-b/anthropic": {{"b-cust", "b-vk-b"}, {"rl-b"}},
+			"vk-a/":          {{"b-cust", "b-team-a", "b-vk-a"}, {"rl-a"}},
+			"vk-b/":          {{"b-cust", "b-vk-b"}, {"rl-b"}},
+		},
+		unreachable:  map[string]bool{},
+		liveBudgets:  map[string]float64{},
+		liveTokens:   map[string]int64{},
+		liveRequests: map[string]int64{},
+	}
+	for id, b := range budgets {
+		gov.liveBudgets[id] = b.CurrentUsage
+	}
+	for id, rl := range rateLimits {
+		gov.liveTokens[id], gov.liveRequests[id] = rl.TokenCurrentUsage, rl.RequestCurrentUsage
+	}
+	strPtr := func(v string) *string { return &v }
+	vkA := &configstoreTables.TableVirtualKey{ID: "vk-a", Name: "A", TeamID: strPtr("team-a"), CustomerID: strPtr("cust")}
+	vkB := &configstoreTables.TableVirtualKey{ID: "vk-b", Name: "B", CustomerID: strPtr("cust")}
+	logs := &sessionMoveLogManager{rows: rows}
+	h := &GovernanceHandler{
+		configStore: &sessionMoveConfigStore{
+			vks:        map[string]*configstoreTables.TableVirtualKey{"vk-a": vkA, "vk-b": vkB},
+			budgets:    budgets,
+			rateLimits: rateLimits,
+		},
+		manager:    gov,
+		logManager: logs,
+	}
+	return h, logs, gov
+}
+
+func callMoveSession(h *GovernanceHandler, sessionID, body string) *fasthttp.RequestCtx {
+	SetLogger(&mockLogger{})
+	ctx := &fasthttp.RequestCtx{}
+	ctx.SetUserValue("session_id", sessionID)
+	ctx.Request.SetBodyString(body)
+	h.moveSessionVirtualKey(ctx)
+	return ctx
+}
+
+const moveBody = `{"source_virtual_key_id":"vk-a","target_virtual_key_id":"vk-b"}`
+
+// openaiRow is a session row served by openai that the source key's limits were charged for,
+// including its openai provider-config budget.
+func openaiRow(ts time.Time, cost float64, tokens int64) logstore.SessionMoveRow {
+	return logstore.SessionMoveRow{Timestamp: ts, Provider: "openai", Model: "gpt-4o", Cost: cost, TotalTokens: tokens,
+		BudgetIDs: []string{"b-vk-a", "b-team-a", "b-cust", "b-vk-a-openai"}, RateLimitIDs: []string{"rl-a"}}
+}
+
+// A move carries spend off the limits only the source answers to and onto those only the target
+// answers to, provider-config budgets included, and leaves the budget both keys share alone.
+func TestMoveSessionVirtualKey_MovesOnlyUnsharedUsageIncludingProviderConfigBudgets(t *testing.T) {
+	h, logs, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 100)}, 1)
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	assert.Equal(t, map[string]float64{
+		"b-vk-a": -2, "b-team-a": -2, "b-vk-a-openai": -2,
+		"b-vk-b": 2, "b-vk-b-openai": 2,
+	}, gov.budgetDeltas)
+	assert.NotContains(t, gov.budgetDeltas, "b-cust", "a budget both keys share must not move")
+	assert.Equal(t, RateLimitUsageDelta{Tokens: -100, Requests: -1}, gov.rateLimitDeltas["rl-a"])
+	assert.Equal(t, RateLimitUsageDelta{Tokens: 100, Requests: 1}, gov.rateLimitDeltas["rl-b"])
+
+	require.Len(t, logs.calls, 2, "one dry-run plan, then the real move")
+	assert.True(t, logs.calls[0].DryRun)
+	assert.False(t, logs.calls[1].DryRun)
+	assert.Equal(t, "vk-b", logs.calls[1].Target.VirtualKeyID)
+	assert.Nil(t, logs.calls[1].Target.TeamID, "the target key has no team")
+}
+
+// What a key answers to depends on the provider: the openai provider-config budgets move with the
+// openai rows only, never with an anthropic row.
+func TestMoveSessionVirtualKey_ProviderConfigBudgetsFollowTheRowsProvider(t *testing.T) {
+	anthropic := logstore.SessionMoveRow{Timestamp: time.Now(), Provider: "anthropic", Model: "claude", Cost: 3, TotalTokens: 30,
+		BudgetIDs: []string{"b-vk-a", "b-team-a", "b-cust"}, RateLimitIDs: []string{"rl-a"}}
+	h, _, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 20), anthropic}, 1)
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, -2.0, gov.budgetDeltas["b-vk-a-openai"], "only the openai row was charged to the openai provider budget")
+	assert.Equal(t, 2.0, gov.budgetDeltas["b-vk-b-openai"])
+	assert.Equal(t, -5.0, gov.budgetDeltas["b-vk-a"], "both rows leave the key's own budget")
+	assert.Equal(t, 5.0, gov.budgetDeltas["b-vk-b"])
+}
+
+// A dry run reports the plan and changes nothing.
+func TestMoveSessionVirtualKey_DryRunChangesNothing(t *testing.T) {
+	h, logs, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 0)}, 1)
+
+	ctx := callMoveSession(h, "sess-1", `{"source_virtual_key_id":"vk-a","target_virtual_key_id":"vk-b","dry_run":true}`)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+
+	var resp MoveSessionVirtualKeyResponse
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+	assert.True(t, resp.DryRun)
+	assert.Equal(t, int64(1), resp.MovedLogs)
+	assert.Zero(t, gov.adjustCalls)
+	require.Len(t, logs.calls, 1)
+	assert.True(t, logs.calls[0].DryRun)
+	assert.Nil(t, ctx.UserValue(configstore.AuditChangesUserValueKey), "a dry run records no audit event")
+}
+
+// A move that would push the target over a budget, including its provider-config budget, is refused
+// with the plan, unless forced.
+func TestMoveSessionVirtualKey_RefusesOverBudgetTargetUnlessForced(t *testing.T) {
+	rows := []logstore.SessionMoveRow{openaiRow(time.Now(), 5, 0)}
+
+	h, logs, gov := newSessionMoveFixture(rows, 8) // 8 + 5 > 10
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusConflict, ctx.Response.StatusCode())
+	var resp MoveSessionVirtualKeyResponse
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+	exceeding := map[string]bool{}
+	for _, change := range resp.Budgets {
+		exceeding[change.ID] = change.ExceedsLimit
+	}
+	assert.True(t, exceeding["b-vk-b"])
+	assert.True(t, exceeding["b-vk-b-openai"], "the target's provider-config budget is checked too")
+	assert.Zero(t, gov.adjustCalls, "a refused move must not touch usage")
+	assert.Len(t, logs.calls, 1, "a refused move must not rewrite logs")
+
+	h, logs, gov = newSessionMoveFixture(rows, 8)
+	ctx = callMoveSession(h, "sess-1", `{"source_virtual_key_id":"vk-a","target_virtual_key_id":"vk-b","force":true}`)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, 1, gov.adjustCalls)
+	assert.Len(t, logs.calls, 2)
+}
+
+// Rows that reach the session after the preview are checked against the limits too: the check runs
+// on the rows the move changes, so force stays the only way over a limit.
+func TestMoveSessionVirtualKey_ChecksRowsThatArriveAfterThePreview(t *testing.T) {
+	h, logs, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 1, 0)}, 8) // 8 + 1 fits
+	logs.arrivals = []logstore.SessionMoveRow{openaiRow(time.Now(), 5, 0)}                           // 8 + 6 does not
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusConflict, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Zero(t, gov.adjustCalls)
+	assert.Nil(t, ctx.UserValue(configstore.AuditChangesUserValueKey), "nothing was written, so nothing is audited")
+}
+
+// A successful move is recorded as an audit change under a virtual_key.* event, and the figures it
+// answers are the usage the governance store counts afterwards.
+func TestMoveSessionVirtualKey_AuditsAndAnswersLiveUsage(t *testing.T) {
+	h, _, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 0)}, 1)
+	// Concurrent traffic lands on the target's budget and rate limit after the plan is applied, so
+	// only a read-back after the adjustment can show it.
+	gov.afterAdjust = func() {
+		gov.liveBudgets["b-vk-b"] += 0.75
+		gov.liveTokens["rl-b"] += 7
+		gov.liveRequests["rl-b"] += 3
+	}
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	require.Len(t, changes, 1)
+	assert.Equal(t, "virtual_key.session_moved", changes[0].EventName)
+	assert.Equal(t, "vk-b", changes[0].TargetID)
+
+	var resp MoveSessionVirtualKeyResponse
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+	var sawLateBudget, sawLateRateLimit bool
+	for _, change := range resp.Budgets {
+		assert.InDelta(t, gov.liveBudgets[change.ID], change.UsageAfter, 1e-9, "budget %s shows what the store holds after the adjustment", change.ID)
+		if change.ID == "b-vk-b" {
+			sawLateBudget = true
+			assert.InDelta(t, 1+2+0.75, change.UsageAfter, 1e-9, "the late traffic is in the answer, so it was read back after the move")
+		}
+	}
+	require.True(t, sawLateBudget)
+	for _, change := range resp.RateLimits {
+		if change.ID == "rl-b" {
+			sawLateRateLimit = true
+		}
+	}
+	require.True(t, sawLateRateLimit)
+	for _, change := range resp.RateLimits {
+		assert.Equal(t, gov.liveTokens[change.ID], change.TokensAfter)
+		assert.Equal(t, gov.liveRequests[change.ID], change.RequestsAfter)
+	}
+}
+
+// Spend from before a limit's last reset is already gone from its counter, so it is not
+// subtracted from the source or added to the target.
+func TestMoveSessionVirtualKey_SkipsSpendFromBeforeTheWindow(t *testing.T) {
+	rows := []logstore.SessionMoveRow{openaiRow(time.Now().Add(-72*time.Hour), 3, 30), openaiRow(time.Now(), 2, 20)}
+	h, _, gov := newSessionMoveFixture(rows, 1)
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, -2.0, gov.budgetDeltas["b-vk-a"])
+	assert.Equal(t, 2.0, gov.budgetDeltas["b-vk-b"])
+	assert.Equal(t, RateLimitUsageDelta{Tokens: -20, Requests: -1}, gov.rateLimitDeltas["rl-a"])
+}
+
+// Governance must be able to answer for both keys before any log is touched, because a retry after
+// the logs moved finds no rows to move.
+func TestMoveSessionVirtualKey_RefusesBeforeWritingWhenGovernanceIsUnreachable(t *testing.T) {
+	h, logs, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 0)}, 1)
+	gov.unreachable["vk-b"] = true
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Empty(t, logs.calls, "no log may be read or written")
+	assert.Zero(t, gov.adjustCalls)
+}
+
+// Bad input and missing keys are refused before any log is read or written.
+func TestMoveSessionVirtualKey_Validation(t *testing.T) {
+	cases := []struct {
+		name, session, body string
+		status              int
+	}{
+		{"invalid json", "s", `{`, fasthttp.StatusBadRequest},
+		{"missing target", "s", `{"source_virtual_key_id":"vk-a"}`, fasthttp.StatusBadRequest},
+		{"same key", "s", `{"source_virtual_key_id":"vk-a","target_virtual_key_id":"vk-a"}`, fasthttp.StatusBadRequest},
+		{"blank session", " ", moveBody, fasthttp.StatusBadRequest},
+		{"unknown source", "s", `{"source_virtual_key_id":"nope","target_virtual_key_id":"vk-b"}`, fasthttp.StatusNotFound},
+		{"unknown target", "s", `{"source_virtual_key_id":"vk-a","target_virtual_key_id":"nope"}`, fasthttp.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, logs, _ := newSessionMoveFixture(nil, 0)
+			ctx := callMoveSession(h, tc.session, tc.body)
+			assert.Equal(t, tc.status, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Empty(t, logs.calls)
+		})
+	}
+
+	t.Run("no logs under the source key", func(t *testing.T) {
+		h, _, gov := newSessionMoveFixture(nil, 0)
+		ctx := callMoveSession(h, "s", moveBody)
+		assert.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode())
+		assert.Zero(t, gov.adjustCalls)
+	})
+
+	t.Run("unsupported log store", func(t *testing.T) {
+		h, logs, _ := newSessionMoveFixture(nil, 0)
+		logs.err = logstore.ErrSessionMoveUnsupported
+		ctx := callMoveSession(h, "s", moveBody)
+		assert.Equal(t, fasthttp.StatusNotImplemented, ctx.Response.StatusCode())
+	})
+}
+
+// A limit's counter still holds spend back to its usage reset epoch. Calendar alignment moves
+// LastReset forward without clearing the counter, so a row between the two is still counted and must
+// move; cutting at LastReset would leave it on the source and add it to the target twice over.
+func TestMoveSessionVirtualKey_UsesTheUsageResetEpochNotLastReset(t *testing.T) {
+	rowAt := time.Now().Add(-12 * time.Hour)
+	h, _, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(rowAt, 3, 0)}, 1)
+	store := h.configStore.(*sessionMoveConfigStore)
+	// Adopted a calendar boundary an hour ago (LastReset), but the counter was last cleared 48h ago.
+	store.budgets["b-vk-a"].LastReset = time.Now().Add(-time.Hour)
+	store.budgets["b-vk-a"].UsageResetEpoch = time.Now().Add(-48 * time.Hour).UnixNano()
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, -3.0, gov.budgetDeltas["b-vk-a"], "the row is inside the counter's window, so it leaves the source")
+	assert.Equal(t, 3.0, gov.budgetDeltas["b-vk-b"])
+}
+
+// A rate limit that excludes cached reads was charged tokens less the cached reads, so that is what
+// leaves it and what joins another such limit; a limit that counts them moves the gross figure.
+func TestMoveSessionVirtualKey_AppliesEachRateLimitsCachedReadPolicy(t *testing.T) {
+	row := openaiRow(time.Now(), 2, 100)
+	row.CachedReadTokens = 60
+	h, _, gov := newSessionMoveFixture([]logstore.SessionMoveRow{row}, 1)
+	h.configStore.(*sessionMoveConfigStore).rateLimits["rl-a"].ExcludeCachedReadTokens = true
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Equal(t, RateLimitUsageDelta{Tokens: -40, Requests: -1}, gov.rateLimitDeltas["rl-a"], "net of the 60 cached tokens")
+	assert.Equal(t, RateLimitUsageDelta{Tokens: 100, Requests: 1}, gov.rateLimitDeltas["rl-b"], "this limit counts cached reads")
+}
+
+// If the logs moved but the usage could not be adjusted, a retry finds no rows, so the answer says the
+// change is saved but not applied instead of describing a failed move.
+func TestMoveSessionVirtualKey_AnswersAFailedAdjustmentAsSavedNotApplied(t *testing.T) {
+	h, _, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 0)}, 1)
+	gov.adjustErr = errors.New("store unavailable")
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Contains(t, string(ctx.Response.Body()), SavedNotAppliedCode)
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	require.Len(t, changes, 1, "the move is audited because the logs did move")
+}
+
+// Another move of the same session that wins the race makes this one a conflict with nothing written
+// and no spend moved.
+func TestMoveSessionVirtualKey_AnswersAConcurrentMoveAsConflict(t *testing.T) {
+	h, logs, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now(), 2, 0)}, 1)
+	logs.writeErr = logstore.ErrSessionMoveConflict
+
+	ctx := callMoveSession(h, "sess-1", moveBody)
+	assert.Equal(t, fasthttp.StatusConflict, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Zero(t, gov.adjustCalls)
+	assert.Nil(t, ctx.UserValue(configstore.AuditChangesUserValueKey))
 }
