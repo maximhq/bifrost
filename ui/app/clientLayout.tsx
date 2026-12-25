@@ -1,6 +1,5 @@
 import FullPageLoader from "@/components/fullPageLoader";
 import NotAvailableBanner from "@/components/notAvailableBanner";
-import OnboardingWidget from "@/components/onboardingWidget";
 import ProgressProvider from "@/components/progressBar";
 import WarpDock from "@/components/warp/warpDock";
 import Sidebar from "@/components/sidebar";
@@ -16,17 +15,23 @@ import { WarpProvider } from "@/lib/contexts/warpContext";
 import { TopbarProvider } from "@/lib/contexts/topbarContext";
 import { WebSocketProvider } from "@/hooks/useWebSocket";
 import i18n from "@/lib/i18n";
-import { getErrorMessage, ReduxProvider, useGetCoreConfigQuery, useIsAuthEnabledQuery } from "@/lib/store";
+import { getErrorMessage } from "@/lib/store/apis/baseApi";
+import { useGetCoreConfigQuery } from "@/lib/store/apis/configApi";
+import { useIsAuthEnabledQuery } from "@/lib/store/apis/sessionApi";
+import { ReduxProvider } from "@/lib/store/provider";
 import { BifrostConfig } from "@/lib/types/config";
 import { canRenderWithStores } from "@/lib/utils/logsStoreRoutes";
 import { RbacProvider, useRbacContext } from "@enterprise/lib/contexts/rbacContext";
 import { useLocation, useMatches } from "@tanstack/react-router";
 import { RefreshCw, WifiOff } from "lucide-react";
 import { NuqsAdapter } from "nuqs/adapters/tanstack-router";
+import { OptionalChunk } from "@/components/ui/lazyMount";
 import { lazy, Suspense, useEffect } from "react";
 import { CookiesProvider } from "react-cookie";
 import { I18nextProvider, useTranslation } from "react-i18next";
 import { toast, Toaster } from "sonner";
+
+const OnboardingWidget = lazy(() => import("@/components/onboardingWidget"));
 
 // Lazy import — only loaded in development, completely excluded from prod bundle
 const DevProfilerLazy = lazy(() =>
@@ -151,7 +156,13 @@ function AppContent({ children }: { children: React.ReactNode }) {
 													</FullPage>
 												)}
 											</main>
-											{bifrostConfig?.is_db_connected && <OnboardingWidget />}
+											{bifrostConfig?.is_db_connected &&
+												!bifrostConfig.disable_onboarding &&
+												bifrostConfig.metadata?.onboarding_dismissed !== true && (
+													<OptionalChunk>
+														<OnboardingWidget />
+													</OptionalChunk>
+												)}
 										</div>
 									</WarpDock>
 								</div>

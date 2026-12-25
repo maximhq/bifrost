@@ -451,6 +451,7 @@ func (a *MyAccount) GetKeysForProvider(ctx *context.Context, provider schemas.Mo
 | `project_number`      | No       | GCP project number (required for fine-tuned models)                                                |
 | `force_single_region` | No       | When `true`, always call `region` and skip multi-region promotion of multi-region-only models     |
 | `use_session_routing`     | No       | When `true`, send `prompt_cache_key` to Gemini models as `session_id` (see [Session routing](#session-routing)) |
+| `use_native_structured_output` | No | When `true`, send Claude response formats as native structured outputs (see [Structured outputs on Claude](#structured-outputs-on-claude)) |
 
 **Key-level fields:**
 
@@ -881,6 +882,54 @@ Then send a request through Bifrost to a Vertex model (e.g., `vertex/gemini-2.5-
 
 ---
 
+## Disable Store (optional)
+
+On Vertex, GPT-6 models (`publishers/openai`) and Meta Muse models (`publishers/meta`) are served by the publisher's OpenAI-compatible Responses API, where `store` defaults to `true` and responses are kept server-side and can be retrieved later. Clients on the Anthropic SDK cannot send `store`. Chat Completions clients can, but Disable Store does not apply to Vertex chat requests. Turn on **Disable Store** to have Bifrost force `store=false` on every Responses API request it translates for these publisher endpoints (`/v1/responses`, `/openai/v1/responses` and the other SDK routes), overriding any `store` value the client sends.
+
+<Tabs>
+<Tab title="Web UI">
+
+Open the Vertex provider, go to the **OpenAI Config** tab, turn on **Disable Store**, and click **Save Configuration**.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "vertex": {
+      "keys": [
+        {
+          "name": "vertex-global",
+          "models": ["gpt-6.2-sol", "muse-ember-1.1"],
+          "weight": 1.0,
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          }
+        }
+      ],
+      "openai_config": {
+        "disable_store": true
+      }
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+Disable Store does not apply to these requests, which keep the `store` value the client sent:
+
+- **Passthrough** (`/genai_passthrough/.../publishers/{openai,meta}/v1/responses`): the body is forwarded as sent, so set `store: false` in the request yourself.
+- **Gemini on the Interactions API**: a Gemini Responses request with `background: true`, a `previous_response_id`, server-side tool search or an agent, or one sent to the GenAI Interactions route, runs on Interactions, which forwards the client's `store`.
+
+Other Gemini and Claude requests send no `store` parameter.
+
+---
+
 ## Beta Headers
 
 For Anthropic models on Vertex AI, Bifrost validates `anthropic-beta` headers and drops unsupported headers from the request.
@@ -990,6 +1039,14 @@ Refer to [Anthropic documentation](/providers/supported-providers/anthropic) for
   Gemini side by side, and only Claude takes a per-block cache marker; Gemini caches
   through a `cachedContent` resource instead, so injection is a no-op there. See
   [Prompt caching](/features/prompt-caching).
+
+### Structured outputs on Claude
+
+By default Bifrost sends a `json_schema` response format (`response_format` on Chat Completions, `text.format` on Responses) on Claude models as a synthetic tool, `bf_so_<name>`, and returns the tool input as the message text. Models that reject forced tool use, such as Sonnet 5.5 and Opus 5.5, can skip the tool and answer in prose.
+
+Set `use_native_structured_output: true` on the key to send the schema as `output_config.format` instead, which constrains the output to the schema. It applies to Claude 4.5 and later by default; a model's `supports_native_structured_output` capability in the datasheet takes precedence. Earlier models, requests that end with an assistant prefill, and requests that enable citations on a document in a message keep the synthetic tool. If Claude rejects a schema it cannot compile natively, such as one with too many optional properties, Bifrost re-sends the request once with the synthetic tool.
+
+Enable it only after the GCP organization policy `constraints/vertexai.allowedPartnerModelFeatures` allows `publishers/anthropic:structured_outputs`. The feature is denied by default for projects in an organization, and Vertex rejects those requests with `400 FAILED_PRECONDITION`. See [Claude structured outputs on Vertex AI](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/structured-outputs).
 
 ## Region Selection
 

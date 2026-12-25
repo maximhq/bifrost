@@ -132,8 +132,8 @@ func (g deleteContractGovernance) RemoveModelConfig(ctx context.Context, id stri
 	return g.e.refresh(ctx, removeRef(livestore.KindModelConfig, id))
 }
 
-// DeletePricingOverride drops the pricing override.
-func (g deleteContractGovernance) DeletePricingOverride(ctx context.Context, id string) error {
+// RemovePricingOverride drops the pricing override.
+func (g deleteContractGovernance) RemovePricingOverride(ctx context.Context, id string) error {
 	return g.e.refresh(ctx, removeRef(livestore.KindPricingOverride, id))
 }
 
@@ -164,8 +164,8 @@ func (p deleteContractProviders) RemoveProvider(ctx context.Context, provider sc
 	return p.e.refresh(ctx, removeRef(livestore.KindProvider, string(provider)))
 }
 
-// OnKeyDeleted drops the key; the live store re-reads the keys that granted it.
-func (p deleteContractProviders) OnKeyDeleted(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
+// RemoveProviderKey drops the key; the live store re-reads the keys that granted it.
+func (p deleteContractProviders) RemoveProviderKey(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
 	return p.e.refresh(ctx, removeRef(livestore.KindProviderKey, keyID))
 }
 
@@ -221,18 +221,28 @@ type deleteContractPrompts struct {
 	e *deleteContractEnv
 }
 
-// RefreshPrompts refreshes the named prompts, or drops them when removed is set.
-func (p deleteContractPrompts) RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, _ ...livestore.RefreshOption) error {
+// ReloadPrompts refreshes the named prompts.
+func (p deleteContractPrompts) ReloadPrompts(ctx context.Context, promptIDs []string, _ ...livestore.RefreshOption) error {
 	refs := make([]livestore.Ref, 0, len(promptIDs))
 	for _, id := range promptIDs {
-		refs = append(refs, livestore.Ref{Kind: livestore.KindPrompt, ID: id, Remove: removed})
+		refs = append(refs, livestore.Ref{Kind: livestore.KindPrompt, ID: id})
 	}
 	return p.e.refresh(ctx, refs...)
 }
 
-// RefreshFolder refreshes the folder, or drops it when removed is set.
-func (p deleteContractPrompts) RefreshFolder(ctx context.Context, id string, removed bool, _ ...livestore.RefreshOption) error {
-	return p.e.refresh(ctx, livestore.Ref{Kind: livestore.KindFolder, ID: id, Remove: removed})
+// RemovePrompt drops the prompt.
+func (p deleteContractPrompts) RemovePrompt(ctx context.Context, id string) error {
+	return p.e.refresh(ctx, removeRef(livestore.KindPrompt, id))
+}
+
+// ReloadPromptFolder refreshes the folder.
+func (p deleteContractPrompts) ReloadPromptFolder(ctx context.Context, id string, _ ...livestore.RefreshOption) error {
+	return p.e.refresh(ctx, livestore.Ref{Kind: livestore.KindFolder, ID: id})
+}
+
+// RemovePromptFolder drops the folder.
+func (p deleteContractPrompts) RemovePromptFolder(ctx context.Context, id string) error {
+	return p.e.refresh(ctx, removeRef(livestore.KindFolder, id))
 }
 
 // seedVirtualKey commits a virtual key under the given team and customer, either of which may be

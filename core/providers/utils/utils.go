@@ -43,6 +43,10 @@ import (
 // "<baseID>_ts_<signature>".
 const ThoughtSignatureSeparator = "_ts_"
 
+// ThoughtSignatureCallMarker prefixes a reasoning item's encrypted_content that carries one
+// function call's Gemini thoughtSignature, formatted as "<marker><callID>:<base64 signature>".
+const ThoughtSignatureCallMarker = "bfts_"
+
 // anthropicUnsafeToolUseIDCharRegex matches any character outside Anthropic's
 // required tool_use/tool_result id charset (^[a-zA-Z0-9_-]+$).
 var anthropicUnsafeToolUseIDCharRegex = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
@@ -2992,14 +2996,15 @@ func rootErrorMessage(raw interface{}) string {
 
 // HandleProviderAPIError processes error responses from provider APIs.
 // It attempts to unmarshal the error response and returns a BifrostError
-// with the appropriate status code and error information, and the retry hint from the
-// response headers (see ApplyRetryAfter).
+// with the appropriate status code and error information, and the retry hint and the
+// provider's request IDs from the response headers (see ApplyRetryAfter, ApplyProviderRequestIDs).
 // HTML detection only runs if JSON parsing fails to avoid expensive regex operations
 // on responses that are almost certainly valid JSON. errorResp must be a pointer to
 // the target struct for unmarshaling.
 func HandleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.BifrostError {
 	bifrostErr := handleProviderAPIError(resp, errorResp)
 	ApplyRetryAfter(bifrostErr, &resp.Header)
+	ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 
@@ -3633,7 +3638,11 @@ func NewBifrostBadRequestError(message string) *schemas.BifrostError {
 // ErrRequestBodyConversion, which the HTTP layer defaults to 500. That default is right for
 // a genuine conversion bug and wrong for a request that can never succeed as written: the
 // caller cannot fix a 5xx by retrying, and 5xx is what infrastructure alerting pages on.
-type invalidRequestError struct{ msg string }
+type invalidRequestError struct {
+	msg   string
+	code  string // optional error.code, for a rejection that mirrors the upstream's own
+	param string // optional error.param, the request field at fault
+}
 
 func (e *invalidRequestError) Error() string { return e.msg }
 
@@ -3644,6 +3653,13 @@ func InvalidRequestErrorf(format string, args ...any) error {
 	return &invalidRequestError{msg: fmt.Sprintf(format, args...)}
 }
 
+// InvalidParamErrorf is InvalidRequestErrorf with the error.code and error.param the upstream
+// would return for the same request, so a client that branches on them sees no difference
+// between the gateway refusing the request and the provider refusing it.
+func InvalidParamErrorf(code, param, format string, args ...any) error {
+	return &invalidRequestError{msg: fmt.Sprintf(format, args...), code: code, param: param}
+}
+
 // AsBifrostBadRequestError converts a converter error into a 400 when it (or anything it
 // wraps) was built by InvalidRequestErrorf. The BifrostError carries the converter's own
 // message rather than the wrapped chain, because the outer "failed to convert messages:"
@@ -3651,7 +3667,14 @@ func InvalidRequestErrorf(format string, args ...any) error {
 func AsBifrostBadRequestError(err error) (*schemas.BifrostError, bool) {
 	var invalid *invalidRequestError
 	if errors.As(err, &invalid) {
-		return NewBifrostBadRequestError(invalid.msg), true
+		bifrostErr := NewBifrostBadRequestError(invalid.msg)
+		if invalid.code != "" {
+			bifrostErr.Error.Code = &invalid.code
+		}
+		if invalid.param != "" {
+			bifrostErr.Error.Param = invalid.param
+		}
+		return bifrostErr, true
 	}
 	return nil, false
 }
@@ -4213,6 +4236,53 @@ func ResetStreamAttemptState(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
 	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
 	ctx.ClearValue(streamTerminalHandledKey{})
+	ctx.ClearValue(streamHoldsOutputKey{})
+}
+
+// streamHoldsOutputKey marks, on a stream's context, that a chat stream converted
+// from a Responses upstream is holding text it has not written to a chunk yet (a
+// phase "commentary" message waiting for the next item). The converter sets it
+// while it holds such text and clears it once the text is written or dropped.
+type streamHoldsOutputKey struct{}
+
+// SetStreamHoldsOutput records whether the stream on ctx is holding unwritten text.
+func SetStreamHoldsOutput(ctx *schemas.BifrostContext, holds bool) {
+	if ctx == nil {
+		return
+	}
+	if holds {
+		ctx.SetValue(streamHoldsOutputKey{}, true)
+	} else {
+		ctx.ClearValue(streamHoldsOutputKey{})
+	}
+}
+
+// SendHeldStreamOutput ends a Responses stream whose body closed cleanly on
+// [DONE] without a terminal event while a converted chat stream on ctx still
+// holds text. Such a close calls no post-hook, so without this the held text
+// never reaches the client and no error says why. It sends one final chunk, an
+// empty output_text delta, through the post-hooks: the converter writes the
+// held text on it. A stream that holds nothing gets no extra chunk, so a plain
+// Responses client sees the same output as before. elapsed is the stream's
+// duration so far; it stamps the closing chunk's latency as a terminal event's
+// would be.
+func SendHeldStreamOutput(
+	ctx *schemas.BifrostContext,
+	postHookRunner schemas.PostHookRunner,
+	responseChan chan *schemas.BifrostStreamChunk,
+	postHookSpanFinalizer func(context.Context),
+	elapsed time.Duration,
+) {
+	if ctx == nil || postHookRunner == nil {
+		return
+	}
+	if holds, _ := ctx.Value(streamHoldsOutputKey{}).(bool); !holds {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	event := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta}
+	event.ExtraFields.Latency = elapsed.Milliseconds()
+	ProcessAndSendResponse(ctx, postHookRunner, GetBifrostResponseForStreamResponse(nil, nil, event, nil, nil, nil), responseChan, postHookSpanFinalizer)
 }
 
 func streamTerminalHandled(ctx *schemas.BifrostContext) bool {
