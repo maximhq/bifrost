@@ -438,10 +438,10 @@ func (r *fileLimitReader) readBudgetOwners() error {
 }
 
 // storedModelConfig returns the stored model config with this ID, nil for none and for one the start removes. The
-// limit on every model of a key stays while a budget names it.
+// limit on every model of a key stays while a budget names it, and one of a scope the file cannot declare always.
 func (r *fileLimitReader) storedModelConfig(id string) *configstoreTables.TableModelConfig {
 	mc := findModelConfig(r.stored.ModelConfigs, id)
-	if mc == nil || !r.speaksFor("model_configs") || mc.Scope == configstoreTables.ModelConfigScopeVirtualKey && mc.ModelName == configstoreTables.ModelConfigAllModels {
+	if mc == nil || !r.speaksFor("model_configs") || !fileManagedModelConfigScope(mc.Scope) || mc.Scope == configstoreTables.ModelConfigScopeVirtualKey && mc.ModelName == configstoreTables.ModelConfigAllModels {
 		return mc
 	}
 	return nil
@@ -577,7 +577,7 @@ func (f *fileLimitSet) keeps(place configstoreTables.LimitPlace, row configstore
 		}
 		return !ownerEdited
 	}
-	if source == nil && !fileManagedModelConfigScope(place.Scope) {
+	if !fileManagedModelConfigScope(place.Scope) && (source == nil || source.modelConfig == nil) {
 		return true // whoever has the scope removes its limits
 	}
 	var mc *configstoreTables.TableModelConfig

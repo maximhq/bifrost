@@ -75,7 +75,7 @@ func FromConfig(in FileInput) *FileRecords {
 	return g
 }
 
-// globalLimits collects what config.json gives each provider and model of the global scope.
+// globalLimits collects what config.json gives each place whose limits have windows.
 type globalLimits struct {
 	ids     map[tables.LimitPlace]string
 	sources map[tables.LimitPlace][]tables.V2LimitSource
@@ -104,6 +104,9 @@ func (l globalLimits) records(now time.Time) []*Limit {
 			ExcludeCachedReadTokens: config.ExcludeCachedReadTokens, CreatedAt: now, UpdatedAt: now}}
 		if place.Provider != "" {
 			rec.Provider = &place.Provider
+		}
+		if place.ScopeID != "" {
+			rec.ScopeID = &place.ScopeID
 		}
 		raised, stated := make(map[string]*tables.TableLimitOverride), make(map[string]*tables.TableLimitCounter)
 		// use adds what the file says was used to the period's counter: the most one of its caps states.
@@ -198,7 +201,7 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 		if !configstore.ModelConfigsAreLimits(mc.Scope) {
 			continue
 		}
-		place := tables.LimitPlace{Scope: tables.ModelConfigScopeGlobal, Provider: deref(mc.Provider), Model: mc.ModelName}
+		place := tables.LimitPlace{Scope: cmp.Or(mc.Scope, tables.ModelConfigScopeGlobal), ScopeID: deref(mc.ScopeID), Provider: deref(mc.Provider), Model: mc.ModelName}
 		held := source(mc.CalendarAligned, budgetsOf(mc), mc.RateLimitID, mc.RateLimit)
 		if global.sources[place] == nil || mc.ID > global.ids[place] { // the higher ID answers for a place two configs have
 			global.ids[place], global.sources[place] = mc.ID, []tables.V2LimitSource{held}
