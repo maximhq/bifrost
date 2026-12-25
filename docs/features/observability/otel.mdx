@@ -1018,7 +1018,7 @@ Default port: **4317**
 
 The OTel plugin supports **push-based metrics export** via OTLP, which is essential for multi-node cluster deployments. Instead of relying on Prometheus scraping each node's `/metrics` endpoint (which can miss nodes behind a load balancer), all nodes actively push metrics to a central OTEL Collector.
 
-MCP client operations are exported as `mcp.client.operation.duration` (histogram, seconds) following the OTel MCP semantic conventions, dimensioned by `mcp.method.name`, `gen_ai.tool.name`, `network.transport`, `error.type`, and the governance dimensions `virtual_key_id`, `virtual_key_name`, `team_id`, `team_name`, `customer_id`, `customer_name`, `business_unit_id`, `business_unit_name`, `project_id`, `project_name`. This histogram covers all MCP client methods (`tools/call`, `tools/list`, `ping`, `initialize`) — to measure tool calls only, filter for `mcp.method.name="tools/call"`.
+MCP client operations are exported as `mcp.client.operation.duration` (histogram, seconds) following the OTel MCP semantic conventions, dimensioned by `mcp.method.name`, `gen_ai.tool.name`, `network.transport`, `error.type`, and the governance dimensions `virtual_key_id` and `virtual_key_name` (only when the profile enables [virtual key labels](#virtual-key-and-user-labels)), `team_id`, `team_name`, `customer_id`, `customer_name`, `business_unit_id`, `business_unit_name`, `project_id`, `project_name`. This histogram covers all MCP client methods (`tools/call`, `tools/list`, `ping`, `initialize`) — to measure tool calls only, filter for `mcp.method.name="tools/call"`.
 
 ### Configuration
 
@@ -1030,6 +1030,8 @@ MCP client operations are exported as `mcp.client.operation.duration` (histogram
 | `metrics_headers` | `object` | ❌ No | Extra headers sent only to the metrics endpoint, overlaid on `headers`. See [Per-signal headers](#per-signal-headers) |
 | `overhead_breakdown_enabled` | `boolean` | ❌ No | Export the per-component overhead histogram `bifrost_overhead_component_microseconds`. Requires `metrics_enabled: true` (no metric is exported otherwise). Default `false`. See [Overhead breakdown](#overhead-breakdown) |
 | `custom_labels` | `string[]` | ❌ No | Extra label names added to the pushed metrics, filled per request. Requires `metrics_enabled: true`. See [Custom labels](#custom-labels) |
+| `virtual_key_labels_enabled` | `boolean` | ❌ No | Add `virtual_key_id` and `virtual_key_name` to this profile's metrics. Default `false`. See [Virtual key and user labels](#virtual-key-and-user-labels) |
+| `user_labels_enabled` | `boolean` | ❌ No | Add `user_id` and `user_name` to this profile's LLM metrics. Default `false`. See [Virtual key and user labels](#virtual-key-and-user-labels) |
 
 <Note>
 The collector is dialed lazily, so an unreachable metrics endpoint never blocks Bifrost startup or request handling. Metrics that fail to push are dropped and retried on the next interval.
@@ -1269,6 +1271,47 @@ The metric is **off by default**. Enable it per profile with `overhead_breakdown
 
 <Note>
 The breakdown is computed from completed trace spans, so it only populates when tracing/observability is active for the request. With tracing off, `bifrost_overhead_component_microseconds` stays empty even when `overhead_breakdown_enabled` is on.
+</Note>
+
+### Virtual key and user labels
+
+Pushed metrics carry no virtual key or user labels by default. The metrics SDK keeps a limited number of label sets per metric (2,000 by default) and merges every further one into a single series with no labels. With many virtual keys or users, that overflow also loses the per-provider and per-model breakdowns.
+
+Each profile has two opt-in settings, siblings of `metrics_enabled`:
+
+- `virtual_key_labels_enabled` adds `virtual_key_id` and `virtual_key_name` to the profile's metrics.
+- `user_labels_enabled` adds `user_id` and `user_name` to the profile's LLM metrics.
+
+In the UI, toggle **Virtual key labels** and **User labels** on the Metrics tab of the **Observability → OpenTelemetry** page.
+
+```json
+{
+  "plugins": [
+    {
+      "enabled": true,
+      "name": "otel",
+      "config": {
+        "profiles": [
+          {
+            "service_name": "bifrost",
+            "protocol": "http",
+            "traces_enabled": false,
+            "metrics_enabled": true,
+            "metrics_endpoint": "http://otel-collector:4318/v1/metrics",
+            "virtual_key_labels_enabled": true,
+            "user_labels_enabled": false
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+When a metric reaches the SDK limit, Bifrost logs a warning that names the affected metrics and points to these two settings.
+
+<Note>
+On upgrade, a gateway whose config store already holds virtual keys has `virtual_key_labels_enabled: true` written to every stored profile that has no value for it, so existing dashboards keep their labels. Profiles created later get the default, `false`. Gateways without a config store are not migrated. If you manage the otel plugin in `config.json`, set `virtual_key_labels_enabled: true` on the profile there to keep the labels, because the `config.json` entry can replace the stored config, including the migrated value.
 </Note>
 
 ### Custom labels
