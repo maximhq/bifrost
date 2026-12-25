@@ -138,6 +138,26 @@ func hashExactSorted(v any) (string, error) {
 	return fmt.Sprintf("%x", xxhash.Sum64(sorted)), nil
 }
 
+// putExactHash keys a structured param by the hash of its exact JSON, so a large schema or a raw
+// JSON object is marshaled once here and not walked again by both the params and request hashes.
+// On a marshal error the raw value goes in instead, so hashMap fails the same way and the request
+// skips the cache rather than sharing an entry.
+func putExactHash(m map[string]any, key string, v any) {
+	hash, err := hashExactSorted(v)
+	if err != nil {
+		m[key] = v
+		return
+	}
+	m[key+"_hash"] = hash
+}
+
+// putRawJSONExactHash is putExactHash for a raw JSON param, which is absent when empty.
+func putRawJSONExactHash(m map[string]any, key string, raw json.RawMessage) {
+	if len(raw) > 0 {
+		putExactHash(m, key, raw)
+	}
+}
+
 // hashMap returns a deterministic xxhash hex digest of the map. Uses
 // MarshalDeeplySorted because plain json.Marshal doesn't guarantee key
 // ordering on Go maps.
@@ -1143,6 +1163,12 @@ func (plugin *Plugin) extractChatParametersToMetadata(params *schemas.ChatParame
 	}
 	putIfSet(metadata, "web_search_options", params.WebSearchOptions)
 	putIfSet(metadata, "container", params.Container)
+	putIfSet(metadata, "inference_geo", params.InferenceGeo)
+	putIfSet(metadata, "include_server_side_tool_invocations", params.IncludeServerSideToolInvocations)
+	if params.TaskBudget != nil {
+		putExactHash(metadata, "task_budget", params.TaskBudget)
+	}
+	putRawJSONExactHash(metadata, "context_management", params.ContextManagement)
 	if len(params.MCPServers) > 0 {
 		// MCP servers are an order-insensitive set, hashed once like tools. On a
 		// marshal error the raw servers go in instead, so hashMap fails the same
@@ -1156,9 +1182,7 @@ func (plugin *Plugin) extractChatParametersToMetadata(params *schemas.ChatParame
 		}
 	}
 	if params.ResponseFormat != nil {
-		// ResponseFormat is a struct pointer that callers expect to round-trip
-		// through JSON; store the pointer directly so MarshalDeeplySorted walks it.
-		metadata["response_format"] = params.ResponseFormat
+		putExactHash(metadata, "response_format", params.ResponseFormat)
 	}
 	putIfSet(metadata, "safety_identifier", params.SafetyIdentifier)
 	putIfSet(metadata, "seed", params.Seed)
@@ -1221,18 +1245,15 @@ func (plugin *Plugin) extractResponsesParametersToMetadata(params *schemas.Respo
 	putIfSet(metadata, "safety_identifier", params.SafetyIdentifier)
 	putIfSet(metadata, "service_tier", params.ServiceTier)
 	putIfSet(metadata, "store", params.Store)
+	putIfSet(metadata, "include_server_side_tool_invocations", params.IncludeServerSideToolInvocations)
+	putRawJSONExactHash(metadata, "context_management", params.ContextManagement)
+	if params.AccessPrograms != nil {
+		putExactHash(metadata, "access_programs", params.AccessPrograms)
+	}
 	if params.Text != nil {
 		putIfSet(metadata, "text_verbosity", params.Text.Verbosity)
 		if params.Text.Format != nil {
-			// A JSON schema can be large, so it is marshaled once into a hash here
-			// instead of being walked again by both the params and request hashes.
-			// On a marshal error the raw format goes in instead, so hashMap fails the
-			// same way and the request skips the cache rather than sharing an entry.
-			if formatHash, err := hashExactSorted(params.Text.Format); err != nil {
-				metadata["text_format"] = params.Text.Format
-			} else {
-				metadata["text_format_hash"] = formatHash
-			}
+			putExactHash(metadata, "text_format", params.Text.Format)
 		}
 	}
 	putIfSet(metadata, "top_logprobs", params.TopLogProbs)
@@ -1279,6 +1300,8 @@ func (plugin *Plugin) extractSpeechParametersToMetadata(params *schemas.SpeechPa
 		return
 	}
 	putIfSet(metadata, "speed", params.Speed)
+	putIfSet(metadata, "language_code", params.LanguageCode)
+	putIfSet(metadata, "with_timestamps", params.WithTimestamps)
 	if params.ResponseFormat != "" {
 		metadata["response_format"] = params.ResponseFormat
 	}
@@ -1319,6 +1342,7 @@ func (plugin *Plugin) extractEmbeddingParametersToMetadata(params *schemas.Embed
 func (plugin *Plugin) extractTranscriptionParametersToMetadata(params *schemas.TranscriptionParameters, metadata map[string]interface{}) {
 	putIfSet(metadata, "language", params.Language)
 	putIfSet(metadata, "response_format", params.ResponseFormat)
+	putIfSet(metadata, "temperature", params.Temperature)
 	putIfSet(metadata, "prompt", params.Prompt)
 	putIfSet(metadata, "file_format", params.Format)
 	putSortedSetIfNonEmpty(metadata, "timestamp_granularities", params.TimestampGranularities)
@@ -1349,6 +1373,8 @@ func (plugin *Plugin) extractImageGenerationParametersToMetadata(params *schemas
 	putIfSet(metadata, "output_compression", params.OutputCompression)
 	putIfSet(metadata, "output_format", params.OutputFormat)
 	putIfSet(metadata, "style", params.Style)
+	putIfSet(metadata, "type", params.Type)
+	putIfSet(metadata, "aspect_ratio", params.AspectRatio)
 	putIfSet(metadata, "response_format", params.ResponseFormat)
 	putIfSet(metadata, "seed", params.Seed)
 	putIfSet(metadata, "negative_prompt", params.NegativePrompt)

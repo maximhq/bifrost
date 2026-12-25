@@ -45,6 +45,9 @@ const MODEL = "openai/gpt-4o-mini";
 const MODEL_ALT = "openai/gpt-4o";
 // Turns web_search_options into its Google Search tool.
 const SEARCH_MODEL = "gemini/gemini-2.5-flash";
+// Models for the request params only some providers read (D30, X15, X16, X17, S38, S39).
+const ANTHROPIC_MODEL = "anthropic/claude-haiku-4-5";
+const GEMINI_IMAGE_MODEL = "gemini/gemini-2.5-flash-image";
 // OpenAI has retired every model on /v1/completions, so text completions go to gpt-4o-mini
 // through OpenRouter, which still serves that endpoint.
 const TEXT_MODEL = "openrouter/openai/gpt-4o-mini";
@@ -153,6 +156,8 @@ const responses = (input, extra = {}) => ({ model: MODEL, input, max_output_toke
 const text = (prompt, extra = {}) => ({ model: TEXT_MODEL, prompt, max_tokens: 8, temperature: 0, ...extra });
 const embedding = (input, extra = {}) => ({ model: `openai/${EMBED_MODEL}`, input, ...extra });
 const image = (prompt) => ({ model: "openai/gpt-image-2", prompt, size: "1024x1024", quality: "low", n: 1 });
+// A Gemini image body, the provider the suite has that reads aspect_ratio (OpenAI answers 400 to it).
+const geminiImage = (prompt, extra = {}) => ({ model: GEMINI_IMAGE_MODEL, prompt, ...extra });
 
 // Two tiny solid-color PNGs as data URLs, so the image-attachment rows never depend on a remote
 // fetch by the provider.
@@ -212,6 +217,13 @@ const FORECAST = fn("get_forecast", "Get the current weather for a city.", { cit
 const FORCE_WEATHER = { type: "function", function: { name: "get_weather" } };
 // A chat tool in the shape the Responses API declares it.
 const responsesTool = (tool) => ({ type: "function", ...tool.function });
+// A chat response_format that asks for {"<field>": "..."}; name and the schema are part of the cache key.
+const wordResponseFormat = (name, field = "word") => ({
+  type: "json_schema",
+  json_schema: { name, strict: true, schema: { type: "object", properties: { [field]: { type: "string" } }, required: [field], additionalProperties: false } },
+});
+// An Anthropic context_management with one edit; the edit type is part of the cache key.
+const contextEdit = (type) => ({ edits: [{ type }] });
 // A Responses text.format that asks for {"<field>": "..."}; name, strict and the schema are part of the cache key.
 const wordFormat = (name, strict = true, field = "word") => ({
   format: { type: "json_schema", name, strict, schema: { type: "object", properties: { [field]: { type: "string" } }, required: [field], additionalProperties: false } },
@@ -470,6 +482,9 @@ function folderD() {
     ["prompt_cache_key", { prompt_cache_key: "scw-pck-1" }],
     ["n", { n: 2 }],
   ];
+  // D17 sends every row to gpt-4o-mini, so it lists only params OpenAI accepts. The chat params
+  // that only Gemini or Anthropic read (include_server_side_tool_invocations, context_management,
+  // inference_geo, task_budget) are in D30 on the provider that takes them.
   // logprobs stays on in every D17 request so top_logprobs can be added on its own.
   const d17 = (extra = {}) => chat("D17: reply with one word: ready.", { logprobs: true, ...extra });
   const d17Items = [write("D17 base write", "chat", d17(), [H.key("d17")], { save: "d17" }), hit("D17 base hits", "chat", d17(), [H.key("d17")], { same: "d17" })];
@@ -490,6 +505,9 @@ function folderD() {
   const tools = (list, choice = "none") => chat("D19: what is the weather in Paris?", { tools: list, tool_choice: choice });
   const forced = (extra = {}) => chat("What is the weather in Paris right now?", { tools: [WEATHER], tool_choice: FORCE_WEATHER, max_tokens: 20, ...extra });
   const d26 = (extra = {}) => chat("D26: reply with one word: ready.", { tools: [WEATHER], tool_choice: "none", ...extra });
+  const d30g = (extra = {}) => chat("D30: reply with one word: ready.", { model: SEARCH_MODEL, max_tokens: 256, ...extra });
+  const d30a = (extra = {}) => chat("D30: reply with one word: ready.", { model: ANTHROPIC_MODEL, max_tokens: 64, ...extra });
+  const d31 = (format, extra = {}) => chat("D31: reply with a json object holding one word: ready.", { response_format: format, ...extra });
 
   return folder("D: direct cache on chat completions", [
     putPlugin("D baseline", DIRECT()),
@@ -613,6 +631,34 @@ function folderD() {
     write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true, save: "d27s" } }),
     hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", headersMatch: "stream", stream: { done: true, finalOnly: true, compare: "d27s" } }),
     miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { done: true, finalOnly: true } }),
+    // D30: chat params that only some providers read, each a miss against the request without it.
+    // Gemini takes include_server_side_tool_invocations, and
+    // Anthropic takes context_management. inference_geo needs Opus 4.6 or newer and task_budget
+    // needs Opus 4.7 or newer with a 20k minimum, so neither has a live row here; the unit tests
+    // cover them through PreLLMHook.
+    write("D30 Gemini write without include_server_side_tool_invocations", "chat", d30g(), [H.key("d30g")], { save: "d30g" }),
+    hit("D30 the same Gemini request hits", "chat", d30g(), [H.key("d30g")], { same: "d30g" }),
+    miss("D30 include_server_side_tool_invocations true misses", "chat", d30g({ include_server_side_tool_invocations: true }), [H.key("d30g")], { distinct: ["d30g"], save: "d30gt" }),
+    miss("D30 include_server_side_tool_invocations false misses", "chat", d30g({ include_server_side_tool_invocations: false }), [H.key("d30g")], { distinct: ["d30g", "d30gt"] }),
+    write("D30 Gemini stream write", "chat", d30g({ stream: true }), [H.key("d30gs")], { save: "d30gs", stream: { finalOnly: true, save: "d30gs" } }),
+    hit("D30 the same stream hits", "chat", d30g({ stream: true }), [H.key("d30gs")], { same: "d30gs", headersMatch: "stream", stream: { finalOnly: true, compare: "d30gs" } }),
+    miss("D30 the stream with include_server_side_tool_invocations true misses", "chat", d30g({ stream: true, include_server_side_tool_invocations: true }), [H.key("d30gs")], { distinct: ["d30gs"], stream: { finalOnly: true } }),
+    write("D30 Anthropic write without context_management", "chat", d30a(), [H.key("d30a")], { save: "d30a" }),
+    hit("D30 the same Anthropic request hits", "chat", d30a(), [H.key("d30a")], { same: "d30a" }),
+    miss("D30 context_management clear_tool_uses misses", "chat", d30a({ context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("d30a")], { distinct: ["d30a"], save: "d30at" }),
+    miss("D30 context_management clear_thinking misses", "chat", d30a({ context_management: contextEdit("clear_thinking_20251015") }), [H.key("d30a")], { distinct: ["d30a", "d30at"] }),
+    write("D30 Anthropic stream write", "chat", d30a({ stream: true }), [H.key("d30as")], { save: "d30as", stream: { finalOnly: true, save: "d30as" } }),
+    hit("D30 the same Anthropic stream hits", "chat", d30a({ stream: true }), [H.key("d30as")], { same: "d30as", headersMatch: "stream", stream: { finalOnly: true, compare: "d30as" } }),
+    miss("D30 the stream with context_management misses", "chat", d30a({ stream: true, context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("d30as")], { distinct: ["d30as"], stream: { finalOnly: true } }),
+    // D31: chat response_format is keyed by the hash of the whole format, so the schema name and body
+    // keep entries apart. Before, only the walked value was keyed; the keys changed with the hash.
+    write("D31 write with a json_schema response_format", "chat", d31(wordResponseFormat("scw_word")), [H.key("d31")], { save: "d31" }),
+    hit("D31 the same response_format hits", "chat", d31(wordResponseFormat("scw_word")), [H.key("d31")], { same: "d31" }),
+    miss("D31 another schema name misses", "chat", d31(wordResponseFormat("scw_other")), [H.key("d31")], { distinct: ["d31"] }),
+    miss("D31 another schema body misses", "chat", d31(wordResponseFormat("scw_word", "answer")), [H.key("d31")], { distinct: ["d31"] }),
+    write("D31 stream write with a json_schema response_format", "chat", d31(wordResponseFormat("scw_word"), { stream: true }), [H.key("d31s")], { save: "d31s", stream: { finalOnly: true, save: "d31s" } }),
+    hit("D31 the same stream hits", "chat", d31(wordResponseFormat("scw_word"), { stream: true }), [H.key("d31s")], { same: "d31s", headersMatch: "stream", stream: { finalOnly: true, compare: "d31s" } }),
+    miss("D31 the stream with another schema name misses", "chat", d31(wordResponseFormat("scw_other"), { stream: true }), [H.key("d31s")], { distinct: ["d31s"], stream: { finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -622,12 +668,16 @@ function folderD() {
 // --------------------------------------------------------------------------- //
 
 function folderX() {
-  const transcribe = (language) => [
+  const transcribe = (language, extra = []) => [
     { key: "file", type: "file", src: "fixtures/sample.mp3" },
     { key: "model", value: "openai/whisper-1", type: "text" },
     { key: "language", value: language, type: "text" },
+    ...extra,
   ];
+  const temperature = (value) => [{ key: "temperature", value, type: "text" }];
   const speech = { model: "openai/tts-1", input: "Semantic cache wiring.", voice: "alloy" };
+  const x17g = (extra = {}) => responses("X17: reply with one word: ready.", { model: SEARCH_MODEL, max_output_tokens: 256, ...extra });
+  const x17a = (extra = {}) => responses("X17: reply with one word: ready.", { model: ANTHROPIC_MODEL, max_output_tokens: 64, ...extra });
   const anthropicBody = { model: MODEL, max_tokens: 8, temperature: 0, messages: [{ role: "user", content: "X12: reply with one word: ready." }] };
   return folder("X: every other request type", [
     putPlugin("X baseline", DIRECT()),
@@ -705,6 +755,39 @@ function folderX() {
     }),
     miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
     miss("X13 the stream with strict false misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word", false) }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
+    // X15: image aspect_ratio and type are part of the cache key. Gemini reads aspect_ratio; OpenAI
+    // answers 400 to it, so the rows run on Gemini. Gemini ignores type on generation, so that row only
+    // proves the key.
+    write("X15 Gemini image write", "image", geminiImage(IMAGE_PAIR.canonical), [H.key("x15")], { save: "x15", fingerprint: [{ path: "data.0.b64_json", save: "x15" }] }),
+    hit("X15 the same image request hits", "image", geminiImage(IMAGE_PAIR.canonical), [H.key("x15")], { same: "x15", fingerprint: [{ path: "data.0.b64_json", equals: "x15" }] }),
+    miss("X15 aspect_ratio 16:9 misses", "image", geminiImage(IMAGE_PAIR.canonical, { aspect_ratio: "16:9" }), [H.key("x15")], { distinct: ["x15"], save: "x15w" }),
+    miss("X15 aspect_ratio 1:1 misses", "image", geminiImage(IMAGE_PAIR.canonical, { aspect_ratio: "1:1" }), [H.key("x15")], { distinct: ["x15", "x15w"] }),
+    miss("X15 type vectorize misses", "image", geminiImage(IMAGE_PAIR.canonical, { type: "vectorize" }), [H.key("x15")], { distinct: ["x15", "x15w"] }),
+    // Speech language_code and with_timestamps are part of the cache key (with_timestamps also
+    // changes the response shape). The suite's speech provider is OpenAI tts-1, which answers 400 to
+    // both, and ElevenLabs and Azure, which read them, are not in the suite, so there is no live row.
+    // The unit tests cover both through PreLLMHook.
+    // X16: transcription temperature is part of the cache key. Zero is a value, so it misses against
+    // a request without it.
+    write("X16 transcription write without temperature", "transcribe", null, [H.key("x16")], { outcome: "miss", save: "x16", fields: [{ path: "text", save: "x16text" }] }, { formdata: transcribe("en") }),
+    infer("X16 the same request hits", "transcribe", null, [H.key("x16"), H.noStore()], { outcome: "direct", poll: true, same: "x16", fields: [{ path: "text", equals: "x16text" }] }, { formdata: transcribe("en") }),
+    infer("X16 temperature 0 misses", "transcribe", null, [H.key("x16"), H.noStore()], { outcome: "miss", distinct: ["x16"], save: "x16z" }, { formdata: transcribe("en", temperature("0")) }),
+    infer("X16 temperature 0.4 misses", "transcribe", null, [H.key("x16"), H.noStore()], { outcome: "miss", distinct: ["x16", "x16z"] }, { formdata: transcribe("en", temperature("0.4")) }),
+    // X17: Responses include_server_side_tool_invocations and context_management are part of the cache
+    // key, on the providers that read them. access_programs is OpenAI's trusted-access program and
+    // gpt-4o-mini does not take it, so it has no live row; the unit tests cover it.
+    write("X17 Gemini responses write", "responses", x17g(), [H.key("x17g")], { save: "x17g" }),
+    hit("X17 the same Gemini request hits", "responses", x17g(), [H.key("x17g")], { same: "x17g" }),
+    miss("X17 include_server_side_tool_invocations true misses", "responses", x17g({ include_server_side_tool_invocations: true }), [H.key("x17g")], { distinct: ["x17g"] }),
+    write("X17 Anthropic responses write", "responses", x17a(), [H.key("x17a")], { save: "x17a" }),
+    hit("X17 the same Anthropic request hits", "responses", x17a(), [H.key("x17a")], { same: "x17a" }),
+    miss("X17 context_management misses", "responses", x17a({ context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("x17a")], { distinct: ["x17a"] }),
+    write("X17 Gemini responses stream write", "responses", x17g({ stream: true }), [H.key("x17gs")], { save: "x17gs", stream: { finalOnly: true, save: "x17gs" } }),
+    hit("X17 the same Gemini stream replays", "responses", x17g({ stream: true }), [H.key("x17gs")], { same: "x17gs", stream: { finalOnly: true, compare: "x17gs" } }),
+    miss("X17 the Gemini stream with include_server_side_tool_invocations true misses", "responses", x17g({ stream: true, include_server_side_tool_invocations: true }), [H.key("x17gs")], { distinct: ["x17gs"], stream: { finalOnly: true } }),
+    write("X17 Anthropic responses stream write", "responses", x17a({ stream: true }), [H.key("x17as")], { save: "x17as", stream: { finalOnly: true, save: "x17as" } }),
+    hit("X17 the same Anthropic stream replays", "responses", x17a({ stream: true }), [H.key("x17as")], { same: "x17as", stream: { finalOnly: true, compare: "x17as" } }),
+    miss("X17 the Anthropic stream with context_management misses", "responses", x17a({ stream: true, context_management: contextEdit("clear_tool_uses_20250919") }), [H.key("x17as")], { distinct: ["x17as"], stream: { finalOnly: true } }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -975,6 +1058,26 @@ function folderS() {
   const HISTORIAN =
     "You are a medieval historian. Answer every question with a detailed account of fourteenth-century European trade routes, guild politics and maritime law.";
   const NEAR_MISS = "What is the capital city of Germany in modern times?";
+  const s38 = (prompt, extra = {}) => chat(prompt, { model: SEARCH_MODEL, max_tokens: 256, ...extra });
+  const s40 = (prompt, extra = {}) => chat(prompt, { model: ANTHROPIC_MODEL, max_tokens: 64, ...extra });
+  const s41 = (prompt, extra = {}) => chat(prompt, { response_format: wordResponseFormat("scw_word"), ...extra });
+  const s42 = (prompt, extra = {}) => responses(prompt, { model: SEARCH_MODEL, max_output_tokens: 256, ...extra });
+  const s43 = (prompt, extra = {}) => responses(prompt, { model: ANTHROPIC_MODEL, max_output_tokens: 64, ...extra });
+  const semParam = (id, label, route, build, changed, pair) =>
+    [false, true].flatMap((stream) => {
+      const sid = stream ? `${id}s` : id;
+      const tail = stream ? " stream" : "";
+      const body = (prompt, extra = {}) => build(prompt, { ...(stream ? { stream: true } : {}), ...extra });
+      const streamSpec = (extra = {}) => (stream ? { stream: { finalOnly: true, ...extra } } : {});
+      const headers = stream ? { headersMatch: "stream" } : {};
+      return [
+        write(`${id}${tail} ${label} write`, route, body(pair.canonical), [H.key(sid)], { save: sid, ...embedded, ...streamSpec({ save: sid }) }),
+        hit(`${id}${tail} the exact repeat is a direct hit`, route, body(pair.canonical), [H.key(sid)], { same: sid, ...headers, ...streamSpec({ compare: sid }) }),
+        hit(`${id}${tail} the paraphrase with the same param is a semantic hit`, route, body(pair.paraphrase), [H.key(sid)], { ...semanticHit(sid, headers), ...streamSpec({ compare: sid }) }),
+        miss(`${id}${tail} the exact prompt with the param changed misses`, route, body(pair.canonical, changed), [H.key(sid)], { distinct: [sid], ...embedded, ...streamSpec() }),
+        miss(`${id}${tail} the paraphrase with the param changed misses`, route, body(pair.paraphrase, changed), [H.key(sid)], { distinct: [sid], ...embedded, ...streamSpec() }),
+      ];
+    });
   return folder("S: semantic mode", [
     putPlugin("S0 semantic baseline", SEMANTIC()),
     getPlugin("S0 config is echoed", [
@@ -1330,6 +1433,26 @@ function folderS() {
       ...embedded,
       stream: { done: true, finalOnly: true },
     }),
+    // S38 to S43: request params only some providers read, in semantic mode, streamed and not. Per
+    // param: the exact repeat is a direct hit, the paraphrase with the same param is a semantic hit,
+    // and the exact prompt and the paraphrase with the param changed both miss.
+    ...semParam("S38", "chat include_server_side_tool_invocations (Gemini)", "chat", s38, { include_server_side_tool_invocations: true }, p1),
+    ...semParam("S40", "chat context_management (Anthropic)", "chat", s40, { context_management: contextEdit("clear_tool_uses_20250919") }, p2),
+    ...semParam("S41", "chat response_format", "chat", s41, { response_format: wordResponseFormat("scw_other") }, p3),
+    ...semParam("S42", "responses include_server_side_tool_invocations (Gemini)", "responses", s42, { include_server_side_tool_invocations: true }, p4),
+    ...semParam("S43", "responses context_management (Anthropic)", "responses", s43, { context_management: contextEdit("clear_tool_uses_20250919") }, p5),
+    // S39: image aspect_ratio and type in semantic mode. Speech and transcription in semantic mode are not
+    // covered by the suite today (see the skill), so their params have no semantic row.
+    write("S39 Gemini image write", "image", geminiImage(IMAGE_PAIR.canonical), [H.key("s39")], { save: "s39", ...embedded, fingerprint: [{ path: "data.0.b64_json", save: "s39" }] }),
+    hit("S39 the same image request hits", "image", geminiImage(IMAGE_PAIR.canonical), [H.key("s39")], { same: "s39" }),
+    hit("S39 the paraphrase with the same aspect_ratio is a semantic hit", "image", geminiImage(IMAGE_PAIR.paraphrase), [H.key("s39")], {
+      ...semanticHit("s39"),
+      fingerprint: [{ path: "data.0.b64_json", equals: "s39" }],
+    }),
+    miss("S39 the exact prompt with aspect_ratio 16:9 misses", "image", geminiImage(IMAGE_PAIR.canonical, { aspect_ratio: "16:9" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
+    miss("S39 the paraphrase with aspect_ratio 16:9 misses", "image", geminiImage(IMAGE_PAIR.paraphrase, { aspect_ratio: "16:9" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
+    miss("S39 the exact prompt with type vectorize misses", "image", geminiImage(IMAGE_PAIR.canonical, { type: "vectorize" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
+    miss("S39 the paraphrase with type vectorize misses", "image", geminiImage(IMAGE_PAIR.paraphrase, { type: "vectorize" }), [H.key("s39")], { distinct: ["s39"], ...embedded }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
