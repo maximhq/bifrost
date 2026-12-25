@@ -2821,6 +2821,59 @@ func TestCalculateCost_VertexPrefixedImageModelOverChatUsesImageRow(t *testing.T
 	assert.InDelta(t, 0.067204, s.CalculateCost(resp, nil), 1e-12)
 }
 
+// vertexTranscribeStore holds only the audio_transcription row, as the datasheet ships
+// gemini-transcribe-1 under vertex (no native transcription route, called via generateContent).
+func vertexTranscribeStore(t testing.TB) *Store {
+	t.Helper()
+	return testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("gemini-transcribe-1", "vertex", "audio_transcription"): {
+			Model: "gemini-transcribe-1", Provider: "vertex", Mode: "audio_transcription",
+			InputCostPerToken:      bifrost.Ptr(0.00000125),
+			InputCostPerAudioToken: bifrost.Ptr(0.00000125),
+			OutputCostPerToken:     bifrost.Ptr(0.0000075),
+		},
+	})
+}
+
+func TestCalculateCost_TranscriptionModelOverChatUsesTranscriptionRow(t *testing.T) {
+	resp := makeChatResponse(schemas.Vertex, "google/gemini-transcribe-1", &schemas.BifrostLLMUsage{
+		PromptTokens:        1000,
+		CompletionTokens:    100,
+		TotalTokens:         1100,
+		PromptTokensDetails: &schemas.ChatPromptTokensDetails{TextTokens: 100, AudioTokens: 900},
+	})
+	// 100 text + 900 audio input at 0.00000125, 100 output at 0.0000075
+	assert.InDelta(t, 0.002, vertexTranscribeStore(t).CalculateCost(resp, nil), 1e-12)
+}
+
+func TestCalculateCost_TranscriptionModelOverResponsesUsesTranscriptionRow(t *testing.T) {
+	// The gemini provider retries under vertex, where the transcription row lives.
+	resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		Usage: &schemas.ResponsesResponseUsage{
+			InputTokens:  1000,
+			OutputTokens: 100,
+			TotalTokens:  1100,
+		},
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType: schemas.ResponsesRequest,
+			RoutingInfo: routingInfoFor(schemas.Gemini, "gemini-transcribe-1"),
+		},
+	}}
+	assert.InDelta(t, 0.002, vertexTranscribeStore(t).CalculateCost(resp, nil), 1e-12)
+}
+
+func TestCalculateBatchCostDetails_TranscriptionRowFallbackStaysUnpriced(t *testing.T) {
+	// Batch settlement has no audio-token batch rate, so the chat/responses transcription
+	// fallback must not price the row as text.
+	s := vertexTranscribeStore(t)
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100}
+	for _, rt := range []schemas.RequestType{schemas.ChatCompletionRequest, schemas.ResponsesRequest} {
+		details := s.CalculateBatchCostDetailsForUsage(usage, schemas.Vertex, "gemini-transcribe-1", rt, nil)
+		assert.False(t, details.Priced, "request type %s", rt)
+		assert.Zero(t, details.Cost, "request type %s", rt)
+	}
+}
+
 func TestCalculateBatchCostDetails_ImageRowFallbackStaysUnpriced(t *testing.T) {
 	// Batch settlement has no image-token batch rate, so the chat/responses image fallback must not price the row as text
 	s := geminiFlashImageStore(t)

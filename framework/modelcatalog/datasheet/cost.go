@@ -356,9 +356,11 @@ func (s *Store) CalculateBatchCostDetailsForUsage(usage *schemas.BifrostLLMUsage
 	if pricing == nil {
 		return BatchCostDetails{}
 	}
-	// An image row reached through the chat/responses fallback has no batch image-token rate: price from a
-	// custom override alone, as before that fallback existed, or leave the row unpriced
-	if pricing.Mode == normalizeRequestType(schemas.ImageGenerationRequest) {
+	// An image or transcription row reached through the chat/responses fallback has no batch
+	// image/audio-token rate: price from a custom override alone, as before that fallback
+	// existed, or leave the row unpriced
+	if pricing.Mode == normalizeRequestType(schemas.ImageGenerationRequest) ||
+		pricing.Mode == normalizeRequestType(schemas.TranscriptionRequest) {
 		if lookupScopes.Provider == "" {
 			lookupScopes.Provider = string(provider)
 		}
@@ -2855,6 +2857,8 @@ func (s *Store) resolvePricing(routingInfo schemas.RoutingInfo, requestType sche
 //   - All providers: chat and responses requests retry in each other's mode, since a model served over both APIs often has a datasheet row under only one of them.
 //   - All providers: decision requests retry in chat mode, since a decision served natively or by emulation is priced from the model's chat row.
 //   - All providers: for ImageEdit/ImageVariation requests, retries the lookup in image-generation mode.
+//   - All providers: chat/responses requests retry in image-generation, then audio-transcription
+//     mode, since a modality model called over generateContent may carry only that row.
 //   - All providers: realtime requests prefer "realtime" rows before the responses/chat lookups; live requests retry in "realtime" mode.
 //
 // The method acquires a read lock for the duration of the lookup.
@@ -2998,22 +3002,31 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		}
 	}
 
-	// An image model called over chat/responses (e.g. Gemini generateContent with no IMAGE modality) has only an image_generation row
+	// A model called over chat/responses may carry only a modality row: an image model
+	// (e.g. Gemini generateContent with no IMAGE modality) has only an image_generation
+	// row, and a transcription model (e.g. Vertex generateContent to gemini-transcribe,
+	// which has no native transcription route) only an audio_transcription row. Retry
+	// under those modes rather than pricing the call at zero; computeTextCost prices the
+	// audio/image token details off the row it finds.
 	if hasFallbackMode && requestType != schemas.DecisionRequest {
-		imageMode := normalizeRequestType(schemas.ImageGenerationRequest)
-		s.logger.Debug("primary lookup failed, trying image generation mode for the same model")
-		if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, imageMode)); ok {
-			return &pricing, true
-		}
-		if provider == string(schemas.Gemini) {
-			if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", imageMode)); ok {
+		for _, modalityMode := range []string{
+			normalizeRequestType(schemas.ImageGenerationRequest),
+			normalizeRequestType(schemas.TranscriptionRequest),
+		} {
+			s.logger.Debug("primary lookup failed, trying %s mode for the same model", modalityMode)
+			if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, modalityMode)); ok {
 				return &pricing, true
 			}
-		}
-		// Vertex "publisher/model" form, matching the prefix strip above
-		if provider == string(schemas.Vertex) && strings.Contains(model, "/") {
-			if pricing, ok = s.pricingData.Get(makeKeyNormalized(strings.SplitN(model, "/", 2)[1], provider, imageMode)); ok {
-				return &pricing, true
+			if provider == string(schemas.Gemini) {
+				if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", modalityMode)); ok {
+					return &pricing, true
+				}
+			}
+			// Vertex "publisher/model" form, matching the prefix strip above
+			if provider == string(schemas.Vertex) && strings.Contains(model, "/") {
+				if pricing, ok = s.pricingData.Get(makeKeyNormalized(strings.SplitN(model, "/", 2)[1], provider, modalityMode)); ok {
+					return &pricing, true
+				}
 			}
 		}
 	}
