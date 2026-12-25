@@ -1532,9 +1532,10 @@ assert (e["port"], e["path"]) == ("http", "/metrics"), "scrape target: %r" % e' 
 
 check_service_monitor "serviceMonitor: same-namespace basicAuth inherits the active auth Secret and its keys" \
   'a = sm["spec"]["endpoints"][0]["basicAuth"]
-assert sm["metadata"]["namespace"] == "default", "namespace: %r" % sm["metadata"]["namespace"]
+assert sm["metadata"]["namespace"] == "bf-ns", "namespace: %r" % sm["metadata"]["namespace"]
 assert a["username"] == {"name": "admin-secret", "key": "admin-username"}, "username: %r" % a["username"]
 assert a["password"] == {"name": "admin-secret", "key": "admin-password"}, "password: %r" % a["password"]' \
+  --namespace bf-ns \
   --set serviceMonitor.enabled=true \
   --set serviceMonitor.basicAuth.enabled=true \
   --set bifrost.authConfig.existingSecret=admin-secret \
@@ -1571,9 +1572,10 @@ check_service_monitor "serviceMonitor: telemetry metrics_enabled=true renders" \
 check_service_monitor "serviceMonitor: cross-namespace basicAuth accepts an explicit Secret" \
   'a = sm["spec"]["endpoints"][0]["basicAuth"]
 assert sm["metadata"]["namespace"] == "monitoring", "namespace: %r" % sm["metadata"]["namespace"]
-assert sm["spec"]["namespaceSelector"]["matchNames"] == ["default"], "namespaceSelector: %r" % sm["spec"]["namespaceSelector"]
+assert sm["spec"]["namespaceSelector"]["matchNames"] == ["bf-ns"], "namespaceSelector: %r" % sm["spec"]["namespaceSelector"]
 assert a["username"] == {"name": "monitoring-secret", "key": "scrape-username"}, "username: %r" % a["username"]
 assert a["password"] == {"name": "monitoring-secret", "key": "scrape-password"}, "password: %r" % a["password"]' \
+  --namespace bf-ns \
   --set serviceMonitor.enabled=true \
   --set serviceMonitor.namespace=monitoring \
   --set serviceMonitor.basicAuth.enabled=true \
@@ -1597,6 +1599,7 @@ assert sm["spec"]["namespaceSelector"]["matchNames"] == ["42"], "namespaceSelect
 
 expect_render_failure "serviceMonitor: cross-namespace basicAuth requires an explicit Secret" \
   "serviceMonitor.basicAuth.existingSecret must be set explicitly" \
+  --namespace bf-ns \
   --set serviceMonitor.enabled=true \
   --set serviceMonitor.namespace=monitoring \
   --set serviceMonitor.basicAuth.enabled=true \
