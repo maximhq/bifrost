@@ -104,8 +104,13 @@ type Identity interface {
 // is gathered by whoever holds the budgets, keyed by the permit's identity, once the provider and
 // model an attempt will use are known (see Access.PermitsForModel).
 //
-// The slices a permit hands out are its own and must be read, not modified. Permits are told apart
-// by identity, so an implementation has to be comparable: a pointer, as the one that ships is.
+// A permit is immutable, down to the lists it hands out and whatever those point to (an entry's
+// models, keys, tools and routes, its weight): they are the source's own, shared by every request on
+// the same grant at once, so a write through one changes what other requests may reach. Read them;
+// to change one, copy it first.
+//
+// Permits are told apart by identity, so an implementation has to be comparable: a pointer, as the
+// one that ships is.
 type Permit interface {
 	// Type is the kind of source the permit comes from, as the resolver that built it names kinds.
 	Type() string

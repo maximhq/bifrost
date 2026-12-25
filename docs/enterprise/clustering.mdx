@@ -1763,6 +1763,30 @@ A diagnostic flow lets administrators verify in-cluster reachability end-to-end.
 
 The diagnostic does not mutate state on any node - the message is purely a round-trip probe. It is admin-only and is invoked from the cluster topology view or the equivalent admin endpoint.
 
+### Cluster Incidents
+
+Bifrost opens an incident when a node or one of its databases is in trouble, and closes it once the problem clears. Open **System Health > Incidents** to see them. The page needs **Cluster: View** (see [RBAC](/enterprise/rbac)).
+
+| Kind | Opens when | Closes when |
+|------|------------|-------------|
+| **Memory** | A node's resident memory reaches the threshold, 90% of its memory limit by default | Two samples in a row are more than 5 points below the threshold |
+| **Message delivery** | A node fails to deliver cluster messages to a peer | 10 minutes pass without a failed delivery |
+| **Database** | A config or logs store database has a problem, such as a full connection pool, slow queries, a long lock wait, replica lag or low ClickHouse disk space | Two checks in a row, a minute apart, are clear |
+
+An incident also closes when its node restarts, or when the node leaves the cluster for good.
+
+#### Where incidents are stored
+
+Incidents are kept in the [logs store](/deployment-guides/config-json/storage#logs_store), so their history needs a PostgreSQL or ClickHouse one. With `logs_store` disabled there is no history: the Incidents page is empty and says why, and a node writes a warning to its own log when an incident opens.
+
+If the logs store is down for a while, each node holds its incidents in memory and saves them once the store is back. A node that restarts before then loses the ones it was holding.
+
+#### Retention
+
+An incident is kept for **90 days** after its last update, so an open incident never expires. To change this, set **Incident retention** under **System Health > Settings**, from 1 to 365 days. Saving needs **Settings: Update**.
+
+A shorter retention deletes older incidents within about an hour. This setting is separate from **Sample retention** on the same page and from `logs_store.retention_days`.
+
 ### Mixed-Version Rollouts
 
 Bifrost negotiates per-peer capabilities so newer and older cluster members can run side-by-side during rolling upgrades. Peers advertise the `ack:v1` capability in their gossip metadata; a node only tracks ACKs from peers that advertise it. Older peers still receive broadcasts but are excluded from the pending-ACK set so they don't trigger false "unacked" metrics or unnecessary retries.

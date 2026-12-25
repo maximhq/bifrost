@@ -768,6 +768,28 @@ func TestValidateConfigSchema_ProviderKey_MissingWeight(t *testing.T) {
 	}
 }
 
+// providers allows unknown keys, so the alchemy entry only shows when an invalid alchemy
+// block is rejected: without it, any object would pass under "alchemy".
+func TestValidateConfigSchema_AlchemyProvider(t *testing.T) {
+	valid := `{
+		"providers": {
+			"alchemy": {
+				"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY", "weight": 1.0, "models": ["zai-org/GLM-5.3"]}],
+				"network_config": {"default_request_timeout_in_seconds": 300, "max_retries": 2},
+				"concurrency_and_buffer_size": {"concurrency": 10, "buffer_size": 100}
+			}
+		}
+	}`
+	if err := ValidateConfigSchema([]byte(valid), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected alchemy with the shared provider settings to pass validation, got error: %v", err)
+	}
+
+	missingWeight := `{"providers": {"alchemy": {"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY"}]}}}`
+	if err := ValidateConfigSchema([]byte(missingWeight), loadLocalSchema(t)); err == nil {
+		t.Error("expected an alchemy key missing 'weight' to fail validation")
+	}
+}
+
 // =============================================================================
 // Governance Budget Required Fields Tests
 // =============================================================================

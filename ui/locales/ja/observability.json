@@ -95,7 +95,8 @@
 			"allTabs": "すべてのタブ",
 			"currentTab": "現在のタブ",
 			"poweredBy": "提供：",
-			"mcpUsage": "MCP 使用"
+			"mcpUsage": "MCP 使用",
+			"failed": "エクスポートに失敗しました。もう一度お試しください。"
 		},
 		"charts": {
 			"requestVolume": "リクエスト量",
@@ -497,6 +498,7 @@
 			"messageCount_one": "{{count}} メッセージ",
 			"messageCount_other": "{{count}} メッセージ",
 			"loadingDetails": "ログ詳細を読み込み中",
+			"refreshStopped": "エラーが続いたため、このログの更新を停止しました。",
 			"viewSession": "セッションを見る",
 			"entityLog": "ログ",
 			"assessments": "評価",
