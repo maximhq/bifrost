@@ -7,6 +7,7 @@ mock_provider "runpod" {
 
 variables {
   model          = "gpt-oss-20b"
+  api_key        = "test-key"
   wait_for_ready = false
 }
 
@@ -26,8 +27,8 @@ run "gpt_oss_defaults" {
     error_message = "unexpected cuda versions"
   }
   assert {
-    condition     = runpod_pod.server.gpu_type_ids[0] == "NVIDIA RTX A5000" && runpod_pod.server.gpu_type_priority == "custom"
-    error_message = "expected the first 24GB card in the list with custom priority"
+    condition     = runpod_pod.server.gpu_type_id == "NVIDIA RTX A5000"
+    error_message = "expected the first 24GB card in the list"
   }
   assert {
     condition     = runpod_pod.server.name == "vllm-gpt-oss-20b" && local.bifrost_provider_name == "vllm"
@@ -43,11 +44,11 @@ run "teardown_default_wraps_entrypoint" {
   command = plan
 
   assert {
-    condition     = runpod_pod.server.docker_entrypoint[0] == "/bin/bash" && strcontains(runpod_pod.server.docker_entrypoint[2], "exec \"$@\"")
+    condition     = tolist(jsondecode(runpod_pod.server.args).entrypoint)[0] == "/bin/bash" && strcontains(tolist(jsondecode(runpod_pod.server.args).entrypoint)[2], "exec \"$@\"")
     error_message = "expected teardown wrapper entrypoint"
   }
   assert {
-    condition     = slice(runpod_pod.server.docker_start_cmd, 0, 3) == tolist(["vllm", "serve", "openai/gpt-oss-20b"])
+    condition     = slice(tolist(jsondecode(runpod_pod.server.args).cmd), 0, 3) == tolist(["vllm", "serve", "openai/gpt-oss-20b"])
     error_message = "expected the wrapper to exec vllm serve"
   }
   assert {
@@ -61,11 +62,11 @@ run "teardown_disabled_runs_server_directly" {
   variables { teardown_after_minutes = 0 }
 
   assert {
-    condition     = runpod_pod.server.docker_entrypoint == tolist(["vllm", "serve"]) && !contains(keys(local.env), "TEARDOWN_ACTION")
+    condition     = tolist(jsondecode(runpod_pod.server.args).entrypoint) == tolist(["vllm", "serve"]) && !contains(keys(local.env), "TEARDOWN_ACTION")
     error_message = "expected no teardown wrapper"
   }
   assert {
-    condition     = runpod_pod.server.docker_start_cmd[0] == "openai/gpt-oss-20b"
+    condition     = tolist(jsondecode(runpod_pod.server.args).cmd)[0] == "openai/gpt-oss-20b"
     error_message = "expected serve args only"
   }
 }
@@ -159,7 +160,7 @@ run "custom_preset" {
     error_message = "unexpected args: ${join(" ", local.server_args)}"
   }
   assert {
-    condition     = runpod_pod.server.gpu_type_ids == tolist(["NVIDIA H200"])
+    condition     = runpod_pod.server.gpu_type_id == "NVIDIA H200"
     error_message = "gpu override ignored"
   }
 }
@@ -199,8 +200,8 @@ run "custom_preset_engine_gpu_override" {
   }
 
   assert {
-    condition     = runpod_pod.server.gpu_type_ids == tolist(["NVIDIA H200"])
-    error_message = "expected the sglang block's GPU list, got ${jsonencode(runpod_pod.server.gpu_type_ids)}"
+    condition     = runpod_pod.server.gpu_type_id == "NVIDIA H200"
+    error_message = "expected the sglang block's GPU list, got ${jsonencode(runpod_pod.server.gpu_type_id)}"
   }
 }
 
@@ -219,8 +220,8 @@ run "custom_preset_engine_gpu_override_vllm" {
   }
 
   assert {
-    condition     = runpod_pod.server.gpu_type_ids == tolist(["NVIDIA A100 80GB PCIe"])
-    error_message = "expected the vllm block's GPU list, got ${jsonencode(runpod_pod.server.gpu_type_ids)}"
+    condition     = runpod_pod.server.gpu_type_id == "NVIDIA A100 80GB PCIe"
+    error_message = "expected the vllm block's GPU list, got ${jsonencode(runpod_pod.server.gpu_type_id)}"
   }
 }
 
@@ -265,7 +266,7 @@ run "sglang_gpt_oss" {
     error_message = "unexpected args: ${join(" ", local.server_args)}"
   }
   assert {
-    condition     = slice(nonsensitive(runpod_pod.server.docker_start_cmd), 0, 3) == tolist(["python3", "-m", "sglang.launch_server"]) && contains(nonsensitive(runpod_pod.server.docker_start_cmd), "--api-key")
+    condition     = slice(tolist(jsondecode(runpod_pod.server.args).cmd), 0, 3) == tolist(["python3", "-m", "sglang.launch_server"]) && contains(tolist(jsondecode(runpod_pod.server.args).cmd), "--api-key")
     error_message = "expected the wrapper to exec sglang.launch_server with --api-key"
   }
   assert {
@@ -286,7 +287,7 @@ run "sglang_teardown_disabled" {
   }
 
   assert {
-    condition     = runpod_pod.server.docker_entrypoint == tolist(["python3", "-m", "sglang.launch_server"]) && nonsensitive(runpod_pod.server.docker_start_cmd)[0] == "--model-path"
+    condition     = tolist(jsondecode(runpod_pod.server.args).entrypoint) == tolist(["python3", "-m", "sglang.launch_server"]) && tolist(jsondecode(runpod_pod.server.args).cmd)[0] == "--model-path"
     error_message = "expected sglang.launch_server as the entrypoint"
   }
 }
@@ -484,7 +485,7 @@ run "ollama_gpt_oss" {
     error_message = "unexpected image/args: ${local.image} ${join(" ", local.server_args)}"
   }
   assert {
-    condition     = runpod_pod.server.docker_entrypoint[0] == "/bin/bash" && slice(nonsensitive(runpod_pod.server.docker_start_cmd), 0, 2) == tolist(["/bin/bash", "-c"]) && strcontains(nonsensitive(runpod_pod.server.docker_start_cmd)[2], "ollama pull") && slice(nonsensitive(runpod_pod.server.docker_start_cmd), 3, 6) == tolist(["ollama-serve", "gpt-oss:20b", "gpt-oss-20b"])
+    condition     = tolist(jsondecode(runpod_pod.server.args).entrypoint)[0] == "/bin/bash" && slice(tolist(jsondecode(runpod_pod.server.args).cmd), 0, 2) == tolist(["/bin/bash", "-c"]) && strcontains(tolist(jsondecode(runpod_pod.server.args).cmd)[2], "ollama pull") && slice(tolist(jsondecode(runpod_pod.server.args).cmd), 3, 6) == tolist(["ollama-serve", "gpt-oss:20b", "gpt-oss-20b"])
     error_message = "expected the teardown wrapper to exec ollama-serve.sh with tag and served name"
   }
   assert {
@@ -492,7 +493,7 @@ run "ollama_gpt_oss" {
     error_message = "unexpected ollama env"
   }
   assert {
-    condition     = local.allowed_cuda_versions == tolist(["12.8", "12.9", "13.0"]) && runpod_pod.server.gpu_type_ids[0] == "NVIDIA RTX A5000"
+    condition     = local.allowed_cuda_versions == tolist(["12.8", "12.9", "13.0"]) && runpod_pod.server.gpu_type_id == "NVIDIA RTX A5000"
     error_message = "unexpected cuda versions or GPUs"
   }
   assert {
@@ -509,7 +510,7 @@ run "ollama_teardown_disabled" {
   }
 
   assert {
-    condition     = runpod_pod.server.docker_entrypoint[3] == "ollama-serve" && nonsensitive(runpod_pod.server.docker_start_cmd) == tolist(["gpt-oss:20b", "gpt-oss-20b"])
+    condition     = tolist(jsondecode(runpod_pod.server.args).entrypoint)[3] == "ollama-serve" && tolist(jsondecode(runpod_pod.server.args).cmd) == tolist(["gpt-oss:20b", "gpt-oss-20b"])
     error_message = "expected ollama-serve.sh as the entrypoint"
   }
 }
@@ -522,7 +523,7 @@ run "ollama_engine_gpu_override" {
   }
 
   assert {
-    condition     = runpod_pod.server.gpu_type_ids[0] == "NVIDIA RTX PRO 4500 Blackwell" && local.server_args[0] == "glm-4.7-flash:q4_K_M"
+    condition     = runpod_pod.server.gpu_type_id == "NVIDIA RTX PRO 4500 Blackwell" && local.server_args[0] == "glm-4.7-flash:q4_K_M"
     error_message = "expected the ollama block's 32GB GPU list"
   }
 }
@@ -561,7 +562,7 @@ run "ollama_decision_clef_flash" {
   }
 
   assert {
-    condition     = join(" ", local.server_args) == "clef-flash:9b clef-flash" && runpod_pod.server.gpu_type_ids[0] == "NVIDIA RTX A5000"
+    condition     = join(" ", local.server_args) == "clef-flash:9b clef-flash" && runpod_pod.server.gpu_type_id == "NVIDIA RTX A5000"
     error_message = "unexpected clef-flash config"
   }
 }
@@ -606,4 +607,16 @@ run "api_key_charset" {
   command = plan
   variables { api_key = "has space\"quote" }
   expect_failures = [var.api_key]
+}
+
+run "spot_is_unsupported" {
+  command = plan
+  variables { interruptible = true }
+  expect_failures = [var.interruptible]
+}
+
+run "availability_priority_is_unsupported" {
+  command = plan
+  variables { gpu_type_priority = "availability" }
+  expect_failures = [var.gpu_type_priority]
 }
