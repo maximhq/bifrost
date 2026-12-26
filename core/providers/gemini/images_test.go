@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -587,4 +589,58 @@ func TestToGeminiImageGenerationResponse_URLImageUsesSharedFetcher(t *testing.T)
 		})
 	}
 	assert.Zero(t, hits, "a non-public image URL must not be requested")
+}
+
+// An image that already carries inline bytes is converted as it is: the URL next to
+// it is never requested, and the inline bytes reach the Gemini part unchanged. The
+// converter reads its context only to fetch, so a context that records every call
+// observes a fetch attempt directly, whatever the fetcher would decide about the URL.
+func TestToGeminiImageGenerationResponse_InlineImageIsNotFetched(t *testing.T) {
+	ctx := &fetchAttemptContext{Context: context.Background()}
+	resp := &schemas.BifrostImageGenerationResponse{
+		Data: []schemas.ImageData{{B64JSON: "aW5saW5l", URL: "https://images.example.com/image.png"}},
+	}
+	out, err := ToGeminiImageGenerationResponse(ctx, resp)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+	require.Len(t, out.Candidates, 1)
+	require.NotNil(t, out.Candidates[0].Content)
+	require.Len(t, out.Candidates[0].Content.Parts, 1)
+	require.NotNil(t, out.Candidates[0].Content.Parts[0].InlineData)
+	assert.Equal(t, "aW5saW5l", out.Candidates[0].Content.Parts[0].InlineData.Data)
+	assert.Zero(t, ctx.calls.Load(), "an inline image must not be fetched")
+}
+
+// fetchAttemptContext is a canceled context that counts every call made on it. A fetch
+// reads its context before any request leaves, so a nonzero count means one was attempted,
+// and the cancellation keeps an attempted fetch from reaching the network.
+type fetchAttemptContext struct {
+	context.Context
+	calls atomic.Int64
+}
+
+// Deadline counts the call and reports no deadline.
+func (c *fetchAttemptContext) Deadline() (time.Time, bool) {
+	c.calls.Add(1)
+	return time.Time{}, false
+}
+
+// Done counts the call and returns a closed channel.
+func (c *fetchAttemptContext) Done() <-chan struct{} {
+	c.calls.Add(1)
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+// Err counts the call and reports the context canceled.
+func (c *fetchAttemptContext) Err() error {
+	c.calls.Add(1)
+	return context.Canceled
+}
+
+// Value counts the call and holds no values.
+func (c *fetchAttemptContext) Value(any) any {
+	c.calls.Add(1)
+	return nil
 }
