@@ -19,6 +19,7 @@ import (
 func TestAzureChatCompletionStreamContentArray(t *testing.T) {
 	var gotContent, gotReasoning strings.Builder
 	var streamErr *schemas.BifrostError
+	var sawFinishReason bool
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -69,7 +70,11 @@ func TestAzureChatCompletionStreamContentArray(t *testing.T) {
 			if chunk.BifrostChatResponse == nil || len(chunk.BifrostChatResponse.Choices) == 0 {
 				continue
 			}
-			delta := chunk.BifrostChatResponse.Choices[0].ChatStreamResponseChoice.Delta
+			choice := chunk.BifrostChatResponse.Choices[0]
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				sawFinishReason = true
+			}
+			delta := choice.ChatStreamResponseChoice.Delta
 			if delta == nil {
 				continue
 			}
@@ -86,6 +91,10 @@ func TestAzureChatCompletionStreamContentArray(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("stream did not terminate within 10s")
+	}
+
+	if !sawFinishReason {
+		t.Error("no stream chunk arrived with FinishReason set")
 	}
 
 	if streamErr != nil {
