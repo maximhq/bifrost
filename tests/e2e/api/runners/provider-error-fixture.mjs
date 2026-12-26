@@ -325,6 +325,23 @@ const server = http.createServer((req, res) => {
 			completion.choices[0].message.content = marker ? JSON.stringify({ tier: marker.tier }) : "no idea";
 			return send(200, {}, JSON.stringify(completion));
 		}
+		if (model === "upstream-effort-max" || model === "upstream-effort-minimal") {
+			const want = model.slice("upstream-effort-".length);
+			const got = path === "/v1/responses" ? parsed.reasoning?.effort : parsed.reasoning_effort;
+			if (got !== want) {
+				return send(400, {}, errorBody(`expected ${want} reasoning effort, got ${got}`, "invalid_request_error", "changed_reasoning_effort"));
+			}
+			if (path === "/v1/responses") {
+				const r = responsesFor(parsed, () => {});
+				return send(r.status, r.headers, r.body);
+			}
+			if (parsed.stream === true) {
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(streamChunks(JSON.parse(completionResponse(model).body), !!parsed.stream_options?.include_usage));
+			}
+			const r = completionResponse(model);
+			return send(r.status, r.headers, r.body);
+		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].
 			// Only the transport's Content-Length check can reject the short body.

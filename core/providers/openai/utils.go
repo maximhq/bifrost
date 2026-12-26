@@ -197,6 +197,12 @@ func includeXHighInDefaultLadder(provider schemas.ModelProvider, model string) b
 // A datasheet record for the provider wins; without one, the fallback ladder
 // keeps xhigh for OpenAI-compatible destinations (see includeXHighInDefaultLadder).
 func normalizeReasoningEffort(provider schemas.ModelProvider, caps schemas.ModelCaps, effort string) string {
+	if (effort == schemas.ReasoningEffortMax || effort == schemas.ReasoningEffortMinimal) &&
+		provider != "" && provider != schemas.OpenAI && caps.Provider() == schemas.OpenAI {
+		control := defaultEffortControl(provider, caps.Model())
+		control.Levels = append(control.Levels, effort)
+		return caps.NormalizeReasoningEffort(effort, control)
+	}
 	if provider == "" {
 		provider = caps.Provider()
 	}
