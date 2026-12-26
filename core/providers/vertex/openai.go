@@ -76,6 +76,7 @@ func (provider *VertexProvider) openAIChatCompletion(ctx *schemas.BifrostContext
 	if err != nil {
 		return nil, err
 	}
+	recordVertexProject(ctx, url)
 	return openai.HandleOpenAIChatCompletionRequest(
 		ctx, provider.client, url, request, headers, provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
@@ -93,6 +94,7 @@ func (provider *VertexProvider) openAIChatCompletionStream(ctx *schemas.BifrostC
 	if err != nil {
 		return nil, err
 	}
+	recordVertexProject(ctx, url)
 	return openai.HandleOpenAIChatCompletionStreaming(
 		ctx, provider.streamingClient, url, request, headers, provider.networkConfig.ExtraHeaders,
 		provider.networkConfig.StreamIdleTimeoutInSeconds,

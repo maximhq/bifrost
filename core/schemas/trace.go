@@ -1336,6 +1336,7 @@ const (
 	AttrBifrostVirtualKeyName      = "bifrost.virtual_key.name"
 	AttrBifrostSelectedKeyID       = "bifrost.selected_key.id"
 	AttrBifrostSelectedKeyName     = "bifrost.selected_key.name"
+	AttrBifrostVertexProjectID     = "bifrost.vertex.project_id"
 	AttrBifrostModelRouterID       = "bifrost.model_router.id"
 	AttrBifrostModelRouterName     = "bifrost.model_router.name"
 	AttrBifrostTeamID              = "bifrost.team.id"
