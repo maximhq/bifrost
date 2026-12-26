@@ -1,9 +1,13 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -898,4 +902,207 @@ func TestWebRTCRealtimeRefusesAModelTheKeyWasNotGranted(t *testing.T) {
 	granted := &fasthttp.RequestCtx{}
 	handler.runWebRTCRelay(granted, &openaiProvider.OpenAIProvider{}, schemas.OpenAI, "gpt-realtime", browserOffer, nil, false, exchange)
 	require.Equal(t, 1, exchanges, "a granted model still reaches the exchange")
+}
+
+// newTwoKeyWebRTCHandler returns a WebRTC handler over OpenAI with two keys, "key-open" weighted far
+// above "key-allowed", and plugins.
+func newTwoKeyWebRTCHandler(t *testing.T, baseURL string, plugins ...schemas.LLMPlugin) (*WebRTCRealtimeHandler, *lib.Config) {
+	t.Helper()
+	SetLogger(&mockLogger{})
+	providerConfig := configstore.ProviderConfig{}
+	if baseURL != "" {
+		providerConfig.NetworkConfig = &schemas.NetworkConfig{BaseURL: baseURL, AllowPrivateNetwork: true}
+		providerConfig.ConcurrencyAndBufferSize = &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10}
+	}
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: false}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: providerConfig},
+		map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {
+			{ID: "key-open", Name: "key-open", Value: *schemas.NewSecretVar("sk-open"), Weight: 100, Models: []string{"*"}},
+			{ID: "key-allowed", Name: "key-allowed", Value: *schemas.NewSecretVar("sk-allowed"), Weight: 1, Models: []string{"*"}},
+		}})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    lib.NewBaseAccount(config),
+		LLMPlugins: plugins,
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	config.SetBifrostClient(client)
+	return &WebRTCRealtimeHandler{client: client, config: config, handlerStore: config}, config
+}
+
+// TestWebRTCRealtimeSessionKeyComesFromTheKeysTheVirtualKeyAllows pins that a WebRTC session on a
+// virtual key limited to some provider keys reaches the provider's SDP exchange only on one of
+// those keys, while a virtual key with no key limits and a session without a virtual key reach the
+// exchange as before.
+func TestWebRTCRealtimeSessionKeyComesFromTheKeysTheVirtualKeyAllows(t *testing.T) {
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	browserOffer := gatheredSDP(t, browser.pc, offer)
+
+	run := func(t *testing.T, handler *WebRTCRealtimeHandler, sessions int) []string {
+		t.Helper()
+		var keys []string
+		exchange := func(_ *schemas.BifrostContext, key schemas.Key, _ string, _ []byte) (string, *schemas.BifrostError) {
+			keys = append(keys, key.ID)
+			return "", newRealtimeWebRTCError(fasthttp.StatusBadGateway, "upstream_connection_error", "test exchange", nil)
+		}
+		for range sessions {
+			ctx := &fasthttp.RequestCtx{}
+			handler.runWebRTCRelay(ctx, &openaiProvider.OpenAIProvider{}, schemas.OpenAI, "gpt-realtime", browserOffer, nil, false, exchange)
+		}
+		return keys
+	}
+
+	t.Run("virtual key limited to one key", func(t *testing.T) {
+		handler, _ := newTwoKeyWebRTCHandler(t, "", newKeyLimitingPlugin(schemas.OpenAI, "key-allowed"))
+		keys := run(t, handler, 6)
+		require.Len(t, keys, 6, "every session reaches the exchange on an allowed key")
+		for _, key := range keys {
+			require.Equal(t, "key-allowed", key, "a session reached the SDP exchange on a key the virtual key does not allow")
+		}
+	})
+	for name, plugins := range map[string][]schemas.LLMPlugin{
+		"virtual key with no key limits": {newKeyLimitingPlugin(schemas.OpenAI)},
+		"no virtual key":                 nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler, _ := newTwoKeyWebRTCHandler(t, "", plugins...)
+			require.Len(t, run(t, handler, 1), 1, "the session reaches the SDP exchange")
+		})
+	}
+}
+
+// TestWebRTCRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet pins the per-turn recheck of a WebRTC
+// session's key: once the virtual key no longer allows the key the session opened on, the next
+// turn is refused with an error event and the session ends; the turn never reaches the provider.
+func TestWebRTCRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const model = "gpt-realtime"
+	provider := newWebRTCTestPeer(t)
+	provider.pc.OnDataChannel(provider.bind)
+	upstreamAuth := make(chan string, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuth <- r.Header.Get("Authorization")
+		err := provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: r.FormValue("sdp")})
+		var answer webrtc.SessionDescription
+		if err == nil {
+			answer, err = provider.pc.CreateAnswer(nil)
+		}
+		gathered := webrtc.GatheringCompletePromise(provider.pc)
+		if err == nil {
+			err = provider.pc.SetLocalDescription(answer)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		<-gathered
+		_, _ = w.Write([]byte(provider.pc.LocalDescription().SDP))
+	}))
+	t.Cleanup(upstream.Close)
+
+	keys := []schemas.Key{
+		{ID: "key-open", Name: "key-open", Value: *schemas.NewSecretVar("sk-open"), Weight: 1, Models: schemas.WhiteList{model}},
+		{ID: "key-allowed", Name: "key-allowed", Value: *schemas.NewSecretVar("sk-allowed"), Weight: 1, Models: schemas.WhiteList{model}},
+	}
+	log := bifrost.NewNoOpLogger()
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: false}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {
+			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
+			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+		}},
+		map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: keys})
+	plugin := newKeyLimitingPlugin(schemas.OpenAI, "key-open", "key-allowed")
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(config), Logger: log, LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	config.SetBifrostClient(client)
+	handler, err := NewWebRTCRealtimeHandler(client, config)
+	require.NoError(t, err)
+	t.Cleanup(handler.Close)
+
+	browser := newWebRTCTestPeer(t)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	channel, err := browser.pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	browser.bind(channel)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("sdp", gatheredSDP(t, browser.pc, offer)))
+	require.NoError(t, writer.WriteField("session", `{"type":"realtime","model":"openai/`+model+`"}`))
+	require.NoError(t, writer.Close())
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/v1/realtime/calls")
+	ctx.Request.Header.SetMethod(http.MethodPost)
+	ctx.Request.Header.SetContentType(writer.FormDataContentType())
+	ctx.Request.SetBody(body.Bytes())
+	handler.handleRequest(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	sessionAuth := <-upstreamAuth
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(ctx.Response.Body())}))
+	browser.waitOpen(t)
+	provider.waitOpen(t)
+
+	browser.send(t, `{"type":"response.create"}`)
+	select {
+	case event := <-provider.messages:
+		require.Contains(t, event, "response.create")
+	case refusal := <-browser.messages:
+		t.Fatalf("the first turn was refused: %s", refusal)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first turn never reached the provider")
+	}
+	provider.send(t, `{"type":"response.done","response":{"id":"resp-1","status":"completed"}}`)
+	require.Contains(t, browser.next(t), "response.done", "the first turn completes")
+
+	if sessionAuth == "Bearer sk-open" {
+		plugin.setAllowed("key-allowed")
+	} else {
+		plugin.setAllowed("key-open")
+	}
+	browser.send(t, `{"type":"response.create"}`)
+	select {
+	case event := <-provider.messages:
+		t.Fatalf("the second turn reached the provider on a key the virtual key no longer allows: %s", event)
+	case refusal := <-browser.messages:
+		require.Contains(t, refusal, `"error"`, "the second turn must get an error event")
+		require.Contains(t, refusal, "not allowed", "the error names why the session ended")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second turn got neither an error event nor reached the provider")
+	}
+	require.Empty(t, upstreamAuth, "no SDP exchange may open a session on another key in its place")
+}
+
+// A realtime client secret stands for the provider key it was minted on: the token sent upstream is
+// that key's. When the key can no longer serve the request (the virtual key stopped allowing it),
+// the request is refused before any exchange; it never moves to another key while carrying the
+// first key's token, whether the mapping holds the provider token or the inbound token is sent.
+func TestResolveRealtimeWebRTCKeys_MappedTokenStaysOnItsKey(t *testing.T) {
+	for name, mapping := range map[string]lib.RealtimeKeyMapping{
+		"mapping holds the provider token": {KeyID: "key-open", ProviderToken: "tok-minted-on-key-open"},
+		"inbound token is sent":            {KeyID: "key-open"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler, _ := newTwoKeyWebRTCHandler(t, "")
+			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostCtx.SetValue(schemas.BifrostContextKeyAPIKeyID, mapping.KeyID)
+			bifrostCtx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"key-allowed"})
+
+			authKey, selectedKey, err := handler.resolveRealtimeWebRTCKeys(bifrostCtx, schemas.OpenAI, "gpt-realtime", "ek_bf_test_mapped", mapping, true)
+			require.Error(t, err, "a mapped token whose key is refused must not be paired with another key")
+			require.Nil(t, selectedKey)
+			require.Empty(t, authKey.Value.GetValue())
+		})
+	}
 }

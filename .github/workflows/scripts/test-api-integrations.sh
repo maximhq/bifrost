@@ -246,7 +246,7 @@ fi
 # on /api calls, since their servers inherit it and have no admin.
 echo ""
 echo "🧪 Running routing-wiring newman collection..."
-"$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-routing-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 9))"
+"$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-routing-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 9))" --fixture-port "$((PORT + 14))"
 
 echo ""
 echo "🧪 Running model-catalog-wiring newman collection..."

@@ -38,6 +38,7 @@ async function startFixture(t) {
       assert.fail(`the fixture stopped answering (${err.cause?.code || err.message}): ${output}`);
     }
   };
+  post.url = `http://127.0.0.1:${port}`;
   return post;
 }
 
@@ -163,4 +164,32 @@ test("a rerank body that is not a JSON object is refused and the fixture keeps s
   const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
   assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
   assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
+});
+
+// A realtime call is answered 422 naming the key it reached the fixture on, which is what a routing
+// case reads to see the key the gateway picked. It needs a fixture key and an SDP offer in its sdp field.
+test("a realtime call names the key it reached the fixture on", async (t) => {
+  const post = await startFixture(t);
+  const call = (authorization, sdp) => {
+    const form = new FormData();
+    if (sdp !== undefined) form.append("sdp", sdp);
+    return fetch(`${post.url}/v1/realtime/calls?model=gpt-realtime`, { method: "POST", headers: authorization ? { Authorization: authorization } : {}, body: form });
+  };
+  const offer = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+  for (const id of ["k-open", "k-allowed"]) {
+    const res = await call(`Bearer fixture-key-${id}`, offer);
+    assert.equal(res.status, 422, id);
+    const error = (await res.json()).error;
+    assert.equal(error.code, "realtime_call_recorded", id);
+    assert.equal(error.message, `fixture realtime call for model gpt-realtime reached with key fixture-key-${id}`);
+  }
+  for (const authorization of [undefined, "Bearer test-key", "Bearer fixture-key-a b"]) {
+    const res = await call(authorization, offer);
+    assert.equal(res.status, 401, `authorization ${authorization}`);
+  }
+  for (const sdp of [undefined, "", "not an offer"]) {
+    const res = await call("Bearer fixture-key-k-open", sdp);
+    assert.equal(res.status, 400, `sdp ${JSON.stringify(sdp)}`);
+    assert.equal((await res.json()).error.code, "missing_sdp");
+  }
 });

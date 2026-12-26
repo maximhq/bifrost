@@ -1,12 +1,14 @@
 package governance
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -159,4 +161,32 @@ func TestFilterPassthroughModelList(t *testing.T) {
 		assert.Equal(t, "malformed", string(resp.Body))
 		assert.Contains(t, resp.Headers, "Etag")
 	})
+}
+
+// RecordedAccessKeys answers the key list evaluateAccess publishes for a turn, read from the access
+// the pipeline recorded: the permit's keys when it restricts them, nothing when it does not or when
+// no access is recorded, so a session selecting its key before any turn picks from the same keys.
+func TestRecordedAccessKeys(t *testing.T) {
+	withAccess := func(keyIDs []string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		g := grant.New()
+		g.SetAccess(grant.NewAccess([]schemas.Permit{grant.NewPermit("other", "p1", "Permit", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
+			Provider: "openai", AllowedModels: []string{"*"}, KeyIDs: keyIDs,
+		}}))}, "", nil, "", nil))
+		ctx.SetGrant(g)
+		return ctx
+	}
+
+	keys, restricted := RecordedAccessKeys(withAccess([]string{"key-allowed"}), schemas.OpenAI, "gpt-5.5")
+	assert.True(t, restricted, "a permit naming keys restricts them")
+	assert.Equal(t, []string{"key-allowed"}, keys)
+
+	_, restricted = RecordedAccessKeys(withAccess([]string{"*"}), schemas.OpenAI, "gpt-5.5")
+	assert.False(t, restricted, "a permit allowing every key restricts none")
+
+	_, restricted = RecordedAccessKeys(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.OpenAI, "gpt-5.5")
+	assert.False(t, restricted, "no recorded access restricts no keys")
+
+	_, restricted = RecordedAccessKeys(nil, schemas.OpenAI, "gpt-5.5")
+	assert.False(t, restricted, "a nil context restricts no keys")
 }

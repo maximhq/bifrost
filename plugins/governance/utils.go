@@ -354,17 +354,37 @@ func virtualKeyRequiredError(enterprise bool) *schemas.BifrostError {
 // presentedCredentialFor answers Evaluate's first step for one request: did it carry a credential
 // that counts for what it is asking to do? For a model call that is PresentedAnyCredential. A
 // direct key counts there because the caller is supplying the provider credential the call will
-// run on. A relay call is different: it runs on the credential stored on the relay, and the
-// direct key is never used, so it identifies no one. Only a grant-bearing credential (a virtual
-// key or an authenticated identity) answers the question for a relay.
+// run on. A relay call and an MCP tool call are different: a relay runs on the credential stored
+// on the relay and a tool runs on the credentials stored for its MCP client, so the direct key is
+// never used and identifies no one. Only a grant-bearing credential (a virtual key or an
+// authenticated identity, such as a dashboard session) answers the question for them. A call of a
+// provider-injected tool is the exception: the operator attached it to the model call, so it is
+// answered as that model call is. Time O(1); no allocation.
 func presentedCredentialFor(ctx *schemas.BifrostContext, req *EvaluationRequest) bool {
 	if ctx == nil {
 		return false
 	}
-	if req != nil && req.RequestType == schemas.RelayRequest {
-		return presentedGrantBearingCredential(ctx)
+	if req != nil && !req.InjectedTool {
+		switch req.RequestType {
+		case schemas.RelayRequest, schemas.MCPToolExecutionRequest:
+			return presentedGrantBearingCredential(ctx)
+		}
 	}
 	return PresentedAnyCredential(ctx)
+}
+
+// noMCPToolsIncludeList is the include-tools value that attaches no tool. It is boxed once so
+// stamping it on a request does not allocate; consumers only read it.
+var noMCPToolsIncludeList any = []string{}
+
+// directKeyOnlyUnderMandatoryAuth reports whether a credential is required on this deployment and
+// the request's only credential is a direct provider key. Such a model call is admitted, but a
+// tool call for it would be refused, so PreRequestHook attaches no tools. Time O(1); no allocation.
+func (p *GovernancePlugin) directKeyOnlyUnderMandatoryAuth(ctx *schemas.BifrostContext) bool {
+	if !hasDirectKeyAuth(ctx) || presentedGrantBearingCredential(ctx) {
+		return false
+	}
+	return p.vkMandatory()
 }
 
 // PresentedCredentialResolved reports whether the credential the request presented resolved to
@@ -433,6 +453,28 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelPr
 		return true, true
 	}
 	return true, access.IsModelAllowed(string(provider), model)
+}
+
+// RecordedAccessKeys returns the provider keys the access the per-request pipeline recorded lets
+// the request use for provider and model, and whether that access restricts keys at all. It is the
+// list evaluateAccess publishes for a turn (BifrostContextKeyGovernanceIncludeOnlyKeys), read from
+// the recorded access, so a session that selects its key before any turn exists (a realtime
+// WebSocket or WebRTC session, a WebSocket Responses connection) selects among the same keys its
+// turns may use. A request with no recorded access is unrestricted, as it is there. It settles no
+// limits; callers run PreRequestHook first.
+func RecordedAccessKeys(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) (keyIDs []string, restricted bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	g := ctx.Grant()
+	if g == nil {
+		return nil, false
+	}
+	access := g.Access()
+	if access == nil {
+		return nil, false
+	}
+	return access.KeysForModel(string(provider), model)
 }
 
 // ResolvedVirtualKeyID returns the id of the virtual key the request resolved to, or "" when it

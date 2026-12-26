@@ -108,8 +108,26 @@ const PROVIDERS = {
       bedrock_key_config: { access_key: "env.AWS_ACCESS_KEY_ID", secret_key: "env.AWS_SECRET_ACCESS_KEY", region: "env.AWS_REGION" },
     },
   },
+  // The provider error fixture (runners/provider-error-fixture.mjs, which the runner starts at
+  // {{fixture_url}}) behind an OpenAI-based custom provider. Each key's value is "fixture-key-<id>",
+  // which the fixture's realtime calls endpoint names back, so a step sees the key a call reached it on.
+  fixture: { base: "openai", fixture: true, model: "gpt-realtime" },
 };
 const DEFAULT_PROVIDER = "openai";
+
+// A browser's WebRTC offer: an Opus audio section and the data channel section. Its ICE and DTLS
+// values are placeholders, since the gateway's upstream exchange happens before it answers the browser.
+const BROWSER_SDP_OFFER = [
+  "v=0", "o=- 0 0 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0 1", "a=msid-semantic: WMS",
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0",
+  "a=ice-ufrag:AAAA", "a=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA",
+  "a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00",
+  "a=setup:actpass", "a=mid:0", "a=sendrecv", "a=rtcp-mux", "a=rtpmap:111 opus/48000/2", "a=fmtp:111 minptime=10;useinbandfec=1",
+  "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "c=IN IP4 0.0.0.0",
+  "a=ice-ufrag:AAAA", "a=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA",
+  "a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00",
+  "a=setup:actpass", "a=mid:1", "a=sctp-port:5000", "a=max-message-size:262144",
+].join("\r\n") + "\r\n";
 
 // Back-compat aliases for the openai-based scenarios.
 const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
@@ -136,7 +154,8 @@ function keyBody(k, name, prov) {
     // (e.g. a 401), exercising the fallback path. The provider itself is real
     // and capable of the model — only the credential is broken.
     out.value = "sk-deadbeef-invalid-000";
-  } else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
+  } else if (prov.fixture) out.value = `fixture-key-${k.id}`;
+  else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
   else out.value = `env.${prov.env}`;
   if (k.batchS3Config) {
     if (!out.bedrock_key_config) throw new Error(`key ${k.id}: batchS3Config needs a bedrock provider`);
@@ -290,6 +309,22 @@ function logAssertLines(sid, step, jsNameOf) {
     lines.push(`if (row.fallback_index !== ${JSON.stringify(step.expectFallbackIndex)}) { throw new Error('fallback_index=' + row.fallback_index + ' expected ${step.expectFallbackIndex}'); }`);
   }
   return lines;
+}
+
+// A realtime call to a fixture provider: the fixture refused it with 422 naming the key it reached the
+// fixture on, and that key is one of expectKeyOneOf (logical key ids; the fixture names the key by the
+// "fixture-key-<id>" value its id gave it). Any other status, a message that names no key, or another
+// key fails.
+function realtimeCallAssertLines(step) {
+  return [
+    "if (pm.response.code !== 422) { throw new Error('realtime call status ' + pm.response.code + ' body ' + pm.response.text()); }",
+    "var body = pm.response.json();",
+    "var msg = String((body.error && body.error.message) || '');",
+    "var reached = /reached with key fixture-key-([A-Za-z0-9_-]+)$/.exec(msg);",
+    "if (!reached) { throw new Error('the realtime call did not reach the fixture: ' + pm.response.text()); }",
+    `var allowedKeys = ${JSON.stringify(step.expectKeyOneOf)};`,
+    "if (allowedKeys.indexOf(reached[1]) < 0) { throw new Error('the realtime call reached the provider on key ' + reached[1] + ', expected one of ' + JSON.stringify(allowedKeys) + '; body ' + pm.response.text()); }",
+  ];
 }
 
 // One sample of a distribution probe: assert 200 and record which key served into
@@ -476,7 +511,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution", "realtimeCall"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -491,6 +526,10 @@ function expandScenario(sc) {
         const body = { provider: pseg };
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
+        }
+        if (prov.fixture) {
+          if (isStandard) throw new Error(`${sid}: a fixture provider is a custom provider`);
+          body.network_config = { base_url: "{{fixture_url}}" };
         }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
@@ -560,6 +599,26 @@ function expandScenario(sc) {
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
           events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      case "realtimeCall": {
+        // A WebRTC realtime session create, POST /v1/realtime/calls: the browser's SDP offer as the raw
+        // application/sdp body, the provider-prefixed model in ?model=. Sent n times (default 1), each
+        // judged on its own: the fixture provider answers 422 naming the key the call reached it on.
+        const n = step.n || 1;
+        for (let i = 0; i < n; i++) {
+          const name = uniq(n > 1 ? `${step.label} (${i + 1}/${n})` : step.label);
+          const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
+          headers.push({ key: "Content-Type", value: "application/sdp" });
+          const req = {
+            method: "POST",
+            header: headers,
+            url: url(["v1", "realtime", "calls"], [{ key: "model", value: `${nameOf(step.routeRef)}/${step.model}` }]),
+            body: { mode: "raw", raw: BROWSER_SDP_OFFER },
+          };
+          items.push(item(nextId("realtime-call"), name, req,
+            events(null, singleTest(name, realtimeCallAssertLines(step), cleanupTarget))));
+        }
         break;
       }
       case "storageRoute": {
@@ -1404,6 +1463,18 @@ const SCENARIOS = [
       { type: "cleanup" },
     ],
   },
+  {
+    id: "realtime-session-key-from-vk-keys",
+    title: "A realtime WebRTC session takes its provider key from the keys its virtual key allows",
+    description: "A fixture-backed provider holds two keys for gpt-realtime: k-open at weight 100 and k-allowed at weight 1. The virtual key allows only k-allowed (key_ids). A WebRTC session create on /v1/realtime/calls with the virtual key reaches the provider on k-allowed every time; picking by weight alone would land on k-open about 100 times in 101, so three creates all on k-allowed rule that out. The same create without a virtual key still reaches the provider, on either key. The fixture runs no WebRTC peer and answers each create with 422 naming the key it was reached on, so no create completes a session and no log row is asserted.",
+    steps: [
+      { type: "addProvider", providerType: "fixture", keys: [key({ id: "k-open", models: ["gpt-realtime"], weight: 100 }), key({ id: "k-allowed", models: ["gpt-realtime"], weight: 1 })] },
+      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["k-allowed"] })] },
+      { type: "realtimeCall", model: "gpt-realtime", n: 3, expectKeyOneOf: ["k-allowed"], label: "realtime call with the virtual key reaches the provider on k-allowed" },
+      { type: "realtimeCall", model: "gpt-realtime", useVk: false, expectKeyOneOf: ["k-open", "k-allowed"], label: "realtime call without a virtual key reaches the provider on either key" },
+      { type: "cleanup" },
+    ],
+  },
 ];
 
 const collection = buildCollection({
@@ -1415,7 +1486,11 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [
+    { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" },
+    // The provider error fixture the runner starts; fixture providers' base_url.
+    { key: "fixture_url", value: "http://127.0.0.1:8798", type: "string" },
+  ],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

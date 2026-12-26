@@ -247,6 +247,8 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		SendBifrostError(ctx, modelErr)
 		return
 	}
+	// The session key is selected from the keys the virtual key allows for the routed target.
+	narrowToRecordedSessionKeys(preReqCtx, providerKey, model)
 	// Capture governance/routing values for the session: those the transport middleware copied to
 	// fasthttp UserValue slots, and those the pre-request hooks set on preReqCtx, the selected
 	// model router among them, as the bootstrapped path takes them. We snapshot them now because
@@ -397,6 +399,8 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 		preReqCancel()
 		return
 	}
+	// The session key is selected from the keys the virtual key allows for the routed target.
+	narrowToRecordedSessionKeys(preReqCtx, providerKey, model)
 	middlewareValues := snapshotRealtimeMiddlewareValuesWithContext(ctx, preReqCtx)
 	preReqCancel()
 
