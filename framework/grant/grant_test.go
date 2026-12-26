@@ -15,7 +15,7 @@ import (
 func grantSections() (*Identity, *Access, *Limits) {
 	identity := NewIdentity(NewCredential(CredentialVirtualKey, "sk-1"), nil, nil, nil, nil, nil, nil)
 	access := NewAccess(held(permitWithProviders(PermitVirtualKey, "vk1", "Caller Key", "openai")), "", nil, "", nil)
-	limits := NewLimits([]schemas.Limit{{ID: "b-1", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"}}, nil)
+	limits := NewLimits(schemas.Limit{ID: "b-1", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"})
 	return identity, access, limits
 }
 

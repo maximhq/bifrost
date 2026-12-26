@@ -173,7 +173,6 @@ func TestEndpointJobSweeperSettlesOnce(t *testing.T) {
 	require.Len(t, reporter.reports, 1)
 	report := reporter.reports[0]
 	assert.InDelta(t, 3*0.05, report.Cost, 1e-12)
-	assert.Equal(t, []string{"budget-1"}, report.BudgetIDs)
 	assert.Equal(t, testLimitRefs, report.LimitRefs)
 	assert.Equal(t, "vk-1", report.VirtualKeyID)
 	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, job.AccountingStatus)

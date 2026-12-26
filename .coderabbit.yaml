@@ -84,15 +84,15 @@ reviews:
         - BifrostContextKeyGovernanceBusinessUnitIDs / Names    -> ctx.Grant().Identity().BusinessUnits()
         - BifrostContextKeyGovernanceProjectID / Name           -> ctx.Grant().Identity().Project()
         - BifrostContextKeyUserID / UserName / UserEmail        -> ctx.Grant().Identity().User()
-        - BifrostContextKeyGovernanceBudgetIDs / RateLimitIDs   -> ctx.Grant().Limits().Budgets() / RateLimits()
 
         Any new context key holding data the Grant already carries counts too. New attribution data belongs on
         the Grant, not on a new context key.
         Code moving to the Grant must nil-check before dereferencing: ctx.Grant() is nil when nothing governs the
         request, Identity()/Limits() are nil until settled, and VirtualKey()/User()/Project() return nil pointers
         when unknown. Check slices for length before indexing [0].
-        Budget/rate-limit ID keys are filtered by skip-usage tracking, so a migration off them must apply the same
-        filter (grant.LimitsFrom) or it will record limits that were never charged.
+        BifrostContextKeyGovernanceLimitRefs names the counters an attempt is charged to, filtered by skip-usage
+        tracking, so code that works them out from ctx.Grant().Limits() must apply the same filter (grant.LimitsFrom)
+        or it will record limits that were never charged.
         Do not flag existing call sites a PR leaves untouched, and do not flag the governance plugin keeping these
         keys populated for readers that have not moved to the Grant yet.
     - path: "tests/lint/{rawmaps,managersplit}/allowlist.txt"

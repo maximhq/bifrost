@@ -11,6 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// counters names the counters limits with these IDs have for their owners.
+func counters(ids ...string) schemas.LimitRefs {
+	refs := make(schemas.LimitRefs, len(ids))
+	for i, id := range ids {
+		refs[i].ID = id
+	}
+	return refs
+}
+
 // enabledBook returns a book that takes tickets with a log part. It is thawed and disabled when tb ends, so
 // enabledBooks goes back to what it was and a later benchmark of a disabled book measures the fast path.
 func enabledBook(tb testing.TB) *Book {
@@ -34,13 +43,13 @@ func drainCtx(t *testing.T) context.Context {
 // TestDisabledBookTakesNoTickets checks that a node that cannot run a usage sync pays nothing per request.
 func TestDisabledBookTakesNoTickets(t *testing.T) {
 	b := NewBook()
-	require.Nil(t, b.Enter(nil, []string{"a"}, nil, nil))
+	require.Nil(t, b.Enter(nil, counters("a")))
 	require.Zero(t, b.Outstanding())
 	// A nil ticket and a nil claim are safe to release.
 	var ticket *Ticket
 	ticket.Charged()
 	ticket.Logged()
-	ticket.Extend(nil, []string{"a"}, nil)
+	ticket.Extend(nil, counters("a"))
 	var claim *Claim
 	claim.Park()
 	claim.Unpark()
@@ -51,16 +60,16 @@ func TestDisabledBookTakesNoTickets(t *testing.T) {
 // ticket and forgets the ones taken, which no request can release once no book is enabled.
 func TestDisableStopsTakingTicketsAndForgetsTheOnesTaken(t *testing.T) {
 	b := enabledBook(t)
-	held := b.Enter(nil, []string{"a"}, nil, nil)
+	held := b.Enter(nil, counters("a"))
 	require.NotNil(t, held)
 	b.Disable()
 	require.False(t, b.Enabled())
-	require.Nil(t, b.Enter(nil, []string{"a"}, nil, nil))
+	require.Nil(t, b.Enter(nil, counters("a")))
 	require.Zero(t, b.Outstanding())
 	held.Charged()
 	held.Logged()
 	b.Enable()
-	require.NotNil(t, b.Enter(nil, []string{"a"}, nil, nil))
+	require.NotNil(t, b.Enter(nil, counters("a")))
 	b.Disable()
 }
 
@@ -70,16 +79,16 @@ func TestDisableDuringFreezeStillDrains(t *testing.T) {
 	base := enabledBooks.Load()
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ticket := b.Enter(nil, []string{"a"}, nil, nil)
+	ticket := b.Enter(nil, counters("a"))
 	Attach(ctx, ticket)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	b.Disable()
 	require.True(t, b.Enabled(), "a disable during a freeze waits for the thaw")
 	require.Equal(t, 1, b.Outstanding(), "a freeze in place keeps draining")
 
 	// A new request on the frozen counter still waits at the gate.
 	late := make(chan *Ticket, 1)
-	go func() { late <- b.Enter(nil, []string{"a"}, nil, nil) }()
+	go func() { late <- b.Enter(nil, counters("a")) }()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond)
 
 	ticket.Charged()
@@ -94,16 +103,16 @@ func TestDisableDuringFreezeStillDrains(t *testing.T) {
 	require.False(t, b.Enabled())
 	require.Nil(t, receiveWithin(t, late, "the waiting request to wake"), "the request that waited takes no ticket in the disabled book")
 	require.Zero(t, b.Outstanding())
-	require.Error(t, b.Freeze(CounterRefs("a"), time.Minute, 0), "a disabled book cannot be frozen")
+	require.Error(t, b.Freeze(counters("a"), time.Minute, 0), "a disabled book cannot be frozen")
 }
 
 // TestEnterAfterDisableTakesNoTicket checks that a request waiting on a frozen counter when the book is
 // disabled gets no ticket once the thaw wakes it, since nothing would release one.
 func TestEnterAfterDisableTakesNoTicket(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	entered := make(chan *Ticket, 1)
-	go func() { entered <- b.Enter(nil, []string{"a"}, nil, nil) }()
+	go func() { entered <- b.Enter(nil, counters("a")) }()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond)
 	b.Disable()
 	b.Thaw()
@@ -116,13 +125,13 @@ func TestEnterAfterDisableTakesNoTicket(t *testing.T) {
 func TestTicketAttachedAfterDoneWaitsForItsEnd(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	first := b.Enter(nil, []string{"a"}, nil, nil)
+	first := b.Enter(nil, counters("a"))
 	Attach(ctx, first)
 	first.Charged()
 	End(ctx)
 	require.Zero(t, b.Outstanding())
 
-	second := b.Enter(nil, []string{"a"}, nil, nil)
+	second := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, second)
 	Attach(ctx, second)
 	second.Charged()
@@ -155,9 +164,9 @@ func captureLeases(t *testing.T) *[]leaseArming {
 func TestStaleLeaseCallbackLeavesTheNextFreeze(t *testing.T) {
 	armed := captureLeases(t)
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	b.Thaw()
-	require.NoError(t, b.Freeze(CounterRefs("b"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("b"), time.Minute, 0))
 	require.Len(t, *armed, 2)
 	(*armed)[0].fire()
 	require.True(t, b.Frozen(), "the first freeze's callback ended the second freeze")
@@ -170,11 +179,11 @@ func TestStaleLeaseCallbackLeavesTheNextFreeze(t *testing.T) {
 // a later freeze of that counter alone drains the ticket.
 func TestDrainedTicketExtendsWithoutWaiting(t *testing.T) {
 	b := enabledBook(t)
-	settlement := b.Enter(nil, []string{"a"}, nil, nil)
-	require.NoError(t, b.Freeze(CounterRefs("a", "m"), time.Minute, 0))
+	settlement := b.Enter(nil, counters("a"))
+	require.NoError(t, b.Freeze(counters("a", "m"), time.Minute, 0))
 	extended := make(chan struct{})
 	go func() {
-		settlement.Extend(nil, []string{"m"}, nil)
+		settlement.Extend(nil, counters("m"))
 		close(extended)
 	}()
 	select {
@@ -185,7 +194,7 @@ func TestDrainedTicketExtendsWithoutWaiting(t *testing.T) {
 	// The ticket now charges m too, so a freeze of m alone, with the ticket still held, drains it.
 	holdUntilCleanup(t, settlement)
 	b.Thaw()
-	require.NoError(t, b.Freeze(CounterRefs("m"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("m"), time.Minute, 0))
 	_, drained := startDrain(t, b)
 	settlement.Charged()
 	settlement.Logged()
@@ -200,16 +209,16 @@ func TestDrainedTicketExtendsWithoutWaiting(t *testing.T) {
 func TestFallbackOfDrainedClaimJoinsDrain(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	first := b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil)
+	first := b.Enter(ClaimOf(ctx), counters("a"))
 	Attach(ctx, first)
 	first.Charged()
 	ClaimOf(ctx).Park() // the row waits for the trace to end
 	ClaimOf(ctx).Done()
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	poll, drained := startDrain(t, b)
 
 	entered := make(chan *Ticket, 1)
-	go func() { entered <- b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil) }()
+	go func() { entered <- b.Enter(ClaimOf(ctx), counters("a")) }()
 	fallback := receiveWithin(t, entered, "the fallback attempt to enter past the freeze")
 	require.NotNil(t, fallback)
 	Attach(ctx, fallback)
@@ -236,20 +245,20 @@ func TestFallbackOfDrainedClaimJoinsDrain(t *testing.T) {
 func TestExtendOfDrainedClaimJoinsDrain(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	first := b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil)
+	first := b.Enter(ClaimOf(ctx), counters("a"))
 	Attach(ctx, first)
 	first.Charged()
 	ClaimOf(ctx).Park() // the row waits for the trace to end
 	ClaimOf(ctx).Done()
-	second := b.Enter(ClaimOf(ctx), []string{"b"}, nil, nil)
+	second := b.Enter(ClaimOf(ctx), counters("b"))
 	holdUntilCleanup(t, second)
 	Attach(ctx, second)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	poll, drained := startDrain(t, b)
 
 	extended := make(chan struct{})
 	go func() {
-		second.Extend(ClaimOf(ctx), []string{"a"}, nil)
+		second.Extend(ClaimOf(ctx), counters("a"))
 		close(extended)
 	}()
 	receiveWithin(t, extended, "the extend to pass the freeze through its claim")
@@ -270,13 +279,13 @@ func TestExtendOfDrainedClaimJoinsDrain(t *testing.T) {
 	require.Zero(t, b.Thaw().Waited)
 }
 
-// TestDrainWaitsForATicketOfAFrozenRateLimit checks that a ticket tracks the rate limits it was entered with,
-// not only its budgets: a freeze of the rate limit alone drains it, until both parts are released.
-func TestDrainWaitsForATicketOfAFrozenRateLimit(t *testing.T) {
+// TestDrainWaitsForATicketOfAnyOfItsCounters checks that a ticket tracks every counter it was entered with:
+// a freeze of the last one alone drains it, until both parts are released.
+func TestDrainWaitsForATicketOfAnyOfItsCounters(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"b"}, []string{"r"}, nil)
+	ticket := b.Enter(nil, counters("b", "r"))
 	holdUntilCleanup(t, ticket)
-	require.NoError(t, b.Freeze(CounterRefs("r"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("r"), time.Minute, 0))
 	poll, drained := startDrain(t, b)
 	ticket.Charged()
 	polls := poll.polls.Load()
@@ -297,18 +306,18 @@ func TestDrainWaitsForATicketOfAFrozenRateLimit(t *testing.T) {
 func TestReleasedTicketExtendWaitsDespiteItsClaim(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	held := b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil)
+	held := b.Enter(ClaimOf(ctx), counters("a"))
 	holdUntilCleanup(t, held)
 	Attach(ctx, held)
-	released := b.Enter(ClaimOf(ctx), []string{"b"}, nil, nil)
+	released := b.Enter(ClaimOf(ctx), counters("b"))
 	Attach(ctx, released)
 	released.Charged()
 	released.Logged()
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 
 	extended := make(chan struct{})
 	go func() {
-		released.Extend(ClaimOf(ctx), []string{"a"}, nil)
+		released.Extend(ClaimOf(ctx), counters("a"))
 		close(extended)
 	}()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond,
@@ -321,9 +330,9 @@ func TestReleasedTicketExtendWaitsDespiteItsClaim(t *testing.T) {
 // disabled, then enabled again before it wakes, takes its ticket from the enabled book.
 func TestWaiterTakesATicketFromABookEnabledAgain(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	entered := make(chan *Ticket, 1)
-	go func() { entered <- b.Enter(nil, []string{"a"}, nil, nil) }()
+	go func() { entered <- b.Enter(nil, counters("a")) }()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond)
 	b.Disable()
 	// The thaw finishes the disable, and the book is enabled again before the waiter can take the lock.
@@ -354,7 +363,7 @@ func TestAgedParkedTicketIsNotForgotten(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := enabledBook(t)
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			ticket := b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil)
+			ticket := b.Enter(ClaimOf(ctx), counters("a"))
 			holdUntilCleanup(t, ticket)
 			Attach(ctx, ticket)
 			ticket.Charged()
@@ -370,7 +379,7 @@ func TestAgedParkedTicketIsNotForgotten(t *testing.T) {
 			claim.mu.Unlock()
 			b.mu.Unlock()
 
-			require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+			require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 			require.Equal(t, 1, b.Outstanding(), "the freeze forgot a ticket whose row is on its way")
 			_, drained := startDrain(t, b)
 			if !tc.unpark {
@@ -388,7 +397,7 @@ func TestAgedParkedTicketIsNotForgotten(t *testing.T) {
 func TestUnparkedAgedTicketIsForgotten(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ticket := b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil)
+	ticket := b.Enter(ClaimOf(ctx), counters("a"))
 	holdUntilCleanup(t, ticket)
 	Attach(ctx, ticket)
 	claim := ClaimOf(ctx)
@@ -400,7 +409,7 @@ func TestUnparkedAgedTicketIsForgotten(t *testing.T) {
 	claim.parkChanged = time.Now().Add(-2 * leakAfter)
 	claim.mu.Unlock()
 	b.mu.Unlock()
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	require.NoError(t, b.WaitDrained(drainCtx(t)))
 	require.Zero(t, b.Outstanding())
 	b.Thaw()
@@ -411,15 +420,15 @@ func TestUnparkedAgedTicketIsForgotten(t *testing.T) {
 func TestReleasedClaimDoesNotPassFreeze(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	first := b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil)
+	first := b.Enter(ClaimOf(ctx), counters("a"))
 	Attach(ctx, first)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	first.Charged()
 	first.Logged()
 	require.NoError(t, b.WaitDrained(drainCtx(t)))
 
 	entered := make(chan *Ticket, 1)
-	go func() { entered <- b.Enter(ClaimOf(ctx), []string{"a"}, nil, nil) }()
+	go func() { entered <- b.Enter(ClaimOf(ctx), counters("a")) }()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond)
 	b.Thaw()
 	later := receiveWithin(t, entered, "the waiting request to wake")
@@ -433,15 +442,15 @@ func TestReleasedClaimDoesNotPassFreeze(t *testing.T) {
 // the batch being committed.
 func TestReleasedTicketExtendWaitsForThaw(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"a"}, nil, nil)
-	require.NoError(t, b.Freeze(CounterRefs("a", "m"), time.Minute, 0))
+	ticket := b.Enter(nil, counters("a"))
+	require.NoError(t, b.Freeze(counters("a", "m"), time.Minute, 0))
 	ticket.Charged()
 	ticket.Logged()
 	require.NoError(t, b.WaitDrained(drainCtx(t)))
 
 	extended := make(chan struct{})
 	go func() {
-		ticket.Extend(nil, []string{"m"}, nil)
+		ticket.Extend(nil, counters("m"))
 		close(extended)
 	}()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond)
@@ -461,14 +470,14 @@ func TestAFreezeHoldsOneConsumersCounterOfALimit(t *testing.T) {
 		return schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: consumer}
 	}
 	b := enabledBook(t)
-	settlement := b.Enter(nil, []string{"b"}, nil, nil)
+	settlement := b.Enter(nil, counters("b"))
 	require.NoError(t, b.Freeze([]schemas.LimitRef{ref("ana")}, time.Minute, 0))
-	b.Enter(nil, nil, nil, schemas.LimitRefs{ref("bo")})
-	b.Enter(nil, []string{"l"}, nil, nil)
+	b.Enter(nil, schemas.LimitRefs{ref("bo")})
+	b.Enter(nil, counters("l"))
 	require.NoError(t, b.WaitDrained(context.Background()), "neither another consumer nor the limit's owner is held")
 	entered := make(chan struct{}, 2)
-	go func() { b.Enter(nil, nil, nil, schemas.LimitRefs{ref("ana")}); entered <- struct{}{} }()
-	go func() { settlement.Extend(nil, nil, schemas.LimitRefs{ref("ana")}); entered <- struct{}{} }()
+	go func() { b.Enter(nil, schemas.LimitRefs{ref("ana")}); entered <- struct{}{} }()
+	go func() { settlement.Extend(nil, schemas.LimitRefs{ref("ana")}); entered <- struct{}{} }()
 	require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 2 }, 5*time.Second, time.Millisecond)
 	require.Empty(t, entered)
 	b.Thaw()
@@ -490,15 +499,15 @@ func TestWaitersCountInTheFreezeThatHoldsThem(t *testing.T) {
 		second []schemas.LimitRef // the counters of the second freeze
 		held   bool               // the second freeze holds the waiter
 	}{
-		{name: "another counter", second: CounterRefs("b"), held: false},
-		{name: "the same counter", second: CounterRefs("a"), held: true},
+		{name: "another counter", second: counters("b"), held: false},
+		{name: "the same counter", second: counters("a"), held: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			b := enabledBook(t)
-			require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 1))
+			require.NoError(t, b.Freeze(counters("a"), time.Minute, 1))
 			entered := make(chan *Ticket, 1)
-			go func() { entered <- b.Enter(nil, []string{"a"}, nil, nil) }()
+			go func() { entered <- b.Enter(nil, counters("a")) }()
 			require.Eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 }, 5*time.Second, time.Millisecond)
 			b.mu.Lock()
 			b.thawLocked()
@@ -636,15 +645,15 @@ func holdUntilCleanup(t *testing.T, ticket *Ticket) {
 // also once a newer freeze is in place and the ticket was released.
 func TestWaitDrainedFailsWhenTheFreezeEnds(t *testing.T) {
 	b := enabledBook(t)
-	held := b.Enter(nil, []string{"a"}, nil, nil)
+	held := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, held)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	_, drained := startDrain(t, b)
 	b.mu.Lock()
 	arm := b.leaseArm
 	b.mu.Unlock()
 	b.leaseExpired(arm)
-	require.NoError(t, b.Freeze(CounterRefs("b"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("b"), time.Minute, 0))
 	held.Charged()
 	held.Logged()
 	require.ErrorIs(t, awaitDrain(t, drained), errFreezeEnded)
@@ -668,9 +677,9 @@ func (c *releasingCtx) Done() <-chan struct{} {
 // noticed its context ended reports success, not the cancellation.
 func TestWaitDrainedSucceedsWhenTheDrainBeatsTheCancellation(t *testing.T) {
 	b := enabledBook(t)
-	held := b.Enter(nil, []string{"a"}, nil, nil)
+	held := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, held)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.NoError(t, b.WaitDrained(&releasingCtx{Context: cancelled, ticket: held}))
@@ -679,7 +688,7 @@ func TestWaitDrainedSucceedsWhenTheDrainBeatsTheCancellation(t *testing.T) {
 // TestWaitDrainedNeedsAFreeze checks that a drain with no freeze in place fails instead of reporting success.
 func TestWaitDrainedNeedsAFreeze(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	b.Thaw()
 	require.ErrorContains(t, b.WaitDrained(drainCtx(t)), "no freeze is in place")
 }
@@ -689,7 +698,7 @@ func TestWaitDrainedNeedsAFreeze(t *testing.T) {
 func TestRenewReschedulesTheLease(t *testing.T) {
 	armed := captureLeases(t)
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Hour, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Hour, 0))
 	b.Renew(20 * time.Millisecond)
 	require.Len(t, *armed, 2)
 	require.Equal(t, time.Hour, (*armed)[0].after)
@@ -705,9 +714,9 @@ func TestRenewReschedulesTheLease(t *testing.T) {
 func TestWaitDrainedReturnsWhenTheFreezeEndsWithTicketsHeld(t *testing.T) {
 	armed := captureLeases(t)
 	b := enabledBook(t)
-	held := b.Enter(nil, []string{"a"}, nil, nil)
+	held := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, held)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	_, drained := startDrain(t, b)
 	(*armed)[0].fire()
 	// The ticket stays held until cleanup, so only the end of the freeze can wake the drain.
@@ -719,7 +728,7 @@ func TestWaitDrainedReturnsWhenTheFreezeEndsWithTicketsHeld(t *testing.T) {
 func TestUnparkWaitsForTheLaterAttemptsEnd(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	first := b.Enter(nil, []string{"a"}, nil, nil)
+	first := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, first)
 	Attach(ctx, first)
 	first.Charged()
@@ -728,7 +737,7 @@ func TestUnparkWaitsForTheLaterAttemptsEnd(t *testing.T) {
 	End(ctx)
 	require.Equal(t, 1, b.Outstanding(), "the parked row holds the first ticket")
 
-	second := b.Enter(nil, []string{"a"}, nil, nil)
+	second := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, second)
 	Attach(ctx, second)
 	second.Charged()
@@ -742,7 +751,7 @@ func TestUnparkWaitsForTheLaterAttemptsEnd(t *testing.T) {
 // are both released, in either order, and that releasing a part twice does nothing.
 func TestTicketNeedsBothPartsReleased(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"a", "b"}, nil, nil)
+	ticket := b.Enter(nil, counters("a", "b"))
 	require.Equal(t, 1, b.Outstanding())
 	ticket.Charged()
 	ticket.Charged()
@@ -751,7 +760,7 @@ func TestTicketNeedsBothPartsReleased(t *testing.T) {
 	ticket.Logged()
 	require.Zero(t, b.Outstanding())
 
-	other := b.Enter(nil, []string{"a"}, nil, nil)
+	other := b.Enter(nil, counters("a"))
 	other.Logged()
 	require.Equal(t, 1, b.Outstanding())
 	other.Charged()
@@ -762,11 +771,11 @@ func TestTicketNeedsBothPartsReleased(t *testing.T) {
 // and not for a ticket on other counters, and that a request on other counters is never made to wait.
 func TestFreezeDrainsOnlyTicketsOfTheBatch(t *testing.T) {
 	b := enabledBook(t)
-	touching := b.Enter(nil, []string{"a", "x"}, nil, nil)
+	touching := b.Enter(nil, counters("a", "x"))
 	holdUntilCleanup(t, touching)
-	elsewhere := b.Enter(nil, []string{"y"}, nil, nil)
+	elsewhere := b.Enter(nil, counters("y"))
 	holdUntilCleanup(t, elsewhere)
-	require.NoError(t, b.Freeze(CounterRefs("a", "b"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a", "b"), time.Minute, 0))
 
 	// startDrain fails unless the drain polls the held ticket instead of returning.
 	ctx, drained := startDrain(t, b)
@@ -780,7 +789,7 @@ func TestFreezeDrainsOnlyTicketsOfTheBatch(t *testing.T) {
 
 	// A request on counters outside the batch does not wait for the thaw.
 	entered := make(chan *Ticket, 1)
-	go func() { entered <- b.Enter(nil, []string{"z"}, nil, nil) }()
+	go func() { entered <- b.Enter(nil, counters("z")) }()
 	var free *Ticket
 	select {
 	case free = <-entered:
@@ -799,10 +808,10 @@ func TestFreezeDrainsOnlyTicketsOfTheBatch(t *testing.T) {
 // but whose charge is not done, and succeeds once the charge is released.
 func TestDrainWaitsForTheChargeAfterTheLogRow(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"a"}, nil, nil)
+	ticket := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, ticket)
 	ticket.Logged()
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	// startDrain fails unless the drain polls the ticket whose charge is still held.
 	_, drained := startDrain(t, b)
 	ticket.Charged()
@@ -814,13 +823,13 @@ func TestDrainWaitsForTheChargeAfterTheLogRow(t *testing.T) {
 // window, so a freeze of that counter drains it instead of forgetting it as leaked.
 func TestExtendRenewsTheLeakWindow(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"a"}, nil, nil)
+	ticket := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, ticket)
 	b.mu.Lock()
 	ticket.started = time.Now().Add(-leakAfter - time.Minute)
 	b.mu.Unlock()
-	ticket.Extend(nil, []string{"m"}, nil)
-	require.NoError(t, b.Freeze(CounterRefs("m"), time.Minute, 0))
+	ticket.Extend(nil, counters("m"))
+	require.NoError(t, b.Freeze(counters("m"), time.Minute, 0))
 	require.Equal(t, 1, b.Outstanding(), "the freeze forgot the extended ticket as leaked")
 	_, drained := startDrain(t, b)
 	ticket.Charged()
@@ -833,14 +842,14 @@ func TestExtendRenewsTheLeakWindow(t *testing.T) {
 // counted, and that they take their ticket afterwards.
 func TestFrozenRequestsWaitUntilThaw(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	var entered atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ticket := b.Enter(nil, []string{"a"}, nil, nil)
+			ticket := b.Enter(nil, counters("a"))
 			entered.Add(1)
 			ticket.Charged()
 			ticket.Logged()
@@ -863,13 +872,13 @@ func TestFrozenRequestsWaitUntilThaw(t *testing.T) {
 // TestWaiterCapReportsOverflow checks that more waiters than the cap are reported while they keep waiting.
 func TestWaiterCapReportsOverflow(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 3))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 3))
 	var wg sync.WaitGroup
 	for i := 0; i < 5; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			t := b.Enter(nil, []string{"a"}, nil, nil)
+			t := b.Enter(nil, counters("a"))
 			t.Charged()
 			t.Logged()
 		}()
@@ -889,11 +898,11 @@ func TestWaiterCapReportsOverflow(t *testing.T) {
 // TestLeaseExpiryThaws checks that a freeze nobody renews ends by itself on the real timer.
 func TestLeaseExpiryThaws(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), 20*time.Millisecond, 0))
+	require.NoError(t, b.Freeze(counters("a"), 20*time.Millisecond, 0))
 
 	done := make(chan struct{})
 	go func() {
-		b.Enter(nil, []string{"a"}, nil, nil).Charged()
+		b.Enter(nil, counters("a")).Charged()
 		close(done)
 	}()
 	select {
@@ -907,10 +916,10 @@ func TestLeaseExpiryThaws(t *testing.T) {
 // TestOneFreezeAtATime checks that a second freeze is refused while one is in place, and allowed after the thaw.
 func TestOneFreezeAtATime(t *testing.T) {
 	b := enabledBook(t)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
-	require.Error(t, b.Freeze(CounterRefs("b"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
+	require.Error(t, b.Freeze(counters("b"), time.Minute, 0))
 	b.Thaw()
-	require.NoError(t, b.Freeze(CounterRefs("b"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("b"), time.Minute, 0))
 	b.Thaw()
 	require.Error(t, b.Freeze(nil, time.Minute, 0), "an empty batch is not a freeze")
 }
@@ -918,8 +927,8 @@ func TestOneFreezeAtATime(t *testing.T) {
 // TestWaitDrainedNamesAStuckTicket checks that a drain that times out says a ticket is held, which is how a leak shows.
 func TestWaitDrainedNamesAStuckTicket(t *testing.T) {
 	b := enabledBook(t)
-	b.Enter(nil, []string{"a"}, nil, nil)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	b.Enter(nil, counters("a"))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	err := b.WaitDrained(ctx)
@@ -930,9 +939,9 @@ func TestWaitDrainedNamesAStuckTicket(t *testing.T) {
 // TestLeakedTicketsAreForgotten checks that a ticket held far longer than any request is not waited for.
 func TestLeakedTicketsAreForgotten(t *testing.T) {
 	b := enabledBook(t)
-	leaked := b.Enter(nil, []string{"a"}, nil, nil)
+	leaked := b.Enter(nil, counters("a"))
 	leaked.started = time.Now().Add(-2 * leakAfter)
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	require.NoError(t, b.WaitDrained(drainCtx(t)))
 	require.Zero(t, b.Outstanding())
 	b.Thaw()
@@ -942,12 +951,12 @@ func TestLeakedTicketsAreForgotten(t *testing.T) {
 // them in only when they are not frozen.
 func TestExtendWaitsOnFrozenCounters(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"a"}, nil, nil)
+	ticket := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, ticket)
-	require.NoError(t, b.Freeze(CounterRefs("m"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("m"), time.Minute, 0))
 	extended := make(chan struct{})
 	go func() {
-		ticket.Extend(nil, []string{"m"}, nil)
+		ticket.Extend(nil, counters("m"))
 		close(extended)
 	}()
 	// A blocked Extend counts as a waiter; one that skipped the gate never does.
@@ -960,7 +969,7 @@ func TestExtendWaitsOnFrozenCounters(t *testing.T) {
 		t.Fatal("Extend kept waiting after the thaw")
 	}
 	// The ticket now touches m, so a freeze of m waits for it.
-	require.NoError(t, b.Freeze(CounterRefs("m"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("m"), time.Minute, 0))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	require.Error(t, b.WaitDrained(ctx))
@@ -977,7 +986,7 @@ func TestWhileFrozenHoldsOffTheLease(t *testing.T) {
 	b := enabledBook(t)
 	require.False(t, b.WhileFrozen(func() { t.Fatal("fn ran with no freeze in place") }))
 
-	require.NoError(t, b.Freeze(CounterRefs("a"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("a"), time.Minute, 0))
 	expired := make(chan struct{})
 	ran := b.WhileFrozen(func() {
 		// Probed before anything else could hold the lock, so a failed TryLock means fn holds it.
@@ -1015,21 +1024,21 @@ func TestWhileFrozenHoldsOffTheLease(t *testing.T) {
 // it even when the ticket was first taken long ago, and that a released ticket is not put back.
 func TestExtendTracksATicketHeldAcrossADisable(t *testing.T) {
 	b := enabledBook(t)
-	held := b.Enter(nil, []string{"a"}, nil, nil)
+	held := b.Enter(nil, counters("a"))
 	holdUntilCleanup(t, held)
 	b.mu.Lock()
 	held.started = time.Now().Add(-leakAfter - time.Minute)
 	b.mu.Unlock()
-	released := b.Enter(nil, []string{"a"}, nil, nil)
+	released := b.Enter(nil, counters("a"))
 	released.Charged()
 	released.Logged()
 	b.Disable()
 	b.Enable()
 	require.Zero(t, b.Outstanding())
-	held.Extend(nil, []string{"m"}, nil)
-	released.Extend(nil, []string{"m"}, nil)
+	held.Extend(nil, counters("m"))
+	released.Extend(nil, counters("m"))
 	require.Equal(t, 1, b.Outstanding(), "only the held ticket is tracked again")
-	require.NoError(t, b.Freeze(CounterRefs("m"), time.Minute, 0))
+	require.NoError(t, b.Freeze(counters("m"), time.Minute, 0))
 	_, drained := startDrain(t, b)
 	held.Charged()
 	held.Logged()
@@ -1043,7 +1052,7 @@ func TestClaimReleasesLogPartWhenTheHookReturns(t *testing.T) {
 	newRequest := func() (*Book, *schemas.BifrostContext, *Ticket) {
 		b := enabledBook(t)
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		ticket := b.Enter(nil, []string{"a"}, nil, nil)
+		ticket := b.Enter(nil, counters("a"))
 		Attach(ctx, ticket)
 		ticket.Charged()
 		return b, ctx, ticket
@@ -1088,7 +1097,7 @@ func TestClaimCoversEveryAttemptOfARequest(t *testing.T) {
 	b := enabledBook(t)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	for i := 0; i < 2; i++ {
-		ticket := b.Enter(nil, []string{"a"}, nil, nil)
+		ticket := b.Enter(nil, counters("a"))
 		Attach(ctx, ticket)
 		ticket.Charged()
 	}
@@ -1100,7 +1109,7 @@ func TestClaimCoversEveryAttemptOfARequest(t *testing.T) {
 // TestJobSettlementTicketThroughContext checks the plain-context path a job settlement uses.
 func TestJobSettlementTicketThroughContext(t *testing.T) {
 	b := enabledBook(t)
-	ticket := b.Enter(nil, []string{"a"}, nil, nil)
+	ticket := b.Enter(nil, counters("a"))
 	ticket.Logged()
 	ctx := ContextWith(context.Background(), ticket)
 	require.Same(t, ticket, From(ctx))
@@ -1129,8 +1138,7 @@ func TestEnabledBooksFollowEnableAndDisable(t *testing.T) {
 // so its context is made per request, as is "request context only", which is what that variant adds to. Run
 // it with -run xxx: a test that enabled a book would make "book off" look claims up.
 func BenchmarkTicketPath(b *testing.B) {
-	budgetIDs := []string{"budget-vk", "budget-team", "budget-customer", "budget-provider"}
-	rateLimitIDs := []string{"rl-vk", "rl-team", "rl-provider"}
+	limits := counters("vk", "team", "customer", "provider")
 	newCtx := func() *schemas.BifrostContext {
 		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	}
@@ -1147,7 +1155,7 @@ func BenchmarkTicketPath(b *testing.B) {
 		b.RunParallel(func(pb *testing.PB) {
 			ctx := newCtx()
 			for pb.Next() {
-				ticket := book.Enter(nil, budgetIDs, rateLimitIDs, nil)
+				ticket := book.Enter(nil, limits)
 				Attach(ctx, ticket)
 				ticket.Charged()
 				End(ctx)
@@ -1168,7 +1176,7 @@ func BenchmarkTicketPath(b *testing.B) {
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
 				ctx := newCtx()
-				ticket := book.Enter(nil, budgetIDs, rateLimitIDs, nil)
+				ticket := book.Enter(nil, limits)
 				Attach(ctx, ticket)
 				ticket.Charged()
 				End(ctx)

@@ -797,7 +797,7 @@ func TestAChangedAmountStaysOnTheCustomersBudget(t *testing.T) {
 						want governance.Decision
 					}{{16.5, governance.DecisionAllow}, {0.5, governance.DecisionBudgetExceeded}} {
 						store.ChargeLimits(ctx, limits, governance.CounterUsage{Cost: step.cost})
-						decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: limits})
+						decision, _ := store.CheckLimits(ctx, limits, nil)
 						require.Equal(t, step.want, decision, "after %v more", step.cost)
 					}
 				})

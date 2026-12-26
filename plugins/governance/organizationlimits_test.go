@@ -193,7 +193,7 @@ func TestRoutingRulesReadTheFullestTeamOrCustomerLimit(t *testing.T) {
 			g := newOrganizationGateway(t)
 			useLimit(g, owner, 6, 30_000)
 			ctx := resolverCtx(g.store, organizationKeyValue("a team's"))
-			status := g.store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, limitPlacesModel, nil, nil, nil)
+			status := g.store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, limitPlacesModel)
 			assert.InDelta(t, 60, status.BudgetPercentUsed, 1e-9)
 			assert.InDelta(t, 30, status.RateLimitTokenPercentUsed, 1e-9)
 		})

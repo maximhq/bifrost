@@ -122,7 +122,7 @@ type BaseGovernancePlugin interface {
 	// request context concretely because resolution reads request-scoped values off it, which a
 	// plain context.Context carrying the same request cannot provide.
 	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
-	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus
+	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *BudgetAndRateLimitStatus
 	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
 	// IsMCPAllowedForUser reports whether the user may call the MCP client named mcpClientName,
@@ -427,8 +427,8 @@ func (p *GovernancePlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostCont
 // request is what granted it, and a rule asking "how much room is left" wants the answer for every
 // owner paying, which for a caller granted access by something other than a key is not answerable
 // from a key at all. Nothing is passed, so nothing can be passed wrongly.
-func (p *GovernancePlugin) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
-	return p.store.GetBudgetAndRateLimitStatus(ctx, provider, model, budgetBaselines, tokenBaselines, requestBaselines)
+func (p *GovernancePlugin) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *BudgetAndRateLimitStatus {
+	return p.store.GetBudgetAndRateLimitStatus(ctx, provider, model)
 }
 
 // LoadBalanceProvider picks a weighted provider among those the request may reach for req.Model
@@ -1175,8 +1175,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// keeps the two apart without this having to know one provider's route shapes from another's.
 	chargeablePassthrough := result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.PassthroughUsage != nil
 	if requestedModel != "" || chargeablePassthrough {
-		// Collect the affected budget and rate-limit IDs synchronously (fast in-memory
-		// lookups) and attach them to the context. The logging plugin reads these keys
+		// Name the counters the request is charged to on the context. The logging plugin reads them
 		// when building the log entry, enabling ghost-node usage reconciliation to
 		// attribute cost/tokens to the correct governance entities.
 		//
@@ -1185,28 +1184,15 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		// check used. A request that reached here without being evaluated answers to nothing and is
 		// billed nothing, which is the only consistent answer: charging what was never checked is the
 		// divergence this exists to prevent.
-		var accountedBudgets, accountedRateLimits, accountedLimits []schemas.Limit
-		if limits := ctx.Grant().Limits(); limits != nil {
-			accountedBudgets, accountedRateLimits, accountedLimits = limits.Budgets(), limits.RateLimits(), limits.Limits()
-		}
-		accountedBudgets, accountedRateLimits, accountedLimits = p.limitsForKeyThatRan(ctx, provider, requestedModel, accountedBudgets, accountedRateLimits, accountedLimits)
+		accounted := p.limitsForKeyThatRan(ctx, provider, requestedModel, settledLimits(ctx))
 		if skipOwnerUsage {
 			// The owners' usage is not being counted, so nothing they fund is billed or recorded. What
 			// the deployment and the user fund still is: those are owed whatever granted the request,
 			// and dropping them would let a caller spend against them without limit.
-			accountedBudgets = grant.LimitsFrom(accountedBudgets, untrackedOwnerKinds...)
-			accountedRateLimits = grant.LimitsFrom(accountedRateLimits, untrackedOwnerKinds...)
-			accountedLimits = grant.LimitsFrom(accountedLimits, untrackedOwnerKinds...)
+			accounted = grant.LimitsFrom(accounted, untrackedOwnerKinds...)
 		}
-		// The usage sync rebuilds counters from these IDs, so they must match what is billed below.
-		budgetIDs, rateLimitIDs := limitIDsOf(accountedBudgets), limitIDsOf(accountedRateLimits)
-		if len(budgetIDs) > 0 {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
-		}
-		if len(rateLimitIDs) > 0 {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
-		}
-		limitRefs := recordLimitRefs(ctx, accountedLimits)
+		// The usage sync rebuilds counters from these refs, so they must match what is billed below.
+		limitRefs := recordLimitRefs(ctx, accounted)
 
 		// Attempt number distinguishes physical provider calls within one
 		// logical request so each token-consuming attempt bills exactly once.
@@ -1223,7 +1209,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		// A streamed request charges only on its final chunk, so only that chunk takes a ticket.
 		var ticket *usageticket.Ticket
 		if !bifrost.IsStreamRequestType(requestType) || isFinalChunk {
-			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs, limitRefs)
+			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), limitRefs)
 			usageticket.Attach(ctx, ticket)
 		}
 		p.wg.Add(1)
@@ -1238,7 +1224,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 				}
 			}()
 			// Use the requested model for usage tracking
-			p.postHookWorker(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, accountedLimits, routingMetadata)
+			p.postHookWorker(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accounted, routingMetadata)
 		}()
 	}
 
@@ -1385,29 +1371,17 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	// Not gated on a credential. Skipping accounting when no key was presented would mean a request
 	// the deployment does charge for goes unbilled, and asking the key here would be a second answer
 	// to a question the grant already settled.
-	var budgets, rateLimits, windowed []schemas.Limit
-	if limits := ctx.Grant().Limits(); limits != nil {
-		budgets, rateLimits, windowed = limits.Budgets(), limits.RateLimits(), limits.Limits()
-	}
+	limits := settledLimits(ctx)
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
 		// The owners' usage is not being counted; what the deployment and the user answer to still is.
-		budgets = grant.LimitsFrom(budgets, untrackedOwnerKinds...)
-		rateLimits = grant.LimitsFrom(rateLimits, untrackedOwnerKinds...)
-		windowed = grant.LimitsFrom(windowed, untrackedOwnerKinds...)
+		limits = grant.LimitsFrom(limits, untrackedOwnerKinds...)
 	}
 	// Record what the call answered to, the way PostLLMHook does for inference. The logging plugin
-	// reads these keys when it completes the tool log, so a tool call is attributable to the same
-	// budgets and rate limits it was billed against.
-	budgetIDs, rateLimitIDs := limitIDsOf(budgets), limitIDsOf(rateLimits)
-	if len(budgetIDs) > 0 {
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
-	}
-	if len(rateLimitIDs) > 0 {
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
-	}
-	limitRefs := recordLimitRefs(ctx, windowed)
+	// reads it when it completes the tool log, so a tool call is attributable to the same limits it
+	// was billed against.
+	limitRefs := recordLimitRefs(ctx, limits)
 	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyMCPRequestStartTime).(time.Time)
-	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs, limitRefs)
+	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), limitRefs)
 	usageticket.Attach(ctx, ticket)
 	usageUpdate := &UsageUpdate{
 		RequestStartedAt: requestStartedAt,
@@ -1418,9 +1392,7 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 		IsStreaming:      false,
 		IsFinalChunk:     true,
 		HasUsageData:     toolCost > 0, // Has usage data if we have a cost
-		Budgets:          budgets,
-		RateLimits:       rateLimits,
-		Limits:           windowed,
+		Limits:           limits,
 	}
 
 	// Queue usage update asynchronously using tracker
@@ -1668,7 +1640,7 @@ func responsesUsageTokens(usage *schemas.ResponsesResponseUsage) (gross, cachedR
 //   - isFinalChunk: Whether the request is the final chunk
 //   - skipRequestCount: Whether this is a session continuation that must not count as a request
 //   - pricingScopes: Prebuilt pricing lookup scopes using governance VK ID (nil if not applicable)
-func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits, limits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
+func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, limits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
 	success := responseSucceeded(result)
 	billedReason := "success"
 
@@ -1730,8 +1702,6 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			AttemptNumber:    attemptNumber,
 			FallbackIndex:    fallbackIndex,
 			BilledReason:     billedReason,
-			Budgets:          budgets,
-			RateLimits:       rateLimits,
 			Limits:           limits,
 		}
 
@@ -1753,61 +1723,29 @@ func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 
 // BeginUsage implements jobaccounting.UsageGate: a job settlement holds its counters through the aggregate
 // row's write and its charge. Both bypass the log writer queue, so the ticket has no log part.
-func (p *GovernancePlugin) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func()) {
-	ticket := p.tickets.Enter(nil, budgetIDs, rateLimitIDs, limits)
+func (p *GovernancePlugin) BeginUsage(ctx context.Context, limits schemas.LimitRefs) (context.Context, func()) {
+	ticket := p.tickets.Enter(nil, limits)
 	ticket.Logged()
 	return usageticket.ContextWith(ctx, ticket), ticket.Charged
 }
 
-// ReportUsage charges a settled job to the budgets and rate limits its request named, then
-// to the model-scoped ones of each model it ran. Each rate limit charge carries its own
-// cached read count, so limits that leave cached reads out take their own net.
+// ReportUsage charges a settled job to the limits its request named, then to the model-scoped ones of
+// each model it ran. Each charge carries its own cached read count, so limits that leave cached reads out
+// take their own net. A charge happens in memory and cannot fail.
 func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.UsageReport) error {
-	var errs []error
-
-	if usage.Cost > 0 {
-		for _, budgetID := range usage.BudgetIDs {
-			claim := settlementClaim{requestID: usage.RequestID, target: "budget", ref: schemas.LimitRef{ID: budgetID}}
-			if !p.tracker.tryClaimBatchBilling(claim) {
-				continue
-			}
-			if err := p.store.BumpBudgetUsage(ctx, budgetID, usage.Cost); err != nil {
-				p.tracker.releaseBatchBilling(claim)
-				errs = append(errs, err)
-			}
-		}
-	}
-
 	// The job's own cached reads go only to the limits it names; each model's
 	// charge below derives its own count from ctx, never from this one.
-	rateLimitCtx := withCachedReadTokens(ctx, usage.CachedReadTokens)
-	for _, rateLimitID := range usage.RateLimitIDs {
-		claim := settlementClaim{requestID: usage.RequestID, target: "rate-limit", ref: schemas.LimitRef{ID: rateLimitID}}
-		if !p.tracker.tryClaimBatchBilling(claim) {
-			continue
-		}
-		// BumpRateLimitUsage (not ...UsageBy) because it resets an expired window
-		// before adding, the way BumpBudgetUsage does. A batch can settle hours
-		// after it was created, so its window may well have rolled over in the
-		// meantime; without the reset the usage lands on the stale window and is
-		// then wiped by the reset worker. It adds tokensUsed and one request,
-		// which is exactly what a settled batch contributes. A job whose create
-		// already counted as a request (an interaction run) adds tokens only.
-		if err := p.store.BumpRateLimitUsage(rateLimitCtx, rateLimitID, usage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
-			p.tracker.releaseBatchBilling(claim)
-			errs = append(errs, err)
-		}
-	}
-
-	p.settleLimits(rateLimitCtx, usage.RequestID, usage.LimitRefs, CounterUsage{Cost: usage.Cost, Tokens: usage.TokensUsed, Requests: requestsOf(usage)})
+	//
+	// ChargeLimits starts the next period of a window that has ended before adding: a batch can settle
+	// hours after it was created, and its usage must not land on the period that is over.
+	p.settleLimits(withCachedReadTokens(ctx, usage.CachedReadTokens), usage.RequestID, usage.LimitRefs, CounterUsage{Cost: usage.Cost, Tokens: usage.TokensUsed, Requests: requestsOf(usage)})
 
 	// The user's own limits are not a tier of their own here. What funds the user was gathered onto
-	// the request's grant when the batch was created, alongside every other co-payer, so its ids are
-	// already in BudgetIDs and RateLimitIDs and were bumped above. A second pass keyed by user would
-	// bill the same limits twice.
-	errs = append(errs, p.reportBatchModelUsage(ctx, usage)...)
-
-	return errors.Join(errs...)
+	// the request's grant when the batch was created, alongside every other co-payer, so its counters are
+	// already in LimitRefs and were charged above. A second pass keyed by user would bill the same limits
+	// twice.
+	p.reportBatchModelUsage(ctx, usage)
+	return nil
 }
 
 // requestsOf is how many requests a settled job counts: none when its create already counted as one.
@@ -1818,94 +1756,45 @@ func requestsOf(usage jobaccounting.UsageReport) int64 {
 	return 1
 }
 
-// settleLimits charges a settled job's usage to the counters of limits with windows its start call was
-// charged to, each once per request ID.
+// settleLimits charges a settled job's usage to the counters its start call was charged to, each once per request ID.
 func (p *GovernancePlugin) settleLimits(ctx context.Context, requestID string, refs schemas.LimitRefs, usage CounterUsage) {
 	for _, ref := range refs {
-		if p.tracker.tryClaimBatchBilling(settlementClaim{requestID: requestID, target: "limit", ref: ref}) {
+		if p.tracker.tryClaimBatchBilling(settlementClaim{requestID: requestID, ref: ref}) {
 			p.store.ChargeLimits(ctx, []schemas.Limit{{ID: ref.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}}, usage)
 		}
 	}
 }
 
-// reportBatchModelUsage charges the budgets and rate limits that are scoped to one
-// specific model.
+// reportBatchModelUsage charges the limits that are scoped to one specific model.
 //
-// They are missing from usage.BudgetIDs by construction: those ids were collected
+// They are missing from usage.LimitRefs by construction: those were collected
 // while the request was in flight, and a batch create carries no top-level model
-// (each input-file row names its own), so only the all-models wildcards matched.
-// A downstream consumer's per-model limits (e.g. an access profile's, registered via
-// RegisterExtraScopedIDsResolver) materialise as configs naming exactly one model and
-// provider, which is why a model-level budget never moved for a batch. Settlement does
-// know the models, so each one is resolved and charged with its own share here.
+// (each input-file row names its own), so only the limits on every model matched.
+// Settlement does know the models, so each one is resolved and charged with its own
+// share here.
 //
-// Ids already charged above are subtracted rather than skipped by construction: the
-// wildcard tiers legitimately match both collections, and charging them twice would
+// Counters already charged above are subtracted rather than skipped by construction: the
+// limits on every model legitimately match both collections, and charging them twice would
 // bill the batch's whole cost a second time.
-func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage jobaccounting.UsageReport) []error {
+func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage jobaccounting.UsageReport) {
 	if len(usage.ModelUsage) == 0 {
-		return nil
+		return
 	}
-	alreadyCharged := make(map[string]bool)
-	for _, id := range usage.BudgetIDs {
-		alreadyCharged["budget:"+id] = true
-	}
-	for _, id := range usage.RateLimitIDs {
-		alreadyCharged["rate-limit:"+id] = true
-	}
-
-	chargedLimits := make(map[schemas.LimitRef]bool, len(usage.LimitRefs))
-	for _, ref := range usage.LimitRefs {
-		chargedLimits[ref] = true
-	}
-
-	var errs []error
 	// Every model here is one a result row actually ran, as written, so no alias target is charged.
 	ctx = context.WithValue(ctx, literalLimitsContextKey, true)
 	for _, modelUsage := range usage.ModelUsage {
-		budgetIDs, rateLimitIDs := p.store.CollectModelScopedGovernanceIDs(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
 		limitRefs := p.store.CollectModelScopedLimits(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
 		// These limits are known only now, so the ticket takes them in before they are charged. A job
 		// settlement runs outside any request, so it has no claim.
-		usageticket.From(ctx).Extend(nil, append(append([]string(nil), budgetIDs...), rateLimitIDs...), limitRefs)
-		if modelUsage.Cost > 0 {
-			for _, budgetID := range budgetIDs {
-				if alreadyCharged["budget:"+budgetID] {
-					continue
-				}
-				// Keyed per model: one budget reached by two models must take both shares.
-				claim := settlementClaim{requestID: usage.RequestID, target: "budget", model: modelUsage.Model, ref: schemas.LimitRef{ID: budgetID}}
-				if !p.tracker.tryClaimBatchBilling(claim) {
-					continue
-				}
-				if err := p.store.BumpBudgetUsage(ctx, budgetID, modelUsage.Cost); err != nil {
-					p.tracker.releaseBatchBilling(claim)
-					errs = append(errs, err)
-				}
-			}
-		}
+		usageticket.From(ctx).Extend(nil, limitRefs)
 		modelCtx := withCachedReadTokens(ctx, modelUsage.CachedReadTokens)
 		for _, ref := range limitRefs {
-			// Keyed per model, as the budgets are.
-			if chargedLimits[ref] || !p.tracker.tryClaimBatchBilling(settlementClaim{requestID: usage.RequestID, target: "limit", model: modelUsage.Model, ref: ref}) {
+			// Keyed per model: one limit reached by two models must take both shares.
+			if slices.Contains(usage.LimitRefs, ref) || !p.tracker.tryClaimBatchBilling(settlementClaim{requestID: usage.RequestID, model: modelUsage.Model, ref: ref}) {
 				continue
 			}
 			p.store.ChargeLimits(modelCtx, []schemas.Limit{{ID: ref.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}},
 				CounterUsage{Cost: modelUsage.Cost, Tokens: modelUsage.TokensUsed, Requests: requestsOf(usage)})
 		}
-		for _, rateLimitID := range rateLimitIDs {
-			if alreadyCharged["rate-limit:"+rateLimitID] {
-				continue
-			}
-			claim := settlementClaim{requestID: usage.RequestID, target: "rate-limit", model: modelUsage.Model, ref: schemas.LimitRef{ID: rateLimitID}}
-			if !p.tracker.tryClaimBatchBilling(claim) {
-				continue
-			}
-			if err := p.store.BumpRateLimitUsage(modelCtx, rateLimitID, modelUsage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
-				p.tracker.releaseBatchBilling(claim)
-				errs = append(errs, err)
-			}
-		}
 	}
-	return errs
 }

@@ -153,8 +153,7 @@ type UsageReporter interface {
 	ReportUsage(ctx context.Context, usage UsageReport) error
 }
 
-// UsageReport is one settled job's usage and cost, attributed to the budgets and
-// rate limits its request carried.
+// UsageReport is one settled job's usage and cost, attributed to the limits its request carried.
 type UsageReport struct {
 	RequestID  string
 	Provider   schemas.ModelProvider
@@ -164,9 +163,7 @@ type UsageReport struct {
 	// CachedReadTokens is the part of TokensUsed served from the provider's prompt
 	// cache. It is already inside TokensUsed; zero when the usage has no read detail.
 	CachedReadTokens int64
-	BudgetIDs        []string
-	RateLimitIDs     []string
-	LimitRefs        schemas.LimitRefs // counters of limits with windows
+	LimitRefs        schemas.LimitRefs // the counters its request was charged to
 	UserID           string
 	VirtualKeyID     string
 	ModelUsage       []ModelUsage
@@ -270,7 +267,7 @@ type LogsRecord interface {
 // of the counters is frozen, then holds them until the returned function runs. The returned context carries the
 // hold, so the report can add the counters it only learns about while it charges.
 type UsageGate interface {
-	BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func())
+	BeginUsage(ctx context.Context, limits schemas.LimitRefs) (context.Context, func())
 }
 
 // ErrPricingInputsUnavailable marks a row that could not be priced because no rate

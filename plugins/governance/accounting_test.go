@@ -48,31 +48,17 @@ func TestReportUsage_IdempotentPerAggregateAndTarget(t *testing.T) {
 // newAccountingFixture builds a store holding one key with a budget and a rate limit, and a tracker over it.
 func newAccountingFixture(t *testing.T) *accountingFixture {
 	t.Helper()
-	return newAccountingFixtureOf(t, false)
-}
-
-// newAccountingFixtureOf is newAccountingFixture with the budget and the rate limit as rows of a user's model config, which
-// chargeRows charges, when asRows is set.
-func newAccountingFixtureOf(t *testing.T, asRows bool) *accountingFixture {
-	t.Helper()
 	logger := NewMockLogger()
 
 	budget := buildBudgetWithUsage("budget1", 1_000_000.0, 0.0, "1d")
 	rl := buildRateLimit("rl1", 1_000_000_000, 1_000_000)
-	vk := buildVirtualKey("vk1", "sk-bf-acct", "Acct VK", true)
-	var modelConfigs []configstoreTables.TableModelConfig
-	if asRows {
-		modelConfigs = append(modelConfigs, modelConfigHolding("config1", rl, *budget))
-	} else {
-		vk = buildVirtualKeyWithBudget("vk1", "sk-bf-acct", "Acct VK", budget)
-		vk.RateLimit, vk.RateLimitID = rl, &rl.ID
-	}
+	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-acct", "Acct VK", budget)
+	vk.RateLimit, vk.RateLimitID = rl, &rl.ID
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		ModelConfigs: modelConfigs,
-		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Budgets:      []configstoreTables.TableBudget{*budget},
-		RateLimits:   []configstoreTables.TableRateLimit{*rl},
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		Budgets:     []configstoreTables.TableBudget{*budget},
+		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -89,12 +75,6 @@ func (f *accountingFixture) apply(updates ...*UsageUpdate) {
 	}
 	// Let async processing settle.
 	time.Sleep(250 * time.Millisecond)
-}
-
-// chargeRows charges an attempt that answers to the budget and the rate limit a model config holds as rows.
-func (f *accountingFixture) chargeRows(ctx context.Context, update *UsageUpdate) {
-	update.Budgets, update.RateLimits = []schemas.Limit{{ID: "budget1"}}, []schemas.Limit{{ID: "rl1"}}
-	f.tracker.UpdateUsage(ctx, update)
 }
 
 func (f *accountingFixture) cost() float64 {
@@ -506,7 +486,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 	plugin.wg.Wait()
 
 	// What the log row names as co-payers, for a node replaying usage it never saw.
-	recorded, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
+	var recorded []string
 	refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
 	var rows []configstoreTables.TableLimitV2Row
 	require.NoError(t, harnessDB(t, store).Find(&rows).Error)
@@ -1047,7 +1027,7 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 	}
 
 	settled := settleLimits(fixture.store, "sk-bf-acct", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
-	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
+	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Limits, nil)
 
 	// gpt-4o testdata: 2.5e-6 input, 1e-5 output.
 	want := float64(120)*2.5e-6 + float64(40)*1e-5
@@ -1057,46 +1037,49 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
+// clearAt clears the counter of a limit's one window, which then counts only requests started since at.
+func clearAt(store *LocalGovernanceStore, id string, at time.Time) {
+	holdCounter(store, CounterKey{WindowID: id}, CounterState{Start: at.UnixNano(), ResetAt: at.UnixNano()})
+}
+
 // TestAccountingUsesRequestStartAcrossResets checks streaming usage that arrives
 // before and after independent counter resets, including the exact cutoff.
 func TestAccountingUsesRequestStartAcrossResets(t *testing.T) {
-	ctx := context.Background()
-	f := newAccountingFixtureOf(t, true)
-	store := f.tracker.store.(*LocalGovernanceStore)
+	f := newAccountingFixture(t)
+	store := f.store.(*LocalGovernanceStore)
+	putWindow(t, store, "cost", schemas.Ptr(1000.0), nil, nil)
+	putWindow(t, store, "tokens", nil, schemas.Ptr(int64(1000)), nil)
+	putWindow(t, store, "requests", nil, nil, schemas.Ptr(int64(1000)))
+	// used is what each of the three limits counted in the unit it caps.
+	used := func() CounterUsage {
+		of := func(id string) CounterUsage { return counterOf(t, store, id, schemas.LimitRef{}).TotalUsage }
+		return CounterUsage{Cost: of("cost").Cost, Tokens: of("tokens").Tokens, Requests: of("requests").Requests}
+	}
 	cutoff := time.Now().UTC()
 	startedAt := cutoff.Add(-time.Second)
 	charge := func(id string, start time.Time, final bool) {
 		t.Helper()
-		update := &UsageUpdate{
+		f.tracker.UpdateUsage(context.Background(), &UsageUpdate{
 			RequestID: id, RequestStartedAt: start, Success: true,
 			IsStreaming: true, IsFinalChunk: final, HasUsageData: true,
-			Cost: 2, TokensUsed: 3,
-		}
-		f.chargeRows(ctx, update)
+			Cost: 2, TokensUsed: 3, Limits: []schemas.Limit{{ID: "cost"}, {ID: "tokens"}, {ID: "requests"}},
+		})
 	}
 	charge("crossing", startedAt, false)
-	require.Equal(t, float64(2), f.cost())
-	require.Equal(t, int64(3), f.tokens())
-	_, ok := store.ResetBudgetAt(ctx, "budget1", cutoff)
-	require.True(t, ok)
-	_, ok = store.ResetRateLimitAt(ctx, "rl1", &cutoff, nil)
-	require.True(t, ok)
+	require.Equal(t, CounterUsage{Cost: 2, Tokens: 3}, used())
+	clearAt(store, "cost", cutoff)
+	clearAt(store, "tokens", cutoff)
 
 	charge("crossing", startedAt, true)
-	require.Zero(t, f.cost())
-	require.Zero(t, f.tokens())
-	require.Equal(t, int64(1), f.requests())
+	require.Equal(t, CounterUsage{Requests: 1}, used())
 
-	_, ok = store.ResetRateLimitAt(ctx, "rl1", nil, &cutoff)
-	require.True(t, ok)
+	clearAt(store, "requests", cutoff)
 	charge("older", startedAt, true)
-	require.Zero(t, f.requests())
+	require.Zero(t, used())
 
 	charge("boundary", cutoff, true)
 	charge("unknown", time.Time{}, true)
-	require.Equal(t, float64(4), f.cost())
-	require.Equal(t, int64(6), f.tokens())
-	require.Equal(t, int64(2), f.requests())
+	require.Equal(t, CounterUsage{Cost: 4, Tokens: 6, Requests: 2}, used())
 }
 
 // TestAccountingUsesLogTimestampPrecision checks that live counters and
@@ -1111,25 +1094,19 @@ func TestAccountingUsesLogTimestampPrecision(t *testing.T) {
 		{name: "default", first: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			f := newAccountingFixtureOf(t, true)
-			store := f.tracker.store.(*LocalGovernanceStore)
+			f := newAccountingFixture(t)
+			store := f.store.(*LocalGovernanceStore)
 			store.logTimestampPrecision = tc.precision
+			putWindow(t, store, "l", schemas.Ptr(1000.0), schemas.Ptr(int64(1000)), schemas.Ptr(int64(1000)))
 			ms := time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
-			cutoff := ms.Add(700 * time.Microsecond)
-			_, ok := store.ResetBudgetAt(ctx, "budget1", cutoff)
-			require.True(t, ok)
-			_, ok = store.ResetRateLimitAt(ctx, "rl1", &cutoff, &cutoff)
-			require.True(t, ok)
+			clearAt(store, "l", ms.Add(700*time.Microsecond))
 
 			for i, startedAt := range []time.Time{ms.Add(800 * time.Microsecond), ms.Add(time.Millisecond), {}} {
 				update := acctUpdate("", 0, true, 2, 3)
-				update.RequestStartedAt = startedAt
-				f.chargeRows(ctx, update)
+				update.RequestStartedAt, update.Limits = startedAt, []schemas.Limit{{ID: "l"}}
+				f.tracker.UpdateUsage(t.Context(), update)
 				want := tc.first + int64(i)
-				require.Equal(t, 2*float64(want), f.cost())
-				require.Equal(t, 3*want, f.tokens())
-				require.Equal(t, want, f.requests())
+				require.Equal(t, CounterUsage{Cost: 2 * float64(want), Tokens: 3 * want, Requests: want}, counterOf(t, store, "l", schemas.LimitRef{}).TotalUsage)
 			}
 		})
 	}
@@ -1222,7 +1199,7 @@ func TestPostHookWorkerReadOfStoredRunChargesNoTokens(t *testing.T) {
 			fixture := newAccountingFixture(t)
 			plugin := &GovernancePlugin{ctx: context.Background(), tracker: fixture.tracker}
 			settled := settleLimits(fixture.store, "sk-bf-acct", schemas.Gemini, "gemini-3.8-flash", &UsageUpdate{})
-			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
+			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Limits, nil)
 			assert.EventuallyWithT(t, func(c *assert.CollectT) { assert.Equal(c, int64(1), fixture.requests()) }, time.Second, 10*time.Millisecond)
 			assert.Equal(t, tc.want, fixture.tokens())
 		})
@@ -1283,7 +1260,7 @@ func (f *cachedReadFixture) settle(t *testing.T, requestType schemas.RequestType
 	settled := settleLimits(f.store, "sk-bf-cache", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
 	require.ElementsMatch(t, []string{"rl-net", "rl-gross"}, shownIDs(t, f.store, settled.Limits), "the request is charged to both limits")
 	before := f.limit("rl-gross").TokenCurrentUsage
-	f.plugin.postHookWorker(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
+	f.plugin.postHookWorker(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Limits, nil)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Greater(c, f.limit("rl-gross").TokenCurrentUsage, before)
 	}, time.Second, 10*time.Millisecond)
@@ -1695,77 +1672,6 @@ func benchRateLimit(id string, exclude bool) *configstoreTables.TableRateLimit {
 	return rl
 }
 
-// newBenchChargeStore loads a store holding the given rate limits behind one virtual key.
-func newBenchChargeStore(b *testing.B, limits ...*configstoreTables.TableRateLimit) *LocalGovernanceStore {
-	b.Helper()
-	rows := make([]configstoreTables.TableRateLimit, 0, len(limits))
-	for _, rl := range limits {
-		rows = append(rows, *rl)
-	}
-	store, err := newTestGovernanceStore(b, NewMockLogger(), &configstore.GovernanceConfig{RateLimits: rows}, nil, nil)
-	require.NoError(b, err)
-	return store
-}
-
-// benchLimits names rate limits as the list a request is charged to.
-func benchLimits(ids ...string) []schemas.Limit {
-	limits := make([]schemas.Limit, 0, len(ids))
-	for _, id := range ids {
-		limits = append(limits, schemas.Limit{ID: id})
-	}
-	return limits
-}
-
-// BenchmarkChargeRateLimits measures one request's rate limit charge: no limits, one limit that
-// counts cached reads, one that leaves them out, one that leaves them out of a usage with no read
-// detail, four limits of mixed policy, and parallel charges to one hot limit.
-func BenchmarkChargeRateLimits(b *testing.B) {
-	started := time.Now()
-	withReads := withUsageSettlement(context.Background(), started, 9000)
-	noReads := withUsageSettlement(context.Background(), started, 0)
-	for _, bc := range []struct {
-		name   string
-		ctx    context.Context
-		limits []*configstoreTables.TableRateLimit
-	}{
-		{name: "no limits", ctx: withReads},
-		{name: "flag off", ctx: withReads, limits: []*configstoreTables.TableRateLimit{benchRateLimit("rl", false)}},
-		{name: "flag on", ctx: withReads, limits: []*configstoreTables.TableRateLimit{benchRateLimit("rl", true)}},
-		{name: "flag on without read detail", ctx: noReads, limits: []*configstoreTables.TableRateLimit{benchRateLimit("rl", true)}},
-		{name: "mixed policies", ctx: withReads, limits: []*configstoreTables.TableRateLimit{
-			benchRateLimit("rl-a", true), benchRateLimit("rl-b", false), benchRateLimit("rl-c", true), benchRateLimit("rl-d", false),
-		}},
-	} {
-		b.Run(bc.name, func(b *testing.B) {
-			store := newBenchChargeStore(b, bc.limits...)
-			ids := make([]string, 0, len(bc.limits))
-			for _, rl := range bc.limits {
-				ids = append(ids, rl.ID)
-			}
-			limits := benchLimits(ids...)
-			b.ReportAllocs()
-			for b.Loop() {
-				if err := store.ChargeRateLimits(bc.ctx, limits, 10200, true, true); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-	b.Run("parallel hot limit", func(b *testing.B) {
-		store := newBenchChargeStore(b, benchRateLimit("rl", true))
-		limits := benchLimits("rl")
-		b.ReportAllocs()
-		b.RunParallel(func(pb *testing.PB) {
-			for pb.Next() {
-				if err := store.ChargeRateLimits(withReads, limits, 10200, true, true); err != nil {
-					b.Error(err)
-					return
-				}
-			}
-		})
-	})
-}
-
 // BenchmarkPostHookWorkerCachedReads measures the post hook's accounting of one chat result whose
 // usage is mostly cached reads, charged to a key's limit that counts them and to one that does not.
 func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
@@ -1797,7 +1703,7 @@ func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				// An empty request ID is never deduplicated, so every iteration charges.
-				plugin.postHookWorker(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
+				plugin.postHookWorker(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Limits, nil)
 			}
 		})
 	}

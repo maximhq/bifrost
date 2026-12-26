@@ -25,47 +25,45 @@ func putPlaced(tb testing.TB, store *LocalGovernanceStore, id, scope, scopeID, p
 	putLimit(tb, store, limit, configstoreTables.TableLimitWindow{ID: id, ResetPeriod: "1M", MaxCost: schemas.Ptr(10.0), CreatedAt: time.Now().Add(-time.Hour)})
 }
 
-// TestLimitsWithWindowsMatchModelsAsModelConfigsDo puts a model config and a limit with windows at each
-// place of one owner and checks every spelling of a model reaches the same places through both.
-func TestLimitsWithWindowsMatchModelsAsModelConfigsDo(t *testing.T) {
+// TestEverySpellingOfAModelReachesItsLimits puts a limit of one owner at each kind of place and checks which
+// ones a request reaches, most specific first, however it spells the model: a provider prefix is dropped when
+// it names the limit's provider, and always for a limit on every provider.
+func TestEverySpellingOfAModelReachesItsLimits(t *testing.T) {
 	ctx := context.Background()
 	const scope, owner = userScope, "user-places"
-	places := []struct{ id, provider, model string }{
+	store := newStandaloneStore(t)
+	for _, p := range []struct{ id, provider, model string }{
 		{"exact", "openai", "GPT-4o"}, {"prefixed", "openai", "openai/gpt-5"}, {"any-provider", "", "gpt-4o"},
 		{"provider", "openai", "*"}, {"everything", "", "*"}, {"other-provider", "azure", "gpt-4o"},
-	}
-	var configs []configstoreTables.TableModelConfig
-	for _, p := range places {
-		var provider *string
-		if p.provider != "" {
-			provider = &p.provider
-		}
-		mc := buildModelConfig(p.id, p.model, provider, nil, nil)
-		mc.Scope, mc.ScopeID = scope, schemas.Ptr(owner)
-		configs = append(configs, *mc)
-	}
-	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{ModelConfigs: configs}, nil, nil)
-	require.NoError(t, err)
-	for _, p := range places {
+	} {
 		putPlaced(t, store, p.id, scope, owner, p.provider, p.model)
 	}
 	putPlaced(t, store, "someone-elses", scope, "user-other", "openai", "gpt-4o")
 
-	reached := map[string]bool{}
-	for _, provider := range []schemas.ModelProvider{"openai", "azure", "groq", ""} {
-		for _, model := range []string{"gpt-4o", " GPT-4O ", "openai/gpt-4o", "gpt-5", "OpenAI/GPT-5", "claude-sonnet", ""} {
-			var want, got []string
-			for _, mc := range store.collectModelConfigsFor(ctx, scope, owner, model, providerPtrFor(provider), nil) {
-				want = append(want, mc.ID)
-			}
-			for _, l := range store.OwnerLimitsFor(ctx, scope, owner, provider, model) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		models   []string
+		want     []string
+	}{
+		{"openai", []string{"gpt-4o", " GPT-4O ", "openai/gpt-4o"}, []string{"exact", "any-provider", "provider", "everything"}},
+		{"openai", []string{"gpt-5", "OpenAI/GPT-5"}, []string{"prefixed", "provider", "everything"}},
+		{"openai", []string{"claude-sonnet", ""}, []string{"provider", "everything"}},
+		{"azure", []string{"gpt-4o", " GPT-4O "}, []string{"other-provider", "any-provider", "everything"}},
+		{"azure", []string{"openai/gpt-4o"}, []string{"any-provider", "everything"}},
+		{"azure", []string{"gpt-5", "OpenAI/GPT-5", "claude-sonnet", ""}, []string{"everything"}},
+		{"groq", []string{"gpt-4o", " GPT-4O ", "openai/gpt-4o"}, []string{"any-provider", "everything"}},
+		{"groq", []string{"gpt-5", "OpenAI/GPT-5", "claude-sonnet", ""}, []string{"everything"}},
+		{"", []string{"gpt-4o", " GPT-4O ", "openai/gpt-4o"}, []string{"any-provider", "everything"}},
+		{"", []string{"gpt-5", "OpenAI/GPT-5", "claude-sonnet", ""}, []string{"everything"}},
+	} {
+		for _, model := range tc.models {
+			var got []string
+			for _, l := range store.OwnerLimitsFor(ctx, scope, owner, tc.provider, model) {
 				got = append(got, l.ID)
-				reached[l.ID] = true
 			}
-			require.Equal(t, want, got, "provider %q, model %q", provider, model)
+			require.Equal(t, tc.want, got, "provider %q, model %q", tc.provider, model)
 		}
 	}
-	require.Len(t, reached, len(places), "every place is reached by some request")
 }
 
 // TestALimitOnAnAliasesModelCoversTheAlias checks a request naming a key alias is held to the limit on the
@@ -173,7 +171,7 @@ func TestABatchChargesTheLimitsOnItsModelsOnce(t *testing.T) {
 	// A usage sync holds a counter only the model names out of the settlement, and waits for one it charges.
 	plugin.Tickets().Enable()
 	t.Cleanup(plugin.Tickets().Disable)
-	ctx, end := plugin.BeginUsage(context.Background(), nil, nil, report.LimitRefs)
+	ctx, end := plugin.BeginUsage(context.Background(), report.LimitRefs)
 	require.Error(t, drainOf(t, plugin, report.LimitRefs[0]))
 	require.NoError(t, plugin.Tickets().Freeze([]schemas.LimitRef{{ID: "mini", ConsumerType: consumer.ConsumerType, ConsumerID: consumer.ConsumerID}}, time.Minute, 0))
 	settled := make(chan error, 1)

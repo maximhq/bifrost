@@ -731,8 +731,7 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		require.Equal(t, "budget-team", held.Windows[0].ID, name)
 		require.Equal(t, 50.0, *held.Windows[0].MaxCost, name)
 
-		_, rateLimits, limits := gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
-		require.Empty(t, rateLimits, name)
+		limits := gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
 		require.Len(t, limits, 1, "%s: the model config holds its limit", name)
 		limit, ok := config.LiveStore.Collections.Limits.Get(limits[0].ID)
 		require.True(t, ok, name)

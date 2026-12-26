@@ -77,58 +77,54 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	assert.Equal(t, 12.5, data.Budgets[budget.ID].CurrentUsage)
 }
 
-// TestModelConfigIndexShadowsAsBefore checks how model configs whose names fold to one key are
-// indexed: the one with the higher ID answers after a load, as configs always loaded in ID order;
-// deleting it leaves the key empty rather than reviving the one it shadowed; and a config whose name
-// changes leaves its old key.
-func TestModelConfigIndexShadowsAsBefore(t *testing.T) {
+// TestTheLaterOfTwoLimitsOnOneModelAnswers checks which of an owner's limits answers when the models they
+// name are one model in two spellings: the one written last, and after a load the one with the higher ID.
+// Removing the other leaves it answering, removing it leaves none, and a limit whose model changes leaves the
+// place it had.
+func TestTheLaterOfTwoLimitsOnOneModelAnswers(t *testing.T) {
 	ctx := context.Background()
-	lower := buildUserModelConfig("mc-a", "gpt-4o", nil, "user-1", nil, nil)
-	higher := buildUserModelConfig("mc-b", "openai/gpt-4o", nil, "user-1", nil, nil)
-	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		ModelConfigs: []configstoreTables.TableModelConfig{*lower, *higher},
-	}, nil)
-	store := h.mustGovernanceStore(NewMockLogger(), nil)
-
+	store := newStandaloneStore(t)
+	const scope, owner = configstoreTables.ModelConfigScopeVirtualKey, "vk-1"
 	ids := func(model string) []string {
 		var out []string
-		for _, mc := range store.collectModelConfigsFor(ctx, userScope, "user-1", model, nil, nil) {
-			out = append(out, mc.ID)
+		for _, l := range store.OwnerLimitsFor(ctx, scope, owner, "", model) {
+			out = append(out, l.ID)
 		}
 		return out
 	}
-	require.Equal(t, []string{"mc-b"}, ids("gpt-4o"), "the higher ID answers for the shared key")
+	remove := func(id string) {
+		require.NoError(t, store.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindLimit, ID: id, Remove: true}}))
+	}
+	putPlaced(t, store, "l-b", scope, owner, "", "openai/gpt-4o")
+	putPlaced(t, store, "l-a", scope, owner, "", "gpt-4o")
+	require.Equal(t, []string{"l-a"}, ids("gpt-4o"), "the one written last")
 
-	h.deleteModelConfig("mc-b")
-	require.Empty(t, ids("gpt-4o"), "deleting the answering config empties the key; the shadowed one does not answer")
+	live := store.live
+	store.Close()
+	var err error
+	store, err = NewLocalGovernanceStore(ctx, NewMockLogger(), nil, live, nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	require.Equal(t, []string{"l-b"}, ids("gpt-4o"), "the higher ID, after a load")
 
-	h.putModelConfig(buildUserModelConfig("mc-a", "gpt-4.1", nil, "user-1", nil, nil))
-	require.Equal(t, []string{"mc-a"}, ids("gpt-4.1"))
+	remove("l-a")
+	require.Equal(t, []string{"l-b"}, ids("gpt-4o"), "the one that answers stays")
+	remove("l-b")
 	require.Empty(t, ids("gpt-4o"))
-
-	// Renamed again from a key it answers for, so the old key was occupied.
-	h.putModelConfig(buildUserModelConfig("mc-a", "gpt-4.5", nil, "user-1", nil, nil))
-	require.Equal(t, []string{"mc-a"}, ids("gpt-4.5"))
-	require.Empty(t, ids("gpt-4.1"), "a renamed config leaves its old key")
 }
 
-// TestModelConfigSettingsChangeKeepsItsKeyAnswering checks that refreshing a model config whose key
-// does not change never leaves that key empty, so a request evaluated during the refresh still meets
-// the config's limits.
-func TestModelConfigSettingsChangeKeepsItsKeyAnswering(t *testing.T) {
+// TestALimitsSettingsChangeKeepsItAnswering checks that refreshing a limit whose place does not change
+// never leaves that place empty, so a request evaluated during the refresh is still held to it.
+func TestALimitsSettingsChangeKeepsItAnswering(t *testing.T) {
 	ctx := context.Background()
-	config := func(calendarAligned bool) *configstoreTables.TableModelConfig {
-		mc := buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", buildBudget("mc-1-budget", 100, "1d"), nil)
-		mc.CalendarAligned = calendarAligned
-		return mc
+	store := newStandaloneStore(t)
+	const scope, owner = configstoreTables.ModelConfigScopeVirtualKey, "vk-1"
+	write := func(maxCost float64) {
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l", Scope: scope, ScopeID: schemas.Ptr(owner), Model: "gpt-4o"},
+			configstoreTables.TableLimitWindow{ID: "l", ResetPeriod: "1d", MaxCost: &maxCost, CreatedAt: time.Now().Add(-time.Hour)})
 	}
-	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		ModelConfigs: []configstoreTables.TableModelConfig{*config(false)},
-	}, nil)
-	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	answering := func() bool {
-		return len(store.collectModelConfigsFor(ctx, userScope, "user-1", "gpt-4o", nil, nil)) == 1
-	}
+	write(100)
+	answering := func() bool { return len(store.OwnerLimitsFor(ctx, scope, owner, "", "gpt-4o")) == 1 }
 	require.True(t, answering(), "fixture check")
 
 	var missed atomic.Int64
@@ -155,39 +151,10 @@ func TestModelConfigSettingsChangeKeepsItsKeyAnswering(t *testing.T) {
 	}
 	t.Cleanup(stopReader)
 	for i := range 200 {
-		h.putModelConfig(config(i%2 == 0))
+		write(float64(100 + i))
 	}
 	stopReader()
-	require.Zero(t, missed.Load(), "a lookup during a settings-only refresh found no config for its key")
-}
-
-// TestDeletingShadowedModelConfigDropsItsLimits checks that deleting a model config another one
-// shadows under the same key drops its budget and rate limit from memory, though no lookup reaches
-// it, and leaves the answering config's limits in place and its key still answering with it.
-func TestDeletingShadowedModelConfigDropsItsLimits(t *testing.T) {
-	ctx := context.Background()
-	shadowed := buildUserModelConfig("mc-a", "gpt-4o", nil, "user-1", buildBudget("mc-a-budget", 10, "1d"), buildRateLimit("mc-a-rate-limit", 100, 100))
-	answering := buildUserModelConfig("mc-b", "openai/gpt-4o", nil, "user-1", buildBudget("mc-b-budget", 10, "1d"), nil)
-	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		ModelConfigs: []configstoreTables.TableModelConfig{*shadowed, *answering},
-	}, nil)
-	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	ids := func() []string {
-		var out []string
-		for _, mc := range store.collectModelConfigsFor(ctx, userScope, "user-1", "gpt-4o", nil, nil) {
-			out = append(out, mc.ID)
-		}
-		return out
-	}
-	require.NotNil(t, store.LoadBudget(ctx, "mc-a-budget"), "fixture check")
-	require.NotNil(t, store.LoadRateLimit(ctx, "mc-a-rate-limit"), "fixture check")
-	require.Equal(t, []string{"mc-b"}, ids(), "fixture check: the answering config holds the shared key")
-
-	h.deleteModelConfig("mc-a")
-	require.Nil(t, store.LoadBudget(ctx, "mc-a-budget"), "the shadowed config's budget goes with it")
-	require.Nil(t, store.LoadRateLimit(ctx, "mc-a-rate-limit"), "and its rate limit")
-	require.NotNil(t, store.LoadBudget(ctx, "mc-b-budget"), "the answering config keeps its budget")
-	require.Equal(t, []string{"mc-b"}, ids(), "deleting the shadowed config leaves the shared key answering with the other")
+	require.Zero(t, missed.Load(), "a lookup during a settings-only refresh found no limit at its place")
 }
 
 // recordingLocker is a sync.Locker that records whether it is held and how often it was taken.

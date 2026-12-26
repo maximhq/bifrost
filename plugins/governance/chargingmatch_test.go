@@ -54,12 +54,10 @@ func TestUsageSyncMatchesGovernanceChargingForToolsAndRelays(t *testing.T) {
 			require.NoError(t, err)
 			plugin.wg.Wait()
 
-			budgetIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
-			rateLimitIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
 			limitRefs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
 			require.NoError(t, logs.CreateMCPToolLog(ctx, &logstore.MCPToolLog{
 				ID: fmt.Sprintf("tool-%d", i), Timestamp: rowTime, ToolName: "tool", Status: status,
-				BudgetIDsParsed: budgetIDs, RateLimitIDsParsed: rateLimitIDs, LimitRefs: limitRefs,
+				LimitRefs: limitRefs,
 			}))
 		}
 		requireLogsMatchCounter(t, logs, store, "tool-rl", rowTime)
@@ -78,8 +76,6 @@ func TestUsageSyncMatchesGovernanceChargingForToolsAndRelays(t *testing.T) {
 			require.NoError(t, err)
 			plugin.wg.Wait()
 
-			budgetIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
-			rateLimitIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
 			limitRefs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
 			status := "success"
 			if statusCode >= 400 {
@@ -87,7 +83,7 @@ func TestUsageSyncMatchesGovernanceChargingForToolsAndRelays(t *testing.T) {
 			}
 			inserted, err := logs.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{{
 				ID: fmt.Sprintf("relay-%d", i), Timestamp: rowTime, RelayName: "tavily", Kind: "call", Status: status, StatusCode: statusCode,
-				BudgetIDsParsed: budgetIDs, RateLimitIDsParsed: rateLimitIDs, LimitRefs: limitRefs,
+				LimitRefs: limitRefs,
 			}})
 			require.NoError(t, err)
 			require.Len(t, inserted, 1)

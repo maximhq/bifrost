@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,13 +23,13 @@ type windowStore struct {
 }
 
 // GatherLimits adds the model's limits with windows to what the real store gathers.
-func (s *windowStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit, err error) {
-	budgets, rateLimits, limits, err = s.LocalGovernanceStore.GatherLimits(ctx, access, provider, model)
+func (s *windowStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) ([]schemas.Limit, error) {
+	limits, err := s.LocalGovernanceStore.GatherLimits(ctx, access, provider, model)
 	held, ok := s.byModel[model]
 	if !ok {
 		held = s.byModel[""]
 	}
-	return budgets, rateLimits, append(limits, held...), err
+	return append(limits, held...), err
 }
 
 // newWindowPlugin builds a plugin over a windowStore whose key may use OpenAI, Runware and the
@@ -134,38 +135,39 @@ func TestEveryPathChecksAndChargesLimitsWithWindows(t *testing.T) {
 	}
 }
 
-// A refusal names the first spent limit in one fixed order: rate limits, the token and request caps of
-// windows, budgets, then the cost caps of windows. Every kind is spent here, and each is lifted in turn.
+// A refusal names the first limit of the list with a spent token or request cap, wherever it is, and only
+// without one the first with a spent cost cap.
 func TestSpentLimitsAreReportedRatesBeforeCost(t *testing.T) {
-	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
-	putRateLimit(t, store, "rate", buildRateLimitWithUsage("rate", 10, 10, 10, 0))
-	putBudget(t, store, "budget", buildBudgetWithUsage("budget", 1, 1, "1d"))
-	putWindow(t, store, "window-rate", nil, nil, schemas.Ptr(int64(1)))
-	putWindow(t, store, "window-cost", schemas.Ptr(1.0), nil, nil)
-	for _, id := range []string{"window-rate", "window-cost"} {
-		holdCounter(store, CounterKey{WindowID: id}, CounterState{TotalUsage: CounterUsage{Cost: 1, Requests: 1}, Start: time.Now().UnixNano()})
+	store := newStandaloneStore(t)
+	one := schemas.Ptr(int64(1))
+	putWindow(t, store, "tokens", nil, one, nil)
+	putWindow(t, store, "requests", nil, nil, one)
+	putWindow(t, store, "cost", schemas.Ptr(1.0), nil, nil)
+	putWindow(t, store, "more-cost", schemas.Ptr(1.0), nil, nil)
+	putWindow(t, store, "open", schemas.Ptr(10.0), schemas.Ptr(int64(10)), schemas.Ptr(int64(10)))
+	for _, id := range []string{"tokens", "requests", "cost", "more-cost", "open"} {
+		holdCounter(store, CounterKey{WindowID: id}, CounterState{TotalUsage: CounterUsage{Cost: 1, Tokens: 1, Requests: 1}, Start: time.Now().UnixNano()})
 	}
 	resolver := budgetResolverForTest(t, store, nil, NewMockLogger())
-	named := func(id string) []schemas.Limit {
-		return []schemas.Limit{{ID: id, OwnerKind: "owner", OwnerID: id, OwnerName: id}}
-	}
-	both := append(named("window-cost"), named("window-rate")...)
 
 	for _, tc := range []struct {
-		name    string
-		limits  schemas.Limits
+		held    []string
 		want    Decision
 		reasons []string
 	}{
-		{"a rate limit first", grant.NewLimits(named("budget"), named("rate"), both...), DecisionTokenLimited, []string{"Rate limit exceeded: ", "token limit exceeded"}},
-		{"then a window's requests", grant.NewLimits(named("budget"), nil, both...), DecisionRequestLimited, []string{"Rate limit exceeded: ", "window-rate"}},
-		{"then a budget", grant.NewLimits(named("budget"), nil, named("window-cost")...), DecisionBudgetExceeded, []string{"Budget exceeded: ", "owner budget budget exceeded"}},
-		{"then a window's cost", grant.NewLimits(nil, nil, named("window-cost")...), DecisionBudgetExceeded, []string{"Budget exceeded: ", "window-cost"}},
-		{"nothing spent", grant.NewLimits(nil, nil), DecisionAllow, nil},
+		{[]string{"cost", "open", "tokens", "requests"}, DecisionTokenLimited, []string{"Rate limit exceeded: ", "for owner tokens: [token limit exceeded"}},
+		{[]string{"cost", "requests", "tokens"}, DecisionRequestLimited, []string{"Rate limit exceeded: ", "for owner requests: [request limit exceeded"}},
+		{[]string{"open", "cost", "more-cost"}, DecisionBudgetExceeded, []string{"Budget exceeded: ", "owner cost budget exceeded"}},
+		{[]string{"more-cost", "cost"}, DecisionBudgetExceeded, []string{"Budget exceeded: ", "owner more-cost budget exceeded"}},
+		{[]string{"open"}, DecisionAllow, nil},
+		{nil, DecisionAllow, nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result := resolver.evaluateLimits(emptyCtx(), &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, tc.limits)
+		t.Run(strings.Join(tc.held, ","), func(t *testing.T) {
+			var limits []schemas.Limit
+			for _, id := range tc.held {
+				limits = append(limits, schemas.Limit{ID: id, OwnerKind: "owner", OwnerID: id, OwnerName: id})
+			}
+			result := resolver.evaluateLimits(emptyCtx(), &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, grant.NewLimits(limits...))
 			require.Equal(t, tc.want, result.Decision, result.Reason)
 			for _, reason := range tc.reasons {
 				require.Contains(t, result.Reason, reason)

@@ -251,16 +251,14 @@ type Access interface {
 	DeniedPermitsForMCPTool(toolPattern string) []Permit
 }
 
-// Limits is what an attempt answers to once its provider and model are settled: every budget, every
-// rate limit and every limit with windows, whoever owns them, already selected for that pair. What is checked, what is
-// named as a co-payer on the log row, and what is charged all read the same list, so they cannot
-// disagree about which limits an attempt was subject to. A list is nil when nothing of that kind
-// applies.
+// Limits is what an attempt answers to once its provider and model are settled: every limit that
+// covers that pair, whoever owns it. What is checked, what is named on the log row, and what is
+// charged all read this one list, so they cannot disagree about which limits an attempt was subject
+// to.
 type Limits interface {
-	Budgets() []Limit
-	RateLimits() []Limit
-	// Limits lists the limits with windows, each capping cost, tokens and requests at once. Each
-	// is held to the counter of its consumer.
+	// Limits lists them in the order a refusal looks for a spent one, nil when nothing limits the
+	// attempt. Each limit can cap cost, tokens and requests at once, and is held to the counter of its
+	// consumer.
 	Limits() []Limit
 }
 
@@ -326,10 +324,9 @@ type ProviderCandidate struct {
 	//                    not per candidate.
 }
 
-// Limit is one budget or one rate limit a request answers to: what to load when enforcing it, and
-// whose it is.
+// Limit is one limit a request answers to: what to load when enforcing it, and whose it is.
 //
-// ID is an identifier, never the record. A budget's usage is live and replaced in place as
+// ID is an identifier, never the record. A limit's usage is live and replaced in place as
 // requests spend, so a copy taken when the permit was built would answer from a balance that has
 // since moved; whoever enforces a limit loads it by ID at the moment it enforces.
 //
@@ -364,11 +361,6 @@ type Limit struct {
 	// recorded on a log row or named in a refusal can say what it was scoped to.
 	Provider string
 	Model    string
-
-	// Place is where the limit comes in the order refusals report in, lowest first. An attempt's limits are
-	// held in one list per kind, which says nothing of the order between kinds. Limits gathered together
-	// share a place, and there the kinds keep the order they are checked in.
-	Place int
 }
 
 // Ref names the counter the limit charges: its ID and its consumer.

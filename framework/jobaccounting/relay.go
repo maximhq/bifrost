@@ -61,14 +61,12 @@ type RelayUsageReport struct {
 	RequestID    string // the settlement row id; reporters must be idempotent on it
 	RelayName    string
 	Cost         float64
-	BudgetIDs    []string
-	RateLimitIDs []string
-	LimitRefs    schemas.LimitRefs // counters of limits with windows
+	LimitRefs    schemas.LimitRefs // the counters the start call was charged to
 	VirtualKeyID string
 	UserID       string
 }
 
-// RelayUsageReporter charges a settled job's cost to the budgets the start call was subject to.
+// RelayUsageReporter charges a settled job's cost to the limits the start call was subject to.
 type RelayUsageReporter interface {
 	ReportRelayUsage(ctx context.Context, report RelayUsageReport) error
 }
@@ -756,7 +754,7 @@ func (e *relayLogsRecord) BeginUsage(ctx context.Context) (context.Context, func
 	if !ok {
 		return ctx, func() {}
 	}
-	return gate.BeginUsage(ctx, decodeIDs(e.job.BudgetIDs), decodeIDs(e.job.RateLimitIDs), e.job.LimitRefs)
+	return gate.BeginUsage(ctx, e.job.LimitRefs)
 }
 
 // Report charges what the row records, so an attempt resuming after a failure bills the same cost.
@@ -770,8 +768,7 @@ func (e *relayLogsRecord) Report(ctx context.Context) error {
 		return nil
 	}
 	return e.reporter.ReportRelayUsage(ctx, RelayUsageReport{
-		RequestID: row.ID, RelayName: e.job.Provider, Cost: cost,
-		BudgetIDs: decodeIDs(e.job.BudgetIDs), RateLimitIDs: decodeIDs(e.job.RateLimitIDs), LimitRefs: e.job.LimitRefs,
+		RequestID: row.ID, RelayName: e.job.Provider, Cost: cost, LimitRefs: e.job.LimitRefs,
 		VirtualKeyID: deref(e.job.VirtualKeyID), UserID: deref(e.job.UserID),
 	})
 }

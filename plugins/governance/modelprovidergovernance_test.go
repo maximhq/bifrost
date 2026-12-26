@@ -84,7 +84,7 @@ func TestStore_CheckProviderBudget_WithBaseline(t *testing.T) {
 	require.NoError(t, err)
 
 	// With baseline that would exceed limit
-	_, _, limits := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "")
+	limits := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "")
 	_, err = store.CheckLimits(context.Background(), limits, func(CounterKey, int64) CounterUsage { return CounterUsage{Cost: 15} })
 	assert.Error(t, err, "Should reject when current usage + baseline exceeds limit")
 	assert.Contains(t, err.Error(), "budget exceeded")
@@ -2768,9 +2768,9 @@ func TestStore_ScopedAndGlobalModelBudgetsBothApply(t *testing.T) {
 	require.NoError(t, err)
 
 	// The owner has no model config of its own, so only the deployment's applies, and it refuses.
-	_, _, owners := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
+	owners := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
 	require.Empty(t, owners, "nothing of the owner's")
-	_, _, limits := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "gpt-4")
+	limits := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "gpt-4")
 	require.Len(t, limits, 1, "the deployment's model limit")
 	assert.Equal(t, string(grant.LimitOwnerModelConfig), limits[0].OwnerKind)
 
@@ -2833,7 +2833,7 @@ func TestStore_VirtualKeyScopedModel_RecordThenCheck_TokenLimitTrips(t *testing.
 
 	// Record usage above the limit (what the tracker does post-response). Provider differs from
 	// the config's (which is all-providers), exercising the model-only scoped lookup.
-	require.NoError(t, scopedModelLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic).charge(store, context.Background(), CounterUsage{Tokens: 150, Requests: 1}))
+	store.ChargeLimits(context.Background(), scopedModelLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic), CounterUsage{Tokens: 150, Requests: 1})
 
 	// Now the scoped check must trip.
 	decision, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7")
@@ -2857,7 +2857,7 @@ func TestStore_VirtualKeyScopedModel_RecordThenCheck_BudgetTrips(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, DecisionAllow, decision)
 
-	require.NoError(t, scopedModelLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic).charge(store, context.Background(), CounterUsage{Cost: 15}))
+	store.ChargeLimits(context.Background(), scopedModelLimits(store, context.Background(), configstoreTables.ModelConfigScopeVirtualKey, vk.ID, "claude-opus-4-7", schemas.Anthropic), CounterUsage{Cost: 15})
 
 	_, err = checkScopedLimits(store, context.Background(), grant.PermitVirtualKey, vk.ID, schemas.Anthropic, "claude-opus-4-7")
 	assert.Error(t, err, "scoped budget should trip once usage exceeds the cap")
@@ -2879,7 +2879,7 @@ func TestStore_VKGovernanceBudget_NoDoubleCount(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	require.NoError(t, grantLimits(store, context.Background(), storedVirtualKey(t, store, vk.ID), schemas.OpenAI, "gpt-4").charge(store, context.Background(), CounterUsage{Cost: 10}))
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), storedVirtualKey(t, store, vk.ID), schemas.OpenAI, "gpt-4"), CounterUsage{Cost: 10})
 
 	b := limitsShown(t, store).Budgets["vkb"]
 	require.NotNil(t, b)

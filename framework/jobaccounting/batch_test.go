@@ -1856,6 +1856,7 @@ func TestAccountBatchResults_PrefersBatchJobAttributionOverFetcher(t *testing.T)
 		SelectedKeyID:    "key-creator",
 		VirtualKeyID:     &creatorVK,
 		BudgetIDs:        &creatorBudgets,
+		LimitRefs:        schemas.LimitRefs{{ID: "limit-creator"}},
 	}
 	require.NoError(t, store.UpsertProviderJob(context.Background(), job))
 
@@ -1872,6 +1873,7 @@ func TestAccountBatchResults_PrefersBatchJobAttributionOverFetcher(t *testing.T)
 			VirtualKeyName:  strPtr("fetcher vk"),
 			TeamID:          strPtr("team-fetcher"),
 			BudgetIDsParsed: []string{"budget-fetcher"},
+			LimitRefs:       schemas.LimitRefs{{ID: "limit-fetcher"}},
 		},
 		UsageReporter: reporter,
 		ClaimedBy:     "test",
@@ -1891,6 +1893,7 @@ func TestAccountBatchResults_PrefersBatchJobAttributionOverFetcher(t *testing.T)
 	require.NotNil(t, logged.BudgetIDs)
 	assert.Equal(t, creatorBudgets, *logged.BudgetIDs)
 	assert.Empty(t, logged.BudgetIDsParsed, "the fetcher's budgets must not ride along")
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-creator"}}, logged.LimitRefs)
 	// A mismatched virtual key means the fetcher's names describe a different
 	// identity, so they are left off rather than mixed into the creator's row.
 	assert.Nil(t, logged.VirtualKeyName)
@@ -1903,7 +1906,7 @@ func TestAccountBatchResults_PrefersBatchJobAttributionOverFetcher(t *testing.T)
 		"with no creating request recorded, settlement nests under whoever triggered it")
 
 	require.Len(t, reporter.reports, 1)
-	assert.Equal(t, []string{"budget-creator"}, reporter.reports[0].BudgetIDs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-creator"}}, reporter.reports[0].LimitRefs)
 }
 
 // The denormalized names come from the log of the request that CREATED the batch,
@@ -1991,6 +1994,7 @@ func TestAccountBatchResults_SharedVirtualKeyKeepsUsersApart(t *testing.T) {
 		VirtualKeyID:     &sharedVK,
 		UserID:           strPtr("user-alice"),
 		BudgetIDs:        &creatorBudgets,
+		LimitRefs:        schemas.LimitRefs{{ID: "limit-creator"}},
 		SourceLogID:      &sourceLogID,
 	}
 	require.NoError(t, store.UpsertProviderJob(context.Background(), job))
@@ -2028,7 +2032,7 @@ func TestAccountBatchResults_SharedVirtualKeyKeepsUsersApart(t *testing.T) {
 
 	require.Len(t, reporter.reports, 1)
 	assert.Equal(t, "user-alice", reporter.reports[0].UserID)
-	assert.Equal(t, []string{"budget-creator"}, reporter.reports[0].BudgetIDs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-creator"}}, reporter.reports[0].LimitRefs)
 }
 
 // The sweeper settles with no request context at all: every identity on the cost
@@ -2110,6 +2114,7 @@ func TestAccountBatchResults_WithoutJobAttributionUsesBaseLog(t *testing.T) {
 			SelectedKeyName: "fetcher key",
 			VirtualKeyID:    &fetcherVK,
 			BudgetIDsParsed: []string{"budget-fetcher"},
+			LimitRefs:       schemas.LimitRefs{{ID: "limit-fetcher"}},
 		},
 		UsageReporter: reporter,
 		ClaimedBy:     "test",
@@ -2126,7 +2131,7 @@ func TestAccountBatchResults_WithoutJobAttributionUsesBaseLog(t *testing.T) {
 	require.NotNil(t, logged.VirtualKeyID)
 	assert.Equal(t, fetcherVK, *logged.VirtualKeyID)
 	require.Len(t, reporter.reports, 1)
-	assert.Equal(t, []string{"budget-fetcher"}, reporter.reports[0].BudgetIDs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-fetcher"}}, reporter.reports[0].LimitRefs)
 }
 
 // "unpriceable" means stop polling, not refuse money. A caller arriving with real
@@ -2306,6 +2311,7 @@ func TestAccountBatchResults_PersistedIdentityOverridesFetcherBuiltJob(t *testin
 		VirtualKeyID:     &creatorVK,
 		UserID:           strPtr("user-creator"),
 		BudgetIDs:        &creatorBudgets,
+		LimitRefs:        schemas.LimitRefs{{ID: "limit-creator"}},
 	}))
 
 	// What plugins/logging builds on the /results path: a job derived from the
@@ -2319,6 +2325,7 @@ func TestAccountBatchResults_PersistedIdentityOverridesFetcherBuiltJob(t *testin
 		VirtualKeyID:     &fetcherVK,
 		UserID:           strPtr("user-fetcher"),
 		BudgetIDs:        &fetcherBudgets,
+		LimitRefs:        schemas.LimitRefs{{ID: "limit-fetcher"}},
 	}
 
 	_, err := AccountBatchResults(context.Background(), store, store, fakePricing{}, JobRequest{
@@ -2343,7 +2350,7 @@ func TestAccountBatchResults_PersistedIdentityOverridesFetcherBuiltJob(t *testin
 	assert.Equal(t, "user-creator", *logged.UserID)
 
 	require.Len(t, reporter.reports, 1)
-	assert.Equal(t, []string{"budget-creator"}, reporter.reports[0].BudgetIDs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-creator"}}, reporter.reports[0].LimitRefs)
 	assert.Equal(t, "user-creator", reporter.reports[0].UserID)
 }
 

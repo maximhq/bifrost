@@ -51,7 +51,7 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 
 	// Which customer pays is decided when the owner's limits are resolved, so that is what this reads.
 	customerPays := func(ctx *schemas.BifrostContext) bool {
-		_, _, limits := store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
+		limits := store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
 		return slices.ContainsFunc(limits, func(limit schemas.Limit) bool { return limit.OwnerKind == string(grant.LimitOwnerCustomer) })
 	}
 

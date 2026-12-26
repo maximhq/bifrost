@@ -642,7 +642,7 @@ func TestAProviderWithABudgetAndARateLimitHoldsItsRequests(t *testing.T) {
 						return decision
 					}
 					charge := func(used governance.CounterUsage) {
-						_, _, limits := store.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
+						limits := store.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
 						require.Len(t, limits, 1, "the two are one limit")
 						store.ChargeLimits(ctx, limits, used)
 					}
@@ -1764,7 +1764,7 @@ func TestUsageAFileStatesCountsWithoutADatabase(t *testing.T) {
 		{schemas.Anthropic, "o3", governance.DecisionTokenLimited},
 		{schemas.Anthropic, "gpt-4o", governance.DecisionAllow},
 	} {
-		_, _, limits := store.GlobalModelLimits(ctx, tc.provider, tc.model)
+		limits := store.GlobalModelLimits(ctx, tc.provider, tc.model)
 		require.Len(t, limits, 1)
 		decision, _ := store.CheckLimits(ctx, limits, nil)
 		require.Equal(t, tc.want, decision, "%s %s", tc.provider, tc.model)
@@ -1813,14 +1813,14 @@ func TestAKeysLimitsHoldWithoutADatabase(t *testing.T) {
 		{"ci", schemas.OpenAI, "gpt-4o", 2, governance.DecisionBudgetExceeded},
 		{"ci", schemas.Anthropic, "claude", 2, governance.DecisionBudgetExceeded},
 	} {
-		_, _, limits := store.PermitModelLimits(ctx, grant.NewPermit(grant.PermitVirtualKey, tc.key, tc.key, true, false), tc.provider, tc.model)
+		limits := store.PermitModelLimits(ctx, grant.NewPermit(grant.PermitVirtualKey, tc.key, tc.key, true, false), tc.provider, tc.model)
 		require.Len(t, limits, tc.limits, "%s %s", tc.key, tc.model)
-		decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: limits})
+		decision, _ := store.CheckLimits(ctx, limits, nil)
 		require.Equal(t, tc.want, decision, "%s %s %s", tc.key, tc.provider, tc.model)
 	}
-	decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: store.TeamLimits("ml")})
+	decision, _ := store.CheckLimits(ctx, store.TeamLimits("ml"), nil)
 	require.Equal(t, governance.DecisionBudgetExceeded, decision)
-	decision, _ = governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: store.CustomerLimits("acme")})
+	decision, _ = store.CheckLimits(ctx, store.CustomerLimits("acme"), nil)
 	require.Equal(t, governance.DecisionTokenLimited, decision)
 }
 

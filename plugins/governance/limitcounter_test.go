@@ -857,26 +857,25 @@ func TestUpdateLimitCounterStartsFromWhatCountsNow(t *testing.T) {
 	require.Equal(t, 3.0, loaded.TotalUsage.Cost)
 }
 
-// BenchmarkLimitWindows compares a check and a charge of one monthly limit capping all three units with
-// the budget and rate limit pair it stands for, for the limit's owner, for a consumer held to its caps and for
-// one with caps of its own.
+// BenchmarkLimitWindows measures a check and a charge of one monthly limit capping all three units, for the
+// limit's owner, for a consumer held to its caps and for one with caps of its own.
 func BenchmarkLimitWindows(b *testing.B) {
 	ctx := withUsageSettlement(context.Background(), time.Now(), 0)
 	for _, aligned := range []bool{false, true} {
 		store := newStandaloneStore(b)
-		tc := besideCase{id: "bench", created: time.Now().Add(-time.Minute), aligned: aligned, period: "1M"}
-		tc.putBeside(b, store, 1e12, 1e15, 1e15)
-		held := []schemas.Limit{{ID: tc.id, OwnerKind: "virtual_key", OwnerName: "vk"}}
-		store.ResetExpiredBudgetsInMemory(ctx, false)
-		store.ResetExpiredRateLimitsInMemory(ctx, false)
+		created := time.Now().Add(-time.Minute)
+		putLimit(b, store, configstoreTables.TableLimit{ID: "bench", CalendarAligned: aligned}, configstoreTables.TableLimitWindow{
+			ID: "bench", ResetPeriod: "1M", MaxCost: schemas.Ptr(1e12), MaxTokens: schemas.Ptr(int64(1e15)), MaxRequests: schemas.Ptr(int64(1e15)), CreatedAt: created,
+		})
+		held := []schemas.Limit{{ID: "bench", OwnerKind: "virtual_key", OwnerName: "vk"}}
 		store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, _, consumerID string) (time.Time, ConsumerCaps, bool) {
 			if consumerID == "own" {
-				return tc.created, ConsumerCaps{Cost: 1e12, Tokens: 1e15, Requests: 1e15, Own: HasOwnCaps}, true
+				return created, ConsumerCaps{Cost: 1e12, Tokens: 1e15, Requests: 1e15, Own: HasOwnCaps}, true
 			}
-			return tc.created, ConsumerCaps{}, true
+			return created, ConsumerCaps{}, true
 		})
-		consumer := []schemas.Limit{{ID: tc.id, OwnerKind: "access_profile", OwnerName: "ap", ConsumerType: "assignment", ConsumerID: "7"}}
-		own := []schemas.Limit{{ID: tc.id, OwnerKind: "access_profile", OwnerName: "ap", ConsumerType: "assignment", ConsumerID: "own"}}
+		consumer := []schemas.Limit{{ID: "bench", OwnerKind: "access_profile", OwnerName: "ap", ConsumerType: "assignment", ConsumerID: "7"}}
+		own := []schemas.Limit{{ID: "bench", OwnerKind: "access_profile", OwnerName: "ap", ConsumerType: "assignment", ConsumerID: "own"}}
 		for _, limits := range [][]schemas.Limit{held, consumer, own} {
 			store.ChargeLimits(ctx, limits, CounterUsage{Requests: 1})
 		}
@@ -884,16 +883,8 @@ func BenchmarkLimitWindows(b *testing.B) {
 			name string
 			run  func()
 		}{
-			{"check/pair", func() {
-				_, _ = store.CheckRateLimits(ctx, held, nil, nil)
-				_, _ = store.CheckBudgets(ctx, held, nil)
-			}},
 			{"check/window", func() {
 				_, _ = store.CheckLimits(ctx, held, nil)
-			}},
-			{"charge/pair", func() {
-				_ = store.ChargeRateLimits(ctx, held, 7, true, true)
-				_ = store.ChargeBudgets(ctx, held, 0.5)
 			}},
 			{"charge/window", func() {
 				store.ChargeLimits(ctx, held, CounterUsage{Cost: 0.5, Tokens: 7, Requests: 1})

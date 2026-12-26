@@ -251,7 +251,7 @@ func resolverCtx(store GovernanceStore, virtualKeyValue string) *schemas.Bifrost
 // request), so a test driving the tracker directly has to settle them or nothing is billed.
 func settleLimits(gs GovernanceStore, vkValue string, provider schemas.ModelProvider, model string, update *UsageUpdate) *UsageUpdate {
 	ctx := resolverCtx(gs, vkValue)
-	update.Budgets, update.RateLimits, update.Limits, _ = gs.GatherLimits(ctx, ctx.Grant().Access(), provider, model)
+	update.Limits, _ = gs.GatherLimits(ctx, ctx.Grant().Access(), provider, model)
 	return update
 }
 
@@ -521,7 +521,7 @@ func settleTestIdentity(ctx *schemas.BifrostContext) {
 // checkDeploymentBudgets checks the limits that apply to every request regardless of what granted
 // it, and reports only a spent cost cap.
 func checkDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string) (Decision, error) {
-	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	limits := gs.GlobalModelLimits(ctx, provider, model)
 	if decision, err := gs.CheckLimits(ctx, limits, nil); isBudgetViolation(decision) {
 		return decision, err
 	}
@@ -530,7 +530,7 @@ func checkDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, provi
 
 // checkDeploymentRateLimits is checkDeploymentBudgets for token and request caps.
 func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string) (Decision, error) {
-	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	limits := gs.GlobalModelLimits(ctx, provider, model)
 	if decision, err := gs.CheckLimits(ctx, limits, nil); decision != DecisionAllow && !isBudgetViolation(decision) {
 		return decision, err
 	}
@@ -544,13 +544,13 @@ func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, pr
 // chargeDeploymentBudgets bills a cost to the limits every request to this provider and model
 // answers to regardless of what granted it, and chargeDeploymentRateLimits counts one against them.
 func chargeDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, cost float64) {
-	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	limits := gs.GlobalModelLimits(ctx, provider, model)
 	gs.ChargeLimits(ctx, limits, CounterUsage{Cost: cost})
 }
 
 // chargeDeploymentRateLimits counts tokens and a request, each when asked to.
 func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) {
-	_, _, limits := gs.GlobalModelLimits(ctx, provider, model)
+	limits := gs.GlobalModelLimits(ctx, provider, model)
 	var used CounterUsage
 	if shouldUpdateTokens {
 		used.Tokens = tokensUsed
@@ -564,32 +564,27 @@ func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, m
 // checkScopedLimits checks the limits a named holder set for its own traffic on a model, which is what a grant of
 // that identity resolves to.
 func checkScopedLimits(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string) (Decision, error) {
-	var held GatheredLimits
-	held.Add(gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model))
-	return CheckGatheredLimits(ctx, gs, held)
+	return gs.CheckLimits(ctx, gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model), nil)
 }
 
 // scopedModelLimits is what one named scope's model configs impose on a request to this provider
 // and model: that scope alone, so a test can bill it without the deployment's own coming along.
-func scopedModelLimits(gs *LocalGovernanceStore, ctx context.Context, scope, scopeID, model string, provider schemas.ModelProvider) (held GatheredLimits) {
-	held.Add(gs.ScopedModelLimits(ctx, scope, scopeID, grant.LimitOwnerVirtualKeyModelConfig, provider, model))
-	return held
+func scopedModelLimits(gs *LocalGovernanceStore, ctx context.Context, scope, scopeID, model string, provider schemas.ModelProvider) []schemas.Limit {
+	return gs.ScopedModelLimits(ctx, scope, scopeID, grant.LimitOwnerVirtualKeyModelConfig, provider, model)
 }
 
-// charge bills usage to what held names, the budgets their cost and the rate limits their tokens and requests.
-func (held GatheredLimits) charge(gs *LocalGovernanceStore, ctx context.Context, usage CounterUsage) error {
-	gs.ChargeLimits(ctx, held.Limits, usage)
-	if err := gs.ChargeBudgets(ctx, held.Budgets, usage.Cost); err != nil {
-		return err
+// limitIDsOf names limits by ID, in their order.
+func limitIDsOf(limits []schemas.Limit) []string {
+	ids := make([]string, len(limits))
+	for i, limit := range limits {
+		ids[i] = limit.ID
 	}
-	return gs.ChargeRateLimits(ctx, held.RateLimits, usage.Tokens, usage.Tokens > 0, usage.Requests > 0)
+	return ids
 }
 
 // grantLimits is what a key's permit is funded by for a model of a provider: the key's own limits and those of
 // the team and customer it belongs to.
-func grantLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, model string) (held GatheredLimits) {
+func grantLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, model string) []schemas.Limit {
 	permit := gs.permitForVirtualKey(ctx, vk)
-	held.Add(gs.PermitModelLimits(ctx, permit, provider, model))
-	held.Add(gs.OwnerLimits(ctx, permit))
-	return held
+	return append(gs.PermitModelLimits(ctx, permit, provider, model), gs.OwnerLimits(ctx, permit)...)
 }

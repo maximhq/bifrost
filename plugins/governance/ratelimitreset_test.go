@@ -672,40 +672,6 @@ func TestCheckRateLimitEnforcesNonPositiveResetDuration(t *testing.T) {
 	}
 }
 
-// BenchmarkCheckRateLimit measures the per-request cost of the window-closed
-// predicate in checkRateLimit for a rolling and a calendar-aligned limit that
-// are both within their window and under their caps.
-func BenchmarkCheckRateLimit(b *testing.B) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name            string
-		calendarAligned bool
-	}{{"rolling", false}, {"calendar_aligned", true}} {
-		b.Run(tc.name, func(b *testing.B) {
-			store := newStandaloneStore(b)
-			duration := "1M"
-			rl := buildRateLimit("check-rate-limit-bench", 1_000_000, 1_000_000)
-			rl.TokenResetDuration = &duration
-			rl.RequestResetDuration = &duration
-			rl.IsCalendarAligned = tc.calendarAligned
-			now := time.Now()
-			if tc.calendarAligned {
-				now = configstoreTables.GetCalendarPeriodStart(duration, now, configstoreTables.QuarterStartNotApplicable)
-			}
-			rl.TokenLastReset = now
-			rl.RequestLastReset = now
-			putRateLimit(b, store, rl.ID, rl)
-			limits := []schemas.Limit{{ID: rl.ID}}
-			b.ReportAllocs()
-			for b.Loop() {
-				if decision, _ := store.CheckRateLimits(ctx, limits, nil, nil); decision != DecisionAllow {
-					b.Fatalf("expected allow, got %s", decision)
-				}
-			}
-		})
-	}
-}
-
 // TestBackgroundResetReferenceRefreshScales guards the background-sweep scale
 // problem: a sweep that does work per owner for each reset rate limit
 // costs O(dueLimits x allOwners) per tick, quadratic in their count. The per-reset

@@ -1389,24 +1389,21 @@ func TestBudgetResolver_EvaluateRequest_SkipModelCheckAllowsBlockedModel(t *test
 // checked nor charged.
 func TestEvaluateLimitsEnforcesAnUnfamiliarOwnerKind(t *testing.T) {
 	logger := NewMockLogger()
-	exhausted := buildBudgetWithUsage("b-somewhere-else", 100.0, 100.0, "1d")
-	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
-	require.NoError(t, err)
-	// The live store loads only the limits an owner it knows names; a deployment's own owner
-	// installs its limits into the store directly.
-	reloadBudget(t, store, exhausted.ID, exhausted)
+	store := newStandaloneStore(t)
+	putWindow(t, store, "l-somewhere-else", schemas.Ptr(100.0), nil, nil)
+	holdCounter(store, CounterKey{WindowID: "l-somewhere-else"}, CounterState{TotalUsage: CounterUsage{Cost: 100}, Start: time.Now().UnixNano()})
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
 	ctx := emptyCtx()
 
 	// Limits funded by an owner kind declared nowhere in this package: what a deployment resolving
 	// its own permits settles.
-	limits := grant.NewLimits([]schemas.Limit{{
-		ID:        exhausted.ID,
+	limits := grant.NewLimits(schemas.Limit{
+		ID:        "l-somewhere-else",
 		OwnerKind: "some_deployment_owner",
 		OwnerID:   "h1",
 		OwnerName: "Someone",
-	}}, nil)
+	})
 	ctx.Grant().SetLimits(limits)
 
 	result := resolver.evaluateLimits(ctx, &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, limits)
@@ -1439,7 +1436,7 @@ func TestEvaluateLimitsEnforcesTheSettledLimitsWhicheverCredentialProducedThem(t
 		t.Helper()
 		ctx := emptyCtx()
 		stamp(ctx)
-		limits := grant.NewLimits(nil, nil, held...)
+		limits := grant.NewLimits(held...)
 		ctx.Grant().SetLimits(limits)
 		return resolver.evaluateLimits(ctx, &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, limits)
 	}
@@ -1828,7 +1825,7 @@ func BenchmarkLimitsForKeyThatRan(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_, _, _ = plugin.limitsForKeyThatRan(ctx, schemas.OpenAI, bc.model, limits.Budgets(), limits.RateLimits(), limits.Limits())
+				_ = plugin.limitsForKeyThatRan(ctx, schemas.OpenAI, bc.model, limits.Limits())
 			}
 		})
 	}
