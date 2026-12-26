@@ -1834,7 +1834,7 @@ func computeImageCost(pricing *configstoreTables.TableModelPricing, imageUsage *
 	}
 
 	tierTokens := imageInputTierTokens(imageUsage)
-	width, height := parseImageDimensions(imageSize)
+	width, height := parseImageSize(imageSize)
 	pixels := width * height
 	inputCost := computeImageInputCost(pricing, imageUsage, tierTokens, pixels, tier)
 	outputCost := computeImageOutputCost(pricing, imageUsage, tierTokens, width, height, pixels, imageQuality, tier)
@@ -2743,6 +2743,35 @@ func parseImageDimensions(size string) (int, int) {
 	}
 	return w, h
 }
+
+// parseImageSize resolves the size an image response reports to the width and height pricing
+// uses. It reads an explicit "WxH" size as is. Providers that take a resolution tier instead
+// (OpenRouter's "512", "1K", "2K", "4K", "1.5K"; Seedream's "2K") echo the tier, which has no
+// dimensions of its own, so a tier is priced as its nominal square: "1K" is 1024x1024 and a bare
+// number is taken as pixels ("512" is 512x512). Without this a pixel-priced row would bill a
+// tiered request at zero. Returns 0, 0 for an empty or unrecognised size.
+func parseImageSize(size string) (int, int) {
+	// OpenRouter accepts "1024X1024" and " 1024x1024 " and sends them as "1024x1024", but the
+	// response carries the caller's spelling.
+	size = strings.ToLower(strings.TrimSpace(size))
+	if width, height := parseImageDimensions(size); width > 0 {
+		return width, height
+	}
+	tier := strings.TrimSpace(size)
+	scale := 1.0
+	if trimmed, found := strings.CutSuffix(strings.ToLower(tier), "k"); found {
+		tier, scale = trimmed, 1024
+	}
+	value, err := strconv.ParseFloat(tier, 64)
+	if err != nil || !(value > 0 && value*scale <= maxImageTierEdge) {
+		return 0, 0
+	}
+	edge := int(value*scale + 0.5)
+	return edge, edge
+}
+
+// maxImageTierEdge bounds a resolution tier, 16K, so a malformed size cannot overflow the pixel count.
+const maxImageTierEdge = 16 * 1024
 
 // parseImagePixels parses a size string like "1024x1024" into total pixel count.
 // Returns 0 if the size string is empty or malformed.
