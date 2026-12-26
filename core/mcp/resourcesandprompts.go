@@ -542,7 +542,9 @@ func runOnClient[T any](m *MCPManager, ctx *schemas.BifrostContext, req *schemas
 		timeout := m.toolsManager.executionTimeout(state.ExecutionConfig)
 		callCtx, cancel := context.WithTimeout(gateCtx, timeout)
 		defer cancel()
-		conn, release, err := m.AcquireClientConn(gateCtx, state)
+		// Acquire under the same budget as the read: a per-call client dials
+		// and initializes here, and that handshake is part of the call.
+		conn, release, err := m.AcquireClientConn(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), state)
 		if err != nil {
 			return zero, err
 		}

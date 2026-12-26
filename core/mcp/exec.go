@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -212,9 +213,27 @@ func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *
 	if state.State == schemas.MCPConnectionStateNeedsReauth {
 		return nil, nil, schemas.ChatTool{}, nil, fmt.Errorf("tool '%s' is unavailable: client %s needs re-authorization (its admin credential expired or was revoked)", toolName, clientName)
 	}
-	conn, release, err := m.AcquireClientConn(ctx, state)
+	// A per-call client dials and initializes on every tool call, before
+	// executeToolInternal applies the tool execution timeout. Bound that
+	// handshake by the same timeout so a stalled upstream cannot hold the
+	// call for the longer connection-establish budget. The timeout context
+	// stays live until release: the ephemeral client was started with it.
+	acquireCtx := ctx
+	releaseAcquire := func() {}
+	if m.credStore.RequiresPerCallConnection(state.ExecutionConfig) {
+		var cancel context.CancelFunc
+		acquireCtx, cancel = schemas.NewBifrostContextWithTimeout(ctx, m.toolsManager.executionTimeout(state.ExecutionConfig))
+		releaseAcquire = cancel
+	}
+	conn, release, err := m.AcquireClientConn(acquireCtx, state)
 	if err != nil {
+		releaseAcquire()
 		return nil, nil, schemas.ChatTool{}, nil, err
+	}
+	origRelease := release
+	release = func() {
+		origRelease()
+		releaseAcquire()
 	}
 	return state, conn, resolvedTool, release, nil
 }

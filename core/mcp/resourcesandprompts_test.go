@@ -1015,3 +1015,75 @@ func TestResourcesAndPrompts_SharedURIReadGoesToTheReachableServer(t *testing.T)
 	assert.Equal(t, "# Handbook", result.Contents[0].(mcpgo.TextResourceContents).Text)
 	assert.Equal(t, "b", pipeline.servedBy, "the response names the server that answered")
 }
+
+// A per-call HTTP client dials on every resource or prompt read. A hung
+// initialize is part of that read, so it must stop at the client's tool
+// execution timeout rather than the longer connection-establish budget.
+func TestResourcesAndPrompts_PerCallHungInitializeStopsAtToolTimeout(t *testing.T) {
+	inner := server.NewStreamableHTTPServer(newResourcesPromptsUpstream())
+	var hang atomic.Bool
+	var handshakeHits atomic.Int32
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		if hang.Load() {
+			if isMCPHandshake(string(body)) {
+				handshakeHits.Add(1)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{
+		ToolManagerConfig: &schemas.MCPToolManagerConfig{ToolExecutionTimeout: schemas.Duration(5 * time.Second)},
+	}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "read-hang-id", Name: "readhang", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone,
+		NeedsSessionStickiness: schemas.Ptr(false),
+		ToolsToExecute:         []string{"*"}, ToolExecutionTimeout: time.Second,
+	}
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.True(t, m.credStore.RequiresPerCallConnection(config), "fixture check: the client must dial per call")
+	hang.Store(true)
+
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelCall()
+	ctx := schemas.NewBifrostContext(callCtx, schemas.NoDeadline)
+
+	start := time.Now()
+	_, bErr := m.ReadResource(ctx, "file:///handbook.md")
+	elapsed := time.Since(start)
+	require.NotNil(t, bErr, "a hung per-call initialize must fail the resource read")
+	assert.Contains(t, bErr.GetErrorString(), "failed to establish ephemeral MCP connection")
+	assert.NotContains(t, bErr.GetErrorString(), "not found")
+	assert.Less(t, elapsed, 3*time.Second, "per-call initialize must stop at the 1s client timeout, took %v: %v", elapsed, bErr)
+	require.Greater(t, handshakeHits.Load(), int32(0), "hung handshake never reached the mock server for the resource read")
+
+	beforePrompt := handshakeHits.Load()
+	start = time.Now()
+	_, bErr = m.GetPrompt(ctx, "readhang-review", map[string]string{"diff": "+1"})
+	elapsed = time.Since(start)
+	require.NotNil(t, bErr, "a hung per-call initialize must fail the prompt read")
+	assert.Contains(t, bErr.GetErrorString(), "failed to establish ephemeral MCP connection")
+	assert.NotContains(t, bErr.GetErrorString(), "not found")
+	assert.Less(t, elapsed, 3*time.Second, "per-call initialize must stop at the 1s client timeout, took %v: %v", elapsed, bErr)
+	require.Greater(t, handshakeHits.Load(), beforePrompt, "hung handshake never reached the mock server for the prompt read")
+}
+
+// isMCPHandshake reports whether body is the first JSON-RPC request of a
+// per-call dial: legacy initialize, or server/discover on the modern revision.
+func isMCPHandshake(body string) bool {
+	return strings.Contains(body, `"method":"initialize"`) || strings.Contains(body, `"method":"server/discover"`)
+}

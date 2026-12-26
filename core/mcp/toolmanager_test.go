@@ -1938,3 +1938,58 @@ func TestGetToolPerClient_AppOnlyToolsOfPerUserClients(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "only callable from an MCP App")
 }
+
+// A per-call HTTP client dials on every tool call. A hung initialize is part of
+// that call, so it must stop at the client's tool execution timeout rather than
+// the longer connection-establish budget.
+func TestExecuteChatTool_PerCallHungInitializeStopsAtToolTimeout(t *testing.T) {
+	s := server.NewMCPServer("init-hang-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	inner := server.NewStreamableHTTPServer(s)
+	var hang atomic.Bool
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hang.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{
+		ToolManagerConfig: &schemas.MCPToolManagerConfig{ToolExecutionTimeout: schemas.Duration(time.Second)},
+	}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "init-hang-id", Name: "inithang", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone,
+		NeedsSessionStickiness: schemas.Ptr(false),
+		ToolsToExecute:         []string{"*"}, ToolExecutionTimeout: time.Second,
+	}
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.True(t, m.credStore.RequiresPerCallConnection(config), "fixture check: the client must dial per call")
+	hang.Store(true)
+
+	toolName := "inithang-echo"
+	// Cap the wait so a regression fails in seconds rather than sitting on the
+	// 30s connection-establish budget. The assertion still requires the 1s
+	// tool timeout, not this outer deadline, to be what stops the call.
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelCall()
+	start := time.Now()
+	_, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: "{}"},
+	})
+	elapsed := time.Since(start)
+	require.NotNil(t, bErr, "a hung per-call initialize must fail the tool call")
+	assert.Less(t, elapsed, 3*time.Second, "per-call initialize must stop at the 1s tool timeout, took %v: %v", elapsed, bErr)
+}
