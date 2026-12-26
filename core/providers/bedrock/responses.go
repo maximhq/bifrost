@@ -1813,12 +1813,41 @@ const bedrockConverseStreamSweepInterval = time.Second
 type bedrockConverseStreamState struct {
 	owner                 *schemas.BifrostContext
 	stopCleanup           func() bool
+	cleanupCancelled      bool
 	mu                    sync.Mutex
 	blockIndices          map[string]int
 	webSearchStartIndices map[string]int
 	pendingWebSearch      map[string]string
 	nextBlockIndex        int
 	sawToolInputDelta     map[int]bool
+}
+
+func (s *bedrockConverseStreamState) setStopCleanup(fn func() bool) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.cleanupCancelled {
+		s.mu.Unlock()
+		fn()
+		return
+	}
+	s.stopCleanup = fn
+	s.mu.Unlock()
+}
+
+func (s *bedrockConverseStreamState) cancelCleanup() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cleanupCancelled = true
+	fn := s.stopCleanup
+	s.stopCleanup = nil
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func sweepFinishedBedrockConverseStreamStates() {
@@ -1831,8 +1860,8 @@ func sweepFinishedBedrockConverseStreamStates() {
 	bedrockConverseStreamStates.Range(func(key, value any) bool {
 		state, _ := value.(*bedrockConverseStreamState)
 		if state == nil || state.owner == nil || state.owner.Err() != nil {
-			if bedrockConverseStreamStates.CompareAndDelete(key, value) && state != nil && state.stopCleanup != nil {
-				state.stopCleanup()
+			if bedrockConverseStreamStates.CompareAndDelete(key, value) && state != nil {
+				state.cancelCleanup()
 			}
 		}
 		return true
@@ -1891,9 +1920,9 @@ func getOrCreateBedrockConverseStreamState(ctx *schemas.BifrostContext) *bedrock
 	}
 	if root != nil {
 		finalKey := key
-		state.stopCleanup = context.AfterFunc(root, func() {
+		state.setStopCleanup(context.AfterFunc(root, func() {
 			bedrockConverseStreamStates.CompareAndDelete(finalKey, state)
-		})
+		}))
 	}
 	sweepFinishedBedrockConverseStreamStates()
 	return state
@@ -1913,8 +1942,8 @@ func ReleaseBedrockConverseStreamState(ctx *schemas.BifrostContext) {
 	root := ctx.Root()
 	if existing, ok := bedrockConverseStreamStates.Load(key); ok {
 		if state, ok := existing.(*bedrockConverseStreamState); ok && state != nil && state.owner == root {
-			if bedrockConverseStreamStates.CompareAndDelete(key, existing) && state.stopCleanup != nil {
-				state.stopCleanup()
+			if bedrockConverseStreamStates.CompareAndDelete(key, existing) {
+				state.cancelCleanup()
 			}
 		}
 	}
@@ -2301,14 +2330,14 @@ func ToBedrockConverseStreamResponseWithContext(ctx *schemas.BifrostContext, bif
 			blockKey := bedrockConverseBlockKey(bifrostResp)
 			startIdx, hasStart := state.webSearchStartIndexFor(itemKey)
 			if !hasStart {
-				var hasQuery bool
+				var wsAction *schemas.ResponsesWebSearchToolCallAction
 				if bifrostResp.Item.ResponsesToolMessage != nil &&
-					bifrostResp.Item.ResponsesToolMessage.Action != nil &&
-					bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
-					q := bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query
-					hasQuery = q != nil && *q != ""
+					bifrostResp.Item.ResponsesToolMessage.Action != nil {
+					wsAction = bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction
 				}
-				if !hasQuery {
+				hasQuery := wsAction != nil && wsAction.Query != nil && *wsAction.Query != ""
+				isNativeSearch := bifrostResp.BedrockContentBlockIndex != nil && wsAction != nil && wsAction.Type == "search"
+				if !hasQuery && !isNativeSearch {
 					// No tool block was opened and no query arrived (e.g. open_page).
 					state.takePendingWebSearch(itemKey, blockKey)
 					return nil, nil

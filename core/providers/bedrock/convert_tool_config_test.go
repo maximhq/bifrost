@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3481,4 +3482,138 @@ func convertNovaStreamChunk(t *testing.T, ctx *schemas.BifrostContext, resp *sch
 		t.Fatalf("expected *BedrockStreamEvent, got %T", out)
 	}
 	return ev
+}
+
+func TestToBedrockConverseStreamResponse_ContextFreeNativeNovaGroundingStop(t *testing.T) {
+	t.Run("queryless_native_nova_grounding_emits_stop", func(t *testing.T) {
+		wsType := schemas.ResponsesMessageTypeWebSearchCall
+		startEv, err := ToBedrockConverseStreamResponse(&schemas.BifrostResponsesStreamResponse{
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex:              schemas.Ptr(0),
+			ContentIndex:             schemas.Ptr(1),
+			BedrockContentBlockIndex: schemas.Ptr(1),
+			ItemID:                   schemas.Ptr("tooluse_native_1"),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("tooluse_native_1"),
+				Type: &wsType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("tooluse_native_1"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("OutputItemAdded failed: %v", err)
+		}
+		if startEv == nil || startEv.Start == nil || startEv.Start.ToolUse == nil {
+			t.Fatalf("expected contentBlockStart for native nova_grounding, got %+v", startEv)
+		}
+		if startEv.ContentBlockIndex == nil || *startEv.ContentBlockIndex != 1 {
+			t.Fatalf("expected start ContentBlockIndex=1, got %v", startEv.ContentBlockIndex)
+		}
+
+		doneEvents := emitNovaGroundingDoneEvents(0, 1, "tooluse_native_1", nil, "", 2)
+		var doneEv *BedrockStreamEvent
+		for _, ev := range doneEvents {
+			out, err := ToBedrockConverseStreamResponse(ev)
+			if err != nil {
+				t.Fatalf("ToBedrockConverseStreamResponse(%s) failed: %v", ev.Type, err)
+			}
+			if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
+				doneEv = out
+			}
+		}
+		if doneEv == nil || !doneEv.ContentBlockStop {
+			t.Fatalf("expected contentBlockStop for context-free native nova_grounding, got %+v", doneEv)
+		}
+		if doneEv.ContentBlockIndex == nil || *doneEv.ContentBlockIndex != 1 {
+			t.Fatalf("expected stop ContentBlockIndex=1, got %v", doneEv.ContentBlockIndex)
+		}
+	})
+
+	t.Run("context_free_queryless_open_page_remains_omitted", func(t *testing.T) {
+		openPageAction := &schemas.ResponsesToolMessageActionStruct{
+			ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+				Type: "open_page",
+				URL:  schemas.Ptr("https://example.com"),
+			},
+		}
+		startEv, err := ToBedrockConverseStreamResponse(&schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_open_page_nil_ctx"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: openPageAction,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("OutputItemAdded failed: %v", err)
+		}
+		if startEv != nil && startEv.Start != nil {
+			t.Fatalf("expected no start for queryless open_page, got %+v", startEv)
+		}
+
+		doneEv, err := ToBedrockConverseStreamResponse(&schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_open_page_nil_ctx"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: openPageAction,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("OutputItemDone failed: %v", err)
+		}
+		if doneEv != nil && doneEv.ContentBlockStop {
+			t.Fatalf("expected no contentBlockStop for queryless open_page, got %+v", doneEv)
+		}
+	})
+}
+
+func TestBedrockConverseStreamState_ConcurrentCreateCancelRelease(t *testing.T) {
+	const workers = 16
+	const iterations = 100
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				baseCtx, cancel := context.WithCancel(context.Background())
+				ctx := schemas.NewBifrostContext(baseCtx, schemas.NoDeadline)
+				reqID := fmt.Sprintf("req-concurrent-%d-%d", worker%4, i%5)
+				ctx.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+
+				var inner sync.WaitGroup
+				inner.Add(3)
+				go func() {
+					defer inner.Done()
+					_ = getOrCreateBedrockConverseStreamState(ctx)
+				}()
+				go func() {
+					defer inner.Done()
+					cancel()
+					bedrockConverseStreamLastSweep.Store(0)
+					sweepFinishedBedrockConverseStreamStates()
+				}()
+				go func() {
+					defer inner.Done()
+					ReleaseBedrockConverseStreamState(ctx)
+				}()
+				inner.Wait()
+				ReleaseBedrockConverseStreamState(ctx)
+			}
+		}(w)
+	}
+	wg.Wait()
 }
