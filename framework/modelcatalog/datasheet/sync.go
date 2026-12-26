@@ -18,6 +18,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 const (
@@ -87,15 +88,36 @@ func FeedHTTPClient(timeout time.Duration, publicOnly bool) *http.Client {
 	return NewHTTPClient(timeout)
 }
 
-// SyncFromURL fetches the upstream pricing datasheet, persists it to the DB
-// (when configStore != nil), and refreshes the in-memory cache + derived
-// datasheet view. On URL failure it falls back to existing DB records when
-// any exist, otherwise propagates the error.
-//
-// The composer owns the distributed lock, the ticker, and the after-sync
-// gossip hook — none of that lives here. SyncFromURL is the pure
-// "URL → DB → memory" step.
+// feedRequestError keeps the host and transport cause without logging a signed
+// request URL. An invalid redirect can also put the Location in the cause.
+func feedRequestError(host string, err error) error {
+	if requestErr, ok := errors.AsType[*url.Error](err); ok {
+		err = requestErr.Err
+	}
+	if msg := err.Error(); strings.ContainsAny(msg, "?#") || strings.Contains(msg, "://") || strings.Contains(msg, "Location header") {
+		return fmt.Errorf("request to %s failed", host)
+	}
+	return fmt.Errorf("%s: %w", host, err)
+}
+
+// SyncMode determines whether a failed download can fall back to stored rows.
+type SyncMode uint8
+
+const (
+	AutomaticSync SyncMode = iota
+	ManualSync
+)
+
+// SyncFromURL refreshes pricing with the automatic sync's database fallback.
 func (s *Store) SyncFromURL(ctx context.Context) error {
+	_, err := s.BeginSync().SyncPricing(ctx, AutomaticSync, nil)
+	return err
+}
+
+// SyncPricing reports whether it wrote fresh prices. A committed batch counts
+// even if reloading the local cache fails. onCommit runs before that reload.
+func (a SyncAttempt) SyncPricing(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
+	s := a.store
 	// Only the fetch is bounded so a hung URL cannot starve the DB fallback below.
 	fetchCtx, cancel := context.WithTimeout(ctx, pricingFetchTimeout)
 	pricingData, err := withRetries(fetchCtx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
@@ -103,20 +125,30 @@ func (s *Store) SyncFromURL(ctx context.Context) error {
 	})
 	cancel()
 	if err != nil {
+		if mode == ManualSync {
+			return false, fmt.Errorf("failed to download pricing data: %w", err)
+		}
 		// URL failed — fall back to existing DB records when we have them.
 		if s.configStore != nil {
 			records, dbErr := s.configStore.GetModelPrices(ctx)
 			if dbErr != nil {
-				return fmt.Errorf("failed to load pricing data from URL (%v) and failed to get pricing records: %w", err, dbErr)
+				return false, fmt.Errorf("failed to load pricing data from URL (%v) and failed to get pricing records: %w", err, dbErr)
 			}
 			if len(records) > 0 {
 				if s.logger != nil {
 					s.logger.Warn("failed to fetch pricing from URL, falling back to existing database records: %v", err)
 				}
-				return nil
+				return false, nil
 			}
 		}
-		return fmt.Errorf("failed to load pricing data from URL and no existing data available: %w", err)
+		return false, fmt.Errorf("failed to load pricing data from URL and no existing data available: %w", err)
+	}
+	if len(pricingData) == 0 {
+		if mode == ManualSync {
+			return false, errors.New("pricing datasheet contains no records")
+		}
+		// Without a database, applying an empty feed would erase the last good prices.
+		return false, nil
 	}
 
 	if s.configStore != nil {
@@ -124,22 +156,31 @@ func (s *Store) SyncFromURL(ctx context.Context) error {
 		// below issues multi-row ON CONFLICT statements, and PostgreSQL rejects a
 		// statement whose VALUES list hits the same conflict target twice.
 		records := s.resolvePricingRows(pricingData)
-		if err := s.configStore.UpsertModelPricesBatch(ctx, records); err != nil {
-			return fmt.Errorf("failed to sync pricing data to database: %w", err)
+		if err := a.commit(func() error {
+			return s.configStore.UpsertModelPricesBatch(ctx, records)
+		}); err != nil {
+			return false, fmt.Errorf("failed to sync pricing data to database: %w", err)
 		}
 
-		if err := s.LoadFromDB(ctx); err != nil {
-			return fmt.Errorf("failed to reload pricing cache: %w", err)
+		if onCommit != nil {
+			onCommit()
 		}
-	} else {
-		// No config store — apply the parsed data directly to in-memory state.
-		s.applyPricingData(pricingData)
+		// A full table read can fail but has no missing-row case. Retry the
+		// read alone so a transient failure never repeats the batch write.
+		_, err := livestore.RetryRead(ctx, func(ctx context.Context) (bool, error) {
+			return true, s.LoadFromDB(ctx)
+		}, livestore.RetryWriteErrors())
+		if err != nil {
+			return true, fmt.Errorf("failed to reload pricing cache: %w", err)
+		}
+	} else if err := a.publishPricing(pricingData); err != nil {
+		return false, err
 	}
 
 	if s.logger != nil {
 		s.logger.Debug("successfully synced %d pricing records", len(pricingData))
 	}
-	return nil
+	return true, nil
 }
 
 // pricingCandidate is one datasheet row competing for a stored key. Only the datasheet key is
@@ -260,6 +301,12 @@ func (s *Store) LoadFromDB(ctx context.Context) error {
 	if s.configStore == nil {
 		return nil
 	}
+	// Serialize snapshots through publication. A canceled reload can leave
+	// the queue while another caller is still reading its snapshot.
+	if err := s.pricingLoad.Acquire(ctx, 1); err != nil {
+		return fmt.Errorf("waiting to reload pricing: %w", err)
+	}
+	defer s.pricingLoad.Release(1)
 	records, err := s.configStore.GetModelPrices(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load pricing from database: %w", err)
@@ -278,14 +325,21 @@ func (s *Store) LoadFromDB(ctx context.Context) error {
 // LoadFromURLIntoMemory loads pricing from the URL directly into memory
 // (no DB). Used when the composer was built without a config store.
 func (s *Store) LoadFromURLIntoMemory(ctx context.Context) error {
+	attempt := s.BeginSync()
 	pricingData, err := withRetries(ctx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]Entry, error) {
 		return s.loadPricingFromURL(ctx)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to load pricing data from URL: %w", err)
 	}
-	s.applyPricingData(pricingData)
-	return nil
+	return attempt.publishPricing(pricingData)
+}
+
+func (a SyncAttempt) publishPricing(data map[string]Entry) error {
+	return a.commit(func() error {
+		a.store.applyPricingData(data)
+		return nil
+	})
 }
 
 // applyPricingData replaces the in-memory pricing cache + datasheet view
@@ -332,7 +386,7 @@ func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse pricing URL: %w", err)
+		return nil, errors.New("failed to parse pricing URL")
 	}
 
 	var data []byte
@@ -354,11 +408,11 @@ func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error
 		client := FeedHTTPClient(DefaultPricingTimeout, publicOnly)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+			return nil, fmt.Errorf("failed to create HTTP request: %w", feedRequestError(parsed.Host, err))
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("failed to download pricing data: %w", err)
+			return nil, fmt.Errorf("failed to download pricing data: %w", feedRequestError(parsed.Host, err))
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {

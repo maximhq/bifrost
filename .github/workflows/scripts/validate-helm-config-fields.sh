@@ -262,6 +262,18 @@ render_config "$TMPDIR/values-framework.yaml"
 assert_field_value 'framework.pricing.pricing_url' '.framework.pricing.pricing_url' '"https://custom-pricing.example.com/data.json"'
 assert_field_value 'framework.pricing.pricing_sync_interval' '.framework.pricing.pricing_sync_interval' '7200'
 
+cat > "$TMPDIR/values-pricing-disabled.yaml" << 'VALS'
+bifrost:
+  framework:
+    pricing:
+      pricingUrl: ""
+      modelParametersUrl: ""
+      pricingSyncInterval: 0
+VALS
+
+render_config "$TMPDIR/values-pricing-disabled.yaml"
+assert_field_value 'disabled pricing sync' '.framework.pricing.pricing_sync_interval' '0'
+
 ###############################################################################
 # 3. Providers (standard, azure, vertex, bedrock, network/concurrency/proxy)
 ###############################################################################

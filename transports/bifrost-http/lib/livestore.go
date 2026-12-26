@@ -295,7 +295,7 @@ func (b *bootConfig) uniqueKeyIDs() error {
 func RefreshRetry() []livestore.RefreshOption {
 	return []livestore.RefreshOption{
 		livestore.RetryMissing(DBLookupMaxRetries, DBLookupDelay),
-		livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait),
+		livestore.RetryWriteErrors(),
 	}
 }
 

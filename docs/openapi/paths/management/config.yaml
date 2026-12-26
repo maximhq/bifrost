@@ -224,7 +224,26 @@ force-sync-pricing:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Force pricing sync
     description: |
-      Triggers an immediate pricing sync and resets the pricing sync timer.
+      Requests an immediate sync of pricing and model parameters, even when pricing_sync_interval is 0.
+      A manual sync leaves the automatic sync setting unchanged.
+      Both feeds must sync for HTTP 200. If either feed fails or is skipped, the request returns HTTP 500.
+      A closed sync gate prevents the node from fetching a feed even when the source is healthy.
+      Bifrost keeps any committed rows even if the request fails.
+
+      Bifrost OSS does not notify peers. Other nodes must reload independently, even if they share the database.
+      In a cluster, Bifrost Enterprise notifies peers once to reload both feeds if either feed
+      commits rows, even if the values are unchanged. If neither feed writes rows, it sends no notification.
+
+      Bifrost OSS keeps audit changes only in the request context.
+      With audit logging enabled, Bifrost Enterprise records `pricing.synced` after a full sync.
+      If the request fails after a write, `pricing.partially_synced` identifies which feeds
+      committed rows. A request that writes no rows produces neither pricing event.
+
+      | Cause of HTTP 500 | Example `error` object |
+      | --- | --- |
+      | The model catalog was unavailable or a feed failed to sync | `{"message":"failed to force pricing sync"}` |
+      | The node skipped a feed because its sync gate was closed | `{"message":"failed to force pricing sync"}` |
+      | After saving prices, Bifrost failed to reload base prices or refresh pricing overrides | `{"code":"saved_not_applied","message":"Pricing updated in database but failed to reload in-memory state"}` |
     tags:
       - Configuration
     security:
@@ -232,13 +251,20 @@ force-sync-pricing:
       - BasicAuth: []
     responses:
       '200':
-        description: Pricing sync triggered successfully
+        description: Pricing and model parameters synced successfully
         content:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/SuccessResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+        description: |
+          The model catalog was unavailable, a feed failed to sync, or a feed was skipped
+          because the node's sync gate was closed. Bifrost keeps any committed rows.
+          If `error.code` is `saved_not_applied`, Bifrost saved the prices but failed
+          to reload the base prices or refresh pricing overrides. If the override
+          refresh failed, the new base prices are already in memory and the previous
+          overrides may still apply.
       '503':
         description: Config store not available
         content:

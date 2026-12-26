@@ -1394,6 +1394,31 @@ func TestUpdateConfig_MarksAPISavedURLsPublicOnly(t *testing.T) {
 	assert.False(t, runtime.MCPLibraryURLPublicOnly)
 }
 
+func TestUpdateConfig_PricingSyncInterval(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	put := func(seconds int64) *fasthttp.RequestCtx {
+		ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"framework_config":{"pricing_sync_interval":%d}}`, seconds))
+		h.updateConfig(ctx)
+		return ctx
+	}
+	for _, seconds := range []int64{0, modelcatalog.MinimumPricingSyncIntervalSec, 86400, 9223372036} {
+		ctx := put(seconds)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "%d seconds: %s", seconds, ctx.Response.Body())
+		persisted, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		require.Equal(t, seconds, *persisted.PricingSyncInterval)
+		require.Equal(t, seconds, *cfg.FrameworkSettings().Pricing.PricingSyncInterval)
+	}
+	for _, seconds := range []int64{-1, 1, modelcatalog.MinimumPricingSyncIntervalSec - 1, 9223372037, 1 << 55} {
+		ctx := put(seconds)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "%d seconds: %s", seconds, ctx.Response.Body())
+		require.Contains(t, string(ctx.Response.Body()), "pricing sync interval")
+	}
+}
+
 // TestUpdateConfig_MCPLibrarySyncInterval pins /api/config to the config.json
 // contract for mcp_library_sync_interval: 0 (sync disabled) or at least 3600
 // seconds. Anything else is refused rather than stored.

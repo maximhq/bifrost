@@ -18,15 +18,15 @@ Bifrost computes request costs using a built-in pricing catalog that is automati
 
 ## Pricing data source
 
-Before configuring overrides, Bifrost needs a pricing catalog to work from. By default it ships with built-in prices and syncs them every 24 hours. You can point it at a custom pricing URL if you maintain your own datasheet.
+By default, Bifrost syncs pricing and model parameters at startup and every 24 hours. You can point it at a custom pricing URL if you maintain your own datasheet. With automatic sync disabled, Bifrost loads existing rows from the config store. On a new installation, run a manual sync to populate the catalog.
 
 <Tabs group="pricing-source">
 <Tab title="Web UI">
 
 1. Navigate to **Models** in the sidebar
-2. Click the **Pricing Settings** tab
+2. Open **Model Settings**
 3. Enter your pricing datasheet URL in the **Pricing Datasheet URL** field
-4. Set the **Pricing Sync Interval** (in hours)
+4. Set the **Pricing Sync Interval** in hours. Enter `0` to update pricing and model parameters only when you select **Force Sync Now**.
 5. Click **Save**
 
 </Tab>
@@ -54,7 +54,7 @@ Before configuring overrides, Bifrost needs a pricing catalog to work from. By d
 |-------|------|----------|---------|-------------|
 | `pricing_url` | string (URI) | No | built-in | URL of the pricing datasheet. Supports `http://`, `https://`, and (in `config.json` only) `file://` |
 | `model_parameters_url` | string (URI) | No | built-in | URL of the model parameters datasheet. Supports `http://`, `https://`, and (in `config.json` only) `file://` |
-| `pricing_sync_interval` | integer | No | `86400` | Sync interval in seconds. Minimum `3600` (1 hour) |
+| `pricing_sync_interval` | integer | No | `86400` | Seconds between pricing and model parameter syncs. Use `0` to skip startup and background syncs or `3600` (1 hour) to `9223372036` to enable them. |
 
 </Tab>
 </Tabs>

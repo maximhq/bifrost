@@ -57,6 +57,15 @@ func (s *Store) LoadModelParamsFromDB(ctx context.Context) (int, error) {
 // persists to DB (when configStore != nil), and refreshes the in-memory
 // indexes. On URL failure it falls back to DB records when any exist.
 func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
+	_, err := s.BeginSync().SyncModelParameters(ctx, AutomaticSync, nil)
+	return err
+}
+
+// SyncModelParameters reports whether it wrote fresh parameters. Falling back
+// to stored rows or keeping all existing rows leaves updated false.
+// onCommit runs after a nonempty batch commits, before publication in memory.
+func (a SyncAttempt) SyncModelParameters(ctx context.Context, mode SyncMode, onCommit func()) (updated bool, err error) {
+	s := a.store
 	if s.logger != nil {
 		s.logger.Debug("starting model parameters synchronization")
 	}
@@ -68,19 +77,22 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 	})
 	cancel()
 	if err != nil {
+		if mode == ManualSync {
+			return false, fmt.Errorf("failed to download model parameters: %w", err)
+		}
 		if s.configStore != nil {
 			rows, dbErr := s.configStore.GetModelParameters(ctx)
 			if dbErr != nil {
-				return fmt.Errorf("failed to load model parameters from URL (%v) and failed to get model parameters records: %w", err, dbErr)
+				return false, fmt.Errorf("failed to load model parameters from URL (%v) and failed to get model parameters records: %w", err, dbErr)
 			}
 			if len(rows) > 0 {
 				if s.logger != nil {
 					s.logger.Error("failed to load model parameters from URL, falling back to existing database records: %v", err)
 				}
-				return nil
+				return false, nil
 			}
 		}
-		return fmt.Errorf("failed to load model parameters from URL and no existing data in database: %w", err)
+		return false, fmt.Errorf("failed to load model parameters from URL and no existing data in database: %w", err)
 	}
 
 	// Reject unusable rows before either persistence or publication. A valid
@@ -93,10 +105,13 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 		}
 	}
 	if len(usableParams) == 0 {
+		if mode == ManualSync {
+			return false, fmt.Errorf("model parameters datasheet contains no usable records")
+		}
 		if s.logger != nil {
 			s.logger.Warn("model-parameters-sync: no usable records in URL feed, keeping existing model parameters and capabilities")
 		}
-		return nil
+		return false, nil
 	}
 
 	s.modelParamsSyncMu.Lock()
@@ -105,7 +120,7 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 	if s.configStore != nil {
 		rows, err := s.configStore.GetModelParameters(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to load model parameters before sync: %w", err)
+			return false, fmt.Errorf("failed to load model parameters before sync: %w", err)
 		}
 		merged := make(map[string]json.RawMessage, len(rows)+len(usableParams))
 		for _, row := range rows {
@@ -127,23 +142,32 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 			})
 			merged[model] = data
 		}
-		if err := s.configStore.UpsertModelParametersBatch(ctx, records); err != nil {
-			return fmt.Errorf("failed to sync model parameters to database: %w", err)
+		if mode == ManualSync && len(records) == 0 {
+			return false, fmt.Errorf("no model parameters could be applied without losing provider metadata")
+		}
+		if err := a.commit(func() error {
+			return s.configStore.UpsertModelParametersBatch(ctx, records)
+		}); err != nil {
+			return false, fmt.Errorf("failed to sync model parameters to database: %w", err)
 		}
 		synced = len(records)
+		if synced > 0 && onCommit != nil {
+			onCommit()
+		}
 		s.applyModelParameters(merged)
-	} else {
-		s.applyModelParameters(usableParams)
+	} else if err := a.publishModelParameters(usableParams); err != nil {
+		return false, err
 	}
 	if s.logger != nil {
 		s.logger.Info("successfully synced %d model parameters records", synced)
 	}
-	return nil
+	return synced > 0, nil
 }
 
 // LoadModelParamsFromURLIntoMemory fetches model parameters from the URL and
 // applies them in-memory only. Used when there's no config store.
 func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
+	attempt := s.BeginSync()
 	paramsData, err := withRetries(ctx, urlFetchMaxRetries, urlFetchMaxBackoff, func() (map[string]json.RawMessage, error) {
 		return s.loadModelParametersFromURL(ctx)
 	})
@@ -152,7 +176,18 @@ func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
 	}
 	s.modelParamsSyncMu.Lock()
 	defer s.modelParamsSyncMu.Unlock()
-	s.applyModelParameters(paramsData)
+	return attempt.publishModelParameters(paramsData)
+}
+
+func (a SyncAttempt) publishModelParameters(data map[string]json.RawMessage) error {
+	var applied int
+	if err := a.commit(func() error {
+		applied = a.store.installModelParameters(data)
+		return nil
+	}); err != nil {
+		return err
+	}
+	a.store.notifyModelParametersApplied(applied)
 	return nil
 }
 
@@ -165,7 +200,7 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse model parameters URL: %w", err)
+		return nil, errors.New("failed to parse model parameters URL")
 	}
 
 	var data []byte
@@ -185,11 +220,11 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 		client := FeedHTTPClient(DefaultModelParametersTimeout, publicOnly)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+			return nil, fmt.Errorf("failed to create HTTP request: %w", feedRequestError(parsed.Host, err))
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("failed to download model parameters data: %w", err)
+			return nil, fmt.Errorf("failed to download model parameters data: %w", feedRequestError(parsed.Host, err))
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
@@ -210,6 +245,13 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 	return paramsData, nil
 }
 
+// responseTypes holds a model's declared outputs and, when text completion
+// is implicit, the pricing key that determines whether it is supported.
+type responseTypes struct {
+	declared             []string
+	completionPricingKey string
+}
+
 // applyModelParameters parses the raw model-parameters JSON and updates:
 //   - supportedResponseTypes (per-model normalized output types)
 //   - supportedParams (per-model accepted request parameter names)
@@ -222,6 +264,12 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 // bootstrap callers can distinguish "DB had rows but all malformed" from
 // "DB had usable rows".
 func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int {
+	applied := s.installModelParameters(paramsData)
+	s.notifyModelParametersApplied(applied)
+	return applied
+}
+
+func (s *Store) installModelParameters(paramsData map[string]json.RawMessage) int {
 	if s.configStore == nil {
 		// No rows to reload from: keep the upstream sheet so an override change
 		// can rebuild the indexes (refreshEntryOverrides).
@@ -230,7 +278,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		s.mu.Unlock()
 	}
 	paramsData, overrideOnly := s.withParamsEntryOverrides(paramsData)
-	newResponseTypes := make(map[string][]string, len(paramsData))
+	newResponseTypes := make(map[string]responseTypes, len(paramsData))
 	newParamsIndex := make(map[string][]string, len(paramsData))
 	newModelKeys := make([]string, 0, len(paramsData))
 	applied := 0
@@ -266,22 +314,16 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 			}
 		}
 
-		// Backfill text_completion when the pricing catalog has a row for it
-		// even though supported_endpoints didn't mention /completions.
-		if !slices.Contains(outputs, "text_completion") {
+		// Pricing and parameters can load in either order. Keep the key so
+		// the fallback follows the current prices, including a later reload.
+		types := responseTypes{declared: outputs}
+		if !slices.Contains(outputs, string(schemas.TextCompletionRequest)) {
 			if provider := gjson.GetBytes(rawData, "provider"); provider.Exists() {
-				key := makeKeyNormalized(model, normalizeProvider(provider.String()), normalizeRequestType(schemas.TextCompletionRequest))
-				s.mu.RLock()
-				_, ok := s.pricingData.Get(key)
-				s.mu.RUnlock()
-				if ok {
-					outputs = append(outputs, "text_completion")
-				}
+				types.completionPricingKey = makeKeyNormalized(model, normalizeProvider(provider.String()), normalizeRequestType(schemas.TextCompletionRequest))
 			}
 		}
-
-		if len(outputs) > 0 {
-			newResponseTypes[model] = outputs
+		if len(outputs) > 0 || types.completionPricingKey != "" {
+			newResponseTypes[model] = types
 		}
 
 		if supported := extractSupportedParams(&caps); len(supported) > 0 {
@@ -310,13 +352,15 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	fillTable(s.paramsOverrideOnly, overrideOnly)
 	s.modelParameterKeys.store(newModelKeys)
 	s.mu.Unlock()
+	return applied
+}
 
+func (s *Store) notifyModelParametersApplied(applied int) {
 	// Anything cached against the previous sheet — records and "no such model"
 	// alike — has to be re-resolved.
-	if s.onModelParametersApplied != nil {
+	if applied > 0 && s.onModelParametersApplied != nil {
 		s.onModelParametersApplied()
 	}
-	return applied
 }
 
 // SetOnModelParametersApplied registers a callback fired after a model-parameters

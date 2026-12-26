@@ -205,7 +205,8 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `pricing_override.created`      | A custom price is set for a model, overriding the synced pricing data.                  |
 | `pricing_override.updated`      | A custom price changes.                                                                 |
 | `pricing_override.deleted`      | A custom price is removed and the model goes back to synced pricing.                    |
-| `pricing.synced`                | An admin forces an immediate sync of pricing data.                                      |
+| `pricing.synced`                | A manual sync successfully updates both pricing and model parameters.                   |
+| `pricing.partially_synced`      | A manual sync fails after at least one feed commits rows. The `pricing_updated` and `model_parameters_updated` flags identify those feeds. |
 
 ### Routing
 

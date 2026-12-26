@@ -105,7 +105,7 @@ type ConfigManager interface {
 	ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ReloadFrameworkConfig re-reads the framework settings record and restarts the refreshers from it.
 	ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error
-	ForceReloadPricing(ctx context.Context) error
+	ForceReloadPricingWithCommit(ctx context.Context, onCommit modelcatalog.PricingCommitFunc) error
 	// ReloadProxyConfig re-reads the global proxy settings record and rebuilds the outbound
 	// clients, providers and relays from it.
 	ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error
@@ -508,10 +508,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Checking the pricing sync interval
-	if payload.FrameworkConfig.PricingSyncInterval != nil && *payload.FrameworkConfig.PricingSyncInterval <= 0 {
-		logger.Warn("pricing sync interval must be greater than 0")
-		SendError(ctx, fasthttp.StatusBadRequest, "pricing sync interval must be greater than 0")
+	if v := payload.FrameworkConfig.PricingSyncInterval; v != nil && *v != modelcatalog.PricingSyncDisabled && (*v < modelcatalog.MinimumPricingSyncIntervalSec || *v > modelcatalog.MaximumPricingSyncIntervalSec) {
+		msg := fmt.Sprintf("pricing sync interval must be 0 (disabled) or between %d and %d seconds", modelcatalog.MinimumPricingSyncIntervalSec, modelcatalog.MaximumPricingSyncIntervalSec)
+		logger.Warn(msg)
+		SendError(ctx, fasthttp.StatusBadRequest, msg)
 		return
 	}
 
@@ -532,8 +532,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, msg)
 		return
 	}
-	// Checking the live models sync interval. Unlike the intervals above, 0 is
-	// accepted: it is the documented way to turn the background refresher off.
+	// The live models refresher has its own minimum interval.
 	if payload.FrameworkConfig.LiveModelsSyncInterval != nil {
 		interval := *payload.FrameworkConfig.LiveModelsSyncInterval
 		if interval < 0 {
@@ -1500,14 +1499,50 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	})
 }
 
-// forceSyncPricing triggers an immediate pricing sync and resets the pricing sync timer
+// pricingSyncContext protects fasthttp's user values while the request
+// goroutine records a commit and the other feed still reads the context.
+type pricingSyncContext struct {
+	context.Context
+	mu sync.RWMutex
+}
+
+func (c *pricingSyncContext) Value(key any) any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Context.Value(key)
+}
+
+// forceSyncPricing audits the feeds that committed, even when the request fails.
 func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
-	if err := h.manager.ForceReloadPricing(ctx); err != nil {
+	syncCtx := &pricingSyncContext{Context: ctx}
+	var audit *lib.AuditRecord
+	after := map[string]bool{"forced": true}
+	onCommit := func(pricing, params bool) {
+		syncCtx.mu.Lock()
+		defer syncCtx.mu.Unlock()
+		after["pricing_updated"] = pricing
+		after["model_parameters_updated"] = params
+		if audit == nil {
+			audit = lib.RecordAuditChange(ctx, "pricing.partially_synced", "pricing", "pricing", "Pricing", nil, after)
+		} else {
+			audit.SetAfter(after)
+		}
+	}
+	if err := h.manager.ForceReloadPricingWithCommit(syncCtx, onCommit); err != nil {
+		if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
+			after["pricing_reload_failed"] = true
+			audit.SetAfter(after)
+		}
 		logger.Warn("failed to force pricing sync: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to force pricing sync: %v", err))
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Pricing updated")
+			return
+		}
+		// Fetch errors can include a local path or credentials in a feed URL.
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to force pricing sync")
 		return
 	}
-	lib.RecordAuditChange(ctx, "pricing.synced", "pricing", "pricing", "Pricing", nil, map[string]any{"forced": true})
+	audit.SetOutcome("pricing.synced", map[string]bool{"forced": true})
 
 	ctx.SetStatusCode(fasthttp.StatusOK)
 	SendJSON(ctx, map[string]any{

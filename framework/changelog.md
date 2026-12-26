@@ -1,3 +1,7 @@
+- feat: modelcatalog - set `pricing_sync_interval` to `0` to sync pricing and model parameters only on demand. For explicit intervals, `Init` and `UpdateSyncConfig` accept only zero or 3600 through 9223372036 seconds [@Constantine3](https://github.com/Constantine3)
+  <Warning>
+  If your Go application relied on a zero or negative `PricingSyncInterval` for daily sync, pass `nil` or `86400` seconds before upgrading. Zero now disables automatic sync. Negative values cause `Init` and `UpdateSyncConfig` to return an error.
+  </Warning>
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
 - feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project

@@ -42,7 +42,7 @@ managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionTexts	read:
 managerverb	handlers	ComplexitySuggestionManager.RoutingPluginLoaded	read: whether the routing plugin runs
 managerverb	handlers	ComplexitySuggestionManager.StartComplexityImpactCheck	action: queues an impact check job
 managerverb	handlers	ComplexitySuggestionManager.StartComplexitySuggestionRun	action: starts a suggestion run
-managerverb	handlers	ConfigManager.ForceReloadPricing	action: syncs pricing from its source
+managerverb	handlers	ConfigManager.ForceReloadPricingWithCommit	action: syncs pricing and model parameters from their sources and reports each commit
 managerverb	handlers	GovernanceManager.AdoptCalendarAlignmentInMemory	usage: moves open windows onto the calendar grid after the owner's reload
 managerverb	handlers	GovernanceManager.ModelConfigIndexKey	read: the key a model config is indexed under
 managerverb	handlers	GovernanceManager.ResetBudgetUsageInMemory	usage: clears budget usage after the owner's reload

@@ -53,6 +53,7 @@ export class ConfigSettingsPage extends BasePage {
   // Pricing Config
   readonly pricingConfigView: Locator
   readonly pricingDatasheetUrlInput: Locator
+  readonly pricingSyncIntervalInput: Locator
   readonly pricingForceSyncBtn: Locator
   readonly pricingSaveBtn: Locator
 
@@ -126,6 +127,7 @@ export class ConfigSettingsPage extends BasePage {
     // Pricing Config locators
     this.pricingConfigView = page.getByTestId('model-settings-view')
     this.pricingDatasheetUrlInput = page.getByTestId('pricing-datasheet-url-input')
+    this.pricingSyncIntervalInput = page.getByTestId('pricing-sync-interval-input')
     this.pricingForceSyncBtn = page.getByTestId('pricing-force-sync-btn')
     this.pricingSaveBtn = page.getByTestId('model-settings-save-btn')
 
@@ -473,7 +475,7 @@ export class ConfigSettingsPage extends BasePage {
   }
 
   async savePricingConfig(): Promise<void> {
-    // The save re-syncs the pricing datasheet and model parameters before responding, which can take ~10s.
+    // With automatic sync enabled, saving can refresh both datasheets before responding.
     const saved = this.page.waitForResponse(
       (r) => r.url().endsWith('/api/config') && r.request().method() === 'PUT',
       { timeout: 60_000 },

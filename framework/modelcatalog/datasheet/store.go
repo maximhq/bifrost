@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"golang.org/x/sync/semaphore"
 )
 
 // Defaults for sync configuration and timeouts. Exposed so the composer can
@@ -27,7 +28,8 @@ const (
 )
 
 // Config groups the values the composer hands to New / UpdateSyncConfig.
-// Zero values fall back to the Default* constants.
+// Empty URLs use their defaults. The composer supplies DefaultSyncInterval
+// for an omitted interval and zero for manual sync only.
 type Config struct {
 	URL                string
 	ModelParametersURL string
@@ -47,7 +49,7 @@ func (c Config) resolved() Config {
 	if c.ModelParametersURL == "" {
 		c.ModelParametersURL = DefaultModelParametersURL
 	}
-	if c.SyncInterval <= 0 {
+	if c.SyncInterval < 0 {
 		c.SyncInterval = DefaultSyncInterval
 	}
 	return c
@@ -70,10 +72,11 @@ type Store struct {
 	baseModelIndex         *livestore.Table[string, string]                              // model → canonical base name
 	modelKeys              *livestore.Table[string, []string]                            // model|provider| → its pricing keys, sorted
 	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
-	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
+	supportedResponseTypes *livestore.Table[string, responseTypes]                       // model → declared types and optional completion pricing key
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
+	pricingLoad            *semaphore.Weighted                                           // one pricing snapshot through publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so
 	// caches built from the previous sheet can be dropped.
@@ -113,12 +116,14 @@ type Store struct {
 	ignoreProviderCost   *livestore.Table[schemas.ModelProvider, struct{}]
 
 	// Sync configuration owned here so UpdateSyncConfig is atomic w.r.t. the
-	// URL accessors in sync.go. The composer's ticker reads SyncInterval()
-	// and LastSyncedAt() to schedule.
+	// URL accessors in sync.go and the composer's scheduling check.
 	syncCfgMu          sync.RWMutex
 	url                string
 	modelParametersURL string
 	syncInterval       time.Duration
+	syncGeneration     uint64
+	lastPricingAttempt time.Time
+	lastParamsAttempt  time.Time
 	lastSyncedAt       time.Time
 	// Whether url / modelParametersURL was saved through the API (see Config).
 	urlPublicOnly       bool
@@ -139,6 +144,7 @@ func New(configStore configstore.ConfigStore, live *livestore.Store, logger sche
 	s := &Store{
 		configStore:         configStore,
 		logger:              logger,
+		pricingLoad:         semaphore.NewWeighted(1),
 		url:                 cfg.URL,
 		modelParametersURL:  cfg.ModelParametersURL,
 		syncInterval:        cfg.SyncInterval,
@@ -159,6 +165,11 @@ func (s *Store) UpdateSyncConfig(cfg Config) {
 	s.url = cfg.URL
 	s.modelParametersURL = cfg.ModelParametersURL
 	s.syncInterval = cfg.SyncInterval
+	s.syncGeneration++
+	// Each source must complete an attempt under the new settings before
+	// its interval can delay the next scheduled fetch.
+	s.lastPricingAttempt = time.Time{}
+	s.lastParamsAttempt = time.Time{}
 	s.urlPublicOnly = cfg.URLPublicOnly
 	s.paramsURLPublicOnly = cfg.ModelParametersURLPublicOnly
 	s.syncCfgMu.Unlock()
@@ -193,27 +204,96 @@ func (s *Store) ModelParametersURLPublicOnly() bool {
 	return s.paramsURLPublicOnly
 }
 
-// SyncInterval returns the minimum elapsed time between background syncs.
+// SyncInterval returns the minimum elapsed time between background syncs, or zero when disabled.
 func (s *Store) SyncInterval() time.Duration {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()
 	return s.syncInterval
 }
 
-// LastSyncedAt returns the last successful URL→DB sync timestamp; zero
-// before any sync has completed.
+// SyncDue reports whether either feed needs an automatic refresh.
+func (s *Store) SyncDue(now time.Time) bool {
+	pricing, params := s.DueFeeds(now)
+	return pricing || params
+}
+
+// DueFeeds returns the feeds eligible for the next automatic refresh.
+func (s *Store) DueFeeds(now time.Time) (pricing, params bool) {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	if s.syncInterval <= 0 {
+		return false, false
+	}
+	return now.Sub(s.lastPricingAttempt) >= s.syncInterval, now.Sub(s.lastParamsAttempt) >= s.syncInterval
+}
+
+// SyncAttempt ties writes and scheduling to the settings a sync started with.
+// A late result can still notify peers about committed rows, but it cannot
+// postpone a retry under replacement settings.
+type SyncAttempt struct {
+	store      *Store
+	generation uint64
+}
+
+// BeginSync captures the current settings before either feed starts.
+func (s *Store) BeginSync() SyncAttempt {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return SyncAttempt{store: s, generation: s.syncGeneration}
+}
+
+// commit excludes settings changes from the generation check through the
+// batch write or in-memory publication. Fetches and callbacks run outside it.
+func (a SyncAttempt) commit(write func() error) error {
+	s := a.store
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	if s.syncGeneration != a.generation {
+		return fmt.Errorf("datasheet sync settings changed during download")
+	}
+	return write()
+}
+
+// MarkAttempted starts an interval for each feed that wrote or kept its
+// stored rows. A feed that failed before its write remains due.
+func (a SyncAttempt) MarkAttempted(t time.Time, pricing, params bool) {
+	s := a.store
+	s.syncCfgMu.Lock()
+	defer s.syncCfgMu.Unlock()
+	if s.syncGeneration != a.generation {
+		return
+	}
+	if pricing {
+		s.lastPricingAttempt = t
+	}
+	if params {
+		s.lastParamsAttempt = t
+	}
+}
+
+// LastSyncedAt returns the last time both feeds synced successfully.
 func (s *Store) LastSyncedAt() time.Time {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()
 	return s.lastSyncedAt
 }
 
-// MarkSynced records the timestamp of a successful sync — called by the
-// composer's ticker after a successful tick.
+// MarkSynced records a successful sync for the current settings.
 func (s *Store) MarkSynced(t time.Time) {
+	s.BeginSync().MarkSynced(t)
+}
+
+// MarkSynced starts a new interval after a full automatic or manual sync.
+func (a SyncAttempt) MarkSynced(t time.Time) {
+	s := a.store
 	s.syncCfgMu.Lock()
+	defer s.syncCfgMu.Unlock()
+	if s.syncGeneration != a.generation {
+		return
+	}
+	s.lastPricingAttempt = t
+	s.lastParamsAttempt = t
 	s.lastSyncedAt = t
-	s.syncCfgMu.Unlock()
 }
 
 // --- Reads ---
@@ -384,13 +464,19 @@ func (s *Store) DatasheetProviders() []schemas.ModelProvider {
 	return out
 }
 
-// IsRequestTypeSupported checks whether a model declares support for the
-// given request type via the model-parameters datasheet.
+// IsRequestTypeSupported checks declared endpoints and modes. A matching
+// pricing row also establishes text completion support for the model.
 func (s *Store) IsRequestTypeSupported(model string, requestType schemas.RequestType) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	outputs, ok := s.supportedResponseTypes.Get(model)
-	return ok && slices.Contains(outputs, string(requestType))
+	if !ok {
+		return false
+	}
+	if requestType == schemas.TextCompletionRequest && outputs.completionPricingKey != "" {
+		return has(s.pricingData, outputs.completionPricingKey)
+	}
+	return slices.Contains(outputs.declared, string(requestType))
 }
 
 // GetSupportedParameters returns the list of OpenAI-compatible parameter

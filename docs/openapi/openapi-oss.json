@@ -40952,7 +40952,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Settings:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Force pricing sync",
-        "description": "Triggers an immediate pricing sync and resets the pricing sync timer.\n",
+        "description": "Requests an immediate sync of pricing and model parameters, even when pricing_sync_interval is 0.\nA manual sync leaves the automatic sync setting unchanged.\nBoth feeds must sync for HTTP 200. If either feed fails or is skipped, the request returns HTTP 500.\nA closed sync gate prevents the node from fetching a feed even when the source is healthy.\nBifrost keeps any committed rows even if the request fails.\n\nBifrost OSS does not notify peers. Other nodes must reload independently, even if they share the database.\nIn a cluster, Bifrost Enterprise notifies peers once to reload both feeds if either feed\ncommits rows, even if the values are unchanged. If neither feed writes rows, it sends no notification.\n\nBifrost OSS keeps audit changes only in the request context.\nWith audit logging enabled, Bifrost Enterprise records `pricing.synced` after a full sync.\nIf the request fails after a write, `pricing.partially_synced` identifies which feeds\ncommitted rows. A request that writes no rows produces neither pricing event.\n\n| Cause of HTTP 500 | Example `error` object |\n| --- | --- |\n| The model catalog was unavailable or a feed failed to sync | `{\"message\":\"failed to force pricing sync\"}` |\n| The node skipped a feed because its sync gate was closed | `{\"message\":\"failed to force pricing sync\"}` |\n| After saving prices, Bifrost failed to reload base prices or refresh pricing overrides | `{\"code\":\"saved_not_applied\",\"message\":\"Pricing updated in database but failed to reload in-memory state\"}` |\n",
         "tags": [
           "Configuration"
         ],
@@ -40966,7 +40966,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Pricing sync triggered successfully",
+            "description": "Pricing and model parameters synced successfully",
             "content": {
               "application/json": {
                 "schema": {
@@ -40976,7 +40976,7 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "The model catalog was unavailable, a feed failed to sync, or a feed was skipped\nbecause the node's sync gate was closed. Bifrost keeps any committed rows.\nIf `error.code` is `saved_not_applied`, Bifrost saved the prices but failed\nto reload the base prices or refresh pricing overrides. If the override\nrefresh failed, the new base prices are already in memory and the previous\noverrides may still apply.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -113970,7 +113970,16 @@
               "pricing_sync_interval": {
                 "type": "integer",
                 "format": "int64",
-                "description": "Pricing sync interval in seconds"
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 3600,
+                    "maximum": 9223372036
+                  }
+                ],
+                "description": "Pricing and model parameters sync interval in seconds. Set to 0 for manual sync only or 3600 to 9223372036 for automatic sync. Defaults to 86400."
               },
               "model_parameters_url": {
                 "type": "string",
@@ -115553,7 +115562,16 @@
               "pricing_sync_interval": {
                 "type": "integer",
                 "format": "int64",
-                "description": "Pricing sync interval in seconds"
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 3600,
+                    "maximum": 9223372036
+                  }
+                ],
+                "description": "Pricing and model parameters sync interval in seconds. Set to 0 for manual sync only or 3600 to 9223372036 for automatic sync. Defaults to 86400."
               },
               "model_parameters_url": {
                 "type": "string",
