@@ -5152,6 +5152,9 @@ func TestNewLogStoreRejectsRouteOverPrimaryStore(t *testing.T) {
 	gcs := func(bucket string) *objectstore.Config {
 		return &objectstore.Config{Type: objectstore.StoreTypeGCS, Bucket: *schemas.NewSecretVar(bucket)}
 	}
+	r2 := func(bucket, prefix string) *objectstore.Config {
+		return &objectstore.Config{Type: objectstore.StoreTypeR2, Bucket: *schemas.NewSecretVar(bucket), Prefix: prefix}
+	}
 	// account builds an Azure config authenticated by a connection string, which is what names the account.
 	account := func(cfg *objectstore.Config, name, key string) *objectstore.Config {
 		cfg.ConnectionString = schemas.NewSecretVar("DefaultEndpointsProtocol=https;AccountName=" + name + ";AccountKey=" + base64.StdEncoding.EncodeToString([]byte(key)) + ";EndpointSuffix=core.windows.net")
@@ -5226,6 +5229,10 @@ func TestNewLogStoreRejectsRouteOverPrimaryStore(t *testing.T) {
 		{"s3, default endpoint omitted and spelled out", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.amazonaws.com"), true},
 		{"s3, default endpoint omitted and spelled out with a region", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.us-east-1.amazonaws.com"), true},
 		{"s3, two AWS regional endpoints, one bucket namespace", endpoint(s3("logs", ""), "https://s3.us-east-1.amazonaws.com"), endpoint(s3("logs", ""), "https://s3.dualstack.eu-west-1.amazonaws.com"), true},
+		{"r2 route over an s3 store on the same R2 endpoint", endpoint(s3("logs", ""), "https://acct.r2.cloudflarestorage.com"), endpoint(r2("logs", ""), "https://ACCT.r2.cloudflarestorage.com/"), true},
+		{"r2 route over an r2 store", endpoint(r2("logs", ""), "https://acct.r2.cloudflarestorage.com"), endpoint(r2("logs", ""), "https://acct.r2.cloudflarestorage.com"), true},
+		{"r2 route with its own prefix", endpoint(r2("logs", ""), "https://acct.r2.cloudflarestorage.com"), endpoint(r2("logs", "blocked"), "https://acct.r2.cloudflarestorage.com"), false},
+		{"r2 route in another R2 account", endpoint(s3("logs", ""), "https://one.r2.cloudflarestorage.com"), endpoint(r2("logs", ""), "https://two.r2.cloudflarestorage.com"), false},
 		{"s3, AWS and a custom endpoint", s3("logs", ""), endpoint(s3("logs", ""), "https://minio.example"), false},
 		{"s3, a custom host that only contains the AWS name", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.amazonaws.com.minio.example"), false},
 		{"s3, an S3-compatible service on an EC2 hostname", s3("logs", ""), endpoint(s3("logs", ""), "https://ec2-203-0-113-25.compute-1.amazonaws.com:9000"), false},
