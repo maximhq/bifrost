@@ -4724,29 +4724,18 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Every VK currently referencing this MCP client is reloaded below so the
-	// governance cache's preloaded MCPClient relation picks up the rename / tool
-	// / header changes; otherwise every cached VK keeps pointing at the old
-	// MCPClient.Name and the per-VK allowlist check rejects tool calls under the
-	// new prefix. With vk_configs they reload after its transaction, in the one
-	// batch that also covers every key whose assignment changes, and the answer
-	// comes from that batch alone.
+	// A key's record holds only the client's ID and the tools its own config
+	// grants, and a permit names the client from the MCP clients the live store
+	// holds, so the client's own reload above is all a rename or a tool or
+	// header change needs. Keys reload only when vk_configs changes their
+	// assignments, in one batch after its transaction, and the answer comes
+	// from that batch alone.
 	var keysReloadErr error
 
 	// Manage VK assignments if vk_configs was provided
 	if req.VKConfigs != nil && h.store.ConfigStore != nil {
-		// reloadAssigned is for a vk_configs step that fails: the client's own
-		// row is already saved, so the keys still assigned to it reload to see
-		// it, as after an update without vk_configs. The request fails either
-		// way, so a reload error is only logged.
-		reloadAssigned := func() {
-			if err := h.refreshMCPClientOnAssignedVirtualKeys(ctx, oldDBConfig.ID); err != nil {
-				logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after its VK assignment update failed: %v", id, err))
-			}
-		}
 		current, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, oldDBConfig.ID)
 		if err != nil {
-			reloadAssigned()
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get current VK MCP configs: %v", err))
 			return
 		}
@@ -4791,7 +4780,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			// NOTE: Partial success — the MCP client config was already updated in DB and memory above.
 			// Only the VK assignment changes failed. The VK assignments remain unchanged in DB.
 			// The MCP client update is idempotent, so retrying the full request is safe.
-			reloadAssigned()
 			logger.Error(fmt.Sprintf(
 				"[PARTIAL SUCCESS] MCP client %s was updated successfully but VK assignment update failed: %v. "+
 					"VK assignments remain unchanged. Retry the request to apply VK changes.",
@@ -4801,9 +4789,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		// Reload every affected VK in memory, in one batch, so governance enforcement reflects the new
-		// MCP assignments and the client's new row. requestedByVKID and currentByVKID together cover the
-		// full affected set; currentByVKID holds every key that was assigned the client, the keys an
-		// update without vk_configs reloads.
+		// MCP assignments. requestedByVKID and currentByVKID together cover the full affected set.
 		affected := make([]string, 0, len(requestedByVKID)+len(currentByVKID))
 		for vkID := range requestedByVKID {
 			affected = append(affected, vkID)
@@ -4813,8 +4799,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 		sort.Strings(affected)
 		keysReloadErr = reloadGrantingVirtualKeys(ctx, h.governanceManager, affected)
-	} else {
-		keysReloadErr = h.refreshMCPClientOnAssignedVirtualKeys(ctx, oldDBConfig.ID)
 	}
 
 	// Per-user credential reconciliation for changes that mutate who can
@@ -5903,36 +5887,6 @@ func (h *MCPHandler) deleteMCPLibraryEntry(ctx *fasthttp.RequestCtx) {
 		"status":  "success",
 		"message": "MCP library server removed successfully",
 	})
-}
-
-// refreshMCPClientOnAssignedVirtualKeys makes every cached virtual key that references the updated
-// MCP client see its new row (name, tools, headers), through one batched reload of the keys granting
-// it (reloadGrantingVirtualKeys): at 100k assigned keys a reload per key was well over a million
-// queries, run inside the request. A failure to list or reload the keys is returned for the caller to
-// answer; the client's own row is already saved.
-func (h *MCPHandler) refreshMCPClientOnAssignedVirtualKeys(ctx context.Context, dbID uint) error {
-	ids, err := h.virtualKeysGrantingMCPClient(ctx, dbID)
-	if err != nil {
-		return fmt.Errorf("failed to list the virtual keys granting the MCP client: %w", err)
-	}
-	return reloadGrantingVirtualKeys(ctx, h.governanceManager, ids)
-}
-
-// virtualKeysGrantingMCPClient lists the virtual keys holding a grant of the MCP client whose row id is
-// dbID, or nothing without a config store to read the grants from.
-func (h *MCPHandler) virtualKeysGrantingMCPClient(ctx context.Context, dbID uint) ([]string, error) {
-	if h.store.ConfigStore == nil {
-		return nil, nil
-	}
-	assignedVKs, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, dbID)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(assignedVKs))
-	for _, av := range assignedVKs {
-		ids = append(ids, av.VirtualKeyID)
-	}
-	return ids, nil
 }
 
 // recordMCPClientAction records an action-style audit event against an MCP client, naming it from the in-memory config when available.
