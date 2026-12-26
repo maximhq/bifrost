@@ -3037,6 +3037,16 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0) == nil {
 						valErr = nil
 					}
+				} else if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionResponsesSnapshot).(schemas.PreInjectionResponsesSnapshot); ok {
+					valErr = validateResponsesToolChoicePin(rawPin, snap.Tools, 0)
+					if valErr != nil && snap.ToolChoice != nil {
+						if origChoice := convertResponsesToolChoice(*snap.ToolChoice); origChoice != nil && origChoice.Tool != nil && origChoice.Tool.Name != "" {
+							if validateResponsesToolChoicePin(origChoice.Tool.Name, snap.Tools, 0) == nil &&
+								validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0) == nil {
+								valErr = nil
+							}
+						}
+					}
 				} else {
 					valErr = validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0)
 				}

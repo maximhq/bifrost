@@ -3785,3 +3785,96 @@ func TestCollectResponsesToolNames_SkipsNamelessToolSearch(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertToolConfigFromFiltered_MCPToolsetDoesNotBypassPinValidation(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	model := "global.anthropic.claude-sonnet-4-6"
+	caps := schemas.ResolveModelCaps(schemas.Bedrock, model)
+
+	lookupTool := schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name:        "lookup",
+			Description: schemas.Ptr("Lookup"),
+			Parameters:  &schemas.ToolFunctionParameters{Type: "object"},
+		},
+	}
+
+	t.Run("nameless_mcp_toolset_with_typo_pin_400s", func(t *testing.T) {
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				lookupTool,
+				{
+					Type:          schemas.ChatToolType("mcp_toolset"),
+					MCPServerName: "notion",
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:     schemas.ChatToolChoiceTypeFunction,
+					Function: &schemas.ChatToolChoiceFunction{Name: "lookupp"},
+				},
+			},
+		}
+		_, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, []schemas.ChatTool{lookupTool})
+		if err == nil {
+			t.Fatalf("expected 400 error for unmatched pin 'lookupp' alongside nameless mcp_toolset, got nil")
+		}
+		if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+			t.Fatalf("expected 400 BifrostBadRequestError, got %T: %v", err, err)
+		}
+		if !strings.Contains(err.Error(), "lookupp") {
+			t.Fatalf("expected error to mention 'lookupp', got %v", err)
+		}
+	})
+
+	t.Run("explicit_name_mcp_toolset_matches", func(t *testing.T) {
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				lookupTool,
+				{
+					Type:          schemas.ChatToolType("mcp_toolset"),
+					Name:          "my_mcp",
+					MCPServerName: "notion",
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:     schemas.ChatToolChoiceTypeFunction,
+					Function: &schemas.ChatToolChoiceFunction{Name: "my_mcp"},
+				},
+			},
+		}
+		cfg, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, []schemas.ChatTool{lookupTool})
+		if err != nil {
+			t.Fatalf("expected explicit-name mcp_toolset pin to pass validation, got %v", err)
+		}
+		if cfg != nil && cfg.ToolChoice != nil {
+			t.Fatalf("expected reconciliation to drop unsendable mcp_toolset pin, got %+v", cfg.ToolChoice)
+		}
+	})
+
+	t.Run("unknown_nameless_tool_keeps_leniency", func(t *testing.T) {
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				lookupTool,
+				{
+					Type: schemas.ChatToolType("some_unknown_tool"),
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:     schemas.ChatToolChoiceTypeFunction,
+					Function: &schemas.ChatToolChoiceFunction{Name: "lookupp"},
+				},
+			},
+		}
+		cfg, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, []schemas.ChatTool{lookupTool})
+		if err != nil {
+			t.Fatalf("expected lenient pass for unknown nameless tool type, got %v", err)
+		}
+		if cfg != nil && cfg.ToolChoice != nil {
+			t.Fatalf("expected silent drop of unmatched pin under unknown-type leniency, got %+v", cfg.ToolChoice)
+		}
+	})
+}

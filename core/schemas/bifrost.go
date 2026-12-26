@@ -533,14 +533,30 @@ const (
 	BifrostContextKeySetupTokenAuthenticated             BifrostContextKey = "bifrost-setup-token-authenticated" // bool (set by the OSS setup-lock middleware when dashboard auth is not active and the request carried the operator's setup token - a real credential check, so handlers treat it as genuine auth rather than the fail-open bypass)
 	BifrostContextKeyPassthroughOverridesPresent         BifrostContextKey = "passthrough_overrides_present"     // bool (set by HTTP transport) - passthrough raw request requested
 	BifrostContextKeyConnectionClosed                    BifrostContextKey = "connection_closed"
-	BifrostContextKeyStreamBodyExhausted                 BifrostContextKey = "stream_body_exhausted"          // bool (set by bifrost - DO NOT SET THIS MANUALLY) - upstream body was read to EOF, so cleanup must not drain it again
-	BifrostContextKeyStreamParkedAfterFinish             BifrostContextKey = "stream_parked_after_finish"     // bool (set by bifrost - DO NOT SET THIS MANUALLY) - reader stopped on a heartbeat after finish_reason with the body still open, so cleanup must abandon the connection instead of draining it
-	BifrostContextKeyTempTokenScope                      BifrostContextKey = "bifrost-temp-token-scope"       // string (set by auth middleware when a temp token authorized the request - names the scope from the temptoken registry)
-	BifrostContextKeyTempTokenResourceID                 BifrostContextKey = "bifrost-temp-token-resource-id" // string (set by auth middleware alongside the scope - the resource_id the token is bound to, e.g. an OAuth flow ID for mcp_auth)
-	BifrostContextKeyAsyncWebhookEndpoint                BifrostContextKey = "bifrost-async-webhook-endpoint" // string (webhook endpoint name to notify when an async job finishes - carried as-is from the x-bf-async-webhook header; the submit path resolves and validates it before the job is created)
-	BifrostContextKeyUpstreamLatency                     BifrostContextKey = "bifrost-upstream-latency"       // *upstreamAccumulator nanoseconds (set by bifrost - DO NOT SET THIS MANUALLY) - cumulative time blocked on provider sockets across every attempt, plus the current attempt's start mark; subtract from total to get Bifrost overhead
-	BifrostContextKeyStreamOverhead                      BifrostContextKey = "bifrost-stream-overhead"        // *streamOverhead (set by bifrost - DO NOT SET THIS MANUALLY) - per-chunk stream conversion CPU and downstream backpressure, carved out of the overhead breakdown's "core" bucket
+	BifrostContextKeyStreamBodyExhausted                 BifrostContextKey = "stream_body_exhausted"                    // bool (set by bifrost - DO NOT SET THIS MANUALLY) - upstream body was read to EOF, so cleanup must not drain it again
+	BifrostContextKeyStreamParkedAfterFinish             BifrostContextKey = "stream_parked_after_finish"               // bool (set by bifrost - DO NOT SET THIS MANUALLY) - reader stopped on a heartbeat after finish_reason with the body still open, so cleanup must abandon the connection instead of draining it
+	BifrostContextKeyTempTokenScope                      BifrostContextKey = "bifrost-temp-token-scope"                 // string (set by auth middleware when a temp token authorized the request - names the scope from the temptoken registry)
+	BifrostContextKeyTempTokenResourceID                 BifrostContextKey = "bifrost-temp-token-resource-id"           // string (set by auth middleware alongside the scope - the resource_id the token is bound to, e.g. an OAuth flow ID for mcp_auth)
+	BifrostContextKeyAsyncWebhookEndpoint                BifrostContextKey = "bifrost-async-webhook-endpoint"           // string (webhook endpoint name to notify when an async job finishes - carried as-is from the x-bf-async-webhook header; the submit path resolves and validates it before the job is created)
+	BifrostContextKeyUpstreamLatency                     BifrostContextKey = "bifrost-upstream-latency"                 // *upstreamAccumulator nanoseconds (set by bifrost - DO NOT SET THIS MANUALLY) - cumulative time blocked on provider sockets across every attempt, plus the current attempt's start mark; subtract from total to get Bifrost overhead
+	BifrostContextKeyStreamOverhead                      BifrostContextKey = "bifrost-stream-overhead"                  // *streamOverhead (set by bifrost - DO NOT SET THIS MANUALLY) - per-chunk stream conversion CPU and downstream backpressure, carved out of the overhead breakdown's "core" bucket
+	BifrostContextKeyPreInjectionChatSnapshot            BifrostContextKey = "bifrost-pre-injection-chat-snapshot"      // PreInjectionChatSnapshot (set by bifrost - DO NOT SET THIS MANUALLY) - client-declared tools and tool_choice recorded before gateway tool injection
+	BifrostContextKeyPreInjectionResponsesSnapshot       BifrostContextKey = "bifrost-pre-injection-responses-snapshot" // PreInjectionResponsesSnapshot (set by bifrost - DO NOT SET THIS MANUALLY) - client-declared tools and tool_choice recorded before gateway tool injection
 )
+
+// PreInjectionChatSnapshot records the client-declared tools and tool_choice on a Chat
+// request before gateway tool injection appends or rewrites entries.
+type PreInjectionChatSnapshot struct {
+	Tools      []ChatTool
+	ToolChoice *ChatToolChoice
+}
+
+// PreInjectionResponsesSnapshot records the client-declared tools and tool_choice on a
+// Responses request before gateway tool injection appends or rewrites entries.
+type PreInjectionResponsesSnapshot struct {
+	Tools      []ResponsesTool
+	ToolChoice *ResponsesToolChoice
+}
 
 // Request attribution keys the Grant now carries. They are kept only for readers that have not
 // moved to the Grant yet; new code reads the Grant.

@@ -705,6 +705,9 @@ func validateToolChoicePin(rawPin string, sentTools []schemas.ChatTool) error {
 			name = tool.Custom.Name
 		}
 		if name == "" {
+			if tool.Type == "mcp_toolset" {
+				continue
+			}
 			name = bedrockServerToolNameForType(string(tool.Type))
 		}
 		if name == "" {
@@ -4518,8 +4521,29 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 				// Capture the raw pin name BEFORE aliasing, so validation runs
 				// against the client-sent names and the error uses the raw name.
 				rawPin := toolChoice.Tool.Name
-				if err := validateToolChoicePin(rawPin, params.Tools); err != nil {
-					return nil, nil, err
+				var valErr error
+				if ctx != nil {
+					if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionChatSnapshot).(schemas.PreInjectionChatSnapshot); ok {
+						valErr = validateToolChoicePin(rawPin, snap.Tools)
+						// Gateway tool injection can rename a pinned tool (e.g. an MCP tool
+						// aliased to its injected name). Accept the rewritten pin when it
+						// names a tool present after injection and the original pin was valid.
+						if valErr != nil && snap.ToolChoice != nil {
+							if origChoice := convertToolChoice(*snap.ToolChoice); origChoice != nil && origChoice.Tool != nil && origChoice.Tool.Name != "" {
+								if validateToolChoicePin(origChoice.Tool.Name, snap.Tools) == nil &&
+									validateToolChoicePin(rawPin, params.Tools) == nil {
+									valErr = nil
+								}
+							}
+						}
+					} else {
+						valErr = validateToolChoicePin(rawPin, params.Tools)
+					}
+				} else {
+					valErr = validateToolChoicePin(rawPin, params.Tools)
+				}
+				if valErr != nil {
+					return nil, nil, valErr
 				}
 				// Validation passed — now alias the pin for downstream reconciliation.
 				toolChoice.Tool.Name = bedrockAliasToolName(ctx, rawPin)

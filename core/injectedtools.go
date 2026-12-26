@@ -935,6 +935,41 @@ func toolItemsInHistory(input []schemas.ResponsesMessage) (additionalTools, sear
 	return additionalTools, searchOutputs
 }
 
+// recordPreInjectionChatSnapshot stores the client's original Chat tool declarations
+// and tool_choice on ctx before gateway tool injection appends or rewrites entries.
+func recordPreInjectionChatSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
+	if ctx == nil || req == nil || req.Params == nil {
+		return
+	}
+	var toolChoice *schemas.ChatToolChoice
+	if req.Params.ToolChoice != nil {
+		cp := *req.Params.ToolChoice
+		toolChoice = &cp
+	}
+	ctx.SetValue(schemas.BifrostContextKeyPreInjectionChatSnapshot, schemas.PreInjectionChatSnapshot{
+		Tools:      slices.Clone(req.Params.Tools),
+		ToolChoice: toolChoice,
+	})
+}
+
+// recordPreInjectionResponsesSnapshot stores the client's original Responses tool
+// declarations and tool_choice on ctx before gateway tool injection appends or rewrites
+// entries.
+func recordPreInjectionResponsesSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) {
+	if ctx == nil || req == nil || req.Params == nil {
+		return
+	}
+	var toolChoice *schemas.ResponsesToolChoice
+	if req.Params.ToolChoice != nil {
+		cp := *req.Params.ToolChoice
+		toolChoice = &cp
+	}
+	ctx.SetValue(schemas.BifrostContextKeyPreInjectionResponsesSnapshot, schemas.PreInjectionResponsesSnapshot{
+		Tools:      slices.Clone(req.Params.Tools),
+		ToolChoice: toolChoice,
+	})
+}
+
 // runInjectedTools serves one non-streaming attempt whose provider injects tools. Every
 // turn goes to the same provider, model and key; plugins see only the final response.
 func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *schemas.ProviderConfig, req *ChannelMessage, key schemas.Key, set *injectedToolSet) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -945,6 +980,10 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 	switch req.RequestType {
 	case schemas.ChatCompletionRequest:
 		original := req.BifrostRequest.ChatRequest
+		recordPreInjectionChatSnapshot(ctx, original)
+		if ctx != nil {
+			defer ctx.ClearValue(schemas.BifrostContextKeyPreInjectionChatSnapshot)
+		}
 		resp, bifrostErr := runInjectedChatLoop(original, set, func(turn *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 			return bifrost.dispatchChat(ctx, provider, config, key, turn, original)
 		}, exec)
@@ -954,6 +993,10 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 		return &schemas.BifrostResponse{ChatResponse: resp}, nil
 	case schemas.ResponsesRequest:
 		original := req.BifrostRequest.ResponsesRequest
+		recordPreInjectionResponsesSnapshot(ctx, set.responsesRequest(original))
+		if ctx != nil {
+			defer ctx.ClearValue(schemas.BifrostContextKeyPreInjectionResponsesSnapshot)
+		}
 		resp, bifrostErr := runInjectedResponsesLoop(original, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 			return bifrost.dispatchResponses(ctx, provider, config, key, turn, original)
 		}, exec)
