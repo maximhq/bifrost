@@ -312,6 +312,16 @@ const streamCases = [
       stream: true,
     },
   },
+  {
+    provider: "gmi",
+    name: "gmi/Qwen/Qwen3.8-Flash chat stream",
+    path: "/v1/chat/completions",
+    body: {
+      model: "gmi/Qwen/Qwen3.8-Flash",
+      messages: [{ role: "user", content: "Count from 1 to 100 slowly." }],
+      stream: true,
+    },
+  },
 ];
 
 // Derive a non-streaming cancellation case per provider: same model, stream:false,

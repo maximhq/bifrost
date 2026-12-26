@@ -909,6 +909,56 @@ test.describe("Providers", () => {
       await providersPage.selectProvider("alchemy");
       expect(await providersPage.keyExists(keyName)).toBe(true);
     });
+
+    test("should add GMI Cloud from the provider list and persist a key across reload", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("gmi"))) {
+        await providersPage.addKnownProviderFromDropdown("gmi");
+        createdProviders.push("gmi");
+      }
+      const providerItem = providersPage.getProviderItem("gmi");
+      await expect(providerItem).toBeVisible({ timeout: 15000 });
+      await expect(providerItem).toContainText("GMI Cloud");
+      await providersPage.selectProvider("gmi");
+
+      const keyName = `GMI-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const apiKey = "e2e-gmi-api-key";
+      createdKeys.push({ provider: "gmi", keyName });
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      await page.getByLabel("Name").fill(keyName);
+      await page.getByLabel("API Key").fill(apiKey);
+      await expect(page.getByTestId("api-keys-models-multiselect")).toBeVisible();
+
+      // Model discovery runs on save and fails against a fake key; the key must still save.
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/gmi/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; models?: string[]; value?: { value?: string } }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.models).toEqual(["*"]);
+      // The API masks key values: first four characters, 24 asterisks, last four.
+      expect(saved?.value?.value).toBe(`${apiKey.slice(0, 4)}${"*".repeat(24)}${apiKey.slice(-4)}`);
+
+      await page.reload();
+      await expect(providersPage.getProviderItem("gmi")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("gmi");
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+    });
   });
 
   test.describe("Custom Providers", () => {

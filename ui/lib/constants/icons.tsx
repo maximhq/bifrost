@@ -73,6 +73,7 @@ const PROVIDER_ICON_ASSETS = {
 	baseten: { light: "/images/providers/baseten.svg", dark: "/images/providers/baseten-dark.svg" },
 	kimchi: "/images/providers/kimchi.svg",
 	alchemy: "/images/providers/alchemy.svg",
+	gmi: { light: "/images/providers/gmi.svg", dark: "/images/providers/gmi-dark.svg" },
 	databricks: "/images/databricks.svg",
 	cloudflare: "/images/providers/cloudflare.svg",
 	"github-copilot": { light: "/images/providers/github-copilot.svg", dark: "/images/providers/github-copilot-dark.svg" },

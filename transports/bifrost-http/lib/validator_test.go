@@ -790,6 +790,28 @@ func TestValidateConfigSchema_AlchemyProvider(t *testing.T) {
 	}
 }
 
+// providers allows unknown keys, so the gmi entry only shows when an invalid gmi block is
+// rejected: without it, any object would pass under "gmi".
+func TestValidateConfigSchema_GMIProvider(t *testing.T) {
+	valid := `{
+		"providers": {
+			"gmi": {
+				"keys": [{"name": "gmi-key", "value": "env.GMI_API_KEY", "weight": 1.0, "models": ["deepseek-ai/DeepSeek-V4-Flash"]}],
+				"network_config": {"extra_headers": {"X-Organization-ID": "org-id"}, "max_retries": 2},
+				"concurrency_and_buffer_size": {"concurrency": 10, "buffer_size": 100}
+			}
+		}
+	}`
+	if err := ValidateConfigSchema([]byte(valid), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected gmi with the shared provider settings to pass validation, got error: %v", err)
+	}
+
+	missingWeight := `{"providers": {"gmi": {"keys": [{"name": "gmi-key", "value": "env.GMI_API_KEY"}]}}}`
+	if err := ValidateConfigSchema([]byte(missingWeight), loadLocalSchema(t)); err == nil {
+		t.Error("expected a gmi key missing 'weight' to fail validation")
+	}
+}
+
 // =============================================================================
 // Governance Budget Required Fields Tests
 // =============================================================================

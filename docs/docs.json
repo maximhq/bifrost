@@ -165,6 +165,7 @@
                   "providers/supported-providers/fireworks",
                   "providers/supported-providers/gemini",
                   "providers/supported-providers/github-copilot",
+                  "providers/supported-providers/gmi",
                   "providers/supported-providers/groq",
                   "providers/supported-providers/huggingface",
                   "providers/supported-providers/kimchi",
