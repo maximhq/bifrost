@@ -465,6 +465,38 @@ type FunctionDeclaration struct {
 	ResponseJSONSchema any `json:"responseJsonSchema,omitempty"`
 }
 
+// UnmarshalJSON accepts the JSON-schema fields in both camelCase and snake_case.
+// camelCase wins when both spellings are present.
+func (fd *FunctionDeclaration) UnmarshalJSON(data []byte) error {
+	type Alias FunctionDeclaration
+	aux := &struct {
+		*Alias
+		ParametersJSONSchemaSnake any `json:"parameters_json_schema,omitempty"`
+		ResponseJSONSchemaSnake   any `json:"response_json_schema,omitempty"`
+	}{
+		Alias: (*Alias)(fd),
+	}
+
+	reused := fd.ParametersJSONSchema != nil || fd.ResponseJSONSchema != nil
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+
+	// Presence, not the decoded value, decides on both sides: a camelCase null must
+	// not be overridden by the snake_case sibling, and a snake_case null must clear
+	// a stale value on a reused declaration. hasJSONKey copies the value it finds, here
+	// a whole schema, so it only runs when the snake_case key can change the result.
+	if (aux.ParametersJSONSchemaSnake != nil || reused) &&
+		!hasJSONKey(data, "parametersJsonSchema") && hasJSONKey(data, "parameters_json_schema") {
+		fd.ParametersJSONSchema = aux.ParametersJSONSchemaSnake
+	}
+	if (aux.ResponseJSONSchemaSnake != nil || reused) &&
+		!hasJSONKey(data, "responseJsonSchema") && hasJSONKey(data, "response_json_schema") {
+		fd.ResponseJSONSchema = aux.ResponseJSONSchemaSnake
+	}
+	return nil
+}
+
 // Behavior defines the function behavior. Defaults to `BLOCKING`.
 type Behavior string
 
