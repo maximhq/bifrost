@@ -269,7 +269,9 @@
 		"tokens": "token",
 		"req": "请求",
 		"tokensUsageAria": "token 用量",
-		"requestUsageAria": "请求用量"
+		"requestUsageAria": "请求用量",
+		"excludeCachedReadTokens": "排除缓存读取 token",
+		"excludeCachedReadTokensHelp": "提供商从其提示缓存中返回的 token 不计入 token 限额。缓存写入 token 和输出 token 仍会计入，费用不变。"
 	},
 	"sidekiq": {
 		"sectionAria": "后台任务",

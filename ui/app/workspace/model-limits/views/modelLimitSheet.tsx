@@ -1,3 +1,4 @@
+import { ExcludeCachedReadTokensToggle } from "@/components/excludeCachedReadTokensToggle";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import BudgetUsageResetDialog from "@/components/ui/budgetUsageResetDialog";
 import { Button } from "@/components/ui/button";
@@ -14,7 +15,7 @@ import { useBudgetUsageResetPrompt } from "@/hooks/useBudgetUsageResetPrompt";
 import { resetDurationLabels, resetDurationOptions } from "@/lib/constants/governance";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
 import { getModelLimitScope, getModelLimitScopes } from "@/lib/registries/modelLimitScopes";
-import { budgetSignature } from "@/lib/utils/governance";
+import { budgetSignature, excludeCachedReadTokensField } from "@/lib/utils/governance";
 import { shouldClearModelOnProviderChange } from "./modelLimitSheet.utils";
 // Side-effect import: pulls in downstream scope registrations (e.g. enterprise
 // registers "user" + user picker). The OSS-build fallback is an empty module.
@@ -56,6 +57,7 @@ const formSchema = z
 			.optional(),
 		tokenMaxLimit: z.number().int().nonnegative().optional(),
 		tokenResetDuration: z.string().optional(),
+		excludeCachedReadTokens: z.boolean(),
 		requestMaxLimit: z.number().int().nonnegative().optional(),
 		requestResetDuration: z.string().optional(),
 	})
@@ -143,12 +145,14 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 			})),
 			tokenMaxLimit: modelConfig?.rate_limit?.token_max_limit ?? undefined,
 			tokenResetDuration: modelConfig?.rate_limit?.token_reset_duration || "1h",
+			excludeCachedReadTokens: modelConfig?.rate_limit?.exclude_cached_read_tokens ?? false,
 			requestMaxLimit: modelConfig?.rate_limit?.request_max_limit ?? undefined,
 			requestResetDuration: modelConfig?.rate_limit?.request_reset_duration || "1h",
 		},
 	});
 
 	const watchedBudgets = form.watch("budgets");
+	const watchedTokenMaxLimit = form.watch("tokenMaxLimit");
 	const hasAnyLimit =
 		(watchedBudgets?.some((b) => b.max_limit !== undefined && b.max_limit !== null) ?? false) ||
 		(form.watch("tokenMaxLimit") !== undefined && form.watch("tokenMaxLimit") !== null) ||
@@ -177,6 +181,7 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 				})),
 				tokenMaxLimit: modelConfig.rate_limit?.token_max_limit ?? undefined,
 				tokenResetDuration: modelConfig.rate_limit?.token_reset_duration || "1h",
+				excludeCachedReadTokens: modelConfig.rate_limit?.exclude_cached_read_tokens ?? false,
 				requestMaxLimit: modelConfig.rate_limit?.request_max_limit ?? undefined,
 				requestResetDuration: modelConfig.rate_limit?.request_reset_duration || "1h",
 			});
@@ -249,6 +254,7 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 					| {
 							token_max_limit?: number | null;
 							token_reset_duration?: string | null;
+							exclude_cached_read_tokens?: boolean;
 							request_max_limit?: number | null;
 							request_reset_duration?: string | null;
 					  }
@@ -257,6 +263,7 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 					rateLimitPayload = {
 						token_max_limit: data.tokenMaxLimit ?? null,
 						token_reset_duration: data.tokenMaxLimit !== undefined && data.tokenMaxLimit !== null ? data.tokenResetDuration || "1h" : null,
+						...excludeCachedReadTokensField(data.tokenMaxLimit, data.excludeCachedReadTokens),
 						request_max_limit: data.requestMaxLimit ?? null,
 						request_reset_duration:
 							data.requestMaxLimit !== undefined && data.requestMaxLimit !== null ? data.requestResetDuration || "1h" : null,
@@ -295,6 +302,7 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 									token_max_limit: data.tokenMaxLimit,
 									token_reset_duration:
 										data.tokenMaxLimit !== undefined && data.tokenMaxLimit !== null ? data.tokenResetDuration || "1h" : undefined,
+									...excludeCachedReadTokensField(data.tokenMaxLimit, data.excludeCachedReadTokens),
 									request_max_limit: data.requestMaxLimit,
 									request_reset_duration:
 										data.requestMaxLimit !== undefined && data.requestMaxLimit !== null ? data.requestResetDuration || "1h" : undefined,
@@ -633,6 +641,14 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 										</FormItem>
 									)}
 								/>
+								{watchedTokenMaxLimit !== undefined && watchedTokenMaxLimit !== null && (
+									<ExcludeCachedReadTokensToggle
+										id="modelExcludeCachedReadTokens"
+										checked={form.watch("excludeCachedReadTokens")}
+										onCheckedChange={(checked) => form.setValue("excludeCachedReadTokens", checked, { shouldDirty: true })}
+										data-testid="model-limit-exclude-cached-read-tokens-toggle"
+									/>
+								)}
 
 								<FormField
 									control={form.control}

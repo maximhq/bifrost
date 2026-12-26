@@ -22,6 +22,8 @@ export interface TeamConfig {
   }
   /** The team's content-logging choice; omit to leave the sheet's current choice. */
   contentLogging?: ContentLoggingChoice
+  /** Leave cache read tokens out of the team's token limit; the switch shows once a token limit is set. */
+  excludeCachedReadTokens?: boolean
 }
 
 export type ContentLoggingChoice = 'inherit' | 'disabled' | 'enabled'
@@ -130,6 +132,14 @@ export class GovernancePage extends BasePage {
       await this.teamDialog.getByTestId('budget-max-limit-input-0').fill(String(config.budget.maxLimit))
     }
 
+    if (config.rateLimit?.tokenMaxLimit !== undefined) {
+      await this.teamDialog.getByTestId('team-token-max-limit-input').fill(String(config.rateLimit.tokenMaxLimit))
+    }
+
+    if (config.excludeCachedReadTokens !== undefined) {
+      await this.setTeamExcludeCachedReadTokens(config.excludeCachedReadTokens)
+    }
+
     if (config.contentLogging && config.contentLogging !== 'inherit') {
       await this.setTeamContentLogging(config.contentLogging)
     }
@@ -228,6 +238,10 @@ export class GovernancePage extends BasePage {
       await this.setTeamContentLogging(updates.contentLogging)
     }
 
+    if (updates.excludeCachedReadTokens !== undefined) {
+      await this.setTeamExcludeCachedReadTokens(updates.excludeCachedReadTokens)
+    }
+
     const saveBtn = this.teamDialog.getByRole('button', { name: /Save|Update/i })
     await expect(saveBtn).toBeEnabled()
     await saveBtn.click()
@@ -266,6 +280,32 @@ export class GovernancePage extends BasePage {
     if (label === 'Off for this team') return 'disabled'
     if (label === 'On for this team') return 'enabled'
     throw new Error(`unexpected team content-logging label: ${JSON.stringify(label)}`)
+  }
+
+  /**
+   * Set the team's "Exclude cache read tokens" switch in the open sheet; it shows once a token limit is set
+   */
+  async setTeamExcludeCachedReadTokens(exclude: boolean): Promise<void> {
+    const toggle = this.teamDialog.getByTestId('team-exclude-cached-read-tokens-toggle')
+    await expect(toggle).toBeVisible()
+    if (((await toggle.getAttribute('data-state')) === 'checked') !== exclude) {
+      await toggle.click()
+    }
+  }
+
+  /**
+   * Open the team's editor, read whether its token limit leaves cache read tokens out, and close it
+   */
+  async getTeamExcludeCachedReadTokens(name: string): Promise<boolean> {
+    await this.page.getByTestId(`team-actions-btn-${name}`).click()
+    await this.page.getByTestId(`team-edit-btn-${name}`).click()
+    await expect(this.teamDialog).toBeVisible({ timeout: 5000 })
+    await this.waitForSheetAnimation()
+    const toggle = this.teamDialog.getByTestId('team-exclude-cached-read-tokens-toggle')
+    await expect(toggle).toBeVisible()
+    const state = await toggle.getAttribute('data-state')
+    await this.closeTeamDialog()
+    return state === 'checked'
   }
 
   async editCustomer(name: string, updates: Partial<CustomerConfig>): Promise<void> {

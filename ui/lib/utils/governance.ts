@@ -200,6 +200,19 @@ export function formatRateLimitLines(
 }
 
 /**
+ * The exclude_cached_read_tokens field of a rate limit request. The flag only changes what a token
+ * limit charges, so it is sent with a token maximum and left out without one: an update then keeps
+ * the stored flag, and a new rate limit counts cached reads.
+ */
+export function excludeCachedReadTokensField(
+	tokenMaxLimit: number | null | undefined,
+	excludeCachedReadTokens: boolean,
+): { exclude_cached_read_tokens?: boolean } {
+	if (tokenMaxLimit === undefined || tokenMaxLimit === null) return {};
+	return { exclude_cached_read_tokens: excludeCachedReadTokens };
+}
+
+/**
  * Calculates usage percentage for rate limits
  */
 export function calculateUsagePercentage(current: number, max: number): number {

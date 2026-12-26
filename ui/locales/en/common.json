@@ -487,7 +487,9 @@
 		"tokens": "tokens",
 		"req": "req",
 		"tokensUsageAria": "tokens usage",
-		"requestUsageAria": "Request usage"
+		"requestUsageAria": "Request usage",
+		"excludeCachedReadTokens": "Exclude cache read tokens",
+		"excludeCachedReadTokensHelp": "Tokens the provider serves from its prompt cache don't count toward the token limit. Cache write and output tokens still count, and cost is unchanged."
 	},
 	"sidekiq": {
 		"sectionAria": "Background jobs",

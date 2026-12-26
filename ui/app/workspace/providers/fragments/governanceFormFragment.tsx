@@ -1,4 +1,5 @@
 import { CalendarAlignmentNotice } from "@/components/calendarAlignmentNotice";
+import { ExcludeCachedReadTokensToggle } from "@/components/excludeCachedReadTokensToggle";
 import { calendarWindowDurations, isMultiUnitDuration } from "@/lib/constants/governance";
 import { Button } from "@/components/ui/button";
 import { Form } from "@/components/ui/form";
@@ -18,7 +19,7 @@ import {
 } from "@/lib/store";
 import { ModelProvider } from "@/lib/types/config";
 import { CreateBudgetRequest, ProviderGovernance } from "@/lib/types/governance";
-import { budgetSignature } from "@/lib/utils/governance";
+import { budgetSignature, excludeCachedReadTokensField } from "@/lib/utils/governance";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useEffect } from "react";
@@ -48,6 +49,7 @@ const formSchema = z.object({
 	calendarAligned: z.boolean(),
 	tokenMaxLimit: z.number().int().nonnegative().optional(),
 	tokenResetDuration: z.string().optional(),
+	excludeCachedReadTokens: z.boolean(),
 	requestMaxLimit: z.number().int().nonnegative().optional(),
 	requestResetDuration: z.string().optional(),
 });
@@ -59,6 +61,7 @@ const DEFAULT_GOVERNANCE_FORM_VALUES: FormData = {
 	calendarAligned: false,
 	tokenMaxLimit: undefined,
 	tokenResetDuration: "1h",
+	excludeCachedReadTokens: false,
 	requestMaxLimit: undefined,
 	requestResetDuration: "1h",
 };
@@ -75,6 +78,7 @@ function governanceToFormValues(provGov: ProviderGovernance | undefined): FormDa
 		calendarAligned: provGov.calendar_aligned ?? false,
 		tokenMaxLimit: provGov.rate_limit?.token_max_limit ?? undefined,
 		tokenResetDuration: provGov.rate_limit?.token_reset_duration || "1h",
+		excludeCachedReadTokens: provGov.rate_limit?.exclude_cached_read_tokens ?? false,
 		requestMaxLimit: provGov.rate_limit?.request_max_limit ?? undefined,
 		requestResetDuration: provGov.rate_limit?.request_reset_duration || "1h",
 	};
@@ -104,6 +108,7 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 
 	const watchedBudgets = form.watch("budgets");
 	const watchedCalendarAligned = form.watch("calendarAligned");
+	const watchedTokenMaxLimit = form.watch("tokenMaxLimit");
 	const configuredBudgets = watchedBudgets.filter((b) => b.max_limit !== undefined && b.max_limit > 0);
 	const showCalendarAlignment = configuredBudgets.some(
 		(b) => supportsCalendarAlignment(b.reset_duration) || isMultiUnitDuration(b.reset_duration),
@@ -172,6 +177,7 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 				| {
 						token_max_limit?: number | null;
 						token_reset_duration?: string | null;
+						exclude_cached_read_tokens?: boolean;
 						request_max_limit?: number | null;
 						request_reset_duration?: string | null;
 				  }
@@ -180,6 +186,7 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 				rateLimitPayload = {
 					token_max_limit: data.tokenMaxLimit ?? null,
 					token_reset_duration: data.tokenMaxLimit !== undefined ? data.tokenResetDuration || "1h" : null,
+					...excludeCachedReadTokensField(data.tokenMaxLimit, data.excludeCachedReadTokens),
 					request_max_limit: data.requestMaxLimit ?? null,
 					request_reset_duration: data.requestMaxLimit !== undefined ? data.requestResetDuration || "1h" : null,
 				};
@@ -262,6 +269,14 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 						onChangeNumber={(value) => form.setValue("tokenMaxLimit", value, { shouldDirty: true })}
 						onChangeSelect={(value) => form.setValue("tokenResetDuration", value, { shouldDirty: true })}
 					/>
+					{watchedTokenMaxLimit !== undefined && watchedTokenMaxLimit !== null && (
+						<ExcludeCachedReadTokensToggle
+							id="providerExcludeCachedReadTokens"
+							checked={form.watch("excludeCachedReadTokens")}
+							onCheckedChange={(checked) => form.setValue("excludeCachedReadTokens", checked, { shouldDirty: true })}
+							data-testid="provider-governance-exclude-cached-read-tokens-switch"
+						/>
+					)}
 					<NumberAndSelect
 						id="providerRequestMaxLimit"
 						labelClassName="font-normal"

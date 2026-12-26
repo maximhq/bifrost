@@ -269,7 +269,9 @@
 		"tokens": "token",
 		"req": "rich.",
 		"tokensUsageAria": "utilizzo dei token",
-		"requestUsageAria": "Utilizzo delle richieste"
+		"requestUsageAria": "Utilizzo delle richieste",
+		"excludeCachedReadTokens": "Escludi i token di lettura cache",
+		"excludeCachedReadTokensHelp": "I token che il provider serve dalla sua cache dei prompt non contano per il limite di token. I token di scrittura cache e di output continuano a contare e il costo non cambia."
 	},
 	"sidekiq": {
 		"sectionAria": "Attività in background",
