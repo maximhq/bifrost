@@ -22,6 +22,7 @@
 package livestore
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,10 +56,10 @@ var (
 	// ErrLoaded is returned by a registration after LoadAll or LoadRecords, and by a second
 	// LoadAll or LoadRecords.
 	ErrLoaded = errors.New("livestore: store already loaded")
-	// ErrInSubscriber is returned when a subscriber calls a method that changes the store (a
-	// refresh, a load, or creating or dropping a table) with the context it was given: it runs
-	// inside a publish, so the call would deadlock or change the store under it.
-	ErrInSubscriber = errors.New("livestore: called from a subscriber")
+	// ErrInSubscriber is returned when a subscriber or a hook (Hook) calls a method that changes
+	// the store (a refresh, a load, or creating or dropping a table) with the context it was given:
+	// it runs inside a refresh or a publish, so the call would deadlock or change the store under it.
+	ErrInSubscriber = errors.New("livestore: called from a subscriber or hook")
 	// ErrUniqueConflict matches a UniqueConflictError: a write that would leave two records under
 	// one key of a unique index, which is refused.
 	ErrUniqueConflict = errors.New("livestore: unique index conflict")
@@ -141,6 +142,54 @@ func (e *MissingError) Error() string {
 		parts = append(parts, string(r.Kind)+"/"+r.ID)
 	}
 	return "livestore: rows not found after retries: " + strings.Join(parts, ", ")
+}
+
+// Hook is what the store calls as its memory changes, for an owner that keeps its own record of
+// what memory holds in step with the store's database loads. A store's hooks are given to New
+// (WithHooks) and cannot change afterwards; at each point the store calls every hook, in the order
+// they were given, one after another. A hook returns no error and cannot fail a load. It runs on
+// the goroutine of the refresh that calls it, which waits for it, so it must be fast. Calling
+// Refresh, RefreshKind, Collection.Load, NewTable, NewCache or DropTable with the context a hook is
+// given returns ErrInSubscriber.
+//
+// Values pass from BeforeLoad to AfterLoad of one load on the context, as a plugin carries values
+// from its pre-hook to its post-hook, but with context.WithValue: BeforeLoad returns its context with
+// the values its AfterLoad needs added, the store passes that context on, and AfterLoad reads them
+// with ctx.Value. Hooks only add values, each under an unexported key type of its own, as with any
+// context key, so hooks see one another's values only when they share a key. The values belong to
+// one load: a Refresh's retries, lock widenings and unique-conflict passes keep them, and a load that
+// never reaches AfterLoad drops them. The loaders read with the caller's deadline, cancellation and
+// values plus the hooks' values, and with no hook's mark.
+//
+// The refs a hook is given are ordered by kind, then ID. A ref with Remove set names a record memory
+// does not hold once the change is in; one without names a record memory holds as it was read. The
+// store hands the same slice to every hook, so a hook must not change it, and keeps a copy when it
+// keeps the list past its return. AfterLoad and AfterRemove run once their publish is in memory and
+// its subscribers have run, while the record locks of that publish are still held, so for any one
+// record the hook calls come in the order its memory changed; calls about different records may
+// run at the same time. LoadAll, LoadRecords, table writes and the background sweep call no hook.
+// Any new path that reads the database and publishes collection records calls BeforeLoad and
+// AfterLoad as Refresh does.
+type Hook interface {
+	// BeforeLoad runs once per Refresh or RefreshKind that reads the database, after the
+	// refresh's removals and before its first query, outside every record lock, so it may query db.
+	// It returns ctx with the values its AfterLoad needs added (context.WithValue under the hook's
+	// own unexported key type), or ctx itself; a nil return keeps ctx. It only adds values: the load
+	// reads with the returned context, so it keeps ctx's deadline and cancellation. Each hook is
+	// given the context the hook before it returned. A Refresh's retries, lock widenings and
+	// re-reads of the holders of a contested unique key share its one call and its values. A read
+	// that fails, is refused for a unique key or finds no record calls no AfterLoad, and a Refresh
+	// with nothing to read (Remove refs alone) does not call BeforeLoad.
+	BeforeLoad(ctx context.Context, db *gorm.DB) context.Context
+	// AfterLoad runs once the load's records are in memory, with every record it read: new,
+	// changed, unchanged, or removed because its row (or its Cascade parent's) was gone. A Refresh
+	// hands it the rows it named, the children it followed and the holders it re-read, a
+	// RefreshKind every row of the kind it listed and the records it removed. ctx carries the
+	// values every hook's BeforeLoad added for the load.
+	AfterLoad(ctx context.Context, loaded []Ref)
+	// AfterRemove runs once a Refresh's Remove refs and the Cascade children under them have
+	// left memory, before anything is read. Records a load finds gone go to AfterLoad instead.
+	AfterRemove(ctx context.Context, removed []Ref)
 }
 
 // RefreshOption changes how Refresh treats the rows it reads.
@@ -336,6 +385,8 @@ type Store struct {
 	caches   []cacheHandle // every cache; its two tables are also in tables, as internal ones
 
 	recordLocks [recordLockStripes]sync.Mutex
+
+	hooks []Hook // what WithHooks gave New, in order; see WithHooks
 
 	sweepOnce sync.Once
 	closeOnce sync.Once
@@ -663,6 +714,10 @@ func (s *Store) LoadRecords(ctx context.Context, recs []Record) error {
 // that re-read contests, until no new holder turns up, and publishes them all. If the database
 // still gives two records one key, nothing is published and Refresh returns a
 // UniqueConflictError.
+//
+// With hooks (Hook), the removal's publish is followed by each hook's AfterRemove, and when rows
+// are left to read, each hook's BeforeLoad runs once before the first read and its AfterLoad once
+// the read is published.
 func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) error {
 	if err := inSubscriber(ctx); err != nil {
 		return err
@@ -703,6 +758,13 @@ func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) 
 	if s.db == nil {
 		holders = nil // a store loaded from records has no rows to re-read them from
 	}
+	if len(reads) == 0 && len(holders) == 0 {
+		return nil
+	}
+	// The hooks' BeforeLoad runs once for the whole read, before any record lock is taken. The values
+	// it adds ride on ctx to the batches, retries, lock widenings and passes below, so each attempt
+	// that publishes hands them to AfterLoad.
+	ctx = s.beforeLoad(ctx)
 	var missing []Ref
 	for len(reads) > 0 || len(holders) > 0 {
 		n := min(len(holders), holderBatch)
@@ -851,6 +913,7 @@ func (s *Store) removeLocked(ctx context.Context, removes, locked []Ref, all boo
 	}
 	// A plan of removals only can leave no unique key with two records, so nothing is refused.
 	s.publish(ctx, p)
+	s.afterRemove(ctx, p)
 	return cleared, nil
 }
 
@@ -1012,7 +1075,8 @@ func kindsOf(refs []Ref) []Kind {
 // refreshLocked is one pass of refresh under the record locks of locked, or of every record when
 // all is set. When the plan touches a record outside the locks, or publishes one naming a parent
 // outside them, it publishes nothing and returns what to lock too (widen), for the caller to lock
-// and run again.
+// and run again. A pass that publishes calls each hook's AfterLoad, while the locks are still held,
+// with ctx, which carries the values the hooks' BeforeLoad added in Refresh.
 func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, all bool, cfg refreshOptions) ([]Ref, []*UniqueConflictError, []Ref, error) {
 	var unlock func()
 	if all {
@@ -1101,6 +1165,7 @@ func (s *Store) refreshLocked(ctx context.Context, refs, holders, locked []Ref, 
 	if conflicts := s.publish(ctx, p); len(conflicts) > 0 {
 		return nil, conflicts, nil, nil
 	}
+	s.afterLoad(ctx, p)
 	return missing, nil, nil, nil
 }
 
@@ -1131,7 +1196,9 @@ func conflictHolders(conflicts []*UniqueConflictError, refs []Ref) []Ref {
 // whose change messages name no row. Children are followed as a Refresh follows them: a removed
 // record's Cascade children go with it and its SetNull children are re-read, and the children of
 // the records it read are read with them. If the rows would put two records under one key of a
-// unique index, nothing is published and it returns a UniqueConflictError.
+// unique index, nothing is published and it returns a UniqueConflictError. With hooks (Hook), each
+// hook's BeforeLoad runs before the listing, before any record lock is taken, and its AfterLoad
+// once the listing is published.
 func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if err := inSubscriber(ctx); err != nil {
 		return err
@@ -1146,6 +1213,7 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if !ok {
 		return fmt.Errorf("livestore: refresh of unknown kind %q", kind)
 	}
+	ctx = s.beforeLoad(ctx)
 	unlock := s.lockAllRecords()
 	defer unlock()
 
@@ -1178,7 +1246,64 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if conflicts := s.publish(ctx, p); len(conflicts) > 0 {
 		return conflicts[0]
 	}
+	s.afterLoad(ctx, p)
 	return nil
+}
+
+// beforeLoad calls each hook's BeforeLoad, in order, for a load about to read the database, and
+// returns the context the load reads and publishes with: ctx plus the values the hooks added. Each
+// hook gets the context the hook before it returned, marked as a hook's; a nil return keeps it. With
+// no hooks it returns ctx unchanged and allocates nothing. The caller holds no record lock.
+func (s *Store) beforeLoad(ctx context.Context) context.Context {
+	if len(s.hooks) == 0 {
+		return ctx
+	}
+	hctx := withSubscriber(ctx)
+	for _, h := range s.hooks {
+		if next := h.BeforeLoad(hctx, s.db); next != nil {
+			hctx = next
+		}
+	}
+	// The hooks' context carries the mark that refuses store-changing calls from a hook. The rest of
+	// the load, its loaders and its publish, is not a hook, so a nil mark on top shadows it:
+	// inSubscriber finds nil there, while every value the hooks added stays reachable below it.
+	return context.WithValue(hctx, subscriberKey{}, nil)
+}
+
+// afterLoad calls each hook's AfterLoad, in order, with ctx, which carries the values the load's
+// BeforeLoad calls added, marked again as a hook's, and every record p read, published or found
+// unchanged, once p is in memory. The list is built once and shared by every hook. With no hooks,
+// or a plan with no record, it calls nothing: the load read nothing it could report. The caller
+// holds the record locks of p.
+func (s *Store) afterLoad(ctx context.Context, p *plan) {
+	if len(s.hooks) == 0 {
+		return
+	}
+	loaded := p.refs()
+	if len(loaded) == 0 {
+		return
+	}
+	hctx := withSubscriber(ctx)
+	for _, h := range s.hooks {
+		h.AfterLoad(hctx, loaded)
+	}
+}
+
+// afterRemove calls each hook's AfterRemove, in order, with every record p, a plan of removals made
+// without a read, dropped from memory. The list is built once and shared by every hook. The caller
+// holds the record locks of p.
+func (s *Store) afterRemove(ctx context.Context, p *plan) {
+	if len(s.hooks) == 0 {
+		return
+	}
+	removed := p.refs()
+	if len(removed) == 0 {
+		return
+	}
+	hctx := withSubscriber(ctx)
+	for _, h := range s.hooks {
+		h.AfterRemove(hctx, removed)
+	}
 }
 
 // expandChildren adds to p the children of every parent p touches, following ChildOf links
@@ -1623,6 +1748,34 @@ func (p *plan) kinds() []Kind {
 	return out
 }
 
+// refs lists every record the plan touches, ordered by kind and then ID: an upsert as a plain ref,
+// whether or not it changes the record memory holds, and a removal as a Remove ref, whether or not
+// memory held the record.
+func (p *plan) refs() []Ref {
+	n := 0
+	for _, ups := range p.upserts {
+		n += len(ups)
+	}
+	for _, rems := range p.removes {
+		n += len(rems)
+	}
+	out := make([]Ref, 0, n)
+	for kind, ups := range p.upserts {
+		for id := range ups {
+			out = append(out, Ref{Kind: kind, ID: id})
+		}
+	}
+	for kind, rems := range p.removes {
+		for id := range rems {
+			out = append(out, Ref{Kind: kind, ID: id, Remove: true})
+		}
+	}
+	slices.SortFunc(out, func(a, b Ref) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID))
+	})
+	return out
+}
+
 // anyChange is one record's change before it is typed for a collection's subscribers.
 type anyChange struct {
 	id       string
@@ -1702,10 +1855,10 @@ func (s *Store) sharedID(kind Kind, id string) string {
 	return id
 }
 
-// subscriberKey marks a context passed to subscribers.
+// subscriberKey marks a context passed to subscribers and hooks.
 type subscriberKey struct{}
 
-// withSubscriber marks ctx as a subscriber's context.
+// withSubscriber marks ctx as the context of a subscriber or a hook.
 func withSubscriber(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1713,9 +1866,9 @@ func withSubscriber(ctx context.Context) context.Context {
 	return context.WithValue(ctx, subscriberKey{}, true)
 }
 
-// inSubscriber returns ErrInSubscriber when ctx is a subscriber's context: a subscriber runs
-// inside a publish and rebuilds derived data only, so it may not write records, load, or create
-// or drop tables.
+// inSubscriber returns ErrInSubscriber when ctx is a subscriber's or a hook's context: a subscriber
+// runs inside a publish and rebuilds derived data only, and a hook runs inside a refresh, so neither
+// may write records, load, or create or drop tables.
 func inSubscriber(ctx context.Context) error {
 	if ctx != nil && ctx.Value(subscriberKey{}) != nil {
 		return ErrInSubscriber
