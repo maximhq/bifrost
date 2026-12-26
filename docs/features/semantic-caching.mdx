@@ -512,8 +512,12 @@ Set the cache key in the request context:
 ctx = context.WithValue(ctx, semanticcache.CacheKey, "session-123")
 response, err := client.ChatCompletionRequest(schemas.NewBifrostContext(ctx, schemas.NoDeadline), request)
 
-// This request will NOT be cached (no context value)
+// This request will NOT be cached when default_cache_key is not configured
 response, err := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), request)
+
+// This request will NOT be cached even when default_cache_key is configured
+skipCtx := context.WithValue(context.Background(), semanticcache.CacheSkipKey, true)
+response, err = client.ChatCompletionRequest(schemas.NewBifrostContext(skipCtx, schemas.NoDeadline), request)
 ```
 
 </Tab>
@@ -533,6 +537,7 @@ Every plugin default can be overridden per request via headers (HTTP) or context
 | `x-bf-cache-threshold` | `CacheThresholdKey` | float (0–1) | Raise the semantic similarity threshold for this request (stricter matching, fewer hits). Clamped to `[0,1]`; a value below the plugin's configured threshold is floored at the configured value rather than loosening it - callers can only make matching stricter, never looser. |
 | `x-bf-cache-type` | `CacheTypeKey` | `direct` or `semantic` | Limit lookup to a single path. |
 | `x-bf-cache-no-store` | `CacheNoStoreKey` | `true` (any casing) | Skip writing the response (still serves cached hits). Any other value leaves writing on. |
+| `-` | `CacheSkipKey` | `true` (`bool`, Go SDK / plugins only) | Skip cache lookup, embedding, and write for this request, even when `default_cache_key` is configured. Set before `semanticcache`'s `PreLLMHook` runs (for example, in the caller's context, `PreRequestHook`, or an earlier plugin's `PreLLMHook`); if set after lookup, it skips writing the response while preserving `cache_debug` telemetry. |
 
 <Tabs group="per-request-overrides">
 
@@ -568,6 +573,9 @@ ctx = context.WithValue(ctx, semanticcache.CacheTypeKey, semanticcache.CacheType
 
 // Read-only: serve from cache but don't write this response
 ctx = context.WithValue(ctx, semanticcache.CacheNoStoreKey, true)
+
+// Skip lookup, embedding, and write completely (overrides default_cache_key)
+ctx = context.WithValue(ctx, semanticcache.CacheSkipKey, true)
 ```
 
 </Tab>

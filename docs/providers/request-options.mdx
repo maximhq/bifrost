@@ -33,7 +33,8 @@ Bifrost provides request options that control behavior, enable features, and pas
 | `semanticcache.CacheTTLKey`                | `x-bf-cache-ttl`                                     | `time.Duration`       | Cache TTL (duration string or seconds)                                                                                                |
 | `semanticcache.CacheThresholdKey`          | `x-bf-cache-threshold`                               | `float64`             | Similarity threshold (0.0-1.0)                                                                                                        |
 | `semanticcache.CacheTypeKey`               | `x-bf-cache-type`                                    | `string`              | Cache type                                                                                                                            |
-| `semanticcache.CacheNoStoreKey`            | `x-bf-cache-no-store`                                | `bool`                | Prevent caching                                                                                                                       |
+| `semanticcache.CacheNoStoreKey`            | `x-bf-cache-no-store`                                | `bool`                | Skip writing the response to cache (still serves cached hits)                                                                         |
+| `semanticcache.CacheSkipKey`               | `-`                                                  | `bool`                | Skip cache lookup, embedding, and write for this request (Go SDK / plugins only)                                                      |
 | `mcp-include-clients`                      | `x-bf-mcp-include-clients`                           | `[]string`            | Filter MCP clients (comma-separated).                                                                                                 |
 | `mcp-include-tools`                        | `x-bf-mcp-include-tools`                             | `[]string`            | Filter MCP tools (`clientName-toolName` format, comma-separated)                                                                      |
 | `BifrostContextKeyMCPExtraHeaders`         | _(any header in a client's `allowed_extra_headers`)_ | `map[string][]string` | Headers forwarded to MCP servers at tool execution time, filtered per-client against `allowed_extra_headers`                          |
@@ -1105,7 +1106,7 @@ Input: messages,
 **Type:** `bool` (header value: `"true"`)
 **Required:** No
 
-Prevent caching of this request/response.
+Skip writing this response to cache. Cached hits are still served from cache.
 
 <Tabs>
 <Tab title="Gateway (cURL)">
@@ -1134,6 +1135,26 @@ Input: messages,
 ````
 </Tab>
 </Tabs>
+
+### Cache Skip (Go SDK Only)
+
+**Context Key:** `semanticcache.CacheSkipKey`
+**Header:** None (Go SDK / plugins only)
+**Type:** `bool`
+**Required:** No
+
+Skip semantic cache lookup, embedding generation, and response storage for this request, even when `default_cache_key` is configured. To bypass lookup and embedding, set `semanticcache.CacheSkipKey` to `true` before the `semanticcache` plugin's `PreLLMHook` runs (in the caller's context, in `PreRequestHook`, or in an earlier plugin's `PreLLMHook`). If set after `PreLLMHook` has already performed a lookup, it skips writing the response to the store while leaving `cache_debug` telemetry intact.
+
+```go
+ctx := context.Background()
+ctx = context.WithValue(ctx, semanticcache.CacheSkipKey, true)
+
+response, err := client.ChatCompletionRequest(schemas.NewBifrostContext(ctx, schemas.NoDeadline), &schemas.BifrostChatRequest{
+    Provider: schemas.OpenAI,
+    Model:    "gpt-4o-mini",
+    Input:    messages,
+})
+```
 
 ## MCP (Model Context Protocol) Options
 
