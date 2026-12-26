@@ -1,6 +1,6 @@
 module token-exchange-demo-server
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/coreos/go-oidc/v3 v3.16.0

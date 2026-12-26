@@ -1,6 +1,6 @@
 module github.com/maximhq/bifrost/tests/scripts/1millogs
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/maximhq/bifrost/core v1.19.0
