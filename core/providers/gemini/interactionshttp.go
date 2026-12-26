@@ -613,8 +613,11 @@ func streamGeminiInteractions(ctx *schemas.BifrostContext, t *GeminiInteractions
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerUtils.ExtractProviderResponseHeaders(resp))
 	if resp.StatusCode() < 200 || resp.StatusCode() >= 300 {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
-		providerUtils.MaterializeStreamErrorBody(ctx, resp)
-		return nil, providerUtils.EnrichError(ctx, parseGeminiDecisionError(resp), body, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		bifrostErr := providerUtils.MaterializeStreamErrorBody(ctx, resp)
+		if bifrostErr == nil {
+			bifrostErr = parseGeminiDecisionError(resp)
+		}
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, body, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
 	responseChan := make(chan *schemas.BifrostStreamChunk, schemas.DefaultStreamBufferSize)
