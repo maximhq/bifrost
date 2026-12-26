@@ -5981,6 +5981,35 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
+		// Release the budgets the file takes off a model config before any link below is checked, so a
+		// budget can change owner in one edit whatever order the two owners are declared in. Under
+		// source_of_truth config.json that includes the model configs the file leaves out: the prune
+		// deletes them, but only after this sync.
+		modelConfigsToRelease := make([]configstoreTables.TableModelConfig, 0, len(modelConfigsToUpdate))
+		for i := range modelConfigsToUpdate {
+			if !governed.skipModelConfig(&modelConfigsToUpdate[i]) {
+				modelConfigsToRelease = append(modelConfigsToRelease, modelConfigsToUpdate[i])
+			}
+		}
+		if isConfigJSONSourceOfTruth && governanceInConfigJSON != nil && governanceInConfigJSON.ModelConfigs != nil {
+			for _, stored := range config.boot.governance.ModelConfigs {
+				if !fileModelConfigIDs[stored.ID] && fileManagedModelConfigScope(stored.Scope) {
+					modelConfigsToRelease = append(modelConfigsToRelease, stored)
+				}
+			}
+		}
+		// Written below with the team or customer their entry names, once that owner exists.
+		reassigned := make(map[string]bool, len(pendingTeamBudgetsToUpdate)+len(pendingCustomerBudgetsToUpdate))
+		for _, budget := range pendingTeamBudgetsToUpdate {
+			reassigned[budget.ID] = true
+		}
+		for _, budget := range pendingCustomerBudgetsToUpdate {
+			reassigned[budget.ID] = true
+		}
+		if err := releaseDroppedModelConfigBudgets(tx, modelConfigsToRelease, reassigned, governanceInConfigJSON); err != nil {
+			return err
+		}
+
 		// Create rate limits
 		for _, rateLimit := range rateLimitsToAdd {
 			if governed.rateLimits[rateLimit.ID] {
@@ -6405,26 +6434,6 @@ func updateGovernanceConfigInStore(
 				return fmt.Errorf("failed to update pricing override %s: %w", override.ID, err)
 			}
 		}
-		// Release the budgets the file takes off a model config before any link below is checked, so a
-		// budget can change owner in one edit whatever order the two owners are declared in. Under
-		// source_of_truth config.json that includes the model configs the file leaves out: the prune
-		// deletes them, but only after this sync.
-		modelConfigsToRelease := make([]configstoreTables.TableModelConfig, 0, len(modelConfigsToUpdate))
-		for i := range modelConfigsToUpdate {
-			if !governed.skipModelConfig(&modelConfigsToUpdate[i]) {
-				modelConfigsToRelease = append(modelConfigsToRelease, modelConfigsToUpdate[i])
-			}
-		}
-		if isConfigJSONSourceOfTruth && governanceInConfigJSON != nil && governanceInConfigJSON.ModelConfigs != nil {
-			for _, stored := range config.boot.governance.ModelConfigs {
-				if !fileModelConfigIDs[stored.ID] && fileManagedModelConfigScope(stored.Scope) {
-					modelConfigsToRelease = append(modelConfigsToRelease, stored)
-				}
-			}
-		}
-		if err := releaseDroppedModelConfigBudgets(tx, modelConfigsToRelease, governanceInConfigJSON); err != nil {
-			return err
-		}
 
 		// Create model configs (new from config.json)
 		for _, modelConfig := range modelConfigsToAdd {
@@ -6634,8 +6643,9 @@ func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error 
 // releaseDroppedModelConfigBudgets unlinks the budgets governance.budgets declares from any of modelConfigs
 // the file no longer gives them to. A budget the file does not declare (added in the dashboard) is left as
 // it is, and so is a virtual key's tier, whose budgets the key declares. One whose own entry names an owner
-// is released only when that owner is a model config that lists it too.
-func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTables.TableModelConfig, governanceInConfigJSON *configstore.GovernanceConfig) error {
+// is released only when that owner is a model config that lists it too, or a team or customer this sync is
+// about to give it to (reassigned).
+func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTables.TableModelConfig, reassigned map[string]bool, governanceInConfigJSON *configstore.GovernanceConfig) error {
 	if governanceInConfigJSON == nil {
 		return nil
 	}
@@ -6669,27 +6679,27 @@ func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTab
 		holders[b.ID] = *b.ModelConfigID
 	}
 
-	dropped := make([]string, 0)
 	for _, b := range governanceInConfigJSON.Budgets {
 		holder, held := holders[b.ID]
 		if !held || !releasing[holder] || inFile[budgetLink{holder, b.ID}] {
 			continue
 		}
-		if b.TeamID != nil || b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.CustomerID != nil || b.BusinessUnitID != nil {
+		if b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.BusinessUnitID != nil {
+			continue
+		}
+		if (b.TeamID != nil || b.CustomerID != nil) && !reassigned[b.ID] {
 			continue
 		}
 		if b.ModelConfigID != nil && !inFile[budgetLink{*b.ModelConfigID, b.ID}] {
 			continue
 		}
-		dropped = append(dropped, b.ID)
-	}
-	if len(dropped) == 0 {
-		return nil
-	}
-	if err := tx.Model(&configstoreTables.TableBudget{}).
-		Where("id IN ?", dropped).
-		UpdateColumn("model_config_id", nil).Error; err != nil {
-		return fmt.Errorf("failed to release budgets dropped from model configs: %w", err)
+		// Only while the model config read above still holds it: another node's sync may have moved the
+		// budget since, and its new owner is not this file's to clear.
+		if err := tx.Model(&configstoreTables.TableBudget{}).
+			Where("id = ? AND model_config_id = ?", b.ID, holder).
+			UpdateColumn("model_config_id", nil).Error; err != nil {
+			return fmt.Errorf("failed to release budget %q from model config %q: %w", b.ID, holder, err)
+		}
 	}
 	return nil
 }

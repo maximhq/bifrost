@@ -29229,6 +29229,169 @@ func TestSQLite_ModelConfigBudgetFollowsConfigFile(t *testing.T) {
 	}
 }
 
+// The same move to a customer or a team.
+func TestSQLite_ModelConfigBudgetMovesToOtherOwner(t *testing.T) {
+	const shared = "budget-shared"
+	customer := func(id string, budgetID *string) tables.TableCustomer {
+		return tables.TableCustomer{ID: id, Name: id, BudgetID: budgetID}
+	}
+	tests := []struct {
+		name string
+		// edit gives budget-shared its new owner on the second boot, which takes it off mc-a.
+		edit  func(gov *configstore.GovernanceConfig)
+		owner func(budget *tables.TableBudget) *string
+		want  string
+		// ownerOnly is set when the budget entry changes in nothing but its owner. Without source_of_truth
+		// such an entry is not written, so the budget has to stay on mc-a rather than fund nothing.
+		ownerOnly bool
+	}{
+		{
+			name:  "stored customer's budget_id",
+			edit:  func(gov *configstore.GovernanceConfig) { gov.Customers[0].BudgetID = schemas.Ptr(shared) },
+			owner: func(b *tables.TableBudget) *string { return b.CustomerID }, want: "customer-a",
+		},
+		{
+			name: "new customer's budget_id",
+			edit: func(gov *configstore.GovernanceConfig) {
+				gov.Customers = append(gov.Customers, customer("customer-b", schemas.Ptr(shared)))
+			},
+			owner: func(b *tables.TableBudget) *string { return b.CustomerID }, want: "customer-b",
+		},
+		{
+			name:  "customer_id on the budget entry",
+			edit:  func(gov *configstore.GovernanceConfig) { gov.Budgets[0].CustomerID = schemas.Ptr("customer-a") },
+			owner: func(b *tables.TableBudget) *string { return b.CustomerID }, want: "customer-a", ownerOnly: true,
+		},
+		{
+			name: "customer_id on the budget entry, new limit",
+			edit: func(gov *configstore.GovernanceConfig) {
+				gov.Budgets[0].CustomerID = schemas.Ptr("customer-a")
+				gov.Budgets[0].MaxLimit = 20
+			},
+			owner: func(b *tables.TableBudget) *string { return b.CustomerID }, want: "customer-a",
+		},
+		{
+			name:  "team_id on the budget entry",
+			edit:  func(gov *configstore.GovernanceConfig) { gov.Budgets[0].TeamID = schemas.Ptr("team-a") },
+			owner: func(b *tables.TableBudget) *string { return b.TeamID }, want: "team-a", ownerOnly: true,
+		},
+		{
+			name: "team_id on the budget entry, new limit",
+			edit: func(gov *configstore.GovernanceConfig) {
+				gov.Budgets[0].TeamID = schemas.Ptr("team-a")
+				gov.Budgets[0].MaxLimit = 20
+			},
+			owner: func(b *tables.TableBudget) *string { return b.TeamID }, want: "team-a",
+		},
+	}
+	modes := []struct {
+		name, sourceOfTruth string
+		// removed leaves mc-a out of the second file instead of emptying its list.
+		removed bool
+	}{
+		{name: "merge"},
+		{name: "config.json", sourceOfTruth: SourceOfTruthConfigJSON},
+		{name: "config.json, old owner removed", sourceOfTruth: SourceOfTruthConfigJSON, removed: true},
+	}
+	for _, mode := range modes {
+		for _, tt := range tests {
+			t.Run(mode.name+"/"+tt.name, func(t *testing.T) {
+				initTestLogger()
+				ctx := context.Background()
+				dir := createTempDir(t)
+				recorder := &fatalRecordingLogger{}
+				SetLogger(recorder)
+				defer initTestLogger()
+
+				boot := func(gov *configstore.GovernanceConfig) *Config {
+					t.Helper()
+					configData := makeConfigDataWithProvidersAndDir(nil, dir)
+					configData.SourceOfTruth = mode.sourceOfTruth
+					configData.Governance = gov
+					createConfigFile(t, dir, configData)
+					config, err := LoadConfig(ctx, dir)
+					require.NoError(t, err)
+					return config
+				}
+				file := func() *configstore.GovernanceConfig {
+					return &configstore.GovernanceConfig{
+						Budgets:   []tables.TableBudget{{ID: shared, MaxLimit: 10, ResetDuration: "1M"}},
+						Customers: []tables.TableCustomer{customer("customer-a", nil)},
+						Teams:     []tables.TableTeam{{ID: "team-a", Name: "team-a"}},
+						ModelConfigs: []tables.TableModelConfig{
+							{ID: "mc-b", ModelName: "model-b", Scope: tables.ModelConfigScopeGlobal},
+							{ID: "mc-a", ModelName: "model-a", Scope: tables.ModelConfigScopeGlobal},
+						},
+					}
+				}
+
+				before := file()
+				before.ModelConfigs[1].BudgetIDs = []string{shared}
+				first := boot(before)
+				require.Empty(t, recorder.fatals, "setup boot failed")
+				require.NoError(t, first.ConfigStore.UpdateBudgetUsage(ctx, shared, 5))
+				first.Close(ctx)
+
+				after := file()
+				tt.edit(after)
+				if mode.removed {
+					after.ModelConfigs = after.ModelConfigs[:1]
+				}
+				second := boot(after)
+				defer second.Close(ctx)
+				require.Empty(t, recorder.fatals, "the sync refused a budget with one owner in the file")
+				budget, err := second.ConfigStore.GetBudget(ctx, shared)
+				require.NoError(t, err)
+				assert.Equal(t, 5.0, budget.CurrentUsage, "the budget lost its usage")
+				if tt.ownerOnly && mode.sourceOfTruth == "" {
+					require.NotNil(t, budget.ModelConfigID, "the budget funds nothing")
+					assert.Equal(t, "mc-a", *budget.ModelConfigID)
+					return
+				}
+				require.NotNil(t, tt.owner(budget), "the budget did not reach its new owner")
+				assert.Equal(t, tt.want, *tt.owner(budget))
+				assert.Nil(t, budget.ModelConfigID, "the old model config still holds the budget")
+			})
+		}
+	}
+}
+
+// Two nodes can sync different files at once. A budget the other node moved after this one read who
+// holds it keeps its new owner.
+func TestReleaseDroppedModelConfigBudgetsKeepsConcurrentMove(t *testing.T) {
+	initTestLogger()
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&configstoreTables.TableBudget{}))
+	for _, id := range []string{"budget-moved", "budget-dropped"} {
+		require.NoError(t, db.Create(&configstoreTables.TableBudget{
+			ID: id, MaxLimit: 10, ResetDuration: "1d", ModelConfigID: schemas.Ptr("mc-a"),
+		}).Error)
+	}
+	// The other node's move lands right after the read.
+	moved := false
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("other_node", func(tx *gorm.DB) {
+		if moved {
+			return
+		}
+		moved = true
+		require.NoError(t, db.Exec("UPDATE governance_budgets SET model_config_id = 'mc-c' WHERE id = 'budget-moved'").Error)
+	}))
+
+	err := releaseDroppedModelConfigBudgets(db, []configstoreTables.TableModelConfig{{ID: "mc-a"}}, nil, &configstore.GovernanceConfig{
+		Budgets:      []configstoreTables.TableBudget{{ID: "budget-moved"}, {ID: "budget-dropped"}},
+		ModelConfigs: []configstoreTables.TableModelConfig{{ID: "mc-a"}},
+	})
+	require.NoError(t, err)
+	require.True(t, moved)
+
+	var budgets []configstoreTables.TableBudget
+	require.NoError(t, db.Order("id").Find(&budgets).Error)
+	require.Len(t, budgets, 2)
+	assert.Nil(t, budgets[0].ModelConfigID, "the dropped budget was not released")
+	require.NotNil(t, budgets[1].ModelConfigID, "the other node's move was erased")
+	assert.Equal(t, "mc-c", *budgets[1].ModelConfigID)
+}
+
 // A budget the file does not declare, such as one added in the dashboard, stays on its model config
 // when an edit to that model config says nothing about budgets.
 func TestSQLite_ModelConfigUpdateKeepsUndeclaredBudget(t *testing.T) {
