@@ -84,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **Deleted virtual keys leave no Prometheus series** - Deleting a virtual key now removes every Prometheus series labelled with its id, so `/metrics` stops exporting the deleted key and the number of series no longer grows with key churn (thanks [@ngallodev](https://github.com/ngallodev)!)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
