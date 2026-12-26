@@ -3090,6 +3090,26 @@ func (m *MCPManager) RegisterTool(name, description string, toolFunction MCPTool
 // CONNECTION HELPER METHODS
 // ============================================================================
 
+// startWithin runs start with a context that lives as long as parent, as the event stream or the
+// subprocess it opens needs, and cancels that context when start has not returned within limit, so a
+// server that takes the connection and never answers fails the dial rather than holding it open.
+// A start that failed by itself after the limit keeps its error, which decides whether it is retried.
+func startWithin(parent context.Context, limit time.Duration, start func(ctx context.Context) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(limit, cancel)
+	err := start(ctx)
+	if !timer.Stop() {
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return fmt.Errorf("no answer within %s: %w", limit, err)
+	}
+	if err != nil {
+		cancel()
+	}
+	return err
+}
+
 // connectToMCPClient establishes a connection to an external MCP server and
 // registers its available tools with the manager. Uses exponential backoff
 // retry logic (5 retries, 1-30 seconds) for connection establishment.
@@ -3358,20 +3378,13 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 				if createErr != nil {
 					return network.WithoutURL(createErr)
 				}
-				// Create per-attempt timeout context for Start operation
-				// Each attempt has a deadline to prevent indefinite hangs
-				var perAttemptCtx context.Context
 				if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-					// For STDIO/SSE: use longLivedCtx directly without additional timeout
-					// The subprocess needs the context to stay valid for the entire connection lifetime
-					// Do NOT defer cancel - the context manages the subprocess lifetime.
-					perAttemptCtx = longLivedCtx
-					m.logger.Debug("%s [%s] Starting transport...", MCPLogPrefix, config.Name)
-				} else {
-					// HTTP already has timeout
-					perAttemptCtx = ctx
+					// The event stream and the subprocess live on the context Start is given, so
+					// only the start itself is bounded.
+					return network.WithoutURL(startWithin(longLivedCtx, MCPClientConnectionEstablishTimeout, externalClient.Start))
 				}
-				return network.WithoutURL(externalClient.Start(perAttemptCtx))
+				// HTTP already has timeout
+				return network.WithoutURL(externalClient.Start(ctx))
 			},
 			transportRetryConfig,
 			m.logger,
