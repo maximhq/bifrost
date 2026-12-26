@@ -395217,5 +395217,495 @@
         }
       ]
     }
+,
+  {
+    "name": "599. Azure content arrays stream reasoning and text (#11478 / PR #11481) (azure-content-array) [SERIAL]",
+    "description": "Deterministic, free fixture pin for #11478 / PR #11481. A local SSE upstream emits an OpenAI-compatible chat chunk whose delta.content is an array of a thinking block and a text block, then a string-content chunk, then a finish chunk with usage, through the real Azure provider's OpenAI-compatible chat stream. The Azure path must surface the thinking block as delta.reasoning and both text blocks as the complete delta.content (ALFA BETA GAMA), with one [DONE], a stop finish and usage total_tokens 7; raw capture must retain the original array. Uses real dashboard login, a fresh app profile with no preexisting Azure, an owned Azure provider with a dummy key pointed at the fixture and model gpt-4o-mini, and cleanup. Uses the gpt-4o-mini /v1/chat/completions streaming wiring of the existing Azure case (8.2.A) and the dashboard setup/cleanup shape of the Mistral content-array folder (143). Same-host fixture started by run-azure-content-array-fixture.mjs; scoped INCLUDE_PREVIEW=1 PARALLEL=0 only. User-run live harness; complete preparation below.\n\nUser-run setup (Linux/WSL Bash, repo root; Node, Go, jq, curl, docker, nc and lsof):\n1. Start the profile backing service: docker compose -f tests/docker-compose.yml up -d weaviate. Wait for curl -sf http://localhost:9000/v1/.well-known/ready and nc -z localhost 50051 to succeed. Check lsof -nP -iTCP:3021 -sTCP:LISTEN prints no listener; use another free port consistently if occupied.\n2. Make a fresh isolated profile (never run this on an existing app directory):\nmkdir -p tmp\nTASK_AZURE_APP_DIR=$(mktemp -d \"$PWD/tmp/azure-content-array.XXXXXX\")\ngit show HEAD:tests/integrations/python/config.json | jq --arg db \"$TASK_AZURE_APP_DIR/config.db\" --arg logs \"$TASK_AZURE_APP_DIR/logs.db\" '.providers={} | .model_routers=[] | .governance.virtual_keys=[] | .governance.auth_config={\"is_enabled\":true,\"admin_username\":\"azure_array_harness\",\"admin_password\":\"harness-only-password\"} | .config_store.config.path=$db | .logs_store.config.path=$logs | .mcp.client_configs=[] | .client.oauth2_server_config.issuer_url=\"http://localhost:3021\"' > \"$TASK_AZURE_APP_DIR/config.json\"\nprintf '%s\\n' \"$TASK_AZURE_APP_DIR\" > tmp/azure-content-array-app-dir\n3. In a separate terminal, start only the same-host fixture (ENV_FILE must not already exist; choose another path for concurrent runs):\nnode tests/e2e/api/runners/run-azure-content-array-fixture.mjs --env-out tmp/azure-content-array.env.json\n4. Start the gateway from the reviewed source in another terminal:\nmake dev PORT=3021 APP_DIR=$(cat tmp/azure-content-array-app-dir)\n5. After /health answers, obtain a disposable bootstrap session for the Makefile's authenticated raw-override preflight (do not print its token):\nTASK_AZURE_BOOTSTRAP_TOKEN=$(curl -fsS -c - -o /dev/null -H 'Content-Type: application/json' --data '{\"username\":\"azure_array_harness\",\"password\":\"harness-only-password\"}' http://localhost:3021/api/session/login | awk '$6==\"token\" {print $7}')\ntest -n \"$TASK_AZURE_BOOTSTRAP_TOKEN\" && export BIFROST_E2E_AUTH_HEADER=\"Bearer $TASK_AZURE_BOOTSTRAP_TOKEN\"\n6. Run the full owned setup/wire/cleanup chain in one Newman process:\nmake run-provider-harness-test PROVIDER=azure FEATURE=\"azure-content-array\" INCLUDE_PREVIEW=1 PARALLEL=0 COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1 ENV_FILE=tmp/azure-content-array.env.json BASE_URL=http://localhost:3021\n7. The collection removes its provider/key, witness and login session. Invalidate the separate bootstrap session after the run, then stop the two foreground servers:\ncurl -fsS -X POST -H \"Authorization: $BIFROST_E2E_AUTH_HEADER\" http://localhost:3021/api/session/logout >/dev/null\nunset BIFROST_E2E_AUTH_HEADER TASK_AZURE_BOOTSTRAP_TOKEN\nThe submitted rows are structurally validated; live execution belongs to the user. The single chat request reaches only the local fixture, with a dummy key; no real provider credential is needed.",
+    "item": [
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array local fixture identity - azure-content-array - #11478 / PR #11481 [NO-CONTENT]",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "GET",
+          "header": [],
+          "url": "{{azureArrayMockBaseUrl}}/__health"
+        },
+        "event": [
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('fixture identity returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('local fixture identifies the #11478 content-array pin', function () {",
+                "  var body = pm.response.json();",
+                "  pm.expect(body.fixture, pm.response.text()).to.equal('azure-content-array-11478');",
+                "  pm.expect(body.version, pm.response.text()).to.be.a('number').and.above(0);",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array login to isolated dashboard - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "POST",
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "url": "{{baseUrl}}/api/session/login",
+          "body": {
+            "mode": "raw",
+            "raw": "{\n  \"username\": \"{{azureArrayUsername}}\",\n  \"password\": \"{{azureArrayPassword}}\"\n}"
+          }
+        },
+        "event": [
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.collectionVariables.unset('azureArrayToken');",
+                "pm.collectionVariables.unset('azureArrayNativeAbsent');",
+                "pm.collectionVariables.unset('azureArrayProviderCreated');",
+                "pm.collectionVariables.unset('azureArrayKeyReady');",
+                "pm.collectionVariables.unset('azureArrayProviderDeleted');",
+                "pm.collectionVariables.set('azureArrayNonce', pm.variables.replaceIn('{{$guid}}'));",
+                "pm.test('login returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('real dashboard login issues a token', function () {",
+                "  pm.expect(pm.response.json().message, pm.response.text()).to.equal('Login successful');",
+                "  var token = String(pm.response.headers.get('Set-Cookie') || '').match(/(?:^|;\\s*)token=([^;]+)/);",
+                "  pm.expect(token, 'login must issue a real session cookie').not.to.equal(null);",
+                "  pm.collectionVariables.set('azureArrayToken', token[1]);",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array confirm no owned Azure provider yet - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "GET",
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer {{azureArrayToken}}"
+            }
+          ],
+          "url": "{{baseUrl}}/api/providers"
+        },
+        "event": [
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('provider precondition returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('fresh profile has no existing Azure to overwrite', function () {",
+                "  var matches = pm.response.json().providers.filter(function (p) { return p.name === 'azure'; });",
+                "  pm.expect(matches, 'Use the documented fresh app profile; never overwrite an existing provider').to.have.lengthOf(0);",
+                "  pm.collectionVariables.set('azureArrayNativeAbsent', '1');",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array create owned Azure provider pointing at the fixture - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "POST",
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer {{azureArrayToken}}"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "url": "{{baseUrl}}/api/providers",
+          "body": {
+            "mode": "raw",
+            "raw": "{\n  \"provider\": \"azure\",\n  \"network_config\": {\n    \"max_retries\": 0\n  },\n  \"concurrency_and_buffer_size\": {\n    \"concurrency\": 2,\n    \"buffer_size\": 10\n  },\n  \"send_back_raw_response\": true\n}"
+          }
+        },
+        "event": [
+          {
+            "listen": "prerequest",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "var ready = pm.collectionVariables.get('azureArrayNativeAbsent');",
+                "pm.test('prerequisite azureArrayNativeAbsent exists', function () { pm.expect(ready).to.equal('1'); });",
+                "if (ready !== '1' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+              ]
+            }
+          },
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "var createResponse = {}; try { createResponse = pm.response.json() || {}; } catch (e) { createResponse = {}; }",
+                "if (pm.response.code === 200 || (createResponse.error && createResponse.error.code === 'saved_not_applied')) pm.collectionVariables.set('azureArrayProviderCreated', '1');",
+                "pm.test('owned Azure provider create returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('owned Azure provider points at the actual SSE fixture via its key', function () {",
+                "  var row = pm.response.json();",
+                "  pm.expect(row.name, pm.response.text()).to.equal('azure');",
+                "  pm.expect(row.provider_status, pm.response.text()).to.equal('active');",
+                "  pm.expect(row.network_config.max_retries, pm.response.text()).to.equal(0);",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array add dummy gpt-4o-mini fixture key - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "POST",
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer {{azureArrayToken}}"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "url": "{{baseUrl}}/api/providers/azure/keys",
+          "body": {
+            "mode": "raw",
+            "raw": "{\n  \"name\": \"azure-array-harness-{{azureArrayNonce}}\",\n  \"value\": \"azure-array-fixture-key\",\n  \"models\": [\n    \"gpt-4o-mini\"\n  ],\n  \"weight\": 1,\n  \"azure_key_config\": {\n    \"endpoint\": \"{{azureArrayMockBaseUrl}}\"\n  }\n}"
+          }
+        },
+        "event": [
+          {
+            "listen": "prerequest",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "var ready = pm.collectionVariables.get('azureArrayProviderCreated');",
+                "pm.test('prerequisite azureArrayProviderCreated exists', function () { pm.expect(ready).to.equal('1'); });",
+                "if (ready !== '1' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+              ]
+            }
+          },
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('dummy key create returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('fixture key is registered without a real credential', function () {",
+                "  var key = pm.response.json();",
+                "  pm.expect(key.name, pm.response.text()).to.equal('azure-array-harness-' + pm.collectionVariables.get('azureArrayNonce'));",
+                "  pm.expect(key.id, pm.response.text()).to.be.a('string').and.not.empty;",
+                "  pm.collectionVariables.set('azureArrayKeyReady', '1');",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Azure SSE wire assertions (azure-content-array)",
+        "item": [
+          {
+            "name": "[PREVIEW] [EXPECT-200] azure gpt-4o-mini content array streams reasoning and text - azure-content-array - #11478 / PR #11481",
+            "request": {
+              "auth": {
+                "type": "noauth"
+              },
+              "method": "POST",
+              "header": [
+                {
+                  "key": "Authorization",
+                  "value": "Bearer {{azureArrayToken}}"
+                },
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                },
+                {
+                  "key": "x-bf-send-back-raw-response",
+                  "value": "true"
+                }
+              ],
+              "body": {
+                "mode": "raw",
+                "raw": "{\n  \"model\": \"azure/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"azure-content-array:thinking-chat:{{azureArrayNonce}}\"\n    }\n  ],\n  \"stream\": true,\n  \"max_tokens\": 8\n}"
+              },
+              "url": {
+                "raw": "{{baseUrl}}/v1/chat/completions",
+                "host": [
+                  "{{baseUrl}}"
+                ],
+                "path": [
+                  "v1",
+                  "chat",
+                  "completions"
+                ]
+              }
+            },
+            "event": [
+              {
+                "listen": "test",
+                "script": {
+                  "type": "text/javascript",
+                  "exec": [
+                    "var raw = pm.response.text();",
+                    "var events = [];",
+                    "var doneMarkers = 0;",
+                    "pm.test('real streaming HTTP response and parseable SSE data', function () {",
+                    "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                    "  pm.expect(pm.response.headers.get('Content-Type') || '', raw).to.include('text/event-stream');",
+                    "  raw.split(/\\r?\\n/).forEach(function (line) {",
+                    "    if (line.indexOf('data:') !== 0) return;",
+                    "    var value = line.slice(5).trim();",
+                    "    if (value === '[DONE]') { doneMarkers++; return; }",
+                    "    if (value) events.push(JSON.parse(value));",
+                    "  });",
+                    "  pm.expect(events.length, raw).to.be.above(0);",
+                    "});",
+                    "var errors = events.filter(function (e) { return e.error && typeof e.error.message === 'string'; });",
+                    "var text = '';",
+                    "var reasoning = '';",
+                    "events.forEach(function (e) {",
+                    "  (e.choices || []).forEach(function (c) {",
+                    "    if (!c.delta) return;",
+                    "    if (typeof c.delta.content === 'string') text += c.delta.content;",
+                    "    if (typeof c.delta.reasoning === 'string') reasoning += c.delta.reasoning;",
+                    "  });",
+                    "});",
+                    "var nonce = pm.collectionVariables.get('azureArrayNonce');",
+                    "pm.test('thinking+text content array yields the complete answer and reasoning', function () {",
+                    "  pm.expect(errors.length, raw).to.equal(0);",
+                    "  pm.expect(text, 'answer text after a content array must not be dropped: ' + raw).to.equal('ALFA BETA GAMA');",
+                    "  pm.expect(reasoning, 'thinking block must surface as reasoning: ' + raw).to.equal('private reasoning ' + nonce);",
+                    "  pm.expect(doneMarkers, raw).to.equal(1);",
+                    "  pm.expect(events.some(function (e) { return (e.choices || []).some(function (c) { return c.finish_reason === 'stop'; }); }), raw).to.equal(true);",
+                    "  pm.expect(events.some(function (e) { return e.usage && e.usage.total_tokens === 7; }), raw).to.equal(true);",
+                    "});",
+                    "function collectFrames(value, out) {",
+                    "  if (typeof value === 'string') { try { collectFrames(JSON.parse(value), out); } catch (e) {} }",
+                    "  else if (Array.isArray(value)) value.forEach(function (v) { collectFrames(v, out); });",
+                    "  else if (value && typeof value === 'object' && value.choices) out.push(value);",
+                    "}",
+                    "pm.test('raw provider capture retains the original content array', function () {",
+                    "  var originals = [];",
+                    "  events.forEach(function (e) { collectFrames((e.extra_fields || {}).raw_response, originals); });",
+                    "  var arrays = originals.filter(function (e) { return (e.choices || []).some(function (c) { return c.delta && Array.isArray(c.delta.content); }); });",
+                    "  pm.expect(arrays.length, 'raw capture lost the actual upstream array: ' + raw).to.be.above(0);",
+                    "  pm.expect(arrays[0].choices[0].delta.content.map(function (c) { return c.type; }), raw).to.deep.equal(['thinking', 'text']);",
+                    "  pm.expect(arrays[0].choices[0].delta.content[0].thinking[0].text, raw).to.equal('private reasoning ' + nonce);",
+                    "  pm.expect(arrays[0].choices[0].delta.content[1].text, raw).to.equal('ALFA ');",
+                    "});"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array delete only the owned Azure provider - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "DELETE",
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer {{azureArrayToken}}"
+            }
+          ],
+          "url": "{{baseUrl}}/api/providers/azure"
+        },
+        "event": [
+          {
+            "listen": "prerequest",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "var ready = pm.collectionVariables.get('azureArrayProviderCreated');",
+                "pm.test('prerequisite azureArrayProviderCreated exists', function () { pm.expect(ready).to.equal('1'); });",
+                "if (ready !== '1' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+              ]
+            }
+          },
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('owned provider deletion returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('owned Azure provider deletion was accepted', function () {",
+                "  pm.expect(pm.response.json().name, pm.response.text()).to.equal('azure');",
+                "  pm.collectionVariables.set('azureArrayProviderDeleted', '1');",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array confirm Azure provider cleanup - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "GET",
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer {{azureArrayToken}}"
+            }
+          ],
+          "url": "{{baseUrl}}/api/providers"
+        },
+        "event": [
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('provider cleanup witness returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('created provider and its keys are absent', function () {",
+                "  pm.expect(pm.collectionVariables.get('azureArrayProviderDeleted')).to.equal('1');",
+                "  pm.expect(pm.response.json().providers.filter(function (p) { return p.name === 'azure'; }), pm.response.text()).to.have.lengthOf(0);",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array delete nonce fixture witness - azure-content-array - #11478 / PR #11481 [NO-CONTENT]",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "DELETE",
+          "header": [],
+          "url": "{{azureArrayMockBaseUrl}}/__requests/{{azureArrayNonce}}"
+        },
+        "event": [
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('fixture cleanup returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('nonce witness was removed after gateway cleanup', function () {",
+                "  pm.expect(pm.collectionVariables.get('azureArrayProviderDeleted')).to.equal('1');",
+                "  pm.expect(pm.response.json().deleted).to.equal(pm.collectionVariables.get('azureArrayNonce'));",
+                "});"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "[PREVIEW] [EXPECT-200] azure azure-content-array logout from isolated dashboard - azure-content-array - #11478 / PR #11481",
+        "protocolProfileBehavior": {
+          "disableCookies": true
+        },
+        "request": {
+          "auth": {
+            "type": "noauth"
+          },
+          "method": "POST",
+          "header": [
+            {
+              "key": "Authorization",
+              "value": "Bearer {{azureArrayToken}}"
+            }
+          ],
+          "url": "{{baseUrl}}/api/session/logout"
+        },
+        "event": [
+          {
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "pm.test('logout returns HTTP 200', function () {",
+                "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                "});",
+                "pm.test('dashboard session is invalidated', function () {",
+                "  pm.expect(pm.response.json().message, pm.response.text()).to.equal('Logout successful');",
+                "  pm.collectionVariables.unset('azureArrayToken');",
+                "});"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
   ]
 }
