@@ -6699,7 +6699,7 @@ func (s *RDBConfigStore) GetProviderGovernanceModelConfigs(ctx context.Context) 
 // the total with them.
 func (s *RDBConfigStore) GetModelConfigsPaginated(ctx context.Context, params ModelConfigsQueryParams) ([]tables.TableModelConfig, int64, error) {
 	rows := WithoutKeptModelConfigs(s.ScopedDB(ctx).Model(&tables.TableModelConfig{}))
-	limits := s.DB().WithContext(ctx).Model(&tables.TableLimit{}).Where("scope IN ?", LimitModelConfigScopes())
+	limits := limitsOfModelConfigs(s.DB().WithContext(ctx).Model(&tables.TableLimit{}))
 	if visible := VisibleLimits(ctx); visible != nil {
 		limits = visible(limits)
 	}
@@ -7011,7 +7011,7 @@ func (s *RDBConfigStore) DeleteModelConfig(ctx context.Context, id string, tx ..
 
 	txDB := tx[0]
 	var limits []tables.TableLimit
-	if err := dbForUpdate(txDB.WithContext(ctx)).Where("id = ? AND scope IN ?", id, LimitModelConfigScopes()).Find(&limits).Error; err != nil {
+	if err := limitsOfModelConfigs(dbForUpdate(txDB.WithContext(ctx))).Where("id = ?", id).Find(&limits).Error; err != nil {
 		return err
 	}
 	if len(limits) > 0 {

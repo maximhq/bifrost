@@ -63,14 +63,6 @@ func ModelConfigsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*ModelC
 	return readModelConfigs(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
-// ModelConfigsByScope reads the model configs of scope whose scope IDs are scopeIDs.
-func ModelConfigsByScope(ctx context.Context, db *gorm.DB, scope string, scopeIDs []string) ([]*ModelConfig, error) {
-	return readModelConfigs(ctx, db, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "scope_id", scopeIDs)
-		return q.Where("scope = ? AND "+cond, scope, arg)
-	})
-}
-
 // ModelConfigFromTable builds a model config's record from its table struct; budgetIDs are the
 // budgets it holds. A gateway without a config store calls it on the configs config.json
 // declares.

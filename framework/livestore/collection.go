@@ -1038,12 +1038,14 @@ func (s keySlot[T]) each(idOf func(*T) string, fn func(id string, rec *T)) {
 // drop takes the record id out from under each key old has and next does not; next is nil when the
 // record is removed. A unique key another record took in the same publish stays with that record.
 func (ix *keyIndex[T]) drop(id string, old, next *T) {
-	var newKeys []string
+	kept := make(map[string]struct{})
 	if next != nil {
-		newKeys = ix.keys(next)
+		for _, k := range ix.keys(next) {
+			kept[k] = struct{}{}
+		}
 	}
 	for _, k := range ix.keys(old) {
-		if slices.Contains(newKeys, k) {
+		if _, keeps := kept[k]; keeps {
 			continue
 		}
 		ix.data.update(k, func(slot keySlot[T], ok bool) (keySlot[T], bool) {
@@ -1103,13 +1105,16 @@ func singleKey[T any](key func(*T) string) func(*T) []string {
 	}
 }
 
-// nonEmptyKeys wraps a key-list function to drop empty and repeated keys.
+// nonEmptyKeys wraps a key-list function to drop empty and repeated keys. A record can have very many keys, so its cost
+// grows with their number alone.
 func nonEmptyKeys[T any](keys func(*T) []string) func(*T) []string {
 	return func(v *T) []string {
 		raw := keys(v)
 		out := make([]string, 0, len(raw))
+		seen := make(map[string]struct{}, len(raw))
 		for _, k := range raw {
-			if k != "" && !slices.Contains(out, k) {
+			if _, repeated := seen[k]; k != "" && !repeated {
+				seen[k] = struct{}{}
 				out = append(out, k)
 			}
 		}

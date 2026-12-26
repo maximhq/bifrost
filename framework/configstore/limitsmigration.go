@@ -642,6 +642,10 @@ func (c *limitConversion) living(claims []rateLimitClaim) ([]rateLimitClaim, err
 			table = tables.TableVirtualKey{}.TableName()
 		case c.owners.Scope:
 			table = c.owners.Table
+		default:
+			if owners := modelConfigOwnerTable(r.Scope); owners != "" && c.tx.Migrator().HasTable(owners) {
+				table = owners
+			}
 		}
 		if table != "" {
 			var found int64

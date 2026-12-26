@@ -90,16 +90,6 @@ func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
 	require.Len(t, rows, pastSQLiteParamLimit)
 }
 
-// TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit checks that a refresh of the model
-// configs of more scope IDs than one statement may bind still reads the ones those IDs scope.
-func TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit(t *testing.T) {
-	db := newProviderDB(t, nil).DB()
-	insert(t, db, &tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1")})
-	rows, err := ModelConfigsByScope(context.Background(), db, tables.ModelConfigScopeProject, withMissingIDs("p-1"))
-	require.NoError(t, err)
-	require.Equal(t, []string{"mc-1"}, modelConfigIDsOf(rows))
-}
-
 // TestVirtualMCPsByIDReadsMoreIDsThanTheParameterLimit checks that a refresh of more virtual MCP
 // IDs than one statement may bind still reads the ones that exist; their row IDs are integers.
 func TestVirtualMCPsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {

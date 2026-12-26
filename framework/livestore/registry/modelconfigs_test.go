@@ -19,8 +19,7 @@ func modelConfigIDsOf(rows []*ModelConfig) []string {
 
 // TestModelConfigsPageAndScope checks that pages walk every model config in ID order, that a
 // record carries its model, provider, scope, rate limit ID, budget IDs and calendar flag, that an
-// ID with no row is left out, that ModelConfigsByScope finds only configs of the scope it names, and
-// the scope index key each scope gives.
+// ID with no row is left out, and the scope index key each scope gives.
 func TestModelConfigsPageAndScope(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
@@ -61,12 +60,6 @@ func TestModelConfigsPageAndScope(t *testing.T) {
 	rows, err := ModelConfigsByID(ctx, db, []string{"mc-c", "missing"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-c"}, modelConfigIDsOf(rows))
-	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeProject, []string{"vk-1", "vk-2"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"mc-b"}, modelConfigIDsOf(rows), "only configs scoped to the keys")
-	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeProject, []string{"mc-a"})
-	require.NoError(t, err)
-	require.Empty(t, rows, "a global config is no key's, whatever its ID")
 }
 
 // TestModelConfigFromTableDefaultsToGlobal checks that a config with no scope is read as global,

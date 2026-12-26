@@ -294,38 +294,11 @@ func rowIDString(id uint) string {
 	return strconv.FormatUint(uint64(id), 10)
 }
 
-// ModelConfigScope makes the model configs of scope children of parent's records, which the
-// configs' scope IDs name: refreshing a record re-reads the configs of its scope, and removing it
-// removes them (Cascade). toParent turns a scope ID into the record ID of its parent and toScope
-// turns a record ID back into a scope ID; nil keeps IDs as they are, for a parent whose records are
-// keyed by the scope IDs.
-func ModelConfigScope(parent Kind, scope string, toParent, toScope func(string) string) Option[registry.ModelConfig] {
-	parentID := func(m *registry.ModelConfig) string {
-		if m.Scope != scope || m.ScopeID == "" {
-			return ""
-		}
-		if toParent == nil {
-			return m.ScopeID
-		}
-		return toParent(m.ScopeID)
-	}
-	byParent := func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*registry.ModelConfig, error) {
-		scopeIDs := parentIDs
-		if toScope != nil {
-			scopeIDs = make([]string, 0, len(parentIDs))
-			for _, id := range parentIDs {
-				if scopeID := toScope(id); scopeID != "" {
-					scopeIDs = append(scopeIDs, scopeID)
-				}
-			}
-		}
-		return registry.ModelConfigsByScope(ctx, db, scope, scopeIDs)
-	}
-	return ChildOf(parent, parentID, byParent, Cascade)
-}
-
 // LimitScope makes the limits with windows of scope children of parent's records, which the limits'
-// scope IDs name, as ModelConfigScope does for model configs; toParent and toScope are its own.
+// scope IDs name: refreshing a record re-reads the limits of its scope, and removing it removes them
+// (Cascade). toParent turns a scope ID into the record ID of its parent and toScope turns a record ID
+// back into a scope ID; nil keeps IDs as they are, for a parent whose records are keyed by the scope
+// IDs.
 func LimitScope(parent Kind, scope string, toParent, toScope func(string) string) Option[registry.Limit] {
 	parentID := func(l *registry.Limit) string {
 		if l.Scope != scope || l.ScopeID == nil {
