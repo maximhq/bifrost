@@ -61,6 +61,7 @@ const (
 	wireAnthropic
 	wireGemini
 	wireGeminiInteractions
+	wireGeminiCloudCode
 	wireRunware
 	wireSageMaker
 	wireBedrockAgent
@@ -69,6 +70,11 @@ const (
 // WireGeminiInteractions names the Gemini Interactions API in Route.Wire. It is an API shape, not a provider:
 // Interactions calls go to Gemini or Vertex, but their bodies and stream events differ from generateContent's.
 const WireGeminiInteractions schemas.ModelProvider = "gemini_interactions"
+
+// WireGeminiCloudCode names the Cloud Code API in Route.Wire: generateContent calls wrapped in an envelope, which
+// clients signed in with a Google account send to Google's Cloud Code hosts. Calls go to Gemini, but the text sits one
+// level deeper than in generateContent's bodies and stream chunks.
+const WireGeminiCloudCode schemas.ModelProvider = "gemini_cloud_code"
 
 // provider names the API a wire format is, as Route.Wire carries it, or "" for an unknown format.
 func (format wireFormat) provider() schemas.ModelProvider {
@@ -81,6 +87,8 @@ func (format wireFormat) provider() schemas.ModelProvider {
 		return schemas.Gemini
 	case wireGeminiInteractions:
 		return WireGeminiInteractions
+	case wireGeminiCloudCode:
+		return WireGeminiCloudCode
 	case wireRunware:
 		return schemas.Runware
 	case wireSageMaker:
@@ -100,7 +108,7 @@ func (format wireFormat) typedByBody() bool {
 
 // Route is the API shape and inner request kind a passthrough call addresses.
 type Route struct {
-	Wire        schemas.ModelProvider // API the bodies are written in, e.g. OpenAI, Anthropic, Gemini or WireGeminiInteractions
+	Wire        schemas.ModelProvider // API the bodies are written in, e.g. OpenAI, Anthropic, Gemini, WireGeminiInteractions or WireGeminiCloudCode
 	RequestType schemas.RequestType   // inner request kind, e.g. ChatCompletionRequest; never a streaming variant; "" when the body names it
 }
 
@@ -132,6 +140,8 @@ func (route Route) StreamFormat() schemas.RawResponseFormat {
 		return schemas.RawResponseFormatSageMakerStreamEvent
 	case WireGeminiInteractions:
 		return schemas.RawResponseFormatGeminiInteractionsStreamEvent
+	case WireGeminiCloudCode:
+		return schemas.RawResponseFormatGeminiCloudCodeStreamChunk
 	}
 	switch route {
 	case Route{Wire: schemas.OpenAI, RequestType: schemas.ChatCompletionRequest}:
@@ -267,6 +277,9 @@ func classify(in Input) (wireFormat, schemas.RequestType) {
 	case schemas.Anthropic:
 		return wireAnthropic, anthropic.ClassifyPassthroughPath(in.Path)
 	case schemas.Gemini:
+		if gemini.IsCloudCodePassthroughPath(in.Path) {
+			return wireGeminiCloudCode, schemas.ResponsesRequest
+		}
 		return wireGemini, gemini.ClassifyPassthroughPath(in.Path)
 	case schemas.Azure:
 		// Azure fronts both OpenAI and Anthropic (Foundry) models; the Anthropic ones are served
@@ -304,6 +317,9 @@ func classify(in Input) (wireFormat, schemas.RequestType) {
 	return wireUnknown, ""
 }
 
+// errNoCloudCodeEnvelope reports a Cloud Code body without the object that wraps the generateContent request or answer.
+var errNoCloudCodeEnvelope = errors.New("cloud code body wraps no generateContent object")
+
 // safeParse runs one side of the parse, turning a converter panic into an error so a malformed or
 // unexpected body can never take down the caller (the logging writer).
 func safeParse[T any](fn func() (*T, error)) (out *T, err error) {
@@ -335,6 +351,12 @@ func parseRequest(format wireFormat, requestType schemas.RequestType, body []byt
 		if requestType == schemas.ResponsesRequest {
 			return parseInteractionsRequest(body)
 		}
+	case wireGeminiCloudCode:
+		request := gemini.CloudCodeRequest(body)
+		if request == nil {
+			return nil, errNoCloudCodeEnvelope
+		}
+		return parseRequest(wireGemini, requestType, request)
 	case wireRunware:
 		return parseRunwareRequest(body)
 	case wireSageMaker:
@@ -481,6 +503,12 @@ func parseGeminiEmbeddingRequest(ctx *schemas.BifrostContext, body []byte) (*sch
 func parseResponse(format wireFormat, requestType schemas.RequestType, model string, body []byte) (*schemas.BifrostResponse, error) {
 	ctx := newConverterContext()
 	switch format {
+	case wireGeminiCloudCode:
+		response := gemini.CloudCodeResponse(body)
+		if response == nil {
+			return nil, errNoCloudCodeEnvelope
+		}
+		return parseResponse(wireGemini, requestType, model, response)
 	case wireGeminiInteractions:
 		return parseInteractionsResponse(body)
 	case wireRunware:

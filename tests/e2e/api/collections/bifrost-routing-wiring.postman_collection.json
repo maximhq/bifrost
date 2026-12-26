@@ -28668,6 +28668,1668 @@
           }
         }
       ]
+    },
+    {
+      "name": "The Cloud Code passthrough routes use the caller's Google token, never a stored key",
+      "description": "A standard Gemini provider holds a stored key. Calls on /cloudcode_passthrough and /cloudcode_daily_passthrough carry an invalid Google sign-in token: Google's own 401 comes back and the log row names no stored key, buffered and streamed, with and without x-bf-direct-key: true, whether allow_direct_keys is off or on. A call without a token is refused with 401 and never sent. Costs nothing. Serial-only (global provider).",
+      "item": [
+        {
+          "id": "rt-cloudcode-caller-token-01-add-provider",
+          "name": "01. add provider [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "pm.test(\"01. add provider [cloudcode-caller-token]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"gemini\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-02-add-key",
+          "name": "02. add key kg [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "pm.test(\"02. add key kg [cloudcode-caller-token]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gemini/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gemini",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kg-{{run_id}}\",\"name\":\"catwiring-rt-cloudcode-caller-token-kg-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-03-read-config",
+          "name": "03. read the client config [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('config status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var cc = (pm.response.json() || {}).client_config;",
+                  "  if (!cc) { throw new Error('no client_config in ' + pm.response.text()); }",
+                  "  if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+                  "  pm.collectionVariables.set('dkrestore_cloudcode-caller-token', JSON.stringify({ client_config: cc }));",
+                  "  cc.allow_direct_keys = false;",
+                  "  pm.collectionVariables.set('dkbody_cloudcode-caller-token', JSON.stringify({ client_config: cc }));",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"03. read the client config [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-04-direct-keys",
+          "name": "04. disallow direct keys [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "pm.test(\"04. disallow direct keys [cloudcode-caller-token]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{dkbody_cloudcode-caller-token}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gemini\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=gemini&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gemini"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-06-passthrough",
+          "name": "06. generateContent is sent on the caller's Google token (direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-06-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. generateContent is sent on the caller's Google token (direct keys off) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-07-assert-passthrough-log",
+          "name": "07. log: Gemini, no stored key (generateContent, direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. log: Gemini, no stored key (generateContent, direct keys off) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. log: Gemini, no stored key (generateContent, direct keys off) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-08-passthrough",
+          "name": "08. streamGenerateContent is sent on the caller's Google token (direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-08-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. streamGenerateContent is sent on the caller's Google token (direct keys off) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_daily_passthrough/v1internal:streamGenerateContent?alt=sse",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_daily_passthrough",
+                "v1internal:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-09-assert-passthrough-log",
+          "name": "09. log: Gemini, no stored key (streamGenerateContent, direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. log: Gemini, no stored key (streamGenerateContent, direct keys off) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. log: Gemini, no stored key (streamGenerateContent, direct keys off) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-10-passthrough",
+          "name": "10. generateContent is sent on the caller's Google token (x-bf-direct-key, direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-10-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. generateContent is sent on the caller's Google token (x-bf-direct-key, direct keys off) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-11-assert-passthrough-log",
+          "name": "11. log: Gemini, no stored key (generateContent, x-bf-direct-key, direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"11. log: Gemini, no stored key (generateContent, x-bf-direct-key, direct keys off) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"11. log: Gemini, no stored key (generateContent, x-bf-direct-key, direct keys off) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-12-passthrough",
+          "name": "12. streamGenerateContent is sent on the caller's Google token (x-bf-direct-key, direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-12-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. streamGenerateContent is sent on the caller's Google token (x-bf-direct-key, direct keys off) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_daily_passthrough/v1internal:streamGenerateContent?alt=sse",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_daily_passthrough",
+                "v1internal:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-13-assert-passthrough-log",
+          "name": "13. log: Gemini, no stored key (streamGenerateContent, x-bf-direct-key, direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"13. log: Gemini, no stored key (streamGenerateContent, x-bf-direct-key, direct keys off) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"13. log: Gemini, no stored key (streamGenerateContent, x-bf-direct-key, direct keys off) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-14-passthrough",
+          "name": "14. a call without a Google token is refused and never sent on the stored key (direct keys off) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-14-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"Google access token\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Google access token\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"14. a call without a Google token is refused and never sent on the stored key (direct keys off) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-15-read-config",
+          "name": "15. read the client config [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('config status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var cc = (pm.response.json() || {}).client_config;",
+                  "  if (!cc) { throw new Error('no client_config in ' + pm.response.text()); }",
+                  "  if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+                  "  cc.allow_direct_keys = true;",
+                  "  pm.collectionVariables.set('dkbody_cloudcode-caller-token', JSON.stringify({ client_config: cc }));",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"15. read the client config [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-16-direct-keys",
+          "name": "16. allow direct keys [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "pm.test(\"16. allow direct keys [cloudcode-caller-token]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{dkbody_cloudcode-caller-token}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-17-passthrough",
+          "name": "17. generateContent is sent on the caller's Google token (direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-17-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"17. generateContent is sent on the caller's Google token (direct keys on) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-18-assert-passthrough-log",
+          "name": "18. log: Gemini, no stored key (generateContent, direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"18. log: Gemini, no stored key (generateContent, direct keys on) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"18. log: Gemini, no stored key (generateContent, direct keys on) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-19-passthrough",
+          "name": "19. streamGenerateContent is sent on the caller's Google token (direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-19-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"19. streamGenerateContent is sent on the caller's Google token (direct keys on) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_daily_passthrough/v1internal:streamGenerateContent?alt=sse",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_daily_passthrough",
+                "v1internal:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-20-assert-passthrough-log",
+          "name": "20. log: Gemini, no stored key (streamGenerateContent, direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"20. log: Gemini, no stored key (streamGenerateContent, direct keys on) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"20. log: Gemini, no stored key (streamGenerateContent, direct keys on) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-21-passthrough",
+          "name": "21. generateContent is sent on the caller's Google token (x-bf-direct-key, direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-21-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"21. generateContent is sent on the caller's Google token (x-bf-direct-key, direct keys on) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-22-assert-passthrough-log",
+          "name": "22. log: Gemini, no stored key (generateContent, x-bf-direct-key, direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"22. log: Gemini, no stored key (generateContent, x-bf-direct-key, direct keys on) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"22. log: Gemini, no stored key (generateContent, x-bf-direct-key, direct keys on) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-23-passthrough",
+          "name": "23. streamGenerateContent is sent on the caller's Google token (x-bf-direct-key, direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-23-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"passthrough_stream\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected passthrough_stream'); }",
+                  "  if (pm.response.text().indexOf(\"Request had invalid authentication credentials\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Request had invalid authentication credentials\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"23. streamGenerateContent is sent on the caller's Google token (x-bf-direct-key, direct keys on) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer ya29.synthetic-invalid"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_daily_passthrough/v1internal:streamGenerateContent?alt=sse",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_daily_passthrough",
+                "v1internal:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-24-assert-passthrough-log",
+          "name": "24. log: Gemini, no stored key (streamGenerateContent, x-bf-direct-key, direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var providerName = \"gemini\";",
+                  "  if (row.provider !== providerName) { throw new Error('log provider=' + row.provider + ' expected ' + providerName); }",
+                  "  if (row.status !== \"error\") { throw new Error('log status=' + row.status); }",
+                  "  if (row.selected_key_id || row.selected_key_name) { throw new Error('a stored key was selected: ' + row.selected_key_id + ' ' + row.selected_key_name); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"24. log: Gemini, no stored key (streamGenerateContent, x-bf-direct-key, direct keys on) [cloudcode-caller-token]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"24. log: Gemini, no stored key (streamGenerateContent, x-bf-direct-key, direct keys on) [cloudcode-caller-token]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_cloudcode-caller-token}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_cloudcode-caller-token}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-cloudcode-caller-token-25-passthrough",
+          "name": "25. a call without a Google token is refused and never sent on the stored key (direct keys on) [cloudcode-caller-token]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-cloudcode-caller-token-25-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_cloudcode-caller-token', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [cloudcode-caller-token]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var sentAs = pm.response.headers.get('x-bifrost-request-type') || '';",
+                  "  if (sentAs !== \"\") { throw new Error('x-bifrost-request-type=' + sentAs + ' expected none: the call must not be sent'); }",
+                  "  if (pm.response.text().indexOf(\"Google access token\") < 0) { throw new Error('body ' + pm.response.text() + ' does not contain ' + \"Google access token\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"25. a call without a Google token is refused and never sent on the stored key (direct keys on) [cloudcode-caller-token]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/cloudcode_passthrough/v1internal:generateContent",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "cloudcode_passthrough",
+                "v1internal:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini-3.7-flash\",\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-cloudcode-caller-token-cleanup-provider-self",
+              "name": "cleanup: delete provider [cloudcode-caller-token]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [cloudcode-caller-token]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/gemini",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "gemini"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-cloudcode-caller-token-cleanup-config",
+              "name": "cleanup: restore the client config [cloudcode-caller-token]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('dkrestore_cloudcode-caller-token')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: restore the client config [cloudcode-caller-token]\", function () {",
+                      "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/config",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "config"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{dkrestore_cloudcode-caller-token}}"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

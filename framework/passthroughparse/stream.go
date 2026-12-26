@@ -54,8 +54,15 @@ func parseStreamResponse(format wireFormat, requestType schemas.RequestType, bod
 		}
 	case wireGemini:
 		if requestType == schemas.ResponsesRequest {
-			return assembleGeminiStream(body)
+			return assembleGeminiStream(body, func(chunk []byte) []byte { return chunk })
 		}
+	case wireGeminiCloudCode:
+		return assembleGeminiStream(body, func(chunk []byte) []byte {
+			if response := gemini.CloudCodeResponse(chunk); response != nil {
+				return response
+			}
+			return []byte("{}") // an event without an answer, such as a trace id, carries no text
+		})
 	}
 	return nil, nil
 }
@@ -323,7 +330,7 @@ func assembleAnthropicStream(body []byte) (*schemas.BifrostResponse, error) {
 
 // assembleGeminiStream rebuilds a Gemini generateContent stream, SSE or a JSON array, as a Responses
 // response, the way the provider's own stream loop converts its chunks.
-func assembleGeminiStream(body []byte) (*schemas.BifrostResponse, error) {
+func assembleGeminiStream(body []byte, unwrap func([]byte) []byte) (*schemas.BifrostResponse, error) {
 	state := gemini.AcquireGeminiResponsesStreamState()
 	defer gemini.ReleaseGeminiResponsesStreamState(state)
 	sequence := 0
@@ -338,12 +345,12 @@ func assembleGeminiStream(body []byte) (*schemas.BifrostResponse, error) {
 
 	// Without alt=sse, :streamGenerateContent returns one JSON array of response chunks.
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '[' {
-		return assembleGeminiJSONArray(trimmed, convert)
+		return assembleGeminiJSONArray(trimmed, unwrap, convert)
 	}
 
 	return assembleResponsesStream(body, func(_ string, data []byte) ([]*schemas.BifrostResponsesStreamResponse, error) {
 		var chunk gemini.GenerateContentResponse
-		if err := sonic.Unmarshal(data, &chunk); err != nil {
+		if err := sonic.Unmarshal(unwrap(data), &chunk); err != nil {
 			return nil, err
 		}
 		return convert(&chunk)
@@ -353,7 +360,7 @@ func assembleGeminiStream(body []byte) (*schemas.BifrostResponse, error) {
 // assembleGeminiJSONArray rebuilds a Gemini alt=json stream: one JSON array of response chunks. The
 // array is framed one element at a time, so a stream cut part-way (or followed by trailing data)
 // keeps every chunk that arrived whole and reports the bad part, as the SSE path does.
-func assembleGeminiJSONArray(body []byte, convert func(*gemini.GenerateContentResponse) ([]*schemas.BifrostResponsesStreamResponse, error)) (*schemas.BifrostResponse, error) {
+func assembleGeminiJSONArray(body []byte, unwrap func([]byte) []byte, convert func(*gemini.GenerateContentResponse) ([]*schemas.BifrostResponsesStreamResponse, error)) (*schemas.BifrostResponse, error) {
 	var assembler responsesAssembler
 	finish := func(err error) (*schemas.BifrostResponse, error) {
 		if resp := assembler.result(); resp != nil {
@@ -372,7 +379,7 @@ func assembleGeminiJSONArray(body []byte, convert func(*gemini.GenerateContentRe
 			return finish(err)
 		}
 		var chunk gemini.GenerateContentResponse
-		if err := sonic.Unmarshal(element, &chunk); err != nil {
+		if err := sonic.Unmarshal(unwrap(element), &chunk); err != nil {
 			return finish(err)
 		}
 		events, err := convert(&chunk)

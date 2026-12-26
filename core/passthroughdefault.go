@@ -136,15 +136,15 @@ var passthroughMethodOverrideHeaders = [...]string{"x-http-method-override", "x-
 
 // passthroughDefaultRefuses reports whether the inference-only default refuses req. It applies
 // when the caller holds a virtual key (read from the settled grant, never from a header) and runs
-// only when the provider has no passthrough policy. The ChatGPT Codex surface on the caller's own
-// ChatGPT token passes; an unrooted path, a method override and a host the caller named are refused
+// only when the provider has no passthrough policy. The ChatGPT Codex and Google Cloud Code surfaces
+// on the caller's own sign-in token pass; an unrooted path, a method override and a host the caller named are refused
 // on every provider, custom ones included, so the upstream runs the checked operation at the
 // configured destination; a custom provider (which opts in with its own policy) is otherwise left
 // alone, and a built-in one forwards only the inference routes of its base type at baseURL. Time O(R*S + H + U)
 // for the R routes of the base type, S path segments, H forwarded headers and U bytes of baseURL; no allocation except
 // for a Runware task body, which is parsed once.
 func passthroughDefaultRefuses(ctx *schemas.BifrostContext, custom *schemas.CustomProviderConfig, baseProvider schemas.ModelProvider, baseURL string, req *schemas.BifrostPassthroughRequest) bool {
-	if !callerHoldsVirtualKey(ctx) || passthroughCodexTrusted(ctx, baseProvider, req) {
+	if !callerHoldsVirtualKey(ctx) || passthroughCallerCredentialTrusted(ctx, baseProvider, req) {
 		return false
 	}
 	if passthroughVirtualKeyForbidden(ctx, req) != "" {
@@ -194,18 +194,14 @@ func isPassthroughMethodOverride(name string) bool {
 	return false
 }
 
-// passthroughCodexTrusted reports whether req is the ChatGPT Codex surface sent on the caller's own
-// ChatGPT token, the one passthrough request no operator credential is at stake in and no policy
-// governs: provider OpenAI, the fixed ChatGPT host, the transport skipped key selection (a reserved
-// context key plugins cannot write) after taking the caller's ChatGPT bearer, which goes upstream
-// in Authorization, and one of the two Codex operations by exact method and whole path, with no
-// method override.
-func passthroughCodexTrusted(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
-	if ctx == nil || baseProvider != schemas.OpenAI || req.UpstreamURL != schemas.ChatGPTUpstreamURL {
-		return false
-	}
-	if !(req.Method == http.MethodPost && req.Path == schemas.ChatGPTCodexResponsesPath) &&
-		!(req.Method == http.MethodGet && req.Path == schemas.ChatGPTCodexModelsPath) {
+// passthroughCallerCredentialTrusted reports whether req is a vendor surface sent on the caller's own
+// sign-in token, the one passthrough request no operator credential is at stake in and no policy
+// governs: a fixed host and one of its listed operations by exact method and whole path
+// (passthroughCallerCredentialRoute), the transport skipped key selection (a reserved context key
+// plugins cannot write) after taking the caller's token, which goes upstream in Authorization, and
+// no method override.
+func passthroughCallerCredentialTrusted(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
+	if ctx == nil || !passthroughCallerCredentialRoute(baseProvider, req) {
 		return false
 	}
 	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); !skip || passthroughCarriesMethodOverride(ctx, req) {
@@ -215,6 +211,22 @@ func passthroughCodexTrusted(ctx *schemas.BifrostContext, baseProvider schemas.M
 		if value != "" && strings.EqualFold(name, "authorization") {
 			return true
 		}
+	}
+	return false
+}
+
+// passthroughCallerCredentialRoute reports whether req names an operation of a surface that takes
+// the caller's own sign-in token: ChatGPT Codex on OpenAI, Cloud Code on Gemini.
+func passthroughCallerCredentialRoute(baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
+	switch baseProvider {
+	case schemas.OpenAI:
+		return req.UpstreamURL == schemas.ChatGPTUpstreamURL &&
+			((req.Method == http.MethodPost && req.Path == schemas.ChatGPTCodexResponsesPath) ||
+				(req.Method == http.MethodGet && req.Path == schemas.ChatGPTCodexModelsPath))
+	case schemas.Gemini:
+		return (req.UpstreamURL == schemas.CloudCodeUpstreamURL || req.UpstreamURL == schemas.CloudCodeDailyUpstreamURL) &&
+			req.Method == http.MethodPost &&
+			(req.Path == schemas.CloudCodeGeneratePath || req.Path == schemas.CloudCodeStreamGeneratePath)
 	}
 	return false
 }

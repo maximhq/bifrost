@@ -64,6 +64,35 @@ func IsInteractionsResourcePath(method, path string) bool {
 	return method == "GET" || method == "DELETE"
 }
 
+// IsCloudCodePassthroughPath reports whether a passthrough path is a Cloud Code model call. Its body
+// wraps a generateContent request in "request" and each answer comes back in "response".
+func IsCloudCodePassthroughPath(path string) bool {
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	return path == schemas.CloudCodeGeneratePath || path == schemas.CloudCodeStreamGeneratePath
+}
+
+// CloudCodeRequest returns the generateContent request a Cloud Code body wraps, or nil without one.
+func CloudCodeRequest(body []byte) []byte {
+	return cloudCodeMember(body, "request")
+}
+
+// CloudCodeResponse returns the generateContent answer, or stream chunk, a Cloud Code body wraps, or
+// nil without one.
+func CloudCodeResponse(body []byte) []byte {
+	return cloudCodeMember(body, "response")
+}
+
+// cloudCodeMember returns the raw JSON object stored under name, or nil when there is none.
+func cloudCodeMember(body []byte, name string) []byte {
+	member := providerUtils.GetJSONField(body, name)
+	if !member.IsObject() {
+		return nil
+	}
+	return []byte(member.Raw)
+}
+
 // ClassifyPassthroughPath maps a Gemini/Vertex passthrough path to the Bifrost request type its
 // :action suffix addresses. :generateContent and :streamGenerateContent are Responses-shaped
 // (Bifrost routes GenAI generation through the Responses schema), :predict is Imagen and
@@ -129,10 +158,14 @@ func passthroughModelSegment(path string) string {
 // shape so the pricing engine uses the appropriate cost function.
 //
 // :predict is Imagen priced per-image. :predictLongRunning is Veo priced per-second.
-// /interactions paths use the Interactions API usage shape.
+// /interactions paths use the Interactions API usage shape. Cloud Code paths wrap a
+// :generateContent answer, which is read the same way.
 func ExtractGeminiPassthroughUsage(path string, reqBody, body []byte) *schemas.BifrostPassthroughUsage {
 	if IsInteractionsPassthroughPath(path) {
 		return extractGeminiInteractionsUsage(body)
+	}
+	if IsCloudCodePassthroughPath(path) {
+		return extractGeminiGenerateContentUsage(CloudCodeResponse(body))
 	}
 	// :predict serves both embedding and Imagen models; extractGeminiPredictUsage tells them apart
 	// by the response shape, so every :predict bills through it whatever the path classifies as.
@@ -160,7 +193,8 @@ func ExtractGeminiPassthroughUsage(path string, reqBody, body []byte) *schemas.B
 func HasGeminiPassthroughUsage(event []byte) bool {
 	return providerUtils.GetJSONField(event, "usageMetadata").Exists() ||
 		providerUtils.GetJSONField(event, "usage").Exists() ||
-		providerUtils.GetJSONField(event, "interaction.usage").Exists()
+		providerUtils.GetJSONField(event, "interaction.usage").Exists() ||
+		providerUtils.GetJSONField(event, "response.usageMetadata").Exists()
 }
 
 // ---- :generateContent / :streamGenerateContent ----

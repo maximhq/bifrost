@@ -1612,6 +1612,17 @@ func rewriteGenAIRawRequestBody(rawBody []byte, replacements map[string]string) 
 	return rewriteRawRequestTextFields(rawBody, replacements, collectGenAIRawRequestTextPaths)
 }
 
+// rewriteCloudCodeRawRequestBody applies runtime replacements to the generateContent request a Cloud Code body wraps.
+func rewriteCloudCodeRawRequestBody(rawBody []byte, replacements map[string]string) ([]byte, error) {
+	return rewriteRawRequestTextFields(rawBody, replacements, func(root gjson.Result, replacements map[string]string) ([]string, error) {
+		paths := make([]string, 0)
+		if err := collectGenAIGenerationTextPaths(&paths, root.Get("request"), "request", replacements); err != nil {
+			return nil, err
+		}
+		return paths, nil
+	})
+}
+
 // rewriteGeminiInteractionsRawRequestBody applies runtime replacements to the texts a Gemini Interactions create is read
 // for.
 func rewriteGeminiInteractionsRawRequestBody(rawBody []byte, replacements map[string]string) ([]byte, error) {
