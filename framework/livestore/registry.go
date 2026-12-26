@@ -650,8 +650,8 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 }
 
 // registerGovernance registers the governance collections on s. A limit follows its holder: a
-// refresh of a team, customer or model config re-reads the budgets and rate limits it holds, one of a
-// key its limits with windows, and removing the holder removes them. Keys and teams keep their records
+// refresh of a customer or model config re-reads the budgets and rate limits it holds, one of a
+// key or team its limits with windows, and removing the holder removes them. Keys and teams keep their records
 // when the team or customer above them is removed, re-read with the reference cleared. Every read of keys goes through o's keyReads, interning the
 // keys' grant sets, at most DefaultReadBatch keys at a time, since each key read binds the keys' IDs
 // again in its grant preloads; and every read of budgets and rate limits reads o's limit owners with
@@ -671,7 +671,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	); err != nil {
 		return err
 	}
-	if c.Teams, err = s.Register(KindTeam, []Kind{KindBudget, KindRateLimit, KindCustomer}, Loader[registry.Team]{
+	if c.Teams, err = s.Register(KindTeam, []Kind{KindCustomer}, Loader[registry.Team]{
 		ID:   registry.TeamID,
 		Page: registry.TeamsPage,
 		ByID: registry.TeamsByID,
@@ -721,7 +721,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		Page: o.limits.BudgetsPage,
 		ByID: o.limits.BudgetsByID,
 	}, append([]Option[registry.Budget]{
-		ChildOf(KindTeam, registry.BudgetTeamID, o.limits.BudgetsByTeams, Cascade),
 		ChildOf(KindCustomer, registry.BudgetCustomerID, o.limits.BudgetsByCustomers, Cascade),
 		ChildOf(KindModelConfig, registry.BudgetModelConfigID, o.limits.BudgetsByModelConfigs, Cascade),
 	}, buildLimitLinks(budgetLinks)...)...); err != nil {
@@ -732,7 +731,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		Page: o.limits.RateLimitsPage,
 		ByID: o.limits.RateLimitsByID,
 	}, append([]Option[registry.RateLimit]{
-		ChildOf(KindTeam, registry.RateLimitTeamID, o.limits.RateLimitsByTeams, Cascade),
 		ChildOf(KindCustomer, registry.RateLimitCustomerID, o.limits.RateLimitsByCustomers, Cascade),
 		ChildOf(KindModelConfig, registry.RateLimitModelConfigID, o.limits.RateLimitsByModelConfigs, Cascade),
 	}, buildLimitLinks(rateLimitLinks)...)...); err != nil {
@@ -746,6 +744,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		MultiIndex(registry.LimitByWindow, registry.LimitWindowIDs),
 		MultiIndex(registry.LimitByScope, registry.LimitScope),
 		LimitScope(KindVirtualKey, tables.ModelConfigScopeVirtualKey, nil, nil),
+		LimitScope(KindTeam, tables.LimitScopeTeam, nil, nil),
 		References(KindProvider, registry.LimitProviders, Cascade),
 	); err != nil {
 		return err

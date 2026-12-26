@@ -17,7 +17,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// governanceDB returns a SQLite config store holding a team with a budget and a rate limit, two keys under it, and three
+// governanceDB returns a SQLite config store holding a team with a limit with windows, two keys under it, and three
 // limits of the first key: its own, one on a provider and one on a model. It also holds a project's model config with a
 // budget and a rate limit.
 func governanceDB(t *testing.T) configstore.ConfigStore {
@@ -39,11 +39,11 @@ func governanceDB(t *testing.T) configstore.ConfigStore {
 	}
 	limit := func(requests int64) *int64 { return &requests }
 	window := "1m"
+	cost := func(amount float64) *float64 { return &amount }
 	ref := func(s string) *string { return &s }
 	create(
-		&tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: limit(1), RequestResetDuration: &window},
 		&tables.TableRateLimit{ID: "rl-mc", RequestMaxLimit: limit(3), RequestResetDuration: &window},
-		&tables.TableTeam{ID: "team-1", Name: "Platform", RateLimitID: ref("rl-team")},
+		&tables.TableTeam{ID: "team-1", Name: "Platform"},
 		&tables.TableVirtualKey{ID: "vk-1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), TeamID: ref("team-1")},
 		&tables.TableVirtualKey{ID: "vk-2", Name: "two", Value: *schemas.NewSecretVar("sk-2"), TeamID: ref("team-1")},
 		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ref("p-1"), RateLimitID: ref("rl-mc")},
@@ -51,10 +51,10 @@ func governanceDB(t *testing.T) configstore.ConfigStore {
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}}
 	create(pc)
 	create(
-		&tables.TableBudget{ID: "b-team", MaxLimit: 10, ResetDuration: "1d", TeamID: ref("team-1")},
+		&tables.TableLimit{ID: "l-team", Scope: tables.LimitScopeTeam, ScopeID: ref("team-1"), Model: "*"},
+		&tables.TableLimitWindow{ID: "w-team", LimitID: "l-team", ResetPeriod: "1d", MaxCost: cost(10), MaxRequests: limit(1)},
 		&tables.TableBudget{ID: "b-mc", MaxLimit: 40, ResetDuration: "1d", ModelConfigID: ref("mc-1")},
 	)
-	cost := func(amount float64) *float64 { return &amount }
 	for _, l := range []struct {
 		id, model string
 		provider  *string
@@ -105,8 +105,6 @@ func TestRefreshOfKeyRereadsItsLimits(t *testing.T) {
 
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-1"}}))
 	require.Equal(t, map[string]float64{"w-key": 500, "w-provider": 600, "w-model": 40, "w-new": 70}, keyLimits(s, "vk-1"))
-	b, _ := s.Collections.Budgets.Get("b-team")
-	require.Equal(t, 10.0, b.MaxLimit, "the team was not refreshed")
 
 	require.NoError(t, db.Delete(&tables.TableLimit{}, "id = ?", "l-new").Error)
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindVirtualKey, ID: "vk-1"}}))
@@ -128,17 +126,41 @@ func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	require.Empty(t, keyLimits(s, "vk-1"))
 	_, ok = cols.VirtualKeys.Get("vk-2")
 	require.True(t, ok)
-	for _, id := range []string{"b-team", "b-mc"} {
-		_, ok = cols.Budgets.Get(id)
-		require.True(t, ok, id)
-	}
-	_, ok = cols.RateLimits.Get("rl-team")
+	_, ok = cols.Budgets.Get("b-mc")
 	require.True(t, ok)
+	_, ok = cols.Limits.Get("l-team")
+	require.True(t, ok)
+}
+
+// TestRefreshOfTeamRereadsItsLimit checks that refreshing only a team re-reads the limit it owns: a changed cap takes its
+// new value, a limit made since, which no ref named, is found, and one whose row is gone is dropped.
+func TestRefreshOfTeamRereadsItsLimit(t *testing.T) {
+	ctx := context.Background()
+	db := governanceDB(t).DB()
+	s := loadedGovernance(t, db)
+	held := func() []*registry.Limit {
+		return s.Collections.Limits.List(registry.LimitByScope, registry.LimitScopeKey(tables.LimitScopeTeam, "team-1"))
+	}
+	refresh := func() { t.Helper(); require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindTeam, ID: "team-1"}})) }
+	require.Len(t, held(), 1)
+
+	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("id = ?", "w-team").UpdateColumn("max_cost", 25).Error)
+	refresh()
+	require.Equal(t, 25.0, *held()[0].Windows[0].MaxCost)
+	require.NoError(t, db.Where("limit_id = ?", "l-team").Delete(&tables.TableLimitWindow{}).Error)
+	require.NoError(t, db.Delete(&tables.TableLimit{ID: "l-team"}).Error)
+	refresh()
+	require.Empty(t, held())
+	team, cost := "team-1", 5.0
+	require.NoError(t, db.Create(&tables.TableLimit{ID: "l-new", Scope: tables.LimitScopeTeam, ScopeID: &team, Model: "*"}).Error)
+	require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "w-new", LimitID: "l-new", ResetPeriod: "1w", MaxCost: &cost}).Error)
+	refresh()
+	require.Equal(t, "l-new", held()[0].ID)
 }
 
 // TestDeleteOfTeamRereadsItsKeys checks that deleting a team and refreshing a Remove ref of it
 // re-reads its keys with their team cleared, keeps what the keys hold, and drops the team's own
-// budget and rate limit.
+// limit.
 func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	ctx := context.Background()
 	store := governanceDB(t)
@@ -158,10 +180,8 @@ func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 		require.Empty(t, k.TeamID, "%s is re-read with its team cleared", id)
 	}
 	require.Empty(t, cols.VirtualKeys.List(ParentIndex(KindTeam), "team-1"), "no key is indexed under the team")
-	_, ok = cols.Budgets.Get("b-team")
-	require.False(t, ok, "the team's budget goes with it")
-	_, ok = cols.RateLimits.Get("rl-team")
-	require.False(t, ok, "the team's rate limit goes with it")
+	_, ok = cols.Limits.Get("l-team")
+	require.False(t, ok, "the team's limit goes with it")
 	require.Len(t, keyLimits(s, "vk-1"), 3, "the keys' own limits stay")
 }
 
@@ -181,15 +201,15 @@ func TestLimitOwnersFlagUnheldLimits(t *testing.T) {
 		t.Helper()
 		require.NoError(t, db.Exec("INSERT INTO build_limit_owners (id, budget_id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?, ?)", id, budgetID, rateLimitID, aligned).Error)
 	}
-	rollingTeam := "team-build-rolling"
-	require.NoError(t, db.Create(&tables.TableTeam{ID: rollingTeam, Name: "rolling"}).Error)
+	rolling := "customer-build-rolling"
+	require.NoError(t, db.Create(&tables.TableCustomer{ID: rolling, Name: "rolling"}).Error)
 	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-owned", MaxLimit: 1, ResetDuration: "1d"}).Error)
 	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-plain", MaxLimit: 1, ResetDuration: "1d"}).Error)
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-team", MaxLimit: 1, ResetDuration: "1d", TeamID: &rollingTeam}).Error)
+	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-customer", MaxLimit: 1, ResetDuration: "1d", CustomerID: &rolling}).Error)
 	require.NoError(t, db.Create(&tables.TableRateLimit{ID: "rl-build-owned", RequestMaxLimit: &requests, RequestResetDuration: &window}).Error)
 	owner("o-1", "b-build-owned", "", false)
 	owner("o-2", "b-build-owned", "rl-build-owned", true)
-	owner("o-3", "b-build-team", "", true)
+	owner("o-3", "b-build-customer", "", true)
 
 	budgetOwners := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.budget_id", Calendar: "o.calendar_aligned"}}
 	rateLimitOwners := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned"}}
@@ -206,7 +226,7 @@ func TestLimitOwnersFlagUnheldLimits(t *testing.T) {
 	}
 	require.True(t, budgetAligned("b-build-owned"), "an unheld budget an aligned owner holds is calendar aligned")
 	require.False(t, budgetAligned("b-build-plain"))
-	require.False(t, budgetAligned("b-build-team"), "a team's budget takes its team's flag, not a build owner's")
+	require.False(t, budgetAligned("b-build-customer"), "a customer's budget takes its customer's flag, not a build owner's")
 	r, ok := cols.RateLimits.Get("rl-build-owned")
 	require.True(t, ok)
 	require.True(t, r.IsCalendarAligned)

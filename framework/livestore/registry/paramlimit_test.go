@@ -73,8 +73,7 @@ func TestMCPClientsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 }
 
 // TestTeamsByIDReadsMoreTeamsThanTheParameterLimit checks that a refresh of more teams than one
-// statement may bind reads every one, with the budgets each holds: the read of the teams and the
-// read of their budgets each bind the whole ID list.
+// statement may bind reads every one.
 func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
@@ -86,20 +85,9 @@ func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
 		ids = append(ids, id)
 	}
 	require.NoError(t, db.Omit(clause.Associations).CreateInBatches(teams, 1000).Error)
-	held := budgetRow("tb-1", 1)
-	held.TeamID = ptr("team-00007")
-	insert(t, db, held)
-
 	rows, err := TeamsByID(ctx, db, ids)
 	require.NoError(t, err)
 	require.Len(t, rows, pastSQLiteParamLimit)
-	for _, r := range rows {
-		if r.ID == "team-00007" {
-			require.Equal(t, []string{"tb-1"}, r.BudgetIDs)
-		} else {
-			require.Empty(t, r.BudgetIDs)
-		}
-	}
 }
 
 // TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit checks that a refresh of the model
@@ -155,8 +143,7 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		id   string
 		want []string
 	}{
-		{"by ID", lr.BudgetsByID, "b-team", []string{"b-team"}},
-		{"by teams", lr.BudgetsByTeams, "team-a", []string{"b-team"}},
+		{"by ID", lr.BudgetsByID, "b-cust", []string{"b-cust"}},
 		{"by customers", lr.BudgetsByCustomers, "cust-a", []string{"b-cust"}},
 		{"by model configs", lr.BudgetsByModelConfigs, "mc-a", []string{"b-mc"}},
 	}
@@ -171,8 +158,7 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		id   string
 		want []string
 	}{
-		{"by ID", lr.RateLimitsByID, "rl-team", []string{"rl-team"}},
-		{"by teams", lr.RateLimitsByTeams, "team-a", []string{"rl-team"}},
+		{"by ID", lr.RateLimitsByID, "rl-cust", []string{"rl-cust"}},
 		{"by customers", lr.RateLimitsByCustomers, "cust-a", []string{"rl-cust"}},
 		{"by model configs", lr.RateLimitsByModelConfigs, "mc-a", []string{"rl-mc"}},
 	}

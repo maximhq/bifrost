@@ -51,30 +51,28 @@ func newAccountingFixture(t *testing.T) *accountingFixture {
 	return newAccountingFixtureOf(t, false)
 }
 
-// newAccountingFixtureOf is newAccountingFixture with the budget and the rate limit on the key's team when ofTeam is set.
-func newAccountingFixtureOf(t *testing.T, ofTeam bool) *accountingFixture {
+// newAccountingFixtureOf is newAccountingFixture with the budget and the rate limit as rows of a user's model config, which
+// chargeRows charges, when asRows is set.
+func newAccountingFixtureOf(t *testing.T, asRows bool) *accountingFixture {
 	t.Helper()
 	logger := NewMockLogger()
 
 	budget := buildBudgetWithUsage("budget1", 1_000_000.0, 0.0, "1d")
 	rl := buildRateLimit("rl1", 1_000_000_000, 1_000_000)
 	vk := buildVirtualKey("vk1", "sk-bf-acct", "Acct VK", true)
-	var teams []configstoreTables.TableTeam
-	if ofTeam {
-		team := buildTeamWithRateLimit("team1", "Acct team", rl)
-		budget.TeamID = &team.ID
-		team.Budgets = []configstoreTables.TableBudget{*budget}
-		teams, vk.TeamID = append(teams, *team), &team.ID
+	var modelConfigs []configstoreTables.TableModelConfig
+	if asRows {
+		modelConfigs = append(modelConfigs, modelConfigHolding("config1", rl, *budget))
 	} else {
 		vk = buildVirtualKeyWithBudget("vk1", "sk-bf-acct", "Acct VK", budget)
 		vk.RateLimit, vk.RateLimitID = rl, &rl.ID
 	}
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Teams:       teams,
-		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Budgets:     []configstoreTables.TableBudget{*budget},
-		RateLimits:  []configstoreTables.TableRateLimit{*rl},
+		ModelConfigs: modelConfigs,
+		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
+		Budgets:      []configstoreTables.TableBudget{*budget},
+		RateLimits:   []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -91,6 +89,12 @@ func (f *accountingFixture) apply(updates ...*UsageUpdate) {
 	}
 	// Let async processing settle.
 	time.Sleep(250 * time.Millisecond)
+}
+
+// chargeRows charges an attempt that answers to the budget and the rate limit a model config holds as rows.
+func (f *accountingFixture) chargeRows(ctx context.Context, update *UsageUpdate) {
+	update.Budgets, update.RateLimits = []schemas.Limit{{ID: "budget1"}}, []schemas.Limit{{ID: "rl1"}}
+	f.tracker.UpdateUsage(ctx, update)
 }
 
 func (f *accountingFixture) cost() float64 {
@@ -1068,7 +1072,7 @@ func TestAccountingUsesRequestStartAcrossResets(t *testing.T) {
 			IsStreaming: true, IsFinalChunk: final, HasUsageData: true,
 			Cost: 2, TokensUsed: 3,
 		}
-		f.tracker.UpdateUsage(ctx, settleLimits(f.store, "sk-bf-acct", schemas.OpenAI, "gpt-4", update))
+		f.chargeRows(ctx, update)
 	}
 	charge("crossing", startedAt, false)
 	require.Equal(t, float64(2), f.cost())
@@ -1121,7 +1125,7 @@ func TestAccountingUsesLogTimestampPrecision(t *testing.T) {
 			for i, startedAt := range []time.Time{ms.Add(800 * time.Microsecond), ms.Add(time.Millisecond), {}} {
 				update := acctUpdate("", 0, true, 2, 3)
 				update.RequestStartedAt = startedAt
-				f.tracker.UpdateUsage(ctx, settleLimits(f.store, "sk-bf-acct", schemas.OpenAI, "gpt-4", update))
+				f.chargeRows(ctx, update)
 				want := tc.first + int64(i)
 				require.Equal(t, 2*float64(want), f.cost())
 				require.Equal(t, 3*want, f.tokens())

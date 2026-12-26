@@ -4091,55 +4091,38 @@ func TestGatewayServerSendsNoServerHeader(t *testing.T) {
 	}
 }
 
-// TestReloadTeamKeepsMemoryUsageAndWritesNothing checks that a team reload keeps the usage and last
-// resets memory counts for the team's limits, whatever the rows' last resets say, and writes
-// nothing back to the rows.
+// TestReloadTeamKeepsMemoryUsageAndWritesNothing checks that a team reload keeps the usage and the period memory counts
+// for the team's limit, whatever its saved counter says, and writes nothing back to it.
 func TestReloadTeamKeepsMemoryUsageAndWritesNothing(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	loadedAt := time.Now().Add(-time.Hour).Truncate(time.Second)
 
-	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{
-		ID: "rl-team", TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1d"),
-		RequestMaxLimit: schemas.Ptr(int64(100)), RequestResetDuration: schemas.Ptr("1d"),
-		TokenLastReset: loadedAt, RequestLastReset: loadedAt,
-	}))
-	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform", RateLimitID: schemas.Ptr("rl-team")}))
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-team", MaxLimit: 10, ResetDuration: "1d", LastReset: loadedAt, TeamID: schemas.Ptr("team-1")}))
-	err := server.ReloadTeam(ctx, "team-1")
-	require.NoError(t, err)
-	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-team", 3))
-	require.NoError(t, gs.BumpRateLimitUsage(ctx, "rl-team", 40, true, true))
+	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
+	require.NoError(t, store.DB().Create(&configstoreTables.TableLimit{ID: "l-team", Scope: configstoreTables.LimitScopeTeam, ScopeID: schemas.Ptr("team-1"), Model: configstoreTables.ModelConfigAllModels}).Error)
+	require.NoError(t, store.DB().Omit("Limit").Create(&configstoreTables.TableLimitWindow{ID: "w-team", LimitID: "l-team", ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), MaxTokens: schemas.Ptr(int64(1000)), MaxRequests: schemas.Ptr(int64(100)), CreatedAt: loadedAt}).Error)
+	require.NoError(t, store.DB().Create(&configstoreTables.TableLimitCounter{WindowID: "w-team", WindowStart: &loadedAt}).Error)
+	require.NoError(t, server.ReloadTeam(ctx, "team-1"))
+	gs.ChargeLimits(ctx, gs.TeamLimits("team-1"), governance.CounterUsage{Cost: 3, Tokens: 40, Requests: 1})
 
-	// The rows' last resets change in the database; memory keeps the ones it counts from.
-	budgetReset := gs.LoadBudget(ctx, "budget-team").LastReset
-	tokenReset, requestReset := gs.LoadRateLimit(ctx, "rl-team").TokenLastReset, gs.LoadRateLimit(ctx, "rl-team").RequestLastReset
-	movedAt := budgetReset.Add(-30 * time.Minute)
-	db := store.DB().Session(&gorm.Session{SkipHooks: true})
-	require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", "budget-team").Update("last_reset", movedAt).Error)
-	require.NoError(t, db.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", "rl-team").Updates(map[string]any{"token_last_reset": movedAt, "request_last_reset": movedAt}).Error)
+	// The saved counter's period changes in the database; memory keeps the one it counts in.
+	_, before := gs.LimitUse(schemas.LimitRef{ID: "l-team"}, nil)
+	movedAt := loadedAt.Add(-30 * time.Minute)
+	require.NoError(t, store.DB().Model(&configstoreTables.TableLimitCounter{}).Where("window_id = ?", "w-team").Update("window_start", movedAt).Error)
 
 	require.NoError(t, server.ReloadTeam(ctx, "team-1"))
 
-	liveBudget, liveRateLimit := gs.LoadBudget(ctx, "budget-team"), gs.LoadRateLimit(ctx, "rl-team")
-	require.Equal(t, 3.0, liveBudget.CurrentUsage, "memory keeps the usage it counted")
-	require.True(t, liveBudget.LastReset.Equal(budgetReset), "and its last reset")
-	require.Equal(t, int64(40), liveRateLimit.TokenCurrentUsage)
-	require.Equal(t, int64(1), liveRateLimit.RequestCurrentUsage)
-	require.True(t, liveRateLimit.TokenLastReset.Equal(tokenReset), "and its rate limit's last resets")
-	require.True(t, liveRateLimit.RequestLastReset.Equal(requestReset))
+	_, after := gs.LimitUse(schemas.LimitRef{ID: "l-team"}, nil)
+	require.Len(t, after, 1)
+	require.Equal(t, governance.CounterUsage{Cost: 3, Tokens: 40, Requests: 1}, after[0].CounterUsage, "memory keeps the usage it counted")
+	require.Equal(t, before, after, "and its period")
 
-	budgetRow, err := store.GetBudget(ctx, "budget-team")
-	require.NoError(t, err)
-	require.Zero(t, budgetRow.CurrentUsage, "nothing is written back")
-	rateLimitRow, err := store.GetRateLimit(ctx, "rl-team")
-	require.NoError(t, err)
-	require.Zero(t, rateLimitRow.TokenCurrentUsage, "nothing is written back")
-	require.Zero(t, rateLimitRow.RequestCurrentUsage, "nothing is written back")
-	require.True(t, budgetRow.LastReset.Equal(movedAt), "the stored last resets stay where the database put them")
-	require.True(t, rateLimitRow.TokenLastReset.Equal(movedAt))
-	require.True(t, rateLimitRow.RequestLastReset.Equal(movedAt))
+	var saved configstoreTables.TableLimitCounter
+	require.NoError(t, store.DB().Where("window_id = ?", "w-team").First(&saved).Error)
+	require.Zero(t, saved.Cost, "nothing is written back")
+	require.Zero(t, saved.Tokens)
+	require.True(t, saved.WindowStart.Equal(movedAt), "the saved period stays where the database put it")
 }
 
 // TestReloadTeamOfMissingRowReportsNotFound checks that reloading a team with no row reads it again

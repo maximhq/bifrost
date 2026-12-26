@@ -66,9 +66,8 @@ func (f *limitFile) start(governance string, then func(*Config)) map[string][]st
 	return limits
 }
 
-// storedLimits lists the caps stored at each place, and the budgets of teams, as "ID cap/period used usage". A model's,
-// provider's or key's are read from its limit, each under the ID its entry in the file has; a provider's own are the ones
-// its providers entry links.
+// storedLimits lists the caps stored at each place as "ID cap/period used usage". Those of a limit are each under the ID its
+// entry in the file has; a provider's own are the ones its providers entry links.
 func storedLimits(t *testing.T, config *Config) map[string][]string {
 	t.Helper()
 	db := config.ConfigStore.DB()
@@ -96,14 +95,6 @@ func storedLimits(t *testing.T, config *Config) map[string][]string {
 		var rl tables.TableRateLimit
 		require.NoError(t, db.First(&rl, "id = ?", *mc.RateLimitID).Error)
 		out[place] = append(out[place], fmt.Sprintf("%s %d tokens/%s used %d", rl.ID, *rl.TokenMaxLimit, *rl.TokenResetDuration, rl.TokenCurrentUsage))
-	}
-
-	var teams []tables.TableTeam
-	require.NoError(t, db.Preload("Budgets").Find(&teams).Error)
-	for _, team := range teams {
-		for _, b := range team.Budgets {
-			out["team "+team.ID] = append(out["team "+team.ID], fmt.Sprintf("%s %v/%s used %v", b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage))
-		}
 	}
 
 	var limits []tables.TableLimit
@@ -674,8 +665,8 @@ func TestAProviderWithABudgetAndARateLimitHoldsItsRequests(t *testing.T) {
 
 // A budget or rate limit config.json gives to another owner starts at zero there, whether it goes from a model's or a
 // key's limit to a team or back, and also when a row with its ID is still stored from before the upgrade. It belongs to
-// one owner only. Without a source_of_truth a budget that only names another owner stays where it is, so a key's moves
-// with the file in charge.
+// one owner only. Without a source_of_truth a budget that only names another owner stays where it is, and has no owner when
+// its limit gives it up, so a key's and a team's move with the file in charge.
 func TestABudgetAFileGivesToAnotherOwnerStartsAtZero(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
@@ -735,17 +726,24 @@ func TestABudgetAFileGivesToAnotherOwnerStartsAtZero(t *testing.T) {
 					config = start(true)
 					team, err := config.ConfigStore.GetTeam(ctx, "team")
 					require.NoError(t, err)
-					require.Len(t, team.Budgets, 1)
-					require.Equal(t, "b", team.Budgets[0].ID)
-					require.Zero(t, team.Budgets[0].CurrentUsage)
 					require.NotNil(t, team.RateLimit)
 					require.Zero(t, team.RateLimit.TokenCurrentUsage)
-					require.Equal(t, map[string][]string{tc.from: {"b-stays 10/1d used 3"}, "team team": {"b 10/1M used 0"}}, storedLimits(t, config))
+					var rows []string
+					require.NoError(t, configstore.WithoutKeptBudgets(config.ConfigStore.DB().Model(&tables.TableBudget{})).Pluck("id", &rows).Error)
+					onTeam := []string{"rl 10 tokens/1M used 0"}
+					if tc.mode == "" {
+						require.Empty(t, team.Budgets)
+						require.Equal(t, []string{"b"}, rows)
+					} else {
+						require.Len(t, team.Budgets, 1)
+						require.Empty(t, rows)
+						onTeam = []string{"b 10/1M used 0", "rl 10 tokens/1M used 0"}
+					}
+					require.Equal(t, map[string][]string{tc.from: {"b-stays 10/1d used 3"}, "team: *": onTeam}, storedLimits(t, config))
 					config.Close(ctx)
 				}
 				config = start(true)
-				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b").UpdateColumn("current_usage", 5).Error)
-				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl").UpdateColumn("token_current_usage", 5).Error)
+				useLimitWindow(t, config, "rl", tables.TableLimitCounter{Cost: 5, Tokens: 5})
 				config.Close(ctx)
 
 				for range 2 {
@@ -986,7 +984,7 @@ func TestAnEditedFileKeepsTheCapsAndUsageItDoesNotTouch(t *testing.T) {
 		{"a key's own budget goes to a team", both,
 			[]string{keys(key("ci", own(budget("k", 10, "1d")))), section("teams", `{"id":"t","name":"t"}`)},
 			[]string{keys(key("ci", changed)), section("teams", `{"id":"t","name":"t2"`+own(budget("k", 10, "1d"))+`}`)},
-			map[string][]string{"team t": {"k 10/1d used 0"}}},
+			map[string][]string{"t: *": {"k 10/1d used 0"}}},
 		{"a model config leaves a key's own caps", both,
 			[]string{budgets(budget("b", 10, "1M")), rates(tokens("r", 100, "1h")), keys(key("ci", own(budget("k", 10, "1d"))+`,"rate_limit_id":"r"`)), ofKey("*", `,"budget_ids":["b"]`)},
 			[]string{budgets(budget("b", 10, "1M")), rates(tokens("r", 100, "1h")), keys(key("ci", own(budget("k", 10, "1d"))+`,"rate_limit_id":"r"`)), ofKey("gpt-4o", `,"budget_ids":["b"]`)},
@@ -1243,7 +1241,7 @@ func TestAFileKeepsTheLimitsOfARegisteredScope(t *testing.T) {
 		{"sections without it", both, []string{customer, `"budgets":[],"rate_limits":[],"model_configs":[]`}, kept, ""},
 		{"its budget names a team", split, []string{customer, teamsBudget, tokens(100)}, kept, ""},
 		{"its budget is a team's", file, []string{customer, teamsBudget, tokens(100)},
-			map[string][]string{"team t": {"b 10/1d used 0"}, "ann: gpt-4o": {"r 100 tokens/1h used 4"}}, ""},
+			map[string][]string{"t: *": {"b 10/1d used 0"}, "ann: gpt-4o": {"r 100 tokens/1h used 4"}}, ""},
 		{"its rate limit is a team's too", both, []string{customer, `"teams":[{"id":"t","name":"t","rate_limit_id":"r"}]`, budget(20, "1d"), tokens(100)}, caps("b 20/1d used 3", "r 100 tokens/1h used 4"), ""},
 		{"its rate limit is a key's too", both, []string{customer, `"virtual_keys":[{"id":"k","name":"k","value":"sk-bf-k","rate_limit_id":"r"}]`, budget(20, "1d"), tokens(100)}, caps("b 20/1d used 3", "r 100 tokens/1h used 4"), ""},
 		{"its budget is a key's", file, []string{customer, `"virtual_keys":[{"id":"k","name":"k","value":"sk-bf-k"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d","virtual_key_id":"k"}]`, tokens(100)},
@@ -1328,7 +1326,7 @@ func TestABudgetWhoseEntryNamesATeamHasOneOwner(t *testing.T) {
 			require.Equal(t, map[string][]string{"gpt-4o": {"b 10/1d used 0"}}, f.start(file(`"model_config_id":"m"`), func(config *Config) { useLimits(t, config) }))
 			after := map[string][]string{"gpt-4o": {"b 10/1d used 3"}}
 			if mode == SourceOfTruthConfigJSON {
-				after = map[string][]string{"team t": {"b 10/1d used 0"}}
+				after = map[string][]string{"t: *": {"b 10/1d used 0"}}
 			}
 			for range 2 {
 				require.Equal(t, after, f.start(file(`"team_id":"t"`), nil))
@@ -1591,15 +1589,16 @@ func TestUsageAFileStatesCountsWithoutADatabase(t *testing.T) {
 }
 
 // Without a database, a key of config.json is held to the limits its entry gives it, on every model, on one of its
-// providers and on a model of that provider, with the usage the file states.
+// providers and on a model of that provider, and its team is held to the limit of its entry, with the usage the file states.
 func TestAKeysLimitsHoldWithoutADatabase(t *testing.T) {
 	log, dir, ctx := initTestLogger(), createTempDir(t), context.Background()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{
 		"$schema": "https://www.getbifrost.ai/schema", "config_store": {"enabled": false},
 		"providers": {"openai": {"keys": [{"name": "k", "value": "sk-1", "models": ["*"], "weight": 1}]}, "anthropic": {"keys": [{"name": "k2", "value": "sk-2", "models": ["*"], "weight": 1}]}},
 		"governance": {
-			"budgets": [{"id": "b-model", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "model_config_id": "m"}],
+			"budgets": [{"id": "b-model", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "model_config_id": "m"}, {"id": "b-team", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "team_id": "ml"}],
 			"rate_limits": [{"id": "r", "token_max_limit": 100, "token_reset_duration": "1h", "token_current_usage": 100}],
+			"teams": [{"id": "ml", "name": "ml"}],
 			"virtual_keys": [
 				{"id": "spent", "name": "spent", "value": "sk-bf-spent", "is_active": true, "rate_limit_id": "r", "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1}]},
 				{"id": "ci", "name": "ci", "value": "sk-bf-ci", "is_active": true, "budgets": [{"id": "b-key", "max_limit": 10, "reset_duration": "1d", "current_usage": 9}],
@@ -1630,6 +1629,8 @@ func TestAKeysLimitsHoldWithoutADatabase(t *testing.T) {
 		decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: limits})
 		require.Equal(t, tc.want, decision, "%s %s %s", tc.key, tc.provider, tc.model)
 	}
+	decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: store.TeamLimits("ml")})
+	require.Equal(t, governance.DecisionBudgetExceeded, decision)
 }
 
 // A rate limit has the owner whose entry names it. One that several entries name stays with the first of them, and when that
@@ -1751,7 +1752,7 @@ func TestABudgetAKeyAndATeamState(t *testing.T) {
 	onKey, onProvider := file("", x, "", "", ""), file("", "", x, "", "")
 	fresh, kept := map[string][]string{"ci: *": {"x 10/1M used 0"}}, map[string][]string{"ci: *": {"x 10/1M used 3"}}
 	keptOnProvider, none := map[string][]string{"ci: * on openai": {"x 10/1M used 3"}}, map[string][]string{}
-	theTeams := map[string][]string{"team ml": {"x 10/1M used 0"}}
+	theTeams := map[string][]string{"ml: *": {"x 10/1M used 0"}}
 	for _, tc := range []struct {
 		name, first, file string
 		split, configJSON map[string][]string // storedLimits by source of truth
@@ -1787,17 +1788,26 @@ func TestABudgetAKeyAndATeamState(t *testing.T) {
 	}
 }
 
-// A key of a file keeps its calendar switch on its own row when it has no limit. A budget it gets in the dashboard later
-// takes the switch, which stays through a restart, and a switch turned off in an edited entry reaches that budget. Without
-// source_of_truth the switch alone does not make an entry an edited one.
-func TestAKeyOfAFileKeepsItsCalendarSwitchWithoutALimit(t *testing.T) {
-	initTestLogger()
-	key := func(aligned bool, description string) string {
-		return fmt.Sprintf(`{"virtual_keys": [{"id": "ci", "name": "ci", "description": %q, "value": "sk-bf-ci", "is_active": true, "calendar_aligned": %v, "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1}]}]}`, description, aligned)
+// The entry of a key or a team in a file keeps its calendar switch on its own row when it has no limit. A budget it gets in
+// the dashboard later takes the switch, which stays through a restart, and a switch turned off in an edited entry reaches
+// that budget. Without source_of_truth the switch alone does not make an entry an edited one.
+func TestAnOwnerOfAFileKeepsItsCalendarSwitchWithoutALimit(t *testing.T) {
+	for scope, entry := range map[string]string{
+		tables.ModelConfigScopeVirtualKey: `{"virtual_keys": [{"id": "ci", "name": "ci%[2]s", "value": "sk-bf-ci", "is_active": true, "calendar_aligned": %[1]v, "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1}]}]}`,
+		tables.LimitScopeTeam:             `{"budgets": [], "teams": [{"id": "ci", "name": "ci%[2]s", "calendar_aligned": %[1]v}]}`,
+	} {
+		t.Run(scope, func(t *testing.T) { checkCalendarSwitchWithoutALimit(t, scope, entry) })
 	}
+}
+
+// checkCalendarSwitchWithoutALimit is TestAnOwnerOfAFileKeepsItsCalendarSwitchWithoutALimit for an owner of scope, whose
+// entry takes the switch and an addition to its name.
+func checkCalendarSwitchWithoutALimit(t *testing.T, scope, entry string) {
+	initTestLogger()
+	key := func(aligned bool, edited string) string { return fmt.Sprintf(entry, aligned, edited) }
 	switches := func(config *Config) (onKey bool, onLimits []bool) {
 		db := config.ConfigStore.DB()
-		require.NoError(t, db.Model(&tables.TableVirtualKey{}).Where("id = ?", "ci").Pluck("calendar_aligned", &onKey).Error)
+		require.NoError(t, db.Table(limitOwnerOf(scope).table).Where("id = ?", "ci").Pluck("calendar_aligned", &onKey).Error)
 		require.NoError(t, db.Model(&tables.TableLimit{}).Where("scope_id = ?", "ci").Pluck("calendar_aligned", &onLimits).Error)
 		return onKey, onLimits
 	}
@@ -1808,7 +1818,7 @@ func TestAKeyOfAFileKeepsItsCalendarSwitchWithoutALimit(t *testing.T) {
 			require.True(t, onKey)
 			require.Empty(t, onLimits)
 			require.NoError(t, config.ConfigStore.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
-				_, err := config.ConfigStore.SaveLimit(context.Background(), tx, tables.ModelConfigScopeVirtualKey, "ci", "", configstore.PlacedLimit{Model: tables.ModelConfigAllModels,
+				_, err := config.ConfigStore.SaveLimit(context.Background(), tx, scope, "ci", "", configstore.PlacedLimit{Model: tables.ModelConfigAllModels,
 					Config: tables.LimitConfig{CalendarAligned: onKey, Windows: []tables.LimitWindowConfig{{Reset: "1M", Cost: schemas.Ptr(100.0)}}}})
 				return err
 			}))
@@ -1826,7 +1836,7 @@ func TestAKeyOfAFileKeepsItsCalendarSwitchWithoutALimit(t *testing.T) {
 				onKey, onLimits := switches(config)
 				require.Equal(t, step.aligned, onKey, "%q %s", mode, step.governance)
 				if !step.keeps {
-					require.Empty(t, onLimits, "the file decides, and gives the key no limit")
+					require.Empty(t, onLimits, "the file decides, and gives the owner no limit")
 					return
 				}
 				require.Equal(t, []bool{step.aligned}, onLimits)

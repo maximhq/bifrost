@@ -655,6 +655,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"drop_global_model_config_limit_keys"}, run: migrationDropGlobalModelConfigLimitKeys},
 	{IDs: []string{"convert_virtual_key_model_configs_to_limits"}, run: migrationConvertVirtualKeyModelConfigsToLimits},
 	{IDs: []string{"drop_virtual_key_limit_keys"}, run: migrationDropVirtualKeyLimitKeys},
+	{IDs: []string{"convert_team_limits"}, run: migrationConvertTeamLimits},
+	{IDs: []string{"drop_team_limit_keys"}, run: migrationDropTeamLimitKeys},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -9131,15 +9133,6 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 				// from being corrupted by the table rebuild's rename step.
 				if err := dropLegacyBudgetColumn(tx, "governance_teams"); err != nil {
 					return err
-				}
-			}
-
-			// Create FK constraint with CASCADE delete (defined on TableTeam.Budgets).
-			// Must happen after legacy column drop so SQLite rename propagation
-			// cannot corrupt this FK reference.
-			if !mg.HasConstraint(&tables.TableTeam{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableTeam{}, "Budgets"); err != nil {
-					return fmt.Errorf("failed to create FK constraint for Team -> Budgets: %w", err)
 				}
 			}
 

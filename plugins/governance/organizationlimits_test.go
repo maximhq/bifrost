@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 
 // These tests state which team and which customer a request of a key answers to. What their limits refuse
 // and charge once they are answered to is in limitbehaviour_test.go. How a limit is stored is known to
-// newOrganizationGateway and spentAt alone.
+// newOrganizationGateway, useLimit and spentAt alone.
 
 // organizationOwner is a team or a customer with a limit.
 type organizationOwner string
@@ -98,10 +99,22 @@ func newOrganizationGateway(t *testing.T, spent ...organizationOwner) *limitedGa
 // organizationKeyValue is the value a request presents for one of organizationKeys.
 func organizationKeyValue(name string) string { return "sk-bf-organization " + name }
 
+// useLimit counts a cost and tokens on an owner's limit.
+func useLimit(g *limitedGateway, owner organizationOwner, cost float64, tokens int64) {
+	g.t.Helper()
+	ctx := context.Background()
+	if teamID, isTeam := strings.CutPrefix(string(owner), "team "); isTeam {
+		g.store.ChargeLimits(ctx, g.store.TeamLimits(teamID), CounterUsage{Cost: cost, Tokens: tokens})
+		return
+	}
+	require.NoError(g.t, g.store.BumpBudgetUsage(ctx, "budget of "+string(owner), cost))
+	require.NoError(g.t, g.store.BumpRateLimitUsage(ctx, "rate limit of "+string(owner), tokens, true, false))
+}
+
 // spentAt returns what an owner's limit has counted.
 func spentAt(g *limitedGateway, owner organizationOwner) placeUsage {
 	g.t.Helper()
-	data := g.store.GetGovernanceData(context.Background())
+	data := limitsShown(g.t, g.store)
 	budget, rateLimit := data.Budgets["budget of "+string(owner)], data.RateLimits["rate limit of "+string(owner)]
 	require.NotNil(g.t, budget, "%s is limited", owner)
 	require.NotNil(g.t, rateLimit, "%s is limited", owner)
@@ -142,7 +155,7 @@ func TestARequestAnswersToItsKeysTeamAndOneCustomer(t *testing.T) {
 // Keys of one team spend one limit: what one used is gone for the others.
 func TestKeysOfOneTeamSpendOneLimit(t *testing.T) {
 	g := newOrganizationGateway(t)
-	require.NoError(t, g.store.BumpRateLimitUsage(context.Background(), "rate limit of "+string(teamML), 99_500, true, false))
+	useLimit(g, teamML, 0, 99_500)
 	first := resolverCtx(g.store, organizationKeyValue("a team's"))
 	require.Nil(t, g.ask(first, limitPlacesModel))
 	g.answer(first, limitPlacesModel)
@@ -179,8 +192,7 @@ func TestRoutingRulesReadTheFullestTeamOrCustomerLimit(t *testing.T) {
 	for _, owner := range []organizationOwner{teamML, customerAcme} {
 		t.Run(string(owner), func(t *testing.T) {
 			g := newOrganizationGateway(t)
-			require.NoError(t, g.store.BumpBudgetUsage(context.Background(), "budget of "+string(owner), 6))
-			require.NoError(t, g.store.BumpRateLimitUsage(context.Background(), "rate limit of "+string(owner), 30_000, true, false))
+			useLimit(g, owner, 6, 30_000)
 			ctx := resolverCtx(g.store, organizationKeyValue("a team's"))
 			status := g.store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, limitPlacesModel, nil, nil, nil)
 			assert.InDelta(t, 60, status.BudgetPercentUsed, 1e-9)

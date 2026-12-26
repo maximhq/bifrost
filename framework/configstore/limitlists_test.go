@@ -107,8 +107,8 @@ func everyKindOfLimit(now time.Time) map[string][]storedWindow {
 }
 
 // listsOfWholeLimits builds the two lists from the limits as every other read shows them, a limit read whole and with
-// both its halves: the rows without a limit first, then the limits listed as model configs by ID, and all in the order they
-// were made.
+// both its halves: the rows without a limit first, then the limits listed as model configs and those of teams, each kind
+// by ID and all in the order they were made.
 func listsOfWholeLimits(t *testing.T, s *RDBConfigStore, visible func(*gorm.DB) *gorm.DB) (budgets []tables.TableBudget, rateLimits []tables.TableRateLimit) {
 	t.Helper()
 	db := s.DB().WithContext(t.Context())
@@ -116,6 +116,12 @@ func listsOfWholeLimits(t *testing.T, s *RDBConfigStore, visible func(*gorm.DB) 
 	require.NoError(t, WithoutKeptRateLimits(db).Find(&rateLimits).Error)
 	shown, err := ModelConfigsFromLimits(t.Context(), s.DB(), visible)
 	require.NoError(t, err)
+	ofTeams, err := shownLimits(db, db.Where("scope = ?", tables.LimitScopeTeam))
+	require.NoError(t, err)
+	for i := range ofTeams {
+		budgetsOfTeam(&ofTeams[i])
+	}
+	shown = append(shown, ofTeams...)
 	for i := range shown {
 		budgets = append(budgets, shown[i].Budgets...)
 		if shown[i].RateLimit != nil {
@@ -151,11 +157,14 @@ func TestTheLimitListsShowEveryLimitAsItsOwnerDoes(t *testing.T) {
 		}
 		slices.Sort(names)
 		owners := []tables.TableLimit{{Scope: "global"}, {Scope: "global", Provider: new("openai")}, {Scope: "virtual_key", ScopeID: new("ci")}, {Scope: "virtual_key", ScopeID: new("ci"), Provider: new("openai")},
-			{Scope: "person", ScopeID: new("alice")}}
+			{Scope: "person", ScopeID: new("alice")}, {Scope: tables.LimitScopeTeam}}
 		for o, owner := range owners {
 			for k, name := range names {
 				limit := owner
 				limit.ID, limit.Model = fmt.Sprintf("%x-%s-%d", (k*7+o*3)%16, limit.Scope, o*100+k), "model of "+name
+				if OwnerLimitIsStored(limit.Scope) {
+					limit.ScopeID, limit.Model = new(name), tables.ModelConfigAllModels
+				}
 				limit.CalendarAligned, limit.ExcludeCachedReadTokens = k%3 == 0 || name == "a carried period", k%2 == 0
 				// Some were made at one instant, as an upgrade can leave them, and some before one with a lower ID.
 				limit.CreatedAt = now.Add(-time.Duration(k/4) * 24 * time.Hour)
@@ -220,7 +229,7 @@ func TestALimitListReadsOnlyWhatItShows(t *testing.T) {
 		cost := storedWindow{TableLimitWindow: tables.TableLimitWindow{ResetPeriod: "1M", MaxCost: new(1.0)}, counter: used, hash: "b"}
 		tokens := storedWindow{TableLimitWindow: tables.TableLimitWindow{ResetPeriod: "1d", MaxTokens: new(int64(1))}, counter: used}
 		requests := storedWindow{TableLimitWindow: tables.TableLimitWindow{ResetPeriod: "1h", MaxRequests: new(int64(1))}, counter: used}
-		for _, scope := range []string{"virtual_key"} {
+		for _, scope := range []string{"virtual_key", tables.LimitScopeTeam} {
 			// Three budgets, and five rate limits of six windows.
 			for i, windows := range [][]storedWindow{{cost}, {cost}, {cost, tokens, requests}, {tokens}, {tokens}, {requests}, {requests}} {
 				hash := ""
@@ -237,8 +246,8 @@ func TestALimitListReadsOnlyWhatItShows(t *testing.T) {
 			shows, most int64
 			read        func() (int, error)
 		}{
-			{"budgets", 3, 3, func() (int, error) { rows, err := s.GetBudgets(t.Context()); return len(rows), err }},
-			{"rate limits", 5, 6, func() (int, error) { rows, err := s.GetRateLimits(t.Context()); return len(rows), err }},
+			{"budgets", 6, 3, func() (int, error) { rows, err := s.GetBudgets(t.Context()); return len(rows), err }},
+			{"rate limits", 10, 6, func() (int, error) { rows, err := s.GetRateLimits(t.Context()); return len(rows), err }},
 		} {
 			rows := &rowCounter{Interface: logger.Default.LogMode(logger.Silent), read: map[string]int64{}}
 			s.db.Store(stored.Session(&gorm.Session{Logger: rows}))

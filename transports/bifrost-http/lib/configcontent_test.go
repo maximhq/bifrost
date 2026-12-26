@@ -69,10 +69,11 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		_, providerLoaded := c.Providers.Get(string(schemas.OpenAI))
 		providerLimits, modelLimits := 0, 0
 		c.Limits.Range(func(limit *registry.Limit) bool {
-			switch limit.Model {
-			case configstoreTables.ModelConfigAllModels:
+			switch {
+			case limit.Scope != configstoreTables.ModelConfigScopeGlobal:
+			case limit.Model == configstoreTables.ModelConfigAllModels:
 				providerLimits++
-			case "gpt-4o":
+			case limit.Model == "gpt-4o":
 				modelLimits++
 			}
 			return true
@@ -80,7 +81,7 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		_, key := c.VirtualKeys.Get("vk-1")
 		_, team := c.Teams.Get("team-1")
 		_, customer := c.Customers.Get("customer-1")
-		_, budget := c.Budgets.Get("budget-team")
+		_, budget := c.Limits.GetBy(registry.LimitByWindow, "budget-team")
 		_, pricingOverride := c.PricingOverrides.Get("po-1")
 
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)

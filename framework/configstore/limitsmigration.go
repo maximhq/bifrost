@@ -1016,6 +1016,16 @@ func migrationDropVirtualKeyLimitKeys(ctx context.Context, db *gorm.DB, logger s
 	return dropV2LimitKeys(ctx, db, logger, "drop_virtual_key_limit_keys", tables.ModelConfigScopeVirtualKey)
 }
 
+// migrationConvertTeamLimits turns the budgets and rate limits of teams into limits with windows.
+func migrationConvertTeamLimits(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return ConvertV2Limits(ctx, db, logger, "convert_team_limits", tables.LimitScopeTeam, tables.TableTeam{}.TableName())
+}
+
+// migrationDropTeamLimitKeys takes the foreign keys off the rows the step before it converted.
+func migrationDropTeamLimitKeys(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return dropV2LimitKeys(ctx, db, logger, "drop_team_limit_keys", tables.LimitScopeTeam)
+}
+
 // decodeResetConfig decodes a budget's quarter definition, nil when it has none.
 func decodeResetConfig(text string) (*tables.BudgetResetConfig, error) {
 	if strings.TrimSpace(text) == "" {

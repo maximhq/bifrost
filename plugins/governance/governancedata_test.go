@@ -247,16 +247,16 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 	const valueEnv = "BIFROST_GOVERNANCE_SNAPSHOT_TEST_KEY_VALUE"
 	t.Setenv(valueEnv, "sk-bf-from-env")
 	ctx := context.Background()
-	budget := buildBudget("team-budget", 100, "1d")
+	budget := buildBudget("mc-budget", 100, "1d")
 	rateLimit := buildRateLimit("mc-rate-limit", 1000, 10)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Customers: []configstoreTables.TableCustomer{*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil)},
-		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", budget)},
+		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil)},
 		VirtualKeys: []configstoreTables.TableVirtualKey{
 			*buildVirtualKey("vk-2", "sk-bf-resolved", "resolved", true),
 			*buildVirtualKey("vk-1", "env."+valueEnv, "from env", true),
 		},
-		ModelConfigs: []configstoreTables.TableModelConfig{*buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", nil, rateLimit)},
+		ModelConfigs: []configstoreTables.TableModelConfig{*buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", budget, rateLimit)},
 		Budgets:      []configstoreTables.TableBudget{*budget},
 		RateLimits:   []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil)

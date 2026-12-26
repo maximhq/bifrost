@@ -802,7 +802,7 @@ func TestASaveKeepsATokenCapTheAnswerCannotShow(t *testing.T) {
 func TestARequestCapOnAPeriodTheLimitHasCountsWhatThatPeriodUsed(t *testing.T) {
 	ctx := context.Background()
 	for _, row := range limitOwners {
-		if row.name == "team" || row.name == "customer" {
+		if row.name == "customer" {
 			continue // its limit has no windows
 		}
 		t.Run(row.name, func(t *testing.T) {

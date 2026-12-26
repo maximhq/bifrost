@@ -17,9 +17,11 @@ type TableTeam struct {
 	SourceID    *string `gorm:"type:varchar(255);uniqueIndex" json:"source_id,omitempty"`
 
 	// Relationships
-	Customer    *TableCustomer    `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
-	Budgets     []TableBudget     `gorm:"foreignKey:TeamID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
-	RateLimit   *TableRateLimit   `gorm:"foreignKey:RateLimitID" json:"rate_limit,omitempty"`
+	Customer *TableCustomer `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
+	// Budgets and RateLimit show the limit the team holds. Neither has a foreign key: the old rows they name outlive the
+	// team, so a table created or migrated later must not bring one back.
+	Budgets     []TableBudget     `gorm:"foreignKey:TeamID;constraint:-" json:"budgets,omitempty"`
+	RateLimit   *TableRateLimit   `gorm:"foreignKey:RateLimitID;constraint:-" json:"rate_limit,omitempty"`
 	VirtualKeys []TableVirtualKey `gorm:"foreignKey:TeamID" json:"virtual_keys,omitempty"`
 
 	// Computed (not a DB column) — populated via correlated subquery in query layer, hence no migration

@@ -345,10 +345,10 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 	rateLimit.RequestLastReset = anchor
 	require.NoError(t, configStore.CreateRateLimit(ctx, rateLimit))
 
-	// The live store loads the limits something holds, so a team holds this one.
-	holder := buildTeamWithRateLimit("traffic-team", "traffic", rateLimit)
+	// The live store loads the limits something holds, so a model config holds this one.
+	holder := modelConfigHolding("traffic-config", rateLimit)
 	h, err := openLiveHarness(t, configStore, &configstore.GovernanceConfig{
-		Teams: []configstoreTables.TableTeam{*holder},
+		ModelConfigs: []configstoreTables.TableModelConfig{holder},
 	}, nil)
 	require.NoError(t, err)
 	store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)
@@ -376,7 +376,7 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 		"request boundary was not persisted: got %s, want %s", persisted.RequestLastReset.UTC(), boundary.UTC())
 }
 
-// TestTeamReloadDoesNotResurrectOverrideCycles proves the team reload
+// TestModelConfigReloadDoesNotResurrectOverrideCycles proves the model config reload
 // path cannot hand back an override cycle the reset path already spent.
 //
 // This is the hole the in-process budget tests missed and a live cluster run found.
@@ -385,34 +385,33 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 // map directly. It hand-rolled the CurrentUsage and LastReset preservation and so
 // looked correct, but it never re-derived the override lifecycle, meaning the persisted
 // row's stale cycle count won and the override outlived its grant.
-func TestTeamReloadDoesNotResurrectOverrideCycles(t *testing.T) {
+func TestModelConfigReloadDoesNotResurrectOverrideCycles(t *testing.T) {
 	ctx := context.Background()
 	anchor := cycleTestAnchor()
 
 	budget := newCycleTestBudget("vk-reload-budget", 100, 0)
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 3))
 	held := *budget
-	team := buildTeam("team-reload", "Team Reload", &held)
-	h := newLiveHarness(t, &configstore.GovernanceConfig{Teams: []configstoreTables.TableTeam{*team}}, nil)
+	h := newLiveHarness(t, &configstore.GovernanceConfig{ModelConfigs: []configstoreTables.TableModelConfig{modelConfigHolding("config-reload", nil, held)}}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
 	// The snapshot a reload carries: the row as the database holds it before the
 	// leader has flushed the spent cycle.
-	pristine := buildTeam(team.ID, team.Name, budget)
+	pristine := modelConfigHolding("config-reload", nil, *budget)
 
 	reset := sweepBudgetAt(t, store, budget.ID, anchor.Add(61*time.Second))
 	require.NotNil(t, reset, "budget should be due one window after the anchor")
 	require.Equal(t, 2, reset.OverrideCyclesRemaining, "one window closed, so one cycle should be spent")
 
-	// A team reload lands, replaying the pristine grant.
-	h.putTeam(pristine)
+	// A model config reload lands, replaying the pristine grant.
+	h.putModelConfig(&pristine)
 
 	got := store.LoadBudget(ctx, budget.ID)
 	require.NotNil(t, got)
 	assert.Equal(t, 2, got.OverrideCyclesRemaining,
-		"team reload resurrected a spent override cycle: %d remaining after reload, want 2", got.OverrideCyclesRemaining)
+		"model config reload resurrected a spent override cycle: %d remaining after reload, want 2", got.OverrideCyclesRemaining)
 	assert.True(t, got.LastReset.Equal(anchor.Add(time.Minute)),
-		"team reload should preserve the advanced boundary, got %s", got.LastReset.UTC())
+		"model config reload should preserve the advanced boundary, got %s", got.LastReset.UTC())
 }
 
 // TestBudgetReloadDoesNotAliasOrMutateCallerConfig proves the store never mutates
@@ -498,10 +497,10 @@ func TestDumpBudgetsPersistsUsageAndNeverRewindsBoundary(t *testing.T) {
 		}, logger)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
-		// The live store loads the budgets something holds, so a team holds this one.
-		holder := buildTeam("team-"+seeded.ID, seeded.ID, seeded)
+		// The live store loads the budgets something holds, so a model config holds this one.
+		holder := modelConfigHolding("config-"+seeded.ID, nil, *seeded)
 		h, err := openLiveHarness(t, configStore, &configstore.GovernanceConfig{
-			Teams: []configstoreTables.TableTeam{*holder},
+			ModelConfigs: []configstoreTables.TableModelConfig{holder},
 		}, nil)
 		require.NoError(t, err)
 		store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)
@@ -665,28 +664,28 @@ func TestQuarterlyBudgetResetsExactlyOncePerQuarter(t *testing.T) {
 	assert.Equal(t, 4, resets, "a year must contain exactly four quarterly resets")
 }
 
-// TestQuarterDefinitionSurvivesTeamReload closes the last link in the
+// TestQuarterDefinitionSurvivesModelConfigReload closes the last link in the
 // cluster propagation chain.
 //
 // A quarterly budget's fiscal calendar never travels over the wire. The gossip
 // payload carries usage only, and a config change broadcasts nothing but an
-// entity ID and action; each peer answers it by calling ReloadTeam, which
-// re-reads the team's row and its budgets into the live store. Two links in that chain are already covered - the
+// entity ID and action; each peer answers it by calling ReloadModelConfig, which
+// re-reads the model config's row and its budgets into the live store. Two links in that chain are already covered - the
 // AfterFind hook firing on a nested preload, and the migration persisting the
 // column - and this covers the third: the in-memory store keeping the
 // definition rather than rebuilding budgets from a field list.
 //
 // If it were lost here, the node that served the edit would enforce April
 // quarters while every peer enforced January ones, with nothing logged.
-func TestQuarterDefinitionSurvivesTeamReload(t *testing.T) {
+func TestQuarterDefinitionSurvivesModelConfigReload(t *testing.T) {
 	ctx := context.Background()
 
-	newQuarterlyTeam := func(quarterStart time.Month, usage float64) *configstoreTables.TableTeam {
-		budget := buildBudgetWithUsage("team-quarterly-budget", 1000, usage, "1Q")
+	newQuarterlyConfig := func(quarterStart time.Month, usage float64) *configstoreTables.TableModelConfig {
+		budget := buildBudgetWithUsage("quarterly-budget", 1000, usage, "1Q")
 		budget.ResetConfig = &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(quarterStart)}
-		team := buildTeam("team-quarterly", "quarterly", budget)
-		team.CalendarAligned = true
-		return team
+		config := modelConfigHolding("config-quarterly", nil, *budget)
+		config.CalendarAligned = true
+		return &config
 	}
 
 	// February start puts 15 June in the May-Jul quarter, where a January default
@@ -699,41 +698,41 @@ func TestQuarterDefinitionSurvivesTeamReload(t *testing.T) {
 		require.NotNil(t, loaded)
 		require.NotNil(t, loaded.ResetConfig, "the peer's in-memory budget lost its quarter definition")
 		assert.Equal(t, int(time.February), loaded.ResetConfig.QuarterStartMonth)
-		assert.True(t, loaded.IsCalendarAligned, "calendar alignment is stamped from the owning team")
+		assert.True(t, loaded.IsCalendarAligned, "calendar alignment is stamped from the owning model config")
 		// The definition has to actually drive the window, not merely be stored.
 		assert.Equal(t, wantWindow, loaded.WindowStart(now))
 		// Config travels on a reload; live counters do not.
 		assert.Equal(t, wantUsage, loaded.CurrentUsage)
 	}
 
-	// A node seeing the team for the first time: the reload installs a team
+	// A node seeing the model config for the first time: the reload installs one
 	// nothing held yet.
 	t.Run("first load", func(t *testing.T) {
 		h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 		store := h.mustGovernanceStore(NewMockLogger(), nil)
-		h.putTeam(newQuarterlyTeam(time.February, 250))
-		assertQuarterly(t, store.LoadBudget(ctx, "team-quarterly-budget"), 250)
+		h.putModelConfig(newQuarterlyConfig(time.February, 250))
+		assertQuarterly(t, store.LoadBudget(ctx, "quarterly-budget"), 250)
 	})
 
 	// The path a peer actually takes after an ID-only config broadcast: the
-	// team is already cached, so the update branch rebuilds its budgets.
+	// model config is already cached, so the update branch rebuilds its budgets.
 	// This branch is distinct from the create branch above and preserves live
 	// usage from the cached row, so it has to be exercised separately - a
 	// definition dropped only here would survive every first-load test.
-	t.Run("reload over an existing team", func(t *testing.T) {
+	t.Run("reload over an existing model config", func(t *testing.T) {
 		h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 		store := h.mustGovernanceStore(NewMockLogger(), nil)
-		h.putTeam(newQuarterlyTeam(time.January, 0))
+		h.putModelConfig(newQuarterlyConfig(time.January, 0))
 
 		// Simulate accrued spend on the cached copy, then reload with an edited
 		// fiscal calendar, exactly as a peer would after the operator changes it.
-		cached := store.LoadBudget(ctx, "team-quarterly-budget")
+		cached := store.LoadBudget(ctx, "quarterly-budget")
 		require.NotNil(t, cached)
 		cached.CurrentUsage = 250
 		putBudget(t, store, cached.ID, cached)
 
-		h.putTeam(newQuarterlyTeam(time.February, 0))
-		assertQuarterly(t, store.LoadBudget(ctx, "team-quarterly-budget"), 250)
+		h.putModelConfig(newQuarterlyConfig(time.February, 0))
+		assertQuarterly(t, store.LoadBudget(ctx, "quarterly-budget"), 250)
 	})
 }
 
@@ -808,10 +807,10 @@ func TestDumpBudgetsCannotUndoOperatorReset(t *testing.T) {
 		}, logger)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
-		// The live store loads the budgets something holds, so a team holds this one.
-		holder := buildTeam("team-"+seeded.ID, seeded.ID, seeded)
+		// The live store loads the budgets something holds, so a model config holds this one.
+		holder := modelConfigHolding("config-"+seeded.ID, nil, *seeded)
 		h, err := openLiveHarness(t, configStore, &configstore.GovernanceConfig{
-			Teams: []configstoreTables.TableTeam{*holder},
+			ModelConfigs: []configstoreTables.TableModelConfig{holder},
 		}, nil)
 		require.NoError(t, err)
 		store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)

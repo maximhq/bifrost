@@ -6059,6 +6059,17 @@ func TestReconcileOwnedBudgetsNewWindowFollowsTheResetChoice(t *testing.T) {
 	}
 }
 
+// storeTeamLimit writes the limit a team has of its own: one window, and what was counted in its running period.
+func storeTeamLimit(t *testing.T, store configstore.ConfigStore, teamID string, window configstoreTables.TableLimitWindow, used configstoreTables.TableLimitCounter) {
+	t.Helper()
+	now := time.Now().UTC()
+	limit := &configstoreTables.TableLimit{ID: "limit-of-" + teamID, Scope: configstoreTables.LimitScopeTeam, ScopeID: &teamID, Model: configstoreTables.ModelConfigAllModels}
+	window.LimitID, window.CreatedAt, used.WindowID, used.WindowStart = limit.ID, now, window.ID, &now
+	require.NoError(t, store.DB().Create(limit).Error)
+	require.NoError(t, store.DB().Omit("Limit").Create(&window).Error)
+	require.NoError(t, store.DB().Create(&used).Error)
+}
+
 // TestUpdateTeamNewBudgetStartsAtZero pins that a team's budgets go through the shared reconciler and
 // keep the team behaviour: a window added on an edit starts at zero whether usage is preserved or
 // reset, never with the spend counted in the team's shorter window. The existing window keeps its
@@ -6079,8 +6090,7 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 			ctx := context.Background()
 			teamID := "team-carry"
 			require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Carry " + tc.name}))
-			require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "team-daily", MaxLimit: 10, ResetDuration: "1d", TeamID: &teamID, LastReset: time.Now()}))
-			require.NoError(t, store.UpdateBudgetUsage(ctx, "team-daily", 5))
+			storeTeamLimit(t, store, teamID, configstoreTables.TableLimitWindow{ID: "team-daily", ResetPeriod: "1d", MaxCost: new(10.0)}, configstoreTables.TableLimitCounter{Cost: 5})
 
 			body := fmt.Sprintf(`{"budgets":[{"id":"team-daily","max_limit":10,"reset_duration":"1d"},{"max_limit":100,"reset_duration":"1M"}],"reset_budget_usage":%t}`, tc.reset)
 			put := newGovernanceTeamIDCtx(teamID, body)
@@ -6913,6 +6923,16 @@ func (s *racingRateLimitStore) UpdateRateLimit(ctx context.Context, rateLimit *c
 		race(tx[0], rateLimit.ID)
 	}
 	return s.ConfigStore.UpdateRateLimit(ctx, rateLimit, tx...)
+}
+
+// GetOwnerLimits runs the store's read, then the pending race against the limit it returned, if any.
+func (s *racingRateLimitStore) GetOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) ([]configstoreTables.TableLimit, error) {
+	limits, err := s.ConfigStore.GetOwnerLimits(ctx, tx, scope, scopeID)
+	if race := s.race; race != nil && len(limits) > 0 {
+		s.race = nil
+		race(tx, limits[0].ID)
+	}
+	return limits, err
 }
 
 // GetModelConfigByID runs the store's read, then the pending race, if any.

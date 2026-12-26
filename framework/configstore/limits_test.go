@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1160,6 +1161,37 @@ func TestTheRowsOfAPageOfKeysAreLookedUp(t *testing.T) {
 	}
 }
 
+// TestTheLimitsOfOwnersAreLookedUp checks Postgres finds the limits that a page of teams shows, and those of the teams a caller
+// may see, by the index of a limit's place, and does not read the limits of all others for it.
+func TestTheLimitsOfOwnersAreLookedUp(t *testing.T) {
+	s, cost, rows := setupPostgresDeadlockStore(t), 1.0, 5000
+	scopes := []string{tables.LimitScopeTeam}
+	db := s.DB().Omit(clause.Associations).Session(&gorm.Session{})
+	for _, scope := range scopes {
+		limits, windows := make([]tables.TableLimit, rows), make([]tables.TableLimitWindow, rows)
+		for i := range rows {
+			owner := scope + "-" + strconv.Itoa(i)
+			limits[i] = tables.TableLimit{ID: "l-" + owner, Scope: scope, ScopeID: &owner, Model: "*"}
+			windows[i] = tables.TableLimitWindow{ID: "w-" + owner, LimitID: "l-" + owner, ResetPeriod: "1d", MaxCost: &cost}
+		}
+		require.NoError(t, db.CreateInBatches(limits, 1000).Error)
+		require.NoError(t, db.CreateInBatches(windows, 1000).Error)
+	}
+	require.NoError(t, db.Create(&tables.TableTeam{ID: "team-1", Name: "team-1"}).Error)
+	for _, plan := range postgresPlans(t, s.DB(), func(db *gorm.DB) error {
+		ctx := context.Background()
+		teams := []tables.TableTeam{{ID: "team-1"}, {ID: "team-2"}}
+		err := ShowTeamLimits(ctx, db, teams)
+		require.Len(t, teams[1].Budgets, 1)
+		budgets, seen := BudgetsOfTeams(ctx, db, db.Model(&tables.TableTeam{}).Select("id"))
+		require.Len(t, budgets, 1)
+		_, limited := RateLimitsOfTeams(ctx, db, db.Model(&tables.TableTeam{}).Select("id"))
+		return errors.Join(err, seen, limited)
+	}) {
+		require.NotContains(t, plan, "Seq Scan on governance_limits", plan)
+	}
+}
+
 // TestModelConfigsOfARegisteredScopeAreLimits checks the model configs of a scope a build registers are saved to and read
 // from the limit tables under their owner, and that a caller who may see one owner's reads only that owner's, in the
 // page, its total, by ID and in the lists of budgets and rate limits narrowed to them.
@@ -1252,8 +1284,8 @@ func listedRows(t *testing.T, store *RDBConfigStore) (configs, budgets, rates []
 }
 
 // TestKeptRowsAreInNoList checks the rows limits were made from are in no list of model configs, budgets or rate limits,
-// also once the limit is deleted, while a row nobody ever held still is, and one that a team holds beside a row no limit
-// was made from.
+// also once the limit is deleted, while a row nobody ever held still is, and one that a project's model config holds beside a
+// row no limit was made from.
 func TestKeptRowsAreInNoList(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
 		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
@@ -1276,7 +1308,7 @@ func TestKeptRowsAreInNoList(t *testing.T) {
 		s.budget("b-key-model", "1d", 1, 0, time.Hour, ofConfig("mc-key"))
 		for id, name := range map[string]string{"r-ml": "ml", "r-ops": "ops"} {
 			s.rate(id, "1h", 11, "", 0, time.Minute)
-			s.create(&tables.TableTeam{ID: name, Name: name, RateLimitID: &id, CreatedAt: s.now, UpdatedAt: s.now})
+			s.config("mc-"+name, "project", name, "", "*", withRate(id))
 		}
 		require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": "cd", "name": "cd", "value": "sk-cd", "value_hash": "cd", "created_at": s.now, "updated_at": s.now}).Error)
 		require.NoError(t, db.Table("governance_virtual_key_provider_configs").Create(map[string]any{"id": 2, "virtual_key_id": "cd", "provider": "gone", "rate_limit_id": "r-ml"}).Error)
@@ -1290,7 +1322,7 @@ func TestKeptRowsAreInNoList(t *testing.T) {
 		key := tables.LimitPlace{Scope: "virtual_key", ScopeID: "ci", Model: "*"}.DerivedLimitID()
 		keyOpenAI := tables.LimitPlace{Scope: "virtual_key", ScopeID: "ci", Provider: "openai", Model: "*"}.DerivedLimitID()
 		configs, budgets, rates := lists()
-		require.ElementsMatch(t, []string{openai, "mc-model", "mc-project", key, keyOpenAI, "mc-key"}, configs)
+		require.ElementsMatch(t, []string{openai, "mc-model", "mc-project", "mc-ml", "mc-ops", key, keyOpenAI, "mc-key"}, configs)
 		require.ElementsMatch(t, []string{"b-openai", "b-model", "b-alone", "b-project", "b-key", "b-key-openai", "b-key-model"}, budgets)
 		require.ElementsMatch(t, []string{openai, "mc-model", "r-alone", key, "r-ml", "r-ops"}, rates)
 		vk, err := store.GetVirtualKey(ctx, "ci")
@@ -1311,7 +1343,7 @@ func TestKeptRowsAreInNoList(t *testing.T) {
 		_, err = store.GetModelConfigByID(ctx, "mc-model")
 		require.ErrorIs(t, err, ErrNotFound)
 		configs, budgets, rates = lists()
-		require.Equal(t, []string{"mc-project"}, configs)
+		require.ElementsMatch(t, []string{"mc-project", "mc-ml", "mc-ops"}, configs)
 		require.ElementsMatch(t, []string{"b-alone", "b-project"}, budgets)
 		require.ElementsMatch(t, []string{"r-alone", "r-ml", "r-ops"}, rates)
 	})
@@ -1359,29 +1391,28 @@ func TestRowsABuildKeepsAreInNoList(t *testing.T) {
 			require.ElementsMatch(t, budgets, b, when)
 			require.ElementsMatch(t, rates, r, when)
 		}
-		require.NoError(t, db.Table("governance_teams").Create(map[string]any{"id": "team", "name": "team", "created_at": s.now, "updated_at": s.now}).Error)
 		s.budget("b-alone", "1d", 1, 0, time.Hour)
 		s.budget("b-club", "1d", 5, 2, time.Hour)
-		s.budget("b-team", "1d", 5, 2, time.Hour, func(b *tables.TableBudget) { b.TeamID = new("team") })
 		s.rate("r-alone", "1d", 30, "", 0, time.Hour)
 		s.rate("r-room", "1d", 30, "", 0, time.Hour)
 		s.rate("r-config", "1d", 30, "", 0, time.Hour)
 		s.config("mc-club", "club", "chess", "gone", "gpt-4o", withRate("r-config"))
 		s.budget("b-config", "1d", 5, 2, time.Hour, ofConfig("mc-club"))
 		s.config("mc-project", "project", "bot", "", "*")
-		budgets, rates := []string{"b-alone", "b-club", "b-team", "b-config"}, []string{"r-alone", "r-room", "r-config"}
+		s.budget("b-project", "1d", 5, 2, time.Hour, ofConfig("mc-project"))
+		budgets, rates := []string{"b-alone", "b-club", "b-project", "b-config"}, []string{"r-alone", "r-room", "r-config"}
 		requireLists("without the tables", []string{"mc-club", "mc-project"}, budgets, rates)
 
 		require.NoError(t, db.AutoMigrate(&club{}, &clubBudget{}, &clubRoom{}))
 		require.NoError(t, db.Create(&club{ID: "chess"}).Error)
-		require.NoError(t, db.Create([]clubBudget{{"chess", "b-club"}, {"chess", "b-team"}}).Error)
+		require.NoError(t, db.Create([]clubBudget{{"chess", "b-club"}, {"chess", "b-project"}}).Error)
 		require.NoError(t, db.Create(&clubRoom{ID: "hall", RateLimitID: new("r-room")}).Error)
 		require.NoError(t, FollowKeptLimits(ctx, raw))
 		requireLists("before the step", []string{"mc-club", "mc-project"}, budgets, rates)
 
 		require.NoError(t, RunSingleMigration(ctx, nil, raw, testMigrationLogger, &migrator.Migration{ID: "convert_clubs", Migrate: func(*gorm.DB) error { return nil }}))
 		require.NoError(t, FollowKeptLimits(ctx, raw))
-		requireLists("after the step", []string{"mc-project"}, []string{"b-alone", "b-team"}, []string{"r-alone"})
+		requireLists("after the step", []string{"mc-project"}, []string{"b-alone", "b-project"}, []string{"r-alone"})
 		require.ErrorIs(t, store.DeleteModelConfig(ctx, "mc-club"), ErrNotFound)
 
 		require.NoError(t, ReleaseKeptLimits(ctx, raw, []string{"b-club", "b-config"}, []string{"r-room", "r-config"}))
@@ -1394,7 +1425,7 @@ func TestRowsABuildKeepsAreInNoList(t *testing.T) {
 		}
 		var links, rooms []string
 		require.NoError(t, db.Table("club_budgets").Pluck("budget_id", &links).Error)
-		require.Equal(t, []string{"b-team"}, links)
+		require.Equal(t, []string{"b-project"}, links)
 		require.NoError(t, db.Table("club_rooms").Where("rate_limit_id IS NULL").Pluck("id", &rooms).Error)
 		require.Equal(t, []string{"hall"}, rooms)
 	})
@@ -1514,6 +1545,8 @@ func TestATeamAndACustomerLoseARateLimitTheyShareWithAModel(t *testing.T) {
 			}
 		}
 		require.NoError(t, ConvertV2Limits(ctx, raw, testMigrationLogger, "test_shared", "global", ""))
+		require.NoError(t, ConvertV2Limits(ctx, raw, testMigrationLogger, "test_shared_teams", tables.LimitScopeTeam, "governance_teams"))
+		ofTeam := teamLimitID("own")
 
 		store := &RDBConfigStore{logger: testMigrationLogger}
 		store.db.Store(raw)
@@ -1531,7 +1564,7 @@ func TestATeamAndACustomerLoseARateLimitTheyShareWithAModel(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, teams, 2)
 		for i := range teams {
-			check("the list of teams", teams[i].ID, "r-team", teams[i].RateLimitID, teams[i].RateLimit)
+			check("the list of teams", teams[i].ID, ofTeam, teams[i].RateLimitID, teams[i].RateLimit)
 		}
 		customers, err := store.GetCustomers(ctx)
 		require.NoError(t, err)
@@ -1542,7 +1575,7 @@ func TestATeamAndACustomerLoseARateLimitTheyShareWithAModel(t *testing.T) {
 		for _, id := range []string{"shares", "own"} {
 			team, err := store.GetTeam(ctx, id)
 			require.NoError(t, err)
-			check("one team", id, "r-team", team.RateLimitID, team.RateLimit)
+			check("one team", id, ofTeam, team.RateLimitID, team.RateLimit)
 			customer, err := store.GetCustomer(ctx, id)
 			require.NoError(t, err)
 			check("one customer", id, "r-customer", customer.RateLimitID, customer.RateLimit)
@@ -1552,5 +1585,254 @@ func TestATeamAndACustomerLoseARateLimitTheyShareWithAModel(t *testing.T) {
 		var kept int64
 		require.NoError(t, db.Table("governance_rate_limits").Where("id = ?", "r-shared").Count(&kept).Error)
 		require.EqualValues(t, 1, kept)
+	})
+}
+
+// teamLimitID is the ID the limit of a team is derived to have.
+func teamLimitID(teamID string) string {
+	return tables.LimitPlace{Scope: tables.LimitScopeTeam, ScopeID: teamID, Model: tables.ModelConfigAllModels}.DerivedLimitID()
+}
+
+// saveTeam writes a team and its limit in a transaction of its own, as its routes do, and returns the team read back.
+func saveTeam(t *testing.T, s *RDBConfigStore, team *tables.TableTeam, edit OwnerLimitEdit, create bool) *tables.TableTeam {
+	t.Helper()
+	ctx, write := context.Background(), s.UpdateTeam
+	if create {
+		write = s.CreateTeam
+	}
+	require.NoError(t, s.DB().Transaction(func(tx *gorm.DB) error {
+		if err := write(ctx, team, tx); err != nil {
+			return err
+		}
+		edit.CalendarAligned = &team.CalendarAligned
+		return SaveOwnerV2Limit(ctx, s, tx, tables.LimitScopeTeam, team.ID, edit)
+	}))
+	saved, err := s.GetTeam(ctx, team.ID)
+	require.NoError(t, err)
+	return saved
+}
+
+// TestATeamsLimitIsStoredAsALimit checks a team's budgets and rate limit are saved to and read from the limit tables with
+// what they were given, by every read there is, and that no write leaves a row in the tables that held them before.
+func TestATeamsLimitIsStoredAsALimit(t *testing.T) {
+	onEachLimitStore(t, testATeamsLimitIsStoredAsALimit)
+}
+
+// testATeamsLimitIsStoredAsALimit is TestATeamsLimitIsStoredAsALimit on one store.
+func testATeamsLimitIsStoredAsALimit(t *testing.T, s *RDBConfigStore) {
+	ctx, day, tokens := context.Background(), "1d", int64(5000)
+	budgets := func(b ...tables.TableBudget) *[]tables.TableBudget { return &b }
+	require.NoError(t, s.CreateCustomer(ctx, &tables.TableCustomer{ID: "acme", Name: "acme"}))
+	row := &tables.TableTeam{ID: "ml", Name: "ml", SourceID: schemas.Ptr("directory-ml"), CustomerID: schemas.Ptr("acme")}
+	team := saveTeam(t, s, row, OwnerLimitEdit{V2LimitEdit: tables.V2LimitEdit{
+		Budgets:   budgets(tables.TableBudget{MaxLimit: 10, ResetDuration: "1d"}, tables.TableBudget{MaxLimit: 100, ResetDuration: "1w"}),
+		RateLimit: &tables.TableRateLimit{TokenMaxLimit: &tokens, TokenResetDuration: &day},
+	}}, true)
+	require.Len(t, team.Budgets, 2)
+	require.Equal(t, []string{"1d", "1w"}, []string{team.Budgets[0].ResetDuration, team.Budgets[1].ResetDuration}, "in the order given")
+	require.Equal(t, []any{"ml", (*string)(nil)}, []any{*team.Budgets[0].TeamID, team.Budgets[0].ModelConfigID}, "each names its team")
+	require.Equal(t, []any{*team.RateLimitID, tokens}, []any{team.RateLimit.ID, *team.RateLimit.TokenMaxLimit})
+
+	dayID, weekID := team.Budgets[0].ID, team.Budgets[1].ID
+	start := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	require.NoError(t, s.DB().Create(&[]tables.TableLimitCounter{
+		{WindowID: dayID, Cost: 4, Tokens: 300, Requests: 2, WindowStart: &start}, {WindowID: weekID, Cost: 6, WindowStart: &start},
+	}).Error)
+	require.NoError(t, s.CreateTeam(ctx, &tables.TableTeam{ID: "web", Name: "web"}))
+	team, err := s.GetTeam(ctx, "ml")
+	require.NoError(t, err)
+	require.Equal(t, []any{4.0, 6.0, int64(300)}, []any{team.Budgets[0].CurrentUsage, team.Budgets[1].CurrentUsage, team.RateLimit.TokenCurrentUsage})
+	first := func(teams []tables.TableTeam, err error) (*tables.TableTeam, error) {
+		for i := range teams {
+			if teams[i].ID == "ml" {
+				return &teams[i], err
+			}
+			require.Empty(t, teams[i].Budgets, "the limit is the other team's")
+			require.Nil(t, teams[i].RateLimitID)
+		}
+		return nil, err
+	}
+	for name, read := range map[string]func() (*tables.TableTeam, error){
+		"by name":      func() (*tables.TableTeam, error) { return s.GetTeamByName(ctx, "ml", "") },
+		"by source":    func() (*tables.TableTeam, error) { return s.GetTeamBySourceID(ctx, "directory-ml") },
+		"all":          func() (*tables.TableTeam, error) { return first(s.GetTeams(ctx, "")) },
+		"a customer's": func() (*tables.TableTeam, error) { return first(s.GetTeams(ctx, "acme")) },
+		"page": func() (*tables.TableTeam, error) {
+			page, total, err := s.GetTeamsPaginated(ctx, TeamsQueryParams{})
+			require.EqualValues(t, 2, total)
+			return first(page, err)
+		},
+	} {
+		got, err := read()
+		require.NoError(t, err, name)
+		require.NotNil(t, got, name)
+		require.Equal(t, []any{team.Budgets, team.RateLimitID, team.RateLimit}, []any{got.Budgets, got.RateLimitID, got.RateLimit}, name)
+	}
+	nested := func(name string, c *tables.TableCustomer, err error) {
+		require.NoError(t, err, name)
+		require.Len(t, c.Teams, 1, name)
+		require.Equal(t, []any{team.Budgets, team.RateLimitID, (*tables.TableRateLimit)(nil)}, []any{c.Teams[0].Budgets, c.Teams[0].RateLimitID, c.Teams[0].RateLimit}, name)
+	}
+	customer, err := s.GetCustomer(ctx, "acme")
+	nested("one customer", customer, err)
+	customers, err := s.GetCustomers(ctx)
+	nested("all customers", &customers[0], err)
+
+	listed, err := s.GetBudgets(ctx)
+	require.NoError(t, err)
+	require.Equal(t, team.Budgets, listed)
+	rates, err := s.GetRateLimits(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []tables.TableRateLimit{*team.RateLimit}, rates)
+	whole, err := s.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []any{team.Budgets, rates}, []any{whole.Budgets, whole.RateLimits})
+
+	t.Run("a write of the row alone leaves the limit", func(t *testing.T) {
+		renamed := *team
+		renamed.Name, renamed.Budgets, renamed.RateLimit, renamed.RateLimitID = "ml renamed", nil, nil, nil
+		require.NoError(t, s.UpdateTeam(ctx, &renamed))
+		got, err := s.GetTeam(ctx, "ml")
+		require.NoError(t, err)
+		require.Equal(t, []any{"ml renamed", team.Budgets, team.RateLimit}, []any{got.Name, got.Budgets, got.RateLimit})
+	})
+	t.Run("a new period starts at zero", func(t *testing.T) {
+		got := saveTeam(t, s, team, OwnerLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: budgets(
+			tables.TableBudget{ID: dayID, MaxLimit: 20, ResetDuration: "1d"}, tables.TableBudget{MaxLimit: 500, ResetDuration: "1M"})}}, false)
+		require.Equal(t, []any{dayID, 20.0, 4.0, 0.0}, []any{got.Budgets[0].ID, got.Budgets[0].MaxLimit, got.Budgets[0].CurrentUsage, got.Budgets[1].CurrentUsage})
+		require.EqualValues(t, tokens, *got.RateLimit.TokenMaxLimit, "the caps no edit names stay")
+	})
+	t.Run("the calendar switch is kept with and without a cap", func(t *testing.T) {
+		aligned := *team
+		aligned.CalendarAligned = true
+		got := saveTeam(t, s, &aligned, OwnerLimitEdit{}, false)
+		require.Equal(t, []bool{true, true, true}, []bool{got.CalendarAligned, got.Budgets[0].IsCalendarAligned, got.RateLimit.IsCalendarAligned}, "a switch reaches the limit")
+		got = saveTeam(t, s, &aligned, OwnerLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: budgets(), RateLimit: &tables.TableRateLimit{}}}, false)
+		require.Equal(t, []any{true, 0, (*tables.TableRateLimit)(nil)}, []any{got.CalendarAligned, len(got.Budgets), got.RateLimit}, "it stays without a limit")
+		got = saveTeam(t, s, got, OwnerLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: budgets(tables.TableBudget{MaxLimit: 1, ResetDuration: "1M"})}}, false)
+		require.True(t, got.Budgets[0].IsCalendarAligned, "and a new limit takes it")
+	})
+	t.Run("deleted with its limit", func(t *testing.T) {
+		require.NoError(t, s.DeleteTeam(ctx, "ml"))
+		for _, model := range []any{&tables.TableLimit{}, &tables.TableLimitWindow{}, &tables.TableBudget{}, &tables.TableRateLimit{}} {
+			var rows int64
+			require.NoError(t, s.DB().Model(model).Count(&rows).Error)
+			require.Zero(t, rows, "%T", model)
+		}
+	})
+}
+
+// TestTwoSavesOfOneTeamLeaveOneLimit checks two saves that each give a team without a limit its first one leave a single
+// limit.
+func TestTwoSavesOfOneTeamLeaveOneLimit(t *testing.T) {
+	onEachLimitStore(t, func(t *testing.T, s *RDBConfigStore) {
+		ctx := context.Background()
+		require.NoError(t, s.CreateTeam(ctx, &tables.TableTeam{ID: "ml", Name: "ml"}))
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range errs {
+			save := func() {
+				errs[i] = s.DB().Transaction(func(tx *gorm.DB) error {
+					if err := s.UpdateTeam(ctx, &tables.TableTeam{ID: "ml", Name: "ml"}, tx); err != nil {
+						return err
+					}
+					return SaveOwnerV2Limit(ctx, s, tx, tables.LimitScopeTeam, "ml", OwnerLimitEdit{V2LimitEdit: tables.V2LimitEdit{
+						Budgets: &[]tables.TableBudget{{MaxLimit: float64(i + 1), ResetDuration: "1M"}}}})
+				})
+			}
+			if s.DB().Dialector.Name() == "postgres" {
+				wg.Go(save)
+			} else {
+				save() // SQLite runs one write at a time
+			}
+		}
+		wg.Wait()
+		require.NoError(t, errs[0])
+		require.NoError(t, errs[1])
+		limits, err := s.GetOwnerLimits(ctx, s.DB(), tables.LimitScopeTeam, "ml")
+		require.NoError(t, err)
+		require.Len(t, limits, 1)
+		team, err := s.GetTeam(ctx, "ml")
+		require.NoError(t, err)
+		require.Len(t, team.Budgets, 1)
+	})
+}
+
+// TestWhatATeamsLimitWasMadeFromIsInNoRead checks a converted team shows its limit and not the rows it was made from, that
+// a delete of the team leaves its old budgets where they are and in no list, and that a row nobody holds still is in one.
+func TestWhatATeamsLimitWasMadeFromIsInNoRead(t *testing.T) {
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		s.rate("r-ml", "1d", 7, "", 0, time.Hour)
+		s.rate("r-alone", "1d", 0, "", 0, time.Hour)
+		s.create(&tables.TableTeam{ID: "ml", Name: "ml", RateLimitID: schemas.Ptr("r-ml"), CreatedAt: s.now, UpdatedAt: s.now})
+		s.budget("b-ml", "1M", 100, 80, time.Hour, ofTeam("ml"))
+		s.budget("b-alone", "1d", 1, 0, time.Hour)
+		forgetMigration(t, db, "convert_team_limits")
+		forgetMigration(t, db, "drop_team_limit_keys")
+		require.NoError(t, migrationConvertTeamLimits(ctx, raw, testMigrationLogger))
+		require.NoError(t, migrationDropTeamLimitKeys(ctx, raw, testMigrationLogger))
+		require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b-ml").UpdateColumn("max_limit", 1).Error)
+
+		store := &RDBConfigStore{logger: testMigrationLogger}
+		store.db.Store(raw)
+		lists := func() (ids []string) {
+			budgets, err := store.GetBudgets(ctx)
+			require.NoError(t, err)
+			for _, b := range budgets {
+				ids = append(ids, b.ID)
+			}
+			rates, err := store.GetRateLimits(ctx)
+			require.NoError(t, err)
+			for _, r := range rates {
+				ids = append(ids, r.ID)
+			}
+			return ids
+		}
+		team, err := store.GetTeam(ctx, "ml")
+		require.NoError(t, err)
+		require.Len(t, team.Budgets, 1)
+		require.Equal(t, []any{"b-ml", 100.0, 80.0}, []any{team.Budgets[0].ID, team.Budgets[0].MaxLimit, team.Budgets[0].CurrentUsage})
+		require.Equal(t, []any{teamLimitID("ml"), int64(7)}, []any{*team.RateLimitID, team.RateLimit.TokenCurrentUsage})
+		require.ElementsMatch(t, []string{"b-ml", "b-alone", "r-alone", teamLimitID("ml")}, lists())
+
+		require.NoError(t, store.DeleteTeam(ctx, "ml"))
+		require.ElementsMatch(t, []string{"b-alone", "r-alone"}, lists())
+		limits, err := store.GetOwnerLimits(ctx, raw, tables.LimitScopeTeam, "ml")
+		require.NoError(t, err)
+		require.Empty(t, limits)
+		var kept int64
+		require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b-ml").Count(&kept).Error)
+		require.EqualValues(t, 1, kept)
+	})
+}
+
+// TestAKeysAnswerShowsTheTeamsOfItsCustomer checks the answer of a key of a customer shows what the customer's teams are
+// held to, for one key and for two of the same customer.
+func TestAKeysAnswerShowsTheTeamsOfItsCustomer(t *testing.T) {
+	onEachLimitStore(t, func(t *testing.T, s *RDBConfigStore) {
+		ctx, day, tokens, acme := context.Background(), "1d", int64(5000), "acme"
+		require.NoError(t, s.CreateCustomer(ctx, &tables.TableCustomer{ID: acme, Name: acme}))
+		team := saveTeam(t, s, &tables.TableTeam{ID: "ml", Name: "ml", CustomerID: &acme}, OwnerLimitEdit{V2LimitEdit: tables.V2LimitEdit{
+			Budgets: &[]tables.TableBudget{{MaxLimit: 10, ResetDuration: "1M"}}, RateLimit: &tables.TableRateLimit{TokenMaxLimit: &tokens, TokenResetDuration: &day},
+		}}, true)
+		ids := []string{"vk-1", "vk-2"}
+		for _, id := range ids {
+			require.NoError(t, s.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), CustomerID: &acme}))
+		}
+		check := func(key *tables.TableVirtualKey) {
+			require.NotNil(t, key.Customer)
+			require.Len(t, key.Customer.Teams, 1)
+			require.Equal(t, []any{team.Budgets, team.RateLimitID}, []any{key.Customer.Teams[0].Budgets, key.Customer.Teams[0].RateLimitID}, key.ID)
+		}
+		one, err := s.GetVirtualKey(ctx, "vk-1")
+		require.NoError(t, err)
+		check(one)
+		both, err := s.GetVirtualKeysByIDs(ctx, ids)
+		require.NoError(t, err)
+		require.Len(t, both, 2)
+		for i := range both {
+			check(&both[i])
+		}
 	})
 }

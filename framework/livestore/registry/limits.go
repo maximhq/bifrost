@@ -15,7 +15,7 @@ import (
 )
 
 // Budget is the record of one budget: the row's columns, embedded, and the holder the loader found
-// for it. A budget a limit with windows was made from is no record. When a team, a customer or a
+// for it. A budget a limit with windows was made from is no record. When a customer or a
 // model config holds it, the record names that holder and its IsCalendarAligned is the holder's flag, since a budget's reset window follows its holder's flag.
 // A budget no holder here names is loaded too, with no holder, as every budget row always has been;
 // its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage
@@ -33,7 +33,7 @@ type Budget struct {
 
 // RateLimit is the record of one rate limit: the row's columns, embedded, and its holder. Its holder
 // names it by ID, so the loader finds the holder by
-// looking for that ID: a team, a customer or a model config, whose flag becomes its IsCalendarAligned. A rate limit
+// looking for that ID: a customer or a model config, whose flag becomes its IsCalendarAligned. A rate limit
 // no holder here names is loaded too, with no holder, and its flag set as Budget's is. Its usage
 // columns (TokenCurrentUsage, TokenLastReset, RequestCurrentUsage, RequestLastReset,
 // TokenUsageResetEpoch, RequestUsageResetEpoch) are what the row held when it was read: the
@@ -42,8 +42,8 @@ type Budget struct {
 // with a Parent is named as Budget's is.
 type RateLimit struct {
 	tables.TableRateLimit
-	TeamID, CustomerID, ModelConfigID string
-	parent                            limitParent
+	CustomerID, ModelConfigID string
+	parent                    limitParent
 }
 
 // limitParent is the holder of a limit among the build's own records: owner is one more than the
@@ -57,10 +57,9 @@ type limitParent struct {
 // BudgetID is a budget record's primary key.
 func BudgetID(b *Budget) string { return b.ID }
 
-// BudgetHeld reports whether a holder the registry knows holds b: a team, a customer or a
-// model config.
+// BudgetHeld reports whether a holder the registry knows holds b: a customer or a model config.
 func BudgetHeld(b *Budget) bool {
-	return b.TeamID != nil || b.CustomerID != nil || b.ModelConfigID != nil
+	return b.CustomerID != nil || b.ModelConfigID != nil
 }
 
 // SameBudgetHolder reports whether old and cur, two records of one budget, name a holder and the
@@ -72,7 +71,7 @@ func SameBudgetHolder(old, cur *Budget) bool {
 	if old == nil || cur == nil || (!BudgetHeld(old) && old.parent.owner == 0) {
 		return false
 	}
-	return samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
+	return samePtr(old.CustomerID, cur.CustomerID) &&
 		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.parent == cur.parent
 }
 
@@ -83,9 +82,6 @@ func samePtr[T comparable](a, b *T) bool {
 	}
 	return *a == *b
 }
-
-// BudgetTeamID is the team holding a budget, "" for another holder.
-func BudgetTeamID(b *Budget) string { return deref(b.TeamID) }
 
 // BudgetCustomerID is the customer holding a budget, "" for another holder.
 func BudgetCustomerID(b *Budget) string { return deref(b.CustomerID) }
@@ -108,11 +104,6 @@ func (lr LimitReads) BudgetsPage(ctx context.Context, db *gorm.DB, after string,
 // BudgetsByID reads the budgets with these IDs; an ID with no row is left out.
 func (lr LimitReads) BudgetsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Budget, error) {
 	return readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
-}
-
-// BudgetsByTeams reads the budgets of these teams.
-func (lr LimitReads) BudgetsByTeams(ctx context.Context, db *gorm.DB, teamIDs []string) ([]*Budget, error) {
-	return readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "team_id", teamIDs)) })
 }
 
 // BudgetsByCustomers reads the budgets of these customers.
@@ -149,8 +140,6 @@ func readBudgets(ctx context.Context, db *gorm.DB, extra []LimitOwner, where fun
 	for i := range rows {
 		b := &Budget{TableBudget: rows[i]}
 		switch {
-		case b.TeamID != nil:
-			b.IsCalendarAligned = of(holderTeam, b.ID).CalendarAligned
 		case b.CustomerID != nil:
 			b.IsCalendarAligned = of(holderCustomer, b.ID).CalendarAligned
 		case b.ModelConfigID != nil:
@@ -173,7 +162,7 @@ func RateLimitID(r *RateLimit) string { return r.ID }
 // RateLimitHeld reports whether a holder the registry knows holds r, as BudgetHeld does for a
 // budget.
 func RateLimitHeld(r *RateLimit) bool {
-	return r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != ""
+	return r.CustomerID != "" || r.ModelConfigID != ""
 }
 
 // SameRateLimitHolder reports whether old and cur, two records of one rate limit, name a holder and
@@ -182,12 +171,9 @@ func SameRateLimitHolder(old, cur *RateLimit) bool {
 	if old == nil || cur == nil || (!RateLimitHeld(old) && old.parent.owner == 0) {
 		return false
 	}
-	return old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
+	return old.CustomerID == cur.CustomerID &&
 		old.ModelConfigID == cur.ModelConfigID && old.parent == cur.parent
 }
-
-// RateLimitTeamID is the team holding a rate limit, "" for another holder.
-func RateLimitTeamID(r *RateLimit) string { return r.TeamID }
 
 // RateLimitCustomerID is the customer holding a rate limit, "" for another holder.
 func RateLimitCustomerID(r *RateLimit) string { return r.CustomerID }
@@ -210,14 +196,6 @@ func (lr LimitReads) RateLimitsPage(ctx context.Context, db *gorm.DB, after stri
 // RateLimitsByID reads the rate limits with these IDs; an ID with no row is left out.
 func (lr LimitReads) RateLimitsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*RateLimit, error) {
 	return readRateLimits(ctx, db, lr.RateLimitOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
-}
-
-// RateLimitsByTeams reads the rate limits of these teams.
-func (lr LimitReads) RateLimitsByTeams(ctx context.Context, db *gorm.DB, teamIDs []string) ([]*RateLimit, error) {
-	return readRateLimits(ctx, db, lr.RateLimitOwners, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "id", teamIDs)
-		return q.Where("id IN (SELECT rate_limit_id FROM governance_teams WHERE "+cond+")", arg)
-	})
 }
 
 // RateLimitsByCustomers reads the rate limits of these customers.
@@ -266,8 +244,6 @@ func readRateLimits(ctx context.Context, db *gorm.DB, extra []LimitOwner, where 
 				continue
 			}
 			switch rateLimitOwners[owner].kind {
-			case holderTeam:
-				r.TeamID = h.HolderID
 			case holderCustomer:
 				r.CustomerID = h.HolderID
 			case holderModelConfig:
@@ -473,15 +449,13 @@ type LimitOwner struct {
 type holderKind int
 
 const (
-	holderTeam holderKind = iota + 1
-	holderCustomer
+	holderCustomer holderKind = iota + 1
 	holderModelConfig
 )
 
 // budgetOwners are the holders the registry knows of a budget. A budget names its holder on its own
 // row, so each owner starts from the budget.
 var budgetOwners = []LimitOwner{
-	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_teams o ON o.id = l.team_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderTeam},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_customers o ON o.id = l.customer_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderCustomer},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_model_configs o ON o.id = l.model_config_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderModelConfig},
 }
@@ -489,7 +463,6 @@ var budgetOwners = []LimitOwner{
 // rateLimitOwners are the holders the registry knows of a rate limit, in the order a rate limit two
 // of them name picks its holder. Each names its rate limit by ID.
 var rateLimitOwners = []LimitOwner{
-	{From: "governance_teams o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderTeam},
 	{From: "governance_customers o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderCustomer},
 	{From: "governance_model_configs o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderModelConfig},
 }

@@ -16,18 +16,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// limitStateFixture is a store over a live store holding one team with budget "held-budget" and
+// limitStateFixture is a store over a live store holding one model config with budget "held-budget" and
 // rate limit "held-rate", with usage on both rows.
 type limitStateFixture struct {
-	h         *liveHarness
-	store     *LocalGovernanceStore
-	team      *configstoreTables.TableTeam
-	budget    *configstoreTables.TableBudget
-	rateLimit *configstoreTables.TableRateLimit
-	lastReset time.Time
+	h           *liveHarness
+	store       *LocalGovernanceStore
+	modelConfig configstoreTables.TableModelConfig
+	budget      *configstoreTables.TableBudget
+	rateLimit   *configstoreTables.TableRateLimit
+	lastReset   time.Time
 }
 
-// newLimitStateFixture writes the team, its budget and its rate limit and builds a store over them.
+// newLimitStateFixture writes the model config, its budget and its rate limit and builds a store over them.
 func newLimitStateFixture(t *testing.T) *limitStateFixture {
 	t.Helper()
 	lastReset := time.Now().UTC().Truncate(time.Second)
@@ -39,13 +39,12 @@ func newLimitStateFixture(t *testing.T) *limitStateFixture {
 	rateLimit.TokenResetDuration, rateLimit.RequestResetDuration = &hour, &hour
 	rateLimit.TokenLastReset, rateLimit.RequestLastReset = lastReset, lastReset.Add(-time.Minute)
 	rateLimit.CreatedAt = lastReset
-	team := buildTeam("team-held", "held", budget)
-	team.RateLimit, team.RateLimitID = rateLimit, &rateLimit.ID
+	modelConfig := modelConfigHolding("config-held", rateLimit, *budget)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Teams:      []configstoreTables.TableTeam{*team},
-		RateLimits: []configstoreTables.TableRateLimit{*rateLimit},
+		ModelConfigs: []configstoreTables.TableModelConfig{modelConfig},
+		RateLimits:   []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil)
-	return &limitStateFixture{h: h, store: h.mustGovernanceStore(NewMockLogger(), nil), team: team, budget: budget, rateLimit: rateLimit, lastReset: lastReset}
+	return &limitStateFixture{h: h, store: h.mustGovernanceStore(NewMockLogger(), nil), modelConfig: modelConfig, budget: budget, rateLimit: rateLimit, lastReset: lastReset}
 }
 
 // TestLimitStateSeedsFromRecord pins that a limit the live store holds starts from the usage its
@@ -167,7 +166,7 @@ func TestLimitStateDroppedWithLimit(t *testing.T) {
 
 	t.Run("record", func(t *testing.T) {
 		f := newLimitStateFixture(t)
-		f.h.deleteTeam(f.team.ID)
+		f.h.deleteModelConfig(f.modelConfig.ID)
 
 		_, ok := f.store.BudgetState(f.budget.ID)
 		assert.False(t, ok, "a budget the live store removed keeps no usage")

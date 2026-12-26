@@ -637,9 +637,6 @@ func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
 		return false
 	}
 	switch kind {
-	case livestore.KindTeam:
-		rec, ok := live.Collections.Teams.Get(id)
-		return ok && !rec.CalendarAligned
 	case livestore.KindCustomer:
 		rec, ok := live.Collections.Customers.Get(id)
 		return ok && !rec.CalendarAligned
@@ -713,7 +710,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
-		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfKeys(id), opts...); err != nil {
+		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfOwners(tables.ModelConfigScopeVirtualKey, id), opts...); err != nil {
 			logger.Error("failed to load the limit usage of virtual key %s: %v", id, err)
 			return &lib.SavedNotAppliedError{Err: err}
 		}
@@ -759,7 +756,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string,
 	}()
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
-		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfKeys(slices.Collect(maps.Keys(seen))...), opts...); err != nil {
+		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfOwners(tables.ModelConfigScopeVirtualKey, slices.Collect(maps.Keys(seen))...), opts...); err != nil {
 			return fmt.Errorf("failed to reload virtual keys: %w", err)
 		}
 	}
@@ -888,27 +885,28 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 }
 
 // ReloadTeam brings a written team into memory, as ReloadVirtualKey brings a key; a handler that
-// answers with the team reads its row itself after the reload. The row is read first, for the
-// calendar adoption below, through lib.ReadDBRowWithRetries with opts, so a caller whose refresh
-// waits for a row not readable yet waits for it there too. The team is then refreshed in the live
-// store, which re-reads its budgets, rate limit and the keys under it with it. The live store is
-// refreshed even without the governance plugin, whose absence is still the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
+// answers with the team reads its row itself after the reload. The row is read first, through
+// lib.ReadDBRowWithRetries with opts, so a caller whose refresh waits for a row not readable yet
+// waits for it there too. The team is then refreshed in the live store, which re-reads its limit and
+// the keys under it with it, once the usage the limit's new windows begin with is loaded (loadLimitUsage); when
+// that fails, memory keeps what it holds. The live store is refreshed even without the governance plugin, whose
+// absence is still the error returned.
 func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	team, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
+	if _, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
 		return s.Config.ConfigStore.GetTeam(ctx, id)
-	}, opts...)
-	if err != nil {
+	}, opts...); err != nil {
 		logger.Error("failed to load team %s: %v", id, err)
 		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && team != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), team.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), team.Budgets, team.RateLimitID)
+	if pluginErr == nil {
+		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfOwners(tables.LimitScopeTeam, id), opts...); err != nil {
+			logger.Error("failed to load the usage of team %s: %v", id, err)
+			return &lib.SavedNotAppliedError{Err: err}
+		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id, opts...)
 	if pluginErr != nil {
@@ -921,8 +919,8 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 	return nil
 }
 
-// RemoveTeam drops a deleted team from memory, without reading its row, with its budgets and rate
-// limit; the keys under it are re-read with the team cleared; see removeGoverned.
+// RemoveTeam drops a deleted team from memory, without reading its row, with its limit; the keys under it are re-read
+// with the team cleared; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
@@ -1038,10 +1036,10 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	return nil
 }
 
-// limitsOfKeys reads the limits of the virtual keys with these IDs, for loadLimitUsage.
-func limitsOfKeys(ids ...string) func(context.Context, *gorm.DB) ([]*registry.Limit, error) {
+// limitsOfOwners reads the limits of the owners in scope with these IDs, for loadLimitUsage.
+func limitsOfOwners(scope string, ids ...string) func(context.Context, *gorm.DB) ([]*registry.Limit, error) {
 	return func(ctx context.Context, db *gorm.DB) ([]*registry.Limit, error) {
-		return registry.LimitsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, ids)
+		return registry.LimitsByScope(ctx, db, scope, ids)
 	}
 }
 
