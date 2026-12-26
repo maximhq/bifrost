@@ -395216,6 +395216,163 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. vLLM streamed transcription continues past the first audio chunk (vllm chunked transcription) (provider error fixture) (#11536)",
+      "description": "Local fixture regression, no live provider calls. vLLM splits audio longer than one model chunk and ends every chunk with finish_reason \"stop\". TranscriptionStream (core/providers/vllm/vllm.go) took the first stop as the end of the stream, so clients got only the first chunk and a transcript.text.done that ended there. The stream now ends on the usage frame, or on [DONE] when vLLM sends none, with one done event that carries the full text. The two chunks come from tests/e2e/api/runners/provider-error-fixture.mjs: 600.1 ends on [DONE] alone and 600.2 sends a usage frame first. Start the fixture, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, and run with providerErrorFixture=1; both cases are skipped otherwise, and both are red before the fix.",
+      "item": [
+        {
+          "name": "600.1 vllm/upstream-transcribe-chunks /v1/audio/transcriptions stream keeps going past the first audio chunk and ends on [DONE] (vllm chunked transcription) - #11536",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "vllm/upstream-transcribe-chunks",
+                  "type": "text"
+                },
+                {
+                  "key": "stream",
+                  "value": "true",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.mp3",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('stream returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'transcription failed: ' + body.slice(0, 500)).to.equal(200);",
+                  "});",
+                  "var events = body.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var done = events.filter(function (e) { return e.type === 'transcript.text.done'; });",
+                  "pm.test('deltas carry both audio chunks', function () {",
+                  "  var text = events.filter(function (e) { return e.type === 'transcript.text.delta'; }).map(function (e) { return e.delta || ''; }).join('');",
+                  "  pm.expect(text, 'stream: ' + body.slice(0, 2000)).to.equal('first chunk. second chunk.');",
+                  "});",
+                  "pm.test('one done event ends the stream with the full text', function () {",
+                  "  pm.expect(done.length, 'stream: ' + body.slice(0, 2000)).to.equal(1);",
+                  "  pm.expect(events[events.length - 1].type).to.equal('transcript.text.done');",
+                  "  pm.expect(done[0].text).to.equal('first chunk. second chunk.');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "600.2 vllm/upstream-transcribe-chunks-usage /v1/audio/transcriptions stream keeps going past the first audio chunk and ends on a usage frame (vllm chunked transcription) - #11536",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "model",
+                  "value": "vllm/upstream-transcribe-chunks-usage",
+                  "type": "text"
+                },
+                {
+                  "key": "stream",
+                  "value": "true",
+                  "type": "text"
+                },
+                {
+                  "key": "file",
+                  "src": "tests/e2e/api/fixtures/sample.mp3",
+                  "type": "file"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/transcriptions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "transcriptions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.text();",
+                  "pm.test('stream returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'transcription failed: ' + body.slice(0, 500)).to.equal(200);",
+                  "});",
+                  "var events = body.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var done = events.filter(function (e) { return e.type === 'transcript.text.done'; });",
+                  "pm.test('deltas carry both audio chunks', function () {",
+                  "  var text = events.filter(function (e) { return e.type === 'transcript.text.delta'; }).map(function (e) { return e.delta || ''; }).join('');",
+                  "  pm.expect(text, 'stream: ' + body.slice(0, 2000)).to.equal('first chunk. second chunk.');",
+                  "});",
+                  "pm.test('one done event ends the stream with the full text', function () {",
+                  "  pm.expect(done.length, 'stream: ' + body.slice(0, 2000)).to.equal(1);",
+                  "  pm.expect(events[events.length - 1].type).to.equal('transcript.text.done');",
+                  "  pm.expect(done[0].text).to.equal('first chunk. second chunk.');",
+                  "});",
+                  "pm.test('done event carries the usage', function () {",
+                  "  pm.expect(done[0] && done[0].usage && done[0].usage.total_tokens, 'stream: ' + body.slice(0, 2000)).to.equal(14);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
