@@ -9928,6 +9928,7 @@
                         "properties": {
                           "bucket_name": {
                             "type": "string",
+                            "minLength": 1,
                             "description": "GCS bucket name"
                           },
                           "prefix": {
