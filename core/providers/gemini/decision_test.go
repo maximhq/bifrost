@@ -49,7 +49,7 @@ func geminiDecisionBody(t *testing.T, request *schemas.BifrostDecisionRequest) s
 }
 
 // TestToGeminiDecisionInput pins how each input becomes Gemini's input, which
-// has no messages: text as it is, structured input as sorted JSON text, one
+// has no messages: text as it is, Go maps as sorted JSON text, one
 // speaker's messages as their content alone (a string when there is no
 // media), and several speakers' messages with a role label each, media as
 // blocks in place, and tool items as JSON text.
@@ -63,7 +63,7 @@ func TestToGeminiDecisionInput(t *testing.T) {
 			input: schemas.DecisionInput{Text: schemas.Ptr("The mug arrived cracked.")},
 			want:  `"The mug arrived cracked."`,
 		},
-		"structured as sorted JSON text": {
+		"Go map as sorted JSON text": {
 			input: schemas.DecisionInput{Structured: map[string]any{"tier": "Gold", "order": map[string]any{"id": "8821"}}},
 			want:  `"{\"order\":{\"id\":\"8821\"},\"tier\":\"Gold\"}"`,
 		},
@@ -480,6 +480,23 @@ func TestGeminiDecisionQuestionKeys(t *testing.T) {
 // question order by the names the questions were sent under, a boolean choice
 // answered with its boolean, probabilities ordered by the question, Gemini's
 // legend kept, the requested model reported, and usage split by modality.
+func TestGeminiDecisionKeepsCallerAnswerOrder(t *testing.T) {
+	request := &schemas.BifrostDecisionRequest{Questions: []schemas.DecisionQuestion{
+		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z")},
+		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a")},
+	}}
+	response := &GeminiDecisionResponse{Answers: map[string]GeminiDecisionAnswer{
+		"a": {Type: GeminiDecisionQuestionTypeNoul, Noul: schemas.Ptr(0.1)},
+		"z": {Type: GeminiDecisionQuestionTypeNoul, Noul: schemas.Ptr(0.9)},
+	}}
+	got, err := ToBifrostDecisionResponse(response, request)
+	require.Nil(t, err)
+	require.Equal(t, "z", *got.Answers[0].Name)
+	require.Equal(t, 0.9, *got.Answers[0].Probability)
+	require.Equal(t, "a", *got.Answers[1].Name)
+	require.Equal(t, 0.1, *got.Answers[1].Probability)
+}
+
 func TestToBifrostGeminiDecisionResponse(t *testing.T) {
 	yes, no := true, false
 	request := &schemas.BifrostDecisionRequest{
@@ -613,4 +630,13 @@ func BenchmarkToGeminiDecisionRequest(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestGeminiDecisionPromptKeepsCallerInputOrder(t *testing.T) {
+	var input schemas.DecisionInput
+	require.NoError(t, input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)))
+	request, err := toGeminiDecisionInput(input)
+	require.NoError(t, err)
+	require.NotNil(t, request.Text)
+	require.Equal(t, `{"z":9007199254740993,"a":"two  spaces"}`, *request.Text)
 }
