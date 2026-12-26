@@ -130,14 +130,14 @@ func TestAddClient_RestoreFromStore_SeedsHashSoSubsequentIdenticalDiscoveryNoOps
 		AuthType:          schemas.MCPAuthTypePerUserHeaders,
 		PerUserHeaderKeys: []string{"X-User-Token"},
 	}
-	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"tool-a": {Type: "function"}}}))
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"restore_seed_client-a": {Type: "function"}}}))
 	require.NoError(t, addClient(context.Background(), m, config))
 	require.Equal(t, 0, callCount, "adding a client the store already holds must not itself fire")
 
 	// Simulate the periodic checker rediscovering the exact same tools right
 	// after boot — must not fire, since nothing actually changed from what
 	// was restored.
-	m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"tool-a": {Type: "function"}}})
+	m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"restore_seed_client-a": {Type: "function"}}})
 	assert.Equal(t, 0, callCount, "rediscovering the exact tools that were just restored must not fire")
 }
 
