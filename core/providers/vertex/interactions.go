@@ -20,6 +20,13 @@ import (
 
 const vertexInteractionsAPIVersion = "v1beta1"
 
+// UsesInteractions reports whether Vertex runs a Responses request on the Interactions API, by the
+// same rule the provider routes with (useVertexInteractions), for callers outside the provider that
+// need to know where a create ran.
+func UsesInteractions(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
+	return useVertexInteractions(ctx, request)
+}
+
 // useVertexInteractions reports whether a Responses request runs on Interactions: the shared rule,
 // limited to the models Vertex serves there (Gemini, and the agents).
 func useVertexInteractions(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {

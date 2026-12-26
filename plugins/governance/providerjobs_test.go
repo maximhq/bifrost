@@ -2611,7 +2611,8 @@ func TestPostLLMHookRecordsStoredResponsesAndForgetsDeleted(t *testing.T) {
 // A stored response is recorded only on providers whose Responses API stores it: OpenAI, Azure,
 // the responses Vertex's openai publisher serves, and custom providers built on any of them. A
 // plain Responses create on Anthropic, Gemini, Bedrock or a custom provider built on them, whole,
-// streamed or raw, writes no row.
+// streamed or raw, writes no row (Gemini and Vertex creates that run on the Interactions API are
+// covered below).
 func TestPostLLMHookRecordsStoredResponsesOnlyWhereTheProviderStoresThem(t *testing.T) {
 	store := newProviderObjectConfigStore(t)
 	providers := []string{"openai", "azure", "my-openai", "my-azure", "vertex", "my-vertex", "anthropic", "gemini", "bedrock", "my-anthropic"}
@@ -2762,11 +2763,123 @@ func TestPostLLMHookRecordsARawCreateUnlessBothBodiesTurnStoringOff(t *testing.T
 	}
 }
 
+// A Responses create that runs on the Gemini Interactions API (background, previous_response_id,
+// a server search tool, an agent, or the Interactions context key) is stored there, so on Gemini,
+// Vertex and custom providers built on them its creator is recorded. A plain create on Gemini, and
+// any create on Anthropic or Bedrock, still writes no row.
+func TestPostLLMHookRecordsInteractionsResponsesOnGeminiAndVertex(t *testing.T) {
+	store := newProviderObjectConfigStore(t)
+	providers := []string{"gemini", "vertex", "my-gemini", "anthropic", "bedrock"}
+	configs := make([]configstoreTables.TableVirtualKeyProviderConfig, 0, len(providers))
+	for _, name := range providers {
+		configs = append(configs, buildProviderConfig(name, []string{"*"}))
+	}
+	plugin := newAccessTestPluginWithFixture(t, buildVirtualKeyWithProviders("vk-mcp-stamp", mcpTestVKValue, "interactions-responses", configs), nil, &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Gemini:    {},
+		schemas.Vertex:    {},
+		schemas.Anthropic: {},
+		schemas.Bedrock:   {},
+		"my-gemini":       {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini}},
+	}})
+	plugin.configStore = store
+	owner := func(provider, id string) string {
+		rows, err := store.GetProviderObjectsByIDs(context.Background(), []string{configstoreTables.ProviderObjectID(configstoreTables.ProviderObjectKindResponse, provider, id)})
+		require.NoError(t, err)
+		if len(rows) == 0 {
+			return ""
+		}
+		return rows[0].VirtualKeyID
+	}
+	create := func(t *testing.T, provider string, interactionsKey bool, params *schemas.ResponsesParameters, streamed bool, id string) {
+		t.Helper()
+		ctx := presentCtx(mcpTestVKValue)
+		if interactionsKey {
+			ctx.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
+		}
+		name := schemas.ModelProvider(provider)
+		requestType := schemas.ResponsesRequest
+		result := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: new(id),
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: name}}}
+		if streamed {
+			requestType = schemas.ResponsesStreamRequest
+			result = &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCreated,
+				Response: &schemas.BifrostResponsesResponse{ID: new(id)}, ExtraFields: schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: name}}}
+		}
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: requestType,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: name, Model: "gemini-3-flash", Params: params}})
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit)
+		_, _, err = plugin.PostLLMHook(ctx, result, nil)
+		require.NoError(t, err)
+	}
+	background := func() *schemas.ResponsesParameters { return &schemas.ResponsesParameters{Background: new(true)} }
+
+	create(t, "gemini", false, background(), false, "v1_interaction_background")
+	assert.Equal(t, "vk-mcp-stamp", owner("gemini", "v1_interaction_background"), "a background create runs on Interactions")
+	create(t, "gemini", true, nil, false, "v1_interaction_ctx")
+	assert.Equal(t, "vk-mcp-stamp", owner("gemini", "v1_interaction_ctx"), "the Interactions context key sends the create there")
+	create(t, "gemini", false, background(), true, "v1_interaction_stream")
+	assert.Equal(t, "vk-mcp-stamp", owner("gemini", "v1_interaction_stream"), "a streamed background create")
+	create(t, "vertex", false, background(), false, "v1_interaction_vertex")
+	assert.Equal(t, "vk-mcp-stamp", owner("vertex", "v1_interaction_vertex"), "Vertex serves Interactions too")
+	create(t, "my-gemini", false, background(), false, "v1_interaction_custom")
+	assert.Equal(t, "vk-mcp-stamp", owner("my-gemini", "v1_interaction_custom"), "a custom provider built on Gemini")
+
+	create(t, "gemini", false, nil, false, "resp_gemini_plain")
+	assert.Empty(t, owner("gemini", "resp_gemini_plain"), "a plain create runs on generateContent and stores nothing")
+	create(t, "anthropic", false, background(), false, "resp_anthropic_background")
+	assert.Empty(t, owner("anthropic", "resp_anthropic_background"))
+	create(t, "bedrock", true, background(), false, "resp_bedrock_background")
+	assert.Empty(t, owner("bedrock", "resp_bedrock_background"))
+}
+
+// Whether a create ran on Interactions is read with the model that was sent, after a key alias
+// renamed it, and with the routing of the provider that served it: a short name an alias resolves
+// to an agent runs there and is recorded, and on Vertex a background create of a model Vertex does
+// not serve on Interactions (Claude) runs on Messages and is not.
+func TestPostLLMHookReadsInteractionsWithTheSentModelAndTheServingProvider(t *testing.T) {
+	store := newProviderObjectConfigStore(t)
+	plugin := newAccessTestPluginWithFixture(t, buildVirtualKeyWithProviders("vk-mcp-stamp", mcpTestVKValue, "interactions-routing", []configstoreTables.TableVirtualKeyProviderConfig{
+		buildProviderConfig("gemini", []string{"*"}), buildProviderConfig("vertex", []string{"*"}),
+	}), nil, &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Gemini: {}, schemas.Vertex: {}}})
+	plugin.configStore = store
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		resolved string
+		params   *schemas.ResponsesParameters
+		recorded bool
+	}{
+		{name: "alias resolves to an agent", provider: schemas.Gemini, model: "research", resolved: "deep-research-pro-preview-12-2025", recorded: true},
+		{name: "alias resolves to a plain model", provider: schemas.Gemini, model: "fast", resolved: "gemini-3-flash", recorded: false},
+		{name: "vertex claude background", provider: schemas.Vertex, model: "claude-sonnet-4-5", params: &schemas.ResponsesParameters{Background: new(true)}, recorded: false},
+		{name: "vertex gemini background", provider: schemas.Vertex, model: "gemini-3-flash", params: &schemas.ResponsesParameters{Background: new(true)}, recorded: true},
+		{name: "vertex alias resolves to gemini, background", provider: schemas.Vertex, model: "house-model", resolved: "gemini-3-flash", params: &schemas.ResponsesParameters{Background: new(true)}, recorded: true},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := fmt.Sprintf("v1_interaction_routing_%d", i)
+			ctx := presentCtx(mcpTestVKValue)
+			_, shortCircuit, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: tc.provider, Model: tc.model, Params: tc.params}})
+			require.NoError(t, err)
+			require.Nil(t, shortCircuit)
+			_, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: new(id),
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesRequest, Provider: tc.provider, ResolvedModelUsed: tc.resolved}}}, nil)
+			require.NoError(t, err)
+			rows, err := store.GetProviderObjectsByIDs(context.Background(), []string{configstoreTables.ProviderObjectID(configstoreTables.ProviderObjectKindResponse, string(tc.provider), id)})
+			require.NoError(t, err)
+			assert.Equal(t, tc.recorded, len(rows) == 1)
+		})
+	}
+}
+
 // Requests that cannot record a stored response (chat, embeddings and the rest) leave the
 // stored-response markers off the context; Responses and raw provider requests set them.
 func TestPreLLMHookSetsStoredResponseMarkersOnlyForResponsesAndPassthrough(t *testing.T) {
 	plugin, _ := newProviderJobTestPlugin(t)
-	markers := []schemas.BifrostContextKey{governanceUnstoredResponseContextKey, governanceRecordedResponseContextKey, governancePassthroughResponseCreateContextKey, governanceStoredResponseBaseContextKey}
+	markers := []schemas.BifrostContextKey{governanceUnstoredResponseContextKey, governanceRecordedResponseContextKey, governancePassthroughResponseCreateContextKey, governanceStoredResponseBaseContextKey, governanceInteractionsResponseContextKey}
 	cases := []struct {
 		name string
 		req  *schemas.BifrostRequest
