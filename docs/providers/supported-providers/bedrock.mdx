@@ -511,7 +511,7 @@ This applies whenever the host resolves to a private address, not only when you 
 }
 ```
 
-Bifrost does not read the AWS SDK's `AWS_ENDPOINT_URL*` environment variables. Reference them explicitly with the `env.` prefix as above.
+Bifrost does not read the AWS SDK's `AWS_ENDPOINT_URL*` environment variables, except for the inline batch input upload (see [Which S3 locations virtual-key requests may name](/deployment-guides/config-json/providers)). Reference them explicitly with the `env.` prefix as above.
 
 ---
 
