@@ -1598,8 +1598,9 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		streamState := NewBedrockStreamStateWithContext(ctx)
 		var isAccumulatingStructuredOutput, sawCallerToolUse, usedStructuredOutputTool bool
 		var structuredOutputBuilder strings.Builder
-		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
-		var heldTextBlocks map[int]struct{} // content block indices of held text
+		var heldSO []heldConverseEvent       // events held from the first text until the turn shows whether bf_so_* answered
+		var heldTextBlocks map[int]struct{}  // content block indices of held text
+		var droppedSOBlocks map[int]struct{} // content block indices of bf_so_* calls after the first
 		sendRaw := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 		held := providerUtils.HeldStreamRaw{Format: schemas.RawResponseFormatBedrockConverseStreamEvent}
 
@@ -1770,9 +1771,18 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				// Handle structured output: intercept tool calls for the structured output tool
 				// and convert them to content instead of forwarding as tool calls
 				if structuredOutputToolName != "" {
+					if isBlockEventIn(&streamEvent, droppedSOBlocks) {
+						continue
+					}
 					// Check for tool use start event
 					if streamEvent.Start != nil && streamEvent.Start.ToolUse != nil {
 						if streamEvent.Start.ToolUse.Name == structuredOutputToolName {
+							if usedStructuredOutputTool {
+								// The first call's JSON is already out; a second would make the content two documents.
+								isAccumulatingStructuredOutput = false
+								droppedSOBlocks = addBlockIndex(droppedSOBlocks, streamEvent.ContentBlockIndex)
+								continue
+							}
 							// This is the structured output tool - start accumulating, don't forward
 							isAccumulatingStructuredOutput = true
 							usedStructuredOutputTool = true
@@ -2090,8 +2100,9 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 			structuredOutputToolName = toolName
 		}
 		var isAccumulatingStructuredOutput bool
-		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
-		var heldTextBlocks map[int]struct{} // content block indices of heldText
+		var heldSO []heldConverseEvent       // events held from the first text until the turn shows whether bf_so_* answered
+		var heldTextBlocks map[int]struct{}  // content block indices of heldText
+		var droppedSOBlocks map[int]struct{} // content block indices of bf_so_* calls after the first
 
 		// Process AWS Event Stream format using proper decoder
 		lastChunkTime := startTime
@@ -2255,9 +2266,18 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 				// Handle structured output: intercept tool calls for the structured output tool
 				// and convert them to content instead of forwarding as tool calls
 				if structuredOutputToolName != "" {
+					if isBlockEventIn(&streamEvent, droppedSOBlocks) {
+						continue
+					}
 					// Check for tool use start event
 					if streamEvent.Start != nil && streamEvent.Start.ToolUse != nil {
 						if streamEvent.Start.ToolUse.Name == structuredOutputToolName {
+							if streamState.UsedStructuredOutputTool {
+								// The first call's JSON is already out; a second would open another message item.
+								isAccumulatingStructuredOutput = false
+								droppedSOBlocks = addBlockIndex(droppedSOBlocks, streamEvent.ContentBlockIndex)
+								continue
+							}
 							// This is the structured output tool - start accumulating, don't forward
 							isAccumulatingStructuredOutput = true
 							streamState.UsedStructuredOutputTool = true
@@ -5011,6 +5031,27 @@ func isTextBlockEvent(ev *BedrockStreamEvent, textBlocks map[int]struct{}) bool 
 		return ok
 	}
 	return false
+}
+
+// isBlockEventIn reports whether ev is a delta or the stop of one of blocks.
+func isBlockEventIn(ev *BedrockStreamEvent, blocks map[int]struct{}) bool {
+	if len(blocks) == 0 || ev.ContentBlockIndex == nil || ev.StopReason != nil || ev.Usage != nil {
+		return false
+	}
+	_, ok := blocks[*ev.ContentBlockIndex]
+	return ok
+}
+
+// addBlockIndex adds index to blocks, allocating the set on first use.
+func addBlockIndex(blocks map[int]struct{}, index *int) map[int]struct{} {
+	if index == nil {
+		return blocks
+	}
+	if blocks == nil {
+		blocks = make(map[int]struct{}, 1)
+	}
+	blocks[*index] = struct{}{}
+	return blocks
 }
 
 // heldConverseEvent is a Converse stream event held back on the synthetic structured-output path.

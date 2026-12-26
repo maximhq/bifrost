@@ -5051,6 +5051,7 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 
 	// Check if we have a structured output tool
 	var structuredOutputToolName string
+	var usedStructuredOutputTool bool
 	if ctx != nil {
 		if toolName, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok {
 			structuredOutputToolName = toolName
@@ -5281,6 +5282,11 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 
 			// Check if this is a structured output tool - if so, convert to text content
 			if structuredOutputToolName != "" && toolUseName == structuredOutputToolName {
+				// The first call is the answer, as on the streaming path, which has sent it before a second arrives.
+				if usedStructuredOutputTool {
+					continue
+				}
+				usedStructuredOutputTool = true
 				// This is a structured output tool - convert to text message
 				role := convertBedrockRoleToBifrostRole(msg.Role)
 
