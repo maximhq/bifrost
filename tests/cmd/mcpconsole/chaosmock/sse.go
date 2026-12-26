@@ -30,12 +30,18 @@ func (s *Server) ServeSSE(w http.ResponseWriter, r *http.Request) {
 
 	// The stream carries no JSON-RPC method, so only an unscoped fault set
 	// reaches it.
-	if s.failRequest(w, s.faults.forRequest("", s.callerIdentity(r, "", ""))) {
+	f := s.faults.forRequest("", s.callerIdentity(r, "", ""))
+	if s.failRequest(w, f) {
 		return
 	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// A hang holds the stream before its response headers, so the client has a connection and no
+	// answer. It ends when the client gives up.
+	if d := time.Duration(f.Hang); d > 0 && !sleepOrDone(r, d) {
 		return
 	}
 

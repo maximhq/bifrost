@@ -429,6 +429,58 @@ func TestAuthSettingsAreAppliedWhenTheSessionFlushFails(t *testing.T) {
 	require.True(t, s.AuthMiddleware.IsDashboardAuthActive(), "the saved settings are enforced")
 }
 
+// saveAuth writes the auth rows and reloads them, as a settings save does.
+func saveAuth(t *testing.T, s *BifrostHTTPServer, store configstore.ConfigStore, user string, enabled bool) {
+	t.Helper()
+	require.NoError(t, store.UpdateAuthConfig(context.Background(), &configstore.AuthConfig{
+		AdminUserName: schemas.NewSecretVar(user), AdminPassword: schemas.NewSecretVar("hash"), IsEnabled: enabled,
+	}))
+	require.NoError(t, s.ReloadAuthConfig(context.Background()))
+}
+
+// TestAReloadWithoutAuthRowsKeepsTheAPIClosed checks that a reload that finds the auth rows deleted
+// clears the record and leaves the middleware on the credentials it runs, so a request without any is
+// still refused, and that rows written again reach the middleware.
+func TestAReloadWithoutAuthRowsKeepsTheAPIClosed(t *testing.T) {
+	silenceSettingsSaveLoggers(t)
+	s, _, store := settingsSaveServer(t, "auth", "governance_config")
+	status := func() int {
+		c := &fasthttp.RequestCtx{}
+		c.Request.Header.SetMethod(fasthttp.MethodGet)
+		c.Request.SetRequestURI("/api/providers")
+		s.AuthMiddleware.APIMiddleware()(func(c *fasthttp.RequestCtx) { c.SetStatusCode(fasthttp.StatusOK) })(c)
+		return c.Response.StatusCode()
+	}
+	saveAuth(t, s, store, "admin", true)
+	require.Equal(t, fasthttp.StatusUnauthorized, status())
+
+	require.NoError(t, store.DB().Delete(&configstoreTables.TableGovernanceConfig{}, "key IN ?", []string{
+		configstoreTables.ConfigAdminUsernameKey, configstoreTables.ConfigAdminPasswordKey, configstoreTables.ConfigIsAuthEnabledKey,
+	}).Error)
+	require.NoError(t, s.ReloadAuthConfig(context.Background()))
+	require.Nil(t, s.Config.AuthSettings(), "the record follows the rows")
+	require.Equal(t, fasthttp.StatusUnauthorized, status(), "a request without credentials once the rows are gone")
+
+	saveAuth(t, s, store, "successor", false)
+	require.False(t, s.AuthMiddleware.IsDashboardAuthActive(), "rows that turn auth off reach the middleware")
+}
+
+// TestAReloadWithoutAuthRowsKeepsTheSetupToken checks that a reload that finds no auth rows does not use
+// up the setup token, so the first admin can still be created with it.
+func TestAReloadWithoutAuthRowsKeepsTheSetupToken(t *testing.T) {
+	silenceSettingsSaveLoggers(t)
+	s, _, store := settingsSaveServer(t, "auth", "governance_config")
+	var err error
+	s.AuthMiddleware, err = handlers.InitAuthMiddleware(store, s.Config.ClientSettings(), nil, nil, "setup-token")
+	require.NoError(t, err)
+	require.NoError(t, s.ReloadAuthConfig(context.Background()))
+	require.False(t, s.ValidateSetupToken("wrong"))
+	require.True(t, s.ValidateSetupToken("setup-token"))
+
+	saveAuth(t, s, store, "admin", true)
+	require.True(t, s.AuthMiddleware.IsDashboardAuthActive(), "the first admin is enforced")
+}
+
 // pricingWriteFailingStore is a config store whose datasheet pricing writes fail while failing is
 // set, so a pricing sync fails.
 type pricingWriteFailingStore struct {

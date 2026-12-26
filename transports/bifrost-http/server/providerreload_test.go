@@ -3,17 +3,23 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -265,4 +271,167 @@ func TestProviderUpdateReadsTheProviderOnceAfterItsWrite(t *testing.T) {
 	rec, ok := server.Config.LiveStore.Collections.Providers.Get(string(reloadTestProvider))
 	require.True(t, ok)
 	require.Equal(t, 2, rec.Config.ConcurrencyAndBufferSize.Concurrency, "memory holds the update")
+}
+
+// TestAStatusUpdateServesAnEditItsNodeMissed checks that writing a model discovery status, which
+// re-reads the whole row, also rebuilds a provider whose settings changed in the row and were never
+// followed here: from then on the record shows the edit as followed, so nothing later would. A
+// status that changed alone rebuilds nothing, so it asks the upstream for no models.
+func TestAStatusUpdateServesAnEditItsNodeMissed(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	const provider = schemas.ModelProvider("status-local")
+	key := schemas.Key{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}
+
+	for _, tc := range []struct {
+		name    string
+		keyless bool
+		missed  func(t *testing.T, store configstore.ConfigStore, config configstore.ProviderConfig, url string)
+		rebuilt bool
+	}{
+		{name: "status alone, keyless", keyless: true},
+		{name: "status alone, keyed"},
+		{name: "a missed base URL", keyless: true, rebuilt: true, missed: func(t *testing.T, store configstore.ConfigStore, config configstore.ProviderConfig, url string) {
+			config.NetworkConfig = &schemas.NetworkConfig{BaseURL: url, AllowPrivateNetwork: true}
+			require.NoError(t, store.UpdateProvider(context.Background(), provider, config))
+		}},
+		{name: "a missed key edit", rebuilt: true, missed: func(t *testing.T, store configstore.ConfigStore, _ configstore.ProviderConfig, _ string) {
+			edited := key
+			edited.Models = schemas.WhiteList{"gpt-4o"}
+			require.NoError(t, store.UpdateProviderKey(context.Background(), provider, key.ID, edited))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits [2]atomic.Int64 // chat requests and model lists answered by the old and the new upstream
+			var lists atomic.Int64
+			upstream := func(i int) string {
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet {
+						lists.Add(1)
+						fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}`)
+						return
+					}
+					hits[i].Add(1)
+					fmt.Fprint(w, `{"id":"1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+				}))
+				t.Cleanup(ts.Close)
+				return ts.URL
+			}
+			before, after := upstream(0), upstream(1)
+			config := configstore.ProviderConfig{
+				NetworkConfig:        &schemas.NetworkConfig{BaseURL: before, AllowPrivateNetwork: true},
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: tc.keyless},
+			}
+			keys := map[schemas.ModelProvider][]schemas.Key{}
+			status := schemas.KeyStatus{Provider: provider, Status: schemas.KeyStatusListModelsFailed}
+			if !tc.keyless {
+				keys[provider] = []schemas.Key{key}
+				status.KeyID = key.ID
+			}
+			cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: config}, keys)
+			server := &BifrostHTTPServer{Config: cfg, Client: newProviderClient(t, cfg)}
+			t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+			if tc.missed != nil {
+				tc.missed(t, cfg.ConfigStore, config, after)
+			}
+
+			server.updateKeyStatus(context.Background(), []schemas.KeyStatus{status})
+
+			require.Equal(t, tc.rebuilt, lists.Load() > 0, "a rebuilt provider lists its models again")
+			_, bifrostErr := server.Client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostChatRequest{
+				Provider: provider, Model: "gpt-4o",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			})
+			require.Nil(t, bifrostErr)
+			serving := 0
+			if tc.rebuilt && tc.keyless {
+				serving = 1
+			}
+			require.EqualValues(t, 1, hits[serving].Load(), "the upstream the row names answers")
+		})
+	}
+}
+
+// TestAStatusUpdateWhoseRereadFailsKeepsTheRecord checks a model discovery status whose row is
+// written and then cannot be read again: the row holds the status, memory keeps the whole previous
+// record and the provider is not rebuilt. The status still differs from the record, so its next
+// report reads the row and serves what changed in it.
+func TestAStatusUpdateWhoseRereadFailsKeepsTheRecord(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	const provider = schemas.ModelProvider("status-unread")
+	key := schemas.Key{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}
+
+	for _, keyless := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keyless=%t", keyless), func(t *testing.T) {
+			var lists atomic.Int64
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				lists.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}`)
+			}))
+			t.Cleanup(ts.Close)
+			config := configstore.ProviderConfig{
+				NetworkConfig:        &schemas.NetworkConfig{BaseURL: ts.URL, AllowPrivateNetwork: true},
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: keyless},
+			}
+			keys := map[schemas.ModelProvider][]schemas.Key{}
+			status := schemas.KeyStatus{Provider: provider, Status: schemas.KeyStatusListModelsFailed}
+			ref := livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)}
+			if !keyless {
+				keys[provider] = []schemas.Key{key}
+				status.KeyID = key.ID
+				ref = livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID}
+			}
+			cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: config}, keys)
+			server := &BifrostHTTPServer{Config: cfg, Client: newProviderClient(t, cfg)}
+			t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+			store := cfg.ConfigStore
+			if keyless {
+				missed := config
+				missed.NetworkConfig = &schemas.NetworkConfig{BaseURL: ts.URL + "/v2", AllowPrivateNetwork: true}
+				require.NoError(t, store.UpdateProvider(context.Background(), provider, missed))
+			} else {
+				missed := key
+				missed.Models = schemas.WhiteList{"gpt-4o"}
+				require.NoError(t, store.UpdateProviderKey(context.Background(), provider, key.ID, missed))
+			}
+
+			// Every read fails from the status write on, and the retries end shortly after it.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reads := &readFailures{}
+			reads.install(t, store.DB())
+			require.NoError(t, store.DB().Callback().Update().After("gorm:update").Register("test:reads_fail_after_the_write", func(*gorm.DB) {
+				reads.left.Store(-1)
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}))
+			settings := server.providerSettings(ref)
+			server.updateKeyStatus(ctx, []schemas.KeyStatus{status})
+			reads.left.Store(0)
+			require.NoError(t, store.DB().Callback().Update().Remove("test:reads_fail_after_the_write"))
+
+			var stored string
+			if keyless {
+				require.NoError(t, store.DB().Model(&configstoreTables.TableProvider{}).Where("name = ?", string(provider)).Pluck("status", &stored).Error)
+			} else {
+				require.NoError(t, store.DB().Model(&configstoreTables.TableKey{}).Where("key_id = ?", key.ID).Pluck("status", &stored).Error)
+			}
+			require.Equal(t, string(status.Status), stored, "the row holds the status")
+			held, _, found := server.currentKeyStatus(status)
+			require.True(t, found)
+			require.NotEqual(t, stored, held, "memory keeps the previous status")
+			require.Equal(t, settings, server.providerSettings(ref), "memory keeps the previous settings")
+			require.Zero(t, lists.Load(), "nothing was rebuilt")
+
+			server.updateKeyStatus(context.Background(), []schemas.KeyStatus{status})
+			held, _, _ = server.currentKeyStatus(status)
+			require.NotEqual(t, settings, server.providerSettings(ref), "the next report reads the row, with the edit in it")
+			require.NotZero(t, lists.Load(), "and the provider is rebuilt from it")
+			require.Equal(t, string(schemas.KeyStatusSuccess), held, "the rebuilt provider listed its models, which reports its own status")
+		})
+	}
 }
