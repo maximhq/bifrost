@@ -12,8 +12,9 @@ import (
 
 // UsageRow is what one log row adds to the counters it names, with the table's usage rules already applied
 // (see usageSources and usageSourceRow): cost goes to the budgets, tokens to the token windows of the rate
-// limits, requests to their request windows. A row still processing carries nothing yet; it is read again by
-// id, and by then its usage is final.
+// limits, requests to their request windows. CachedReads is the part of Tokens the provider served from its
+// prompt cache, which a counter with ExcludeCachedReads leaves out. A row still processing carries nothing
+// yet; it is read again by id, and by then its usage is final.
 //
 // Number and End are set only where the read selects them, on ClickHouse, and are 0 elsewhere. Number is the
 // row's inc_number, and End is when its request ended, its timestamp plus its latency, in milliseconds of the
@@ -27,6 +28,7 @@ type UsageRow struct {
 	Processing   bool
 	Cost         float64
 	Tokens       int64
+	CachedReads  int64
 	Requests     int64
 	BudgetIDs    []string
 	RateLimitIDs []string
@@ -103,18 +105,19 @@ func usageSourceOf(table string) (usageSource, error) {
 // only by the ClickHouse reads: IncNumber lets a read continue from the last row of a full chunk, and EndMillis
 // is the timestamp plus the latency, taken as 0 when unset, in unix milliseconds.
 type usageRecord struct {
-	ID           string
-	Timestamp    time.Time
-	Status       string
-	Cost         float64
-	TotalTokens  int64
-	BudgetIDs    string
-	RateLimitIDs string
-	IsRequest    int
-	SkipRequests int
-	SkipTokens   int
-	IncNumber    int64 // inc_number
-	EndMillis    int64 // timestamp plus latency, in unix milliseconds
+	ID               string
+	Timestamp        time.Time
+	Status           string
+	Cost             float64
+	TotalTokens      int64
+	CachedReadTokens int64
+	BudgetIDs        string
+	RateLimitIDs     string
+	IsRequest        int
+	SkipRequests     int
+	SkipTokens       int
+	IncNumber        int64 // inc_number
+	EndMillis        int64 // timestamp plus latency, in unix milliseconds
 }
 
 // clickHouseUsageExtra is the ClickHouse usage reads' select list after usageSelect: the columns of
@@ -124,17 +127,17 @@ const clickHouseUsageExtra = "inc_number, toUnixTimestamp64Milli(timestamp) + if
 // usageSelect is the select list for a source: the columns of usageRecord and nothing else, so a chunk never
 // pulls the request and response bodies. The marker checks run in the database for the same reason.
 func (s *RDBLogStore) usageSelect(source usageSource) string {
-	tokens := "0"
+	tokens, cachedReads := "0", "0"
 	if source.hasTokens {
-		tokens = "COALESCE(total_tokens, 0)"
+		tokens, cachedReads = "COALESCE(total_tokens, 0)", "COALESCE(cached_read_tokens, 0)"
 	}
 	skipRequests, skipTokens := "0", "0"
 	if source.markers {
 		skipRequests = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipRequests)
 		skipTokens = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipTokens)
 	}
-	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
-		tokens, source.requestColumn, source.requestValue, skipRequests, skipTokens)
+	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, %s AS cached_read_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
+		tokens, cachedReads, source.requestColumn, source.requestValue, skipRequests, skipTokens)
 }
 
 // metadataMarkerSet is the SQL that is 1 when a row's metadata has the marker key at its top level with the
@@ -518,7 +521,8 @@ func (s *RDBLogStore) scanUsageRows(ctx context.Context, source usageSource, que
 //     provider still billed, and the logging plugin writes that billed cost and those tokens on the row, so
 //     every row counts, whatever its status. A request counts for success only. A row marked
 //     MetadataSkipRequests (an interaction settlement) counts no request, and a row marked MetadataSkipTokens
-//     (a read of a stored run) counts no tokens.
+//     (a read of a stored run) counts no tokens. A rate limit that leaves prompt cache reads out is charged a
+//     row's tokens less its cached reads, so both are read (see UsageRow.valueFor).
 //   - mcp_tool_logs: a tool call is counted and costed on success only. A failed call is charged nothing,
 //     and its row carries no cost.
 //   - relay_logs: every reply counts one request, success or not, and carries its cost. Governance records
@@ -545,12 +549,27 @@ func usageSourceRow(source usageSource, record usageRecord) UsageRow {
 	}
 	row.Cost = record.Cost
 	if source.hasTokens && record.SkipTokens == 0 {
-		row.Tokens = record.TotalTokens
+		row.Tokens, row.CachedReads = record.TotalTokens, record.CachedReadTokens
 	}
 	if record.IsRequest == 1 && record.SkipRequests == 0 {
 		row.Requests = 1
 	}
 	return row
+}
+
+// valueFor is what the row adds to a counter of a kind. A token counter that leaves cached reads out gets the
+// row's tokens less its cached reads, never below zero, the way governance charges a request.
+func (r *UsageRow) valueFor(kind UsageKind, excludeCachedReads bool) float64 {
+	switch kind {
+	case UsageBudget:
+		return r.Cost
+	case UsageRateLimitTokens:
+		if excludeCachedReads && r.CachedReads > 0 {
+			return float64(max(r.Tokens-r.CachedReads, 0))
+		}
+		return float64(r.Tokens)
+	}
+	return float64(r.Requests)
 }
 
 // distinctIDs parses a JSON list of ids and drops repeats, so a row naming one counter twice counts once.

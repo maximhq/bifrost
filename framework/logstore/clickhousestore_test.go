@@ -3021,6 +3021,34 @@ func TestClickHouseUsageReadsTheMarkers(t *testing.T) {
 	}, got, "requests and tokens per row")
 }
 
+// TestClickHouseUsageReadsTheCachedReads checks that the ClickHouse reads carry a row's cached reads, by range
+// and by id, so a counter that leaves them out adds the row's tokens less them.
+func TestClickHouseUsageReadsTheCachedReads(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	require.NoError(t, ch.db.Exec("TRUNCATE TABLE relay_logs").Error)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	row := chTestLog("cached", now.Add(-time.Minute))
+	row.Status, row.TotalTokens, row.CachedReadTokens = "success", 100, 60
+	row.RateLimitIDsParsed = []string{"r1", "r2"}
+	require.NoError(t, ch.CreateIfNotExists(ctx, row))
+	since := now.Add(-48 * time.Hour)
+	totals := NewUsageTotals(ch, []UsageCounter{
+		{Kind: UsageRateLimitTokens, ID: "r1", Since: since},
+		{Kind: UsageRateLimitTokens, ID: "r2", Since: since, ExcludeCachedReads: true},
+	})
+	_, err := totals.CatchUp(ctx)
+	require.NoError(t, err)
+	gross, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.EqualValues(t, 100, gross)
+	net, _, _ := totals.Value(UsageRateLimitTokens, "r2")
+	require.EqualValues(t, 40, net)
+	rows, err := ch.ReadUsageRowsByID(ctx, "logs", []string{"cached"})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.EqualValues(t, 60, rows[0].CachedReads)
+}
+
 // failingSweepReader fails one read of the logs table once armed, so a test can stop a sweep partway.
 type failingSweepReader struct {
 	UsageCutReader
