@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Depot",
+      "description": "Connect AI tools to Depot to diagnose failed container builds and Depot CI runs, read logs, start, cancel, and retry CI runs, manage projects, and compare usage. Hosted remotely by Depot; requires a Depot account.",
+      "category": "Developer Tools",
+      "connection_type": "http",
+      "connection_url": "https://mcp.depot.dev/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://depot.dev/docs/mcp",
+      "publisher": "Depot",
+      "tags": [
+        "depot",
+        "ci-cd",
+        "container-builds",
+        "logs",
+        "developer-tools"
+      ],
+      "icon_url": "https://depot.dev/favicon-light/favicon-96x96.png"
     }
   ]
 }
