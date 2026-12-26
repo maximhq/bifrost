@@ -62,10 +62,14 @@ type cacheState struct {
 	CreatedAt time.Time
 }
 
-// accumulatorKey returns the per-attempt stream accumulator key when set,
-// falling back to requestID for unit tests that seed cacheState directly.
+// accumulatorKey returns the per-attempt stream accumulator key for a
+// context-bound state (empty until the first stream accumulator is created),
+// or requestID for unbound states seeded directly by unit tests.
 func (s *cacheState) accumulatorKey(requestID string) string {
-	if s != nil && s.streamKey != "" {
+	if s == nil {
+		return ""
+	}
+	if s.ctxBound {
 		return s.streamKey
 	}
 	return requestID
@@ -103,6 +107,28 @@ func (p *Plugin) nextStreamKey(requestID string) string {
 	return requestID + "#" + strconv.FormatUint(p.nextAttemptID.Add(1), 36)
 }
 
+// ensureAccumulatorKey returns the streamAccumulators key for state, lazily
+// allocating a unique per-attempt key on the first stream accumulator use so
+// unary requests and cache hits avoid extra allocations.
+func (p *Plugin) ensureAccumulatorKey(state *cacheState, requestID string) string {
+	if state == nil || !state.ctxBound {
+		return requestID
+	}
+	if state.streamKey == "" {
+		state.streamKey = p.nextStreamKey(requestID)
+	}
+	return state.streamKey
+}
+
+// cleanupAttemptStreamAccumulator drops state's stream accumulator if one
+// could exist, avoiding map lookups on unary requests or streams that never
+// buffered a chunk.
+func (p *Plugin) cleanupAttemptStreamAccumulator(state *cacheState, requestID string) {
+	if key := state.accumulatorKey(requestID); key != "" {
+		p.cleanupStreamAccumulator(key)
+	}
+}
+
 // bindCacheState binds a populated cacheState to ctx and publishes it in
 // cacheStates for requestID. Any prior attempt state on the same ctx (from a
 // retry or fallback) has its stream accumulator and matching cacheStates entry
@@ -113,14 +139,13 @@ func (p *Plugin) bindCacheState(ctx *schemas.BifrostContext, requestID string, s
 		if priorReqID == "" {
 			priorReqID = requestID
 		}
-		p.cleanupStreamAccumulator(prior.accumulatorKey(priorReqID))
+		p.cleanupAttemptStreamAccumulator(prior, priorReqID)
 		if priorReqID != "" {
 			p.cacheStates.CompareAndDelete(priorReqID, prior)
 		}
 	}
 	state.ctxBound = true
 	state.requestID = requestID
-	state.streamKey = p.nextStreamKey(requestID)
 	ctx.SetValue(attemptStateKey{plugin: p}, state)
 	p.storeCacheState(requestID, state)
 }

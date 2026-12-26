@@ -381,7 +381,7 @@ func (plugin *Plugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifro
 // fresh contexts when caching is skipped on the first attempt.
 func (plugin *Plugin) clearAttemptCacheContext(ctx *schemas.BifrostContext, requestID string) {
 	if state := plugin.getBoundCacheState(ctx); state != nil {
-		plugin.cleanupStreamAccumulator(state.accumulatorKey(requestID))
+		plugin.cleanupAttemptStreamAccumulator(state, requestID)
 		plugin.clearBoundCacheState(ctx, requestID, state)
 	} else if requestID != "" {
 		if stale := plugin.getCacheState(requestID); stale != nil && !stale.ctxBound {
@@ -719,19 +719,29 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 				bifrostErr.StreamControl.SkipStream != nil &&
 				*bifrostErr.StreamControl.SkipStream
 			if isSkipStream {
-				// Single dropped stream chunk: keep cacheState alive for later
-				// chunks, but honor any write-skip signal carried on this chunk
-				// and drop any buffered chunks immediately.
-				if plugin.shouldSkipCacheWrite(ctx) && state != nil {
-					state.writeSkipped.Store(true)
-					plugin.cleanupStreamAccumulator(state.accumulatorKey(requestID))
+				// Dropped stream chunk: keep cacheState alive for non-final
+				// chunks while honoring any write-skip signal, and release
+				// attempt state plus buffered chunks if this skipped chunk is
+				// the final chunk of the stream.
+				if state != nil {
+					skipWrite := plugin.shouldSkipCacheWrite(ctx)
+					isFinal := bifrost.IsFinalChunk(ctx)
+					if skipWrite {
+						state.writeSkipped.Store(true)
+					}
+					if isFinal {
+						plugin.clearBoundCacheState(ctx, requestID, state)
+					}
+					if skipWrite || isFinal {
+						plugin.cleanupAttemptStreamAccumulator(state, requestID)
+					}
 				}
 			} else if state != nil {
 				// Terminal error: drop per-attempt state and any buffered chunks
 				// immediately, while leaving BifrostContextKeyCacheMetadata
 				// intact for downstream logging hooks on this attempt.
 				plugin.clearBoundCacheState(ctx, requestID, state)
-				plugin.cleanupStreamAccumulator(state.accumulatorKey(requestID))
+				plugin.cleanupAttemptStreamAccumulator(state, requestID)
 			}
 		}
 		return res, bifrostErr, nil
@@ -776,7 +786,6 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 		return res, nil, nil
 	}
 
-	accKey := state.accumulatorKey(requestID)
 	provider := extraFields.Provider
 	model := extraFields.OriginalModelRequested
 	isStream := bifrost.IsStreamRequestType(requestType)
@@ -817,7 +826,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 	if state.writeSkipped.Load() || plugin.shouldSkipCacheWrite(ctx) {
 		state.writeSkipped.Store(true)
 		if isStream {
-			plugin.cleanupStreamAccumulator(accKey)
+			plugin.cleanupAttemptStreamAccumulator(state, requestID)
 		}
 		return res, nil, nil
 	}
@@ -830,7 +839,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 	if !plugin.config.CacheToolCallResponses && responseHasToolCalls(res) {
 		if !isStream {
 			plugin.logger.Debug("Skipping cache write (namespace=%s, id=%s): response carries tool calls and cache_tool_call_responses is disabled", plugin.config.VectorStoreNamespace, storageID)
-		} else if plugin.failStreamAccumulator(accKey, storageID, isFinalChunk) {
+		} else if plugin.failStreamAccumulator(plugin.ensureAccumulatorKey(state, requestID), storageID, isFinalChunk) {
 			plugin.logger.Debug("Skipping cache write (namespace=%s, id=%s): stream carries tool calls and cache_tool_call_responses is disabled", plugin.config.VectorStoreNamespace, storageID)
 		}
 		return res, nil, nil
@@ -840,7 +849,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 	if !ok {
 		state.writeSkipped.Store(true)
 		if isStream {
-			plugin.cleanupStreamAccumulator(accKey)
+			plugin.cleanupAttemptStreamAccumulator(state, requestID)
 		}
 		return res, nil, nil
 	}
@@ -897,7 +906,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 		switch {
 		case !isStream:
 			plugin.logger.Warn("Skipping cache write (namespace=%s, id=%s): failed to marshal response: %v", plugin.config.VectorStoreNamespace, storageID, err)
-		case plugin.failStreamAccumulator(accKey, storageID, isFinalChunk):
+		case plugin.failStreamAccumulator(plugin.ensureAccumulatorKey(state, requestID), storageID, isFinalChunk):
 			// First failure for this stream: report it once, with the error of
 			// the chunk that actually failed. Later chunks stay quiet, and the
 			// stream is never flushed — a replay missing one chunk would hand
@@ -920,6 +929,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 		// must never hold the caller's response pointer. Sort keys are
 		// captured here too, for the same reason. Only the final flush's
 		// store write runs async.
+		accKey := plugin.ensureAccumulatorKey(state, requestID)
 		index, chunkIndex := responseSortKey(res)
 		chunk := &StreamChunk{
 			Timestamp:  time.Now(),
