@@ -502,6 +502,11 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "webhook endpoint", endpoints, nil)
 
+	require.NoError(t, store.UpsertFeatureFlag(ctx, "flag-1", true, 5))
+	flags, err := FeatureFlagsByID(ctx, db, []string{"flag-1"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "feature flag", flags, nil)
+
 	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
 		Name: "search", Description: "search upstream", BaseURL: "https://search.example/api",
 		Auth:           schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},

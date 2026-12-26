@@ -230,8 +230,8 @@ type bootConfig struct {
 	// datasheetOverrides is config.json's datasheet overrides, set by
 	// loadDatasheetOverridesFromFile; the model catalog applies them in both modes.
 	datasheetOverrides []DatasheetOverrideFileConfig
-	// featureFlags is config.json's feature flag overrides, set by initFeatureFlags; the flag store
-	// applies them in both modes.
+	// featureFlags is config.json's feature flag values, set by initFeatureFlags; the flag store
+	// pins them in both modes.
 	featureFlags *FeatureFlagsFileConfig
 	// plugins is loadPlugins' merged plugin set: the stored plugins with config.json's merged in, or
 	// config.json's alone when it is the source of truth. Loaded without a config store.
