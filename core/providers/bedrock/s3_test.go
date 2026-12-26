@@ -1478,6 +1478,8 @@ func TestBedrockCallerStorageKeys(t *testing.T) {
 	}
 	batch := &schemas.BifrostBatchCreateRequest{Provider: schemas.Bedrock, Model: schemas.Ptr("us.amazon.nova-pro-v1:0"), ExtraParams: map[string]any{"output_s3_uri": "s3://team-files/uploads/out/"},
 		Requests: []schemas.BatchRequestItem{{CustomID: "r", Body: map[string]any{"image": map[string]any{"source": map[string]any{"s3Location": map[string]any{"uri": "s3://secret-bucket/img.png"}}}}}}}
+	withInputFile := *batch
+	withInputFile.InputFileID = "s3://team-files/uploads/in.jsonl"
 	raw := converseS3MediaRequest("unused")
 	raw.Input = nil
 	raw.RawRequestBody = []byte(`{"messages":[{"role":"user","content":[{"image":{"format":"png","source":{"s3Location":{"uri":"s3://team-files/uploads/img.png"}}}}]}]}`)
@@ -1496,6 +1498,11 @@ func TestBedrockCallerStorageKeys(t *testing.T) {
 			StorageConfig: &schemas.FileStorageConfig{S3: &schemas.S3StorageConfig{Bucket: "team-files", Prefix: "uploads"}}}}, []string{"listed", "opt-out"}, nil},
 		"batch whose record names an unlisted bucket": {&schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest, BatchCreateRequest: batch}, []string{"opt-out"}, nil},
 		"chat naming no location":                     {&schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Model: "m"}}, []string{"open", "listed", "opt-out"}, nil},
+		// BatchCreate reads no inline record when input_file_id is set, so neither does selection.
+		"batch with an input file ignores its records": {&schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest, BatchCreateRequest: &withInputFile}, []string{"listed", "opt-out"}, nil},
+		// The output is a folder: an output equal to the listed prefix without its slash keeps the key.
+		"batch output equal to the listed prefix": {&schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest, BatchCreateRequest: &schemas.BifrostBatchCreateRequest{Provider: schemas.Bedrock,
+			InputFileID: "s3://team-files/uploads/in.jsonl", ExtraParams: map[string]any{"output_s3_uri": "s3://team-files/uploads"}}}, []string{"listed", "opt-out"}, nil},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2274,6 +2281,55 @@ func BenchmarkBedrockCallerStorageKeys(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				_ = provider.CallerStorageKeys(ctx, tc.req, tc.keys)
+			}
+		})
+	}
+}
+
+// A body sent as the caller wrote it that can spell a location but is not one JSON value (a byte
+// order mark, binary, leading text) is refused for a restricted caller on every key that checks
+// locations, and reaches AWS only on a key that lists none and sets allow_any_bucket. Vertex runs
+// the same rows (TestVertexRestrictedCallerBodiesThatAreNotJSON).
+func TestBedrockRestrictedCallerBodiesThatAreNotJSON(t *testing.T) {
+	const location = `{"messages":[{"role":"user","content":[{"image":{"format":"png","source":{"s3Location":{"uri":"s3://caller-bucket/img.png"}}}}]}]}`
+	bodies := map[string]string{
+		"byte order mark": "\xef\xbb\xbf" + location,
+		"binary":          "\x00\x01s3://caller-bucket/img.png\xff",
+		"leading text":    "x" + location,
+	}
+	for name, body := range bodies {
+		for cfgName, cfg := range map[string]string{"listed": `{"buckets":[{"bucket_name":"team-files"}]}`, "no list": ""} {
+			t.Run(name+", "+cfgName+": 403", func(t *testing.T) {
+				ctx := restrictedStorageCtx()
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				provider, hits := converseRecordingServer(t)
+				_, bifrostErr := provider.ChatCompletion(ctx, converseKeyWithBatchConfig(t, cfg), &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", RawRequestBody: []byte(body)})
+				require.NotNil(t, bifrostErr)
+				require.NotNil(t, bifrostErr.StatusCode, "%+v", bifrostErr.Error)
+				assert.Equal(t, http.StatusForbidden, *bifrostErr.StatusCode)
+				assert.Contains(t, bifrostErr.Error.Message, "cannot be checked")
+				assert.Zero(t, hits.Load())
+			})
+		}
+		t.Run(name+", allow_any_bucket: forwarded", func(t *testing.T) {
+			ctx := restrictedStorageCtx()
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			provider, hits := converseRecordingServer(t)
+			_, bifrostErr := provider.ChatCompletion(ctx, converseKeyWithBatchConfig(t, `{"allow_any_bucket":true}`), &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", RawRequestBody: []byte(body)})
+			assert.True(t, notStorageRefusal(bifrostErr), "%+v", bifrostErr)
+			assert.EqualValues(t, 1, hits.Load())
+		})
+	}
+}
+
+// BenchmarkS3URL measures the URL every S3 file and batch call builds for its request.
+func BenchmarkS3URL(b *testing.B) {
+	key := s3TestKey("us-east-1")
+	for _, bucket := range []string{"team-files", "team.files"} {
+		b.Run(bucket, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = s3URL(key, "us-east-1", bucket, "uploads/a.jsonl")
 			}
 		})
 	}

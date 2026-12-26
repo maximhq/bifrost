@@ -230,7 +230,7 @@ func (provider *BedrockProvider) CallerStorageKeys(ctx *schemas.BifrostContext, 
 		role, _ = req.BatchCreateRequest.ExtraParams["role_arn"].(string)
 	}
 	sameLocations := keysAllowSameS3Locations(keys)
-	if sameLocations && role == "" {
+	if sameLocations && role == "" || !providerUtils.MayNameStorageLocation(ctx, req) {
 		return keys
 	}
 	var buf [2]callerS3View
@@ -342,8 +342,9 @@ func (provider *BedrockProvider) callerS3Locations(ctx *schemas.BifrostContext, 
 		if output, _ := batch.ExtraParams["output_s3_uri"].(string); output != "" {
 			uris = append(uris, s3FolderURI(output))
 		}
-		if batch.InputFileID != "" {
+		if batch.InputFileID != "" { // BatchCreate then uploads no inline record
 			uris = append(uris, batch.InputFileID)
+			break
 		}
 		if len(batch.Requests) == 0 {
 			break
