@@ -65,15 +65,34 @@ var errAdminInactive = errors.New("the admin who verified this ID-JAG credential
 // (user, MCP client) pairs cannot grow it without limit, and an expired grant read before then is a
 // miss.
 type idjagGrantCache struct {
-	cache *livestore.Cache[*idjagGrant]
+	cache *livestore.Cache[idjagGrantRequest, *idjagGrant]
+	// issueGrant asks the identity provider for a grant: the cache's loader, also called directly
+	// for a key without a user, whose grant is never held.
+	issueGrant func(ctx context.Context, req idjagGrantRequest) (*idjagGrant, error)
 }
 
-// newIDJAGGrantCache creates the grant cache in live.
-func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
-	// Concurrent requests for one grant share one exchange and its result or error, as the cache
-	// this replaced did.
+// idjagGrantRequest asks for the ID-JAG held for key, which on a miss the identity provider issues
+// for config from subject.
+type idjagGrantRequest struct {
+	key     idjagGrantKey
+	config  *schemas.MCPClientConfig
+	subject *schemas.IDJAGSubjectToken
+}
+
+// newIDJAGGrantCache creates the grant cache in live, whose misses issue answers. A grant issued
+// with no known expiry is used once but not held.
+func newIDJAGGrantCache(live *livestore.Store, issue func(ctx context.Context, req idjagGrantRequest) (*idjagGrant, error)) (*idjagGrantCache, error) {
 	// caller-keyed: Cross App Access grants
-	cache, err := live.NewCache[*idjagGrant](context.Background(), idjagGrantsCache,
+	cache, err := live.NewCache[idjagGrantRequest, *idjagGrant](context.Background(), idjagGrantsCache,
+		func(req idjagGrantRequest) string { return req.key.encode() },
+		func(ctx context.Context, req idjagGrantRequest) (*idjagGrant, string, error) {
+			grant, err := issue(ctx, req)
+			if err == nil && grant.expiresAt.IsZero() {
+				return grant, "", errGrantNotHeld
+			}
+			return grant, "", err
+		},
+		// Concurrent requests for one grant share one exchange and its result or error.
 		livestore.WithSharedFills[*idjagGrant](),
 		livestore.WithValidator(func(g *idjagGrant) bool { return g != nil && time.Now().Before(g.expiresAt) }),
 		livestore.WithCacheTTL(func(g *idjagGrant) time.Duration {
@@ -89,7 +108,7 @@ func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &idjagGrantCache{cache: cache}, nil
+	return &idjagGrantCache{cache: cache, issueGrant: issue}, nil
 }
 
 // idjagGrantLabels files a held grant under its user and its MCP client, read from its key, so the
@@ -109,30 +128,27 @@ func (k idjagGrantKey) encode() string {
 	return livestore.EncodeKey(k.userID, k.clientID)
 }
 
-// load returns the held grant for key while it is still usable.
-func (c *idjagGrantCache) load(key idjagGrantKey) (*idjagGrant, bool) {
-	return c.cache.Get(key.encode())
+// held returns the grant held for key while it is still usable, without issuing one: a held grant
+// is re-presented, and replaced once when the upstream refuses it, before the subject a new grant
+// needs is loaded.
+func (c *idjagGrantCache) held(key idjagGrantKey) (*idjagGrant, bool) {
+	return c.cache.Peek(key.encode())
 }
 
 // errGrantNotHeld marks an issued grant with no known expiry, which is used
 // once but not held.
 var errGrantNotHeld = errors.New("id-jag grant not held")
 
-// issue runs issueFn inside the cache's guarded fill and holds the grant it
-// returns. The fill notes the eviction state before issueFn starts, so an
-// eviction landing while the identity provider answers (client deleted, user
-// removed, forced refresh) keeps that grant from being held.
-func (c *idjagGrantCache) issue(ctx context.Context, key idjagGrantKey, issueFn func() (*idjagGrant, error)) (*idjagGrant, error) {
-	if key.userID == "" {
-		return issueFn()
+// issue returns the grant held for req's key, or has the identity provider
+// issue one for req and holds it. The load notes the eviction state before the
+// identity provider is asked, so an eviction landing while it answers (client
+// deleted, user removed, forced refresh) keeps that grant from being held. A
+// key without a user is never held: its grant is issued outside the cache.
+func (c *idjagGrantCache) issue(ctx context.Context, req idjagGrantRequest) (*idjagGrant, error) {
+	if req.key.userID == "" {
+		return c.issueGrant(ctx, req)
 	}
-	grant, err := c.cache.Fill(ctx, key.encode(), func() (*idjagGrant, string, error) {
-		grant, err := issueFn()
-		if err == nil && grant.expiresAt.IsZero() {
-			return grant, "", errGrantNotHeld
-		}
-		return grant, "", err
-	})
+	grant, err := c.cache.Get(ctx, req)
 	if errors.Is(err, errGrantNotHeld) {
 		return grant, nil
 	}
@@ -154,7 +170,7 @@ func (p *OAuth2Provider) cachedIDJAG(key idjagGrantKey) *idjagGrant {
 	if key.userID == "" {
 		return nil
 	}
-	grant, _ := p.idjagGrants.load(key)
+	grant, _ := p.idjagGrants.held(key)
 	return grant
 }
 
@@ -205,23 +221,11 @@ func (p *OAuth2Provider) getIDJAGAccessToken(ctx *schemas.BifrostContext, config
 	if !ok {
 		return "", schemas.ErrExchangeSubjectTokenMissing
 	}
-	key := userTokenCacheKey(schemas.MCPAuthModeUser, identity, config.ID, schemas.TokenExchangeProfileIDJAG)
-	if cached, ok := p.userTokens.Get(key); ok {
-		return cached.accessToken, nil
-	}
-	filled, err := p.userTokens.Fill(ctx, key, func() (cachedUserToken, error) {
-		response, _, err := p.exchangeIDJAG(ctx, config, idjagGrantKey{userID: identity, clientID: config.ID}, func() (*schemas.IDJAGSubjectToken, error) {
-			return p.idjagSubject(ctx, identity)
-		})
-		if err != nil {
-			return cachedUserToken{}, err
-		}
-		return cachedExchangedToken(response), nil
-	})
+	token, err := p.userTokens.Get(ctx, userTokenRequest{source: exchangedIDJAG, mode: schemas.MCPAuthModeUser, identity: identity, mcpClientID: config.ID, config: config})
 	if err != nil {
 		return "", err
 	}
-	return filled.accessToken, nil
+	return token.accessToken, nil
 }
 
 // idjagSubject loads the user's ID-JAG subject from their stored SSO session
@@ -276,7 +280,7 @@ func (p *OAuth2Provider) exchangeIDJAG(ctx context.Context, config *schemas.MCPC
 	if err != nil {
 		return nil, nil, err
 	}
-	grant, err := p.idjagGrants.issue(ctx, key, func() (*idjagGrant, error) { return p.issueIDJAG(ctx, config, subject) })
+	grant, err := p.idjagGrants.issue(ctx, idjagGrantRequest{key: key, config: config, subject: subject})
 	if err != nil {
 		return nil, nil, err
 	}

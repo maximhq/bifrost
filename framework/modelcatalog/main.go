@@ -45,7 +45,7 @@ type ModelCatalog struct {
 
 	// capabilities caches datasheet capability records by (provider, model).
 	// Flushed whenever a sync applies a new sheet.
-	capabilities *livestore.Cache[capabilityMemo]
+	capabilities *livestore.Cache[capabilityRequest, capabilityMemo]
 	// loadCapabilities fills a capability cache miss.
 	loadCapabilities func(schemas.ModelProvider, string) (*schemas.ModelCapabilities, error)
 

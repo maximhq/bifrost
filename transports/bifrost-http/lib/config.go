@@ -823,7 +823,7 @@ type Config struct {
 	// JWT-verify paths share a single load — sparing each a DB read + private-key
 	// decrypt per request, through one invalidation point. It is a live-store
 	// cache with one entry, created by AttachLiveStore. See GetOAuth2SigningKey.
-	oauth2SigningKey *livestore.Cache[*configstoreTables.OAuth2SigningKey]
+	oauth2SigningKey *livestore.Cache[string, *configstoreTables.OAuth2SigningKey]
 
 	// boot holds the configuration LoadConfig assembles, until loadLiveStore has loaded the live
 	// store and drops it.
@@ -9809,16 +9809,19 @@ func (c *Config) RedactMCPClientConfig(config *schemas.MCPClientConfig) *schemas
 // single load — skipping a DB read + private-key decrypt per request. Returns an
 // error when no config store is wired.
 func (c *Config) GetOAuth2SigningKey(ctx context.Context) (*configstoreTables.OAuth2SigningKey, error) {
-	if k, ok := c.oauth2SigningKey.Get(oauth2SigningKeyCacheKey); ok {
-		return k, nil
-	}
+	return c.oauth2SigningKey.Get(ctx, oauth2SigningKeyCacheKey)
+}
+
+// loadOAuth2SigningKey is the signing key cache's loader: it reads the key from
+// the config store, and fails when no config store is wired. The cache holds
+// one entry, whose key is the request, so the request carries nothing the load
+// needs.
+func (c *Config) loadOAuth2SigningKey(ctx context.Context, _ string) (*configstoreTables.OAuth2SigningKey, string, error) {
 	if c.ConfigStore == nil {
-		return nil, fmt.Errorf("config store unavailable")
+		return nil, "", fmt.Errorf("config store unavailable")
 	}
-	return c.oauth2SigningKey.Fill(ctx, oauth2SigningKeyCacheKey, func() (*configstoreTables.OAuth2SigningKey, string, error) {
-		k, err := c.ConfigStore.GetOAuth2SigningKey(ctx)
-		return k, "", err
-	})
+	k, err := c.ConfigStore.GetOAuth2SigningKey(ctx)
+	return k, "", err
 }
 
 // Webhook endpoint config is served from the live store on the submit path and by the delivery

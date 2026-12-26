@@ -123,7 +123,7 @@ func TestManagerForgetDuringFetchDropsResult(t *testing.T) {
 	close(release)
 	<-done
 
-	if _, cached := m.cache.Get(srv.URL); cached {
+	if _, cached := m.cache.Peek(srv.URL); cached {
 		t.Fatal("a fetch that was in flight when Forget ran must not repopulate the cache")
 	}
 	if _, err := m.Get(context.Background(), srv.URL); err != nil {

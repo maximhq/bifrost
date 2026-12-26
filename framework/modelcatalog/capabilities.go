@@ -28,6 +28,28 @@ type capabilityMemo struct {
 	listed bool                       // the provider lists the requested name as written
 }
 
+// capabilityRequest asks the capability cache for one (provider, model) pair's record.
+type capabilityRequest struct {
+	provider schemas.ModelProvider
+	model    string
+}
+
+// key is the capability cache's key for the pair.
+func (r capabilityRequest) key() string {
+	return livestore.EncodeKey(string(r.provider), r.model)
+}
+
+// loadCapabilityMemo is the capability cache's loader: it reads the pair's record through
+// loadCapabilities and notes whether the provider lists the name as written. ctx is unused: the
+// datasheet loader bounds itself with capabilityLoadTimeout.
+func (mc *ModelCatalog) loadCapabilityMemo(_ context.Context, req capabilityRequest) (capabilityMemo, string, error) {
+	record, err := mc.loadCapabilities(req.provider, req.model)
+	if err != nil {
+		return capabilityMemo{}, "", err
+	}
+	return capabilityMemo{caps: record, listed: record != nil && mc.listedFor(req.provider, req.model)}, "", nil
+}
+
 // ttl keeps a record found for a listed name until a sheet apply flushes it, and every other
 // answer, no record or a record reached through another spelling, for catalogNegativeTTL.
 func (m capabilityMemo) ttl() time.Duration {
@@ -54,24 +76,15 @@ func (mc *ModelCatalog) GetModelCapabilities(provider schemas.ModelProvider, mod
 	if mc == nil || model == "" {
 		return nil
 	}
-	key := livestore.EncodeKey(string(provider), model)
-	if memo, ok := mc.capabilities.Get(key); ok {
-		return memo.caps
-	}
+	// A catalog without a capability loader has never loaded a record, so it holds none.
 	if mc.loadCapabilities == nil {
 		return nil
 	}
 	// Background is enough: the loader bounds itself with capabilityLoadTimeout,
 	// so a follower waiting on the in-flight load can never outlast it.
-	memo, err := mc.capabilities.Fill(context.Background(), key, func() (capabilityMemo, string, error) {
-		record, err := mc.loadCapabilities(provider, model)
-		if err != nil {
-			return capabilityMemo{}, "", err
-		}
-		return capabilityMemo{caps: record, listed: record != nil && mc.listedFor(provider, model)}, "", nil
-	})
+	memo, err := mc.capabilities.Get(context.Background(), capabilityRequest{provider: provider, model: model})
 	if err != nil {
-		// Fill does not cache a failed load, so the next request retries rather
+		// A failed load is not cached, so the next request retries rather
 		// than serving "no capabilities" until the following sheet apply.
 		if mc.logger != nil {
 			mc.logger.Debug("capability load failed for %s/%s, falling back to name detection: %v", provider, model, err)
