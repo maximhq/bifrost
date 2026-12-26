@@ -49,11 +49,15 @@ function run(scenario, args = [], seed = null) {
 		const dir = join(cacheRoot, "bifrost", version, "bin");
 		return existsSync(dir) ? readdirSync(dir) : [];
 	};
+	const cachedNotices = (version) => {
+		const path = join(cacheRoot, "bifrost", version, "bin", "THIRD_PARTY_LICENSES.txt");
+		return existsSync(path) ? readFileSync(path, "utf8") : null;
+	};
 	const cachedBinary = (version) => {
 		const path = join(cacheRoot, "bifrost", version, "bin", "bifrost-http-0");
 		return existsSync(path) ? readFileSync(path, "utf8") : null;
 	};
-	return { ...result, cachedFiles, cachedBinary };
+	return { ...result, cachedFiles, cachedBinary, cachedNotices };
 }
 
 const skip = process.platform === "win32" ? "the stub binary is a shell script" : false;
@@ -207,3 +211,57 @@ test("removes downloads abandoned by launchers that are gone, not ones still run
 	assert.deepEqual(r.cachedFiles("v2.4.0").sort(), ["bifrost-http-0", inProgress].sort());
 });
 
+
+test("keeps the release's third-party license inventory beside the downloaded binary", { skip }, () => {
+	const r = run({ latest: "v2.4.0", checksum: "match", notices: "present" });
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(r.stdout, MARKER);
+	assert.deepEqual(r.cachedFiles("v2.4.0").sort(), ["THIRD_PARTY_LICENSES.txt", "bifrost-http-0"]);
+	assert.equal(r.cachedNotices("v2.4.0"), "BIFROST_TEST_THIRD_PARTY_NOTICES\n");
+
+	// A pinned version reads the inventory of that version.
+	const pinned = run({ checksum: "match", notices: "present" }, ["--transport-version", "v2.5.0"]);
+	assert.equal(pinned.status, 0, pinned.stderr);
+	assert.equal(pinned.cachedNotices("v2.5.0"), "BIFROST_TEST_THIRD_PARTY_NOTICES\n");
+});
+
+test("runs the binary when the license inventory is missing or cannot be fetched", { skip }, () => {
+	// Releases before the inventory have none, and a failed fetch of a text file must not stop the gateway.
+	for (const notices of ["missing", "unavailable", "unreachable", "body-error"]) {
+		const r = run({ latest: "v2.4.0", checksum: "match", notices });
+		assert.equal(r.status, 0, `${notices}: ${r.stdout}${r.stderr}`);
+		assert.match(r.stdout, MARKER, notices);
+		assert.deepEqual(r.cachedFiles("v2.4.0"), ["bifrost-http-0"], `${notices}: nothing partial may stay in the cache`);
+	}
+});
+
+test("does not keep a license inventory for a binary that was refused", { skip }, () => {
+	const r = run({ latest: "v2.4.0", checksum: "mismatch", notices: "present" });
+	assert.equal(r.status, 1, r.stdout + r.stderr);
+	assert.deepEqual(r.cachedFiles("v2.4.0"), []);
+});
+
+test("fetches the license inventory with the binary, not on a cache hit", { skip }, () => {
+	// A cache hit adds no request: releases older than the inventory would pay a 404 on every launch.
+	const hit = run({ latest: "v2.4.0", checksum: "match", notices: "present" }, [], { version: "v2.4.0", contents: GENUINE });
+	assert.equal(hit.status, 0, hit.stderr);
+	assert.equal(hit.cachedNotices("v2.4.0"), null);
+
+	// A binary downloaded again brings its inventory, replacing the one cached with the old binary.
+	const replaced = run({ latest: "v2.4.0", checksum: "match", notices: "present" }, [], {
+		version: "v2.4.0",
+		contents: TAMPERED,
+		extraFiles: { "THIRD_PARTY_LICENSES.txt": "CACHED WITH THE OLD BINARY\n" },
+	});
+	assert.equal(replaced.status, 0, replaced.stderr);
+	assert.equal(replaced.cachedBinary("v2.4.0"), GENUINE);
+	assert.equal(replaced.cachedNotices("v2.4.0"), "BIFROST_TEST_THIRD_PARTY_NOTICES\n");
+});
+
+test("removes an abandoned license inventory download", { skip }, () => {
+	const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+	const abandoned = `THIRD_PARTY_LICENSES.txt.download-${deadPid}-1`;
+	const r = run({ latest: "v2.4.0", checksum: "match" }, [], { version: "v2.4.0", contents: GENUINE, extraFiles: { [abandoned]: "partial" } });
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(r.cachedFiles("v2.4.0"), ["bifrost-http-0"]);
+});
