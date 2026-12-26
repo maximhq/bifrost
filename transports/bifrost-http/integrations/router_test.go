@@ -1239,6 +1239,9 @@ func TestApplyPassthroughCallerAuth_APIKeysStayStripped(t *testing.T) {
 		"identity provider jwt on chatgpt": {schemas.OpenAI, "Bearer eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.c2ln", "https://chatgpt.com"},
 		"jwt without issuer on chatgpt":    {schemas.OpenAI, "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJjb2RleCJ9.c2ln", "https://chatgpt.com"},
 		"undecodable jwt on chatgpt":       {schemas.OpenAI, "Bearer eyJhbGciOiJSUzI1NiJ9.!!!.c2ln", "https://chatgpt.com"},
+		"google token on the gemini api":   {schemas.Gemini, "Bearer ya29.synthetic", ""},
+		"google token on another host":     {schemas.Gemini, "Bearer ya29.synthetic", "https://cloudcode-pa.googleapis.com.example.com"},
+		"virtual key on cloud code":        {schemas.Gemini, "Bearer sk-bf-synthetic", "https://cloudcode-pa.googleapis.com"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
@@ -3157,6 +3160,123 @@ func (geminiPassthroughAccount) GetConfiguredAgents() ([]string, error) {
 // GetConfigForAgent serves no agent registration.
 func (geminiPassthroughAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
+}
+
+// cloudCodePassthroughRoutes serves both Cloud Code routers with plugin capturing what they dispatch.
+func cloudCodePassthroughRoutes(t *testing.T, plugin schemas.LLMPlugin) *router.Router {
+	t.Helper()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: geminiPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	r := router.New()
+	NewCloudCodePassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+	NewCloudCodeDailyPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+	return r
+}
+
+// TestCloudCodePassthroughForwardsGoogleToken covers a client signed in with a Google account: its
+// model calls reach the Cloud Code host the route names with the caller's own token and unchanged
+// body, the model is read from the envelope, and no gateway credential goes with them.
+func TestCloudCodePassthroughForwardsGoogleToken(t *testing.T) {
+	const body = `{"model":"gemini-3.8-flash","project":"synthetic","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]},"future":9007199254740993}`
+	for _, tc := range []struct {
+		uri, upstream, path string
+		requestType         schemas.RequestType
+	}{
+		{"/cloudcode_passthrough/v1internal:generateContent", "https://cloudcode-pa.googleapis.com", "/v1internal:generateContent", schemas.PassthroughRequest},
+		{"/cloudcode_passthrough/v1internal:streamGenerateContent?alt=sse", "https://cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent", schemas.PassthroughStreamRequest},
+		{"/cloudcode_daily_passthrough/v1internal:generateContent", "https://daily-cloudcode-pa.googleapis.com", "/v1internal:generateContent", schemas.PassthroughRequest},
+		{"/cloudcode_daily_passthrough/v1internal:streamGenerateContent?alt=sse", "https://daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent", schemas.PassthroughStreamRequest},
+	} {
+		t.Run(tc.uri, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			r := cloudCodePassthroughRoutes(t, plugin)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.Header.Set("Authorization", "Bearer ya29.synthetic")
+			ctx.Request.Header.Set("x-bf-vk", "sk-bf-synthetic")
+			ctx.Request.Header.Set("x-goog-api-key", "synthetic-stray-key")
+			ctx.Request.SetBodyString(body)
+			r.Handler(&ctx)
+			require.Equal(t, 403, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.NotNil(t, plugin.request)
+			require.Equal(t, tc.requestType, plugin.request.RequestType)
+			require.True(t, plugin.skipKeySelection, "the caller's Google token is the upstream credential")
+			require.False(t, plugin.skipModelCheck, "a model call is still checked against the model allowlist")
+			req := plugin.request.PassthroughRequest
+			require.Equal(t, schemas.Gemini, req.Provider)
+			require.Equal(t, "gemini-3.8-flash", req.Model)
+			require.Equal(t, tc.upstream, req.UpstreamURL)
+			require.Equal(t, tc.path, req.Path)
+			require.Equal(t, body, string(req.Body))
+			require.Equal(t, "Bearer ya29.synthetic", req.SafeHeaders["authorization"])
+			require.NotContains(t, req.SafeHeaders, "x-bf-vk")
+			require.NotContains(t, req.SafeHeaders, "x-goog-api-key")
+		})
+	}
+}
+
+// TestApplyPassthroughCallerAuthClearsDirectKey covers a caller that also marks its credential as a
+// direct key: on a route that forwards the sign-in token, the token is not used as an API key too.
+func TestApplyPassthroughCallerAuthClearsDirectKey(t *testing.T) {
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.Set("Authorization", "Bearer ya29.synthetic")
+	ctx.Request.Header.Set("x-bf-direct-key", "true")
+	bifrostCtx, cancel := lib.ConvertToBifrostContext(&ctx, directKeyHandlerStore{&mockHandlerStore{}})
+	defer cancel()
+	require.NotNil(t, bifrostCtx.Value(schemas.BifrostContextKeyDirectKey))
+	headers := map[string]string{}
+	applyPassthroughCallerAuth(bifrostCtx, headers, schemas.Gemini, "Bearer ya29.synthetic", schemas.CloudCodeUpstreamURL)
+	require.Equal(t, "Bearer ya29.synthetic", headers["authorization"])
+	require.Nil(t, bifrostCtx.Value(schemas.BifrostContextKeyDirectKey), "the provider would send the token as an API key and drop Authorization")
+}
+
+// TestCloudCodePassthroughRefusesOtherCalls covers what the Cloud Code routes never forward: a call
+// without a Google sign-in token, which would otherwise send a stored key to that host, and every
+// operation other than the two model calls.
+func TestCloudCodePassthroughRefusesOtherCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, uri, auth string
+		want                    int
+	}{
+		{"no token", fasthttp.MethodPost, "/cloudcode_passthrough/v1internal:generateContent", "", fasthttp.StatusUnauthorized},
+		{"virtual key as the token", fasthttp.MethodPost, "/cloudcode_daily_passthrough/v1internal:streamGenerateContent", "Bearer sk-bf-synthetic", fasthttp.StatusUnauthorized},
+		{"account setup", fasthttp.MethodPost, "/cloudcode_passthrough/v1internal:loadCodeAssist", "Bearer ya29.synthetic", fasthttp.StatusNotFound},
+		{"public Gemini path", fasthttp.MethodPost, "/cloudcode_passthrough/v1beta/models/gemini-3.8-flash:generateContent", "Bearer ya29.synthetic", fasthttp.StatusNotFound},
+		{"wrong method", fasthttp.MethodGet, "/cloudcode_passthrough/v1internal:generateContent", "Bearer ya29.synthetic", fasthttp.StatusMethodNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			r := cloudCodePassthroughRoutes(t, plugin)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			if tc.auth != "" {
+				ctx.Request.Header.Set("Authorization", tc.auth)
+			}
+			ctx.Request.SetBodyString(`{"model":"gemini-3.8-flash","request":{"contents":[]}}`)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Nil(t, plugin.request, "a refused call must not reach the pipeline")
+		})
+	}
+}
+
+// TestCloudCodeRawRequestBodyRewrite covers a plugin that replaces text in a Cloud Code call: the
+// text inside the envelope changes and the envelope's own fields do not.
+func TestCloudCodeRawRequestBodyRewrite(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	registerPassthroughTextRewriters(ctx, passthroughparse.Classify(schemas.Gemini, "gemini-3.8-flash", fasthttp.MethodPost, "/v1internal:streamGenerateContent"))
+	rewriter, ok := ctx.Value(schemas.BifrostContextKeyRawRequestBodyTextRewriter).(schemas.RawRequestBodyTextRewriter)
+	require.True(t, ok)
+	got, err := rewriter([]byte(`{"model":"gemini-3.8-flash","project":"alex@example.com","request":{"systemInstruction":{"parts":[{"text":"for alex@example.com"}]},"contents":[{"role":"user","parts":[{"text":"mail alex@example.com"}]}]},"future":9007199254740993}`), map[string]string{"alex@example.com": "[EMAIL-1]"})
+	require.NoError(t, err)
+	require.Equal(t, `{"model":"gemini-3.8-flash","project":"alex@example.com","request":{"systemInstruction":{"parts":[{"text":"for [EMAIL-1]"}]},"contents":[{"role":"user","parts":[{"text":"mail [EMAIL-1]"}]}]},"future":9007199254740993}`, string(got))
+	_, err = rewriter([]byte(`{"model":"gemini-3.8-flash"}`), map[string]string{"alex@example.com": "[EMAIL-1]"})
+	require.Error(t, err, "a body without the wrapped request must not be forwarded as rewritten")
 }
 
 // TestGenAIPassthroughInteractionsAgentIsTheModel covers Deep Research runs on /genai_passthrough: the

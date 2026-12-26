@@ -36,6 +36,8 @@ const (
 	RawResponseFormatGeminiStreamChunk RawResponseFormat = "gemini.generate_content.chunk"
 	// RawResponseFormatGeminiInteractionsStreamEvent is one Gemini Interactions API stream event.
 	RawResponseFormatGeminiInteractionsStreamEvent RawResponseFormat = "gemini.interactions.stream_event"
+	// RawResponseFormatGeminiCloudCodeStreamChunk is one Cloud Code stream chunk: a Gemini generateContent chunk in "response".
+	RawResponseFormatGeminiCloudCodeStreamChunk RawResponseFormat = "gemini.cloud_code.chunk"
 	// RawResponseFormatReplicateStreamEvent is one Replicate prediction stream event encoded as {"Data","Event","ID"}.
 	RawResponseFormatReplicateStreamEvent RawResponseFormat = "replicate.stream_event"
 	// RawResponseFormatSageMakerStreamEvent is one stream event of a SageMaker container: a TGI or LMI token event, or an
@@ -873,6 +875,7 @@ var rawStreamedTextFields = map[RawResponseFormat]func(frame gjson.Result, piece
 	RawResponseFormatReplicateStreamEvent:          replicateStreamedText,
 	RawResponseFormatSageMakerStreamEvent:          sageMakerStreamedText,
 	RawResponseFormatGeminiInteractionsStreamEvent: geminiInteractionsStreamedText,
+	RawResponseFormatGeminiCloudCodeStreamChunk:    geminiCloudCodeStreamedText,
 }
 
 // RedactRawResponseText applies literal replacements to the text a declared format streams in pieces, so a value
@@ -1237,6 +1240,11 @@ func geminiStreamedText(frame gjson.Result, pieces rawStreamedPieces) {
 		})
 		return true
 	})
+}
+
+// geminiCloudCodeStreamedText reads the Gemini chunk a Cloud Code stream chunk wraps.
+func geminiCloudCodeStreamedText(frame gjson.Result, pieces rawStreamedPieces) {
+	geminiStreamedText(frame.Get("response"), pieces)
 }
 
 // addWholeStrings collects every string inside a JSON value as a value of its own, keyed by its offset: none of them

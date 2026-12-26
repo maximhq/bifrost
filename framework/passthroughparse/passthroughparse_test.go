@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -999,6 +1000,49 @@ func TestClassify(t *testing.T) {
 			require.Equal(t, tc.want, Classify(tc.provider, "", tc.method, tc.path))
 		})
 	}
+}
+
+// TestParseGeminiCloudCode verifies the Cloud Code envelope, which wraps a generateContent request in
+// request and each answer in response, is read exactly like the calls it wraps.
+func TestParseGeminiCloudCode(t *testing.T) {
+	const request = `{"model":"gemini-3.8-flash","project":"synthetic","request":{"systemInstruction":{"parts":[{"text":"Be brief."}]},"contents":[{"role":"user","parts":[{"text":"weather?"}]}]}}`
+	const first = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Checking "}]}}],"modelVersion":"gemini-3.8-flash"},"traceId":"t"}`
+	const last = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"now."},{"functionCall":{"name":"get_weather","args":{"city":"Paris"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7}}}`
+	cases := []struct {
+		name, path, body string
+		stream           bool
+	}{
+		{"unary", "/v1internal:generateContent", `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Checking now."},{"functionCall":{"name":"get_weather","args":{"city":"Paris"}}}]},"finishReason":"STOP"}]}}`, false},
+		{"sse", "/v1internal:streamGenerateContent", "data: " + first + "\n\ndata: " + last + "\n\n", true},
+		{"json array", "/v1internal:streamGenerateContent", "[" + first + "," + last + "]", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := Parse(Input{Provider: schemas.Gemini, Model: "gemini-3.8-flash", Method: "POST", Path: tc.path, StatusCode: 200, Stream: tc.stream, RequestBody: []byte(request), ResponseBody: []byte(tc.body)})
+			require.NoError(t, err)
+			require.Equal(t, schemas.ResponsesRequest, result.RequestType)
+			require.NotNil(t, result.Request)
+			require.Equal(t, "gemini-3.8-flash", result.Request.ResponsesRequest.Model)
+			input, err := sonic.MarshalString(result.Request.ResponsesRequest)
+			require.NoError(t, err)
+			require.Contains(t, input, "weather?")
+			require.Contains(t, input, "Be brief.")
+			require.NotNil(t, result.Response)
+			text, calls := responsesTextAndCalls(result.Response.ResponsesResponse.Output)
+			require.Equal(t, "Checking now.", text)
+			require.Len(t, calls, 1)
+		})
+	}
+
+	result, err := Parse(Input{Provider: schemas.Gemini, Method: "POST", Path: "/v1internal:generateContent", RequestBody: []byte(`{"model":"m"}`)})
+	require.Error(t, err, "a body without the wrapped request did not decode")
+	require.Nil(t, result)
+	require.Equal(t, Route{}, Classify(schemas.Gemini, "", "POST", "/v1internal:loadCodeAssist"))
+
+	body := "data: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"mail alex@"}]}}]}}` + "\n\ndata: " + `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"example.com now"}]}}]},"traceId":"t"}` + "\n\n"
+	redacted, ok := RedactStreamBody([]byte(body), Classify(schemas.Gemini, "", "POST", "/v1internal:streamGenerateContent").StreamFormat(), map[string]string{"alex@example.com": "[EMAIL-1]"})
+	require.True(t, ok)
+	require.Equal(t, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"mail "}]}}]}}`+"\n\ndata: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"[EMAIL-1] now"}]}}]},"traceId":"t"}`+"\n\n", string(redacted))
 }
 
 // TestRouteStreamFormat verifies a route has a stream format exactly when Parse can assemble its stream.

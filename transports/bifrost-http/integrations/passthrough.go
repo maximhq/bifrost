@@ -252,6 +252,42 @@ func NewChatGPTPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handl
 	})
 }
 
+const (
+	cloudCodePassthroughPrefix      = "/cloudcode_passthrough"
+	cloudCodeDailyPassthroughPrefix = "/cloudcode_daily_passthrough"
+)
+
+// NewCloudCodePassthroughRouter creates a passthrough router for /cloudcode_passthrough, which
+// serves clients signed in with a Google account, such as Antigravity CLI, on Google's Cloud Code host.
+func NewCloudCodePassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
+	return newCloudCodePassthroughRouter(client, handlerStore, accessResolver, logger, cloudCodePassthroughPrefix, schemas.CloudCodeUpstreamURL)
+}
+
+// NewCloudCodeDailyPassthroughRouter creates a passthrough router for /cloudcode_daily_passthrough,
+// the same surface on the daily Cloud Code host. Which host serves an account is the client's
+// choice, so each has a route and a call never moves between them.
+func NewCloudCodeDailyPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
+	return newCloudCodePassthroughRouter(client, handlerStore, accessResolver, logger, cloudCodeDailyPassthroughPrefix, schemas.CloudCodeDailyUpstreamURL)
+}
+
+// newCloudCodePassthroughRouter restricts a prefix to the two Cloud Code model calls on upstreamURL.
+// The caller's Google token is the only credential that host takes, so a call without one is refused.
+func newCloudCodePassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger, prefix, upstreamURL string) *PassthroughRouter {
+	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
+		Provider:           schemas.Gemini,
+		UpstreamURL:        upstreamURL,
+		CallerTokenMissing: "sign in with a Google account: this route forwards the caller's own Google access token",
+		StreamingPath: func(_, path string) bool {
+			return path == schemas.CloudCodeStreamGeneratePath
+		},
+		StripPrefix: []string{prefix},
+		AllowedRoutes: []PassthroughRoute{
+			{Method: fasthttp.MethodPost, Path: prefix + schemas.CloudCodeGeneratePath},
+			{Method: fasthttp.MethodPost, Path: prefix + schemas.CloudCodeStreamGeneratePath},
+		},
+	})
+}
+
 // NewAzurePassthroughRouter creates a passthrough router for /azure_passthrough.
 func NewAzurePassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
 	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
@@ -367,6 +403,8 @@ func registerPassthroughTextRewriters(ctx *schemas.BifrostContext, route passthr
 		rewriter = openAIRawRequestBodyRewriter(route.RequestType)
 	case passthroughparse.WireGeminiInteractions:
 		rewriter = rewriteGeminiInteractionsRawRequestBody
+	case passthroughparse.WireGeminiCloudCode:
+		rewriter = rewriteCloudCodeRawRequestBody
 	case schemas.Runware:
 		rewriter = rewriteRunwareRawRequestBody
 	case schemas.SageMaker:

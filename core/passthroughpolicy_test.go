@@ -800,7 +800,7 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 		// The skip alone is not a credential: with no caller token sent, the default applies.
 		{"anthropic skip without a caller credential gets the default", callerCredential, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodGet, path: "/v1/files"}},
 		{"openai api host with the skip set still gets the default (only the ChatGPT Codex surface is trusted)", callerCredential, passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodGet, path: "/v1/files"}},
-		{"gemini never skips key selection, so the default applies", callerCredential, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files"}},
+		{"gemini api host with the skip set still gets the default (only the Cloud Code surface is trusted)", callerCredential, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files"}},
 		{"method override in request-context headers is refused", extraHeaderOverride, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodPost, path: "/v1/messages"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -812,6 +812,9 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 	// itself: chatgpt.com cannot be faked here.
 	codex := func(method, path string) *schemas.BifrostPassthroughRequest {
 		return &schemas.BifrostPassthroughRequest{Method: method, Path: path, UpstreamURL: schemas.ChatGPTUpstreamURL, SafeHeaders: map[string]string{"authorization": "Bearer chatgpt-token"}}
+	}
+	cloudCode := func(upstream, path string) *schemas.BifrostPassthroughRequest {
+		return &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: path, UpstreamURL: upstream, SafeHeaders: map[string]string{"authorization": "Bearer ya29.synthetic"}}
 	}
 	noToken := codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath)
 	delete(noToken.SafeHeaders, "authorization")
@@ -837,7 +840,13 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 		{"codex route with a method override", callerCredential(), schemas.OpenAI, withOverride, true},
 		{"codex route with the skip but no caller token", callerCredential(), schemas.OpenAI, noToken, true},
 		{"codex route with a suffix", callerCredential(), schemas.OpenAI, codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath+"/compact"), true},
-		// Only the Codex surface is trusted: a caller's own Anthropic token gets the default.
+		{"cloud code on the caller's credential", callerCredential(), schemas.Gemini, cloudCode(schemas.CloudCodeUpstreamURL, schemas.CloudCodeGeneratePath), false},
+		{"daily cloud code stream on the caller's credential", callerCredential(), schemas.Gemini, cloudCode(schemas.CloudCodeDailyUpstreamURL, schemas.CloudCodeStreamGeneratePath), false},
+		{"another cloud code operation", callerCredential(), schemas.Gemini, cloudCode(schemas.CloudCodeUpstreamURL, "/v1internal:loadCodeAssist"), true},
+		{"cloud code without the caller's credential", virtualKeyCaller(), schemas.Gemini, cloudCode(schemas.CloudCodeUpstreamURL, schemas.CloudCodeGeneratePath), true},
+		{"cloud code on another provider", callerCredential(), schemas.OpenAI, cloudCode(schemas.CloudCodeUpstreamURL, schemas.CloudCodeGeneratePath), true},
+		{"cloud code on a look-alike host", callerCredential(), schemas.Gemini, cloudCode(schemas.CloudCodeUpstreamURL+".evil.example", schemas.CloudCodeGeneratePath), true},
+		// Only these surfaces are trusted: a caller's own Anthropic token gets the default.
 		{"anthropic management route on the caller's token", callerCredential(), schemas.Anthropic, anthropicFiles, true},
 	} {
 		t.Run(gc.name, func(t *testing.T) {
@@ -1158,6 +1167,7 @@ type passthroughWireRecorder struct {
 	proxy *httptest.Server
 	mu    sync.Mutex
 	hits  []string
+	last  http.Header // headers of the latest hit
 }
 
 // newPassthroughWireRecorder starts the TLS recorder and the CONNECT proxy in front of it.
@@ -1172,6 +1182,7 @@ func newPassthroughWireRecorder(t *testing.T) *passthroughWireRecorder {
 		}
 		r.mu.Lock()
 		r.hits = append(r.hits, req.Method+" "+req.Host+req.URL.Path)
+		r.last = req.Header.Clone()
 		r.mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
 	}))
@@ -1286,6 +1297,75 @@ func TestPassthroughVirtualKeyDefaultSendsAllowedRoutesUpstream(t *testing.T) {
 			}
 			if got := rec.take(); len(got) != 1 || got[0] != tc.want {
 				t.Fatalf("upstream saw %v, want [%s]", got, tc.want)
+			}
+		})
+	}
+}
+
+// The Cloud Code surface takes the caller's own Google token: the call goes to the Google host the
+// route fixed, with that token and no operator credential, whatever key or header the provider has
+// configured. Any other operation on those hosts is refused before anything is sent.
+func TestPassthroughCloudCodeSendsOnlyTheCallersToken(t *testing.T) {
+	rec := newPassthroughWireRecorder(t)
+	account := NewMockAccount()
+	account.AddProvider(schemas.Gemini, 2, 16)
+	account.SetKeysForProvider(schemas.Gemini, []schemas.Key{scenarioKey("gemini", 1)})
+	account.mu.Lock()
+	config := account.configs[schemas.Gemini]
+	config.NetworkConfig.MaxRetries = 0
+	config.NetworkConfig.InsecureSkipVerify = true
+	config.NetworkConfig.ExtraHeaders = map[string]schemas.SecretVar{"X-Goog-Api-Key": *schemas.NewSecretVar("operator-key")}
+	config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(rec.proxy.URL)}
+	account.mu.Unlock()
+	client := scenarioClient(t, account, nil, nil)
+
+	for _, tc := range []struct {
+		name, upstream, path, want string
+		stream                     bool
+	}{
+		{"unary", schemas.CloudCodeUpstreamURL, schemas.CloudCodeGeneratePath, "POST cloudcode-pa.googleapis.com/v1internal:generateContent", false},
+		{"stream on the daily host", schemas.CloudCodeDailyUpstreamURL, schemas.CloudCodeStreamGeneratePath, "POST daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", true},
+		{"account setup", schemas.CloudCodeUpstreamURL, "/v1internal:loadCodeAssist", "", false},
+		{"look-alike host", schemas.CloudCodeUpstreamURL + ".example.com", schemas.CloudCodeGeneratePath, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := virtualKeyCaller()
+			ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+			req := &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: tc.path, UpstreamURL: tc.upstream, Body: []byte(`{"model":"m","request":{}}`), Model: "m",
+				SafeHeaders: map[string]string{"authorization": "Bearer ya29.synthetic", "content-type": "application/json"}}
+			var bifrostErr *schemas.BifrostError
+			if tc.stream {
+				var stream chan *schemas.BifrostStreamChunk
+				if stream, bifrostErr = client.PassthroughStream(ctx, schemas.Gemini, req); bifrostErr == nil {
+					for chunk := range stream {
+						if chunk.BifrostError != nil {
+							t.Fatalf("stream carried an error chunk: %s", chunk.BifrostError.GetErrorString())
+						}
+					}
+				}
+			} else {
+				_, bifrostErr = client.Passthrough(ctx, schemas.Gemini, req)
+			}
+			got := rec.take()
+			if tc.want == "" {
+				if bifrostErr == nil || bifrostErr.Error == nil || bifrostErr.Error.Code == nil || *bifrostErr.Error.Code != "passthrough_route_not_allowed" {
+					t.Fatalf("error %+v, want passthrough_route_not_allowed", bifrostErr)
+				}
+				if len(got) != 0 {
+					t.Fatalf("upstream saw %v, want nothing", got)
+				}
+				return
+			}
+			if bifrostErr != nil {
+				t.Fatalf("passthrough failed: %s (upstream saw %v)", bifrostErr.GetErrorString(), got)
+			}
+			if len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("upstream saw %v, want [%s]", got, tc.want)
+			}
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			if rec.last.Get("Authorization") != "Bearer ya29.synthetic" || rec.last.Get("X-Goog-Api-Key") != "" {
+				t.Fatalf("authorization=%q x-goog-api-key=%q, want only the caller's token", rec.last.Get("Authorization"), rec.last.Get("X-Goog-Api-Key"))
 			}
 		})
 	}

@@ -8,12 +8,12 @@ import (
 )
 
 // passthroughRouteAllowed reports whether a provider's passthrough policy forwards req. The
-// ChatGPT Codex surface on the caller's own ChatGPT token is not governed by the policy (its router
-// fixes the host and route list). A virtual key can send neither an unrooted path, which the rule
+// ChatGPT Codex and Google Cloud Code surfaces on the caller's own sign-in token are not governed by
+// the policy (their routers fix the host and route list). A virtual key can send neither an unrooted path, which the rule
 // matcher would read as a listed one, nor a method override, which would widen a method-limited
 // rule, nor a host it named itself.
 func passthroughRouteAllowed(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, policy *schemas.PassthroughPolicy, req *schemas.BifrostPassthroughRequest) bool {
-	if policy == nil || passthroughCodexTrusted(ctx, baseProvider, req) {
+	if policy == nil || passthroughCallerCredentialTrusted(ctx, baseProvider, req) {
 		return true
 	}
 	if callerHoldsVirtualKey(ctx) && passthroughVirtualKeyForbidden(ctx, req) != "" {

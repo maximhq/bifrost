@@ -149,7 +149,7 @@ type BifrostPassthroughRequest struct {
 	BodySource   BodySource          // multipart body as an exact-length stream, set instead of Body; see PassthroughBodySourceSender
 	Form         *multipart.Form     // parsed multipart form (fields, file headers) behind BodySource; valid during the request
 	FormTypes    map[string][]string // Content-Type of each Form.Value part, by name and index; nil when unknown
-	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT)
+	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT, Google sign-in token)
 }
 
 // PassthroughBodySourceSender is implemented by providers whose Passthrough and
@@ -248,4 +248,16 @@ const (
 	ChatGPTUpstreamURL        = "https://chatgpt.com"
 	ChatGPTCodexModelsPath    = "/backend-api/codex/models"
 	ChatGPTCodexResponsesPath = "/backend-api/codex/responses"
+)
+
+// The Cloud Code surface: the two Google hosts that serve model calls to a client signed in with a
+// Google account instead of an API key, and the two model operations they share. A call wraps a
+// generateContent request in "request" next to its "model", and each answer comes back in
+// "response". The transport registers exactly these operations and forwards the caller's own Google
+// token, and core trusts a host-backed Gemini request only when it names one of them.
+const (
+	CloudCodeUpstreamURL        = "https://cloudcode-pa.googleapis.com"
+	CloudCodeDailyUpstreamURL   = "https://daily-cloudcode-pa.googleapis.com"
+	CloudCodeGeneratePath       = "/v1internal:generateContent"
+	CloudCodeStreamGeneratePath = "/v1internal:streamGenerateContent"
 )

@@ -493,6 +493,14 @@ func isChatGPTBearer(authHeader string) bool {
 	return sonic.Unmarshal(payload, &claims) == nil && claims.Issuer == chatGPTTokenIssuer
 }
 
+// isGoogleOAuthBearer reports whether the Authorization header value carries a Google OAuth access
+// token ("Bearer ya29...."). API keys, virtual keys and JWTs do not match.
+func isGoogleOAuthBearer(authHeader string) bool {
+	const prefix = "bearer "
+	return len(authHeader) > len(prefix) && strings.EqualFold(authHeader[:len(prefix)], prefix) &&
+		strings.HasPrefix(strings.TrimSpace(authHeader[len(prefix):]), "ya29.")
+}
+
 // resolveLargePayloadMetadata returns metadata from the sync context key,
 // falling back to a non-blocking read from the deferred channel.
 // If deferred metadata is resolved, it is cached in the sync key for later readers.

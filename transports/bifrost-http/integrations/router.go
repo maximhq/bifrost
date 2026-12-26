@@ -572,6 +572,9 @@ type PassthroughConfig struct {
 	ProviderDetector func(ctx *fasthttp.RequestCtx, model string) schemas.ModelProvider // optional: dynamic provider detection
 	StripPrefix      []string                                                           // e.g. "/openai" — stripped before forwarding
 	UpstreamURL      string                                                             // optional upstream base URL override
+	// CallerTokenMissing, when set, is the 401 message for a call whose Authorization is not a sign-in
+	// token the upstream takes. Such a route never falls back to a stored key.
+	CallerTokenMissing string
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
 	AllowedRoutes []PassthroughRoute
@@ -3918,7 +3921,8 @@ func parseMultipartPassthroughBody(body []byte, boundary string) (model string, 
 
 // applyPassthroughCallerAuth forwards the caller's Authorization header upstream when
 // it is an OAuth/JWT bearer token that is itself the provider credential (Claude Code
-// sk-ant-oat tokens on Anthropic, ChatGPT/Codex JWTs on OpenAI). Key selection is
+// sk-ant-oat tokens on Anthropic, ChatGPT/Codex JWTs on OpenAI, Google sign-in tokens on
+// the Cloud Code hosts). Key selection is
 // skipped so a stored provider key never overrides the token: providers only inject
 // their key when key.Value is non-empty, so the forwarded header survives as-is.
 // Every other provider keeps strip-and-inject; Bedrock signs with SigV4 and a stray
@@ -3940,6 +3944,13 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 	case schemas.OpenAI:
 		// Only the ChatGPT backend takes a caller token, and only one ChatGPT issued; everything else keeps the stored key.
 		forward = upstreamURL == chatGPTUpstreamURL && isChatGPTBearer(authHeader)
+	case schemas.Gemini:
+		// Only the Cloud Code hosts take a caller token; the public Gemini API keeps the stored key.
+		forward = (upstreamURL == schemas.CloudCodeUpstreamURL || upstreamURL == schemas.CloudCodeDailyUpstreamURL) && isGoogleOAuthBearer(authHeader)
+		if forward {
+			// A direct key read from the same header would be sent as an API key in place of Authorization.
+			bifrostCtx.ClearValue(schemas.BifrostContextKeyDirectKey)
+		}
 	}
 	if !forward {
 		return
@@ -4074,6 +4085,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
+	if _, forwarded := safeHeaders["authorization"]; cfg.CallerTokenMissing != "" && !forwarded {
+		cancel()
+		g.sendError(ctx, bifrostCtx, passthroughErr, newBifrostErrorWithCode(nil, cfg.CallerTokenMissing, fasthttp.StatusUnauthorized))
+		return
+	}
 	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
 	}
