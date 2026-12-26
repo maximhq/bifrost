@@ -3,11 +3,20 @@ package schemas
 import "strings"
 
 // MatchHeaderPattern reports whether a lowercased header name matches a pattern.
-// Supports exact match, "*" (all), and a single trailing-wildcard prefix (e.g. "x-custom-*").
-// The pattern is trimmed and lowercased before comparison; the header name is expected to
-// already be lowercased by the caller.
+// Header names are case-insensitive; see MatchNamePattern for the pattern syntax.
 func MatchHeaderPattern(headerName, pattern string) bool {
-	pattern = strings.ToLower(strings.TrimSpace(pattern))
+	return MatchNamePattern(headerName, pattern, false)
+}
+
+// MatchNamePattern reports whether name matches a pattern.
+// Supports exact match, "*" (all), and a single trailing-wildcard prefix (e.g. "x-custom-*").
+// The pattern is trimmed before comparison. Unless caseSensitive is set, it is also lowercased,
+// and the name is expected to already be lowercased by the caller.
+func MatchNamePattern(name, pattern string, caseSensitive bool) bool {
+	pattern = strings.TrimSpace(pattern)
+	if !caseSensitive {
+		pattern = strings.ToLower(pattern)
+	}
 	if pattern == "" {
 		return false
 	}
@@ -15,9 +24,9 @@ func MatchHeaderPattern(headerName, pattern string) bool {
 		return true
 	}
 	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
-		return strings.HasPrefix(headerName, prefix)
+		return strings.HasPrefix(name, prefix)
 	}
-	return headerName == pattern
+	return name == pattern
 }
 
 // RedactSensitiveHeaders replaces the value of every credential-bearing header

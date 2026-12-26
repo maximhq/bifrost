@@ -149,6 +149,10 @@ type Profile struct {
 	// exactly (e.g. "gen_ai.request.tools"). Unknown names are a no-op.
 	ExcludedAttributes []string `json:"excluded_attributes,omitempty"`
 
+	// IncludedAttributes limits exported span attributes to these names, exact or with a trailing
+	// wildcard (e.g. "gen_ai.request.*"), plus alwaysIncludedAttributes. Empty exports every attribute.
+	IncludedAttributes []string `json:"included_attributes,omitempty"`
+
 	// GroupTracesBySession, when true, groups all requests sharing the same x-bf-session-id
 	// header into a single OTEL trace: every span adopts a session-derived trace ID and each
 	// request's root span becomes a top-level sibling under one synthetic session parent
@@ -323,6 +327,7 @@ type profileForStorage struct {
 	ApplyTraceDimensionsToChildSpans bool              `json:"apply_trace_dimensions_to_child_spans,omitempty"`
 	ExportRawPayloads                bool              `json:"export_raw_payloads,omitempty"`
 	ExcludedAttributes               []string          `json:"excluded_attributes,omitempty"`
+	IncludedAttributes               []string          `json:"included_attributes,omitempty"`
 	GroupTracesBySession             bool              `json:"group_traces_by_session,omitempty"`
 	DisableRootSpanContent           bool              `json:"disable_root_span_content,omitempty"`
 }
@@ -373,6 +378,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 			ApplyTraceDimensionsToChildSpans: p.ApplyTraceDimensionsToChildSpans,
 			ExportRawPayloads:                p.ExportRawPayloads,
 			ExcludedAttributes:               p.ExcludedAttributes,
+			IncludedAttributes:               p.IncludedAttributes,
 			GroupTracesBySession:             p.GroupTracesBySession,
 			DisableRootSpanContent:           p.DisableRootSpanContent,
 		})
@@ -457,6 +463,7 @@ type otelTarget struct {
 	applyTraceDimensionsToChildSpans bool
 	exportRawPayloads                bool
 	excludedAttributes               []string
+	includedAttributes               []string
 	groupTracesBySession             bool
 	disableRootSpanContent           bool
 	overheadBreakdownEnabled         bool
@@ -669,6 +676,7 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 		applyTraceDimensionsToChildSpans: profile.ApplyTraceDimensionsToChildSpans,
 		exportRawPayloads:                profile.ExportRawPayloads,
 		excludedAttributes:               profile.ExcludedAttributes,
+		includedAttributes:               profile.IncludedAttributes,
 		groupTracesBySession:             profile.GroupTracesBySession,
 		disableRootSpanContent:           profile.DisableRootSpanContent,
 		overheadBreakdownEnabled:         profile.OverheadBreakdownEnabled,
@@ -1033,11 +1041,19 @@ func (p *OtelPlugin) ConsumesOverheadSpans() bool {
 	return false
 }
 
-// ConsumesRawPayloads opts in when any profile exports raw bodies.
-// stripExcludedFromResourceSpan drops denied attributes from converted spans,
-// matched exactly against the exported key.
-func stripExcludedFromResourceSpan(rs *ResourceSpan, excluded []string) {
-	if rs == nil || len(excluded) == 0 {
+// alwaysIncludedAttributes stay exported whatever included_attributes names, so turning the
+// allowlist on does not zero the model, token and cost figures a backend aggregates on.
+// excluded_attributes still drops them.
+var alwaysIncludedAttributes = []string{schemas.AttrRequestModel, schemas.AttrResponseModel, "gen_ai.usage.*"}
+
+// filterResourceSpanAttributes applies a profile's excluded and included lists to converted span
+// and span event attributes in one pass. An excluded name, matched exactly against the exported
+// key, is always dropped. A non-empty included list keeps only the attributes matching it or
+// alwaysIncludedAttributes; an empty one keeps everything. It runs on converted spans, whose
+// attribute slices belong to this export, so it filters in place and covers the attributes
+// conversion adds.
+func filterResourceSpanAttributes(rs *ResourceSpan, excluded, included []string) {
+	if rs == nil || (len(excluded) == 0 && len(included) == 0) {
 		return
 	}
 	denied := make(map[string]struct{}, len(excluded))
@@ -1046,26 +1062,40 @@ func stripExcludedFromResourceSpan(rs *ResourceSpan, excluded []string) {
 			denied[k] = struct{}{}
 		}
 	}
-	if len(denied) == 0 {
+	if len(denied) == 0 && len(included) == 0 {
 		return
+	}
+	drop := func(kv *KeyValue) bool {
+		key := kv.GetKey()
+		if _, bad := denied[key]; bad {
+			return true
+		}
+		return len(included) > 0 && !matchesAnyAttribute(key, included) && !matchesAnyAttribute(key, alwaysIncludedAttributes)
 	}
 	for _, ss := range rs.ScopeSpans {
 		for _, span := range ss.Spans {
-			if span == nil || len(span.Attributes) == 0 {
+			if span == nil {
 				continue
 			}
-			kept := span.Attributes[:0]
-			for _, kv := range span.Attributes {
-				if _, bad := denied[kv.GetKey()]; bad {
-					continue
+			span.Attributes = slices.DeleteFunc(span.Attributes, drop)
+			for _, event := range span.Events {
+				if event != nil {
+					event.Attributes = slices.DeleteFunc(event.Attributes, drop)
 				}
-				kept = append(kept, kv)
 			}
-			span.Attributes = kept
 		}
 	}
 }
 
+// matchesAnyAttribute reports whether name matches one of the patterns. Unlike header names,
+// attribute names are case-sensitive.
+func matchesAnyAttribute(name string, patterns []string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		return schemas.MatchNamePattern(name, pattern, true)
+	})
+}
+
+// ConsumesRawPayloads opts in when any profile exports raw bodies.
 func (p *OtelPlugin) ConsumesRawPayloads() bool {
 	for _, t := range p.targets {
 		// Raw bodies ride spans: a nil client means metrics-only, and
@@ -1112,9 +1142,10 @@ func (p *OtelPlugin) Inject(ctx context.Context, trace *schemas.Trace) error {
 				groupTracesBySession:             t.groupTracesBySession,
 				disableRootSpanContent:           t.disableRootSpanContent,
 			})
-			// Again after conversion: it adds root-span attributes of its own
-			// (session.id, request id, instance attrs, captured headers).
-			stripExcludedFromResourceSpan(resourceSpan, t.excludedAttributes)
+			// Conversion adds root-span attributes of its own (session.id, request id,
+			// instance attrs, captured headers), so exclusions run again here, along with
+			// the allowlist.
+			filterResourceSpanAttributes(resourceSpan, t.excludedAttributes, t.includedAttributes)
 			// The caller passes context.Background(), so this deadline is the only bound
 			// on the export — and the only bound at all on the gRPC path.
 			emitCtx, cancel := context.WithTimeout(ctx, t.exportTimeout)
