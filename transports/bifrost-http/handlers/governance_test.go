@@ -5577,12 +5577,12 @@ func ownedByTeam(b *configstoreTables.TableBudget) {
 	teamID := "team-1"
 	b.TeamID = &teamID
 }
-func reconcileOwned(t *testing.T, store configstore.ConfigStore, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, usageReset *BudgetUsageReset) ([]configstoreTables.TableBudget, error) {
+func reconcileOwned(t *testing.T, store configstore.ConfigStore, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, usageReset *budgetUsageReset) ([]configstoreTables.TableBudget, error) {
 	t.Helper()
 	var out []configstoreTables.TableBudget
 	err := store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
 		var err error
-		out, err = ReconcileOwnedBudgets(context.Background(), store, tx, existing, requests, false, ownedByTeam, usageReset, NewBudgetInheritsShorterWindow)
+		out, err = reconcileOwnedBudgets(context.Background(), store, tx, existing, requests, false, ownedByTeam, usageReset)
 		return err
 	})
 	return out, err
@@ -5622,12 +5622,12 @@ func TestReconcileOwnedBudgets(t *testing.T) {
 	assert.Equal(t, "2Y", second[1].ResetDuration, "and moved onto the window the request names")
 
 	// Left out: deleted. Reset: zeroed and reported.
-	reset := NewBudgetUsageReset(true)
+	reset := &budgetUsageReset{requested: true}
 	third, err := reconcileOwned(t, store, second, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, reset)
 	require.NoError(t, err)
 	require.Len(t, third, 1)
 	assert.Zero(t, third[0].CurrentUsage)
-	assert.Equal(t, []string{monthly.ID}, reset.BudgetIDs(), "the in-memory pass is told which rows were zeroed")
+	assert.Equal(t, []string{monthly.ID}, reset.budgetIDs, "the in-memory pass is told which rows were zeroed")
 	persisted, err := store.GetBudget(ctx, monthly.ID)
 	require.NoError(t, err)
 	assert.Zero(t, persisted.CurrentUsage, "the reset reached the column the store owns")
@@ -5635,10 +5635,10 @@ func TestReconcileOwnedBudgets(t *testing.T) {
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "a row the request leaves out is deleted")
 
 	// Nothing reset when nothing was asked for.
-	quiet := NewBudgetUsageReset(false)
+	quiet := &budgetUsageReset{requested: false}
 	_, err = reconcileOwned(t, store, third, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, quiet)
 	require.NoError(t, err)
-	assert.Empty(t, quiet.BudgetIDs())
+	assert.Empty(t, quiet.budgetIDs)
 }
 func TestReconcileOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
 	store := newOwnedBudgetsStore(t)
@@ -5658,42 +5658,9 @@ func TestReconcileOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
 }
 func TestReconcileOwnedBudgetsRefusesANilTransaction(t *testing.T) {
 	store := newOwnedBudgetsStore(t)
-	_, err := ReconcileOwnedBudgets(context.Background(), store, nil, nil, []CreateBudgetRequest{{MaxLimit: 1, ResetDuration: "1M"}}, false, nil, nil, NewBudgetStartsAtZero)
+	_, err := reconcileOwnedBudgets(context.Background(), store, nil, nil, []CreateBudgetRequest{{MaxLimit: 1, ResetDuration: "1M"}}, false, nil, nil)
 	require.Error(t, err)
 	assert.False(t, IsBadRequestError(err), "a missing transaction is the caller's bug, not a bad request")
-}
-func TestReconcileOwnedBudgetsNewBudgetUsage(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		mode  NewBudgetUsage
-		usage float64
-	}{
-		{"starts at zero", NewBudgetStartsAtZero, 0},
-		{"inherits the shorter window", NewBudgetInheritsShorterWindow, 40},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newOwnedBudgetsStore(t)
-			ctx := context.Background()
-			teamID := "team-1"
-			weekly := configstoreTables.TableBudget{ID: "weekly", MaxLimit: 100, ResetDuration: "1w", CurrentUsage: 40, TeamID: &teamID}
-			require.NoError(t, store.CreateBudget(ctx, &weekly))
-			var out []configstoreTables.TableBudget
-			require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-				var err error
-				out, err = ReconcileOwnedBudgets(ctx, store, tx, []configstoreTables.TableBudget{weekly},
-					[]CreateBudgetRequest{{ID: "weekly", MaxLimit: 100, ResetDuration: "1w"}, {MaxLimit: 500, ResetDuration: "1M"}},
-					false, ownedByTeam, nil, tc.mode)
-				return err
-			}))
-			for _, b := range out {
-				if b.ResetDuration == "1M" {
-					assert.Equal(t, tc.usage, b.CurrentUsage)
-					return
-				}
-			}
-			t.Fatal("the monthly budget was not created")
-		})
-	}
 }
 func TestApplyRateLimitUpdate(t *testing.T) {
 	hour, day := "1h", "1d"
@@ -5736,7 +5703,7 @@ func TestReconcileOwnedBudgetsNewWindowFollowsTheResetChoice(t *testing.T) {
 
 			out, err := reconcileOwned(t, store, []configstoreTables.TableBudget{*daily},
 				[]CreateBudgetRequest{{ID: daily.ID, MaxLimit: 10, ResetDuration: "1d"}, {MaxLimit: 100, ResetDuration: "1M"}},
-				NewBudgetUsageReset(tc.reset))
+				&budgetUsageReset{requested: tc.reset})
 			require.NoError(t, err)
 			require.Len(t, out, 2)
 			for _, b := range out {

@@ -883,12 +883,6 @@ func IsBudgetRemovalRequest(req *UpdateBudgetRequest) bool {
 	return isBudgetRemovalRequest(req)
 }
 
-// ValidateRateLimit is the exported form of validateRateLimit: a limit set to zero or below, or a
-// window missing or unparsable on a set limit, is refused.
-func ValidateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
-	return validateRateLimit(rateLimit)
-}
-
 // applyRateLimitUpdate applies an update's rate limit onto the stored one. The request states the
 // limits the owner keeps: a maximum left out is cleared along with its window, which is how an
 // editor drops one limit and keeps the other. A maximum sent without a window keeps the window
@@ -942,25 +936,6 @@ type budgetUsageReset struct {
 	budgetIDs []string
 }
 
-// BudgetUsageReset is the exported name of the usage-reset carrier, for builds that reconcile
-// budgets on owners of their own through ReconcileOwnedBudgets.
-type BudgetUsageReset = budgetUsageReset
-
-// NewBudgetUsageReset builds a carrier that zeroes usage on every reconciled budget when requested
-// is true, and does nothing otherwise.
-func NewBudgetUsageReset(requested bool) *BudgetUsageReset {
-	return &budgetUsageReset{requested: requested}
-}
-
-// BudgetIDs lists the budgets whose persisted usage was zeroed, for the in-memory pass that follows
-// the transaction. Empty when nothing was reset.
-func (r *budgetUsageReset) BudgetIDs() []string {
-	if r == nil {
-		return nil
-	}
-	return r.budgetIDs
-}
-
 // apply zeroes one budget's persisted usage and records it for the in-memory
 // pass. No-op when the operator did not ask for a reset.
 func (r *budgetUsageReset) apply(ctx context.Context, store configstore.ConfigStore, budgetID string, tx *gorm.DB) error {
@@ -994,35 +969,20 @@ func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *conf
 	h.manager.OverlayLiveUsage(ctx, budgets, rateLimits)
 }
 
-// NewBudgetUsage says what usage a budget the reconciler creates starts with.
-type NewBudgetUsage int
-
-const (
-	// NewBudgetStartsAtZero starts every new budget at zero usage.
-	NewBudgetStartsAtZero NewBudgetUsage = iota
-	// NewBudgetInheritsShorterWindow starts a new budget with the usage of the owner's closest shorter
-	// window, since that spend happened inside the new window too. Model configs work this way.
-	NewBudgetInheritsShorterWindow
-)
-
-// ReconcileOwnedBudgets upserts the desired set of budgets one owner holds, preserving usage on
-// matched rows (by id, else by reset window), starting new rows as newBudgetUsage says, and deleting
-// rows the request no longer names. It returns the reconciled set; the caller stores it on the owner.
-// setOwner stamps the owner column on every newly created row.
-//
-// Exported for builds whose owners live outside this package: an owner reconciled through this one
-// path gets the same matching, validation and usage-reset rules a team or customer does, so a field
-// added here is carried for every owner rather than for the ones someone remembered.
+// reconcileOwnedBudgets upserts the desired set of budgets one owner holds, preserving usage on
+// matched rows (by id, else by reset window) and deleting rows the request no longer names. A new row
+// starts with the usage of the owner's closest shorter window, since that spend happened inside the new
+// window too. It returns the reconciled set; the caller stores it on the owner. setOwner stamps the
+// owner column on every newly created row.
 //
 // The request-shape checks (a negative limit, an unparsable or repeated window, an id the owner does
-// not hold) come back as bad-request errors (see IsBadRequestError), exactly as the customer and
-// model-config routes have always answered them. A row the store's own validation refuses comes back
-// as returned, as it always has; a caller wanting a 400 for that validates the request first.
+// not hold) come back as bad-request errors (see IsBadRequestError). A row the store's own validation
+// refuses comes back as returned.
 //
 // Must run inside the caller's transaction, the one that saves the owner: the budget writes and the
 // owner's row commit or roll back together. A nil tx is refused rather than handed to the store, which
 // reads an explicit nil as a transaction it was given and would dereference it.
-func ReconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, calendarAligned bool, setOwner func(*configstoreTables.TableBudget), usageReset *BudgetUsageReset, newBudgetUsage NewBudgetUsage) ([]configstoreTables.TableBudget, error) {
+func reconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, calendarAligned bool, setOwner func(*configstoreTables.TableBudget), usageReset *budgetUsageReset) ([]configstoreTables.TableBudget, error) {
 	if tx == nil {
 		return nil, errors.New("reconciling an owner's budgets requires the transaction that saves the owner")
 	}
@@ -1052,13 +1012,9 @@ func ReconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, t
 			if setOwner != nil {
 				setOwner(&budget)
 			}
-			// When the owner inherits, a new window starts with the spend already counted in the closest
-			// shorter window it contains, since that money was spent inside it too - unless the operator
-			// chose to reset usage on this edit, which starts every budget it touches, new ones included,
-			// at zero.
-			if newBudgetUsage == NewBudgetInheritsShorterWindow {
-				inheritUsageFromClosestShorterBudget(&budget, existing, usageReset != nil && usageReset.requested)
-			}
+			// Unless the operator chose to reset usage on this edit, which starts every budget it touches,
+			// new ones included, at zero.
+			inheritUsageFromClosestShorterBudget(&budget, existing, usageReset != nil && usageReset.requested)
 			if err := store.CreateBudget(ctx, &budget, tx); err != nil {
 				return nil, err
 			}
@@ -1134,9 +1090,9 @@ func rateLimitEdit(req *UpdateRateLimitRequest) (*configstoreTables.TableRateLim
 // ones. It mutates mc.Budgets to the reconciled set. The model config row must already
 // exist (callers create it first). Mirrors the VK/team multi-budget reconciliation.
 func (h *GovernanceHandler) reconcileModelConfigBudgets(ctx context.Context, tx *gorm.DB, mc *configstoreTables.TableModelConfig, requests []CreateBudgetRequest, usageReset *budgetUsageReset) error {
-	reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, mc.Budgets, requests, mc.CalendarAligned, func(b *configstoreTables.TableBudget) {
+	reconciled, err := reconcileOwnedBudgets(ctx, h.configStore, tx, mc.Budgets, requests, mc.CalendarAligned, func(b *configstoreTables.TableBudget) {
 		b.ModelConfigID = &mc.ID
-	}, usageReset, NewBudgetInheritsShorterWindow)
+	}, usageReset)
 	if err != nil {
 		return err
 	}
@@ -3299,11 +3255,12 @@ func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
 	})
 }
 
-// ownerLimitEdit returns what a request changes of the limit of a team or a customer. hadBudgets and hadRateLimit show the
-// limit as it is saved: a budget keeps the ID it matches there, by ID or else by reset window, and a cap sent without a
-// period the period it has. A request that breaks a rule is a *badRequestError. reset clears the usage of the windows that
-// cap cost, when the request sends budgets.
-func ownerLimitEdit(hadBudgets []configstoreTables.TableBudget, hadRateLimit *configstoreTables.TableRateLimit, budgets []CreateBudgetRequest, rateLimit *UpdateRateLimitRequest, reset bool) (configstore.OwnerLimitEdit, error) {
+// OwnerLimitEdit returns what a request changes of the one limit an owner has (configstore.OwnerLimitIsStored), for the
+// routes of such an owner, those a build adds included. hadBudgets and hadRateLimit show the limit as it is saved: a budget
+// keeps the ID it matches there, by ID or else by reset window, and a cap sent without a period the period it has. A
+// request that breaks a rule is an error IsBadRequestError names. reset clears the usage of the windows that cap cost,
+// when the request sends budgets.
+func OwnerLimitEdit(hadBudgets []configstoreTables.TableBudget, hadRateLimit *configstoreTables.TableRateLimit, budgets []CreateBudgetRequest, rateLimit *UpdateRateLimitRequest, reset bool) (configstore.OwnerLimitEdit, error) {
 	var edit configstore.OwnerLimitEdit
 	if budgets != nil {
 		planned, err := planOwnedBudgets(hadBudgets, budgets)
@@ -3375,7 +3332,7 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 	for i := range req.Budgets { // a new team has no budget that an ID could name
 		req.Budgets[i].ID = ""
 	}
-	edit, err := ownerLimitEdit(nil, nil, req.Budgets, (*UpdateRateLimitRequest)(req.RateLimit), false)
+	edit, err := OwnerLimitEdit(nil, nil, req.Budgets, (*UpdateRateLimitRequest)(req.RateLimit), false)
 	if err != nil {
 		SendError(ctx, 400, err.Error())
 		return
@@ -3535,7 +3492,7 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 		if err != nil {
 			return err
 		}
-		edit, err := ownerLimitEdit(stored.Budgets, stored.RateLimit, req.Budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
+		edit, err := OwnerLimitEdit(stored.Budgets, stored.RateLimit, req.Budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
 		if err != nil {
 			return err
 		}
@@ -3720,7 +3677,7 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 			ResetDuration: req.Budget.ResetDuration,
 		}}
 	}
-	edit, err := ownerLimitEdit(nil, nil, budgetRequests, (*UpdateRateLimitRequest)(req.RateLimit), false)
+	edit, err := OwnerLimitEdit(nil, nil, budgetRequests, (*UpdateRateLimitRequest)(req.RateLimit), false)
 	if err != nil {
 		SendError(ctx, 400, err.Error())
 		return
@@ -3878,7 +3835,7 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 		if err != nil {
 			return err
 		}
-		edit, err := ownerLimitEdit(stored.Budgets, stored.RateLimit, budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
+		edit, err := OwnerLimitEdit(stored.Budgets, stored.RateLimit, budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
 		if err != nil {
 			return err
 		}

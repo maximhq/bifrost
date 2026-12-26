@@ -1089,6 +1089,82 @@ func TestPagesOfModelConfigsHoldLimitsAndRowsOnce(t *testing.T) {
 	})
 }
 
+// TestARegisteredOwnersKeptRowsAreInNoList checks an owner a build adds with RegisterLimitOwner: its limit is one with
+// windows, the budgets and the rate limit its rows still name are read by no list, and an owner that takes one of their
+// IDs gets it empty. The rate limit is in the lists until the build made the limit from it.
+func TestARegisteredOwnersKeptRowsAreInNoList(t *testing.T) {
+	const clubs = "clubs"
+	owners, kept := slices.Clone(limitOwners), registeredKeptLimits
+	t.Cleanup(func() { limitOwners, registeredKeptLimits = owners, kept })
+	require.False(t, OwnerLimitIsStored("club"))
+	require.False(t, ShownAsBudgets("club"))
+	RegisterLimitOwner("club", "business_unit_id")
+	RegisterLimitOwner("club", "business_unit_id")
+	require.Len(t, limitOwners, len(owners)+1, "an owner is registered once")
+	RegisterKeptLimits(KeptLimits{Migration: "convert_clubs", RateLimits: []string{clubs}})
+	require.True(t, OwnerLimitIsStored("club"))
+	require.True(t, ShownAsBudgets("club"))
+
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		store := &RDBConfigStore{logger: testMigrationLogger}
+		store.db.Store(raw)
+		lists := func() (budgets, rates []string) {
+			bs, err := store.GetBudgets(ctx)
+			require.NoError(t, err)
+			for _, b := range bs {
+				budgets = append(budgets, b.ID)
+			}
+			rs, err := store.GetRateLimits(ctx)
+			require.NoError(t, err)
+			for _, r := range rs {
+				rates = append(rates, r.ID)
+			}
+			return budgets, rates
+		}
+		s.budget("b-alone", "1d", 1, 0, time.Hour)
+		s.budget("b-club", "1d", 5, 2, time.Hour)
+		require.NoError(t, db.Table("governance_budgets").Where("id = ?", "b-club").Update("business_unit_id", "chess").Error)
+		s.rate("r-alone", "1d", 0, "", 0, time.Hour)
+		s.rate("r-club", "1d", 30, "", 0, time.Hour)
+		budgets, rates := lists()
+		require.Equal(t, []string{"b-alone"}, budgets)
+		require.ElementsMatch(t, []string{"r-alone", "r-club"}, rates, "no club names a rate limit whose limit was made yet")
+
+		type club struct {
+			ID          string `gorm:"primaryKey;type:varchar(255)"`
+			RateLimitID *string
+		}
+		require.NoError(t, db.AutoMigrate(&club{}))
+		t.Cleanup(func() { _ = db.Migrator().DropTable(clubs) })
+		require.NoError(t, db.Create(&club{ID: "chess", RateLimitID: new("r-club")}).Error)
+		require.NoError(t, RunSingleMigration(ctx, nil, raw, testMigrationLogger, &migrator.Migration{ID: "convert_clubs", Migrate: func(*gorm.DB) error { return nil }}))
+		require.NoError(t, FollowKeptLimits(ctx, raw))
+		budgets, rates = lists()
+		require.Equal(t, []string{"b-alone"}, budgets)
+		require.Equal(t, []string{"r-alone"}, rates)
+
+		// The limit of an owner a build adds is shown with budgets that name that owner.
+		limit := &tables.TableLimit{ID: "l-club", Scope: "club", ScopeID: new("chess"), Model: "*"}
+		require.NoError(t, db.Create(limit).Error)
+		require.NoError(t, db.Omit("Limit").Create(&tables.TableLimitWindow{ID: "w-club", LimitID: limit.ID, ResetPeriod: "1d", MaxCost: new(5.0)}).Error)
+		shown, err := ShownOwnerLimits(ctx, raw, "club", []string{"chess", "go"})
+		require.NoError(t, err)
+		require.Len(t, shown, 1)
+		require.Len(t, shown["chess"].Budgets, 1)
+		require.Equal(t, []any{"w-club", new("chess")}, []any{shown["chess"].Budgets[0].ID, shown["chess"].Budgets[0].BusinessUnitID})
+
+		require.NoError(t, ReleaseKeptLimits(ctx, raw, []string{"b-club"}, []string{"r-club"}))
+		budgets, rates = lists()
+		require.ElementsMatch(t, []string{"b-alone", "b-club", "w-club"}, budgets, "the limit is in the lists as what shows it")
+		require.ElementsMatch(t, []string{"r-alone", "r-club"}, rates)
+		released, err := store.GetBudget(ctx, "b-club")
+		require.NoError(t, err)
+		require.Zero(t, released.CurrentUsage)
+		require.Nil(t, released.BusinessUnitID)
+	})
+}
+
 // TestAPageOfModelConfigsReadsOnlyItsLimits checks Postgres reads a page of the model config list in the order of an
 // index, and no limit but the page's, for a caller whose visibility is restricted too, and one owner's by the index of
 // their place.
