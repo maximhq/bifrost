@@ -40,3 +40,11 @@ Dual-licensed `MPL-2.0 OR Apache-2.0`. Bifrost elects the **Apache-2.0** option;
 ---
 
 *This file covers MPL-2.0 attribution only. It is not a complete open-source license inventory and is not a substitute for legal review.*
+
+## Complete license inventory (binary distributions)
+
+Each gateway container image and each release binary ships with a generated `THIRD_PARTY_LICENSES.txt`. It lists every Go module compiled into that binary and every npm package in the dashboard's production dependency tree, with versions and the license and notice files each one distributes. In the container images it is at `/licenses/THIRD_PARTY_LICENSES.txt`, beside `LICENSE` and this file. For release binaries it is published beside the binary for each platform.
+
+The Linux release binaries are linked statically and contain portions of the GNU C Library (glibc), which is covered by the GNU Lesser General Public License, version 2.1. Their inventory carries that notice, the license text, glibc's own copyright notices, and where to get the library source for relinking. The container images link musl instead, under the MIT license, and their inventory carries its notice.
+
+The file is produced at build time by `transports/third-party-licenses.sh` and `ui/scripts/thirdPartyLicenses.mjs`, from the dependency set of the binary being built, so it is not checked in.

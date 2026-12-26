@@ -14,17 +14,21 @@ import {
 	renameSync,
 	rmSync,
 	unlinkSync,
+	writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { Readable } from "stream";
 
 const BASE_URL = "https://downloads.getmaxim.ai";
-const REQUEST_TIMEOUT_MS = 30_000; // checksum fetch
+const REQUEST_TIMEOUT_MS = 30_000; // checksum and license inventory fetch
 
 // First release whose binaries ship with a .sha256 file. Older releases were
 // published without one, so a missing checksum is only tolerated below this.
 const CHECKSUM_REQUIRED_SINCE = "v2.3.3";
+
+// License texts of everything compiled into the binary, published beside it.
+const NOTICES_FILE = "THIRD_PARTY_LICENSES.txt";
 
 function isTransportVersionFlag(arg) {
 	const eq = arg.indexOf("=");
@@ -370,7 +374,7 @@ function removeAbandonedDownloads(dir, binaryName) {
 	}
 	for (const name of names) {
 		const match = /\.download-(\d+)-\d+$/.exec(name);
-		if (!match || !name.startsWith(`${binaryName}-`)) {
+		if (!match || !(name.startsWith(`${binaryName}-`) || name.startsWith(`${NOTICES_FILE}.`))) {
 			continue;
 		}
 		const pid = Number(match[1]);
@@ -382,6 +386,29 @@ function removeAbandonedDownloads(dir, binaryName) {
 			unlinkSync(join(dir, name));
 		} catch {
 			// another launcher removed it first
+		}
+	}
+}
+
+// Keeps the release's third-party license inventory beside the binary downloaded from binaryUrl.
+// Best effort: releases before the inventory have none, and a text file that cannot be fetched
+// must not stop the gateway from starting. Nothing partial is left in dir.
+async function keepThirdPartyNotices(binaryUrl, dir) {
+	const dest = join(dir, NOTICES_FILE);
+	const temp = `${dest}.download-${process.pid}-${Date.now()}`;
+	try {
+		const url = binaryUrl.slice(0, binaryUrl.lastIndexOf("/") + 1) + NOTICES_FILE;
+		const res = await fetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+		if (!res.ok) {
+			return;
+		}
+		writeFileSync(temp, await res.text());
+		renameSync(temp, dest);
+	} catch {
+		try {
+			unlinkSync(temp);
+		} catch {
+			// never written
 		}
 	}
 }
@@ -562,6 +589,9 @@ function formatBytes(bytes) {
 				throw err;
 			}
 			console.log(`✅ Downloaded binary to ${binaryPath}`);
+			if (namedVersionFound) {
+				await keepThirdPartyNotices(downloadUrls[i], bifrostBinDir);
+			}
 
 			// Add a small delay to ensure file is fully written and not busy
 			await new Promise((resolve) => setTimeout(resolve, 100));

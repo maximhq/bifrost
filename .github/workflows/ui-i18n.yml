@@ -42,3 +42,8 @@ jobs:
       - name: Run i18n check
         working-directory: ./ui
         run: npm run i18n:check
+
+      # The script builds the UI part of the license inventory shipped with the gateway.
+      - name: Test the UI license inventory script
+        working-directory: ./ui
+        run: npx vitest run scripts/thirdPartyLicenses.test.ts

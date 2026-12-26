@@ -19,6 +19,9 @@
   RUN npm run build-enterprise
   # Skip the copy-build step since we'll copy the files in the Go build stage
 
+  # License inventory of the UI packages; the Go build stage merges it into THIRD_PARTY_LICENSES.txt
+  RUN node scripts/thirdPartyLicenses.mjs /tmp/third-party-licenses-ui.txt
+
   # --- Go Build Stage: Compile the Go binary using local modules ---
   FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
   WORKDIR /build
@@ -63,6 +66,11 @@
   # Verify build succeeded
   RUN test -f /app/main || (echo "Build failed" && exit 1)
 
+  # License inventory of everything linked into the binary; the runtime stage ships it under /licenses
+  COPY --from=ui-builder /tmp/third-party-licenses-ui.txt /tmp/third-party-licenses-ui.txt
+  RUN LICENSE_BUILD_TAGS=sqlite_static LICENSE_STATIC_LIBC=musl \
+    sh ./transports/third-party-licenses.sh ./transports/bifrost-http /app/THIRD_PARTY_LICENSES.txt /tmp/third-party-licenses-ui.txt
+
   # --- Runtime Stage: Minimal runtime image ---
   FROM alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
   WORKDIR /app
@@ -77,6 +85,10 @@
   # Create data directory and set up user
   COPY --from=builder /app/main .
   COPY --from=builder /build/transports/docker-entrypoint.sh .
+
+  # Bifrost's license, the notices file and the generated third-party license inventory
+  COPY LICENSE THIRD_PARTY_NOTICES.md /licenses/
+  COPY --from=builder /app/THIRD_PARTY_LICENSES.txt /licenses/
 
   # Getting arguments
   ARG ARG_APP_PORT=8080

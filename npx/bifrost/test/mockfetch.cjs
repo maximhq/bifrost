@@ -1,7 +1,8 @@
 // Preload for bin.test.js (node --require, which every supported Node accepts): replaces fetch so
 // bin.js talks to an in-memory download server.
 // BIFROST_TEST_SCENARIO is JSON: { latest, checksum: "match" | "mismatch" | "missing" | "malformed" |
-// "unavailable" | "unreachable" | "body-error", removeCached: "before-read" | "after-read", cachedPath }. removeCached
+// "unavailable" | "unreachable" | "body-error", notices: "present" | "unavailable" | "unreachable" | "body-error" (the
+// release's third-party license inventory; anything else is a release published without one), removeCached: "before-read" | "after-read", cachedPath }. removeCached
 // stands in for a second launcher deleting the cached binary while this one is checking it.
 const { createHash } = require("crypto");
 const fs = require("fs");
@@ -41,6 +42,24 @@ globalThis.fetch = async (url, init = {}) => {
 				return new Response(`${"0".repeat(64)}  bifrost-http\n`);
 			case "malformed":
 				return new Response("<html>not a checksum</html>");
+			case "unavailable":
+				return new Response("unavailable", { status: 503 });
+			case "unreachable":
+				throw new TypeError("fetch failed");
+			case "body-error":
+				return new Response(new ReadableStream({ start: (controller) => controller.error(new Error("socket hang up")) }));
+			default:
+				return new Response("not found", { status: 404 });
+		}
+	}
+	if (target.endsWith("/THIRD_PARTY_LICENSES.txt")) {
+		// Published beside the binary, so only that directory answers.
+		if (!/\/bifrost\/[^/]+\/[^/]+\/[^/]+\/THIRD_PARTY_LICENSES\.txt$/.test(target)) {
+			return new Response("not found", { status: 404 });
+		}
+		switch (scenario.notices) {
+			case "present":
+				return new Response("BIFROST_TEST_THIRD_PARTY_NOTICES\n");
 			case "unavailable":
 				return new Response("unavailable", { status: 503 });
 			case "unreachable":
