@@ -897,9 +897,8 @@ type Config struct {
 	SharedTables *SharedTables
 
 	// Process-wide feature flag store. Flags are code-declared via
-	// featureflags.Register; this struct holds the effective state with
-	// layered overrides (DB then file). May be wired with a SyncDelegate
-	// by enterprise for cluster-wide gossip.
+	// featureflags.Register; this struct answers the effective state from
+	// the saved overrides in the live store and the values config.json pins.
 	FeatureFlags *featureflags.Store
 
 	// Catalog managers
@@ -1360,8 +1359,8 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	}
 	// Register feature flags before any file/DB-driven init so the
 	// registry is populated even when config.json is absent. initFeatureFlags
-	// (called below) hydrates DB overrides and applies file overrides; both
-	// depend on the registry being populated to surface flags correctly.
+	// (called below) pins the values the file sets, which depends on the
+	// registry being populated to surface flags correctly.
 	if err := registerFeatureFlags(ctx); err != nil {
 		logger.Error("failed to register feature flags: %v", err)
 	}
@@ -9090,12 +9089,9 @@ func initSkillsObjectStore(ctx context.Context, config *Config, logStoreConfig *
 	return nil
 }
 
-// initFeatureFlags constructs the feature flag store and applies overrides
-// in precedence order: DB first (Hydrate), then config.json file (ApplyFile,
-// which marks the entry as locked so it cannot be toggled via the UI).
-// Errors from configstore are logged and ignored so a transient DB hiccup
-// at boot does not block startup; the store falls back to defaults +
-// file overrides.
+// initFeatureFlags constructs the feature flag store over the live store's
+// records, which loadLiveStore loads later, and pins the flags config.json
+// sets, so they cannot be toggled via the UI.
 func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigData) error {
 	if config.boot != nil {
 		config.boot.featureFlags = configData.FeatureFlags
@@ -9111,23 +9107,6 @@ func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigDat
 		return fmt.Errorf("failed to initialize feature flags: %w", err)
 	}
 	config.FeatureFlags = store
-
-	if config.ConfigStore != nil {
-		rows, err := config.ConfigStore.ListFeatureFlags(ctx)
-		if err != nil {
-			logger.Warn("[featureflags] hydrate from configstore failed: %v", err)
-		} else {
-			hydration := make([]featureflags.HydrationRow, 0, len(rows))
-			for _, row := range rows {
-				hydration = append(hydration, featureflags.HydrationRow{
-					ID:        row.ID,
-					Enabled:   row.Enabled,
-					UpdatedAt: row.UpdatedAt,
-				})
-			}
-			store.Hydrate(hydration)
-		}
-	}
 
 	if configData != nil && configData.FeatureFlags != nil {
 		for id, val := range configData.FeatureFlags.Flags {

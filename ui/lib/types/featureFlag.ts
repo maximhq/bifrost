@@ -1,7 +1,7 @@
-// FeatureFlagSource mirrors the Go featureflags.Source enum. The four
+// FeatureFlagSource mirrors the Go featureflags.Source enum. The three
 // layers are surfaced in the UI so operators can see exactly why a flag is
 // on or off (e.g. a "file" badge means values.yaml or config.json pinned it).
-export type FeatureFlagSource = "default" | "db" | "remote" | "file";
+export type FeatureFlagSource = "default" | "db" | "file";
 
 export interface FeatureFlagStatus {
 	// id is the stable identifier used by code (useFeatureFlag(id)), the

@@ -40745,7 +40745,6 @@
                             "enum": [
                               "default",
                               "db",
-                              "remote",
                               "file"
                             ],
                             "description": "Where the effective value comes from"
@@ -40866,7 +40865,6 @@
                       "enum": [
                         "default",
                         "db",
-                        "remote",
                         "file"
                       ],
                       "description": "Where the effective value comes from"
