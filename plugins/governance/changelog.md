@@ -1,3 +1,4 @@
+- fix: a response the gateway cache served (direct or semantic hit) counts as a request but charges no tokens to token rate limits, since no provider ran; budgets are unchanged
 - feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
 - feat: the Codex passthrough model list is filtered to the caller's allowed models
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
