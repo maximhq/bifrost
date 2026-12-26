@@ -66,6 +66,16 @@ docker build \
 
 echo "Build complete: ${IMAGE_TAG}"
 
+# The image must carry Bifrost's license, the notices file and the generated inventory
+# with both its Go and its UI section.
+echo "Checking license files in the image..."
+if ! docker run --rm --platform "${PLATFORM}" --entrypoint /bin/sh "${IMAGE_TAG}" -c \
+  'test -s /licenses/LICENSE && test -s /licenses/THIRD_PARTY_NOTICES.md && grep -q "^Go modules compiled into the gateway binary$" /licenses/THIRD_PARTY_LICENSES.txt && grep -q "^npm packages bundled into the dashboard UI$" /licenses/THIRD_PARTY_LICENSES.txt'; then
+  echo "ERROR: the image is missing license files under /licenses"
+  exit 1
+fi
+echo "License files present"
+
 # Start docker-compose services (Postgres, Weaviate, Redis, Qdrant)
 echo ""
 echo "=== Starting docker-compose services ==="
