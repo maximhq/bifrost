@@ -117669,8 +117669,12 @@
               },
               "batch_gcs_config": {
                 "type": "object",
-                "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names.",
+                "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names. A virtual-key caller gets no bucket from a key that lists none unless allow_any_bucket is set.",
                 "properties": {
+                  "allow_any_bucket": {
+                    "type": "boolean",
+                    "description": "With no buckets listed, let virtual-key callers name any Cloud Storage bucket the key's credentials reach. Without it, a key that lists no buckets refuses caller-named gs:// locations in virtual-key file and batch requests and request bodies. The raw /vertex passthrough route and large payload bodies are not checked. Has no effect on a key that lists buckets."
+                  },
                   "buckets": {
                     "type": "array",
                     "items": {

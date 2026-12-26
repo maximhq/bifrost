@@ -700,7 +700,30 @@ Omit `service_account_email` to call Vertex AI as the federated principal direct
 
 **Files and Batch API - GCS bucket list:**
 
-`batch_gcs_config` lists the Cloud Storage buckets a key serves for file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `jobs` and `jobs/` both mean objects under `jobs/`. A request for any other location is refused with a `403` before Bifrost reads or writes Cloud Storage. Batch results first look up the job on Vertex to learn its output folder. The list also covers every value that starts with `gs://` in a request body Bifrost sends to Vertex, whatever the model (Gemini, Claude, Mistral, an OpenAI-compatible endpoint, Veo, Imagen or embeddings), streamed or not, such as a file input on chat, Responses, Interactions, token counting or embeddings, a Veo or Imagen input, and a Veo or Imagen output folder. A body Bifrost cannot read (not JSON, or nested deeper than 128 levels) that could spell `gs:` is refused with a `403`. The list covers `gs://` locations only: BigQuery tables (`bq://`) and `https://` URLs are not checked against it. A batch job's input file is read and each of its lines is checked the same way; an input over 100 MiB, or one named with a wildcard, is refused with a `400`. Bifrost checks an input file when the job is submitted, but Vertex reads it by name when the job runs, so a writer of a listed bucket can change it in between: list only buckets whose writers you trust to choose any location the job's identity can read. Large payload mode streams the request body to Vertex without reading it, so `gs://` URIs in that body are not checked. The raw `/vertex` passthrough route is not checked either. A key that lists no buckets accepts whichever bucket the request names.
+`batch_gcs_config` lists the Cloud Storage buckets a key serves for file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `jobs` and `jobs/` both mean objects under `jobs/`. A request for any other location is refused with a `403` before Bifrost reads or writes Cloud Storage. Batch results first look up the job on Vertex to learn its output folder. The list also covers every value that starts with `gs://` in a request body Bifrost sends to Vertex, whatever the model (Gemini, Claude, Mistral, an OpenAI-compatible endpoint, Veo, Imagen or embeddings), streamed or not, such as a file input on chat, Responses, Interactions, token counting or embeddings, a Veo or Imagen input, and a Veo or Imagen output folder. A body Bifrost cannot read (not JSON, or nested deeper than 128 levels) that could spell `gs:` is refused with a `403`. The list covers `gs://` locations only: BigQuery tables (`bq://`) and `https://` URLs are not checked against it. A batch job's input file is read and each of its lines is checked the same way; an input over 100 MiB, or one named with a wildcard, is refused with a `400`. Bifrost checks an input file when the job is submitted, but Vertex reads it by name when the job runs, so a writer of a listed bucket can change it in between: list only buckets whose writers you trust to choose any location the job's identity can read. Large payload mode streams the request body to Vertex without reading it, so `gs://` URIs in that body are not checked. The raw `/vertex` passthrough route is not checked either.
+
+**Which Cloud Storage locations virtual-key requests may name.** Vertex reads and writes Cloud Storage with the key's own Google credentials, so a request made with a virtual key may name only the locations a key allows.
+
+- A key that lists buckets in `batch_gcs_config.buckets` accepts only those buckets, inside the prefix when one is set, for every caller.
+- A key that lists no buckets refuses every Cloud Storage location a virtual-key request names, with a 403 that names the bucket, `batch_gcs_config.buckets` and `batch_gcs_config.allow_any_bucket`. This covers file upload, list, retrieve, delete and content, a batch job's input, output and inline records, batch results, and every `gs://` value in the body Bifrost sends to Vertex for any model.
+- To keep accepting any bucket on a key that lists none, set `allow_any_bucket`. It has no effect on a key that lists buckets.
+- Bifrost logs one warning per Vertex provider at startup, naming such keys: `provider vertex keys "<names>" list no buckets in batch_gcs_config: virtual-key requests that name a Cloud Storage location with these keys are refused; list the buckets in batch_gcs_config.buckets, or set batch_gcs_config.allow_any_bucket to accept any bucket (both through config.json or the API)`.
+- When several keys could serve a request, Bifrost picks only among the keys that allow every location it names, read from the body built for each key, as when the request is sent. A request pinned to one key is checked on that key.
+- A request without a virtual key (direct keys, no governance) keeps the old behavior: a key that lists no buckets accepts whichever bucket the request names.
+- Not checked: the raw `/vertex` passthrough route, a request body in large payload mode, and the GenAI route's body sent as written.
+- Upgrading: after the upgrade, a virtual-key request that names a bucket on a key with no list gets a 403 until the key lists the bucket or sets `allow_any_bucket`. Both are set through `config.json` or the API. In a cluster, upgrade every node before relying on the refusal: a node on an older version accepts any bucket.
+
+```json
+{
+  "vertex_key_config": {
+    "project_id": "my-gcp-project",
+    "region": "us-central1",
+    "batch_gcs_config": {
+      "allow_any_bucket": true
+    }
+  }
+}
+```
 
 ```json
 {

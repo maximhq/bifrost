@@ -173,7 +173,7 @@ func (provider *VertexProvider) CachedContentCreate(ctx *schemas.BifrostContext,
 		}
 	}
 	// Cached contents carry fileData.fileUri parts Vertex reads with the key's credentials.
-	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+	if refusal := callerBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
 		return nil, refusal
 	}
 
@@ -423,7 +423,7 @@ func (provider *VertexProvider) cachedContentUpdateByKey(ctx *schemas.BifrostCon
 			return nil, 0, providerUtils.NewBifrostOperationError("failed to marshal cached content update body", marshalErr)
 		}
 	}
-	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+	if refusal := callerBodyGCSRefusal(ctx, key, jsonBody); refusal != nil {
 		return nil, 0, refusal
 	}
 

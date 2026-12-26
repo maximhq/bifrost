@@ -26,6 +26,7 @@ import (
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
 	"github.com/stretchr/testify/assert"
@@ -6596,6 +6597,81 @@ func BenchmarkNarrowCallerStorageKeys(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		narrowCallerStorageKeys(ctx, provider, req, keys)
+	}
+}
+
+// TestNarrowCallerStorageKeysVertex pins selection through the seam and the real Vertex hook: of a
+// pool [no list, listed, opt-out], a virtual-key caller naming a bucket outside the list keeps only the
+// opt-out key, one naming a listed location keeps the listed and opt-out keys, and a caller without a
+// virtual key keeps every key.
+func TestNarrowCallerStorageKeysVertex(t *testing.T) {
+	restricted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	restricted.RestrictCallerStorageLocations()
+	open := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	config := &schemas.ProviderConfig{}
+	config.CheckAndSetDefaults()
+	vp, err := vertex.NewVertexProvider(config, nil)
+	require.NoError(t, err)
+	keys := []schemas.Key{{ID: "open"},
+		{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}},
+		{ID: "opt-out", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{AllowAnyBucket: true}}}}
+	chat := func(fileURL string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+				{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileURL: new(fileURL)}}}}}}}}
+	}
+	ids := func(keys []schemas.Key) []string {
+		var out []string
+		for _, key := range keys {
+			out = append(out, key.ID)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"opt-out"}, ids(narrowCallerStorageKeys(restricted, vp, chat("gs://other-bucket/a.pdf"), keys)))
+	assert.Equal(t, []string{"listed", "opt-out"}, ids(narrowCallerStorageKeys(restricted, vp, chat("gs://team-files/a.pdf"), keys)))
+	assert.Equal(t, []string{"open", "listed", "opt-out"}, ids(narrowCallerStorageKeys(open, vp, chat("gs://other-bucket/a.pdf"), keys)))
+}
+
+// BenchmarkNarrowCallerStorageKeysRealPath measures a chat request with a 512 KiB inline image and
+// no location through the seam and the real Vertex hook: a provider without the hook, a pool whose
+// keys agree, a mixed pool, and the same mixed pool from a caller without a virtual key.
+func BenchmarkNarrowCallerStorageKeysRealPath(b *testing.B) {
+	plain := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.RestrictCallerStorageLocations()
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: new("describe this")},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64," + strings.Repeat("QUJD", 128<<10)}},
+		}}}},
+	}}
+	config := &schemas.ProviderConfig{}
+	config.CheckAndSetDefaults()
+	vp, err := vertex.NewVertexProvider(config, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	listed := func(id string) schemas.Key {
+		return schemas.Key{ID: id, VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}}
+	}
+	optOut := schemas.Key{ID: "c", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{AllowAnyBucket: true}}}
+	for _, bc := range []struct {
+		name     string
+		ctx      *schemas.BifrostContext
+		provider schemas.Provider
+		keys     []schemas.Key
+	}{
+		{"provider without the hook", ctx, struct{ schemas.Provider }{}, []schemas.Key{{ID: "a"}, {ID: "b"}}},
+		{"vertex, keys agree", ctx, vp, []schemas.Key{listed("a"), listed("b")}},
+		{"vertex, mixed pool", ctx, vp, []schemas.Key{{ID: "a"}, listed("b"), optOut}},
+		{"vertex, mixed pool, no virtual key", plain, vp, []schemas.Key{{ID: "a"}, listed("b"), optOut}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				narrowCallerStorageKeys(bc.ctx, bc.provider, req, bc.keys)
+			}
+		})
 	}
 }
 

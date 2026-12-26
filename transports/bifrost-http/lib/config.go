@@ -1566,7 +1566,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	for _, problem := range unresolvedInjectedTools(config.boot.providers, config.boot.mcpClientExists) {
 		logger.Warn("%s; requests to this provider are sent without it until the client exists", problem)
 	}
-	for _, line := range bedrockKeysRefusingCallerBuckets(config.boot.providers, config.boot.providerKeys) {
+	for _, line := range keysRefusingCallerBuckets(config.boot.providers, config.boot.providerKeys) {
 		logger.Warn("%s", line)
 	}
 	// 7. Webhook endpoints
@@ -10915,26 +10915,65 @@ func unresolvedInjectedTools(providers map[schemas.ModelProvider]configstore.Pro
 	return problems
 }
 
-// bedrockKeysRefusingCallerBuckets returns one line per Bedrock provider (or custom provider built
-// on it) naming its keys that list no buckets in batch_s3_config and do not set allow_any_bucket.
-// Such a key refuses every S3 location a virtual-key caller names (file, batch and s3:// media
-// requests), so operators who relied on naming buckets per request learn at boot which keys
+// callerBucketRule names, for one provider type, where a key lists the buckets a virtual-key caller
+// may name and how a key with no list opts out of the list.
+type callerBucketRule struct {
+	base     schemas.ModelProvider
+	config   string // the key's bucket config, as config.json spells it
+	location string // what a request names, for the warning
+	allows   func(key schemas.Key) bool
+}
+
+// callerBucketRules are the provider types whose keys refuse every storage location a virtual-key
+// caller names when they list no buckets and do not set allow_any_bucket.
+var callerBucketRules = []callerBucketRule{
+	{base: schemas.Bedrock, config: "batch_s3_config", location: "an S3 location", allows: func(key schemas.Key) bool {
+		return key.BedrockKeyConfig != nil && key.BedrockKeyConfig.BatchS3Config != nil &&
+			(len(key.BedrockKeyConfig.BatchS3Config.Buckets) > 0 || key.BedrockKeyConfig.BatchS3Config.AllowAnyBucket)
+	}},
+	{base: schemas.Vertex, config: "batch_gcs_config", location: "a Cloud Storage location", allows: func(key schemas.Key) bool {
+		return key.VertexKeyConfig != nil && key.VertexKeyConfig.BatchGCSConfig != nil &&
+			(len(key.VertexKeyConfig.BatchGCSConfig.Buckets) > 0 || key.VertexKeyConfig.BatchGCSConfig.AllowAnyBucket)
+	}},
+}
+
+// keysRefusingCallerBuckets returns one line per provider (or custom provider built on one) that a
+// rule in callerBucketRules covers, naming its keys that list no buckets and do not set
+// allow_any_bucket. Such a key refuses every storage location a virtual-key caller names (file, batch
+// and media requests), so operators who relied on naming buckets per request learn at boot which keys
 // changed and the two ways to allow them. keys are boot's, held apart from the provider configs.
 // Lines and names are sorted so the boot log is stable.
+func keysRefusingCallerBuckets(providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) []string {
+	var lines []string
+	for _, rule := range callerBucketRules {
+		lines = append(lines, rule.keysRefusing(providers, keys)...)
+	}
+	sort.Strings(lines)
+	return lines
+}
+
+// bedrockKeysRefusingCallerBuckets is keysRefusingCallerBuckets for Bedrock providers alone.
 func bedrockKeysRefusingCallerBuckets(providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) []string {
+	lines := callerBucketRules[0].keysRefusing(providers, keys)
+	sort.Strings(lines)
+	return lines
+}
+
+// keysRefusing returns the rule's warning line for each provider of its type with keys that list no
+// buckets and do not set allow_any_bucket (see keysRefusingCallerBuckets).
+func (rule callerBucketRule) keysRefusing(providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) []string {
 	var lines []string
 	for provider, config := range providers {
 		base := provider
 		if config.CustomProviderConfig != nil && config.CustomProviderConfig.BaseProviderType != "" {
 			base = config.CustomProviderConfig.BaseProviderType
 		}
-		if base != schemas.Bedrock {
+		if base != rule.base {
 			continue
 		}
 		var names []string
 		for _, key := range keys[provider] {
-			if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.BatchS3Config != nil &&
-				(len(key.BedrockKeyConfig.BatchS3Config.Buckets) > 0 || key.BedrockKeyConfig.BatchS3Config.AllowAnyBucket) {
+			if rule.allows(key) {
 				continue
 			}
 			names = append(names, strconv.Quote(key.Name))
@@ -10943,9 +10982,9 @@ func bedrockKeysRefusingCallerBuckets(providers map[schemas.ModelProvider]config
 			continue
 		}
 		sort.Strings(names)
-		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in batch_s3_config: virtual-key requests that name an S3 location with these keys are refused; list the buckets in batch_s3_config.buckets, or set batch_s3_config.allow_any_bucket to accept any bucket (both through config.json or the API)", provider, strings.Join(names, ", ")))
+		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in %s: virtual-key requests that name %s with these keys are refused; list the buckets in %s.buckets, or set %s.allow_any_bucket to accept any bucket (both through config.json or the API)",
+			provider, strings.Join(names, ", "), rule.config, rule.location, rule.config, rule.config))
 	}
-	sort.Strings(lines)
 	return lines
 }
 

@@ -297,6 +297,8 @@ export const gcsBucketConfigSchema = z.object({
 
 export const batchGCSConfigSchema = z.object({
 	buckets: z.array(gcsBucketConfigSchema).optional(),
+	// Set in config.json or the API; the form has no control yet, so it only carries the value.
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // Vertex key config schema
