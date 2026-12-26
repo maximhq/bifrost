@@ -2656,6 +2656,7 @@ func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, key
 
 		// Parse JSONL content - each line is a separate result
 		var results []schemas.BatchResultItem
+		native := ctx.Value(schemas.BifrostContextKeyIntegrationType) == "anthropic"
 
 		parseResult := providerUtils.ParseJSONL(body, func(line []byte) error {
 			var anthropicResult AnthropicBatchResultItem
@@ -2677,6 +2678,10 @@ func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, key
 				resultItem.Error = &schemas.BatchResultError{
 					Code:    anthropicResult.Result.Error.Type,
 					Message: anthropicResult.Result.Error.Message,
+				}
+				if native {
+					// The SDK needs the nested error, including any provider-specific details.
+					resultItem.Error.NativeErrorResponse = providerUtils.GetJSONField(line, "result.error").Raw
 				}
 			}
 

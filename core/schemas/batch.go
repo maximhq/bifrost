@@ -445,8 +445,9 @@ type BatchResultData struct {
 
 // BatchResultError represents an error for a single batch request.
 type BatchResultError struct {
-	Code    string `json:"code,omitempty"`
-	Message string `json:"message,omitempty"`
+	Code                string `json:"code,omitempty"`
+	Message             string `json:"message,omitempty"`
+	NativeErrorResponse string `json:"-"` // Original error envelope for provider-native batch downloads.
 }
 
 // BifrostBatchResultsResponse represents the response from retrieving batch results.

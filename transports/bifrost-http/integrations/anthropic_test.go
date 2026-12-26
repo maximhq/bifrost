@@ -3,10 +3,13 @@ package integrations
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
@@ -18,6 +21,161 @@ import (
 	"github.com/tidwall/sjson"
 	"github.com/valyala/fasthttp"
 )
+
+func BenchmarkAnthropicBatchRetrieve(b *testing.B) {
+	for _, route := range CreateAnthropicBatchRouteConfigs("/anthropic", nil) {
+		if route.BatchRetrieveResponseConverter == nil {
+			continue
+		}
+		for _, tc := range []struct {
+			name string
+			url  *string
+		}{
+			{"pending", nil},
+			{"ready", schemas.Ptr("https://api.anthropic.com/v1/messages/batches/msgbatch_ready/results")},
+		} {
+			b.Run(tc.name, func(b *testing.B) {
+				resp := &schemas.BifrostBatchRetrieveResponse{ID: "msgbatch_ready", ResultsURL: tc.url}
+				resp.ExtraFields.Provider = schemas.Anthropic
+				b.ReportAllocs()
+				for b.Loop() {
+					_, _ = route.BatchRetrieveResponseConverter(nil, resp)
+				}
+			})
+		}
+	}
+}
+
+type anthropicBatchTestAccount struct{ directKeyTestAccount }
+
+func (a anthropicBatchTestAccount) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	keys, err := a.directKeyTestAccount.GetKeysForProvider(ctx, p)
+	for i := range keys {
+		keys[i].UseForBatchAPI = schemas.Ptr(true)
+	}
+	return keys, err
+}
+
+func TestAnthropicBatchResults(t *testing.T) {
+	const batches = "/v1/messages/batches"
+	const batch = batches + "/msgbatch_ready"
+	const ready = `{"id":"msgbatch_ready","type":"message_batch","processing_status":"ended","results_url":"https://api.anthropic.com/v1/messages/batches/msgbatch_ready/results"}`
+	const results = `{"custom_id":"one","result":{"type":"succeeded","message":{"id":"msg_1","content":[]}}}
+{"custom_id":"two","result":{"type":"errored","error":{"type":"error","error":{"type":"invalid_request_error","message":"invalid input"}}}}
+`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "sk-operator-anthropic" {
+			http.Error(w, "missing provider key", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + batches, "GET " + batch:
+			_, _ = w.Write([]byte(ready))
+		case "GET " + batches:
+			_, _ = w.Write([]byte(`{"data":[` + ready + `,{"id":"msgbatch_pending","results_url":null},{"id":"msgbatch_empty","results_url":""}],"has_more":false}`))
+		case "GET " + batch + "/results":
+			w.Header().Set("Content-Type", "application/x-jsonl")
+			_, _ = w.Write([]byte(results))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: anthropicBatchTestAccount{directKeyTestAccount{anthropicURL: upstream.URL}},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	NewAnthropicRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+
+	request := func(t *testing.T, path, body string) string {
+		t.Helper()
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetRequestURI("/anthropic" + path)
+		ctx.Request.Header.Set("x-api-key", "sk-bf-test")
+		if body != "" {
+			ctx.Request.Header.SetMethod(http.MethodPost)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.SetBodyString(body)
+		}
+		r.Handler(&ctx)
+		require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), "%s", ctx.Response.Body())
+		if strings.HasSuffix(path, "/results") {
+			require.Equal(t, "application/x-ndjson", string(ctx.Response.Header.ContentType()))
+		}
+		return string(ctx.Response.Body())
+	}
+	t.Run("create", func(t *testing.T) {
+		body := request(t, batches, `{"requests":[{"custom_id":"one","params":{"model":"claude-test","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}}]}`)
+		require.Equal(t, batch+"/results", gjson.Get(body, "results_url").String())
+	})
+	t.Run("list", func(t *testing.T) {
+		body := request(t, batches, "")
+		require.Equal(t, batch+"/results", gjson.Get(body, "data.0.results_url").String())
+		require.False(t, gjson.Get(body, "data.1.results_url").Exists())
+		require.Equal(t, `""`, gjson.Get(body, "data.2.results_url").Raw)
+	})
+	t.Run("retrieve", func(t *testing.T) {
+		body := request(t, batch, "")
+		require.Equal(t, batch+"/results", gjson.Get(body, "results_url").String())
+	})
+	t.Run("JSONL", func(t *testing.T) {
+		body := request(t, batch+"/results", "")
+		lines := strings.Split(strings.TrimSpace(body), "\n")
+		require.Len(t, lines, 2)
+		for i, want := range strings.Split(strings.TrimSpace(results), "\n") {
+			require.JSONEq(t, want, lines[i])
+		}
+	})
+}
+
+func TestAnthropicBatchListUsesVisibleRows(t *testing.T) {
+	const upstream = "https://api.anthropic.com/v1/messages/batches/msgbatch_1/results"
+	resp := &schemas.BifrostBatchListResponse{
+		Data: []schemas.BifrostBatchRetrieveResponse{
+			{ID: "msgbatch_1", ResultsURL: schemas.Ptr(upstream)},
+			{ID: "msgbatch_2", ResultsURL: schemas.Ptr(upstream)},
+			{ID: "../invalid", ResultsURL: schemas.Ptr(upstream)},
+		},
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			Provider:    schemas.Anthropic,
+			RawResponse: json.RawMessage(`{"data":[{"id":"hidden"}]}`),
+		},
+	}
+	for _, route := range CreateAnthropicBatchRouteConfigs("/anthropic", nil) {
+		if route.BatchListResponseConverter == nil {
+			continue
+		}
+		out, err := route.BatchListResponseConverter(nil, resp)
+		require.NoError(t, err)
+		list := out.(*anthropic.AnthropicBatchListResponse)
+		require.Len(t, list.Data, 3)
+		require.Equal(t, schemas.Ptr("/v1/messages/batches/msgbatch_1/results"), list.Data[0].ResultsURL)
+		require.Equal(t, schemas.Ptr("/v1/messages/batches/msgbatch_2/results"), list.Data[1].ResultsURL)
+		require.Nil(t, list.Data[2].ResultsURL)
+		require.Equal(t, schemas.Ptr(upstream), resp.Data[0].ResultsURL)
+		return
+	}
+	t.Fatal("missing Anthropic batch list route")
+}
+
+func TestAnthropicBatchResultsRejectPartialDownload(t *testing.T) {
+	row := schemas.BatchResultItem{CustomID: "one", Result: &schemas.BatchResultData{Type: "canceled"}}
+	resp := &schemas.BifrostBatchResultsResponse{Results: []schemas.BatchResultItem{row}}
+	resp.ExtraFields.ParseErrors = []schemas.BatchError{{Line: schemas.Ptr(2), Code: "parse_error"}}
+	body, err := anthropicBatchResults(resp)
+	require.Error(t, err)
+	require.Empty(t, body)
+
+	resp.ExtraFields.ParseErrors = nil
+	resp.Results = append(resp.Results, schemas.BatchResultItem{})
+	body, err = anthropicBatchResults(resp)
+	require.Error(t, err)
+	require.Empty(t, body)
+}
 
 func TestDocumentCitationsAnthropicRouteRoundTrip(t *testing.T) {
 	for _, streaming := range []bool{false, true} {

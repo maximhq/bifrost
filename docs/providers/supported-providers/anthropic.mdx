@@ -651,8 +651,11 @@ Legacy API using `/v1/complete` endpoint. Streaming not supported.
 - GET `/v1/messages/batches` - List
 - GET `/v1/messages/batches/{batch_id}` - Retrieve
 - POST `/v1/messages/batches/{batch_id}/cancel` - Cancel
+- GET `/v1/messages/batches/{batch_id}/results` - Download results
 
-**Response**: JSONL format with `{custom_id, result: {type, message}}`
+When results are available, the Anthropic integration returns a `results_url` relative to the SDK's base URL. For example, if the SDK uses `https://gateway.example.com/bifrost/anthropic`, it appends `/v1/messages/batches/{batch_id}/results` to that address. If you use HTTP directly, append the path to the same base URL and send the same credentials.
+
+The download contains one JSON object per line (JSONL). Match each `custom_id` to the original request and check `result.type` before reading `result.message` or `result.error`.
 
 **Status mapping**: `in_progress` → `InProgress`, `canceling` → `Cancelling`, `ended` → `Ended`
 

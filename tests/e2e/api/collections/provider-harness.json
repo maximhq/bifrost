@@ -17256,6 +17256,7 @@
             },
             {
               "name": "Anthropic: list batches",
+              "description": "Check each available batch results URL against the SDK base URL (#11700).",
               "request": {
                 "method": "GET",
                 "header": [
@@ -17289,7 +17290,12 @@
                     "exec": [
                       "pm.test('Anthropic list batches: 2xx', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(300); });",
                       "var j = pm.response.json();",
-                      "pm.test('Anthropic list batches: data is array', function () { pm.expect(j.data).to.be.an('array'); });"
+                      "pm.test('Anthropic list batches: data is array', function () { pm.expect(j.data).to.be.an('array'); });",
+                      "pm.test('Anthropic list batches: each results URL stays on the gateway', function () {",
+                      "  j.data.forEach(function (batch) {",
+                      "    if (batch.results_url) pm.expect(batch.results_url, batch.id).to.equal('/v1/messages/batches/' + encodeURIComponent(batch.id) + '/results');",
+                      "  });",
+                      "});"
                     ]
                   }
                 }
@@ -25584,6 +25590,7 @@
                       "pm.test('Anthropic create batch: type message_batch', function () { pm.expect(j.type).to.eql('message_batch'); });",
                       "pm.test('Anthropic create batch: has id', function () { pm.expect(j.id).to.be.a('string').and.not.empty; });",
                       "pm.test('Anthropic create batch: has processing_status', function () { pm.expect(j.processing_status).to.be.a('string').and.not.empty; });",
+                      "if (j.results_url) pm.test('Anthropic create batch: results stay on the gateway', function () { pm.expect(j.results_url).to.equal('/v1/messages/batches/' + encodeURIComponent(j.id) + '/results'); });",
                       "if (typeof j.id === 'string' && j.id) { pm.collectionVariables.set('anthropicBatchId', j.id); }"
                     ]
                   }
@@ -25637,7 +25644,8 @@
                       "pm.test('Anthropic retrieve batch: 2xx', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(300); });",
                       "var j = pm.response.json();",
                       "pm.test('Anthropic retrieve batch: type message_batch', function () { pm.expect(j.type).to.eql('message_batch'); });",
-                      "pm.test('Anthropic retrieve batch: id matches create', function () { pm.expect(j.id).to.eql(pm.collectionVariables.get('anthropicBatchId')); });"
+                      "pm.test('Anthropic retrieve batch: id matches create', function () { pm.expect(j.id).to.eql(pm.collectionVariables.get('anthropicBatchId')); });",
+                      "if (j.results_url) pm.test('Anthropic retrieve batch: results stay on the gateway', function () { pm.expect(j.results_url).to.equal('/v1/messages/batches/' + encodeURIComponent(j.id) + '/results'); });"
                     ]
                   }
                 }
@@ -201763,13 +201771,49 @@
           ]
         },
         {
-          "name": "155.16 [PREVIEW] anthropic message batch results for a settled batch are JSONL records (message batches)",
+          "name": "155.16a [PREVIEW] anthropic GET /anthropic/v1/messages/batches/{id} returns an SDK-relative batch results URL (message batches) - #11700",
           "request": {
             "method": "GET",
             "header": [
               {
-                "key": "Content-Type",
-                "value": "application/json"
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "url": "{{baseUrl}}/anthropic/v1/messages/batches/{{anthropicSettledBatchId}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('anthropicBatchResultsPath');",
+                  "pm.test('The settled batch supplies a results path under the SDK base URL', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var batch = pm.response.json();",
+                  "  pm.expect(batch.id).to.equal(pm.variables.get('anthropicSettledBatchId'));",
+                  "  pm.expect(batch.processing_status).to.equal('ended');",
+                  "  pm.expect(batch.results_url).to.equal('/v1/messages/batches/' + encodeURIComponent(batch.id) + '/results');",
+                  "  pm.collectionVariables.set('anthropicBatchResultsPath', batch.results_url);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "155.16b [PREVIEW] anthropic GET /results via the batch results URL returns JSONL records (message batches) - #11700",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/binary"
               },
               {
                 "key": "x-api-key",
@@ -201780,20 +201824,7 @@
                 "value": "2023-06-01"
               }
             ],
-            "url": {
-              "raw": "{{baseUrl}}/anthropic/v1/messages/batches/{{anthropicSettledBatchId}}/results",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "anthropic",
-                "v1",
-                "messages",
-                "batches",
-                "{{anthropicSettledBatchId}}",
-                "results"
-              ]
-            }
+            "url": "{{baseUrl}}/anthropic{{anthropicBatchResultsPath}}"
           },
           "event": [
             {
@@ -201801,12 +201832,15 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var lines = pm.response.text().split('\\n').filter(function (l) { return l.trim().length; });",
                   "pm.test('results are JSONL records with a custom_id and a result', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var lines = pm.response.text().split('\\n').filter(function (l) { return l.trim().length; });",
                   "  pm.expect(lines.length, 'no result lines: ' + pm.response.text().slice(0, 300)).to.be.above(0);",
-                  "  var r = JSON.parse(lines[0]);",
-                  "  pm.expect(r.custom_id, lines[0].slice(0, 300)).to.be.a('string');",
-                  "  pm.expect(r.result, lines[0].slice(0, 300)).to.be.an('object');",
+                  "  lines.forEach(function (line) {",
+                  "    var r = JSON.parse(line);",
+                  "    pm.expect(r.custom_id, line.slice(0, 300)).to.be.a('string');",
+                  "    pm.expect(r.result, line.slice(0, 300)).to.be.an('object');",
+                  "  });",
                   "});"
                 ]
               }
