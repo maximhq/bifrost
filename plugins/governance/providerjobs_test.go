@@ -808,9 +808,16 @@ func TestPreLLMHookRefusesVirtualKeyProviderObjectRequestsWithoutConfigStore(t *
 // failing on demand.
 type recordingObjectStore struct {
 	configstore.ConfigStore
-	fileLookups [][]string
-	failUpserts int
-	upserts     int
+	fileLookups   [][]string
+	objectLookups [][]string
+	failUpserts   int
+	upserts       int
+}
+
+// GetProviderObjectsByIDs records each ownership-row lookup and its ids before reading them.
+func (s *recordingObjectStore) GetProviderObjectsByIDs(ctx context.Context, ids []string) ([]*configstoreTables.TableProviderObject, error) {
+	s.objectLookups = append(s.objectLookups, append([]string(nil), ids...))
+	return s.ConfigStore.GetProviderObjectsByIDs(ctx, ids)
 }
 
 func (s *recordingObjectStore) GetProviderJobsByFileIDs(ctx context.Context, provider string, fileIDs []string) ([]*configstoreTables.TableProviderJob, error) {
@@ -2774,13 +2781,14 @@ func TestPostLLMHookRecordsInteractionsResponsesOnGeminiAndVertex(t *testing.T) 
 	for _, name := range providers {
 		configs = append(configs, buildProviderConfig(name, []string{"*"}))
 	}
-	plugin := newAccessTestPluginWithFixture(t, buildVirtualKeyWithProviders("vk-mcp-stamp", mcpTestVKValue, "interactions-responses", configs), nil, &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
+	configured := map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Gemini:    {},
 		schemas.Vertex:    {},
 		schemas.Anthropic: {},
 		schemas.Bedrock:   {},
 		"my-gemini":       {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini}},
-	}})
+	}
+	plugin := newAccessTestPluginWithFixture(t, buildVirtualKeyWithProviders("vk-mcp-stamp", mcpTestVKValue, "interactions-responses", configs), nil, &liveFixture{configuredProviders: configured})
 	plugin.configStore = store
 	owner := func(provider, id string) string {
 		rows, err := store.GetProviderObjectsByIDs(context.Background(), []string{configstoreTables.ProviderObjectID(configstoreTables.ProviderObjectKindResponse, provider, id)})
@@ -2831,6 +2839,24 @@ func TestPostLLMHookRecordsInteractionsResponsesOnGeminiAndVertex(t *testing.T) 
 	assert.Empty(t, owner("anthropic", "resp_anthropic_background"))
 	create(t, "bedrock", true, background(), false, "resp_bedrock_background")
 	assert.Empty(t, owner("bedrock", "resp_bedrock_background"))
+
+	// The recorded interaction belongs to its creator: another key's retrieve and delete of it are
+	// refused as not found, and the creator still reaches it.
+	const otherValue = "sk-bf-interactions-other"
+	other := newAccessTestPluginWithFixture(t, buildVirtualKeyWithProviders("vk-interactions-other", otherValue, "interactions-other", configs), nil, &liveFixture{configuredProviders: configured})
+	other.configStore = store
+	for name, req := range map[string]*schemas.BifrostRequest{
+		"retrieve": {RequestType: schemas.ResponsesRetrieveRequest, ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.Gemini, ResponseID: "v1_interaction_background"}},
+		"delete":   {RequestType: schemas.ResponsesDeleteRequest, ResponsesDeleteRequest: &schemas.BifrostResponsesDeleteRequest{Provider: schemas.Gemini, ResponseID: "v1_interaction_background"}},
+	} {
+		_, shortCircuit, err := other.PreLLMHook(presentCtx(otherValue), req)
+		require.NoError(t, err)
+		require.NotNil(t, shortCircuit, "%s by another key is refused", name)
+		assert.Equal(t, 404, *shortCircuit.Error.StatusCode, name)
+		_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), req)
+		require.NoError(t, err)
+		assert.Nil(t, shortCircuit, "%s by the creator goes through", name)
+	}
 }
 
 // Whether a create ran on Interactions is read with the model that was sent, after a key alias
@@ -2904,6 +2930,46 @@ func TestPreLLMHookSetsStoredResponseMarkersOnlyForResponsesAndPassthrough(t *te
 			}
 		})
 	}
+}
+
+// A continuation names the response it continues from in up to three places: the typed
+// previous_response_id, extra_params and a raw request body. When they agree the id is looked up
+// once; when they differ each id is looked up.
+func TestPreLLMHookLooksUpAContinuedResponseOncePerID(t *testing.T) {
+	plugin, store := newProviderJobTestPlugin(t)
+	seedProviderObject(t, store, configstoreTables.ProviderObjectKindResponse, "openai", "resp_same", "vk-mcp-stamp")
+	counting := &recordingObjectStore{ConfigStore: store}
+	plugin.configStore = counting
+	continuation := func(typed, extra, raw string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider:       schemas.OpenAI,
+			Model:          "m",
+			Params:         &schemas.ResponsesParameters{PreviousResponseID: new(typed), ExtraParams: map[string]any{"previous_response_id": extra}},
+			RawRequestBody: []byte(`{"model":"m","input":"x","previous_response_id":"` + raw + `"}`),
+		}}
+	}
+
+	_, shortCircuit, err := plugin.PreLLMHook(mergedExtraParamsCtx(mcpTestVKValue), continuation("resp_same", "resp_same", " resp_same "))
+	require.NoError(t, err)
+	require.Nil(t, shortCircuit, "the key continues its own response")
+	responseLookups := func() int {
+		n := 0
+		for _, ids := range counting.objectLookups {
+			for _, id := range ids {
+				if strings.HasPrefix(id, configstoreTables.ProviderObjectKindResponse+":") {
+					n++
+					break
+				}
+			}
+		}
+		return n
+	}
+	assert.Equal(t, 1, responseLookups(), "typed, extra_params and raw name one response: %v", counting.objectLookups)
+
+	counting.objectLookups = nil
+	_, _, err = plugin.PreLLMHook(mergedExtraParamsCtx(mcpTestVKValue), continuation("resp_same", "resp_other", "resp_third"))
+	require.NoError(t, err)
+	assert.Equal(t, 3, responseLookups(), "three different ids are each looked up: %v", counting.objectLookups)
 }
 
 // mergedExtraParamsCtx is presentCtx for a request whose extra_params are merged into the body
