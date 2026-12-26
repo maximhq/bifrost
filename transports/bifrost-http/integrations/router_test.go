@@ -298,6 +298,326 @@ func TestChatGPTPassthroughRouterRegistersCodexResponsesPost(t *testing.T) {
 	require.Equal(t, fasthttp.StatusNoContent, ctx.Response.StatusCode())
 }
 
+// OpenAI-shaped custom providers the search route reaches through x-model-provider: one allows the
+// search route in its passthrough policy, one allows only another route, one never opted in, and
+// one speaks the Anthropic API.
+const (
+	searchProvider          schemas.ModelProvider = "search-upstream"
+	searchProviderOtherOnly schemas.ModelProvider = "search-upstream-files-only"
+	searchProviderOff       schemas.ModelProvider = "search-upstream-off"
+	searchProviderAnthropic schemas.ModelProvider = "search-upstream-anthropic"
+)
+
+// openAISearchBody is the shape Codex sends for a standalone web search.
+const openAISearchBody = `{"id":"thread-1","model":"gpt-5.5","input":[{"role":"user","content":"weather"}],"commands":{"search_query":[{"q":"weather"}]},"settings":{"external_web_access":false},"max_output_tokens":10000}`
+
+type openAISearchTestAccount struct {
+	baseURL string
+}
+
+func (a openAISearchTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{searchProvider, searchProviderOtherOnly, searchProviderOff, searchProviderAnthropic}, nil
+}
+
+func (a openAISearchTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{
+		ID:     "search-test-key-" + string(p),
+		Value:  *schemas.NewSecretVar("sk-" + string(p)),
+		Models: schemas.WhiteList{"*"},
+		Weight: 1.0,
+	}}, nil
+}
+
+func (a openAISearchTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	nc := schemas.DefaultNetworkConfig
+	nc.BaseURL = a.baseURL
+	config := &schemas.ProviderConfig{
+		NetworkConfig:            nc,
+		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+		CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+	}
+	switch p {
+	case searchProvider:
+		config.Passthrough = &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{
+			{Methods: []string{fasthttp.MethodPost}, Path: OpenAISearchPath},
+		}}
+	case searchProviderOtherOnly:
+		config.Passthrough = &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{
+			{Methods: []string{fasthttp.MethodPost}, Path: "/v1/files"},
+		}}
+	case searchProviderOff:
+	case searchProviderAnthropic:
+		config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}
+		config.Passthrough = &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{
+			{Methods: []string{fasthttp.MethodPost}, Path: OpenAISearchPath},
+		}}
+	default:
+		return nil, fmt.Errorf("unsupported provider %s", p)
+	}
+	return config, nil
+}
+
+func (a openAISearchTestAccount) GetConfiguredMCPClients() ([]string, error) { return nil, nil }
+
+func (a openAISearchTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+func (a openAISearchTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a openAISearchTestAccount) GetConfiguredRelays() ([]string, error) { return nil, nil }
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a openAISearchTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a openAISearchTestAccount) GetConfiguredAgents() ([]string, error) { return nil, nil }
+
+// GetConfigForAgent serves no agent registration.
+func (a openAISearchTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
+// openAISearchTestStore reports the custom providers of openAISearchTestAccount, with matcher as the
+// global header filter (nil for none).
+func openAISearchTestStore(matcher *lib.HeaderMatcher) *mockHandlerStore {
+	return &mockHandlerStore{headerMatcher: matcher, customProviders: map[schemas.ModelProvider]mockCustomProvider{
+		searchProvider:          {base: schemas.OpenAI, passthrough: true},
+		searchProviderOtherOnly: {base: schemas.OpenAI, passthrough: true},
+		searchProviderOff:       {base: schemas.OpenAI},
+		searchProviderAnthropic: {base: schemas.Anthropic, passthrough: true},
+	}}
+}
+
+// openAISearchHit is one request the search test upstream received.
+type openAISearchHit struct {
+	path, auth, actor, trace, body string
+}
+
+// openAISearchUpstream is a local upstream for the search route. It records every request and
+// answers with status, or with a search result when status is 0.
+type openAISearchUpstream struct {
+	url    string
+	mu     sync.Mutex
+	hits   []openAISearchHit
+	status int
+}
+
+func newOpenAISearchUpstream(t *testing.T) *openAISearchUpstream {
+	t.Helper()
+	u := &openAISearchUpstream{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		u.hits = append(u.hits, openAISearchHit{
+			path:  r.URL.RequestURI(),
+			auth:  r.Header.Get("Authorization"),
+			actor: r.Header.Get(openAIActorAuthorizationHeader),
+			trace: r.Header.Get("x-request-trace"),
+			body:  string(body),
+		})
+		status := u.status
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"output":[{"type":"search_results"}]}`))
+	}))
+	t.Cleanup(server.Close)
+	u.url = server.URL
+	return u
+}
+
+func (u *openAISearchUpstream) answer(status int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.status = status
+}
+
+func (u *openAISearchUpstream) takeHits() []openAISearchHit {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := u.hits
+	u.hits = nil
+	return out
+}
+
+// newOpenAISearchTestRouter serves the search route from a real Bifrost instance whose providers
+// all point at upstreamURL.
+func newOpenAISearchTestRouter(t *testing.T, upstreamURL string, store *mockHandlerStore) *router.Router {
+	t.Helper()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: openAISearchTestAccount{baseURL: upstreamURL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+
+	r := router.New()
+	identity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next }
+	NewOpenAISearchPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r, identity)
+	return r
+}
+
+// TestOpenAISearchRouterRegistersOnlySearchPost pins the route surface: the search route answers a
+// POST on the root and the /openai prefix, and nothing else under /v1/alpha becomes reachable.
+func TestOpenAISearchRouterRegistersOnlySearchPost(t *testing.T) {
+	r := router.New()
+	NewOpenAISearchPassthroughRouter(nil, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+		}
+	})
+
+	cases := []struct {
+		method string
+		uri    string
+		want   int
+	}{
+		{fasthttp.MethodPost, "/v1/alpha/search", fasthttp.StatusNoContent},
+		{fasthttp.MethodPost, "/openai/v1/alpha/search", fasthttp.StatusNoContent},
+		{fasthttp.MethodGet, "/v1/alpha/search", fasthttp.StatusMethodNotAllowed},
+		{fasthttp.MethodPost, "/v1/alpha/other", fasthttp.StatusNotFound},
+		{fasthttp.MethodPost, "/v1/alpha/search/x", fasthttp.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.uri, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode())
+		})
+	}
+}
+
+// TestOpenAISearchForwardsToOptedInCustomProvider drives the search route end to end against a real
+// Bifrost instance and a local upstream. The body reaches the custom provider byte for byte on
+// /v1/alpha/search with the provider's own key, and only a provider whose passthrough policy allows
+// the route, and whose API is OpenAI's, receives anything. A body without a model is refused before
+// it reaches a provider. A ChatGPT actor credential the caller sends never reaches the provider, and
+// an upstream that lacks the route answers with its own 404.
+func TestOpenAISearchForwardsToOptedInCustomProvider(t *testing.T) {
+	upstream := newOpenAISearchUpstream(t)
+	r := newOpenAISearchTestRouter(t, upstream.url, openAISearchTestStore(nil))
+
+	cases := []struct {
+		name         string
+		uri          string
+		provider     schemas.ModelProvider
+		body         string // the search body; openAISearchBody when empty
+		wantStatus   int
+		wantUpstream bool
+		wantBodyHas  string
+		upstream     int // status the upstream answers with; 0 for a search result
+	}{
+		{name: "root route reaches the opted-in provider", uri: "/v1/alpha/search", provider: searchProvider, wantStatus: fasthttp.StatusOK, wantUpstream: true},
+		{name: "openai prefix reaches the opted-in provider", uri: "/openai/v1/alpha/search", provider: searchProvider, wantStatus: fasthttp.StatusOK, wantUpstream: true},
+		{name: "upstream without the route answers 404, passed on", uri: "/v1/alpha/search", provider: searchProvider, upstream: fasthttp.StatusNotFound, wantStatus: fasthttp.StatusNotFound, wantUpstream: true, wantBodyHas: "not found"},
+		{name: "body without a model refuses", uri: "/v1/alpha/search", provider: searchProvider, body: `{"id":"thread-1","commands":{"search_query":[{"q":"weather"}]}}`, wantStatus: fasthttp.StatusBadRequest, wantBodyHas: "must name a model"},
+		{name: "policy without the search route refuses", uri: "/v1/alpha/search", provider: searchProviderOtherOnly, wantStatus: fasthttp.StatusForbidden, wantBodyHas: "passthrough_route_not_allowed"},
+		{name: "provider without a policy refuses", uri: "/v1/alpha/search", provider: searchProviderOff, wantStatus: fasthttp.StatusForbidden, wantBodyHas: "passthrough is not enabled"},
+		{name: "provider on another API refuses", uri: "/v1/alpha/search", provider: searchProviderAnthropic, wantStatus: fasthttp.StatusBadRequest, wantBodyHas: "provider does not match"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.body
+			if body == "" {
+				body = openAISearchBody
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.Header.Set("Authorization", "Bearer sk-bf-caller-virtual-key")
+			ctx.Request.Header.Set("x-model-provider", string(tc.provider))
+			ctx.Request.Header.Set(openAIActorAuthorizationHeader, "Bearer chatgpt-actor-token")
+			upstream.answer(tc.upstream)
+			ctx.Request.SetBodyString(body)
+			r.Handler(&ctx)
+
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			if tc.wantBodyHas != "" {
+				require.Contains(t, string(ctx.Response.Body()), tc.wantBodyHas)
+			}
+			got := upstream.takeHits()
+			if !tc.wantUpstream {
+				require.Empty(t, got, "a refused search must not reach any upstream")
+				return
+			}
+			require.Len(t, got, 1)
+			require.Equal(t, OpenAISearchPath, got[0].path)
+			require.Equal(t, "Bearer sk-"+string(tc.provider), got[0].auth, "the provider's own key goes upstream, never the caller's")
+			require.Empty(t, got[0].actor, "the ChatGPT actor credential stays at the gateway")
+			require.JSONEq(t, body, got[0].body)
+			if tc.upstream != 0 {
+				return
+			}
+			require.JSONEq(t, `{"output":[{"type":"search_results"}]}`, string(ctx.Response.Body()))
+		})
+	}
+}
+
+// TestOpenAISearchWithholdsActorCredentialFromExtraHeaders pins that the search route withholds the
+// ChatGPT actor credential when the caller asks for it as an extra header, through the direct-header
+// allowlist or an x-bf-eh- header, while other extra headers still reach the provider.
+func TestOpenAISearchWithholdsActorCredentialFromExtraHeaders(t *testing.T) {
+	cases := []struct {
+		name    string
+		matcher *lib.HeaderMatcher
+		headers map[string]string
+	}{
+		{
+			name: "direct-header allowlist names the credential",
+			matcher: lib.NewHeaderMatcher(&configtables.GlobalHeaderFilterConfig{
+				Allowlist: []string{openAIActorAuthorizationHeader, "x-request-trace"},
+			}),
+			headers: map[string]string{
+				openAIActorAuthorizationHeader: "Bearer chatgpt-actor-token",
+				"x-request-trace":              "trace-1",
+			},
+		},
+		{
+			name: "x-bf-eh- header carries the credential",
+			headers: map[string]string{
+				"x-bf-eh-" + openAIActorAuthorizationHeader: "Bearer chatgpt-actor-token",
+				"x-bf-eh-x-request-trace":                   "trace-1",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newOpenAISearchUpstream(t)
+			r := newOpenAISearchTestRouter(t, upstream.url, openAISearchTestStore(tc.matcher))
+
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI(OpenAISearchPath)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.Header.Set("x-model-provider", string(searchProvider))
+			for name, value := range tc.headers {
+				ctx.Request.Header.Set(name, value)
+			}
+			ctx.Request.SetBodyString(openAISearchBody)
+			r.Handler(&ctx)
+
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			got := upstream.takeHits()
+			require.Len(t, got, 1)
+			require.Empty(t, got[0].actor, "the ChatGPT actor credential stays at the gateway")
+			require.Equal(t, "trace-1", got[0].trace, "other extra headers still reach the provider")
+		})
+	}
+}
+
 func TestChatGPTPassthroughRouterRegistersOnlyCodexRoutes(t *testing.T) {
 	r := router.New()
 	passthroughRouter := NewChatGPTPassthroughRouter(nil, &mockHandlerStore{}, nil, &testLogger{})
