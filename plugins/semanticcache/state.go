@@ -1,6 +1,7 @@
 package semanticcache
 
 import (
+	"sync/atomic"
 	"time"
 )
 
@@ -43,6 +44,7 @@ type cacheState struct {
 	// addStreamingResponse and trigger a duplicate write at the same
 	// directCacheID (Weaviate 422 "id already exists").
 	ShortCircuited bool
+	writeSkipped   atomic.Bool // sticky write-skip flag set by PostLLMHook for this attempt
 
 	CreatedAt time.Time
 }
@@ -62,6 +64,14 @@ func (p *Plugin) createCacheState(requestID string) *cacheState {
 	state := &cacheState{CreatedAt: time.Now()}
 	p.cacheStates.Store(requestID, state)
 	return state
+}
+
+// storeCacheState publishes a fully populated cacheState for requestID,
+// replacing any prior entry. PreLLMHook populates state locally and stores it
+// once ready so concurrent readers reusing a caller-supplied request ID never
+// observe partially initialized fields.
+func (p *Plugin) storeCacheState(requestID string, state *cacheState) {
+	p.cacheStates.Store(requestID, state)
 }
 
 // getCacheState returns the cacheState for requestID, or nil if none exists.

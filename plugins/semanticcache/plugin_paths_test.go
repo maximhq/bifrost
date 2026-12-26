@@ -17,6 +17,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/vectorstore"
+	mocker "github.com/maximhq/bifrost/plugins/mocker"
 )
 
 // -----------------------------------------------------------------------------
@@ -1745,5 +1746,739 @@ func TestPostLLMHook_FailedStreamOutlivesReaperUntilFinalChunk(t *testing.T) {
 				t.Fatalf("expected exactly one marshal warning, got %v", warnings)
 			}
 		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// CacheSkipKey (Go SDK / plugin zero-read, zero-embed, zero-write bypass)
+// -----------------------------------------------------------------------------
+
+type failingSkipStore struct {
+	*observableStore
+	getCalls     atomic.Int32
+	nearestCalls atomic.Int32
+	addCalls     atomic.Int32
+}
+
+func newFailingSkipStore() *failingSkipStore {
+	return &failingSkipStore{observableStore: newObservableStore()}
+}
+
+func (s *failingSkipStore) GetChunk(ctx context.Context, ns string, id string) (vectorstore.SearchResult, error) {
+	s.getCalls.Add(1)
+	return vectorstore.SearchResult{}, errors.New("store GetChunk must not be called when skipped")
+}
+
+func (s *failingSkipStore) GetNearest(ctx context.Context, ns string, v []float32, q []vectorstore.Query, sf []string, th float64, lim int64) ([]vectorstore.SearchResult, error) {
+	s.nearestCalls.Add(1)
+	return nil, errors.New("store GetNearest must not be called when skipped")
+}
+
+func (s *failingSkipStore) Add(ctx context.Context, ns string, id string, e []float32, m map[string]interface{}) error {
+	s.addCalls.Add(1)
+	return errors.New("store Add must not be called when skipped")
+}
+
+func newDefaultKeySkipTestPlugin(t testing.TB, store vectorstore.VectorStore, embedCalls *atomic.Int32) *Plugin {
+	t.Helper()
+	cfg := getDefaultTestConfig()
+	cfg.DefaultCacheKey = "default-shared-key"
+	p := &Plugin{
+		store:  store,
+		config: cfg,
+		logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+		stopCh: make(chan struct{}),
+	}
+	p.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		if embedCalls != nil {
+			embedCalls.Add(1)
+		}
+		return &schemas.BifrostEmbeddingResponse{
+			Data:  []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: []float64{0.1, 0.2, 0.3}}}},
+			Usage: &schemas.BifrostLLMUsage{TotalTokens: 9},
+		}, nil
+	})
+	return p
+}
+
+func allSupportedSkipTestRequests() []struct {
+	name string
+	req  *schemas.BifrostRequest
+	res  *schemas.BifrostResponse
+} {
+	prompt := "What is Bifrost?"
+	speechReq := &schemas.BifrostSpeechRequest{
+		Provider: schemas.OpenAI,
+		Model:    "tts-1",
+		Input:    &schemas.SpeechInput{Input: "hello"},
+	}
+	embedReq := CreateEmbeddingRequest([]string{"embed me"})
+	transReq := &schemas.BifrostTranscriptionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "whisper-1",
+		Input:    &schemas.TranscriptionInput{File: []byte("audio-bytes")},
+	}
+	imgReq := &schemas.BifrostImageGenerationRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-image-1",
+		Input:    &schemas.ImageGenerationInput{Prompt: "a lighthouse"},
+	}
+	textReq := &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-3.5-turbo-instruct",
+		Input:    &schemas.TextCompletionInput{PromptStr: bifrost.Ptr(prompt)},
+	}
+	chatReq := CreateBasicChatRequest(prompt, 0.7, 50)
+	respReq := CreateBasicResponsesRequest(prompt, 0.7, 50)
+
+	makeRes := func(rt schemas.RequestType) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RequestType:            rt,
+					Provider:               schemas.OpenAI,
+					OriginalModelRequested: "gpt-4o-mini",
+				},
+			},
+		}
+	}
+
+	return []struct {
+		name string
+		req  *schemas.BifrostRequest
+		res  *schemas.BifrostResponse
+	}{
+		{"TextCompletionRequest", &schemas.BifrostRequest{RequestType: schemas.TextCompletionRequest, TextCompletionRequest: textReq}, makeRes(schemas.TextCompletionRequest)},
+		{"TextCompletionStreamRequest", &schemas.BifrostRequest{RequestType: schemas.TextCompletionStreamRequest, TextCompletionRequest: textReq}, makeRes(schemas.TextCompletionStreamRequest)},
+		{"ChatCompletionRequest", &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: chatReq}, makeRes(schemas.ChatCompletionRequest)},
+		{"ChatCompletionStreamRequest", &schemas.BifrostRequest{RequestType: schemas.ChatCompletionStreamRequest, ChatRequest: chatReq}, makeRes(schemas.ChatCompletionStreamRequest)},
+		{"ResponsesRequest", &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: respReq}, makeRes(schemas.ResponsesRequest)},
+		{"ResponsesStreamRequest", &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest, ResponsesRequest: respReq}, makeRes(schemas.ResponsesStreamRequest)},
+		{"WebSocketResponsesRequest", &schemas.BifrostRequest{RequestType: schemas.WebSocketResponsesRequest, ResponsesRequest: respReq}, makeRes(schemas.WebSocketResponsesRequest)},
+		{"SpeechRequest", &schemas.BifrostRequest{RequestType: schemas.SpeechRequest, SpeechRequest: speechReq}, makeRes(schemas.SpeechRequest)},
+		{"SpeechStreamRequest", &schemas.BifrostRequest{RequestType: schemas.SpeechStreamRequest, SpeechRequest: speechReq}, makeRes(schemas.SpeechStreamRequest)},
+		{"EmbeddingRequest", &schemas.BifrostRequest{RequestType: schemas.EmbeddingRequest, EmbeddingRequest: embedReq}, makeRes(schemas.EmbeddingRequest)},
+		{"TranscriptionRequest", &schemas.BifrostRequest{RequestType: schemas.TranscriptionRequest, TranscriptionRequest: transReq}, makeRes(schemas.TranscriptionRequest)},
+		{"TranscriptionStreamRequest", &schemas.BifrostRequest{RequestType: schemas.TranscriptionStreamRequest, TranscriptionRequest: transReq}, makeRes(schemas.TranscriptionStreamRequest)},
+		{"ImageGenerationRequest", &schemas.BifrostRequest{RequestType: schemas.ImageGenerationRequest, ImageGenerationRequest: imgReq}, makeRes(schemas.ImageGenerationRequest)},
+		{"ImageGenerationStreamRequest", &schemas.BifrostRequest{RequestType: schemas.ImageGenerationStreamRequest, ImageGenerationRequest: imgReq}, makeRes(schemas.ImageGenerationStreamRequest)},
+	}
+}
+
+func TestCacheSkipKey_SkipsAllSupportedRequestTypes(t *testing.T) {
+	cases := allSupportedSkipTestRequests()
+	if len(cases) != 14 {
+		t.Fatalf("expected 14 supported request types, got %d", len(cases))
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isSemanticCacheSupportedRequestType(tc.req.RequestType) {
+				t.Fatalf("request type %s must be supported", tc.req.RequestType)
+			}
+			store := newFailingSkipStore()
+			var embedCalls atomic.Int32
+			plugin := newDefaultKeySkipTestPlugin(t, store, &embedCalls)
+
+			ctx := newBaseTestContext()
+			ctx.SetValue(CacheSkipKey, true)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+
+			gotReq, sc, err := plugin.PreLLMHook(ctx, tc.req)
+			if err != nil || sc != nil || gotReq != tc.req {
+				t.Fatalf("PreLLMHook unexpected result: sc=%v err=%v", sc, err)
+			}
+			if _, ok := schemas.CacheLookupFromContext(ctx); ok {
+				t.Fatal("expected no CacheLookup recorded when CacheSkipKey is true")
+			}
+			reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+			if plugin.getCacheState(reqID) != nil {
+				t.Fatal("expected no cacheState created when CacheSkipKey is true")
+			}
+
+			gotRes, bifrostErr, err := plugin.PostLLMHook(ctx, tc.res, nil)
+			if err != nil || bifrostErr != nil || gotRes != tc.res {
+				t.Fatalf("PostLLMHook unexpected result: bifrostErr=%v err=%v", bifrostErr, err)
+			}
+			plugin.WaitForPendingOperations()
+
+			if got := tc.res.GetExtraFields().CacheDebug; got != nil {
+				t.Fatalf("expected nil CacheDebug on skipped request, got %+v", got)
+			}
+			if store.getCalls.Load() != 0 || store.nearestCalls.Load() != 0 || store.addCalls.Load() != 0 || embedCalls.Load() != 0 {
+				t.Fatalf("expected zero store/embedding calls, got get=%d nearest=%d add=%d embed=%d",
+					store.getCalls.Load(), store.nearestCalls.Load(), store.addCalls.Load(), embedCalls.Load())
+			}
+		})
+	}
+}
+
+func TestCacheSkipKey_FreshContextLeavesUserValuesUntouched(t *testing.T) {
+	store := newFailingSkipStore()
+	plugin := newDefaultKeySkipTestPlugin(t, store, nil)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: CreateBasicChatRequest("fresh ctx skip", 0.7, 50),
+	}
+	parent := context.WithValue(context.Background(), CacheSkipKey, true)
+	parent = context.WithValue(parent, schemas.BifrostContextKeyRequestID, "bench-req-skip")
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+		t.Fatalf("PreLLMHook failed: sc=%v err=%v", sc, err)
+	}
+	if len(ctx.GetUserValues()) != 0 {
+		t.Fatalf("expected fresh BifrostContext userValues to remain untouched, got %v", ctx.GetUserValues())
+	}
+	if store.getCalls.Load() != 0 || store.nearestCalls.Load() != 0 {
+		t.Fatalf("expected zero store reads, got get=%d nearest=%d", store.getCalls.Load(), store.nearestCalls.Load())
+	}
+}
+
+func TestCacheSkipKey_NonTrueValuesDoNotSkip(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{"false", false},
+		{"string_true", "true"},
+		{"int_one", 1},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newObservableStore()
+			var embedCalls atomic.Int32
+			plugin := newDefaultKeySkipTestPlugin(t, store, &embedCalls)
+
+			ctx := newBaseTestContext()
+			if tc.val != nil {
+				ctx.SetValue(CacheSkipKey, tc.val)
+			}
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("non-true skip value", 0.7, 50),
+			}
+			if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+				t.Fatalf("PreLLMHook failed: %v", err)
+			}
+			reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+			if plugin.getCacheState(reqID) == nil {
+				t.Fatalf("expected caching to engage for CacheSkipKey=%v", tc.val)
+			}
+			if _, ok := schemas.CacheLookupFromContext(ctx); !ok {
+				t.Fatalf("expected CacheLookup recorded for CacheSkipKey=%v", tc.val)
+			}
+			if plugin.shouldSkipCacheWrite(ctx) {
+				t.Fatalf("expected shouldSkipCacheWrite=false for CacheSkipKey=%v", tc.val)
+			}
+		})
+	}
+}
+
+func TestCacheSkipKey_FallbackClearsStaleStateLookupAndMetadata(t *testing.T) {
+	t.Run("skipped fallback clears primary lookup, metadata, state, and accumulator", func(t *testing.T) {
+		store := &semanticFilterStore{observableStore: newObservableStore()}
+		var embedCalls atomic.Int32
+		plugin := newDefaultKeySkipTestPlugin(t, store, &embedCalls)
+		plugin.config.Dimension = 3
+
+		ctx := newBaseTestContext()
+		reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("fallback isolation", 0.7, 50),
+		}
+
+		// Attempt 1 runs semantic lookup, populates state + CacheLookup + CacheMetadata, buffers chunk 0, then fails.
+		if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+			t.Fatalf("attempt 1 PreLLMHook failed: sc=%v err=%v", sc, err)
+		}
+		if embedCalls.Load() != 1 {
+			t.Fatalf("expected 1 embedding call on attempt 1, got %d", embedCalls.Load())
+		}
+		ctx.SetValue(schemas.BifrostContextKeyCacheMetadata, &schemas.BifrostCacheMetadata{
+			CacheHit:     false,
+			ProviderUsed: bifrost.Ptr("openai"),
+			ModelUsed:    bifrost.Ptr("text-embedding-3-small"),
+			InputTokens:  bifrost.Ptr(9),
+		})
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(0, "preamble", nil), nil); err != nil {
+			t.Fatalf("attempt 1 chunk 0 PostLLMHook failed: %v", err)
+		}
+		if _, _, err := plugin.PostLLMHook(ctx, nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "attempt 1 failed"}}); err != nil {
+			t.Fatalf("attempt 1 error PostLLMHook failed: %v", err)
+		}
+		if _, ok := schemas.CacheLookupFromContext(ctx); !ok {
+			t.Fatal("expected CacheLookup present from attempt 1 before fallback")
+		}
+
+		// Attempt 2 sets CacheSkipKey=true on the same fallback context.
+		ctx.SetValue(CacheSkipKey, true)
+		if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+			t.Fatalf("attempt 2 PreLLMHook failed: sc=%v err=%v", sc, err)
+		}
+		if embedCalls.Load() != 1 {
+			t.Fatalf("expected no additional embedding call on skipped fallback, got %d", embedCalls.Load())
+		}
+		if _, ok := schemas.CacheLookupFromContext(ctx); ok {
+			t.Fatal("expected CacheLookup cleared on skipped fallback")
+		}
+		if ctx.Value(schemas.BifrostContextKeyCacheMetadata) != nil {
+			t.Fatal("expected CacheMetadata cleared on skipped fallback")
+		}
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected cacheState cleared on skipped fallback")
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		finalChunk := newChatStreamChunk(1, "fallback answer", nil)
+		if _, _, err := plugin.PostLLMHook(ctx, finalChunk, nil); err != nil {
+			t.Fatalf("attempt 2 PostLLMHook failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		if finalChunk.GetExtraFields().CacheDebug != nil {
+			t.Fatalf("expected nil CacheDebug on skipped fallback response, got %+v", finalChunk.GetExtraFields().CacheDebug)
+		}
+		assertNoCacheWrites(t, store.observableStore)
+	})
+
+	t.Run("fallback that drops CacheKey without DefaultCacheKey does not stamp primary embedding metadata", func(t *testing.T) {
+		store := &semanticFilterStore{observableStore: newObservableStore()}
+		var embedCalls atomic.Int32
+		plugin := newDefaultKeySkipTestPlugin(t, store, &embedCalls)
+		plugin.config.DefaultCacheKey = ""
+		plugin.config.Dimension = 3
+
+		ctx := newBaseTestContext()
+		ctx.SetValue(CacheKey, "primary-key")
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: CreateBasicChatRequest("fallback drops key", 0.7, 50),
+		}
+		if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+			t.Fatalf("attempt 1 PreLLMHook failed: sc=%v err=%v", sc, err)
+		}
+		ctx.ClearValue(CacheKey)
+		if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+			t.Fatalf("attempt 2 PreLLMHook failed: sc=%v err=%v", sc, err)
+		}
+		if _, ok := schemas.CacheLookupFromContext(ctx); ok {
+			t.Fatal("expected CacheLookup cleared when fallback drops CacheKey")
+		}
+		res := newResponsesCacheResponse("fallback ok")
+		res.ResponsesResponse.ExtraFields.RequestType = schemas.ChatCompletionRequest
+		if _, _, err := plugin.PostLLMHook(ctx, res, nil); err != nil {
+			t.Fatalf("attempt 2 PostLLMHook failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		if res.GetExtraFields().CacheDebug != nil {
+			t.Fatalf("expected nil CacheDebug when fallback dropped CacheKey, got %+v", res.GetExtraFields().CacheDebug)
+		}
+		assertNoCacheWrites(t, store.observableStore)
+	})
+}
+
+func TestCacheSkipKey_LateMidStreamAndErrorPaths(t *testing.T) {
+	t.Run("unary late skip stamps cache_debug, skips write, clears state", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		ctx := CreateContextWithCacheKeyAndType(t, "late-unary", CacheTypeDirect)
+		reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType:      schemas.ResponsesRequest,
+			ResponsesRequest: CreateBasicResponsesRequest("late unary", 0.1, 32),
+		})
+		ctx.SetValue(CacheSkipKey, true)
+		res := newResponsesCacheResponse("late unary reply")
+		if _, _, err := plugin.PostLLMHook(ctx, res, nil); err != nil {
+			t.Fatalf("PostLLMHook failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		if res.GetExtraFields().CacheDebug == nil || res.GetExtraFields().CacheDebug.CacheHit {
+			t.Fatalf("expected cache_debug miss telemetry preserved on late skip, got %+v", res.GetExtraFields().CacheDebug)
+		}
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected cacheState cleared after unary PostLLMHook")
+		}
+		assertNoCacheWrites(t, store)
+	})
+
+	t.Run("stream skip before chunk 0 then cleared on chunk 1 never creates accumulator or writes", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		ctx := CreateContextWithCacheKeyAndType(t, "late-stream-toggle-0", CacheTypeDirect)
+		reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("stream toggle 0", 0.7, 50),
+		})
+
+		ctx.SetValue(CacheSkipKey, true)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(0, "c0", nil), nil); err != nil {
+			t.Fatalf("chunk 0 failed: %v", err)
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+
+		ctx.ClearValue(CacheSkipKey)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(1, "c1", nil), nil); err != nil {
+			t.Fatalf("chunk 1 failed: %v", err)
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		finalChunk := newChatStreamChunk(2, "c2", nil)
+		if _, _, err := plugin.PostLLMHook(ctx, finalChunk, nil); err != nil {
+			t.Fatalf("chunk 2 failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		if finalChunk.GetExtraFields().CacheDebug == nil {
+			t.Fatal("expected cache_debug stamped on final chunk")
+		}
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected cacheState cleared on final chunk")
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+		assertNoCacheWrites(t, store)
+	})
+
+	t.Run("stream skip mid-stream after buffered chunks then cleared drops accumulator immediately", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		ctx := CreateContextWithCacheKeyAndType(t, "late-stream-mid", CacheTypeDirect)
+		reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("stream mid", 0.7, 50),
+		})
+
+		for i := 0; i < 2; i++ {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+			if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(i, fmt.Sprintf("c%d", i), nil), nil); err != nil {
+				t.Fatalf("chunk %d failed: %v", i, err)
+			}
+		}
+		if _, exists := plugin.streamAccumulators.Load(reqID); !exists {
+			t.Fatal("expected accumulator after buffering chunks 0..1")
+		}
+
+		ctx.SetValue(CacheSkipKey, true)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(2, "c2", nil), nil); err != nil {
+			t.Fatalf("chunk 2 failed: %v", err)
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+
+		ctx.ClearValue(CacheSkipKey)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(3, "c3", nil), nil); err != nil {
+			t.Fatalf("chunk 3 failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected cacheState cleared on final chunk")
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+		assertNoCacheWrites(t, store)
+	})
+
+	t.Run("stream skip only on final chunk deletes buffered accumulator and skips write", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		ctx := CreateContextWithCacheKeyAndType(t, "late-stream-final", CacheTypeDirect)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("stream final", 0.7, 50),
+		})
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(0, "c0", nil), nil); err != nil {
+			t.Fatalf("chunk 0 failed: %v", err)
+		}
+		ctx.SetValue(CacheSkipKey, true)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(1, "c1", nil), nil); err != nil {
+			t.Fatalf("chunk 1 failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		assertNoStreamAccumulator(t, plugin, ctx)
+		assertNoCacheWrites(t, store)
+	})
+
+	t.Run("StreamControl.SkipStream chunk with CacheSkipKey stays sticky for subsequent chunks", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		ctx := CreateContextWithCacheKeyAndType(t, "skip-stream-ctrl", CacheTypeDirect)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("skip stream ctrl", 0.7, 50),
+		})
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(0, "c0", nil), nil); err != nil {
+			t.Fatalf("chunk 0 failed: %v", err)
+		}
+		ctx.SetValue(CacheSkipKey, true)
+		skipErr := &schemas.BifrostError{
+			StreamControl: &schemas.StreamControl{SkipStream: bifrost.Ptr(true)},
+		}
+		if _, _, err := plugin.PostLLMHook(ctx, nil, skipErr); err != nil {
+			t.Fatalf("skip-stream chunk failed: %v", err)
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+
+		ctx.ClearValue(CacheSkipKey)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(1, "c1", nil), nil); err != nil {
+			t.Fatalf("final chunk failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		assertNoStreamAccumulator(t, plugin, ctx)
+		assertNoCacheWrites(t, store)
+	})
+
+	t.Run("terminal stream error clears cacheState and buffered accumulator immediately", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		ctx := CreateContextWithCacheKeyAndType(t, "terminal-err-cleanup", CacheTypeDirect)
+		reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("terminal err", 0.7, 50),
+		})
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(0, "c0", nil), nil); err != nil {
+			t.Fatalf("chunk 0 failed: %v", err)
+		}
+		termErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "stream reset"}}
+		if _, _, err := plugin.PostLLMHook(ctx, nil, termErr); err != nil {
+			t.Fatalf("terminal error hook failed: %v", err)
+		}
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected cacheState cleared on terminal error")
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+		assertNoCacheWrites(t, store)
+	})
+
+	t.Run("removing CacheKey mid-stream without CacheSkipKey still stamps telemetry and cleans state", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		plugin.config.DefaultCacheKey = ""
+		ctx := CreateContextWithCacheKeyAndType(t, "dropped-key-mid-stream", CacheTypeDirect)
+		reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		mustPreLLMHookMiss(t, plugin, ctx, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("dropped key", 0.7, 50),
+		})
+
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctx, newChatStreamChunk(0, "c0", nil), nil); err != nil {
+			t.Fatalf("chunk 0 failed: %v", err)
+		}
+		ctx.ClearValue(CacheKey)
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		finalChunk := newChatStreamChunk(1, "c1", nil)
+		if _, _, err := plugin.PostLLMHook(ctx, finalChunk, nil); err != nil {
+			t.Fatalf("chunk 1 failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+		if finalChunk.GetExtraFields().CacheDebug == nil {
+			t.Fatal("expected cache_debug stamped even when CacheKey was removed before PostLLMHook")
+		}
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected cacheState cleared on final chunk")
+		}
+		assertNoStreamAccumulator(t, plugin, ctx)
+		assertNoCacheWrites(t, store)
+	})
+}
+
+func TestCacheSkipKey_ConcurrentSameRequestID(t *testing.T) {
+	store := newObservableStore()
+	plugin := newTestPlugin(t, store)
+	const sharedID = "caller-supplied-duplicate-id"
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 20 {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyRequestID, sharedID)
+				ctx.SetValue(CacheKey, "shared-id-key")
+				ctx.SetValue(CacheTypeKey, CacheTypeDirect)
+				req := &schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionStreamRequest,
+					ChatRequest: CreateBasicChatRequest(fmt.Sprintf("concurrent-%d-%d", id, i), 0.7, 50),
+				}
+				_, _, _ = plugin.PreLLMHook(ctx, req)
+				if (id+i)%2 == 0 {
+					ctx.SetValue(CacheSkipKey, true)
+				}
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+				_, _, _ = plugin.PostLLMHook(ctx, newChatStreamChunk(0, "a", nil), nil)
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				_, _, _ = plugin.PostLLMHook(ctx, newChatStreamChunk(1, "b", nil), nil)
+			}
+		}(g)
+	}
+	wg.Wait()
+	plugin.WaitForPendingOperations()
+}
+
+type skipSetterPlugin struct {
+	name     string
+	setInPre bool // false => set in PreRequestHook; true => set in PreLLMHook
+}
+
+func (p *skipSetterPlugin) GetName() string { return p.name }
+func (p *skipSetterPlugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	if !p.setInPre {
+		ctx.SetValue(CacheSkipKey, true)
+	}
+	return nil
+}
+func (p *skipSetterPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if p.setInPre {
+		ctx.SetValue(CacheSkipKey, true)
+	}
+	return req, nil, nil
+}
+func (p *skipSetterPlugin) PostLLMHook(_ *schemas.BifrostContext, res *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return res, err, nil
+}
+func (p *skipSetterPlugin) Cleanup() error { return nil }
+
+type offlineDummyAccount struct {
+	BaseAccount
+}
+
+func (a *offlineDummyAccount) GetKeysForProvider(_ context.Context, _ schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{
+		ID:     "offline-dummy-key",
+		Value:  *schemas.NewSecretVar("sk-offline-test"),
+		Models: schemas.WhiteList{"*"},
+		Weight: 1.0,
+	}}, nil
+}
+
+func TestSkipKey_SetByAnotherPlugin(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		setInPre bool
+	}{
+		{"PreRequestHook", false},
+		{"EarlierPreLLMHook", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFailingSkipStore()
+			var embedCalls atomic.Int32
+			cachePlugin := newDefaultKeySkipTestPlugin(t, store, &embedCalls)
+			defer cachePlugin.Cleanup()
+
+			mockerPlugin, err := mocker.Init(mocker.MockerConfig{
+				Enabled: true,
+				Rules: []mocker.MockRule{{
+					Name:        "offline-chat",
+					Enabled:     true,
+					Probability: 1.0,
+					Conditions:  mocker.Conditions{},
+					Responses: []mocker.Response{{
+						Type:    mocker.ResponseTypeSuccess,
+						Content: &mocker.SuccessResponse{Message: "mocked offline answer"},
+					}},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("mocker.Init failed: %v", err)
+			}
+
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: &offlineDummyAccount{},
+				LLMPlugins: []schemas.LLMPlugin{
+					&skipSetterPlugin{name: "skip_setter_" + tc.name, setInPre: tc.setInPre},
+					cachePlugin,
+					mockerPlugin,
+				},
+				Logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+			})
+			if err != nil {
+				t.Fatalf("bifrost.Init failed: %v", err)
+			}
+			defer client.Shutdown()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := client.ChatCompletionRequest(ctx, CreateBasicChatRequest("What is Bifrost?", 0.7, 50))
+			if bifrostErr != nil {
+				t.Fatalf("ChatCompletionRequest failed: %v", bifrostErr)
+			}
+			if resp == nil || len(resp.Choices) == 0 {
+				t.Fatalf("expected non-empty mocked response, got %+v", resp)
+			}
+			cachePlugin.WaitForPendingOperations()
+
+			if resp.ExtraFields.CacheDebug != nil {
+				t.Fatalf("expected nil CacheDebug when skipped by plugin, got %+v", resp.ExtraFields.CacheDebug)
+			}
+			if store.getCalls.Load() != 0 || store.nearestCalls.Load() != 0 || store.addCalls.Load() != 0 || embedCalls.Load() != 0 {
+				t.Fatalf("expected zero store/embedding calls, got get=%d nearest=%d add=%d embed=%d",
+					store.getCalls.Load(), store.nearestCalls.Load(), store.addCalls.Load(), embedCalls.Load())
+			}
+		})
+	}
+}
+
+func BenchmarkPreLLMHook_CacheSkipKey(b *testing.B) {
+	store := newFailingSkipStore()
+	plugin := newDefaultKeySkipTestPlugin(b, store, nil)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: CreateBasicChatRequest("benchmark skip", 0.7, 50),
+	}
+	parent := context.WithValue(context.Background(), CacheSkipKey, true)
+	parent = context.WithValue(parent, schemas.BifrostContextKeyRequestID, "bench-req-skip")
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPostLLMHook_CacheSkipKey(b *testing.B) {
+	plugin := newDefaultKeySkipTestPlugin(b, newFailingSkipStore(), nil)
+	ctx := newBaseTestContext()
+	ctx.SetValue(CacheSkipKey, true)
+	res := newResponsesCacheResponse("benchmark post skip")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := plugin.PostLLMHook(ctx, res, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPostLLMHook_NoSkipMiss(b *testing.B) {
+	store := newObservableStore()
+	plugin := newDefaultKeySkipTestPlugin(b, store, nil)
+	req := &schemas.BifrostRequest{
+		RequestType:      schemas.ResponsesRequest,
+		ResponsesRequest: CreateBasicResponsesRequest("benchmark no skip miss", 0.1, 32),
+	}
+	ctx := newBaseTestContext()
+	ctx.SetValue(CacheTypeKey, CacheTypeDirect)
+	ctx.SetValue(CacheNoStoreKey, true)
+	res := newResponsesCacheResponse("benchmark miss response")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := plugin.PostLLMHook(ctx, res, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
