@@ -1,6 +1,6 @@
 module github.com/maximhq/bifrost/examples/plugins/llm-only
 
-go 1.27.4
+go 1.27.5
 
 replace github.com/maximhq/bifrost/core => ../../../core
 
