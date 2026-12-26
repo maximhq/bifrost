@@ -1,4 +1,3 @@
-[fix]: keep omitted log settings and per-request overrides on partial config updates [@Constantine3](https://github.com/Constantine3)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
 
@@ -85,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **Partial config updates** - `PUT /api/config` now preserves omitted logging headers, log filters and per-request overrides (thanks [@Constantine3](https://github.com/Constantine3)!).
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
