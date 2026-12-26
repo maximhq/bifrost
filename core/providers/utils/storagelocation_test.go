@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -217,6 +218,123 @@ func BenchmarkCheckJSONStorageLocations(b *testing.B) {
 			b.SetBytes(int64(len(body)))
 			for b.Loop() {
 				_ = CheckJSONStorageLocations(body, testStorageFields, true, check)
+			}
+		})
+	}
+}
+
+
+// TestMayNameStorageLocation pins what a storage hook reads after its equal-settings check: a chat
+// or Responses request that cannot spell a scheme names no location, one that can may, any other
+// request may, and large-payload mode always may because the typed request is empty.
+func TestMayNameStorageLocation(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	large := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	large.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+	chat := func(text string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{
+			Input: []schemas.ChatMessage{{Content: &schemas.ChatMessageContent{ContentStr: new(text)}}}}}
+	}
+	responses := func(text string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Input: []schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentStr: new(text)}}}}}
+	}
+	for name, tc := range map[string]struct {
+		ctx  *schemas.BifrostContext
+		req  *schemas.BifrostRequest
+		want bool
+	}{
+		"plain chat":                {ctx, chat("hello"), false},
+		"chat naming a location":    {ctx, chat("gs://bucket/a.png"), true},
+		"plain responses":           {ctx, responses("hello"), false},
+		"responses naming one":      {ctx, responses("s3://bucket/a.png"), true},
+		"other request":             {ctx, &schemas.BifrostRequest{EmbeddingRequest: &schemas.BifrostEmbeddingRequest{}}, true},
+		"large payload, empty chat": {large, &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{}}, true},
+		"large payload, plain chat": {large, chat("hello"), true},
+	} {
+		if got := MayNameStorageLocation(tc.ctx, tc.req); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// CheckJSONStrings hands every string value to check with the member that holds it: array
+// elements keep their array's member, the root string has none, escapes are decoded, and member
+// names and non-string values are not passed. The first refusal stops the walk.
+func TestCheckJSONStringsVisitsEveryStringValue(t *testing.T) {
+	var seen []string
+	collect := func(member, value string) *schemas.BifrostError {
+		seen = append(seen, member+"="+strings.Clone(value))
+		return nil
+	}
+	body := `{"a":"x","b":[["y",1,{"c":"gs:\/\/z"}]],"d":{"e":true,"f":null}}`
+	require.Nil(t, CheckJSONStrings([]byte(body), collect))
+	assert.Equal(t, []string{"a=x", "b=y", "c=gs://z"}, seen)
+
+	seen = nil
+	require.Nil(t, CheckJSONStrings([]byte(` "gs://root" `), collect))
+	assert.Equal(t, []string{"=gs://root"}, seen)
+
+	refusal := storageLocationRefusal("stop")
+	calls := 0
+	got := CheckJSONStrings([]byte(`["a","b","c"]`), func(string, string) *schemas.BifrostError {
+		calls++
+		return refusal
+	})
+	assert.Same(t, refusal, got)
+	assert.Equal(t, 1, calls)
+}
+
+// A body CheckJSONStrings cannot read is refused before check runs: nesting past
+// maxStorageWalkDepth (refused at the same limit CheckJSONStorageLocations uses, however long the
+// body), and anything that is not one JSON value: a byte order mark, binary, leading text.
+func TestCheckJSONStringsRefusesWhatItCannotRead(t *testing.T) {
+	never := func(member, value string) *schemas.BifrostError {
+		t.Fatalf("check ran for %s=%s", member, value)
+		return nil
+	}
+	nest := func(depth int) string {
+		return `{"a":"gs://ok/x","b":` + strings.Repeat("[", depth) + `"gs://other/x"` + strings.Repeat("]", depth) + `}`
+	}
+	for name, body := range map[string]string{
+		"one past the limit": nest(maxStorageWalkDepth),
+		"far past the limit": nest(40000),
+		"byte order mark":    "\xef\xbb\xbf" + `{"fileUri":"gs://other/x"}`,
+		"binary":             "\x00\x01gs://other/x\xff",
+		"leading text":       `x{"fileUri":"gs://other/x"}`,
+		"two values":         `{} {"fileUri":"gs://other/x"}`,
+		"empty":              ``,
+	} {
+		bifrostErr := CheckJSONStrings([]byte(body), never)
+		require.NotNil(t, bifrostErr, name)
+		assert.Equal(t, http.StatusForbidden, *bifrostErr.StatusCode, name)
+		assert.Contains(t, bifrostErr.Error.Message, "cannot be checked", name)
+	}
+	var seen int
+	require.Nil(t, CheckJSONStrings([]byte(nest(maxStorageWalkDepth-1)), func(string, string) *schemas.BifrostError {
+		seen++
+		return nil
+	}))
+	assert.Equal(t, 2, seen, "a body at the limit is walked to its deepest string")
+}
+
+// BenchmarkCheckJSONStrings walks a flat body, a nested one at the depth limit, and refuses a deep
+// one (about 80 KB of brackets) after the stackless depth scan. Time grows with the body, not with
+// its depth times its size, and none of them allocates.
+func BenchmarkCheckJSONStrings(b *testing.B) {
+	flat := []byte(`{"contents":[` + strings.Repeat(`{"text":"some words here"},`, 400) + `{"fileUri":"gs://x/1"}]}`)
+	atLimit := []byte(strings.Repeat(`[`, maxStorageWalkDepth) + strings.Repeat(`"some words here",`, 400) + `"gs://x/1"` + strings.Repeat(`]`, maxStorageWalkDepth))
+	deep := []byte(`{"a":"gs://ok/x","b":` + strings.Repeat(`[`, 40000) + strings.Repeat(`]`, 40000) + `}`)
+	check := func(string, string) *schemas.BifrostError { return nil }
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{{"flat", flat}, {"at the depth limit", atLimit}, {"deep 80KB refused", deep}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.body)))
+			for b.Loop() {
+				_ = CheckJSONStrings(tc.body, check)
 			}
 		})
 	}

@@ -25,7 +25,7 @@ func StorageLocationUncheckableError(detail string) *schemas.BifrostError {
 
 // storageLocationRefusal is a 403 Bifrost returns itself, before any request is signed.
 func storageLocationRefusal(message string) *schemas.BifrostError {
-	return &schemas.BifrostError{IsBifrostError: true, StatusCode: schemas.Ptr(http.StatusForbidden), Error: &schemas.ErrorField{Message: message}}
+	return &schemas.BifrostError{IsBifrostError: true, StatusCode: new(http.StatusForbidden), Error: &schemas.ErrorField{Message: message}}
 }
 
 // StorageLocationFields names the JSON members that carry a storage location in a provider's body,
@@ -61,22 +61,41 @@ func CheckJSONStorageLocations(body []byte, fields StorageLocationFields, caller
 	if !mayName && !callerWritten {
 		return nil
 	}
-	// The validator stops after the first value, so skipping it sees every level it would recurse.
 	w := storageWalker{body: body, fields: fields}
-	if w.space(); w.at < len(body) {
+	if refusal := w.readable(); refusal != nil || !mayName {
+		return refusal
+	}
+	return w.value("", check)
+}
+
+// CheckJSONStrings calls check with every string value in body and the member that holds it (an
+// array element is held by its array's member, the root by ""), and returns the first refusal. A
+// value views body like a uri of CheckJSONStorageLocations. A body nested past maxStorageWalkDepth,
+// or not valid JSON, is refused. Cost: an O(n) depth scan, validation and walk, no allocation for
+// values without escapes, at most maxStorageWalkDepth frames.
+func CheckJSONStrings(body []byte, check func(member, value string) *schemas.BifrostError) *schemas.BifrostError {
+	w := storageWalker{body: body, every: check}
+	if refusal := w.readable(); refusal != nil {
+		return refusal
+	}
+	return w.value("", nil)
+}
+
+// readable refuses a body nested past maxStorageWalkDepth, then one that is not valid JSON, and
+// leaves the cursor at the start. The depth scan runs first because validation recurses once per
+// container; it stops after the first value as the validator does, so it sees every level.
+func (w *storageWalker) readable() *schemas.BifrostError {
+	if w.space(); w.at < len(w.body) {
 		w.skip()
 	}
+	w.at = 0
 	if w.deepest > maxStorageWalkDepth {
 		return StorageLocationUncheckableError(fmt.Sprintf("the body nests deeper than %d levels", maxStorageWalkDepth))
 	}
-	if !gjson.ValidBytes(body) {
+	if !gjson.ValidBytes(w.body) {
 		return StorageLocationUncheckableError("the body is not valid JSON")
 	}
-	if !mayName {
-		return nil
-	}
-	w.at = 0
-	return w.value("", check)
+	return nil
 }
 
 // bodyMayNameStorageLocation reports whether body could carry a member fields names: one of the
@@ -103,6 +122,7 @@ type storageWalker struct {
 	at      int
 	deepest int // the most containers skip has seen open at once
 	fields  StorageLocationFields
+	every   func(member, value string) *schemas.BifrostError // set by CheckJSONStrings: every string value is checked
 }
 
 // value walks the value at the cursor. holder is the member that holds it (for an array element,
@@ -110,6 +130,9 @@ type storageWalker struct {
 func (w *storageWalker) value(holder string, check func(string) *schemas.BifrostError) *schemas.BifrostError {
 	w.space()
 	c := w.body[w.at]
+	if c == '"' && w.every != nil {
+		return w.every(holder, w.text())
+	}
 	if c != '{' && c != '[' {
 		w.skip()
 		return nil
@@ -329,6 +352,23 @@ func equalFoldASCII[T string | []byte](b T, word string) bool {
 		if b[i]|0x20 != word[i]|0x20 {
 			return false
 		}
+	}
+	return true
+}
+
+// MayNameStorageLocation reports whether a request can name a storage location, for a storage
+// hook to call after its equal-settings check. A chat or Responses request is scanned in place
+// (O(string length), no allocation); any other request may name one, and so may a request in
+// large-payload mode, whose typed request is empty because the body is streamed unread.
+func MayNameStorageLocation(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) bool {
+	if large, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); large {
+		return true
+	}
+	switch {
+	case req.ChatRequest != nil:
+		return req.ChatRequest.MayNameStorageLocation()
+	case req.ResponsesRequest != nil:
+		return req.ResponsesRequest.MayNameStorageLocation()
 	}
 	return true
 }
