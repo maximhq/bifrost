@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1063,4 +1065,99 @@ func markRequestRateLimitExpired(store *LocalGovernanceStore, rateLimitID string
 		s.setLastReset(RequestSlot, time.Now().Add(-2*time.Minute))
 		return s, true
 	})
+}
+
+// TestRateLimitCountsRequestsStraddlingWindowReset verifies that a request running
+// longer than a rate limit's window is still counted against the open window when
+// it finishes, for both token and request caps, so long-running requests cannot
+// bypass short rate-limit windows.
+func TestRateLimitCountsRequestsStraddlingWindowReset(t *testing.T) {
+	const (
+		totalRequests = 20
+		tokensPerReq  = 500
+		hold          = 90*time.Second + time.Millisecond
+	)
+
+	cases := []struct {
+		name       string
+		tokenMax   int64
+		requestMax int64
+		measure    func(*configstoreTables.TableRateLimit) int64
+		perReqUnit int64
+	}{
+		{
+			name:       "token limit",
+			tokenMax:   1_000,
+			requestMax: 1_000_000,
+			measure:    func(rl *configstoreTables.TableRateLimit) int64 { return rl.TokenCurrentUsage },
+			perReqUnit: tokensPerReq,
+		},
+		{
+			name:       "request limit",
+			tokenMax:   1_000_000,
+			requestMax: 2,
+			measure:    func(rl *configstoreTables.TableRateLimit) int64 { return rl.RequestCurrentUsage },
+			perReqUnit: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				store := newStandaloneStore(t)
+				dur := "1m"
+				rl := buildRateLimit("rl-straddle-"+tc.name, tc.tokenMax, tc.requestMax)
+				rl.TokenResetDuration, rl.RequestResetDuration = &dur, &dur
+				now := time.Now()
+				rl.CreatedAt, rl.TokenLastReset, rl.RequestLastReset = now, now, now
+				putRateLimit(t, store, rl.ID, rl)
+
+				limits := []schemas.Limit{{ID: rl.ID}}
+				tracker := NewUsageTracker(ctx, store, nil, nil, NewMockLogger())
+
+				var admitted int
+				var chargedTotal atomic.Int64
+				var wg sync.WaitGroup
+				for i := range totalRequests {
+					store.ResetExpiredRateLimitsInMemory(ctx, false)
+					if d, _ := store.CheckRateLimits(ctx, limits, nil, nil); d == DecisionAllow {
+						admitted++
+						start, id := time.Now(), fmt.Sprintf("req-%d", i)
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							time.Sleep(hold)
+							before := tc.measure(store.LoadRateLimit(ctx, rl.ID))
+							tracker.UpdateUsage(ctx, &UsageUpdate{
+								RequestID:        id,
+								RequestStartedAt: start,
+								Success:          true,
+								TokensUsed:       tokensPerReq,
+								HasUsageData:     true,
+								RateLimits:       limits,
+							})
+							after := tc.measure(store.LoadRateLimit(ctx, rl.ID))
+							if after >= before {
+								chargedTotal.Add(after - before)
+							} else {
+								chargedTotal.Add(after)
+							}
+						}()
+					}
+					time.Sleep(10 * time.Second)
+				}
+				wg.Wait()
+
+				gotCharged := chargedTotal.Load()
+				wantCharged := int64(admitted) * tc.perReqUnit
+				if gotCharged != wantCharged {
+					t.Fatalf("straddling requests dropped by %s: admitted=%d charged=%d want=%d", tc.name, admitted, gotCharged, wantCharged)
+				}
+				if admitted >= totalRequests {
+					t.Fatalf("%s did not throttle straddling requests: admitted=%d of %d", tc.name, admitted, totalRequests)
+				}
+			})
+		})
+	}
 }

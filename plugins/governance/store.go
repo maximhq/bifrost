@@ -728,9 +728,10 @@ func countsAfterUsageReset(startedAt time.Time, resetEpoch int64) bool {
 // relevant counter / advances its LastReset when the rolling
 // TokenResetDuration / RequestResetDuration has elapsed. Same compare-and-swap
 // contract as BumpBudgetUsage: no increment is ever dropped under concurrent
-// callers. Eligibility is checked independently for each dimension against the
-// reset evidence in the same state as the write. No-op when the rate limit is
-// absent, including one whose usage state the store has not seeded yet.
+// callers. Unlike BumpBudgetUsage, a request that started before a window reset
+// is still charged to the open window when it completes so long-running requests
+// cannot bypass short rate-limit windows. No-op when the rate limit is absent,
+// including one whose usage state the store has not seeded yet.
 //
 // A limit whose settings leave cached reads out is charged tokensUsed minus the
 // cached read count ctx carries (see netOfCachedReads), recomputed from
@@ -738,7 +739,6 @@ func countsAfterUsageReset(startedAt time.Time, resetEpoch int64) bool {
 // attempt; the only allocation is the state the swap stores.
 func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
 	settlement := usageSettlementOf(ctx)
-	requestStartedAt := settlement.startedAt().Truncate(gs.logTimestampPrecision)
 	resetAttempts := 0
 	for {
 		settings, cur, ok := gs.rateLimitAt(rateLimitID)
@@ -775,19 +775,17 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 				next.ResetEpoch[RequestSlot] = max(next.ResetEpoch[RequestSlot], unixNanos(*requestNewLastReset))
 			}
 		}
-		countTokens := shouldUpdateTokens && countsAfterUsageReset(requestStartedAt, next.ResetEpoch[TokenSlot])
-		countRequests := shouldUpdateRequests && countsAfterUsageReset(requestStartedAt, next.ResetEpoch[RequestSlot])
-		if !countTokens && !countRequests && tokenNewLastReset == nil && requestNewLastReset == nil {
+		if !shouldUpdateTokens && !shouldUpdateRequests && tokenNewLastReset == nil && requestNewLastReset == nil {
 			return nil
 		}
-		if countTokens {
+		if shouldUpdateTokens {
 			charged := tokensUsed
 			if settings.ExcludeCachedReadTokens {
 				charged = netOfCachedReads(tokensUsed, settlement.cachedReadTokens)
 			}
 			next.Usage[TokenSlot] = WholeCount(next.Usage[TokenSlot].Whole() + charged)
 		}
-		if countRequests {
+		if shouldUpdateRequests {
 			next.Usage[RequestSlot] = WholeCount(next.Usage[RequestSlot].Whole() + 1)
 		}
 		if livestore.CompareAndSwap(gs.rateLimitUsage, rateLimitID, cur, &next) {
