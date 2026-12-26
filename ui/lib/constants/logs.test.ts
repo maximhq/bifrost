@@ -16,6 +16,16 @@ describe("logs constants", () => {
 	it.each(["unrelated-antigravity-tool/1.0", "bifrost-edge/0.1.0"])("does not mislabel %s as Antigravity", (userAgent) => {
 		expect(mapUserAgentToApp(userAgent).name).toBe("Other");
 	});
+	it("uses the same Zed icon for stored app names, Edge keys and raw user agents", () => {
+		const zed = { name: "Zed", icon: "/images/zed.svg" };
+		expect(mapAppToClientApp("Zed")).toEqual(zed);
+		expect(mapAppToClientApp("zed")).toEqual(zed);
+		expect(mapUserAgentToApp("Zed/0.230.0 (macos; aarch64)")).toEqual(zed);
+		expect(mapUserAgentToApp("zED/1.0 (linux; x86_64)")).toEqual(zed);
+	});
+	it.each(["Customized/1.0", "Proxy Zed/1.0", "ZedBot/1.0"])("does not mislabel %s as Zed", (userAgent) => {
+		expect(mapUserAgentToApp(userAgent)).toEqual({ name: "Other" });
+	});
 	it("recognizes Cowork independently of Claude Code", () => {
 		expect(mapUserAgentToApp("claude-cowork/1.49585.0").name).toBe("Claude Cowork");
 		expect(mapUserAgentToApp("Claude-Cowork/0.1").name).toBe("Claude Cowork");

@@ -395216,6 +395216,89 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Zed attribution in LLM logs and Top Apps (#10397)",
+      "description": "Send the native editor's versioned User-Agent through the OpenAI integration. The stored log should retain the raw header and both the log and the app ranking should identify Zed. Scope both reads to a fresh session so other clients cannot affect the result.",
+      "item": [
+        {
+          "name": "openai/gpt-4o-mini Zed attribution in logs and app rankings - #10397",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('zedSession', pm.variables.replaceIn('zed-{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat completion succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var base = pm.variables.get('baseUrl') + '/api/logs';",
+                  "var query = '?session_id=' + encodeURIComponent(pm.variables.get('zedSession'));",
+                  "var attempts = 0;",
+                  "// The writer batches inserts, and rankings exclude requests still processing.",
+                  "(function poll() {",
+                  "  pm.sendRequest({ method: 'GET', url: base + query }, function (err, res) {",
+                  "    pm.test('logs request succeeded', function () {",
+                  "      pm.expect(res && res.code, err ? String(err) : res.text()).to.eql(200);",
+                  "    });",
+                  "    if (err || res.code !== 200) { return; }",
+                  "    var logs = res.json().logs || [];",
+                  "    if ((!logs.length || logs[0].status === 'processing') && ++attempts < 15) { return setTimeout(poll, 1000); }",
+                  "    pm.test('LLM Logs preserve the User-Agent and identify Zed', function () {",
+                  "      pm.expect(logs, res.text()).to.have.lengthOf(1);",
+                  "      pm.expect(logs[0].status).to.eql('success');",
+                  "      pm.expect(logs[0].user_agent).to.eql(pm.request.headers.get('User-Agent'));",
+                  "      pm.expect(logs[0].app).to.eql('Zed');",
+                  "    });",
+                  "    pm.sendRequest({ method: 'GET', url: base + '/rankings/by-dimension' + query + '&dimension=app' }, function (err, ranks) {",
+                  "      pm.test('Top Apps counts one Zed request', function () {",
+                  "        pm.expect(ranks && ranks.code, err ? String(err) : ranks.text()).to.eql(200);",
+                  "        pm.expect(ranks.json().rankings, ranks.text()).to.have.lengthOf(1);",
+                  "        pm.expect(ranks.json().rankings[0]).to.include({ name: 'Zed', total_requests: 1 });",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "Zed/0.230.0 (macos; aarch64)"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "{{zedSession}}"
+              }
+            ],
+            "url": "{{baseUrl}}/openai/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}],\"max_tokens\":8}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }
