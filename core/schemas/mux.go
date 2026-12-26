@@ -259,6 +259,7 @@ func (cm *ChatMessage) ToResponsesToolMessage() *ResponsesMessage {
 					}
 					respBlocks[i].Audio = &ResponsesInputMessageContentBlockAudio{
 						Data:   block.InputAudio.Data,
+						URL:    block.InputAudio.URL,
 						Format: format,
 					}
 				}
@@ -732,6 +733,7 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 					}
 					rb.Audio = &ResponsesInputMessageContentBlockAudio{
 						Data:   block.InputAudio.Data,
+						URL:    block.InputAudio.URL,
 						Format: format,
 					}
 				}
@@ -809,6 +811,7 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 						}
 						respBlocks[i].Audio = &ResponsesInputMessageContentBlockAudio{
 							Data:   block.InputAudio.Data,
+							URL:    block.InputAudio.URL,
 							Format: format,
 						}
 					}
@@ -1170,6 +1173,9 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 					if data, format, ok := block.InlineAudio(); ok {
 						chatBlocks[i].InputAudio = &ChatInputAudio{
 							Data: data,
+						}
+						if block.Audio != nil {
+							chatBlocks[i].InputAudio.URL = block.Audio.URL
 						}
 						if format != "" {
 							chatBlocks[i].InputAudio.Format = &format

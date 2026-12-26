@@ -2482,6 +2482,7 @@ type ResponsesInputMessageContentBlockFile struct {
 type ResponsesInputMessageContentBlockAudio struct {
 	Format string `json:"format"` // "mp3" or "wav"
 	Data   string `json:"data"`   // base64 encoded audio data
+	URL    string `json:"url,omitempty"`
 }
 
 // ResponsesInputAudioFormat describes raw PCM sent as a flat input_audio block's audio_url
