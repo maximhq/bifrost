@@ -29356,6 +29356,86 @@ func TestSQLite_ModelConfigBudgetMovesToOtherOwner(t *testing.T) {
 	}
 }
 
+// A budget moved to an entity an access profile governs, or may govern when the lookup fails, is not
+// written to it, so it stays on the model config that has it instead of funding nothing.
+func TestSQLite_ModelConfigBudgetStaysWhenNewOwnerIsGoverned(t *testing.T) {
+	const shared = "budget-shared"
+	tests := []struct {
+		name string
+		edit func(gov *configstore.GovernanceConfig)
+	}{
+		{name: "customer_id on the budget entry", edit: func(gov *configstore.GovernanceConfig) {
+			gov.Budgets[0].CustomerID, gov.Budgets[0].MaxLimit = schemas.Ptr("customer-1"), 20
+		}},
+		{name: "team_id on the budget entry", edit: func(gov *configstore.GovernanceConfig) {
+			gov.Budgets[0].TeamID, gov.Budgets[0].MaxLimit = schemas.Ptr("team-1"), 20
+		}},
+		{name: "customer's budget_id", edit: func(gov *configstore.GovernanceConfig) {
+			gov.Customers[0].BudgetID = schemas.Ptr(shared)
+		}},
+		{name: "model config of a governed key", edit: func(gov *configstore.GovernanceConfig) {
+			gov.ModelConfigs = append(gov.ModelConfigs, tables.TableModelConfig{
+				ID: "mc-key", ModelName: "model-b", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1"), BudgetIDs: []string{shared},
+			})
+		}},
+	}
+	run := func(name string, edit func(gov *configstore.GovernanceConfig), governedBy string, lookupErr error) {
+		t.Run(name, func(t *testing.T) {
+			initTestLogger()
+			ctx := context.Background()
+			dir := createTempDir(t)
+			recorder := &fatalRecordingLogger{}
+			SetLogger(recorder)
+			defer initTestLogger()
+
+			boot := func(gov *configstore.GovernanceConfig) *Config {
+				t.Helper()
+				configData := makeConfigDataWithProvidersAndDir(nil, dir)
+				configData.Governance = gov
+				createConfigFile(t, dir, configData)
+				config, err := LoadConfig(ctx, dir)
+				require.NoError(t, err)
+				return config
+			}
+			file := func(budgetIDs []string) *configstore.GovernanceConfig {
+				return &configstore.GovernanceConfig{
+					Budgets:      []tables.TableBudget{{ID: shared, MaxLimit: 10, ResetDuration: "1M"}},
+					Customers:    []tables.TableCustomer{{ID: "customer-1", Name: "customer-1"}},
+					Teams:        []tables.TableTeam{{ID: "team-1", Name: "team-1"}},
+					VirtualKeys:  []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-governed"), TeamID: schemas.Ptr("team-1")}},
+					ModelConfigs: []tables.TableModelConfig{{ID: "mc-a", ModelName: "model-a", Scope: tables.ModelConfigScopeGlobal, BudgetIDs: budgetIDs}},
+				}
+			}
+			boot(file([]string{shared})).Close(ctx)
+			require.Empty(t, recorder.fatals, "setup boot failed")
+
+			governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, _ string) (string, error) {
+				if holderKind == governance.LegacyLimitHolderCustomer || holderKind == governance.LegacyLimitHolderTeam {
+					return governedBy, lookupErr
+				}
+				return "", nil
+			})
+			defer governance.RegisterLegacyLimitGuard(nil)
+
+			after := file(nil)
+			edit(after)
+			second := boot(after)
+			defer second.Close(ctx)
+			require.Empty(t, recorder.fatals)
+			budget, err := second.ConfigStore.GetBudget(ctx, shared)
+			require.NoError(t, err)
+			assert.Nil(t, budget.CustomerID)
+			assert.Nil(t, budget.TeamID)
+			require.NotNil(t, budget.ModelConfigID, "the budget funds nothing")
+			assert.Equal(t, "mc-a", *budget.ModelConfigID)
+		})
+	}
+	for _, tt := range tests {
+		run(tt.name+"/governed", tt.edit, "Finance Cap", nil)
+		run(tt.name+"/lookup failed", tt.edit, "", errors.New("connection reset"))
+	}
+}
+
 // Two nodes can sync different files at once. A budget the other node moved after this one read who
 // holds it keeps its new owner.
 func TestReleaseDroppedModelConfigBudgetsKeepsConcurrentMove(t *testing.T) {

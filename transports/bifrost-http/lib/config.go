@@ -5998,15 +5998,38 @@ func updateGovernanceConfigInStore(
 				}
 			}
 		}
-		// Written below with the team or customer their entry names, once that owner exists.
-		reassigned := make(map[string]bool, len(pendingTeamBudgetsToUpdate)+len(pendingCustomerBudgetsToUpdate))
+		// A budget whose new owner is not written by this sync stays where it is, or it would fund nothing:
+		// one whose entry names a team or customer it is not about to be saved with, and one given to an
+		// entity an access profile governs.
+		held := make(map[string]bool)
+		if governanceInConfigJSON != nil {
+			for i := range governanceInConfigJSON.Budgets {
+				if budget := &governanceInConfigJSON.Budgets[i]; budget.TeamID != nil || budget.CustomerID != nil {
+					held[budget.ID] = true
+				}
+			}
+		}
 		for _, budget := range pendingTeamBudgetsToUpdate {
-			reassigned[budget.ID] = true
+			if governed.budgetGovernor(ctx, governance.LegacyLimitHolderTeam, budget.TeamID) == "" {
+				delete(held, budget.ID)
+			}
 		}
 		for _, budget := range pendingCustomerBudgetsToUpdate {
-			reassigned[budget.ID] = true
+			if governed.budgetGovernor(ctx, governance.LegacyLimitHolderCustomer, budget.CustomerID) == "" {
+				delete(held, budget.ID)
+			}
 		}
-		if err := releaseDroppedModelConfigBudgets(tx, modelConfigsToRelease, reassigned, governanceInConfigJSON); err != nil {
+		for _, customers := range [][]configstoreTables.TableCustomer{customersToAdd, customersToUpdate} {
+			for i := range customers {
+				if customers[i].BudgetID != nil && governed.customers[customers[i].ID] {
+					held[*customers[i].BudgetID] = true
+				}
+			}
+		}
+		for id := range governed.modelConfigBudgets {
+			held[id] = true
+		}
+		if err := releaseDroppedModelConfigBudgets(tx, modelConfigsToRelease, held, governanceInConfigJSON); err != nil {
 			return err
 		}
 
@@ -6642,10 +6665,9 @@ func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error 
 
 // releaseDroppedModelConfigBudgets unlinks the budgets governance.budgets declares from any of modelConfigs
 // the file no longer gives them to. A budget the file does not declare (added in the dashboard) is left as
-// it is, and so is a virtual key's tier, whose budgets the key declares. One whose own entry names an owner
-// is released only when that owner is a model config that lists it too, or a team or customer this sync is
-// about to give it to (reassigned).
-func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTables.TableModelConfig, reassigned map[string]bool, governanceInConfigJSON *configstore.GovernanceConfig) error {
+// it is, and so are held ones and a virtual key's tier, whose budgets the key declares. One whose own entry
+// names a model config is released only when that model config lists it too.
+func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTables.TableModelConfig, held map[string]bool, governanceInConfigJSON *configstore.GovernanceConfig) error {
 	if governanceInConfigJSON == nil {
 		return nil
 	}
@@ -6680,14 +6702,11 @@ func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfigs []configstoreTab
 	}
 
 	for _, b := range governanceInConfigJSON.Budgets {
-		holder, held := holders[b.ID]
-		if !held || !releasing[holder] || inFile[budgetLink{holder, b.ID}] {
+		holder, linked := holders[b.ID]
+		if !linked || held[b.ID] || !releasing[holder] || inFile[budgetLink{holder, b.ID}] {
 			continue
 		}
 		if b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.BusinessUnitID != nil {
-			continue
-		}
-		if (b.TeamID != nil || b.CustomerID != nil) && !reassigned[b.ID] {
 			continue
 		}
 		if b.ModelConfigID != nil && !inFile[budgetLink{*b.ModelConfigID, b.ID}] {
@@ -10980,6 +10999,14 @@ func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, 
 	return governedBy, rateLimitID, nil
 }
 
+// budgetGovernor names the profile that keeps a team's or customer's budget from being written, "" for none.
+func (g *governedConfigEntities) budgetGovernor(ctx context.Context, holderKind string, holderID *string) string {
+	if g.isConfigJSONSourceOfTruth || holderID == nil || *holderID == "" {
+		return ""
+	}
+	return g.lookup(ctx, holderKind, *holderID)
+}
+
 // skipBudget reports whether a budget declared in config.json must be left unwritten because an access
 // profile already governs the team or customer that owns it: the two would be caps on the same keys.
 //
@@ -10997,10 +11024,7 @@ func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, 
 // Under isConfigJSONSourceOfTruth (source_of_truth "config.json") nothing is skipped, for the reason
 // governedEntitiesInConfig gives.
 func (g *governedConfigEntities) skipBudget(ctx context.Context, holderKind string, holderID *string, budgetID string) bool {
-	if g.isConfigJSONSourceOfTruth || holderID == nil || *holderID == "" {
-		return false
-	}
-	switch governedBy := g.lookup(ctx, holderKind, *holderID); governedBy {
+	switch governedBy := g.budgetGovernor(ctx, holderKind, holderID); governedBy {
 	case "":
 		return false
 	case governorUnknown:
