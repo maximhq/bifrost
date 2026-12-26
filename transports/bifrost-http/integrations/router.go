@@ -4447,14 +4447,18 @@ func (g *GenericRouter) handlePassthroughStream(
 	// unrecognized Bedrock EventStream event-type, there is no protocol guarantee that extra
 	// bytes here are safely ignorable. So the heartbeat only runs when the resolved
 	// content-type is actually SSE.
-	endsWithResponsesFailed := passthroughEndsWithResponsesFailed(bifrostCtx, provider, req.Path, contentType)
+	// Encoded bodies are opaque here. Parsing or injecting SSE bytes would corrupt them.
+	contentEncoding := ctx.Response.Header.ContentEncoding()
+	canInspectBody := len(contentEncoding) == 0 || bytes.EqualFold(contentEncoding, []byte("identity"))
+	endsWithResponsesFailed := canInspectBody && passthroughEndsWithResponsesFailed(bifrostCtx, provider, req.Path, contentType)
 	var heartbeatDone chan struct{}
 	var heartbeatExited <-chan struct{}
-	if passthroughHeartbeatEligible(provider, contentType) {
+	if canInspectBody && passthroughHeartbeatEligible(provider, contentType) {
 		heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, cancel)
 	}
 
 	go func() {
+		var bodyErr error
 		defer func() {
 			if heartbeatDone != nil {
 				// Must run before reader.Done(): closing eventCh while the heartbeat
@@ -4464,7 +4468,7 @@ func (g *GenericRouter) handlePassthroughStream(
 			if traceCompleter != nil {
 				lib.RunRecovered("passthrough stream trace completer", func() { traceCompleter(nil) })
 			}
-			reader.Done()
+			reader.DoneWithError(bodyErr)
 			cancel()
 		}()
 
@@ -4475,7 +4479,9 @@ func (g *GenericRouter) handlePassthroughStream(
 		// Runs before the teardown above. Raw passthrough bytes are not always SSE, so a
 		// terminal frame is written only on a Responses relay that has not ended yet.
 		defer lib.RecoverStreamProducer(cancel, stream, func() {
-			if frames != nil && !frames.sawTerminal {
+			if !canInspectBody {
+				bodyErr = io.ErrUnexpectedEOF
+			} else if frames != nil && !frames.sawTerminal {
 				if frame := frames.failedFrame(lib.StreamProducerPanicError()); frame != nil {
 					reader.Send(frame)
 				}
@@ -4502,6 +4508,12 @@ func (g *GenericRouter) handlePassthroughStream(
 				continue
 			}
 			if chunk.BifrostError != nil {
+				// An encoded stream cannot carry a plaintext failure frame.
+				// Abort the HTTP body even if the last gzip member was complete.
+				if !canInspectBody {
+					bodyErr = io.ErrUnexpectedEOF
+					return
+				}
 				streamErr = chunk.BifrostError
 				break
 			}
@@ -4516,6 +4528,12 @@ func (g *GenericRouter) handlePassthroughStream(
 				streamErr = &schemas.BifrostError{Error: &schemas.ErrorField{Code: schemas.Ptr("server_error"), Message: "upstream event exceeded the 10 MB frame limit"}}
 				break
 			}
+		}
+
+		// GateSendChunk can select ctx.Done() instead of sending the timeout error.
+		// A closed channel then looks like a clean end to the encoded body.
+		if !canInspectBody && bifrostCtx.Err() == context.DeadlineExceeded {
+			bodyErr = io.ErrUnexpectedEOF
 		}
 
 		// Headers and earlier events are already on the wire, so a Responses stream that ended,
