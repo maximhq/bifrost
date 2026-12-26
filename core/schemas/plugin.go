@@ -313,7 +313,9 @@ type BasePlugin interface {
 	// GetName returns the name of the plugin.
 	GetName() string
 
-	// Cleanup is called on bifrost shutdown.
+	// Cleanup is called on bifrost shutdown and when the plugin is removed from or replaced on a
+	// running client. Requests already in flight finish on this plugin instance, so its post-hooks
+	// may run concurrently with or after Cleanup.
 	// It allows plugins to clean up any resources they have allocated.
 	// Returns any error that occurred during cleanup, which will be logged as a warning by the Bifrost instance.
 	Cleanup() error

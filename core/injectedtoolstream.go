@@ -380,9 +380,12 @@ type injectedStreamTurns struct {
 // the provider to skip the chunk. Post hooks therefore see exactly the client stream:
 // one final chunk, carrying usage for every turn.
 //
-// Providers call the finalizer they are given when their stream ends. Each turn gets
-// one that does nothing until the client stream has ended, because the real finalizer
-// releases the plugin pipeline that later turns still run chunks through.
+// Providers call the finalizer they are given when their stream ends. Each turn gets a
+// no-op finalizer because the real finalizer releases the plugin pipeline and must run
+// only once after every turn finishes (handled by the outer goroutine's defer, or by
+// requestWorker if the first turn fails before returning a stream). Letting an earlier
+// turn's deferred finalizer trigger on ended.Load() can recycle the pipeline while a
+// later turn's terminal postHookRunner is still executing.
 func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	out := make(chan *schemas.BifrostStreamChunk, schemas.DefaultStreamBufferSize)
 	var ended atomic.Bool
@@ -422,11 +425,7 @@ func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns,
 		c.SetValue(schemas.BifrostContextKeyStreamEndIndicator, final)
 		return nil, injectedStreamSkip
 	}
-	turnFinalizer := func(c context.Context) {
-		if ended.Load() {
-			postHookSpanFinalizer(c)
-		}
-	}
+	turnFinalizer := func(context.Context) {}
 
 	upstream, bifrostErr := turns.dispatch(runner, turnFinalizer)
 	if bifrostErr != nil {
