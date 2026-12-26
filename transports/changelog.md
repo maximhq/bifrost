@@ -1,4 +1,3 @@
-[fix]: route Anthropic batch results through the gateway and return JSONL [@Constantine3](https://github.com/Constantine3)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
 
@@ -82,6 +81,13 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+
+## ⚠️ Breaking Changes
+
+- **Anthropic Message Batch downloads** - The Anthropic SDK now downloads results through Bifrost as JSONL. [@Constantine3](https://github.com/Constantine3)
+  <Warning>
+  Direct HTTP clients now receive a relative `results_url` and one JSON object per line. Append the path to your configured SDK base URL, including any deployment prefix and `/anthropic`, and read the response as JSONL. For a single JSON envelope, use `GET /v1/batches/{batch_id}/results?provider=anthropic`.
+  </Warning>
 
 ## 🐞 Fixed
 

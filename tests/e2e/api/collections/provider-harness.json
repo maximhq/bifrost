@@ -201809,6 +201809,7 @@
         {
           "name": "155.16b [PREVIEW] anthropic GET /results via the batch results URL returns JSONL records (message batches) - #11700",
           "request": {
+            "description": "For a precision check, set anthropicBatchPrecisionCustomId to the custom_id of a result whose tool_use input contains the numbers record_id 9007199254740993 and count 7.",
             "method": "GET",
             "header": [
               {
@@ -201836,11 +201837,22 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "  var lines = pm.response.text().split('\\n').filter(function (l) { return l.trim().length; });",
                   "  pm.expect(lines.length, 'no result lines: ' + pm.response.text().slice(0, 300)).to.be.above(0);",
+                  "  var precisionId = pm.variables.get('anthropicBatchPrecisionCustomId');",
+                  "  var precisionLine;",
                   "  lines.forEach(function (line) {",
                   "    var r = JSON.parse(line);",
                   "    pm.expect(r.custom_id, line.slice(0, 300)).to.be.a('string');",
                   "    pm.expect(r.result, line.slice(0, 300)).to.be.an('object');",
+                  "    if (r.custom_id === precisionId) precisionLine = line;",
                   "  });",
+                  "  if (precisionId) {",
+                  "    pm.expect(precisionLine, 'missing precision fixture ' + precisionId).to.be.a('string');",
+                  "    // Compare the original token because JavaScript rounds large integers too.",
+                  "    var row = JSON.parse(precisionLine, function (key, value, ctx) { return key === 'record_id' ? ctx.source : value; });",
+                  "    pm.expect(row.result.message.content.some(function (block) {",
+                  "      return block.type === 'tool_use' && block.input.record_id === '9007199254740993' && block.input.count === 7;",
+                  "    }), 'tool input numbers changed').to.equal(true);",
+                  "  }",
                   "});"
                 ]
               }

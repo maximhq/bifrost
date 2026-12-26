@@ -60,7 +60,7 @@ func TestAnthropicBatchResults(t *testing.T) {
 	const batches = "/v1/messages/batches"
 	const batch = batches + "/msgbatch_ready"
 	const ready = `{"id":"msgbatch_ready","type":"message_batch","processing_status":"ended","results_url":"https://api.anthropic.com/v1/messages/batches/msgbatch_ready/results"}`
-	const results = `{"custom_id":"one","result":{"type":"succeeded","message":{"id":"msg_1","content":[]}}}
+	const results = `{"custom_id":"one","result":{"type":"succeeded","message":{"id":"msg_1","content":[{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"record_id":9007199254740993,"count":7}}]}}}
 {"custom_id":"two","result":{"type":"errored","error":{"type":"error","error":{"type":"invalid_request_error","message":"invalid input"}}}}
 `
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +126,10 @@ func TestAnthropicBatchResults(t *testing.T) {
 		body := request(t, batch+"/results", "")
 		lines := strings.Split(strings.TrimSpace(body), "\n")
 		require.Len(t, lines, 2)
+		// JSONEq compares numbers as float64, which cannot distinguish adjacent large IDs.
+		input := gjson.Get(lines[0], "result.message.content.0.input")
+		require.Equal(t, "9007199254740993", input.Get("record_id").Raw)
+		require.Equal(t, "7", input.Get("count").Raw)
 		for i, want := range strings.Split(strings.TrimSpace(results), "\n") {
 			require.JSONEq(t, want, lines[i])
 		}
