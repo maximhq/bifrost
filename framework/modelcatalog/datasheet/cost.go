@@ -3,6 +3,7 @@ package datasheet
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -2765,6 +2766,27 @@ func populateOutputImageCount(imageUsage *schemas.ImageUsage, dataLen int) {
 	}
 }
 
+// bedrockRegionPrefixRegex mirrors the region-prefix check in core/providers/bedrock
+// (parseBedrockRegionAndModel) so the pricing path can recognise a "<region>/<model>"
+// wire model without importing the provider package.
+var bedrockRegionPrefixRegex = regexp.MustCompile(`^[a-z]{2,3}(?:-[a-z]+)+-\d+$`)
+
+// regionPrefixedCandidate returns "<region>/<candidate>" when candidate does not already
+// carry an AWS region prefix, or the candidate itself when it already does. Bedrock pricing
+// rows are stored either as bare model names (US) or as "<region>/<model>" (regional, e.g.
+// us-gov-west-1), and the bare lookup must never win over a regional row for a regional run.
+func regionPrefixedCandidate(candidate, region string) string {
+	if region == "" || candidate == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(candidate, '/'); idx > 0 && bedrockRegionPrefixRegex.MatchString(candidate[:idx]) {
+		// The candidate already carries an AWS region prefix — it is already
+		// a regional row, so probe it as-is instead of wrapping it.
+		return candidate
+	}
+	return region + "/" + candidate
+}
+
 // ---------------------------------------------------------------------------
 // Pricing resolution
 // ---------------------------------------------------------------------------
@@ -2819,6 +2841,26 @@ func (s *Store) resolvePricing(routingInfo schemas.RoutingInfo, requestType sche
 
 	if scopes.Provider == "" {
 		scopes.Provider = provider
+	}
+
+	// Bedrock regional pricing: check every candidate against the regional row
+	// before the bare loop so a regional row from a later candidate wins over a
+	// bare row from an earlier one. The bare lookup still runs as the fallback
+	// when no regional row exists.
+	if catalogProvider == string(schemas.Bedrock) && scopes.Region != "" {
+		for _, candidate := range []string{serverSideFallbackModel, aliasModelName, aliasModelID, routingInfo.Model} {
+			if candidate == "" {
+				continue
+			}
+			if regional := regionPrefixedCandidate(candidate, scopes.Region); regional != "" {
+				base, exists := s.getBasePricing(regional, catalogProvider, requestType)
+				if exists && base != nil {
+					result, _ := s.applyPricingOverrides(overrideKey, requestType, *base, scopes)
+					return &result
+				}
+				s.logger.Debug("pricing not found for regional candidate %s, trying next candidate", regional)
+			}
+		}
 	}
 
 	for _, candidate := range []string{serverSideFallbackModel, aliasModelName, aliasModelID, routingInfo.Model} {
@@ -2939,7 +2981,19 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		// sends the bare model name, retry with the namespace inferred from
 		// the model family. The family predicates match lowercase substrings,
 		// so detect on the lowercased name.
-		family := strings.ToLower(model)
+		//
+		// A regional wire model ("<region>/<model>") is looked up the same way
+		// with the region prefix preserved: the vendor namespace is inferred
+		// from the model portion only, so a GovCloud row is reached as
+		// "<region>/<vendor>.<model>" without the region getting mangled into
+		// the model portion.
+		regionPrefix := ""
+		lookupModel := model
+		if idx := strings.IndexByte(model, '/'); idx > 0 && bedrockRegionPrefixRegex.MatchString(model[:idx]) {
+			regionPrefix = model[:idx]
+			lookupModel = model[idx+1:]
+		}
+		family := strings.ToLower(lookupModel)
 		var vendorPrefix string
 		switch {
 		case !strings.Contains(family, "anthropic.") && schemas.IsAnthropicModel(family):
@@ -2952,8 +3006,12 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 			vendorPrefix = "xai."
 		}
 		if vendorPrefix != "" {
+			prefixed := vendorPrefix + lookupModel
+			if regionPrefix != "" {
+				prefixed = regionPrefix + "/" + prefixed
+			}
 			s.logger.Debug("primary lookup failed, trying with %s prefix for the same model", vendorPrefix)
-			pricing, ok = s.pricingData.Get(makeKeyNormalized(vendorPrefix+model, provider, mode))
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(prefixed, provider, mode))
 			if ok {
 				return &pricing, true
 			}
@@ -2961,7 +3019,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 			// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 			if hasFallbackMode {
 				s.logger.Debug("secondary lookup failed, trying the same prefixed model in %s mode", fallbackMode)
-				pricing, ok = s.pricingData.Get(makeKeyNormalized(vendorPrefix+model, provider, fallbackMode))
+				pricing, ok = s.pricingData.Get(makeKeyNormalized(prefixed, provider, fallbackMode))
 				if ok {
 					return &pricing, true
 				}

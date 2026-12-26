@@ -1,11 +1,16 @@
 package bedrock
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseBedrockRegionAndModel(t *testing.T) {
@@ -209,4 +214,180 @@ func TestResolveBedrockRegion(t *testing.T) {
 			assert.Equal(t, tc.wantRegion, got)
 		})
 	}
+}
+
+// TestResolveBedrockRegion_StampsNonDefaultRegion verifies the resolved region
+// is stamped on ctx (BifrostContextKeyBedrockRegion) when it is non-default or
+// explicitly configured, and left unstamped only for the unconfigured default
+// region — so the pricing path can resolve the same region the request actually
+// went to without disturbing the existing bare-lookup behavior for
+// default-region requests that have no explicit region source.
+func TestResolveBedrockRegion_StampsNonDefaultRegion(t *testing.T) {
+	keyRegion := "us-gov-west-1"
+	key := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar(keyRegion),
+		},
+	}
+
+	// Non-default key region — stamps ctx.
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got := resolveBedrockRegion(ctx, key, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, keyRegion, got)
+	v, ok := ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.True(t, ok, "ctx should be stamped with the non-default region")
+	assert.Equal(t, keyRegion, v)
+
+	// Default key region explicitly configured — stamped: the request was
+	// made with an explicit region, so pricing must use the same regional row.
+	defaultKey := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar("us-east-1"),
+		},
+	}
+	ctx2 := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got2 := resolveBedrockRegion(ctx2, defaultKey, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, "us-east-1", got2)
+	v2, ok2 := ctx2.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.True(t, ok2, "ctx should be stamped for an explicitly configured default region")
+	assert.Equal(t, "us-east-1", v2)
+
+	// Unconfigured default region — ctx NOT stamped (bare lookup as before).
+	unconfiguredKey := schemas.Key{
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{},
+	}
+	ctx2b := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got2b := resolveBedrockRegion(ctx2b, unconfiguredKey, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, "us-east-1", got2b)
+	_, ok2b := ctx2b.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.False(t, ok2b, "ctx should not be stamped for the unconfigured default region")
+
+	// Model-string prefix wins — stamps the prefixed region.
+	ctx3 := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	got3 := resolveBedrockRegion(ctx3, key, "us-gov-east-1/amazon.nova-lite-v1:0")
+	assert.Equal(t, "us-gov-east-1", got3)
+	v3, ok3 := ctx3.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.True(t, ok3, "ctx should be stamped with the model-string region")
+	assert.Equal(t, "us-gov-east-1", v3)
+
+	// nil ctx — no panic, no stamp (best-effort).
+	assert.Equal(t, "us-gov-west-1", resolveBedrockRegion(nil, key, "anthropic.claude-3-5-sonnet-20241022-v2:0"))
+}
+
+func TestResolveBedrockRegion_ClearsStaleStampForDefaultRegion(t *testing.T) {
+	key := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{}}
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, "us-gov-west-1")
+
+	got := resolveBedrockRegion(ctx, key, "anthropic.claude-3-5-sonnet-20241022-v2:0")
+	assert.Equal(t, "us-east-1", got)
+	_, ok := ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string)
+	assert.False(t, ok, "default region must clear a stale stamp so a non-default run cannot leak into a later default-region one")
+}
+
+// TestInvokeURL_StampsGovCloudRegionOnContext verifies that a bare model
+// resolved through invokeURL stamps the resolved GovCloud region onto the
+// request context, so the pricing path (LookupScopes.Region) sees the same
+// region the request went to.
+func TestInvokeURL_StampsGovCloudRegionOnContext(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	provider := &BedrockProvider{}
+	key := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-gov-west-1")}}
+
+	url, region := provider.invokeURL(ctx, key, "anthropic.claude-sonnet-4-5", bedrockInvokeAction)
+	require.Equal(t, "us-gov-west-1", region)
+	require.Contains(t, url, "bedrock-runtime.us-gov-west-1.amazonaws.com")
+	require.Equal(t, "us-gov-west-1", ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string))
+}
+
+// TestMakeStreamingRequest_StampsGovCloudRegionOnContext verifies that the
+// Converse-stream path (makeStreamingRequest) stamps the resolved GovCloud
+// region onto the request context for a fresh bare-model request.
+func TestMakeStreamingRequest_StampsGovCloudRegionOnContext(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+
+	provider := newTestProviderWithServer(t, ts)
+	ctx := testBedrockCtx()
+	key := schemas.Key{
+		Value: *schemas.NewSecretVar("test-api-key"),
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar("us-gov-west-1"),
+		},
+	}
+
+	// The HTTP call will return garbage and fail; the stamp happens before
+	// the request, so the test only checks the ctx side effect.
+	_, _ = provider.makeStreamingRequest(ctx, []byte(`{}`), key, "anthropic.claude-sonnet-4-5", "converse-stream")
+	require.Equal(t, "us-gov-west-1", ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string))
+}
+
+// TestCompleteAgentRuntimeRequestRegionStamping verifies the Agent Runtime
+// request stamps the region the call actually addressed: the alias-level
+// region wins over the key config, an explicitly configured default region
+// is still stamped, and an unconfigured default region is not stamped (a
+// stale stamp is cleared) so the pricing path falls back to the bare lookup.
+func TestCompleteAgentRuntimeRequestRegionStamping(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+	provider := newTestProviderWithServer(t, ts)
+
+	key := schemas.Key{
+		Value: *schemas.NewSecretVar("test-api-key"),
+		BedrockKeyConfig: &schemas.BedrockKeyConfig{
+			Region: schemas.NewSecretVar("us-east-1"),
+		},
+	}
+
+	// Alias region wins over key config.
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key: "best-claude",
+		Config: &schemas.AliasConfig{
+			ModelID: "amazon.nova-lite-v1:0",
+			Region:  schemas.NewSecretVar("eu-west-1"),
+		},
+	})
+	_, _, _, _ = provider.completeAgentRuntimeRequest(ctx, []byte(`{}`), "/rerank", key)
+	if got := ctx.Value(schemas.BifrostContextKeyBedrockRegion); got != "eu-west-1" {
+		t.Errorf("alias region should win over key config: got %v, want %q", got, "eu-west-1")
+	}
+
+	// Key config only (no alias): key region is stamped.
+	ctx2 := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	_, _, _, _ = provider.completeAgentRuntimeRequest(ctx2, []byte(`{}`), "/rerank", key)
+	if got := ctx2.Value(schemas.BifrostContextKeyBedrockRegion); got != "us-east-1" {
+		t.Errorf("key region should be stamped: got %v, want %q", got, "us-east-1")
+	}
+
+	// Unconfigured default: stale stamp cleared so the pricing path keeps the bare lookup.
+	ctx3 := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	ctx3.SetValue(schemas.BifrostContextKeyBedrockRegion, "eu-west-1")
+	_, _, _, _ = provider.completeAgentRuntimeRequest(ctx3, []byte(`{}`), "/rerank", schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{}})
+	if got := ctx3.Value(schemas.BifrostContextKeyBedrockRegion); got != nil {
+		t.Errorf("default region should clear stale stamp: got %v, want nil", got)
+	}
+}
+
+// TestInvokeURL_NonGovCloudRegionStampsOnContext is a provider-harness
+// regression through the real request path: a non-default, non-GovCloud
+// region (e.g. eu-west-1) is stamped on the request context so the pricing
+// path resolves the same region the request went to. The change is not
+// GovCloud-specific.
+func TestInvokeURL_NonGovCloudRegionStampsOnContext(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	provider := &BedrockProvider{}
+	key := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("eu-west-1")}}
+
+	url, region := provider.invokeURL(ctx, key, "anthropic.claude-sonnet-4-5", bedrockInvokeAction)
+	require.Equal(t, "eu-west-1", region)
+	require.Contains(t, url, "bedrock-runtime.eu-west-1.amazonaws.com")
+	require.Equal(t, "eu-west-1", ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string))
 }

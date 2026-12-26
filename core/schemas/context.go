@@ -29,6 +29,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyBillingNonce:            {},
 	BifrostContextKeySelectedKeyID:           {},
 	BifrostContextKeySelectedKeyName:         {},
+	BifrostContextKeyBedrockRegion:           {},
 	BifrostContextKeyNumberOfRetries:         {},
 	BifrostContextKeyFallbackIndex:           {},
 	BifrostContextKeySkipKeySelection:        {},
