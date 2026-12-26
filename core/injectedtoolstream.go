@@ -490,6 +490,7 @@ func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns,
 // startInjectedChatStream serves a streaming chat attempt whose provider injects tools.
 func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, original *schemas.BifrostChatRequest, set *injectedToolSet, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	session := newInjectedChatStream(set)
+	recordPreInjectionChatSnapshot(ctx, original)
 	turn := applyInjectedToolsChat(original, set)
 	return chainInjectedStream(ctx, injectedStreamTurns{
 		process: func(result *schemas.BifrostResponse, final bool) ([]clientEmit, bool) {
@@ -530,6 +531,7 @@ func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, pro
 func (bifrost *Bifrost) startInjectedResponsesStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, original *schemas.BifrostResponsesRequest, set *injectedToolSet, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	session := newInjectedResponsesStream(set)
 	original = set.responsesRequest(original)
+	recordPreInjectionResponsesSnapshot(ctx, original)
 	turn := firstResponsesTurn(original, set)
 	return chainInjectedStream(ctx, injectedStreamTurns{
 		process: func(result *schemas.BifrostResponse, final bool) ([]clientEmit, bool) {

@@ -639,6 +639,225 @@ func bedrockRestoreToolName(ctx context.Context, name string) string {
 	return name
 }
 
+// bedrockServerToolNameForType returns the canonical client-facing name for
+// a built-in server tool whose converted struct has no Name field, or "" for
+// unknown tool types.
+func bedrockServerToolNameForType(toolType string) string {
+	switch {
+	case toolType == string(schemas.ResponsesToolTypeWebSearch),
+		toolType == string(schemas.ResponsesToolTypeWebSearchPreview),
+		strings.HasPrefix(toolType, "web_search_"):
+		return "web_search"
+	case toolType == string(schemas.ResponsesToolTypeWebFetch),
+		strings.HasPrefix(toolType, "web_fetch_"):
+		return "web_fetch"
+	case toolType == string(schemas.ResponsesToolTypeFileSearch),
+		strings.HasPrefix(toolType, "file_search_"):
+		return "file_search"
+	case toolType == string(schemas.ResponsesToolTypeImageGeneration),
+		strings.HasPrefix(toolType, "image_generation_"):
+		return "image_generation"
+	case toolType == string(schemas.ResponsesToolTypeAdvisor),
+		strings.HasPrefix(toolType, "advisor_"):
+		return "advisor"
+	case toolType == string(schemas.ResponsesToolTypeMemory),
+		strings.HasPrefix(toolType, "memory_"):
+		return "memory"
+	case toolType == string(schemas.ResponsesToolTypeLocalShell),
+		toolType == "bash",
+		strings.HasPrefix(toolType, "bash_"):
+		return "bash"
+	case toolType == string(schemas.ResponsesToolTypeShell):
+		return "shell"
+	case toolType == string(schemas.ResponsesToolTypeApplyPatch):
+		return "apply_patch"
+	case toolType == string(schemas.ResponsesToolTypeXSearch):
+		return "x_search"
+	case toolType == string(schemas.ResponsesToolTypeCodeInterpreter),
+		toolType == "code_execution",
+		strings.HasPrefix(toolType, "code_execution_"):
+		return "code_execution"
+	case toolType == string(schemas.ResponsesToolTypeComputer),
+		toolType == string(schemas.ResponsesToolTypeComputerUsePreview),
+		strings.HasPrefix(toolType, "computer_"):
+		return "computer"
+	default:
+		return ""
+	}
+}
+
+// validateToolChoicePin checks if a tool_choice pin names a tool that was sent by the
+// client. It returns an error if the pin is unknown AND all sent tools have usable
+// names (either explicit or derived from a known server-tool type). Only an unknown
+// nameless tool type takes the lenient path and skips the error.
+// The rawPin must be the exact name the client sent (before aliasing). The error
+// message will use this raw name so the caller can match it to their request.
+func validateToolChoicePin(rawPin string, sentTools []schemas.ChatTool) error {
+	if rawPin == "" {
+		return nil
+	}
+	allHaveNames := true
+	for _, tool := range sentTools {
+		name := tool.Name
+		if tool.Function != nil && tool.Function.Name != "" {
+			name = tool.Function.Name
+		} else if tool.Custom != nil && tool.Custom.Name != "" {
+			name = tool.Custom.Name
+		}
+		if name == "" {
+			if tool.Type == "mcp_toolset" {
+				continue
+			}
+			name = bedrockServerToolNameForType(string(tool.Type))
+		}
+		if name == "" {
+			allHaveNames = false
+			continue
+		}
+		if name == rawPin {
+			return nil // pin matches a sent tool
+		}
+	}
+	if allHaveNames {
+		return providerUtils.InvalidRequestErrorf(
+			"The tool %s at toolConfig.toolChoice.name is not defined in tools.",
+			rawPin,
+		)
+	}
+	// At least one sent tool had an unknown nameless type — we can't prove the
+	// pin was never sent, so skip the 400 and let the reconciliation logic
+	// handle it.
+	return nil
+}
+
+type bedrockNovaSystemToolMask uint8
+
+const (
+	bedrockNovaSystemToolGrounding bedrockNovaSystemToolMask = 1 << iota
+	bedrockNovaSystemToolCodeInterpreter
+)
+
+type bedrockNovaSystemToolProvenanceKeyType struct{}
+
+var bedrockNovaSystemToolProvenanceKey = bedrockNovaSystemToolProvenanceKeyType{}
+
+type bedrockConverseIngressProvenance struct {
+	novaTools      bedrockNovaSystemToolMask
+	submittedNames []string
+	allHaveNames   bool
+	submittedPin   string
+}
+
+// collectResponsesToolNames extracts resolved client-facing tool names and whether
+// every non-MCP, non-tool_search tool had a usable name, so ingress provenance does not
+// retain the full ResponsesTool slice.
+func collectResponsesToolNames(tools []schemas.ResponsesTool) ([]string, bool) {
+	names := make([]string, 0, len(tools))
+	allHaveNames := true
+	for _, tool := range tools {
+		name := ""
+		if tool.Name != nil {
+			name = *tool.Name
+		}
+		if name == "" {
+			if tool.Type == schemas.ResponsesToolTypeMCP || tool.Type == schemas.ResponsesToolTypeToolSearch {
+				continue
+			}
+			name = bedrockServerToolNameForType(string(tool.Type))
+		}
+		if name == "" {
+			allHaveNames = false
+			continue
+		}
+		names = append(names, name)
+	}
+	return names, allHaveNames
+}
+
+// matchesBedrockNovaSystemToolPinMask reports whether rawPin matches a Nova system tool
+// recorded in novaProvenance.
+func matchesBedrockNovaSystemToolPinMask(rawPin string, novaProvenance bedrockNovaSystemToolMask) bool {
+	return ((novaProvenance&bedrockNovaSystemToolGrounding) != 0 && rawPin == string(BedrockSystemToolNovaGrounding)) ||
+		((novaProvenance&bedrockNovaSystemToolCodeInterpreter) != 0 && rawPin == string(BedrockSystemToolNovaCodeInterpreter))
+}
+
+// matchesBedrockNovaSystemToolPin reports whether rawPin is the Bedrock Converse
+// system-tool name corresponding to a nameless neutral web_search or code_interpreter tool
+// whose Converse ingress provenance confirms it came from that native systemTool.
+func matchesBedrockNovaSystemToolPin(toolType schemas.ResponsesToolType, rawPin string, novaProvenance bedrockNovaSystemToolMask) bool {
+	switch toolType {
+	case schemas.ResponsesToolTypeWebSearch:
+		return (novaProvenance&bedrockNovaSystemToolGrounding) != 0 && rawPin == string(BedrockSystemToolNovaGrounding)
+	case schemas.ResponsesToolTypeCodeInterpreter:
+		return (novaProvenance&bedrockNovaSystemToolCodeInterpreter) != 0 && rawPin == string(BedrockSystemToolNovaCodeInterpreter)
+	default:
+		return false
+	}
+}
+
+// validateResponsesToolChoicePinNames checks rawPin against pre-collected tool names
+// and Nova system-tool provenance.
+func validateResponsesToolChoicePinNames(rawPin string, submittedNames []string, allHaveNames bool, novaProvenance bedrockNovaSystemToolMask) error {
+	if rawPin == "" {
+		return nil
+	}
+	if matchesBedrockNovaSystemToolPinMask(rawPin, novaProvenance) {
+		return nil
+	}
+	for _, name := range submittedNames {
+		if name == rawPin {
+			return nil
+		}
+	}
+	if allHaveNames {
+		return providerUtils.InvalidRequestErrorf(
+			"The tool %s at toolConfig.toolChoice.name is not defined in tools.",
+			rawPin,
+		)
+	}
+	return nil
+}
+
+// validateResponsesToolChoicePin is the Responses API variant of validateToolChoicePin.
+// It checks if a tool_choice pin names a tool that was sent by the client.
+// The rawPin must be the exact name the client sent (before aliasing).
+func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.ResponsesTool, novaProvenance bedrockNovaSystemToolMask) error {
+	if rawPin == "" {
+		return nil
+	}
+	allHaveNames := true
+	for _, tool := range sentTools {
+		name := ""
+		if tool.Name != nil {
+			name = *tool.Name
+		}
+		isNameless := name == ""
+		if isNameless {
+			if tool.Type == schemas.ResponsesToolTypeMCP || tool.Type == schemas.ResponsesToolTypeToolSearch {
+				continue
+			}
+			name = bedrockServerToolNameForType(string(tool.Type))
+		}
+		if name == "" {
+			allHaveNames = false
+			continue
+		}
+		if name == rawPin || (isNameless && matchesBedrockNovaSystemToolPin(tool.Type, rawPin, novaProvenance)) {
+			return nil // pin matches a sent tool
+		}
+	}
+	if allHaveNames {
+		return providerUtils.InvalidRequestErrorf(
+			"The tool %s at toolConfig.toolChoice.name is not defined in tools.",
+			rawPin,
+		)
+	}
+	// At least one sent tool had an unknown nameless type — we can't prove the
+	// pin was never sent, so skip the 400 and let the reconciliation logic
+	// handle it.
+	return nil
+}
+
 // bedrockAliasToolUseID returns a Bedrock-safe toolUseId (<=64 chars, [a-zA-Z0-9_.:-]).
 // Deterministic, so a tool_use id and its tool_result id always alias to the same value.
 func bedrockAliasToolUseID(id string) string {
@@ -4290,15 +4509,6 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 		}
 	}
 
-	// Empty-guard: Bedrock's Converse API rejects {"toolConfig": {"tools": []}}
-	// with a 400 "The provided request is not valid". If every incoming tool
-	// was filtered out above (e.g. only server tools the target provider
-	// doesn't support), omit ToolConfig entirely so the request is valid and
-	// the model simply answers without tool access.
-	if len(bedrockTools) == 0 {
-		return nil, droppedForModel, nil
-	}
-
 	toolConfig := &BedrockToolConfig{
 		Tools: bedrockTools,
 	}
@@ -4308,7 +4518,35 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 		toolChoice := convertToolChoice(*params.ToolChoice)
 		if toolChoice != nil {
 			if toolChoice.Tool != nil && toolChoice.Tool.Name != "" {
-				toolChoice.Tool.Name = bedrockAliasToolName(ctx, toolChoice.Tool.Name)
+				// Capture the raw pin name BEFORE aliasing, so validation runs
+				// against the client-sent names and the error uses the raw name.
+				rawPin := toolChoice.Tool.Name
+				var valErr error
+				if ctx != nil {
+					if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionChatSnapshot).(schemas.PreInjectionChatSnapshot); ok {
+						valErr = validateToolChoicePin(rawPin, snap.Tools)
+						// Gateway tool injection can rename a pinned tool (e.g. an MCP tool
+						// aliased to its injected name). Accept the rewritten pin when it
+						// names a tool present after injection and the original pin was valid.
+						if valErr != nil && snap.ToolChoice != nil {
+							if origChoice := convertToolChoice(*snap.ToolChoice); origChoice != nil && origChoice.Tool != nil && origChoice.Tool.Name != "" {
+								if validateToolChoicePin(origChoice.Tool.Name, snap.Tools) == nil &&
+									validateToolChoicePin(rawPin, params.Tools) == nil {
+									valErr = nil
+								}
+							}
+						}
+					} else {
+						valErr = validateToolChoicePin(rawPin, params.Tools)
+					}
+				} else {
+					valErr = validateToolChoicePin(rawPin, params.Tools)
+				}
+				if valErr != nil {
+					return nil, nil, valErr
+				}
+				// Validation passed — now alias the pin for downstream reconciliation.
+				toolChoice.Tool.Name = bedrockAliasToolName(ctx, rawPin)
 			}
 			// Reconcile: if the choice forces a specific tool by name,
 			// verify that name still exists in the filtered tool set.
@@ -4353,6 +4591,15 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 		}
 	}
 
+	// Empty-guard: Bedrock's Converse API rejects {"toolConfig": {"tools": []}}
+	// with a 400 "The provided request is not valid". If every incoming tool
+	// was filtered out above (e.g. only server tools the target provider
+	// doesn't support), omit ToolConfig entirely so the request is valid and
+	// the model simply answers without tool access.
+	if len(bedrockTools) == 0 {
+		return nil, droppedForModel, nil
+	}
+
 	return toolConfig, droppedForModel, nil
 }
 
@@ -4381,6 +4628,17 @@ func convertToolChoice(toolChoice schemas.ChatToolChoice) *BedrockToolChoice {
 			name := ""
 			if toolChoice.ChatToolChoiceStruct.Function != nil {
 				name = toolChoice.ChatToolChoiceStruct.Function.Name
+			}
+			if name != "" {
+				return &BedrockToolChoice{
+					Tool: &BedrockToolChoiceTool{Name: name},
+				}
+			}
+			return nil
+		case schemas.ChatToolChoiceTypeCustom:
+			name := ""
+			if toolChoice.ChatToolChoiceStruct.Custom != nil {
+				name = toolChoice.ChatToolChoiceStruct.Custom.Name
 			}
 			if name != "" {
 				return &BedrockToolChoice{

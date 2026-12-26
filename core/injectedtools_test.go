@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/toolsearch"
@@ -1543,4 +1544,485 @@ func TestGatewayToolSearch_CodexDeferredNamespaceOnVertex(t *testing.T) {
 	require.NotNil(t, geminiReq.ToolConfig)
 	require.NotNil(t, geminiReq.ToolConfig.FunctionCallingConfig)
 	assert.Equal(t, []string{"mcp__demo__tool_42"}, geminiReq.ToolConfig.FunctionCallingConfig.AllowedFunctionNames, "the choice is realiased to the declared member")
+}
+
+func TestConverseNovaGroundingPin_WithGatewayWebSearch(t *testing.T) {
+	src := fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{
+			"tavily-search": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name:        "search",
+					Description: schemas.Ptr("Search the web"),
+					Parameters:  &schemas.ToolFunctionParameters{Type: "object"},
+				},
+			},
+		},
+	}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "web_search", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ResponsesRequest, nil)
+	require.NotNil(t, set)
+	require.Equal(t, "web_search", set.webSearchName)
+
+	t.Run("converse_nova_grounding_with_pin_passes_after_gateway_rewrite", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: string(bedrock.BedrockSystemToolNovaGrounding)},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		bedrockReq, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.NoError(t, err, "valid Converse nova_grounding + pin must not 400 when gateway web search replaces web_search")
+		require.NotNil(t, bedrockReq.ToolConfig)
+		assert.Nil(t, bedrockReq.ToolConfig.ToolChoice, "reconciliation drops unsendable nova_grounding pin when only injected web_search is sent")
+	})
+
+	t.Run("converse_nova_grounding_with_unsubmitted_pin_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "never_submitted"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "never_submitted")
+	})
+
+	t.Run("direct_responses_pin_nova_grounding_without_provenance_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		directReq := &schemas.BifrostResponsesRequest{
+			Model: "amazon.nova-pro-v1:0",
+			Input: []schemas.ResponsesMessage{
+				{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+				},
+			},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{Type: schemas.ResponsesToolTypeWebSearch},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeFunction,
+						Name: schemas.Ptr(string(bedrock.BedrockSystemToolNovaGrounding)),
+					},
+				},
+			},
+		}
+		rewritten := applyInjectedToolsResponses(directReq, set)
+		_, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), string(bedrock.BedrockSystemToolNovaGrounding))
+	})
+}
+
+func TestConverseNovaGroundingPin_WithGatewayInjectedRename(t *testing.T) {
+	src := fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{
+			"tavily-search": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name:        "tavily-search",
+					Description: schemas.Ptr("Search via Tavily"),
+					Parameters: &schemas.ToolFunctionParameters{
+						Type: "object",
+						Properties: schemas.NewOrderedMapFromPairs(
+							schemas.KV("query", map[string]any{"type": "string"}),
+						),
+					},
+				},
+			},
+		},
+	}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "lookup", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ResponsesRequest, nil)
+	require.NotNil(t, set)
+
+	tavilySpec := bedrock.BedrockTool{
+		ToolSpec: &bedrock.BedrockToolSpec{
+			Name:        "tavily-search",
+			Description: schemas.Ptr("Search via Tavily"),
+			InputSchema: bedrock.BedrockToolInputSchema{
+				JSON: []byte(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+			},
+		},
+	}
+
+	t.Run("converse_nova_grounding_with_injected_rename_pin_passes", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+					tavilySpec,
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "tavily-search"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		bedrockReq, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.NoError(t, err, "valid Converse pin rewritten by gateway injection must not 400")
+		require.NotNil(t, bedrockReq.ToolConfig)
+		require.NotNil(t, bedrockReq.ToolConfig.ToolChoice)
+		require.NotNil(t, bedrockReq.ToolConfig.ToolChoice.Tool)
+		assert.Equal(t, "lookup", bedrockReq.ToolConfig.ToolChoice.Tool.Name)
+	})
+
+	t.Run("converse_nova_grounding_with_unsubmitted_injected_name_pin_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+					tavilySpec,
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "lookup"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lookup")
+	})
+
+	t.Run("converse_nova_grounding_with_typo_pin_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+					tavilySpec,
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "lookupp"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lookupp")
+	})
+}
+
+type bedrockPinValidationProvider struct {
+	stubProvider
+	lastChatReq      *bedrock.BedrockConverseRequest
+	lastResponsesReq *bedrock.BedrockConverseRequest
+}
+
+func (p *bedrockPinValidationProvider) ChatCompletion(ctx *schemas.BifrostContext, _ schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	req, err := bedrock.ToBedrockChatCompletionRequest(ctx, request)
+	if err != nil {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			StatusCode:     schemas.Ptr(400),
+			Error:          &schemas.ErrorField{Message: err.Error()},
+		}
+	}
+	p.lastChatReq = req
+	return &schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{
+			{ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{}}},
+		},
+	}, nil
+}
+
+func (p *bedrockPinValidationProvider) Responses(ctx *schemas.BifrostContext, _ schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	req, err := bedrock.ToBedrockResponsesRequest(ctx, request)
+	if err != nil {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			StatusCode:     schemas.Ptr(400),
+			Error:          &schemas.ErrorField{Message: err.Error()},
+		}
+	}
+	p.lastResponsesReq = req
+	return &schemas.BifrostResponsesResponse{}, nil
+}
+
+func TestDirectChatPinValidation_WithGatewayInjectedTools(t *testing.T) {
+	src := fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{
+			"tavily-search": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name:        "tavily-search",
+					Description: schemas.Ptr("Search via Tavily"),
+					Parameters: &schemas.ToolFunctionParameters{
+						Type: "object",
+						Properties: schemas.NewOrderedMapFromPairs(
+							schemas.KV("query", map[string]any{"type": "string"}),
+						),
+					},
+				},
+			},
+		},
+	}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "lookup", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ChatCompletionRequest, nil)
+	require.NotNil(t, set)
+
+	weatherTool := schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name:        "get_weather",
+			Description: schemas.Ptr("Get weather"),
+			Parameters:  &schemas.ToolFunctionParameters{Type: "object"},
+		},
+	}
+	tavilyTool := schemas.ChatTool{
+		Type: schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{
+			Name:        "tavily-search",
+			Description: schemas.Ptr("Search via Tavily"),
+			Parameters:  &schemas.ToolFunctionParameters{Type: "object"},
+		},
+	}
+	runChat := func(tools []schemas.ChatTool, pin string) (*bedrock.BedrockConverseRequest, *schemas.BifrostError) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		prov := &bedrockPinValidationProvider{stubProvider: stubProvider{key: schemas.Bedrock}}
+		msg := &ChannelMessage{
+			BifrostRequest: schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.Bedrock,
+					Model:    "global.anthropic.claude-sonnet-4-6",
+					Input: []schemas.ChatMessage{
+						{
+							Role:    schemas.ChatMessageRoleUser,
+							Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+						},
+					},
+					Params: &schemas.ChatParameters{
+						Tools: tools,
+						ToolChoice: &schemas.ChatToolChoice{
+							ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+								Type:     schemas.ChatToolChoiceTypeFunction,
+								Function: &schemas.ChatToolChoiceFunction{Name: pin},
+							},
+						},
+					},
+				},
+			},
+			Context: ctx,
+		}
+		_, bifrostErr := (&Bifrost{}).runInjectedTools(prov, &schemas.ProviderConfig{}, msg, schemas.Key{}, set)
+		return prov.lastChatReq, bifrostErr
+	}
+
+	t.Run("unsubmitted_injected_pin_400s", func(t *testing.T) {
+		_, bifrostErr := runChat([]schemas.ChatTool{weatherTool}, "lookup")
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, 400, *bifrostErr.StatusCode)
+		assert.Contains(t, bifrostErr.Error.Message, "lookup")
+	})
+
+	t.Run("submitted_pin_honoured", func(t *testing.T) {
+		req, bifrostErr := runChat([]schemas.ChatTool{weatherTool}, "get_weather")
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, req.ToolConfig)
+		require.NotNil(t, req.ToolConfig.ToolChoice)
+		require.NotNil(t, req.ToolConfig.ToolChoice.Tool)
+		assert.Equal(t, "get_weather", req.ToolConfig.ToolChoice.Tool.Name)
+	})
+
+	t.Run("renamed_pin_original_submitted_honoured", func(t *testing.T) {
+		req, bifrostErr := runChat([]schemas.ChatTool{tavilyTool}, "tavily-search")
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, req.ToolConfig)
+		require.NotNil(t, req.ToolConfig.ToolChoice)
+		require.NotNil(t, req.ToolConfig.ToolChoice.Tool)
+		assert.Equal(t, "lookup", req.ToolConfig.ToolChoice.Tool.Name)
+	})
+
+	t.Run("typo_pin_400s", func(t *testing.T) {
+		_, bifrostErr := runChat([]schemas.ChatTool{tavilyTool}, "lookupp")
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, 400, *bifrostErr.StatusCode)
+		assert.Contains(t, bifrostErr.Error.Message, "lookupp")
+	})
+}
+
+func TestDirectResponsesPinValidation_WithGatewayInjectedTools(t *testing.T) {
+	src := fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{
+			"tavily-search": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name:        "tavily-search",
+					Description: schemas.Ptr("Search via Tavily"),
+					Parameters: &schemas.ToolFunctionParameters{
+						Type: "object",
+						Properties: schemas.NewOrderedMapFromPairs(
+							schemas.KV("query", map[string]any{"type": "string"}),
+						),
+					},
+				},
+			},
+		},
+	}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "lookup", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ResponsesRequest, nil)
+	require.NotNil(t, set)
+
+	weatherTool := schemas.ResponsesTool{
+		Type:                  schemas.ResponsesToolTypeFunction,
+		Name:                  schemas.Ptr("get_weather"),
+		Description:           schemas.Ptr("Get weather"),
+		ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+	}
+	tavilyTool := schemas.ResponsesTool{
+		Type:                  schemas.ResponsesToolTypeFunction,
+		Name:                  schemas.Ptr("tavily-search"),
+		Description:           schemas.Ptr("Search via Tavily"),
+		ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+	}
+	runResponses := func(tools []schemas.ResponsesTool, pin string) (*bedrock.BedrockConverseRequest, *schemas.BifrostError) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		prov := &bedrockPinValidationProvider{stubProvider: stubProvider{key: schemas.Bedrock}}
+		msg := &ChannelMessage{
+			BifrostRequest: schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.Bedrock,
+					Model:    "global.anthropic.claude-sonnet-4-6",
+					Input: []schemas.ResponsesMessage{
+						{
+							Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+							Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+						},
+					},
+					Params: &schemas.ResponsesParameters{
+						Tools: tools,
+						ToolChoice: &schemas.ResponsesToolChoice{
+							ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+								Type: schemas.ResponsesToolChoiceTypeFunction,
+								Name: schemas.Ptr(pin),
+							},
+						},
+					},
+				},
+			},
+			Context: ctx,
+		}
+		_, bifrostErr := (&Bifrost{}).runInjectedTools(prov, &schemas.ProviderConfig{}, msg, schemas.Key{}, set)
+		return prov.lastResponsesReq, bifrostErr
+	}
+
+	t.Run("unsubmitted_injected_pin_400s", func(t *testing.T) {
+		_, bifrostErr := runResponses([]schemas.ResponsesTool{weatherTool}, "lookup")
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, 400, *bifrostErr.StatusCode)
+		assert.Contains(t, bifrostErr.Error.Message, "lookup")
+	})
+
+	t.Run("submitted_pin_honoured", func(t *testing.T) {
+		req, bifrostErr := runResponses([]schemas.ResponsesTool{weatherTool}, "get_weather")
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, req.ToolConfig)
+		require.NotNil(t, req.ToolConfig.ToolChoice)
+		require.NotNil(t, req.ToolConfig.ToolChoice.Tool)
+		assert.Equal(t, "get_weather", req.ToolConfig.ToolChoice.Tool.Name)
+	})
+
+	t.Run("renamed_pin_original_submitted_honoured", func(t *testing.T) {
+		req, bifrostErr := runResponses([]schemas.ResponsesTool{tavilyTool}, "tavily-search")
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, req.ToolConfig)
+		require.NotNil(t, req.ToolConfig.ToolChoice)
+		require.NotNil(t, req.ToolConfig.ToolChoice.Tool)
+		assert.Equal(t, "lookup", req.ToolConfig.ToolChoice.Tool.Name)
+	})
+
+	t.Run("typo_pin_400s", func(t *testing.T) {
+		_, bifrostErr := runResponses([]schemas.ResponsesTool{tavilyTool}, "lookupp")
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, 400, *bifrostErr.StatusCode)
+		assert.Contains(t, bifrostErr.Error.Message, "lookupp")
+	})
 }
