@@ -1345,6 +1345,10 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 				if c.ID != nil && c.Name != nil {
 					// Check if this is the structured output tool - if so, convert to text content
 					if structuredOutputToolName != "" && *c.Name == structuredOutputToolName {
+						// If the model called the tool again, the first call stays the answer.
+						if usedStructuredOutputTool {
+							continue
+						}
 						// This is a structured output tool - convert to text content
 						var jsonStr string
 						if c.Input != nil {

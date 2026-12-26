@@ -90,6 +90,7 @@ type AnthropicResponsesStreamState struct {
 	StructuredOutputToolName string                        // Name of the structured output tool (if using tool-based SO for Vertex)
 	StructuredOutputIndex    *int                          // Output index of the structured output tool call
 	UsedStructuredOutputTool bool                          // True when the SO tool block was actually consumed into text content
+	ExtraStructuredOutput    *int                          // Content index of a repeated SO tool call, dropped because the first one is the answer
 	SeenRealToolCall         bool                          // True when any non-SO tool_use/server_tool_use/mcp_tool_use content block was started
 }
 
@@ -1348,6 +1349,7 @@ func AcquireAnthropicResponsesStreamState() *AnthropicResponsesStreamState {
 	state.StructuredOutputToolName = ""
 	state.StructuredOutputIndex = nil
 	state.UsedStructuredOutputTool = false
+	state.ExtraStructuredOutput = nil
 	state.SeenRealToolCall = false
 	return state
 }
@@ -1579,6 +1581,7 @@ func (state *AnthropicResponsesStreamState) flush() {
 	state.StructuredOutputToolName = ""
 	state.StructuredOutputIndex = nil
 	state.UsedStructuredOutputTool = false
+	state.ExtraStructuredOutput = nil
 	state.SeenRealToolCall = false
 }
 
@@ -1633,10 +1636,32 @@ func anthropicResponsesItemID(messageID *string, kind string, index int) string 
 	return fmt.Sprintf("msg_%x", digest[:24])
 }
 
+// isToolUseNamed reports whether block is a tool_use block for the tool called name.
+func isToolUseNamed(block *AnthropicContentBlock, name string) bool {
+	return block != nil && block.Type == AnthropicContentBlockTypeToolUse && block.Name != nil && *block.Name == name
+}
+
+// isExtraStructuredOutput reports whether chunk belongs to a structured output tool call made after
+// the first one was sent. It is checked before the block gets an output index, so dropping the call
+// leaves no gap in them.
+func (state *AnthropicResponsesStreamState) isExtraStructuredOutput(chunk *AnthropicStreamEvent) bool {
+	if !state.UsedStructuredOutputTool || chunk.Index == nil {
+		return false
+	}
+	if chunk.Type == AnthropicStreamEventTypeContentBlockStart && isToolUseNamed(chunk.ContentBlock, state.StructuredOutputToolName) {
+		index := *chunk.Index
+		state.ExtraStructuredOutput = &index
+	}
+	return state.ExtraStructuredOutput != nil && *state.ExtraStructuredOutput == *chunk.Index
+}
+
 // ToBifrostResponsesStream converts an Anthropic stream event to a Bifrost Responses Stream response
 // It maintains state via the state for handling multi-chunk conversions like computer tools
 // Returns a slice of responses to support cases where a single event produces multiple responses
 func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context, sequenceNumber int, state *AnthropicResponsesStreamState) ([]*schemas.BifrostResponsesStreamResponse, *schemas.BifrostError, bool) {
+	if state.isExtraStructuredOutput(chunk) {
+		return nil, nil, false
+	}
 	switch chunk.Type {
 	case AnthropicStreamEventTypeSafeguardsUpdate:
 		return []*schemas.BifrostResponsesStreamResponse{{
@@ -8230,6 +8255,7 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 	if item, ok := systemToolChangeItem(contentBlocks, role); ok {
 		return item
 	}
+	var usedStructuredOutputTool bool
 	var bifrostMessages []schemas.ResponsesMessage
 	var reasoningContentBlocks []schemas.ResponsesMessageContentBlock
 	// reasoningItemID is the OpenAI-issued item id recovered from the first
@@ -8483,6 +8509,11 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 		case AnthropicContentBlockTypeToolUse:
 			// Check if this is the structured output tool - if so, convert to text content
 			if structuredOutputToolName != "" && block.Name != nil && *block.Name == structuredOutputToolName {
+				// If the model called the tool again, the first call stays the answer.
+				if usedStructuredOutputTool {
+					continue
+				}
+				usedStructuredOutputTool = true
 				// This is a structured output tool - convert to text message
 				var jsonStr string
 				if block.Input != nil {

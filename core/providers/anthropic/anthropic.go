@@ -1228,6 +1228,7 @@ func HandleAnthropicChatCompletionStreaming(
 		var structuredOutputToolName string
 		var isAccumulatingStructuredOutput bool
 		var consumedStructuredOutput bool // true once the SO tool block has been fully streamed as content
+		extraSOBlock := -1                // content index of a repeated SO tool call: the first one is the answer
 		if toolName, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok {
 			structuredOutputToolName = toolName
 		}
@@ -1374,6 +1375,15 @@ func HandleAnthropicChatCompletionStreaming(
 			// Handle structured output: intercept tool calls for the structured output tool
 			// and convert them to content instead of forwarding as tool calls
 			if structuredOutputToolName != "" {
+				if consumedStructuredOutput && event.Index != nil {
+					if event.Type == AnthropicStreamEventTypeContentBlockStart && isToolUseNamed(event.ContentBlock, structuredOutputToolName) {
+						extraSOBlock = *event.Index
+					}
+					if *event.Index == extraSOBlock {
+						continue
+					}
+				}
+
 				// Check for tool use start event
 				if event.Type == AnthropicStreamEventTypeContentBlockStart {
 					if event.ContentBlock != nil && event.ContentBlock.Type == AnthropicContentBlockTypeToolUse {

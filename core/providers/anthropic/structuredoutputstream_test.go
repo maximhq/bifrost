@@ -2,9 +2,15 @@ package anthropic
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Vertex, Bedrock Mantle and Azure cannot use Anthropic's native structured output
@@ -220,4 +226,169 @@ func TestStructuredOutputToolStream_EmptyArgumentsBecomeEmptyObject(t *testing.T
 		return
 	}
 	t.Fatal("no output_text.delta emitted for an empty structured-output tool call")
+}
+
+// TestStructuredOutputTool_KeepsFirstCall pins GH #11687: a model that calls the synthetic bf_so_*
+// tool more than once in a turn must still give the client one JSON document, the first, on every
+// path, and caller tool calls around it must stay as they are.
+func TestStructuredOutputTool_KeepsFirstCall(t *testing.T) {
+	const answer = `{"text":"first"}`
+	type call struct{ name, input string }
+	first, second := call{structuredOutputToolName, answer}, call{structuredOutputToolName, `{"text":"second"}`}
+	caller := call{"lookup", `{"q":"x"}`}
+
+	newCtx := func() *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, structuredOutputToolName)
+		return ctx
+	}
+	unary := func(t *testing.T, calls []call) *AnthropicMessageResponse {
+		blocks := make([]string, len(calls))
+		for i, c := range calls {
+			blocks[i] = fmt.Sprintf(`{"type":"tool_use","id":"toolu_%d","name":%q,"input":%s}`, i, c.name, c.input)
+		}
+		var resp AnthropicMessageResponse
+		require.NoError(t, json.Unmarshal(fmt.Appendf(nil, `{"id":"msg","type":"message","role":"assistant","model":"claude-sonnet-4-5","stop_reason":"tool_use","content":[%s],"usage":{"input_tokens":1,"output_tokens":1}}`, strings.Join(blocks, ",")), &resp))
+		return &resp
+	}
+	sse := func(calls []call) string {
+		var b strings.Builder
+		event := func(kind, data string) { fmt.Fprintf(&b, "event: %s\ndata: %s\n\n", kind, data) }
+		event("message_start", `{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`)
+		for i, c := range calls {
+			event("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"toolu_%d","name":%q,"input":{}}}`, i, i, c.name))
+			for _, part := range []string{c.input[:4], c.input[4:]} {
+				event("content_block_delta", fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":%q}}`, i, part))
+			}
+			event("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, i))
+		}
+		event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}`)
+		event("message_stop", `{"type":"message_stop"}`)
+		return b.String()
+	}
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+
+	cases := []struct {
+		name   string
+		calls  []call
+		caller bool
+	}{
+		{"two synthetic calls", []call{first, second}, false},
+		{"three synthetic calls", []call{first, second, second}, false},
+		{"caller tool after the second call", []call{first, second, caller}, true},
+		{"caller tool between the calls", []call{first, caller, second}, true},
+	}
+	for _, tc := range cases {
+		wantArgs, wantFinish, wantItems := "", "stop", 1
+		if tc.caller {
+			wantArgs, wantFinish, wantItems = caller.input, "tool_calls", 2
+		}
+		t.Run(tc.name+"/chat", func(t *testing.T) {
+			resp := unary(t, tc.calls).ToBifrostChatResponse(newCtx())
+			require.Len(t, resp.Choices, 1)
+			msg := resp.Choices[0].Message
+			require.NotNil(t, msg.Content.ContentStr)
+			args := ""
+			if msg.ChatAssistantMessage != nil {
+				for _, c := range msg.ToolCalls {
+					args += c.Function.Arguments
+				}
+			}
+			assert.Equal(t, answer, *msg.Content.ContentStr)
+			assert.Equal(t, wantArgs, args)
+			assert.Equal(t, wantFinish, *resp.Choices[0].FinishReason)
+		})
+		t.Run(tc.name+"/responses", func(t *testing.T) {
+			resp := unary(t, tc.calls).ToBifrostResponsesResponse(newCtx())
+			var texts []string
+			args := ""
+			for _, item := range resp.Output {
+				if item.ResponsesToolMessage != nil && item.Arguments != nil {
+					args += *item.Arguments
+				}
+				if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMessage {
+					for _, block := range item.Content.ContentBlocks {
+						texts = append(texts, *block.Text)
+					}
+				}
+			}
+			assert.Equal(t, []string{answer}, texts)
+			assert.Equal(t, wantArgs, args)
+		})
+		t.Run(tc.name+"/chat stream", func(t *testing.T) {
+			srv := anthropicSSEServer(t, sse(tc.calls), false)
+			defer srv.Close()
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			stream, bifrostErr := HandleAnthropicChatCompletionStreaming(newCtx(), client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Vertex, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			require.Nil(t, bifrostErr)
+			var content, args, finish string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				require.Nil(t, chunk.BifrostError)
+				if chunk.BifrostChatResponse == nil {
+					continue
+				}
+				for _, choice := range chunk.BifrostChatResponse.Choices {
+					if choice.FinishReason != nil {
+						finish = *choice.FinishReason
+					}
+					if choice.ChatStreamResponseChoice == nil || choice.Delta == nil {
+						continue
+					}
+					if choice.Delta.Content != nil {
+						content += *choice.Delta.Content
+					}
+					for _, c := range choice.Delta.ToolCalls {
+						args += c.Function.Arguments
+					}
+				}
+			}
+			assert.Equal(t, answer, content)
+			assert.Equal(t, wantArgs, args)
+			assert.Equal(t, wantFinish, finish)
+		})
+		t.Run(tc.name+"/responses stream", func(t *testing.T) {
+			srv := anthropicSSEServer(t, sse(tc.calls), false)
+			defer srv.Close()
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			stream, bifrostErr := HandleAnthropicResponsesStream(newCtx(), client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Vertex, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			require.Nil(t, bifrostErr)
+			egressCtx := newCtx()
+			var text, args string
+			var added, done []int
+			textBlocks := 0
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				require.Nil(t, chunk.BifrostError)
+				resp := chunk.BifrostResponsesStreamResponse
+				if resp == nil {
+					continue
+				}
+				switch resp.Type {
+				case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+					added = append(added, *resp.OutputIndex)
+				case schemas.ResponsesStreamResponseTypeOutputItemDone:
+					done = append(done, *resp.OutputIndex)
+				case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+					text += *resp.Delta
+				case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
+					args += *resp.Delta
+				}
+				// the same stream as an /anthropic/v1/messages client sees it
+				for _, ev := range ToAnthropicResponsesStreamResponse(egressCtx, resp) {
+					if ev.Type == AnthropicStreamEventTypeContentBlockStart && ev.ContentBlock != nil && ev.ContentBlock.Type == AnthropicContentBlockTypeText {
+						textBlocks++
+					}
+				}
+			}
+			// a dropped call must not leave a gap in the output indices
+			wantIndices := []int{0, 1}[:wantItems]
+			assert.Equal(t, answer, text)
+			assert.Equal(t, wantArgs, args)
+			assert.Equal(t, wantIndices, added, "output items opened")
+			assert.Equal(t, wantIndices, done, "output items closed")
+			assert.Equal(t, 1, textBlocks, "text blocks on /anthropic/v1/messages")
+		})
+	}
 }
