@@ -1,0 +1,1 @@
+- fix: a Claude Code subscription request for a model its virtual key does not permit is refused with a 403 that names the virtual key, instead of a 400 saying no provider could be resolved [@kasyap1234](https://github.com/kasyap1234)
