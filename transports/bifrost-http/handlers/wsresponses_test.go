@@ -658,6 +658,13 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 type wsTwoKeyAccount struct {
 	baseURL     string
 	passthrough *schemas.PassthroughPolicy
+	mcpClient   *wsMCPClientHolder
+}
+
+// wsMCPClientHolder lets a test store an MCP client configuration on the
+// account after the client is built, the way a config store record would.
+type wsMCPClientHolder struct {
+	config *schemas.MCPClientConfig
 }
 
 func (wsTwoKeyAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
@@ -687,19 +694,28 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 	}, nil
 }
 
-// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+// GetConfiguredMCPClients lists the one MCP client a test stored, if any.
 func (a wsTwoKeyAccount) GetConfiguredMCPClients() ([]string, error) {
-	return nil, nil
+	if a.mcpClient == nil || a.mcpClient.config == nil {
+		return nil, nil
+	}
+	return []string{a.mcpClient.config.ID}, nil
 }
 
-// GetConfigForMCPClient finds no MCP client: this account configures none.
-func (a wsTwoKeyAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
-	return nil, nil
+// GetConfigForMCPClient returns the stored MCP client when the ID matches.
+func (a wsTwoKeyAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
+	if a.mcpClient == nil || a.mcpClient.config == nil || a.mcpClient.config.ID != id {
+		return nil, nil
+	}
+	return a.mcpClient.config, nil
 }
 
-// GetConfigForMCPClientByName finds no MCP client: this account configures none.
-func (a wsTwoKeyAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
-	return nil, nil
+// GetConfigForMCPClientByName returns the stored MCP client when the name matches.
+func (a wsTwoKeyAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClientConfig, error) {
+	if a.mcpClient == nil || a.mcpClient.config == nil || a.mcpClient.config.Name != name {
+		return nil, nil
+	}
+	return a.mcpClient.config, nil
 }
 
 // GetConfiguredRelays lists no relays: this account configures none.
@@ -727,6 +743,7 @@ func (a wsTwoKeyAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, 
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
+	callTool        bool
 
 	mu         sync.Mutex
 	wsAuth     []string
@@ -771,6 +788,18 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":{"message":"The encrypted content for item rs_foreign could not be verified. Reason: Encrypted content could not be decrypted or parsed.","type":"invalid_request_error","param":"input","code":"invalid_encrypted_content"}}`))
+		return
+	}
+	if f.callTool {
+		f.mu.Lock()
+		n := len(f.httpBodies)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"id":"resp_http","object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bifrostInternal-echo","arguments":"{\"message\":\"hi\"}","status":"completed"}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`))
+		} else {
+			_, _ = w.Write([]byte(`{"id":"resp_http2","object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`))
+		}
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -1113,11 +1142,12 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 // with MCP tools to inject must take the HTTP bridge instead, where injection and the agent loop
 // run, even though the provider speaks native WebSocket.
 func TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge(t *testing.T) {
-	fake := &fakeOpenAIResponses{}
+	fake := &fakeOpenAIResponses{callTool: true}
 	upstreamSrv := httptest.NewServer(fake)
 	t.Cleanup(upstreamSrv.Close)
+	account := wsTwoKeyAccount{baseURL: upstreamSrv.URL, mcpClient: &wsMCPClientHolder{}}
 	h, session, relayed := newWSResponsesHarnessWithMCP(t,
-		wsTwoKeyAccount{baseURL: upstreamSrv.URL}, nil,
+		account, nil,
 		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}},
 		&schemas.MCPConfig{},
 	)
@@ -1126,6 +1156,20 @@ func TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge(t *testing.T) {
 		Parameters: &schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMapFromPairs(schemas.KV("message", map[string]interface{}{"type": "string"}))},
 	}}
 	require.NoError(t, h.client.RegisterMCPTool("echo", "Echoes the message", func(args any) (string, error) { return "echoed", nil }, echo))
+	// Auto-execute the internal client's tools, the configuration under which the
+	// agent loop runs a call instead of returning it to the client.
+	clients, err := h.client.GetMCPClients()
+	require.NoError(t, err)
+	for _, client := range clients {
+		if client.Config.ID == "bifrostInternal" {
+			edited := *client.Config
+			edited.ConnectionType = schemas.MCPConnectionTypeInProcess
+			edited.ToolsToAutoExecute = []string{"*"}
+			account.mcpClient.config = &edited
+			require.NoError(t, h.client.ReloadMCPClient(context.Background(), edited.ID))
+		}
+	}
+	require.NotNil(t, account.mcpClient.config, "the internal MCP client should be registered")
 
 	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
 	msg := awaitTerminalWSMessage(t, relayed)
@@ -1134,8 +1178,9 @@ func TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge(t *testing.T) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	assert.Empty(t, fake.wsEvents, "a turn with MCP tools to inject must not take the native WS path")
-	require.Len(t, fake.httpBodies, 1, "the turn should reach the provider through the HTTP bridge")
+	require.Len(t, fake.httpBodies, 2, "the agent loop should make a second request after executing the tool")
 	assert.Contains(t, fake.httpBodies[0], "bifrostInternal-echo", "the bridge request must carry the injected MCP tool")
+	assert.Contains(t, fake.httpBodies[1], "echoed", "the second request must carry the tool result")
 }
 
 // requestReplacingPlugin routes the way a hook may: it replaces the Responses request with an

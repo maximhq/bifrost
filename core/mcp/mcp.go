@@ -192,7 +192,8 @@ type clientConn struct {
 var internalClientConfig = &schemas.MCPClientConfig{
 	ID:             BifrostMCPClientKey,
 	Name:           BifrostMCPClientKey, // Use same value as ID for consistent prefixing
-	ToolsToExecute: []string{"*"},       // Allow all tools for internal client
+	ConnectionType: schemas.MCPConnectionTypeInProcess,
+	ToolsToExecute: []string{"*"}, // Allow all tools for internal client
 }
 
 // config returns the configuration of the MCP client with this ID as the Account serves it now,

@@ -1196,6 +1196,46 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 	// but never flushed — logs won't appear in the dashboard.
 	defer completeTrace(ctx)
 
+	// A turn routed here for MCP injection must run the agent loop, which only
+	// exists on the non-streaming ResponsesRequest path: the streaming path
+	// injects tools but returns the provider stream without auto-executing
+	// calls. Run it non-streaming and emit the terminal events, preserving
+	// ExtraParams (parallel_tool_calls, service_tier, ...) the native path
+	// would have forwarded unchanged.
+	if h.client.HasMCPToolsToInject(ctx) {
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		resp, bifrostErr := h.client.ResponsesRequest(ctx, req)
+		if bifrostErr != nil {
+			writeWSBifrostError(session, bifrostErr)
+			return
+		}
+		for i, typ := range []schemas.ResponsesStreamResponseType{
+			schemas.ResponsesStreamResponseTypeCreated,
+			schemas.ResponsesStreamResponseTypeCompleted,
+		} {
+			chunkJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{
+				BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: typ, SequenceNumber: i, Response: resp,
+				},
+			})
+			if err != nil {
+				logger.Warn("failed to marshal stream chunk: %v", err)
+				continue
+			}
+			if writeErr := session.WriteMessage(ws.TextMessage, chunkJSON); writeErr != nil {
+				return
+			}
+		}
+		session.MarkResponsesTurnCompleted()
+		if resp != nil && resp.ID != nil && *resp.ID != "" {
+			session.SetLastResponseID(*resp.ID)
+		}
+		if keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string); keyID != "" {
+			session.SetResponsesKey(req.Provider, keyID)
+		}
+		return
+	}
+
 	stream, bifrostErr := h.client.ResponsesStreamRequest(ctx, req)
 	if bifrostErr != nil {
 		writeWSBifrostError(session, bifrostErr)
