@@ -894,3 +894,34 @@ func TestNewSharedObjectPluginLoader_AllowlistPermitsConfiguredHost(t *testing.T
 	require.Error(t, err) // fails at plugin.Open - the bytes aren't a real .so
 	assert.NotContains(t, err.Error(), "non-public address")
 }
+
+// TestADownloadedPluginLeavesNoFileBehind checks that a plugin downloaded to be loaded or verified leaves
+// no file in the temporary directory, and that one that downloads but does not load says so with
+// ErrPluginUnusable, which one that cannot be downloaded does not.
+func TestADownloadedPluginLeavesNoFileBehind(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
+	t.Setenv("TMPDIR", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone.so" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("not a real plugin binary"))
+	}))
+	defer server.Close()
+	allow, err := network.NewAllowlist([]string{"127.0.0.1"})
+	require.NoError(t, err)
+	loader := NewSharedObjectPluginLoader(allow)
+
+	_, err = loader.LoadPlugin(server.URL+"/p.so", nil)
+	require.ErrorIs(t, err, ErrPluginUnusable)
+	_, err = loader.VerifyBasePlugin(server.URL + "/p.so")
+	require.ErrorIs(t, err, ErrPluginUnusable)
+	_, err = loader.LoadPlugin(server.URL+"/gone.so", nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrPluginUnusable)
+
+	left, err := os.ReadDir(os.TempDir())
+	require.NoError(t, err)
+	require.Empty(t, left)
+}

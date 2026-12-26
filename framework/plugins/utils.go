@@ -13,6 +13,11 @@ import (
 
 var (
 	ErrPluginNotFound = fmt.Errorf("plugin not found")
+
+	// ErrPluginUnusable is a plugin that was downloaded but that this process cannot load: it is not a
+	// plugin, was built for another version, or is loaded already, since Go never loads a plugin a second
+	// time. Downloading the same plugin again does not help; a changed plugin or a restart does.
+	ErrPluginUnusable = fmt.Errorf("the downloaded plugin cannot be loaded into this process")
 )
 
 // maxPluginDownloadBytes bounds how much a plugin download response body can be, so a
