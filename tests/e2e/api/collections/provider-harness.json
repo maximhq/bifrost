@@ -395216,6 +395216,309 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Bedrock refuses a conflicting tool call id (#9540)",
+      "description": "Regression for #9540. A history whose assistant turn repeats one tool call id, answered by two different results, was reduced to the first call and the first result and answered 200, where Bedrock answers 400. Each case sends that history on one route that reaches the Converse request converter and pins a 400 naming the id. /v1/chat/completions uses another converter, which already forwards both blocks.",
+      "item": [
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /v1/responses conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_output_tokens\": 32,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_time\",\n      \"description\": \"Get the time\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What time is it?\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"toolu_dup1\",\n      \"name\": \"get_time\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"toolu_dup1\",\n      \"name\": \"get_time\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"toolu_dup1\",\n      \"output\": \"12:00\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"toolu_dup1\",\n      \"output\": \"12:01\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 32,\n  \"tools\": [\n    {\n      \"name\": \"get_time\",\n      \"description\": \"Get the time\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What time is it?\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        },\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:00\"\n        },\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:01\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /anthropic/v1/messages stream conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 32,\n  \"tools\": [\n    {\n      \"name\": \"get_time\",\n      \"description\": \"Get the time\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What time is it?\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        },\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:00\"\n        },\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:01\"\n        }\n      ]\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /bedrock/model/{id}/invoke conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 32,\n  \"tools\": [\n    {\n      \"name\": \"get_time\",\n      \"description\": \"Get the time\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What time is it?\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        },\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:00\"\n        },\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:01\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "invoke"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /bedrock/model/{id}/invoke-with-response-stream conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 32,\n  \"tools\": [\n    {\n      \"name\": \"get_time\",\n      \"description\": \"Get the time\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What time is it?\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        },\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"toolu_dup1\",\n          \"name\": \"get_time\",\n          \"input\": {}\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:00\"\n        },\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"toolu_dup1\",\n          \"content\": \"12:01\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/invoke-with-response-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "invoke-with-response-stream"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /bedrock/model/{id}/converse conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"inferenceConfig\": {\n    \"maxTokens\": 32\n  },\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"toolSpec\": {\n          \"name\": \"get_time\",\n          \"description\": \"Get the time\",\n          \"inputSchema\": {\n            \"json\": {\n              \"type\": \"object\",\n              \"properties\": {}\n            }\n          }\n        }\n      }\n    ]\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"What time is it?\"\n        }\n      ]\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"toolUse\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"name\": \"get_time\",\n            \"input\": {}\n          }\n        },\n        {\n          \"toolUse\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"name\": \"get_time\",\n            \"input\": {}\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"toolResult\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"content\": [\n              {\n                \"text\": \"12:00\"\n              }\n            ]\n          }\n        },\n        {\n          \"toolResult\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"content\": [\n              {\n                \"text\": \"12:01\"\n              }\n            ]\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "converse"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 /bedrock/model/{id}/converse-stream conflicting tool call id is refused - #9540",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('a tool call id with two different results is refused - #9540', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'expected the conflicting id refusal, got: ' + pm.response.text()).to.include('toolu_dup1').and.include('more than once in the same turn');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"inferenceConfig\": {\n    \"maxTokens\": 32\n  },\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"toolSpec\": {\n          \"name\": \"get_time\",\n          \"description\": \"Get the time\",\n          \"inputSchema\": {\n            \"json\": {\n              \"type\": \"object\",\n              \"properties\": {}\n            }\n          }\n        }\n      }\n    ]\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"What time is it?\"\n        }\n      ]\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"toolUse\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"name\": \"get_time\",\n            \"input\": {}\n          }\n        },\n        {\n          \"toolUse\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"name\": \"get_time\",\n            \"input\": {}\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"toolResult\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"content\": [\n              {\n                \"text\": \"12:00\"\n              }\n            ]\n          }\n        },\n        {\n          \"toolResult\": {\n            \"toolUseId\": \"toolu_dup1\",\n            \"content\": [\n              {\n                \"text\": \"12:01\"\n              }\n            ]\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "converse-stream"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
