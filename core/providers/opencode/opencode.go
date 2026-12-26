@@ -1,6 +1,7 @@
-// Package opencode implements the Opencode Zen and Go AI gateway providers.
-// Both gateways expose an OpenAI-compatible API and share the same implementation,
-// differing only in default base URL and provider key.
+// Package opencode implements the OpenCode Console (Zen) and Go AI gateway
+// providers. Both gateways expose OpenAI-compatible and Anthropic Messages
+// endpoints and share the same implementation, differing only in default base
+// URL and provider key.
 package opencode
 
 import (
@@ -8,11 +9,94 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
+
+const (
+	opencodeInferenceBaseURL   = "https://opencode.ai/inference"
+	opencodeGoInferenceBaseURL = "https://opencode.ai/inference/go"
+	legacyOpencodeBaseURL      = "https://opencode.ai/zen"
+	legacyOpencodeGoBaseURL    = "https://opencode.ai/zen/go"
+
+	opencodeChatCompletionsPath   = "/openai/v1/chat/completions"
+	opencodeResponsesPath         = "/openai/v1/responses"
+	opencodeEmbeddingsPath        = "/openai/v1/embeddings"
+	opencodeAnthropicMessagesPath = "/anthropic/v1/messages"
+	opencodeModelsPath            = "/v1/models"
+
+	// Legacy endpoints, preserved for legacy Zen base URLs and arbitrary custom
+	// proxy base URLs that still use the /v1/... layout.
+	legacyOpencodeChatCompletionsPath   = "/v1/chat/completions"
+	legacyOpencodeResponsesPath         = "/v1/responses"
+	legacyOpencodeEmbeddingsPath        = "/v1/embeddings"
+	legacyOpencodeAnthropicMessagesPath = "/v1/messages"
+
+	opencodeAnthropicVersion = "2023-06-01"
+)
+
+type opencodePaths struct {
+	models            string
+	chatCompletions   string
+	responses         string
+	embeddings        string
+	anthropicMessages string
+	// embeddingsBaseURL overrides networkConfig.BaseURL for embedding requests.
+	// The legacy Go gateway has no legacy embeddings route, so embeddings use
+	// the canonical Go inference base URL instead.
+	embeddingsBaseURL string
+}
+
+var defaultOpencodePaths = opencodePaths{
+	models:            opencodeModelsPath,
+	chatCompletions:   opencodeChatCompletionsPath,
+	responses:         opencodeResponsesPath,
+	embeddings:        opencodeEmbeddingsPath,
+	anthropicMessages: opencodeAnthropicMessagesPath,
+}
+
+var legacyOpencodePaths = opencodePaths{
+	models:            opencodeModelsPath,
+	chatCompletions:   legacyOpencodeChatCompletionsPath,
+	responses:         legacyOpencodeResponsesPath,
+	embeddings:        legacyOpencodeEmbeddingsPath,
+	anthropicMessages: legacyOpencodeAnthropicMessagesPath,
+}
+
+// legacyGoOpencodePaths keeps the legacy /v1/... paths for the legacy Go base
+// URL, except embeddings: https://opencode.ai/zen/go/v1/embeddings returns 404,
+// so embeddings route through the canonical Go inference endpoint.
+var legacyGoOpencodePaths = opencodePaths{
+	models:            opencodeModelsPath,
+	chatCompletions:   legacyOpencodeChatCompletionsPath,
+	responses:         legacyOpencodeResponsesPath,
+	embeddings:        opencodeEmbeddingsPath,
+	anthropicMessages: legacyOpencodeAnthropicMessagesPath,
+	embeddingsBaseURL: opencodeGoInferenceBaseURL,
+}
+
+// resolveOpencodePaths selects the path layout for the configured base URL. The
+// canonical OpenCode bases and custom base URLs explicitly ending in /inference
+// or /inference/go use the canonical /openai/v1, /anthropic/v1, and /v1 paths.
+// Legacy Zen URLs, the legacy Go URL, and arbitrary custom proxy URLs keep the
+// legacy /v1/... paths so existing deployments and corporate proxies continue
+// to work unchanged. Trailing slashes are ignored.
+func resolveOpencodePaths(baseURL string) opencodePaths {
+	normalized := strings.TrimRight(baseURL, "/")
+	switch {
+	case normalized == legacyOpencodeGoBaseURL:
+		return legacyGoOpencodePaths
+	case normalized == legacyOpencodeBaseURL:
+		return legacyOpencodePaths
+	case strings.HasSuffix(normalized, "/inference/go"), strings.HasSuffix(normalized, "/inference"):
+		return defaultOpencodePaths
+	default:
+		return legacyOpencodePaths
+	}
+}
 
 // opencodeProvider implements the Provider interface for Opencode Zen and Go gateways.
 type opencodeProvider struct {
@@ -24,22 +108,19 @@ type opencodeProvider struct {
 	listModelsHeaders   map[string]schemas.SecretVar // static ExtraHeaders minus x-opencode-session
 	sendBackRawRequest  bool
 	sendBackRawResponse bool
-	// fallbackResponsesToChat routes Responses API calls through Chat
-	// Completions when the upstream gateway does not implement /v1/responses.
-	// Zen is the only such gateway today; Go serves /v1/responses natively.
-	fallbackResponsesToChat bool
+	paths               opencodePaths
 }
 
 // NewOpencodeZenProvider creates a new Opencode Zen provider instance.
-// Zen is the pay-as-you-go gateway at https://opencode.ai/zen/v1.
+// Zen is the pay-as-you-go gateway at https://opencode.ai/inference.
 func NewOpencodeZenProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*opencodeProvider, error) {
-	return newOpencodeProvider(config, schemas.OpencodeZen, "https://opencode.ai/zen", logger, true)
+	return newOpencodeProvider(config, schemas.OpencodeZen, opencodeInferenceBaseURL, logger)
 }
 
 // NewOpencodeGoProvider creates a new Opencode Go provider instance.
-// Go is the subscription-based gateway at https://opencode.ai/zen/go/v1.
+// Go is the subscription-based gateway at https://opencode.ai/inference/go.
 func NewOpencodeGoProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*opencodeProvider, error) {
-	return newOpencodeProvider(config, schemas.OpencodeGo, "https://opencode.ai/zen/go", logger, false)
+	return newOpencodeProvider(config, schemas.OpencodeGo, opencodeGoInferenceBaseURL, logger)
 }
 
 // newOpencodeProvider initializes the shared provider infrastructure.
@@ -48,7 +129,6 @@ func newOpencodeProvider(
 	providerKey schemas.ModelProvider,
 	defaultBaseURL string,
 	logger schemas.Logger,
-	fallbackResponsesToChat bool,
 ) (*opencodeProvider, error) {
 	config.CheckAndSetDefaults()
 
@@ -74,15 +154,15 @@ func newOpencodeProvider(
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
 
 	return &opencodeProvider{
-		providerKey:             providerKey,
-		logger:                  logger,
-		client:                  client,
-		streamingClient:         streamingClient,
-		networkConfig:           config.NetworkConfig,
-		listModelsHeaders:       withoutOpencodeSessionHeader(config.NetworkConfig.ExtraHeaders),
-		sendBackRawRequest:      config.SendBackRawRequest,
-		sendBackRawResponse:     config.SendBackRawResponse,
-		fallbackResponsesToChat: fallbackResponsesToChat,
+		providerKey:         providerKey,
+		logger:              logger,
+		client:              client,
+		streamingClient:     streamingClient,
+		networkConfig:       config.NetworkConfig,
+		listModelsHeaders:   withoutOpencodeSessionHeader(config.NetworkConfig.ExtraHeaders),
+		sendBackRawRequest:  config.SendBackRawRequest,
+		sendBackRawResponse: config.SendBackRawResponse,
+		paths:               resolveOpencodePaths(config.NetworkConfig.BaseURL),
 	}, nil
 }
 
@@ -118,9 +198,9 @@ func (p *opencodeProvider) GetProviderKey() schemas.ModelProvider {
 
 // inferenceAuthHeaders returns the per-request header map for an inference
 // call: the bearer auth header plus the resolved x-opencode-session header (see
-// ResolveOpencodeSession). Every inference call (chat, responses and their
-// streaming variants) carries the same upstream session identity, so zen→go
-// fallbacks and retries stay on one session.
+// ResolveOpencodeSession). Every inference call (chat, responses, Anthropic
+// Messages, embeddings, and their streaming variants) carries the same upstream
+// session identity, so zen→go fallbacks and retries stay on one session.
 //
 // The session travels in the auth-header map rather than in the extra headers
 // because the OpenAI handlers apply the auth map last with Header.Set. That
@@ -136,13 +216,52 @@ func (p *opencodeProvider) inferenceAuthHeaders(ctx *schemas.BifrostContext, key
 	return headers
 }
 
+// isAnthropicMessagesRequest reports whether a Responses request arrived through
+// the Anthropic Messages integration (/anthropic/v1/messages). That ingress is
+// converted to a Responses request and served natively through the upstream
+// Anthropic Messages endpoint instead of the OpenAI Responses endpoint.
+func isAnthropicMessagesRequest(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
+	return integrationType == string(schemas.Anthropic)
+}
+
+// anthropicHeaders returns the headers for the upstream Anthropic Messages
+// endpoint: the shared inference headers (Bearer auth and the resolved session)
+// plus the Anthropic API version header. The legacy Zen Messages endpoint does
+// not read the Bearer header and requires x-api-key instead.
+func (p *opencodeProvider) anthropicHeaders(ctx *schemas.BifrostContext, key schemas.Key) map[string]string {
+	headers := p.inferenceAuthHeaders(ctx, key)
+	headers["anthropic-version"] = opencodeAnthropicVersion
+	if p.paths.anthropicMessages == legacyOpencodeAnthropicMessagesPath {
+		if value := key.Value.GetValue(); value != "" {
+			headers["x-api-key"] = value
+		}
+	}
+	return headers
+}
+
+// anthropicRequestConfig returns the Anthropic request-build config for an
+// upstream Messages call.
+func (p *opencodeProvider) anthropicRequestConfig(ctx *schemas.BifrostContext, streaming bool) anthropic.AnthropicRequestBuildConfig {
+	return anthropic.AnthropicRequestBuildConfig{
+		Provider:                  p.providerKey,
+		IsStreaming:               streaming,
+		BetaHeaderOverrides:       p.networkConfig.BetaHeaderOverrides,
+		ShouldSendBackRawRequest:  providerUtils.ShouldSendBackRawRequest(ctx, p.sendBackRawRequest),
+		ShouldSendBackRawResponse: providerUtils.ShouldSendBackRawResponse(ctx, p.sendBackRawResponse),
+	}
+}
+
 // ListModels performs a list models request to the Opencode API.
 func (p *opencodeProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	return openai.HandleOpenAIListModelsRequest(
 		ctx,
 		p.client,
 		request,
-		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/models"),
+		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.models),
 		keys,
 		p.listModelsHeaders,
 		p.providerKey,
@@ -166,7 +285,7 @@ func (p *opencodeProvider) ChatCompletion(ctx *schemas.BifrostContext, key schem
 	return openai.HandleOpenAIChatCompletionRequest(
 		ctx,
 		p.client,
-		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/chat/completions"),
+		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.chatCompletions),
 		request,
 		p.inferenceAuthHeaders(ctx, key),
 		p.networkConfig.ExtraHeaders,
@@ -185,7 +304,7 @@ func (p *opencodeProvider) ChatCompletionStream(ctx *schemas.BifrostContext, pos
 	return openai.HandleOpenAIChatCompletionStreaming(
 		ctx,
 		p.streamingClient,
-		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/chat/completions"),
+		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.chatCompletions),
 		request,
 		p.inferenceAuthHeaders(ctx, key),
 		p.networkConfig.ExtraHeaders,
@@ -205,20 +324,29 @@ func (p *opencodeProvider) ChatCompletionStream(ctx *schemas.BifrostContext, pos
 	)
 }
 
-// Responses performs a responses request to the Opencode API.
+// Responses performs a responses request to the Opencode API. Requests from the
+// Anthropic Messages integration are served through the native Anthropic
+// Messages endpoint; all other Responses requests use the native OpenAI
+// Responses endpoint.
 func (p *opencodeProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	if p.fallbackResponsesToChat {
-		chatResponse, err := p.ChatCompletion(ctx, key, request.ToChatRequest())
-		if err != nil {
-			return nil, err
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
+	if isAnthropicMessagesRequest(ctx) {
+		return anthropic.HandleAnthropicResponsesRequest(
+			ctx,
+			p.client,
+			p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.anthropicMessages),
+			request,
+			p.anthropicRequestConfig(ctx, false),
+			p.anthropicHeaders(ctx, key),
+			p.networkConfig.ExtraHeaders,
+			nil,
+			p.logger,
+		)
 	}
 
 	return openai.HandleOpenAIResponsesRequest(
 		ctx,
 		p.client,
-		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/responses"),
+		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.responses),
 		request,
 		p.inferenceAuthHeaders(ctx, key),
 		p.networkConfig.ExtraHeaders,
@@ -233,22 +361,39 @@ func (p *opencodeProvider) Responses(ctx *schemas.BifrostContext, key schemas.Ke
 }
 
 // ResponsesStream performs a streaming responses request to the Opencode API.
+// Anthropic Messages integration requests stream from the native Anthropic
+// Messages endpoint; all other Responses requests use the native OpenAI
+// Responses endpoint.
 func (p *opencodeProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	if p.fallbackResponsesToChat {
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return p.ChatCompletionStream(
+	if isAnthropicMessagesRequest(ctx) {
+		jsonBody, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, p.anthropicRequestConfig(ctx, true))
+		if bifrostErr != nil {
+			return nil, bifrostErr
+		}
+		return anthropic.HandleAnthropicResponsesStream(
 			ctx,
+			p.streamingClient,
+			p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.anthropicMessages),
+			jsonBody,
+			p.anthropicHeaders(ctx, key),
+			p.networkConfig.ExtraHeaders,
+			p.networkConfig.StreamIdleTimeoutInSeconds,
+			p.networkConfig.BetaHeaderOverrides,
+			providerUtils.ShouldSendBackRawRequest(ctx, p.sendBackRawRequest),
+			providerUtils.ShouldSendBackRawResponse(ctx, p.sendBackRawResponse),
+			p.providerKey,
 			postHookRunner,
+			nil,
+			nil,
+			p.logger,
 			postHookSpanFinalizer,
-			key,
-			request.ToChatRequest(),
 		)
 	}
 
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx,
 		p.streamingClient,
-		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/responses"),
+		p.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, p.paths.responses),
 		request,
 		p.inferenceAuthHeaders(ctx, key),
 		p.networkConfig.ExtraHeaders,
@@ -267,9 +412,33 @@ func (p *opencodeProvider) ResponsesStream(ctx *schemas.BifrostContext, postHook
 	)
 }
 
-// Embedding is not supported by Opencode.
+// embeddingURL resolves the embedding endpoint from the configured base URL,
+// applying the legacy Go canonical embeddings override when present.
+func (p *opencodeProvider) embeddingURL(ctx *schemas.BifrostContext) string {
+	baseURL := p.networkConfig.BaseURL
+	if p.paths.embeddingsBaseURL != "" {
+		baseURL = p.paths.embeddingsBaseURL
+	}
+	return baseURL + providerUtils.GetPathFromContext(ctx, p.paths.embeddings)
+}
+
+// Embedding performs an embedding request to the Opencode API via the native
+// OpenAI Embeddings endpoint.
 func (p *opencodeProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.EmbeddingRequest, p.GetProviderKey())
+	return openai.HandleOpenAIEmbeddingRequest(
+		ctx,
+		p.client,
+		p.embeddingURL(ctx),
+		request,
+		p.inferenceAuthHeaders(ctx, key),
+		p.networkConfig.ExtraHeaders,
+		p.GetProviderKey(),
+		providerUtils.ShouldSendBackRawRequest(ctx, p.sendBackRawRequest),
+		providerUtils.ShouldSendBackRawResponse(ctx, p.sendBackRawResponse),
+		nil,
+		parseOpencodeError,
+		p.logger,
+	)
 }
 
 // Rerank is not supported by Opencode.
