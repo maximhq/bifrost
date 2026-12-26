@@ -393035,6 +393035,276 @@
       ]
     },
     {
+      "name": "600. Partial client config preserves omitted log and override settings (#11717) [SERIAL]",
+      "description": "PUT /api/config should keep the stored values of both log lists and all three switches when only log retention changes. Save the original settings, seed the five fields, then omit them from the next save. Check both the live and database reads before restoring the original settings. The openai partition runs these management requests without calling a model.",
+      "item": [
+        {
+          "name": "openai partial client config - read the stored settings - #11717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('partialConfigRestore');",
+                  "pm.collectionVariables.unset('partialConfigSeed');",
+                  "pm.collectionVariables.unset('partialConfigUpdate');",
+                  "pm.test('read the stored settings', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(cc.log_retention_days, pm.response.text()).to.be.a('number').and.at.least(1);",
+                  "  pm.expect(cc.hide_deleted_virtual_keys_in_filters, pm.response.text()).to.be.a('boolean');",
+                  "  pm.expect(cc.allow_per_request_content_storage_override, pm.response.text()).to.be.a('boolean');",
+                  "  pm.expect(cc.allow_per_request_raw_override, pm.response.text()).to.be.a('boolean');",
+                  "  // GET omits empty lists. Restore them explicitly so cleanup clears the seeded values.",
+                  "  cc.logging_headers = cc.logging_headers || [];",
+                  "  cc.hidden_request_types = cc.hidden_request_types || [];",
+                  "  pm.collectionVariables.set('partialConfigRestore', JSON.stringify({client_config: cc}));",
+                  "  cc.logging_headers = ['x-trace-id'];",
+                  "  cc.hidden_request_types = ['embedding'];",
+                  "  cc.hide_deleted_virtual_keys_in_filters = true;",
+                  "  cc.allow_per_request_content_storage_override = true;",
+                  "  cc.allow_per_request_raw_override = true;",
+                  "  pm.collectionVariables.set('partialConfigSeed', JSON.stringify({client_config: cc}));",
+                  "  delete cc.logging_headers;",
+                  "  delete cc.hidden_request_types;",
+                  "  delete cc.hide_deleted_virtual_keys_in_filters;",
+                  "  delete cc.allow_per_request_content_storage_override;",
+                  "  delete cc.allow_per_request_raw_override;",
+                  "  cc.log_retention_days += 1;",
+                  "  pm.collectionVariables.set('partialConfigUpdate', JSON.stringify({client_config: cc}));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai partial client config - set both lists and enable the three switches - #11717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('set both lists and enable the three switches', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{partialConfigSeed}}"
+            }
+          }
+        },
+        {
+          "name": "openai partial client config - increase retention while omitting the five settings - #11717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('increase retention while omitting the five settings', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{partialConfigUpdate}}"
+            }
+          }
+        },
+        {
+          "name": "openai partial client config - the live config keeps the five settings - #11717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the live config keeps the five settings', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  var original = JSON.parse(pm.collectionVariables.get('partialConfigRestore')).client_config;",
+                  "  pm.expect(cc.log_retention_days, pm.response.text()).to.equal(original.log_retention_days + 1);",
+                  "  pm.expect(cc.logging_headers, pm.response.text()).to.eql(['x-trace-id']);",
+                  "  pm.expect(cc.hidden_request_types, pm.response.text()).to.eql(['embedding']);",
+                  "  pm.expect(cc.hide_deleted_virtual_keys_in_filters, pm.response.text()).to.equal(true);",
+                  "  pm.expect(cc.allow_per_request_content_storage_override, pm.response.text()).to.equal(true);",
+                  "  pm.expect(cc.allow_per_request_raw_override, pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai partial client config - the stored config keeps the five settings - #11717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the stored config keeps the five settings', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  var original = JSON.parse(pm.collectionVariables.get('partialConfigRestore')).client_config;",
+                  "  pm.expect(cc.log_retention_days, pm.response.text()).to.equal(original.log_retention_days + 1);",
+                  "  pm.expect(cc.logging_headers, pm.response.text()).to.eql(['x-trace-id']);",
+                  "  pm.expect(cc.hidden_request_types, pm.response.text()).to.eql(['embedding']);",
+                  "  pm.expect(cc.hide_deleted_virtual_keys_in_filters, pm.response.text()).to.equal(true);",
+                  "  pm.expect(cc.allow_per_request_content_storage_override, pm.response.text()).to.equal(true);",
+                  "  pm.expect(cc.allow_per_request_raw_override, pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai partial client config - restore the original settings - #11717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('restore the original settings', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('partialConfigRestore');",
+                  "pm.collectionVariables.unset('partialConfigSeed');",
+                  "pm.collectionVariables.unset('partialConfigUpdate');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{partialConfigRestore}}"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "594. Anonymous model listing is refused once when inference auth is enforced (anonymous-model-listing) (PR #10891) [SERIAL]",
       "description": "With enforce_auth_on_inference on, a model listing that presented no credential used to be fanned out to every configured provider and refused by governance once per provider; the client got the 401 virtual_key_required refusal of whichever provider answered first (extra_fields.provider set to that provider, extra_fields.request_type list_models) and the gateway logged one failed to list models for provider warning per provider. GET /v1/models and the drop-in listings (/openai/v1/models, /anthropic/v1/models, /genai/v1beta/models) now refuse it once, before the fan-out, with the same virtual_key_required 401. Cases: save the client config, turn inference auth on, an anonymous GET /v1/models and GET /openai/v1/models are refused with virtual_key_required and no provider attribution, a listing with the harness virtual key is still served, then restore and verify the saved config.",
       "item": [

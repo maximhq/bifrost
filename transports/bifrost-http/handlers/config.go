@@ -1059,24 +1059,27 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
 	}
 
-	// Handle LoggingHeaders changes (no restart needed: the logging plugin reads the client settings record)
-	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders
+	// The logging plugin reads the client settings record on each request.
+	if _, present := clientConfigFields["logging_headers"]; present {
+		updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders
+	}
 
 	// Handle WhitelistedRoutes changes (updated dynamically via AuthMiddleware)
 	updatedConfig.WhitelistedRoutes = payload.ClientConfig.WhitelistedRoutes
 
-	// Toggle whether deleted virtual keys should appear in logs filter data.
-	updatedConfig.HideDeletedVirtualKeysInFilters = payload.ClientConfig.HideDeletedVirtualKeysInFilters
-
-	// Request types hidden from log reads. No restart needed: the log routes read the
-	// live client config on every request, and the filter-data cache keys on the list.
-	updatedConfig.HiddenRequestTypes = lib.NormalizeHiddenRequestTypes(payload.ClientConfig.HiddenRequestTypes)
-
-	// Toggle allowing per-request override for content storage and raw request/response storage
-	updatedConfig.AllowPerRequestContentStorageOverride = payload.ClientConfig.AllowPerRequestContentStorageOverride
-
-	// Toggle allowing per-request override for raw request/response exposure
-	updatedConfig.AllowPerRequestRawOverride = payload.ClientConfig.AllowPerRequestRawOverride
+	// A partial save keeps each omitted setting. An explicit false or empty list clears it.
+	if _, present := clientConfigFields["hide_deleted_virtual_keys_in_filters"]; present {
+		updatedConfig.HideDeletedVirtualKeysInFilters = payload.ClientConfig.HideDeletedVirtualKeysInFilters
+	}
+	if _, present := clientConfigFields["hidden_request_types"]; present {
+		updatedConfig.HiddenRequestTypes = lib.NormalizeHiddenRequestTypes(payload.ClientConfig.HiddenRequestTypes)
+	}
+	if _, present := clientConfigFields["allow_per_request_content_storage_override"]; present {
+		updatedConfig.AllowPerRequestContentStorageOverride = payload.ClientConfig.AllowPerRequestContentStorageOverride
+	}
+	if _, present := clientConfigFields["allow_per_request_raw_override"]; present {
+		updatedConfig.AllowPerRequestRawOverride = payload.ClientConfig.AllowPerRequestRawOverride
+	}
 
 	// Toggle allowing direct key bypass via x-bf-direct-key header
 	updatedConfig.AllowDirectKeys = payload.ClientConfig.AllowDirectKeys

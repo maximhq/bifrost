@@ -2179,6 +2179,85 @@ func TestUpdateConfig_RequiredHeadersPresence(t *testing.T) {
 	requireCleared(t)
 }
 
+func TestUpdateConfig_LogSettingsPresence(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	put := func(body string) []*configstore.ClientConfig {
+		t.Helper()
+		ctx := putConfigCtx(body)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		return []*configstore.ClientConfig{stored, cfg.ClientSettings()}
+	}
+
+	// Another node has updated the row since this node loaded its settings.
+	row, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	row.LogRetentionDays = 7
+	row.LoggingHeaders = []string{"x-trace-id"}
+	row.HiddenRequestTypes = []string{"embedding"}
+	row.HideDeletedVirtualKeysInFilters = true
+	row.AllowPerRequestContentStorageOverride = true
+	row.AllowPerRequestRawOverride = true
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), row))
+
+	for _, cc := range put(`{"client_config":{"log_retention_days":8}}`) {
+		assert.Equal(t, 8, cc.LogRetentionDays)
+		assert.Equal(t, []string{"x-trace-id"}, cc.LoggingHeaders)
+		assert.Equal(t, []string{"embedding"}, cc.HiddenRequestTypes)
+		assert.True(t, cc.HideDeletedVirtualKeysInFilters)
+		assert.True(t, cc.AllowPerRequestContentStorageOverride)
+		assert.True(t, cc.AllowPerRequestRawOverride)
+	}
+
+	for _, cc := range put(`{"client_config":{
+		"log_retention_days":8,
+		"logging_headers":["x-team"],
+		"hidden_request_types":[" chat_completion ","chat_completion"],
+		"allow_per_request_raw_override":false
+	}}`) {
+		assert.Equal(t, []string{"x-team"}, cc.LoggingHeaders)
+		assert.Equal(t, []string{"chat_completion"}, cc.HiddenRequestTypes)
+		assert.True(t, cc.HideDeletedVirtualKeysInFilters)
+		assert.True(t, cc.AllowPerRequestContentStorageOverride)
+		assert.False(t, cc.AllowPerRequestRawOverride)
+	}
+
+	for _, cc := range put(`{"client_config":{
+		"log_retention_days":8,
+		"logging_headers":[],
+		"hidden_request_types":null,
+		"hide_deleted_virtual_keys_in_filters":false,
+		"allow_per_request_content_storage_override":false
+	}}`) {
+		assert.Empty(t, cc.LoggingHeaders)
+		assert.Empty(t, cc.HiddenRequestTypes)
+		assert.False(t, cc.HideDeletedVirtualKeysInFilters)
+		assert.False(t, cc.AllowPerRequestContentStorageOverride)
+		assert.False(t, cc.AllowPerRequestRawOverride)
+	}
+}
+
+func BenchmarkUpdateConfigPartial(b *testing.B) {
+	SetLogger(&mockLogger{})
+	cfg := newTestOAuth2Config(b, newRealOAuth2Store(b), configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+		h.updateConfig(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			b.Fatal(string(ctx.Response.Body()))
+		}
+	}
+}
+
 // TestUpdateConfig_MCPClientMetadataURL pins persistence, partial-update semantics, and validation of the
 // hosted Client ID Metadata Document URL.
 func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
