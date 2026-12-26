@@ -43,7 +43,7 @@ func onCounterDatabases(t *testing.T, test func(t *testing.T, store *LocalGovern
 		putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{
 			ID: "w", ResetPeriod: "10m", MaxCost: schemas.Ptr(5.0), CreatedAt: time.Now().Add(-25 * time.Minute).Truncate(time.Microsecond),
 		})
-		store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Time{}, true })
+		store.SetConsumerTerms(consumersSince(time.Time{}))
 		db := open(store)
 		store.configStore = counterDB{db: db}
 		test(t, store, db)
@@ -464,7 +464,7 @@ func counterStoreOn(t *testing.T, db *gorm.DB) *LocalGovernanceStore {
 	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0), CreatedAt: time.Now().Add(-time.Hour)})
-	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Time{}, true })
+	store.SetConsumerTerms(consumersSince(time.Time{}))
 	store.configStore = counterDB{db: db}
 	return store
 }

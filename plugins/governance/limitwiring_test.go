@@ -345,7 +345,7 @@ func TestASettledJobChargesTheCountersItsStartNamedOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plugin, store := newWindowPlugin(t)
 			putWindow(t, store.LocalGovernanceStore, "l", schemas.Ptr(100.0), nil, nil)
-			store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Time{}, true })
+			store.SetConsumerTerms(consumersSince(time.Time{}))
 			for range 2 {
 				require.NoError(t, tc.settle(plugin, "settle-1"))
 			}

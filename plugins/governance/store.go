@@ -61,9 +61,9 @@ type LocalGovernanceStore struct {
 	rateLimitUsage *livestore.Table[string, *LimitState]
 	// limitCounters holds the usage of the limits' windows, one counter per window and template
 	// consumer, made by the first charge: a missing counter is zero. Every change is a compare-and-swap.
-	// consumerStart is what SetConsumerStart set, nil until then.
-	limitCounters *livestore.Table[CounterKey, *CounterState]
-	consumerStart atomic.Pointer[ConsumerStart]
+	// termsOfConsumer is what SetConsumerTerms set, nil until then.
+	limitCounters   *livestore.Table[CounterKey, *CounterState]
+	termsOfConsumer atomic.Pointer[ConsumerTermsFunc]
 	// limitIndex finds a limit by what it applies to: its owner, provider and model.
 	limitIndex *livestore.Table[limitIndexKey, string]
 	// limitKeyOf remembers the key each limit was indexed under, so a limit that changes or is removed leaves
@@ -3836,7 +3836,7 @@ func (gs *LocalGovernanceStore) GetLimitCounterDumper(_ context.Context, remote 
 			if !ok {
 				continue
 			}
-			if began, ok := gs.consumerBegan(w, key); ok {
+			if began, _, ok := gs.consumerTerms(limit, w, key); ok {
 				cur := counterAt(limit, w, began, nil, now)
 				capture(key, &cur)
 			}
