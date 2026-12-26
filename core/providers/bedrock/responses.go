@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -2599,6 +2600,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			input = input[:trimmed]
 		}
 
+		if err := rejectConflictingToolIDs(input); err != nil {
+			return nil, err
+		}
+
 		// Inline mid-conversation system reminders for every family. Bedrock's prompt cache is
 		// prefix-based for every model that has one: explicit cachePoint for Claude and Nova,
 		// implicit exact-prefix matching for OpenAI models on Converse. Hoisting a reminder
@@ -3823,6 +3828,99 @@ func (m *ToolCallStateManager) HasPendingToolCalls() bool {
 // HasPendingResults checks if there are results waiting to be emitted
 func (m *ToolCallStateManager) HasPendingResults() bool {
 	return len(m.pendingResults) > 0
+}
+
+// rejectConflictingToolIDs returns a caller-fault error when one turn repeats a tool call ID with
+// different data (#9540). ToolCallStateManager keeps the first call and the first result for an ID,
+// so without this check the others would be dropped and the request answered 200, where Bedrock
+// answers 400. An exact repeat loses nothing and is still sent once.
+//
+// Only repeats inside one run of calls or one run of results are compared: some models number their
+// calls per turn, so the same ID in a later turn is not treated as a conflict.
+func rejectConflictingToolIDs(input []schemas.ResponsesMessage) error {
+	var seen map[string]int // call ID to its index in input, for the current run
+	var runType schemas.ResponsesMessageType
+	first := -1 // the run's only entry so far; seen stays nil until a run has a second one
+	for i := range input {
+		msg := &input[i]
+		if msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage {
+			if msg.Role != nil && *msg.Role == schemas.ResponsesInputMessageRoleUser {
+				runType = ""
+			}
+			continue
+		}
+		if *msg.Type != schemas.ResponsesMessageTypeFunctionCall && *msg.Type != schemas.ResponsesMessageTypeFunctionCallOutput {
+			continue
+		}
+		if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.CallID == nil {
+			continue
+		}
+		if *msg.Type != runType {
+			runType, first = *msg.Type, i
+			clear(seen)
+			continue
+		}
+		if len(seen) == 0 {
+			if seen == nil {
+				seen = make(map[string]int)
+			}
+			seen[*input[first].ResponsesToolMessage.CallID] = first
+		}
+		callID := *msg.ResponsesToolMessage.CallID
+		prev, repeated := seen[callID]
+		if !repeated {
+			seen[callID] = i
+			continue
+		}
+		if runType == schemas.ResponsesMessageTypeFunctionCall {
+			if !sameToolCall(input[prev].ResponsesToolMessage, msg.ResponsesToolMessage) {
+				return providerUtils.InvalidRequestErrorf("tool call ID %q is used by more than one tool call in the same turn; tool call IDs must be unique", callID)
+			}
+		} else if !sameToolResult(&input[prev], msg) {
+			return providerUtils.InvalidRequestErrorf("tool result for call ID %q is given more than once in the same turn with different content; each tool call takes one result", callID)
+		}
+	}
+	return nil
+}
+
+// sameToolCall reports whether two calls have the same tool and the same arguments, ignoring JSON
+// whitespace and key order.
+func sameToolCall(a, b *schemas.ResponsesToolMessage) bool {
+	if !reflect.DeepEqual(a.Name, b.Name) {
+		return false
+	}
+	if reflect.DeepEqual(a.Arguments, b.Arguments) {
+		return true
+	}
+	if a.Arguments == nil || b.Arguments == nil {
+		return false
+	}
+	var valueA, valueB any
+	if sonic.UnmarshalString(*a.Arguments, &valueA) != nil || sonic.UnmarshalString(*b.Arguments, &valueB) != nil {
+		return false
+	}
+	return reflect.DeepEqual(valueA, valueB)
+}
+
+// sameToolResult reports whether two results have the same status and output. Cache breakpoints
+// are ignored: they say where to cache, not what the tool returned.
+func sameToolResult(a, b *schemas.ResponsesMessage) bool {
+	if !reflect.DeepEqual(a.Status, b.Status) {
+		return false
+	}
+	return reflect.DeepEqual(comparableToolOutput(a.ResponsesToolMessage.Output), comparableToolOutput(b.ResponsesToolMessage.Output))
+}
+
+func comparableToolOutput(output *schemas.ResponsesToolMessageOutputStruct) schemas.ResponsesToolMessageOutputStruct {
+	if output == nil {
+		return schemas.ResponsesToolMessageOutputStruct{}
+	}
+	out := *output
+	out.ResponsesFunctionToolCallOutputBlocks = slices.Clone(output.ResponsesFunctionToolCallOutputBlocks)
+	for i := range out.ResponsesFunctionToolCallOutputBlocks {
+		out.ResponsesFunctionToolCallOutputBlocks[i].CacheControl = nil
+	}
+	return out
 }
 
 // ConvertBifrostMessagesToBedrockMessages converts an array of Bifrost ResponsesMessage to Bedrock message format

@@ -3976,6 +3976,224 @@ func TestToolCallDeduplication(t *testing.T) {
 	})
 }
 
+// toolIDTurn is one assistant turn and the user turn answering it, for TestConflictingToolIDs.
+type toolIDTurn struct {
+	calls   [][3]string // id, name, JSON arguments
+	results [][2]string // id, text
+}
+
+// toolIDRoutes renders the same history on every route that reaches the Converse request
+// converter and returns the converted request.
+var toolIDRoutes = map[string]func(t *testing.T, turns []toolIDTurn) (*bedrock.BedrockConverseRequest, error){
+	"v1/responses": func(t *testing.T, turns []toolIDTurn) (*bedrock.BedrockConverseRequest, error) {
+		input := []map[string]any{{"type": "message", "role": "user", "content": "What time is it?"}}
+		for _, turn := range turns {
+			for _, call := range turn.calls {
+				input = append(input, map[string]any{"type": "function_call", "call_id": call[0], "name": call[1], "arguments": call[2]})
+			}
+			for _, result := range turn.results {
+				input = append(input, map[string]any{"type": "function_call_output", "call_id": result[0], "output": result[1]})
+			}
+		}
+		body, err := json.Marshal(map[string]any{"provider": "bedrock", "model": "us.anthropic.claude-sonnet-4-6", "input": input})
+		require.NoError(t, err)
+		req := &schemas.BifrostResponsesRequest{}
+		require.NoError(t, json.Unmarshal(body, req))
+		return bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
+	},
+	"anthropic/v1/messages": func(t *testing.T, turns []toolIDTurn) (*bedrock.BedrockConverseRequest, error) {
+		body, err := json.Marshal(map[string]any{"model": "bedrock/us.anthropic.claude-sonnet-4-6", "max_tokens": 32, "messages": toolIDAnthropicMessages(turns)})
+		require.NoError(t, err)
+		var in anthropic.AnthropicMessageRequest
+		require.NoError(t, json.Unmarshal(body, &in))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		return bedrock.ToBedrockResponsesRequest(ctx, in.ToBifrostResponsesRequest(ctx))
+	},
+	"bedrock/invoke": func(t *testing.T, turns []toolIDTurn) (*bedrock.BedrockConverseRequest, error) {
+		body, err := json.Marshal(map[string]any{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 32, "messages": toolIDAnthropicMessages(turns)})
+		require.NoError(t, err)
+		var in bedrock.BedrockInvokeRequest
+		require.NoError(t, json.Unmarshal(body, &in))
+		native := in.ToBedrockConverseRequest()
+		native.ModelID = "bedrock/us.anthropic.claude-sonnet-4-6"
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := native.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		return bedrock.ToBedrockResponsesRequest(ctx, req)
+	},
+	"bedrock/converse": func(t *testing.T, turns []toolIDTurn) (*bedrock.BedrockConverseRequest, error) {
+		messages := []map[string]any{{"role": "user", "content": []map[string]any{{"text": "What time is it?"}}}}
+		for _, turn := range turns {
+			var calls, results []map[string]any
+			for _, call := range turn.calls {
+				calls = append(calls, map[string]any{"toolUse": map[string]any{"toolUseId": call[0], "name": call[1], "input": json.RawMessage(call[2])}})
+			}
+			for _, result := range turn.results {
+				results = append(results, map[string]any{"toolResult": map[string]any{"toolUseId": result[0], "content": []map[string]any{{"text": result[1]}}}})
+			}
+			messages = append(messages, map[string]any{"role": "assistant", "content": calls}, map[string]any{"role": "user", "content": results})
+		}
+		body, err := json.Marshal(map[string]any{"messages": messages})
+		require.NoError(t, err)
+		var in bedrock.BedrockConverseRequest
+		require.NoError(t, json.Unmarshal(body, &in))
+		in.ModelID = "bedrock/us.anthropic.claude-sonnet-4-6"
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := in.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		return bedrock.ToBedrockResponsesRequest(ctx, req)
+	},
+}
+
+func toolIDAnthropicMessages(turns []toolIDTurn) []map[string]any {
+	messages := []map[string]any{{"role": "user", "content": "What time is it?"}}
+	for _, turn := range turns {
+		var calls, results []map[string]any
+		for _, call := range turn.calls {
+			calls = append(calls, map[string]any{"type": "tool_use", "id": call[0], "name": call[1], "input": json.RawMessage(call[2])})
+		}
+		for _, result := range turn.results {
+			results = append(results, map[string]any{"type": "tool_result", "tool_use_id": result[0], "content": result[1]})
+		}
+		messages = append(messages, map[string]any{"role": "assistant", "content": calls}, map[string]any{"role": "user", "content": results})
+	}
+	return messages
+}
+
+// TestConflictingToolIDs covers #9540: a turn that repeats a tool call ID with different data was
+// reduced to the first call or result and answered 200, where Bedrock answers 400. An exact repeat
+// is still sent once (TestToolCallDeduplication, TestToolResultDeduplication).
+func TestConflictingToolIDs(t *testing.T) {
+	cases := []struct {
+		name    string
+		turns   []toolIDTurn
+		wantErr string // substring of the 400, empty when the request must convert
+	}{
+		{
+			name: "same call with different results is refused",
+			turns: []toolIDTurn{{
+				calls:   [][3]string{{"dup1", "get_time", `{}`}, {"dup1", "get_time", `{}`}},
+				results: [][2]string{{"dup1", "12:00"}, {"dup1", "12:01"}},
+			}},
+			wantErr: `tool result for call ID "dup1"`,
+		},
+		{
+			name: "different arguments are refused",
+			turns: []toolIDTurn{{
+				calls:   [][3]string{{"dup1", "get_time", `{"tz":"UTC"}`}, {"dup1", "get_time", `{"tz":"IST"}`}},
+				results: [][2]string{{"dup1", "12:00"}},
+			}},
+			wantErr: `tool call ID "dup1"`,
+		},
+		{
+			name: "different tools are refused",
+			turns: []toolIDTurn{{
+				calls:   [][3]string{{"dup1", "get_time", `{}`}, {"dup1", "get_date", `{}`}},
+				results: [][2]string{{"dup1", "12:00"}},
+			}},
+			wantErr: `tool call ID "dup1"`,
+		},
+		{
+			name: "a conflict in a later turn is refused",
+			turns: []toolIDTurn{
+				{calls: [][3]string{{"ok", "get_time", `{}`}}, results: [][2]string{{"ok", "12:00"}}},
+				{calls: [][3]string{{"dup1", "get_time", `{}`}}, results: [][2]string{{"dup1", "12:00"}, {"dup1", "12:01"}}},
+			},
+			wantErr: `tool result for call ID "dup1"`,
+		},
+		{
+			name: "an exact repeat is still sent once",
+			turns: []toolIDTurn{{
+				calls:   [][3]string{{"dup1", "get_time", `{"tz":"UTC","h24":true}`}, {"dup1", "get_time", `{ "h24": true, "tz": "UTC" }`}},
+				results: [][2]string{{"dup1", "12:00"}, {"dup1", "12:00"}},
+			}},
+		},
+		{
+			name: "distinct IDs are untouched",
+			turns: []toolIDTurn{{
+				calls:   [][3]string{{"a", "get_time", `{"tz":"UTC"}`}},
+				results: [][2]string{{"a", "12:00"}},
+			}},
+		},
+		{
+			// Some models number their calls per turn, so an ID coming back later is not a conflict.
+			name: "an ID reused in a later turn is not refused",
+			turns: []toolIDTurn{
+				{calls: [][3]string{{"call_0", "get_time", `{"tz":"UTC"}`}}, results: [][2]string{{"call_0", "12:00"}}},
+				{calls: [][3]string{{"call_0", "get_time", `{"tz":"IST"}`}}, results: [][2]string{{"call_0", "17:30"}}},
+			},
+		},
+	}
+	for route, convert := range toolIDRoutes {
+		for _, tc := range cases {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				req, err := convert(t, tc.turns)
+				if tc.wantErr != "" {
+					require.Error(t, err, "conflicting data under one tool call ID must not be dropped")
+					assert.True(t, providerUtils.IsInvalidRequestError(err), "must be a caller-fault 400, got %v", err)
+					assert.Contains(t, err.Error(), tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				var toolUses, toolResults int
+				for _, block := range req.Messages[1].Content {
+					if block.ToolUse != nil {
+						toolUses++
+					}
+				}
+				for _, block := range req.Messages[2].Content {
+					if block.ToolResult != nil {
+						toolResults++
+					}
+				}
+				assert.Equal(t, 1, toolUses)
+				assert.Equal(t, 1, toolResults)
+			})
+		}
+	}
+}
+
+// BenchmarkToolIDConflictCheck measures the request conversion of a history with 20 turns of one
+// tool call each and of a history with 20 turns of four parallel calls each.
+func BenchmarkToolIDConflictCheck(b *testing.B) {
+	for _, parallel := range []int{1, 4} {
+		b.Run(fmt.Sprintf("parallel=%d", parallel), func(b *testing.B) {
+			items := []string{`{"type":"message","role":"user","content":"hi"}`}
+			for turn := range 20 {
+				for call := range parallel {
+					items = append(items, fmt.Sprintf(`{"type":"function_call","call_id":"c%d_%d","name":"get_time","arguments":"{}"}`, turn, call))
+				}
+				for call := range parallel {
+					items = append(items, fmt.Sprintf(`{"type":"function_call_output","call_id":"c%d_%d","output":"12:00"}`, turn, call))
+				}
+			}
+			req := &schemas.BifrostResponsesRequest{}
+			require.NoError(b, json.Unmarshal([]byte(`{"provider":"bedrock","model":"us.anthropic.claude-sonnet-4-6","input":[`+strings.Join(items, ",")+`]}`), req))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := bedrock.ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestConflictingToolIDsIgnoreCacheControl covers a repeat that differs only in where the client
+// put its cache breakpoint: the result is the same, so it is not a conflict.
+func TestConflictingToolIDsIgnoreCacheControl(t *testing.T) {
+	req := &schemas.BifrostResponsesRequest{}
+	require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"us.anthropic.claude-sonnet-4-6","input":[
+		{"type":"message","role":"user","content":"What time is it?"},
+		{"type":"function_call","call_id":"dup1","name":"get_time","arguments":"{}"},
+		{"type":"function_call_output","call_id":"dup1","output":[{"type":"input_text","text":"12:00"}]},
+		{"type":"function_call_output","call_id":"dup1","output":[{"type":"input_text","text":"12:00","cache_control":{"type":"ephemeral"}}]}
+	]}`), req))
+	_, err := bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
+	require.NoError(t, err)
+}
+
 // TestAnthropicReasoningConfigUsesThinkinField verifies that Anthropic models use
 // the "thinking" field (not "reasoning_config") in additionalModelRequestFields
 // for the Bedrock Converse API.
