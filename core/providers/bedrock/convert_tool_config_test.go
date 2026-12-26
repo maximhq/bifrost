@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -2221,4 +2223,1262 @@ func TestConverseToolDescriptionNeverEmpty(t *testing.T) {
 			t.Errorf("structured-output toolSpec has an empty description, which Converse rejects")
 		}
 	})
+}
+
+func TestBedrockConverseIngress_NovaSystemTools_OpenAIRouteNoName(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		systemTool     BedrockSystemToolType
+		wantOpenAIType string
+	}{
+		{
+			name:           "nova_grounding",
+			systemTool:     BedrockSystemToolNovaGrounding,
+			wantOpenAIType: string(schemas.ResponsesToolTypeWebSearch),
+		},
+		{
+			name:           "nova_code_interpreter",
+			systemTool:     BedrockSystemToolNovaCodeInterpreter,
+			wantOpenAIType: string(schemas.ResponsesToolTypeCodeInterpreter),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{
+				"messages": [{"role": "user", "content": [{"text": "Search for today's news"}]}],
+				"toolConfig": {
+					"tools": [{"systemTool": {"name": %q}}],
+					"toolChoice": {"tool": {"name": %q}}
+				},
+				"inferenceConfig": {"maxTokens": 500}
+			}`, tc.systemTool, tc.systemTool)
+			var converseReq BedrockConverseRequest
+			if err := json.Unmarshal([]byte(body), &converseReq); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			converseReq.ModelID = "openai/gpt-4o"
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+			if err != nil {
+				t.Fatalf("ingress: %v", err)
+			}
+			bifrostReq.Provider = schemas.OpenAI
+			bifrostReq.Model = "gpt-4o"
+
+			openAIReq := openai.ToOpenAIResponsesRequest(ctx, bifrostReq)
+			if openAIReq == nil {
+				t.Fatal("expected non-nil OpenAIResponsesRequest")
+			}
+			raw, err := openAIReq.MarshalJSON()
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var decoded struct {
+				Tools []map[string]any `json:"tools"`
+			}
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal marshaled OpenAI request: %v", err)
+			}
+			if len(decoded.Tools) != 1 {
+				t.Fatalf("expected 1 tool in OpenAI payload, got %d (%s)", len(decoded.Tools), string(raw))
+			}
+			if decoded.Tools[0]["type"] != tc.wantOpenAIType {
+				t.Errorf("expected tool type %q, got %v", tc.wantOpenAIType, decoded.Tools[0]["type"])
+			}
+			if _, hasName := decoded.Tools[0]["name"]; hasName {
+				t.Errorf("expected no top-level name on OpenAI %s tool, got %v (raw=%s)", tc.wantOpenAIType, decoded.Tools[0]["name"], string(raw))
+			}
+			if bifrostReq.Params.Tools[0].Name != nil {
+				t.Errorf("expected ingress tool Name to be nil, got %q", *bifrostReq.Params.Tools[0].Name)
+			}
+			if tc.systemTool == BedrockSystemToolNovaCodeInterpreter {
+				container, ok := decoded.Tools[0]["container"].(map[string]any)
+				if !ok || container["type"] != "auto" {
+					t.Errorf("expected OpenAI code_interpreter container {\"type\":\"auto\"}, got %#v (raw=%s)", decoded.Tools[0]["container"], string(raw))
+				}
+			}
+		})
+	}
+}
+
+func TestToBedrockConverseResponse_NovaServerToolBlocks(t *testing.T) {
+	assistantTextMsg := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{
+				ContentStr: schemas.Ptr(text),
+			},
+		}
+	}
+
+	hasServerToolBlocks := func(resp *BedrockConverseResponse, wantName, wantResultType string) (bool, bool) {
+		if resp == nil || resp.Output == nil || resp.Output.Message == nil {
+			return false, false
+		}
+		var hasUse, hasResult bool
+		for _, block := range resp.Output.Message.Content {
+			if block.ToolUse != nil && block.ToolUse.Name == wantName && block.ToolUse.Type == "server_tool_use" {
+				hasUse = true
+			}
+			if block.ToolResult != nil && block.ToolResult.Type != nil && *block.ToolResult.Type == wantResultType {
+				hasResult = true
+			}
+		}
+		return hasUse, hasResult
+	}
+
+	t.Run("nova_grounding_with_web_search_call", func(t *testing.T) {
+		bifrostResp := &schemas.BifrostResponsesResponse{
+			Model: "gpt-4o",
+			Output: []schemas.ResponsesMessage{
+				{
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr("ws_123"),
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+								Query: schemas.Ptr("current weather in Tokyo"),
+							},
+						},
+					},
+				},
+				assistantTextMsg("It is currently 18C in Tokyo."),
+			},
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		hasUse, hasResult := hasServerToolBlocks(converseResp, string(BedrockSystemToolNovaGrounding), BedrockNovaGroundingResultType)
+		if !hasUse || !hasResult {
+			t.Fatalf("expected nova_grounding server_tool_use and nova_grounding_result, got hasUse=%v hasResult=%v content=%+v", hasUse, hasResult, converseResp.Output.Message.Content)
+		}
+	})
+
+	t.Run("nova_code_interpreter_with_code_interpreter_call", func(t *testing.T) {
+		bifrostResp := &schemas.BifrostResponsesResponse{
+			Model: "gpt-4o",
+			Output: []schemas.ResponsesMessage{
+				{
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+					ID:   schemas.Ptr("ci_123"),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{
+							ContainerID: "cntr_123",
+							Code:        schemas.Ptr("print(127 * 389)"),
+							Outputs: []schemas.ResponsesCodeInterpreterOutput{
+								{ResponsesCodeInterpreterOutputLogs: &schemas.ResponsesCodeInterpreterOutputLogs{Logs: "49403\n"}},
+							},
+						},
+					},
+				},
+				assistantTextMsg("127 * 389 = 49403."),
+			},
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		hasUse, hasResult := hasServerToolBlocks(converseResp, string(BedrockSystemToolNovaCodeInterpreter), BedrockNovaCodeInterpreterResultType)
+		if !hasUse || !hasResult {
+			t.Fatalf("expected nova_code_interpreter server_tool_use and nova_code_interpreter_result, got hasUse=%v hasResult=%v content=%+v", hasUse, hasResult, converseResp.Output.Message.Content)
+		}
+	})
+
+	t.Run("dropped_tool_plain_text_response_lacks_server_tool_blocks", func(t *testing.T) {
+		// When the hosted tool is dropped before reaching OpenAI, OpenAI returns only
+		// an assistant text message, so the Converse response has no server_tool_use
+		// or *_result blocks and the folder 430 assertions fail.
+		bifrostResp := &schemas.BifrostResponsesResponse{
+			Model:  "gpt-4o",
+			Output: []schemas.ResponsesMessage{assistantTextMsg("127 * 389 = 49403.")},
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		for _, tc := range []struct {
+			toolName   string
+			resultType string
+		}{
+			{string(BedrockSystemToolNovaGrounding), BedrockNovaGroundingResultType},
+			{string(BedrockSystemToolNovaCodeInterpreter), BedrockNovaCodeInterpreterResultType},
+		} {
+			hasUse, hasResult := hasServerToolBlocks(converseResp, tc.toolName, tc.resultType)
+			if hasUse || hasResult {
+				t.Errorf("expected no %s/%s blocks when tool was dropped, got hasUse=%v hasResult=%v", tc.toolName, tc.resultType, hasUse, hasResult)
+			}
+		}
+	})
+
+	t.Run("nova_grounding_with_native_openai_web_search_call", func(t *testing.T) {
+		rawJSON := `{
+			"model": "gpt-4o",
+			"output": [
+				{
+					"id": "ws_123",
+					"type": "web_search_call",
+					"status": "completed",
+					"action": {
+						"type": "search",
+						"query": "current weather in Tokyo"
+					}
+				},
+				{
+					"id": "msg_123",
+					"type": "message",
+					"role": "assistant",
+					"content": [{"type": "output_text", "text": "It is currently 18C in Tokyo."}]
+				}
+			]
+		}`
+		var bifrostResp schemas.BifrostResponsesResponse
+		if err := json.Unmarshal([]byte(rawJSON), &bifrostResp); err != nil {
+			t.Fatalf("failed to unmarshal native OpenAI web_search_call response: %v", err)
+		}
+		if bifrostResp.Output[0].ID == nil || *bifrostResp.Output[0].ID != "ws_123" {
+			t.Fatalf("expected Output[0].ID == ws_123, got %v", bifrostResp.Output[0].ID)
+		}
+		if bifrostResp.Output[0].ResponsesToolMessage != nil && bifrostResp.Output[0].ResponsesToolMessage.CallID != nil {
+			t.Fatalf("expected native OpenAI web_search_call to have nil CallID, got %v", *bifrostResp.Output[0].ResponsesToolMessage.CallID)
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, &bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		hasUse, hasResult := hasServerToolBlocks(converseResp, string(BedrockSystemToolNovaGrounding), BedrockNovaGroundingResultType)
+		if !hasUse || !hasResult {
+			t.Fatalf("expected nova_grounding server_tool_use and nova_grounding_result for native web_search_call, got hasUse=%v hasResult=%v content=%+v", hasUse, hasResult, converseResp.Output.Message.Content)
+		}
+	})
+}
+
+func TestToBedrockConverseStreamResponse_NativeOpenAIWebSearchCallIDFallback(t *testing.T) {
+	t.Run("native_openai_web_search_call_uses_item_id", func(t *testing.T) {
+		rawEvent := `{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"ws_123","type":"web_search_call","status":"in_progress","action":{"type":"search"}}}`
+		var streamResp schemas.BifrostResponsesStreamResponse
+		if err := json.Unmarshal([]byte(rawEvent), &streamResp); err != nil {
+			t.Fatalf("failed to unmarshal output_item.added event: %v", err)
+		}
+		event, err := ToBedrockConverseStreamResponse(&streamResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseStreamResponse failed: %v", err)
+		}
+		if event == nil || event.Start == nil || event.Start.ToolUse == nil {
+			t.Fatalf("expected ToolUse start event for native web_search_call, got %+v", event)
+		}
+		if event.Start.ToolUse.Name != string(BedrockSystemToolNovaGrounding) {
+			t.Fatalf("expected ToolUse.Name=%s, got %s", BedrockSystemToolNovaGrounding, event.Start.ToolUse.Name)
+		}
+		if event.Start.ToolUse.ToolUseID != "ws_123" {
+			t.Fatalf("expected ToolUse.ToolUseID=ws_123, got %s", event.Start.ToolUse.ToolUseID)
+		}
+	})
+
+	t.Run("call_id_takes_precedence_over_item_id", func(t *testing.T) {
+		streamResp := &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_item"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_preferred"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		}
+		event, err := ToBedrockConverseStreamResponse(streamResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseStreamResponse failed: %v", err)
+		}
+		if event == nil || event.Start == nil || event.Start.ToolUse == nil {
+			t.Fatalf("expected ToolUse start event, got %+v", event)
+		}
+		if event.Start.ToolUse.ToolUseID != "call_preferred" {
+			t.Fatalf("expected CallID precedence (call_preferred), got %s", event.Start.ToolUse.ToolUseID)
+		}
+	})
+
+	t.Run("missing_both_call_id_and_item_id_skips", func(t *testing.T) {
+		streamResp := &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			Item: &schemas.ResponsesMessage{
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{},
+			},
+		}
+		event, err := ToBedrockConverseStreamResponse(streamResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseStreamResponse failed: %v", err)
+		}
+		if event != nil {
+			t.Fatalf("expected nil event when both CallID and ID are nil, got %+v", event)
+		}
+	})
+}
+
+func TestToBedrockConverseStreamResponse_WebSearchCallBlockIndexNoCollision(t *testing.T) {
+	t.Run("text_then_native_web_search_call", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+		textEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+			OutputIndex:  schemas.Ptr(0),
+			ContentIndex: schemas.Ptr(0),
+			ItemID:       schemas.Ptr("msg_1"),
+			Delta:        schemas.Ptr("Searching..."),
+		})
+		if textEv == nil || textEv.ContentBlockIndex == nil || *textEv.ContentBlockIndex != 0 {
+			t.Fatalf("expected text delta at block index 0, got %+v", textEv)
+		}
+
+		wsStart := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_123"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		})
+		if wsStart == nil || wsStart.Start == nil || wsStart.Start.ToolUse == nil || wsStart.ContentBlockIndex == nil {
+			t.Fatalf("expected toolUse start with ContentBlockIndex, got %+v", wsStart)
+		}
+		if *wsStart.ContentBlockIndex == *textEv.ContentBlockIndex {
+			t.Fatalf("nova_grounding start collided with text block index %d", *textEv.ContentBlockIndex)
+		}
+
+		wsDone := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_123"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Query: schemas.Ptr("bifrost bedrock"),
+						},
+					},
+				},
+			},
+		})
+		if wsDone == nil || !wsDone.ContentBlockStop || wsDone.ContentBlockIndex == nil {
+			t.Fatalf("expected contentBlockStop with ContentBlockIndex, got %+v", wsDone)
+		}
+		if *wsDone.ContentBlockIndex != *wsStart.ContentBlockIndex {
+			t.Fatalf("nova_grounding stop index %d != start index %d", *wsDone.ContentBlockIndex, *wsStart.ContentBlockIndex)
+		}
+		if *wsDone.ContentBlockIndex == *textEv.ContentBlockIndex {
+			t.Fatalf("nova_grounding stop collided with text block index %d", *textEv.ContentBlockIndex)
+		}
+
+		// Text block remains at index 0 on subsequent deltas and stop.
+		textEv2 := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+			OutputIndex:  schemas.Ptr(0),
+			ContentIndex: schemas.Ptr(0),
+			ItemID:       schemas.Ptr("msg_1"),
+			Delta:        schemas.Ptr(" done."),
+		})
+		if textEv2 == nil || textEv2.ContentBlockIndex == nil || *textEv2.ContentBlockIndex != 0 {
+			t.Fatalf("expected subsequent text delta at block index 0, got %+v", textEv2)
+		}
+	})
+
+	t.Run("native_web_search_call_then_text", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+		wsStart := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_first"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		})
+		if wsStart == nil || wsStart.ContentBlockIndex == nil {
+			t.Fatalf("expected toolUse start with ContentBlockIndex, got %+v", wsStart)
+		}
+		wsDone := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_first"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			},
+		})
+		if wsDone == nil || !wsDone.ContentBlockStop || wsDone.ContentBlockIndex == nil || *wsDone.ContentBlockIndex != *wsStart.ContentBlockIndex {
+			t.Fatalf("expected ContentBlockStop=true with index %d == start index %d, got %+v", *wsStart.ContentBlockIndex, *wsStart.ContentBlockIndex, wsDone)
+		}
+
+		textEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+			OutputIndex:  schemas.Ptr(1),
+			ContentIndex: schemas.Ptr(0),
+			ItemID:       schemas.Ptr("msg_after"),
+			Delta:        schemas.Ptr("Answer"),
+		})
+		if textEv == nil || textEv.ContentBlockIndex == nil {
+			t.Fatalf("expected text delta with ContentBlockIndex, got %+v", textEv)
+		}
+		if *textEv.ContentBlockIndex == *wsStart.ContentBlockIndex {
+			t.Fatalf("text block collided with preceding web_search_call at index %d", *wsStart.ContentBlockIndex)
+		}
+	})
+
+	t.Run("bedrock_content_block_index_override_wins", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+		wsStart := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex:              schemas.Ptr(0),
+			ContentIndex:             schemas.Ptr(0),
+			BedrockContentBlockIndex: schemas.Ptr(7),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("tu_bedrock"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("tu_bedrock"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		})
+		if wsStart == nil || wsStart.ContentBlockIndex == nil || *wsStart.ContentBlockIndex != 7 {
+			t.Fatalf("expected BedrockContentBlockIndex override 7 on start, got %+v", wsStart)
+		}
+
+		wsDone := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex:              schemas.Ptr(0),
+			ContentIndex:             schemas.Ptr(0),
+			BedrockContentBlockIndex: schemas.Ptr(7),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("tu_bedrock"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("tu_bedrock"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		})
+		if wsDone == nil || wsDone.ContentBlockIndex == nil || *wsDone.ContentBlockIndex != 7 {
+			t.Fatalf("expected BedrockContentBlockIndex override 7 on stop, got %+v", wsDone)
+		}
+	})
+}
+
+func TestToBedrockConverseStreamResponse_WebSearchCallInputDelta(t *testing.T) {
+	runOpenAIWebSearchLifecycle := func(t *testing.T, itemAdded, itemDone *schemas.ResponsesMessage) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+		startEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(0),
+			Item:        itemAdded,
+		})
+		if startEv != nil {
+			t.Fatalf("expected nil on actionless OutputItemAdded (lazy open), got %+v", startEv)
+		}
+
+		completedEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+			OutputIndex: schemas.Ptr(0),
+			ItemID:      itemAdded.ID,
+		})
+		if completedEv != nil {
+			t.Fatalf("expected nil for WebSearchCallCompleted, got %+v", completedEv)
+		}
+
+		doneEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex: schemas.Ptr(0),
+			Item:        itemDone,
+		})
+		if doneEv == nil || doneEv.Start == nil || doneEv.Start.ToolUse == nil || doneEv.Delta == nil || doneEv.Delta.ToolUse == nil {
+			t.Fatalf("expected lazy ToolUse start + input delta on OutputItemDone, got %+v", doneEv)
+		}
+		var gotInput map[string]string
+		if err := json.Unmarshal([]byte(doneEv.Delta.ToolUse.Input), &gotInput); err != nil {
+			t.Fatalf("expected valid JSON toolUse.input, got %q: %v", doneEv.Delta.ToolUse.Input, err)
+		}
+		if gotInput["query"] != "bifrost gateway" {
+			t.Fatalf("expected query %q, got %+v", "bifrost gateway", gotInput)
+		}
+		if !doneEv.ContentBlockStop {
+			t.Fatalf("expected ContentBlockStop=true on OutputItemDone")
+		}
+
+		encoded := doneEv.ToEncodedEvents()
+		if len(encoded) != 3 || encoded[0].EventType != "contentBlockStart" || encoded[1].EventType != "contentBlockDelta" || encoded[2].EventType != "contentBlockStop" {
+			t.Fatalf("expected [contentBlockStart, contentBlockDelta, contentBlockStop], got %+v", encoded)
+		}
+	}
+
+	t.Run("native_openai_id_without_call_id", func(t *testing.T) {
+		runOpenAIWebSearchLifecycle(t,
+			&schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_nocal"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			},
+			&schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_nocal"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type:  "search",
+							Query: schemas.Ptr("bifrost gateway"),
+						},
+					},
+				},
+			},
+		)
+	})
+
+	t.Run("call_id_branch", func(t *testing.T) {
+		runOpenAIWebSearchLifecycle(t,
+			&schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_withcal"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_ws_1"),
+				},
+			},
+			&schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_withcal"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_ws_1"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type:  "search",
+							Query: schemas.Ptr("bifrost gateway"),
+						},
+					},
+				},
+			},
+		)
+	})
+
+	t.Run("native_bedrock_argument_delta_no_duplicate", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+		_ = convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex:              schemas.Ptr(0),
+			ContentIndex:             schemas.Ptr(0),
+			BedrockContentBlockIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("tu_nova"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("tu_nova"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "search",
+						},
+					},
+				},
+			},
+		})
+
+		deltaEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:                     schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+			OutputIndex:              schemas.Ptr(0),
+			ContentIndex:             schemas.Ptr(0),
+			BedrockContentBlockIndex: schemas.Ptr(1),
+			ItemID:                   schemas.Ptr("tu_nova"),
+			Delta:                    schemas.Ptr(`{"query":"bifrost gateway"}`),
+		})
+		if deltaEv == nil || deltaEv.Delta == nil || deltaEv.Delta.ToolUse == nil {
+			t.Fatalf("expected ToolUse input delta from FunctionCallArgumentsDelta, got %+v", deltaEv)
+		}
+
+		doneEv := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex:              schemas.Ptr(0),
+			ContentIndex:             schemas.Ptr(0),
+			BedrockContentBlockIndex: schemas.Ptr(1),
+			ItemID:                   schemas.Ptr("tu_nova"),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("tu_nova"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("tu_nova"),
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type:  "search",
+							Query: schemas.Ptr("bifrost gateway"),
+						},
+					},
+				},
+			},
+		})
+		if doneEv == nil || !doneEv.ContentBlockStop {
+			t.Fatalf("expected ContentBlockStop=true, got %+v", doneEv)
+		}
+		if doneEv.Delta != nil {
+			t.Fatalf("expected no duplicate delta on OutputItemDone for native Bedrock stream, got %+v", doneEv.Delta)
+		}
+	})
+}
+
+func TestToBedrockConverseStreamResponse_AnthropicWebSearchContentIndexShift(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	wsStart := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+		Type:         schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		OutputIndex:  schemas.Ptr(0),
+		ContentIndex: schemas.Ptr(0),
+		Item: &schemas.ResponsesMessage{
+			ID:   schemas.Ptr("srvtoolu_01Shift"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("srvtoolu_01Shift"),
+				Action: &schemas.ResponsesToolMessageActionStruct{
+					ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+						Type: "search",
+					},
+				},
+			},
+		},
+	})
+	if wsStart == nil || wsStart.ContentBlockIndex == nil || wsStart.Start == nil || wsStart.Start.ToolUse == nil {
+		t.Fatalf("expected toolUse start event, got %+v", wsStart)
+	}
+
+	wsDone := convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+		Type:         schemas.ResponsesStreamResponseTypeOutputItemDone,
+		OutputIndex:  schemas.Ptr(0),
+		ContentIndex: schemas.Ptr(1),
+		ItemID:       schemas.Ptr("srvtoolu_01Shift"),
+		Item: &schemas.ResponsesMessage{
+			ID:   schemas.Ptr("srvtoolu_01Shift"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("srvtoolu_01Shift"),
+				Action: &schemas.ResponsesToolMessageActionStruct{
+					ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+						Type:  "search",
+						Query: schemas.Ptr("anthropic content index shift"),
+					},
+				},
+			},
+		},
+	})
+	if wsDone == nil || wsDone.ContentBlockIndex == nil {
+		t.Fatalf("expected done event with ContentBlockIndex, got %+v", wsDone)
+	}
+	if *wsDone.ContentBlockIndex != *wsStart.ContentBlockIndex {
+		t.Fatalf("expected done index %d == start index %d, got %d", *wsDone.ContentBlockIndex, *wsStart.ContentBlockIndex, *wsDone.ContentBlockIndex)
+	}
+	if !wsDone.ContentBlockStop {
+		t.Fatalf("expected ContentBlockStop=true on OutputItemDone, got %+v", wsDone)
+	}
+	if wsDone.Delta == nil || wsDone.Delta.ToolUse == nil {
+		t.Fatalf("expected ToolUse query delta on OutputItemDone, got %+v", wsDone)
+	}
+}
+
+func TestToBedrockConverseStreamResponse_NativeBedrockIndex0NoDuplicateDelta(t *testing.T) {
+	newFixture := func() []*schemas.BifrostResponsesStreamResponse {
+		return []*schemas.BifrostResponsesStreamResponse{
+			{
+				Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+				OutputIndex:              schemas.Ptr(0),
+				ContentIndex:             schemas.Ptr(0),
+				BedrockContentBlockIndex: schemas.Ptr(0),
+				Item: &schemas.ResponsesMessage{
+					ID:   schemas.Ptr("tu_idx0"),
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr("tu_idx0"),
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+								Type: "search",
+							},
+						},
+					},
+				},
+			},
+			{
+				Type:                     schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+				OutputIndex:              schemas.Ptr(0),
+				ContentIndex:             schemas.Ptr(0),
+				BedrockContentBlockIndex: schemas.Ptr(0),
+				ItemID:                   schemas.Ptr("tu_idx0"),
+				Delta:                    schemas.Ptr(`{"query":"native index zero"}`),
+			},
+			{
+				Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+				OutputIndex:              schemas.Ptr(0),
+				ContentIndex:             schemas.Ptr(0),
+				BedrockContentBlockIndex: schemas.Ptr(0),
+				ItemID:                   schemas.Ptr("tu_idx0"),
+				Item: &schemas.ResponsesMessage{
+					ID:   schemas.Ptr("tu_idx0"),
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr("tu_idx0"),
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+								Type:  "search",
+								Query: schemas.Ptr("native index zero"),
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	assertOrderedStream := func(t *testing.T, outs []*BedrockStreamEvent) {
+		t.Helper()
+		var startCount, deltaCount, stopCount int
+		var step int
+		for _, out := range outs {
+			if out == nil {
+				continue
+			}
+			if out.Start != nil {
+				startCount++
+				if step != 0 {
+					t.Fatalf("unexpected start at step %d", step)
+				}
+				if out.ContentBlockIndex == nil || *out.ContentBlockIndex != 0 {
+					t.Fatalf("expected start at index 0, got %v", out.ContentBlockIndex)
+				}
+				if out.Start.ToolUse == nil || out.Start.ToolUse.Name != string(BedrockSystemToolNovaGrounding) {
+					t.Fatalf("expected nova_grounding toolUse start, got %+v", out.Start)
+				}
+				step = 1
+			}
+			if out.Delta != nil && out.Delta.ToolUse != nil {
+				deltaCount++
+				if step != 1 {
+					t.Fatalf("unexpected delta at step %d (must follow start before stop)", step)
+				}
+				if out.ContentBlockIndex == nil || *out.ContentBlockIndex != 0 {
+					t.Fatalf("expected delta at index 0, got %v", out.ContentBlockIndex)
+				}
+				if out.Delta.ToolUse.Input != `{"query":"native index zero"}` {
+					t.Fatalf("unexpected delta input %q", out.Delta.ToolUse.Input)
+				}
+				step = 2
+			}
+			if out.ContentBlockStop {
+				stopCount++
+				if step != 2 {
+					t.Fatalf("unexpected stop at step %d (must follow delta)", step)
+				}
+				if out.ContentBlockIndex == nil || *out.ContentBlockIndex != 0 {
+					t.Fatalf("expected stop at index 0, got %v", out.ContentBlockIndex)
+				}
+				step = 3
+			}
+		}
+		if startCount != 1 || deltaCount != 1 || stopCount != 1 {
+			t.Fatalf("expected 1 start, 1 delta, 1 stop; got start=%d delta=%d stop=%d", startCount, deltaCount, stopCount)
+		}
+	}
+
+	t.Run("context_free", func(t *testing.T) {
+		recState := NewBedrockResponsesStreamState()
+		events := newFixture()
+		recordBedrockOutputItems(recState, events)
+
+		var outs []*BedrockStreamEvent
+		for i, ev := range events {
+			out, err := ToBedrockConverseStreamResponse(ev)
+			if err != nil {
+				t.Fatalf("event %d conversion failed: %v", i, err)
+			}
+			outs = append(outs, out)
+		}
+		assertOrderedStream(t, outs)
+	})
+
+	t.Run("context_aware", func(t *testing.T) {
+		recState := NewBedrockResponsesStreamState()
+		events := newFixture()
+		recordBedrockOutputItems(recState, events)
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ReleaseBedrockConverseStreamState(ctx)
+		var outs []*BedrockStreamEvent
+		for i, ev := range events {
+			out, err := ToBedrockConverseStreamResponseWithContext(ctx, ev)
+			if err != nil {
+				t.Fatalf("event %d conversion failed: %v", i, err)
+			}
+			outs = append(outs, out)
+		}
+		assertOrderedStream(t, outs)
+	})
+}
+
+func TestToBedrockConverseStreamResponse_WebSearchOpenPageNoBlockOpened(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	openPageAction := &schemas.ResponsesToolMessageActionStruct{
+		ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+			Type: "open_page",
+			URL:  schemas.Ptr("https://example.com"),
+		},
+	}
+
+	startEv, err := ToBedrockConverseStreamResponseWithContext(ctx, &schemas.BifrostResponsesStreamResponse{
+		Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		OutputIndex: schemas.Ptr(0),
+		Item: &schemas.ResponsesMessage{
+			ID:   schemas.Ptr("ws_open_page"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Action: openPageAction,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on OutputItemAdded: %v", err)
+	}
+	if startEv != nil && startEv.Start != nil {
+		t.Fatalf("expected no tool-use block opened for open_page without query, got %+v", startEv)
+	}
+
+	doneEv, err := ToBedrockConverseStreamResponseWithContext(ctx, &schemas.BifrostResponsesStreamResponse{
+		Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+		OutputIndex: schemas.Ptr(0),
+		Item: &schemas.ResponsesMessage{
+			ID:   schemas.Ptr("ws_open_page"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Action: openPageAction,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on OutputItemDone: %v", err)
+	}
+	if doneEv != nil && doneEv.ContentBlockStop {
+		t.Fatalf("expected no contentBlockStop for unopened open_page block, got %+v", doneEv)
+	}
+}
+
+func TestToBedrockConverseStreamResponse_StreamStateReleasedByRequestID(t *testing.T) {
+	t.Run("released_on_completed", func(t *testing.T) {
+		reqID := "req-converse-completed-" + t.Name()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+
+		_ = convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+			OutputIndex:  schemas.Ptr(0),
+			ContentIndex: schemas.Ptr(0),
+			ItemID:       schemas.Ptr("msg_1"),
+			Delta:        schemas.Ptr("hi"),
+		})
+		if _, ok := bedrockConverseStreamStates.Load(reqID); !ok {
+			t.Fatalf("expected stream state registered under RequestID %q", reqID)
+		}
+
+		_ = convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeCompleted,
+		})
+		if _, ok := bedrockConverseStreamStates.Load(reqID); ok {
+			t.Fatalf("expected stream state removed on Completed for RequestID %q", reqID)
+		}
+	})
+
+	t.Run("released_on_explicit_cleanup", func(t *testing.T) {
+		reqID := "req-converse-cleanup-" + t.Name()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+
+		_ = convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:         schemas.ResponsesStreamResponseTypeOutputTextDelta,
+			OutputIndex:  schemas.Ptr(0),
+			ContentIndex: schemas.Ptr(0),
+			ItemID:       schemas.Ptr("msg_2"),
+			Delta:        schemas.Ptr("hi"),
+		})
+		if _, ok := bedrockConverseStreamStates.Load(reqID); !ok {
+			t.Fatalf("expected stream state registered under RequestID %q", reqID)
+		}
+
+		ReleaseBedrockConverseStreamState(ctx)
+		if _, ok := bedrockConverseStreamStates.Load(reqID); ok {
+			t.Fatalf("expected stream state removed by ReleaseBedrockConverseStreamState for RequestID %q", reqID)
+		}
+	})
+}
+
+func TestToBedrockConverseStreamResponse_WebSearchLazyOpen(t *testing.T) {
+	t.Run("added_without_action_then_open_page_done", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ReleaseBedrockConverseStreamState(ctx)
+
+		startEv, err := ToBedrockConverseStreamResponseWithContext(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_lazy_open_page"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error on OutputItemAdded: %v", err)
+		}
+		if startEv != nil {
+			t.Fatalf("expected nil event when action is absent at OutputItemAdded, got %+v", startEv)
+		}
+
+		doneEv, err := ToBedrockConverseStreamResponseWithContext(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_lazy_open_page"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type: "open_page",
+							URL:  schemas.Ptr("https://example.com"),
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error on OutputItemDone: %v", err)
+		}
+		if doneEv != nil {
+			t.Fatalf("expected nil event for open_page done after actionless added, got %+v", doneEv)
+		}
+	})
+
+	t.Run("added_without_action_then_search_done_with_query", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ReleaseBedrockConverseStreamState(ctx)
+
+		startEv, err := ToBedrockConverseStreamResponseWithContext(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_lazy_search"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error on OutputItemAdded: %v", err)
+		}
+		if startEv != nil {
+			t.Fatalf("expected nil event when action is absent at OutputItemAdded, got %+v", startEv)
+		}
+
+		doneEv, err := ToBedrockConverseStreamResponseWithContext(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemDone,
+			OutputIndex: schemas.Ptr(0),
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_lazy_search"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Action: &schemas.ResponsesToolMessageActionStruct{
+						ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+							Type:  "search",
+							Query: schemas.Ptr("latest news"),
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error on OutputItemDone: %v", err)
+		}
+		if doneEv == nil {
+			t.Fatalf("expected non-nil done event")
+		}
+		encoded := doneEv.ToEncodedEvents()
+		if len(encoded) != 3 ||
+			encoded[0].EventType != "contentBlockStart" ||
+			encoded[1].EventType != "contentBlockDelta" ||
+			encoded[2].EventType != "contentBlockStop" {
+			t.Fatalf("expected [contentBlockStart, contentBlockDelta, contentBlockStop], got %+v", encoded)
+		}
+		if doneEv.Delta == nil || doneEv.Delta.ToolUse == nil || doneEv.Delta.ToolUse.Input != `{"query":"latest news"}` {
+			t.Fatalf("unexpected delta %+v", doneEv.Delta)
+		}
+	})
+}
+
+func TestFinalizeBedrockStream_ReasoningAtNativeIndex1TargetsIndex1(t *testing.T) {
+	state := NewBedrockResponsesStreamState()
+	seq := 0
+	var allResponses []*schemas.BifrostResponsesStreamResponse
+
+	role := "assistant"
+	resps, bErr, _ := (&BedrockStreamEvent{Role: &role}).ToBifrostResponsesStream(seq, state)
+	if bErr != nil {
+		t.Fatalf("unexpected error: %v", bErr)
+	}
+	allResponses = append(allResponses, resps...)
+	seq += len(resps)
+
+	// Text block at native index 0
+	resps, bErr, _ = (&BedrockStreamEvent{
+		ContentBlockIndex: schemas.Ptr(0),
+		Delta:             &BedrockContentBlockDelta{Text: schemas.Ptr("hello")},
+	}).ToBifrostResponsesStream(seq, state)
+	if bErr != nil {
+		t.Fatalf("unexpected error: %v", bErr)
+	}
+	allResponses = append(allResponses, resps...)
+	seq += len(resps)
+
+	resps, bErr, _ = (&BedrockStreamEvent{
+		ContentBlockIndex: schemas.Ptr(0),
+		ContentBlockStop:  true,
+	}).ToBifrostResponsesStream(seq, state)
+	if bErr != nil {
+		t.Fatalf("unexpected error: %v", bErr)
+	}
+	allResponses = append(allResponses, resps...)
+	seq += len(resps)
+
+	// Reasoning block at native index 1
+	resps, bErr, _ = (&BedrockStreamEvent{
+		ContentBlockIndex: schemas.Ptr(1),
+		Delta: &BedrockContentBlockDelta{
+			ReasoningContent: &BedrockReasoningContentText{Text: schemas.Ptr("thinking")},
+		},
+	}).ToBifrostResponsesStream(seq, state)
+	if bErr != nil {
+		t.Fatalf("unexpected error: %v", bErr)
+	}
+	allResponses = append(allResponses, resps...)
+	seq += len(resps)
+
+	finalized := FinalizeBedrockStream(state, seq, &schemas.ResponsesResponseUsage{}, nil)
+	allResponses = append(allResponses, finalized...)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ReleaseBedrockConverseStreamState(ctx)
+
+	var reasoningStopIdx *int
+	for _, r := range allResponses {
+		ev, err := ToBedrockConverseStreamResponseWithContext(ctx, r)
+		if err != nil {
+			t.Fatalf("conversion error: %v", err)
+		}
+		if r.Type == schemas.ResponsesStreamResponseTypeOutputItemDone &&
+			r.Item != nil && r.Item.Type != nil &&
+			*r.Item.Type == schemas.ResponsesMessageTypeReasoning &&
+			ev != nil && ev.ContentBlockStop {
+			reasoningStopIdx = ev.ContentBlockIndex
+		}
+	}
+	if reasoningStopIdx == nil || *reasoningStopIdx != 1 {
+		t.Fatalf("expected reasoning contentBlockStop at native index 1, got %v", reasoningStopIdx)
+	}
+}
+
+func TestToBedrockConverseStreamResponse_CancelledOwnerRemovesStateWithoutLaterStream(t *testing.T) {
+	reqID := "req-converse-cancel-" + t.Name()
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := schemas.NewBifrostContext(baseCtx, schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+
+	_ = convertNovaStreamChunk(t, ctx, &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCreated,
+	})
+	if _, ok := bedrockConverseStreamStates.Load(reqID); !ok {
+		t.Fatalf("expected stream state registered under %q", reqID)
+	}
+
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := bedrockConverseStreamStates.Load(reqID); !ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected stream state for %q to be removed on owner cancel without creating a later stream", reqID)
+}
+
+func TestBedrockConverseStreamState_CompareAndDeletePreservesReplacement(t *testing.T) {
+	t.Run("sweep_preserves_replacement", func(t *testing.T) {
+		reqID := "req-sweep-replace-" + t.Name()
+		base1, cancel1 := context.WithCancel(context.Background())
+		ctx1 := schemas.NewBifrostContext(base1, schemas.NoDeadline)
+		ctx1.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+		state1 := getOrCreateBedrockConverseStreamState(ctx1)
+		cancel1()
+
+		ctx2 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx2.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+		state2 := &bedrockConverseStreamState{
+			owner:                 ctx2.Root(),
+			blockIndices:          make(map[string]int),
+			webSearchStartIndices: make(map[string]int),
+			sawToolInputDelta:     make(map[int]bool),
+		}
+		bedrockConverseStreamStates.Store(reqID, state2)
+		defer bedrockConverseStreamStates.CompareAndDelete(reqID, state2)
+
+		// Even if state1 was inspected before replacement, CompareAndDelete(reqID, state1) must not remove state2.
+		bedrockConverseStreamLastSweep.Store(0)
+		sweepFinishedBedrockConverseStreamStates()
+
+		got, ok := bedrockConverseStreamStates.Load(reqID)
+		if !ok || got != state2 {
+			t.Fatalf("expected replacement state2 to remain intact after sweep, got ok=%v state=%p", ok, got)
+		}
+		_ = state1
+	})
+
+	t.Run("explicit_release_preserves_replacement", func(t *testing.T) {
+		reqID := "req-release-replace-" + t.Name()
+		ctx1 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx1.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+		_ = getOrCreateBedrockConverseStreamState(ctx1)
+
+		ctx2 := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx2.SetValue(schemas.BifrostContextKeyRequestID, reqID)
+		state2 := &bedrockConverseStreamState{
+			owner:                 ctx2.Root(),
+			blockIndices:          make(map[string]int),
+			webSearchStartIndices: make(map[string]int),
+			sawToolInputDelta:     make(map[int]bool),
+		}
+		bedrockConverseStreamStates.Store(reqID, state2)
+		defer bedrockConverseStreamStates.CompareAndDelete(reqID, state2)
+
+		ReleaseBedrockConverseStreamState(ctx1)
+		got, ok := bedrockConverseStreamStates.Load(reqID)
+		if !ok || got != state2 {
+			t.Fatalf("expected replacement state2 to remain intact after old ctx release, got ok=%v state=%p", ok, got)
+		}
+	})
+}
+
+func TestToBedrockResponsesRequest_WebSearchCallReplay(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	t.Run("open_page_with_id_and_no_call_id_skipped", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{
+			Model: "amazon.nova-pro-v1:0",
+			Input: []schemas.ResponsesMessage{
+				{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				},
+				{
+					ID:   schemas.Ptr("ws_open_1"),
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+								Type: "open_page",
+								URL:  schemas.Ptr("https://example.com"),
+							},
+						},
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, msg := range bedrockReq.Messages {
+			for _, block := range msg.Content {
+				if block.ToolUse != nil && block.ToolUse.Name == string(BedrockSystemToolNovaGrounding) {
+					t.Fatalf("expected no nova_grounding toolUse for open_page replay, got %+v", block.ToolUse)
+				}
+			}
+		}
+	})
+
+	t.Run("search_with_id_and_no_call_id_emits", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{
+			Model: "amazon.nova-pro-v1:0",
+			Input: []schemas.ResponsesMessage{
+				{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				},
+				{
+					ID:   schemas.Ptr("ws_search_1"),
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+								Type:  "search",
+								Query: schemas.Ptr("weather"),
+							},
+						},
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		found := false
+		for _, msg := range bedrockReq.Messages {
+			for _, block := range msg.Content {
+				if block.ToolUse != nil && block.ToolUse.Name == string(BedrockSystemToolNovaGrounding) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("expected nova_grounding toolUse for query-bearing search replay")
+		}
+	})
+}
+
+func convertNovaStreamChunk(t *testing.T, ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) *BedrockStreamEvent {
+	t.Helper()
+	resp.Response = &schemas.BifrostResponsesResponse{Model: "amazon.nova-pro-v1:0"}
+	_, out, err := ToBedrockInvokeMessagesStreamResponse(ctx, resp)
+	if err != nil {
+		t.Fatalf("ToBedrockInvokeMessagesStreamResponse failed: %v", err)
+	}
+	if out == nil {
+		return nil
+	}
+	ev, ok := out.(*BedrockStreamEvent)
+	if !ok {
+		t.Fatalf("expected *BedrockStreamEvent, got %T", out)
+	}
+	return ev
 }
