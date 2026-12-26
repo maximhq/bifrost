@@ -1652,3 +1652,129 @@ func TestConverseNovaGroundingPin_WithGatewayWebSearch(t *testing.T) {
 		assert.Contains(t, err.Error(), string(bedrock.BedrockSystemToolNovaGrounding))
 	})
 }
+
+func TestConverseNovaGroundingPin_WithGatewayInjectedRename(t *testing.T) {
+	src := fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{
+			"tavily-search": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name:        "tavily-search",
+					Description: schemas.Ptr("Search via Tavily"),
+					Parameters: &schemas.ToolFunctionParameters{
+						Type: "object",
+						Properties: schemas.NewOrderedMapFromPairs(
+							schemas.KV("query", map[string]any{"type": "string"}),
+						),
+					},
+				},
+			},
+		},
+	}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "lookup", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ResponsesRequest, nil)
+	require.NotNil(t, set)
+
+	tavilySpec := bedrock.BedrockTool{
+		ToolSpec: &bedrock.BedrockToolSpec{
+			Name:        "tavily-search",
+			Description: schemas.Ptr("Search via Tavily"),
+			InputSchema: bedrock.BedrockToolInputSchema{
+				JSON: []byte(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+			},
+		},
+	}
+
+	t.Run("converse_nova_grounding_with_injected_rename_pin_passes", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+					tavilySpec,
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "tavily-search"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		bedrockReq, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.NoError(t, err, "valid Converse pin rewritten by gateway injection must not 400")
+		require.NotNil(t, bedrockReq.ToolConfig)
+		require.NotNil(t, bedrockReq.ToolConfig.ToolChoice)
+		require.NotNil(t, bedrockReq.ToolConfig.ToolChoice.Tool)
+		assert.Equal(t, "lookup", bedrockReq.ToolConfig.ToolChoice.Tool.Name)
+	})
+
+	t.Run("converse_nova_grounding_with_unsubmitted_injected_name_pin_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+					tavilySpec,
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "lookup"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lookup")
+	})
+
+	t.Run("converse_nova_grounding_with_typo_pin_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+					tavilySpec,
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "lookupp"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lookupp")
+	})
+}

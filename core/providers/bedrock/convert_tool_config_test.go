@@ -3583,3 +3583,205 @@ func TestToBedrockResponsesRequest_MCPToolDoesNotBypassPinValidation(t *testing.
 		t.Fatalf("expected error to name 'lookupp', got %v", err)
 	}
 }
+
+func TestToBedrockResponsesRequest_ToolSearchDoesNotBypassPinValidation(t *testing.T) {
+	baseInput := []schemas.ResponsesMessage{
+		{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		},
+	}
+
+	t.Run("nameless_tool_search_with_typo_pin_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+			Input: baseInput,
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+					},
+					{
+						Type: schemas.ResponsesToolTypeToolSearch,
+					},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeFunction,
+						Name: schemas.Ptr("lookupp"),
+					},
+				},
+			},
+		}
+		_, err := ToBedrockResponsesRequest(ctx, req)
+		if err == nil {
+			t.Fatalf("expected 400 error for unmatched pin 'lookupp' with nameless tool_search, got nil")
+		}
+		if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+			t.Fatalf("expected 400 BifrostBadRequestError, got %T: %v", err, err)
+		}
+		if !strings.Contains(err.Error(), "lookupp") {
+			t.Fatalf("expected error to name 'lookupp', got %v", err)
+		}
+	})
+
+	t.Run("nameless_tool_search_with_valid_pin_passes", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+			Input: baseInput,
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+					},
+					{
+						Type: schemas.ResponsesToolTypeToolSearch,
+					},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeFunction,
+						Name: schemas.Ptr("lookup"),
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("expected no error for valid pin 'lookup' with nameless tool_search, got %v", err)
+		}
+		if bedrockReq.ToolConfig == nil || bedrockReq.ToolConfig.ToolChoice == nil || bedrockReq.ToolConfig.ToolChoice.Tool == nil {
+			t.Fatalf("expected toolChoice.tool to be set, got %+v", bedrockReq.ToolConfig)
+		}
+		if bedrockReq.ToolConfig.ToolChoice.Tool.Name != "lookup" {
+			t.Fatalf("expected toolChoice.tool.name 'lookup', got %q", bedrockReq.ToolConfig.ToolChoice.Tool.Name)
+		}
+	})
+
+	t.Run("named_tool_search_variant_pin_silently_dropped", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+			Input: baseInput,
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+					},
+					{
+						Type: schemas.ResponsesToolTypeToolSearch,
+						Name: schemas.Ptr("tool_search_tool_regex"),
+					},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeFunction,
+						Name: schemas.Ptr("tool_search_tool_regex"),
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("expected no error for pinned-but-filtered tool_search variant, got %v", err)
+		}
+		if bedrockReq.ToolConfig != nil && bedrockReq.ToolConfig.ToolChoice != nil {
+			t.Fatalf("expected silent drop of filtered tool_search_tool_regex pin, got %+v", bedrockReq.ToolConfig.ToolChoice)
+		}
+	})
+
+	t.Run("unknown_nameless_tool_lenient_preserved", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+			Input: baseInput,
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+					},
+					{
+						Type: schemas.ResponsesToolType("custom_unknown_type"),
+					},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeFunction,
+						Name: schemas.Ptr("lookupp"),
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("expected lenient pass for unknown nameless tool type, got %v", err)
+		}
+		if bedrockReq.ToolConfig != nil && bedrockReq.ToolConfig.ToolChoice != nil {
+			t.Fatalf("expected silent drop of unmatched pin under unknown-type leniency, got %+v", bedrockReq.ToolConfig.ToolChoice)
+		}
+	})
+}
+
+func TestCollectResponsesToolNames_SkipsNamelessToolSearch(t *testing.T) {
+	t.Run("nameless_tool_search_keeps_allHaveNames_true", func(t *testing.T) {
+		names, allHaveNames := collectResponsesToolNames([]schemas.ResponsesTool{
+			{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("lookup"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+			},
+			{
+				Type: schemas.ResponsesToolTypeToolSearch,
+			},
+		})
+		if !allHaveNames {
+			t.Fatalf("expected allHaveNames=true when only nameless tool is tool_search")
+		}
+		if len(names) != 1 || names[0] != "lookup" {
+			t.Fatalf("expected names=[lookup], got %v", names)
+		}
+		err := validateResponsesToolChoicePinNames("lookupp", names, allHaveNames, 0)
+		if err == nil {
+			t.Fatalf("expected 400 error for unmatched pin 'lookupp', got nil")
+		}
+		if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+			t.Fatalf("expected 400 BifrostBadRequestError, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("named_tool_search_variant_preserved", func(t *testing.T) {
+		names, allHaveNames := collectResponsesToolNames([]schemas.ResponsesTool{
+			{
+				Type: schemas.ResponsesToolTypeToolSearch,
+				Name: schemas.Ptr("tool_search_tool_regex"),
+			},
+		})
+		if !allHaveNames {
+			t.Fatalf("expected allHaveNames=true")
+		}
+		if len(names) != 1 || names[0] != "tool_search_tool_regex" {
+			t.Fatalf("expected names=[tool_search_tool_regex], got %v", names)
+		}
+	})
+
+	t.Run("unknown_nameless_tool_sets_allHaveNames_false", func(t *testing.T) {
+		_, allHaveNames := collectResponsesToolNames([]schemas.ResponsesTool{
+			{
+				Type: schemas.ResponsesToolType("custom_unknown_type"),
+			},
+		})
+		if allHaveNames {
+			t.Fatalf("expected allHaveNames=false for unknown nameless tool")
+		}
+	})
+}

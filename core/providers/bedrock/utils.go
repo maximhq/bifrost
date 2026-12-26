@@ -742,11 +742,12 @@ type bedrockConverseIngressProvenance struct {
 	novaTools      bedrockNovaSystemToolMask
 	submittedNames []string
 	allHaveNames   bool
+	submittedPin   string
 }
 
 // collectResponsesToolNames extracts resolved client-facing tool names and whether
-// every non-MCP tool had a usable name, so ingress provenance does not retain the
-// full ResponsesTool slice.
+// every non-MCP, non-tool_search tool had a usable name, so ingress provenance does not
+// retain the full ResponsesTool slice.
 func collectResponsesToolNames(tools []schemas.ResponsesTool) ([]string, bool) {
 	names := make([]string, 0, len(tools))
 	allHaveNames := true
@@ -756,7 +757,7 @@ func collectResponsesToolNames(tools []schemas.ResponsesTool) ([]string, bool) {
 			name = *tool.Name
 		}
 		if name == "" {
-			if tool.Type == schemas.ResponsesToolTypeMCP {
+			if tool.Type == schemas.ResponsesToolTypeMCP || tool.Type == schemas.ResponsesToolTypeToolSearch {
 				continue
 			}
 			name = bedrockServerToolNameForType(string(tool.Type))
@@ -829,7 +830,7 @@ func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.Responses
 		}
 		isNameless := name == ""
 		if isNameless {
-			if tool.Type == schemas.ResponsesToolTypeMCP {
+			if tool.Type == schemas.ResponsesToolTypeMCP || tool.Type == schemas.ResponsesToolTypeToolSearch {
 				continue
 			}
 			name = bedrockServerToolNameForType(string(tool.Type))

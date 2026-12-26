@@ -2250,10 +2250,15 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 	}
 	if ctx != nil && novaProvenance != 0 {
 		submittedNames, allHaveNames := collectResponsesToolNames(bifrostReq.Params.Tools)
+		submittedPin := ""
+		if request.ToolConfig != nil && request.ToolConfig.ToolChoice != nil && request.ToolConfig.ToolChoice.Tool != nil {
+			submittedPin = request.ToolConfig.ToolChoice.Tool.Name
+		}
 		ctx.SetValue(bedrockNovaSystemToolProvenanceKey, bedrockConverseIngressProvenance{
 			novaTools:      novaProvenance,
 			submittedNames: submittedNames,
 			allHaveNames:   allHaveNames,
+			submittedPin:   submittedPin,
 		})
 	}
 
@@ -3024,6 +3029,14 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			if ctx != nil {
 				if prov, ok := ctx.Value(bedrockNovaSystemToolProvenanceKey).(bedrockConverseIngressProvenance); ok {
 					valErr = validateResponsesToolChoicePinNames(rawPin, prov.submittedNames, prov.allHaveNames, prov.novaTools)
+					// Gateway tool injection can rename a pinned tool (e.g. an MCP tool
+					// aliased to its injected name). Accept the rewritten pin when it
+					// names a tool present after injection and the original pin was valid.
+					if valErr != nil && prov.submittedPin != "" &&
+						validateResponsesToolChoicePinNames(prov.submittedPin, prov.submittedNames, prov.allHaveNames, prov.novaTools) == nil &&
+						validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0) == nil {
+						valErr = nil
+					}
 				} else {
 					valErr = validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0)
 				}

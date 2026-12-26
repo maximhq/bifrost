@@ -395642,7 +395642,7 @@
           }
         }
       ],
-      "description": "Regression cases for #9797 / PR #9811: the 9 [EXPECT-400] cases verify that Bedrock tool_choice pins naming a tool not present in tools are rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream. The 2 positive HTTP 200 cases verify that Nova system tools (nova_grounding, nova_code_interpreter) routed via Bedrock Converse to an openai/ model serialize with no top-level name (the Nova name stays inside the Bedrock validator and is never placed on the neutral tool)."
+      "description": "Regression cases for #9797 / PR #9811: the 9 [EXPECT-400] cases verify that Bedrock tool_choice pins naming a tool not present in tools are rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream."
     }
   ]
 }
