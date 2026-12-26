@@ -1,6 +1,7 @@
 package configstore
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -6305,7 +6306,7 @@ func LockRowsInIDOrder(ctx context.Context, tx *gorm.DB, table string, ids []str
 	return locked, nil
 }
 
-// calendarAlignmentChunk bounds each IN list and VALUES batch, below SQLite's default limit on query variables.
+// calendarAlignmentChunk bounds each IN list, below SQLite's default limit on query variables.
 const calendarAlignmentChunk = 500
 
 // ownerAlignment reads calendar_aligned of the given rows of model by id.
@@ -6474,47 +6475,73 @@ func lockedInIDOrder(db *gorm.DB) *gorm.DB {
 	return dbForUpdate(db).Order(`id COLLATE "C"`)
 }
 
+// GetLimitWindowSettings reads, by id, the columns of the given budgets and rate limits that say when their
+// windows end: the reset durations, a budget's quarter definition and the creation the rolling windows are
+// anchored at. Rows that don't exist are left out of the maps, and no other column is filled. A nil tx (the
+// mock store's transactions) reads nothing.
+func GetLimitWindowSettings(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]tables.TableBudget, map[string]tables.TableRateLimit, error) {
+	if tx == nil {
+		return nil, nil, nil
+	}
+	db := tx.WithContext(ctx)
+	budgets, rateLimits := map[string]tables.TableBudget{}, map[string]tables.TableRateLimit{}
+	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
+		var rows []tables.TableBudget
+		if err := db.Select("id", "reset_duration", "reset_config_json", "created_at").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read budget windows: %w", err)
+		}
+		for _, row := range rows {
+			budgets[row.ID] = row
+		}
+	}
+	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
+		var rows []tables.TableRateLimit
+		if err := db.Select("id", "token_reset_duration", "request_reset_duration", "created_at").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read rate limit windows: %w", err)
+		}
+		for _, row := range rows {
+			rateLimits[row.ID] = row
+		}
+	}
+	return budgets, rateLimits, nil
+}
+
 // AdoptBudgetCalendarAlignment moves the open windows of the given budgets, whose owners just switched
 // calendar alignment on, forward onto the calendar boundary keeping usage, as the API does for the same
-// switch. last_reset never moves back. Returns how many rows moved; a nil tx (the mock store) moves none.
-func AdoptBudgetCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs []string, now time.Time) (int, error) {
+// switch. previous holds the settings each budget's window followed until this write
+// (GetLimitWindowSettings): the window moves on that duration's grid first and onto the budget's own when
+// that boundary is later. A budget previous does not name kept its settings. last_reset never moves back,
+// and a window that already ended on its previous settings while no node ran is left as it is for the reset
+// sweep to clear. Returns how many rows moved; a nil tx (the mock store) moves none.
+func AdoptBudgetCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs []string, previous map[string]tables.TableBudget, now time.Time) (int, error) {
 	if tx == nil {
 		return 0, nil
 	}
-	return adoptBudgetCalendarAlignment(tx.WithContext(ctx), budgetIDs, now, tx.Dialector.Name() == "postgres")
-}
-
-// adoptBudgetCalendarAlignment reads each chunk of budgets once, then writes the moved ones in one
-// UPDATE ... FROM (VALUES ...) when batch is set, or one UPDATE per row (SQLite).
-func adoptBudgetCalendarAlignment(db *gorm.DB, budgetIDs []string, now time.Time, batch bool) (int, error) {
+	db := tx.WithContext(ctx)
 	moved := 0
 	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
 		var budgets []tables.TableBudget
 		if err := lockedInIDOrder(db).Where("id IN ?", chunk).Find(&budgets).Error; err != nil {
 			return moved, fmt.Errorf("failed to read budgets: %w", err)
 		}
-		var adopted []tables.TableBudget
 		for _, budget := range budgets {
+			before := budget
+			if settings, ok := previous[budget.ID]; ok {
+				before.ResetDuration, before.ResetConfig, before.CreatedAt = settings.ResetDuration, settings.ResetConfig, settings.CreatedAt
+			}
+			if before.RollingWindowEnded(now) {
+				continue
+			}
 			// Not persisted on the row; the owner has just switched it on.
-			budget.IsCalendarAligned = true
-			if !budget.AdoptCalendarAlignment(now) {
+			before.IsCalendarAligned, budget.IsCalendarAligned = true, true
+			opened := budget.LastReset
+			before.AdoptCalendarAlignment(now)
+			budget.LastReset = before.LastReset
+			budget.AdoptCalendarAlignment(now)
+			if budget.LastReset.Equal(opened) {
 				continue
 			}
 			budget.RefreshOverrideCyclesRemaining()
-			adopted = append(adopted, budget)
-		}
-		if len(adopted) == 0 {
-			continue
-		}
-		if batch {
-			n, err := adoptBudgetsInOneUpdate(db, adopted)
-			if err != nil {
-				return moved, err
-			}
-			moved += n
-			continue
-		}
-		for _, budget := range adopted {
 			result := forwardOnly(db.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}), "last_reset", budget.LastReset).
 				Where("id = ?", budget.ID).
 				Updates(map[string]any{
@@ -6534,75 +6561,44 @@ func adoptBudgetCalendarAlignment(db *gorm.DB, budgetIDs []string, now time.Time
 	return moved, nil
 }
 
-// adoptBudgetsInOneUpdate writes the re-anchored budgets in one Postgres statement, each row under the same
-// forward-only guard as the per-row path.
-func adoptBudgetsInOneUpdate(db *gorm.DB, budgets []tables.TableBudget) (int, error) {
-	rows := make([]string, 0, len(budgets))
-	args := make([]any, 0, len(budgets)*7)
-	for _, b := range budgets {
-		rows = append(rows, "(?, ?::timestamptz, ?::double precision, ?::varchar, ?::bigint, ?::bigint, ?::timestamptz)")
-		args = append(args, b.ID, b.LastReset, b.OverrideAmount, string(b.OverrideMode), b.OverrideCyclesRemaining, b.OverrideCyclesTotal, b.OverrideAnchorReset)
-	}
-	result := db.Exec(`UPDATE governance_budgets AS t SET last_reset = v.last_reset, override_amount = v.override_amount,
-override_mode = v.override_mode, override_cycles_remaining = v.override_cycles_remaining,
-override_cycles_total = v.override_cycles_total, override_anchor_reset = v.override_anchor_reset
-FROM (VALUES `+strings.Join(rows, ", ")+`) AS v(id, last_reset, override_amount, override_mode, override_cycles_remaining, override_cycles_total, override_anchor_reset)
-WHERE t.id = v.id AND t.last_reset < v.last_reset`, args...)
-	if result.Error != nil {
-		return 0, fmt.Errorf("failed to re-anchor %d budgets: %w", len(budgets), result.Error)
-	}
-	return int(result.RowsAffected), nil
-}
-
 // AdoptRateLimitCalendarAlignment is AdoptBudgetCalendarAlignment for rate limits: the token and request
-// boundaries each move forward onto the calendar grid under their own guard, usage untouched.
-func AdoptRateLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, rateLimitIDs []string, now time.Time) (int, error) {
+// boundaries each move forward onto the calendar grid under their own guard, usage untouched, and a
+// counter whose own window already ended stays where it is. A counter previous gives no duration follows the
+// rate limit's own.
+func AdoptRateLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, rateLimitIDs []string, previous map[string]tables.TableRateLimit, now time.Time) (int, error) {
 	if tx == nil {
 		return 0, nil
 	}
-	return adoptRateLimitCalendarAlignment(tx.WithContext(ctx), rateLimitIDs, now, tx.Dialector.Name() == "postgres")
-}
-
-// adoptRateLimitCalendarAlignment mirrors adoptBudgetCalendarAlignment. A counter that did not move is
-// passed with its stored boundary, so its guard keeps it as it is.
-func adoptRateLimitCalendarAlignment(db *gorm.DB, rateLimitIDs []string, now time.Time, batch bool) (int, error) {
+	db := tx.WithContext(ctx)
 	moved := 0
 	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
 		var rateLimits []tables.TableRateLimit
 		if err := lockedInIDOrder(db).Where("id IN ?", chunk).Find(&rateLimits).Error; err != nil {
 			return moved, fmt.Errorf("failed to read rate limits: %w", err)
 		}
-		var adopted, before []tables.TableRateLimit
 		for _, rateLimit := range rateLimits {
 			stored := rateLimit
-			rateLimit.IsCalendarAligned = true
-			if !rateLimit.AdoptCalendarAlignment(now) {
-				continue
+			before := rateLimit
+			if settings, ok := previous[rateLimit.ID]; ok {
+				before.CreatedAt = settings.CreatedAt
+				before.TokenResetDuration = cmp.Or(settings.TokenResetDuration, rateLimit.TokenResetDuration)
+				before.RequestResetDuration = cmp.Or(settings.RequestResetDuration, rateLimit.RequestResetDuration)
 			}
-			adopted = append(adopted, rateLimit)
-			before = append(before, stored)
-		}
-		if len(adopted) == 0 {
-			continue
-		}
-		if batch {
-			n, err := adoptRateLimitsInOneUpdate(db, adopted)
-			if err != nil {
-				return moved, err
-			}
-			moved += n
-			continue
-		}
-		for i, rateLimit := range adopted {
+			tokenEnded, requestEnded := before.RollingWindowsEnded(now)
+			before.IsCalendarAligned, rateLimit.IsCalendarAligned = true, true
+			before.AdoptCalendarAlignment(now)
+			rateLimit.TokenLastReset, rateLimit.RequestLastReset = before.TokenLastReset, before.RequestLastReset
+			rateLimit.AdoptCalendarAlignment(now)
 			rowMoved := false
 			for _, column := range []struct {
 				name          string
+				ended         bool
 				before, after time.Time
 			}{
-				{"token_last_reset", before[i].TokenLastReset, rateLimit.TokenLastReset},
-				{"request_last_reset", before[i].RequestLastReset, rateLimit.RequestLastReset},
+				{"token_last_reset", tokenEnded, stored.TokenLastReset, rateLimit.TokenLastReset},
+				{"request_last_reset", requestEnded, stored.RequestLastReset, rateLimit.RequestLastReset},
 			} {
-				if column.after.Equal(column.before) {
+				if column.ended || column.after.Equal(column.before) {
 					continue
 				}
 				result := forwardOnly(db.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableRateLimit{}), column.name, column.after).
@@ -6619,26 +6615,6 @@ func adoptRateLimitCalendarAlignment(db *gorm.DB, rateLimitIDs []string, now tim
 		}
 	}
 	return moved, nil
-}
-
-// adoptRateLimitsInOneUpdate writes the re-anchored rate limits in one Postgres statement; each counter
-// moves only forward, independently of the other.
-func adoptRateLimitsInOneUpdate(db *gorm.DB, rateLimits []tables.TableRateLimit) (int, error) {
-	rows := make([]string, 0, len(rateLimits))
-	args := make([]any, 0, len(rateLimits)*3)
-	for _, rl := range rateLimits {
-		rows = append(rows, "(?, ?::timestamptz, ?::timestamptz)")
-		args = append(args, rl.ID, rl.TokenLastReset, rl.RequestLastReset)
-	}
-	result := db.Exec(`UPDATE governance_rate_limits AS t SET
-token_last_reset = CASE WHEN t.token_last_reset < v.token_last_reset THEN v.token_last_reset ELSE t.token_last_reset END,
-request_last_reset = CASE WHEN t.request_last_reset < v.request_last_reset THEN v.request_last_reset ELSE t.request_last_reset END
-FROM (VALUES `+strings.Join(rows, ", ")+`) AS v(id, token_last_reset, request_last_reset)
-WHERE t.id = v.id AND (t.token_last_reset < v.token_last_reset OR t.request_last_reset < v.request_last_reset)`, args...)
-	if result.Error != nil {
-		return 0, fmt.Errorf("failed to re-anchor %d rate limits: %w", len(rateLimits), result.Error)
-	}
-	return int(result.RowsAffected), nil
 }
 
 // UpdateBudgetUsage updates only the current_usage field of a budget.

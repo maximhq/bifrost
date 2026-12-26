@@ -541,6 +541,19 @@ reviews:
         Apply HTTP/API security review: authentication and authorization checks, fail-closed behavior, input size limits, request validation, SSRF/path traversal/header injection defenses, CORS/cookie safety, and secret redaction in logs/errors.
         Preserve transport patterns: handlers are dependency-injected structs with RegisterRoutes, route middleware is applied through lib.ChainMiddlewares, SDK integration compatibility must remain drop-in, and config changes must update transports/config.schema.json first.
         Verify HTTP handlers preserve SDK compatibility, middleware ordering, context conversion, and route-level middleware behavior.
+    - path: "transports/bifrost-http/lib/config.go"
+      instructions: |
+        Rule: The config.json governance sync is one transaction (AGENTS.md, the rule of that name).
+
+        - Everything between reading the stored governance rows and applying the calendar alignment runs in the one
+          transaction `mergeGovernanceConfig` opens. Flag a governance read, a prune guard's included, that goes through
+          the store's own connection instead of `tx` (the lookups of provider key, MCP client, relay and agent names
+          aside), a second transaction, and a value published before the commit.
+        - `lockGovernanceLimits` locks the limits in ID order before the first write. Flag a budget or rate limit the
+          sync writes, unlinks or deletes that `governanceSyncLockSet` does not return, and limits written in file order.
+        - The whole sync is retried from a fresh parse. Flag an error a step logs or turns fatal instead of returning
+          (a prune guard's, which keeps the rows it was asked about, aside), and a load-time rewrite of the governance
+          section outside `prepareGovernance`.
     - path: "transports/bifrost-http/handlers/**"
       instructions: |
         Audit commit point: a handler that saves config must record its typed audit event with `lib.RecordAuditChange` right after the write commits, before any step that can still fail (reload, read-back, rebuild, broadcast, key or cache reload). Flag an error return between a successful write and the record call, including a step a PR inserts above an existing, unchanged record call, so review the whole handler and not just the diff. Also flag a record placed before the write, a handler that saves config with no typed event, and a snapshot that carries a secret.

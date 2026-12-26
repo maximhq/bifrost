@@ -654,15 +654,15 @@ func seedCalendarLimits(t *testing.T, db *gorm.DB, budgets []tables.TableBudget,
 }
 
 // calendarLimitFixtures is a spread of windows for re-anchoring: open, overdue, already current, sub-day,
-// a finite override, and rate limits whose counters adopt or decline independently. Ids carry prefix.
-func calendarLimitFixtures(prefix string) ([]tables.TableBudget, []tables.TableRateLimit) {
+// a finite override, and rate limits whose counters adopt or decline independently.
+func calendarLimitFixtures() ([]tables.TableBudget, []tables.TableRateLimit) {
 	nov16 := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
 	nov20 := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
 	dec3 := time.Date(2026, time.December, 3, 0, 0, 0, 0, time.UTC)
 	dec13 := time.Date(2026, time.December, 13, 12, 0, 0, 0, time.UTC)
 	dec17 := time.Date(2026, time.December, 17, 9, 0, 0, 0, time.UTC)
 	budget := func(id, duration string, lastReset time.Time) tables.TableBudget {
-		return tables.TableBudget{ID: prefix + id, MaxLimit: 100, CurrentUsage: 7, ResetDuration: duration, LastReset: lastReset, CreatedAt: lastReset, UpdatedAt: lastReset}
+		return tables.TableBudget{ID: id, MaxLimit: 100, CurrentUsage: 7, ResetDuration: duration, LastReset: lastReset, CreatedAt: lastReset, UpdatedAt: lastReset}
 	}
 	override := budget("override", "1M", nov20)
 	override.OverrideAmount, override.OverrideMode, override.OverrideCyclesTotal, override.OverrideCyclesRemaining = 50, tables.BudgetOverrideModeCycles, 2, 2
@@ -670,7 +670,7 @@ func calendarLimitFixtures(prefix string) ([]tables.TableBudget, []tables.TableR
 	budgets := []tables.TableBudget{budget("open", "1M", nov20), budget("overdue", "1M", nov16), budget("current", "1M", dec3), budget("hourly", "1h", dec17), override}
 	month, week, day := "1M", "1w", "1d"
 	rateLimit := func(id string, created, token, request time.Time, requestDuration *string) tables.TableRateLimit {
-		return tables.TableRateLimit{ID: prefix + id, TokenResetDuration: &month, TokenLastReset: token, TokenCurrentUsage: 9,
+		return tables.TableRateLimit{ID: id, TokenResetDuration: &month, TokenLastReset: token, TokenCurrentUsage: 9,
 			RequestResetDuration: requestDuration, RequestLastReset: request, RequestCurrentUsage: 3, CreatedAt: created, UpdatedAt: created}
 	}
 	nov16Noon := nov16.Add(12 * time.Hour)
@@ -683,63 +683,135 @@ func calendarLimitFixtures(prefix string) ([]tables.TableBudget, []tables.TableR
 	return budgets, rateLimits
 }
 
-// TestPostgresCalendarAdoptionBatchMatchesPerRow: the single UPDATE ... FROM (VALUES ...) Postgres uses
-// writes exactly what the per-row path writes, row for row and in the count it reports.
-func TestPostgresCalendarAdoptionBatchMatchesPerRow(t *testing.T) {
-	store := setupPostgresDeadlockStore(t)
-	db := store.DB()
+// TestCalendarAdoptionMovesOnlyOpenWindows: each open window with a calendar boundary moves forward onto it
+// keeping its usage, on Postgres and SQLite alike; one that already ended, is already current or has a
+// sub-day duration keeps its last reset. A rate limit's counters are decided apart.
+func TestCalendarAdoptionMovesOnlyOpenWindows(t *testing.T) {
 	now := time.Date(2026, time.December, 17, 11, 0, 0, 0, time.UTC)
-	budgetIDs, rateLimitIDs := map[string][]string{}, map[string][]string{}
-	for _, prefix := range []string{"batch-", "row-"} {
-		budgets, rateLimits := calendarLimitFixtures(prefix)
+	month := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	week := time.Date(2026, time.December, 14, 0, 0, 0, 0, time.UTC)
+	day := time.Date(2026, time.December, 17, 0, 0, 0, 0, time.UTC)
+	run := func(t *testing.T, db *gorm.DB) {
+		budgets, rateLimits := calendarLimitFixtures()
 		seedCalendarLimits(t, db, budgets, rateLimits)
+		var budgetIDs, rateLimitIDs []string
 		for _, b := range budgets {
-			budgetIDs[prefix] = append(budgetIDs[prefix], b.ID)
+			budgetIDs = append(budgetIDs, b.ID)
 		}
 		for _, rl := range rateLimits {
-			rateLimitIDs[prefix] = append(rateLimitIDs[prefix], rl.ID)
+			rateLimitIDs = append(rateLimitIDs, rl.ID)
+		}
+		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+			moved, err := AdoptBudgetCalendarAlignment(context.Background(), tx, budgetIDs, nil, now)
+			require.NoError(t, err)
+			require.Equal(t, 2, moved, "the open and override budgets")
+			moved, err = AdoptRateLimitCalendarAlignment(context.Background(), tx, rateLimitIDs, nil, now)
+			require.NoError(t, err)
+			require.Equal(t, 3, moved, "every rate limit but neither")
+			return nil
+		}))
+		movedBudgets := map[string]time.Time{"open": month, "override": month}
+		for _, before := range budgets {
+			var got tables.TableBudget
+			require.NoError(t, db.First(&got, "id = ?", before.ID).Error)
+			want, ok := movedBudgets[before.ID]
+			if !ok {
+				want = before.LastReset
+			}
+			require.True(t, got.LastReset.Equal(want), "budget %s: last_reset %s, want %s", before.ID, got.LastReset, want)
+			require.EqualValues(t, 7, got.CurrentUsage, "budget %s", before.ID)
+		}
+		movedRateLimits := map[string]struct{ token, request time.Time }{
+			"both": {month, week}, "token-overdue": {request: day}, "request-overdue": {token: month},
+		}
+		for _, before := range rateLimits {
+			var got tables.TableRateLimit
+			require.NoError(t, db.First(&got, "id = ?", before.ID).Error)
+			want := movedRateLimits[before.ID]
+			if want.token.IsZero() {
+				want.token = before.TokenLastReset
+			}
+			if want.request.IsZero() {
+				want.request = before.RequestLastReset
+			}
+			require.True(t, got.TokenLastReset.Equal(want.token), "rate limit %s: token_last_reset %s, want %s", before.ID, got.TokenLastReset, want.token)
+			require.True(t, got.RequestLastReset.Equal(want.request), "rate limit %s: request_last_reset %s, want %s", before.ID, got.RequestLastReset, want.request)
+			require.EqualValues(t, 9, got.TokenCurrentUsage, "rate limit %s", before.ID)
+			require.EqualValues(t, 3, got.RequestCurrentUsage, "rate limit %s", before.ID)
 		}
 	}
-	moved := map[string][2]int{}
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		for prefix, batch := range map[string]bool{"batch-": true, "row-": false} {
-			b, err := adoptBudgetCalendarAlignment(tx, budgetIDs[prefix], now, batch)
-			if err != nil {
-				return err
-			}
-			r, err := adoptRateLimitCalendarAlignment(tx, rateLimitIDs[prefix], now, batch)
-			if err != nil {
-				return err
-			}
-			moved[prefix] = [2]int{b, r}
-		}
-		return nil
-	}))
-	require.Equal(t, [2]int{2, 3}, moved["batch-"], "open and override budgets; every rate limit but neither")
-	require.Equal(t, moved["row-"], moved["batch-"])
+	t.Run("postgres", func(t *testing.T) { run(t, setupPostgresDeadlockStore(t).DB()) })
+	t.Run("sqlite", func(t *testing.T) {
+		db := freshSQLiteDB(t)
+		require.NoError(t, triggerMigrations(context.Background(), db, testMigrationLogger))
+		run(t, db)
+	})
+}
 
-	for _, id := range budgetIDs["batch-"] {
-		var batched, perRow tables.TableBudget
-		require.NoError(t, db.First(&batched, "id = ?", id).Error)
-		require.NoError(t, db.First(&perRow, "id = ?", "row-"+strings.TrimPrefix(id, "batch-")).Error)
-		perRow.ID = batched.ID
-		require.Equal(t, perRow, batched, "budget %s", id)
+// TestCalendarAdoptionJudgesAWindowByItsPreviousDuration: a window whose duration the same write changed is open
+// or ended by the duration it had before, and moves onto the later of that duration's boundary and its own, on
+// Postgres and SQLite alike. A counter that had no duration before is judged by its own.
+func TestCalendarAdoptionJudgesAWindowByItsPreviousDuration(t *testing.T) {
+	now := time.Date(2026, time.December, 17, 11, 0, 0, 0, time.UTC)
+	month := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	week := time.Date(2026, time.December, 14, 0, 0, 0, 0, time.UTC)
+	nov20 := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
+	nov28 := time.Date(2026, time.November, 28, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name             string
+		previous, stored string
+		opened, want     time.Time
+	}{
+		{"open month to week", "1M", "1w", nov20, week},
+		{"open month to hour", "1M", "1h", nov20, month},
+		{"ended week to month", "1w", "1M", nov28, nov28},
+		{"new duration", "", "1M", nov20, month},
+	} {
+		run := func(t *testing.T, db *gorm.DB) {
+			budget := tables.TableBudget{ID: "b", MaxLimit: 100, CurrentUsage: 7, ResetDuration: tc.stored, LastReset: tc.opened, CreatedAt: tc.opened, UpdatedAt: tc.opened}
+			rateLimit := tables.TableRateLimit{ID: "rl", TokenResetDuration: &tc.stored, TokenLastReset: tc.opened, TokenCurrentUsage: 7,
+				RequestResetDuration: &tc.stored, RequestLastReset: tc.opened, RequestCurrentUsage: 7, CreatedAt: tc.opened, UpdatedAt: tc.opened}
+			before, beforeRateLimit := budget, rateLimit
+			before.ResetDuration, beforeRateLimit.TokenResetDuration, beforeRateLimit.RequestResetDuration = tc.previous, &tc.previous, &tc.previous
+			if tc.previous == "" {
+				before.ResetDuration, beforeRateLimit.TokenResetDuration, beforeRateLimit.RequestResetDuration = tc.stored, nil, nil
+			}
+			seedCalendarLimits(t, db, []tables.TableBudget{before}, []tables.TableRateLimit{beforeRateLimit})
+			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				budgets, rateLimits, err := GetLimitWindowSettings(context.Background(), tx, []string{"b", "missing"}, []string{"rl", "missing"})
+				require.NoError(t, err)
+				require.Len(t, budgets, 1)
+				require.Len(t, rateLimits, 1)
+				require.NoError(t, tx.Model(&tables.TableBudget{}).Where("id = ?", "b").UpdateColumn("reset_duration", tc.stored).Error)
+				require.NoError(t, tx.Model(&tables.TableRateLimit{}).Where("id = ?", "rl").
+					UpdateColumns(map[string]any{"token_reset_duration": tc.stored, "request_reset_duration": tc.stored}).Error)
+				_, err = AdoptBudgetCalendarAlignment(context.Background(), tx, []string{"b"}, budgets, now)
+				require.NoError(t, err)
+				_, err = AdoptRateLimitCalendarAlignment(context.Background(), tx, []string{"rl"}, rateLimits, now)
+				return err
+			}))
+			var b tables.TableBudget
+			require.NoError(t, db.First(&b, "id = ?", "b").Error)
+			require.True(t, b.LastReset.Equal(tc.want), "budget: last_reset %s, want %s", b.LastReset, tc.want)
+			require.EqualValues(t, 7, b.CurrentUsage)
+			var rl tables.TableRateLimit
+			require.NoError(t, db.First(&rl, "id = ?", "rl").Error)
+			require.True(t, rl.TokenLastReset.Equal(tc.want), "token_last_reset %s, want %s", rl.TokenLastReset, tc.want)
+			require.True(t, rl.RequestLastReset.Equal(tc.want), "request_last_reset %s, want %s", rl.RequestLastReset, tc.want)
+			require.EqualValues(t, 7, rl.TokenCurrentUsage)
+			require.EqualValues(t, 7, rl.RequestCurrentUsage)
+		}
+		t.Run(tc.name+"/postgres", func(t *testing.T) { run(t, setupPostgresDeadlockStore(t).DB()) })
+		t.Run(tc.name+"/sqlite", func(t *testing.T) {
+			db := freshSQLiteDB(t)
+			require.NoError(t, triggerMigrations(context.Background(), db, testMigrationLogger))
+			run(t, db)
+		})
 	}
-	for _, id := range rateLimitIDs["batch-"] {
-		var batched, perRow tables.TableRateLimit
-		require.NoError(t, db.First(&batched, "id = ?", id).Error)
-		require.NoError(t, db.First(&perRow, "id = ?", "row-"+strings.TrimPrefix(id, "batch-")).Error)
-		perRow.ID = batched.ID
-		require.Equal(t, perRow, batched, "rate limit %s", id)
-	}
-	var open tables.TableBudget
-	require.NoError(t, db.First(&open, "id = ?", "batch-open").Error)
-	require.True(t, open.LastReset.Equal(time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)), "open budget: last_reset %s", open.LastReset)
-	require.EqualValues(t, 7, open.CurrentUsage)
 }
 
 // TestCalendarAdoptionAcrossChunks: more than one chunk of budgets and rate limits are all re-anchored, on
-// Postgres (batched) and SQLite (per row).
+// Postgres and SQLite.
 func TestCalendarAdoptionAcrossChunks(t *testing.T) {
 	const n = 2*calendarAlignmentChunk + 1
 	// A fixed clock early in the month, so a window opened just before the boundary is still inside its
@@ -759,10 +831,10 @@ func TestCalendarAdoptionAcrossChunks(t *testing.T) {
 		}
 		seedCalendarLimits(t, db, budgets, rateLimits)
 		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-			moved, err := AdoptBudgetCalendarAlignment(context.Background(), tx, ids, now)
+			moved, err := AdoptBudgetCalendarAlignment(context.Background(), tx, ids, nil, now)
 			require.NoError(t, err)
 			require.Equal(t, n, moved)
-			moved, err = AdoptRateLimitCalendarAlignment(context.Background(), tx, ids, now)
+			moved, err = AdoptRateLimitCalendarAlignment(context.Background(), tx, ids, nil, now)
 			require.NoError(t, err)
 			require.Equal(t, n, moved)
 			return nil
@@ -804,10 +876,10 @@ func TestSQLiteCalendarAdoptionMovesWindowJustBeforeBoundary(t *testing.T) {
 		[]tables.TableBudget{{ID: "edge", MaxLimit: 100, CurrentUsage: 7, ResetDuration: month, LastReset: opened, CreatedAt: opened, UpdatedAt: opened}},
 		[]tables.TableRateLimit{{ID: "edge", TokenResetDuration: &month, TokenLastReset: opened, RequestResetDuration: &month, RequestLastReset: opened, CreatedAt: opened, UpdatedAt: opened}})
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		moved, err := AdoptBudgetCalendarAlignment(context.Background(), tx, []string{"edge"}, now)
+		moved, err := AdoptBudgetCalendarAlignment(context.Background(), tx, []string{"edge"}, nil, now)
 		require.NoError(t, err)
 		require.Equal(t, 1, moved, "the budget window was not moved")
-		moved, err = AdoptRateLimitCalendarAlignment(context.Background(), tx, []string{"edge"}, now)
+		moved, err = AdoptRateLimitCalendarAlignment(context.Background(), tx, []string{"edge"}, nil, now)
 		require.NoError(t, err)
 		require.Equal(t, 1, moved, "the rate limit windows were not moved")
 		return nil
@@ -836,10 +908,10 @@ func TestPostgresCalendarAdoptionReadLocksInIDOrder(t *testing.T) {
 	}))
 	t.Cleanup(func() { _ = db.Callback().Query().Remove("test:record_adoption_read") })
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		if _, err := AdoptBudgetCalendarAlignment(context.Background(), tx, []string{"a", "b"}, time.Now()); err != nil {
+		if _, err := AdoptBudgetCalendarAlignment(context.Background(), tx, []string{"a", "b"}, nil, time.Now()); err != nil {
 			return err
 		}
-		_, err := AdoptRateLimitCalendarAlignment(context.Background(), tx, []string{"a", "b"}, time.Now())
+		_, err := AdoptRateLimitCalendarAlignment(context.Background(), tx, []string{"a", "b"}, nil, time.Now())
 		return err
 	}))
 	require.Len(t, reads, 2)
@@ -856,10 +928,10 @@ func TestCalendarAdoptionNilTxNoOps(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, budgets)
 	require.Nil(t, rateLimits)
-	moved, err := AdoptBudgetCalendarAlignment(ctx, nil, []string{"b"}, time.Now())
+	moved, err := AdoptBudgetCalendarAlignment(ctx, nil, []string{"b"}, nil, time.Now())
 	require.NoError(t, err)
 	require.Zero(t, moved)
-	moved, err = AdoptRateLimitCalendarAlignment(ctx, nil, []string{"r"}, time.Now())
+	moved, err = AdoptRateLimitCalendarAlignment(ctx, nil, []string{"r"}, nil, time.Now())
 	require.NoError(t, err)
 	require.Zero(t, moved)
 }
