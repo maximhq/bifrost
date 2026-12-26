@@ -395216,6 +395216,171 @@
           }
         }
       ]
+    },
+    {
+      "name": "600. Responses logprobs through Chat Completions (#11696) (responses-chat-logprobs)",
+      "description": "Exercise the DeepSeek Chat Completions fallback for /v1/responses. The buffered case checks the upstream request and output token scores. The streamed case checks scores in text deltas and the completed response.",
+      "item": [
+        {
+          "name": "[EXPECT-200] deepseek/deepseek-v4-flash /v1/responses buffered output logprobs - responses-chat-logprobs - #11696",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash\",\n  \"input\": \"Reply with only OK.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 32,\n  \"include\": [\n    \"message.output_text.logprobs\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The Responses request succeeded', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "function textLogprobs(response) {",
+                  "  return (response.output || []).reduce(function (tokens, item) {",
+                  "    (item.content || []).forEach(function (part) {",
+                  "      if (part.type === 'output_text') tokens = tokens.concat(part.logprobs || []);",
+                  "    });",
+                  "    return tokens;",
+                  "  }, []);",
+                  "}",
+                  "function expectTokenScores(tokens) {",
+                  "  pm.expect(tokens.length, text).to.be.greaterThan(0);",
+                  "  tokens.forEach(function (token) {",
+                  "    pm.expect(token.token, text).to.be.a('string');",
+                  "    pm.expect(token.logprob, text).to.be.a('number');",
+                  "  });",
+                  "}",
+                  "var result = pm.response.json();",
+                  "pm.test('The upstream chat request enabled logprobs', function () {",
+                  "  var outbound = (result.extra_fields || {}).raw_request;",
+                  "  if (typeof outbound === 'string') outbound = JSON.parse(outbound);",
+                  "  pm.expect(outbound, text).to.be.an('object');",
+                  "  pm.expect(outbound.messages, text).to.be.an('array');",
+                  "  pm.expect(outbound.logprobs, text).to.equal(true);",
+                  "});",
+                  "pm.test('The response includes output text token scores', function () {",
+                  "  expectTokenScores(textLogprobs(result));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-200] deepseek/deepseek-v4-flash /v1/responses streaming output logprobs - responses-chat-logprobs - #11696",
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          },
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash\",\n  \"input\": \"Reply with only OK.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 32,\n  \"include\": [\n    \"message.output_text.logprobs\"\n  ],\n  \"stream\": true,\n  \"top_logprobs\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The Responses request succeeded', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "function textLogprobs(response) {",
+                  "  return (response.output || []).reduce(function (tokens, item) {",
+                  "    (item.content || []).forEach(function (part) {",
+                  "      if (part.type === 'output_text') tokens = tokens.concat(part.logprobs || []);",
+                  "    });",
+                  "    return tokens;",
+                  "  }, []);",
+                  "}",
+                  "function expectTokenScores(tokens) {",
+                  "  pm.expect(tokens.length, text).to.be.greaterThan(0);",
+                  "  tokens.forEach(function (token) {",
+                  "    pm.expect(token.token, text).to.be.a('string');",
+                  "    pm.expect(token.logprob, text).to.be.a('number');",
+                  "  });",
+                  "}",
+                  "pm.test('Text deltas and the final response retain token scores', function () {",
+                  "  var events = text.split(/\\r?\\n/).filter(function (line) {",
+                  "    return line.indexOf('data: ') === 0 && line.slice(6).trim() !== '[DONE]';",
+                  "  }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  var deltaTokens = [];",
+                  "  var completed;",
+                  "  events.forEach(function (event) {",
+                  "    if (event.type === 'response.output_text.delta') {",
+                  "      deltaTokens = deltaTokens.concat(event.logprobs || []);",
+                  "    }",
+                  "    if (event.type === 'response.completed') completed = event.response;",
+                  "  });",
+                  "  expectTokenScores(deltaTokens);",
+                  "  pm.expect(completed, text).to.be.an('object');",
+                  "  expectTokenScores(textLogprobs(completed));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
