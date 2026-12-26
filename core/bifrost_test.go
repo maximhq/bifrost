@@ -4102,6 +4102,417 @@ func TestRunPostLLMHooksRecoversPluginPanic(t *testing.T) {
 	}
 }
 
+// hookOrder is the LLM hooks the plugins of one test ran, by plugin instance, in order.
+type hookOrder struct {
+	mu       sync.Mutex
+	pre      []string
+	chunks   []string // post-hooks of the chunks before the last one
+	terminal []string // post-hooks that ended the request
+}
+
+// requirePaired checks that a request that started on plugins a, b and c finished on them.
+func (o *hookOrder) requirePaired(t *testing.T) {
+	t.Helper()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	reversed := []string{"c", "b", "a"}
+	assert.Equal(t, []string{"a", "b", "c"}, o.pre, "plugins whose PreLLMHook ran")
+	assert.Equal(t, reversed, o.terminal, "plugins whose PostLLMHook ended the request")
+	require.Zero(t, len(o.chunks)%3, "chunk post-hooks must come in full 3-plugin batches: %v", o.chunks)
+	for i, id := range o.chunks {
+		require.Equal(t, reversed[i%3], id, "PostLLMHook %d of the chunks %v", i, o.chunks)
+	}
+}
+
+func (o *hookOrder) chunkCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.chunks)
+}
+
+func (o *hookOrder) terminalCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.terminal)
+}
+
+// orderedPlugin records the hooks it ran. id tells apart two instances of one plugin, which share a
+// name. onPre and onPost, when set, run inside the hook.
+type orderedPlugin struct {
+	fakeRoutingPlugin
+	id            string
+	order         *hookOrder
+	onPre, onPost func()
+}
+
+func newOrderedPlugin(name, id string, order *hookOrder) *orderedPlugin {
+	return &orderedPlugin{fakeRoutingPlugin: fakeRoutingPlugin{name: name}, id: id, order: order}
+}
+
+func (p *orderedPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.order.mu.Lock()
+	p.order.pre = append(p.order.pre, p.id)
+	p.order.mu.Unlock()
+	if p.onPre != nil {
+		p.onPre()
+	}
+	return req, nil, nil
+}
+
+func (p *orderedPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.order.mu.Lock()
+	if ctx.Value(schemas.BifrostContextKeyStreamStartTime) != nil && !IsFinalChunk(ctx) {
+		p.order.chunks = append(p.order.chunks, p.id)
+	} else {
+		p.order.terminal = append(p.order.terminal, p.id)
+	}
+	p.order.mu.Unlock()
+	if p.onPost != nil {
+		p.onPost()
+	}
+	return resp, bifrostErr, nil
+}
+
+type pluginChange struct {
+	name  string
+	apply func(client *Bifrost, order *hookOrder) error
+}
+
+// pluginChanges are what an operator can do to plugins a, b and c of a running client.
+var pluginChanges = []pluginChange{
+	{
+		name: "remove",
+		apply: func(client *Bifrost, _ *hookOrder) error {
+			return client.RemovePlugin("a", []schemas.PluginType{schemas.PluginTypeLLM})
+		},
+	},
+	{
+		name: "add",
+		apply: func(client *Bifrost, order *hookOrder) error {
+			return client.ReloadPlugin(newOrderedPlugin("d", "d", order), []schemas.PluginType{schemas.PluginTypeLLM})
+		},
+	},
+	{
+		name: "replace",
+		apply: func(client *Bifrost, order *hookOrder) error {
+			return client.ReloadPlugin(newOrderedPlugin("b", "new b", order), []schemas.PluginType{schemas.PluginTypeLLM})
+		},
+	},
+	{
+		name: "reorder",
+		apply: func(client *Bifrost, _ *hookOrder) error {
+			client.ReorderPlugins([]string{"c", "b", "a"})
+			return nil
+		},
+	},
+}
+
+// oneWorkerOpenAIAccount serves OpenAI at baseURL with a single worker and key.
+func oneWorkerOpenAIAccount(baseURL string, maxRetries int) *MockAccount {
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, baseURL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = maxRetries
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	return account
+}
+
+// TestRequestFinishesOnThePluginsItStartedWith pins the pairing plugins hold state on (a gauge, a
+// lease, a pending log row): each plugin whose PreLLMHook ran gets one PostLLMHook that ends the
+// request, in reverse order, and no other plugin sees the request, whatever changes the plugin list
+// while the request is queued, waiting on the upstream, retried or streaming.
+func TestRequestFinishesOnThePluginsItStartedWith(t *testing.T) {
+	reply := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			fmt.Fprint(w, body)
+		}
+	}
+	completion := reply(http.StatusOK, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
+	refusal := reply(http.StatusBadRequest, streamRateLimitEvent)
+	stream := sseHandler(
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}`,
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+	)
+	rateLimited := sseHandler(streamRateLimitEvent)
+
+	const (
+		beforeEnqueue = "before enqueue"
+		upstream      = "while the upstream holds the first call"
+		betweenChunks = "between chunks"
+	)
+	for _, tc := range []struct {
+		name      string
+		when      string
+		stream    bool
+		expectErr bool
+		replies   []http.HandlerFunc // one per upstream call
+	}{
+		{"unary reply", beforeEnqueue, false, false, []http.HandlerFunc{completion}},
+		{"unary error", beforeEnqueue, false, true, []http.HandlerFunc{refusal}},
+		{"stream", beforeEnqueue, true, false, []http.HandlerFunc{stream}},
+		{"stream", betweenChunks, true, false, []http.HandlerFunc{stream}},
+		{"stream refused with a status", upstream, true, true, []http.HandlerFunc{refusal}},
+		{"stream retried", upstream, true, false, []http.HandlerFunc{rateLimited, stream}},
+		{"stream retries exhausted", upstream, true, true, []http.HandlerFunc{rateLimited, rateLimited}},
+	} {
+		for _, change := range pluginChanges {
+			t.Run(fmt.Sprintf("%s/%s %s", tc.name, change.name, tc.when), func(t *testing.T) {
+				order := &hookOrder{}
+				a, b, c := newOrderedPlugin("a", "a", order), newOrderedPlugin("b", "b", order), newOrderedPlugin("c", "c", order)
+				var client *Bifrost
+				applyOnce := sync.OnceFunc(func() { assert.NoError(t, change.apply(client, order)) })
+				switch tc.when {
+				case beforeEnqueue: // the last pre-hook
+					c.onPre = applyOnce
+				case betweenChunks: // the last post-hook of the first chunk
+					a.onPost = applyOnce
+				}
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					call := int(calls.Add(1))
+					if tc.when == upstream {
+						applyOnce()
+					}
+					tc.replies[min(call, len(tc.replies))-1](w, r)
+				}))
+				defer server.Close()
+				client = newStreamTestClient(t, oneWorkerOpenAIAccount(server.URL, len(tc.replies)-1), a, b, c)
+
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+				if tc.stream {
+					chunks, bifrostErr := client.ChatCompletionStreamRequest(ctx, chatRequest())
+					if tc.expectErr {
+						require.NotNil(t, bifrostErr, "expected stream error")
+						require.Nil(t, chunks)
+					} else {
+						require.Nil(t, bifrostErr, "expected stream success")
+						require.NotNil(t, chunks)
+						drainChatStream(chunks)
+					}
+				} else {
+					resp, bifrostErr := client.ChatCompletionRequest(ctx, chatRequest())
+					if tc.expectErr {
+						require.NotNil(t, bifrostErr, "expected unary error")
+						require.Nil(t, resp)
+					} else {
+						require.Nil(t, bifrostErr, "expected unary success")
+						require.NotNil(t, resp)
+					}
+				}
+				require.EqualValues(t, len(tc.replies), calls.Load(), "upstream calls")
+				if tc.when == betweenChunks {
+					require.Positive(t, order.chunkCount(), "betweenChunks test must observe at least one non-final chunk")
+				}
+				order.requirePaired(t)
+			})
+		}
+	}
+}
+
+// emptyShortCircuitPlugin stops the pre-hooks with a short circuit that carries no answer, so the
+// request still goes to the provider.
+type emptyShortCircuitPlugin struct{ *orderedPlugin }
+
+func (p emptyShortCircuitPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	req, _, _ = p.orderedPlugin.PreLLMHook(ctx, req)
+	return req, &schemas.LLMPluginShortCircuit{}, nil
+}
+
+// TestPostHooksSkipPluginsWhosePreHookNeverRan pins that when the pre-hooks stop early and the
+// request goes on to the provider, the plugins they never reached get no post-hook either.
+func TestPostHooksSkipPluginsWhosePreHookNeverRan(t *testing.T) {
+	t.Run("stream", func(t *testing.T) {
+		server := httptest.NewServer(sseHandler(`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}`))
+		defer server.Close()
+		order := &hookOrder{}
+		client := newStreamTestClient(t, oneWorkerOpenAIAccount(server.URL, 0),
+			newOrderedPlugin("a", "a", order), emptyShortCircuitPlugin{newOrderedPlugin("b", "b", order)}, newOrderedPlugin("c", "c", order))
+
+		chunks, bifrostErr := client.ChatCompletionStreamRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second)), chatRequest())
+		require.Nil(t, bifrostErr)
+		drainChatStream(chunks)
+		assert.Equal(t, []string{"a", "b"}, order.pre, "plugins whose PreLLMHook ran")
+		assert.Equal(t, []string{"b", "a"}, order.terminal, "plugins whose PostLLMHook ended the request")
+	})
+
+	t.Run("unary", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
+		}))
+		defer server.Close()
+		order := &hookOrder{}
+		client := newStreamTestClient(t, oneWorkerOpenAIAccount(server.URL, 0),
+			newOrderedPlugin("a", "a", order), emptyShortCircuitPlugin{newOrderedPlugin("b", "b", order)}, newOrderedPlugin("c", "c", order))
+
+		resp, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second)), chatRequest())
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, resp)
+		assert.Equal(t, []string{"a", "b"}, order.pre, "plugins whose PreLLMHook ran")
+		assert.Equal(t, []string{"b", "a"}, order.terminal, "plugins whose PostLLMHook ended the request")
+	})
+
+	t.Run("abandoned unary", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
+		}))
+		t.Cleanup(server.Close)
+		defer releaseHandler()
+		order := &hookOrder{}
+		client := newStreamTestClient(t, oneWorkerOpenAIAccount(server.URL, 0),
+			newOrderedPlugin("a", "a", order), emptyShortCircuitPlugin{newOrderedPlugin("b", "b", order)}, newOrderedPlugin("c", "c", order))
+
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = client.ChatCompletionRequest(ctx, chatRequest())
+		}()
+		<-started
+		cancel()
+		<-done
+		releaseHandler()
+		require.Eventually(t, func() bool {
+			return order.terminalCount() == 2
+		}, 5*time.Second, time.Millisecond)
+		assert.Equal(t, []string{"a", "b"}, order.pre, "plugins whose PreLLMHook ran")
+		assert.Equal(t, []string{"b", "a"}, order.terminal, "plugins whose PostLLMHook ended the request")
+	})
+}
+
+// TestInitClonesLLMPluginsSlice pins that mutating the caller's slice after Init
+// cannot mutate the plugin snapshot held by Bifrost.
+func TestInitClonesLLMPluginsSlice(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	order := &hookOrder{}
+	plugins := []schemas.LLMPlugin{
+		newOrderedPlugin("a", "a", order),
+		newOrderedPlugin("b", "b", order),
+		newOrderedPlugin("c", "c", order),
+	}
+	client := newStreamTestClient(t, oneWorkerOpenAIAccount(server.URL, 0), plugins...)
+
+	// Overwrite the caller's slice backing array after Init.
+	plugins[1] = newOrderedPlugin("mutated", "mutated", order)
+
+	resp, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second)), chatRequest())
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, resp)
+	order.requirePaired(t)
+}
+
+// TestReloadProviderOverflowRunsAbandonedPostHooks verifies that when ReloadProvider shrinks
+// a provider's queue and cancels buffered requests whose callers have already abandoned them,
+// those requests still run terminal post-hooks on the plugins their pre-hooks ran on, and
+// outside provider locks.
+func TestReloadProviderOverflowRunsAbandonedPostHooks(t *testing.T) {
+	const queuedCount = 4
+	inFlight := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
+	}))
+	// Register server close before newStreamTestClient's client.Shutdown so cleanup
+	// closes the handler via defer first, then shuts down the client, then closes the server.
+	t.Cleanup(server.Close)
+	defer releaseHandler()
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, queuedCount, server.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+
+	order := &hookOrder{}
+	a := newOrderedPlugin("a", "a", order)
+	b := newOrderedPlugin("b", "b", order)
+	c := newOrderedPlugin("c", "c", order)
+	client := newStreamTestClient(t, account, a, b, c)
+
+	// Park the single worker inside the upstream handler.
+	leadDone := make(chan struct{})
+	go func() {
+		defer close(leadDone)
+		_, _ = client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second)), chatRequest())
+	}()
+	<-inFlight
+
+	oldPq, err := client.getProviderQueue(schemas.OpenAI)
+	require.NoError(t, err)
+
+	// Fill the old queue with requests whose callers then abandon them before ReloadProvider.
+	cancels := make([]context.CancelFunc, queuedCount)
+	var abandonedWG sync.WaitGroup
+	for i := range queuedCount {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		cancels[i] = cancel
+		abandonedWG.Add(1)
+		go func() {
+			defer abandonedWG.Done()
+			_, _ = client.ChatCompletionRequest(ctx, chatRequest())
+		}()
+	}
+	require.Eventually(t, func() bool {
+		return len(oldPq.queue) == queuedCount
+	}, 5*time.Second, time.Millisecond)
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	abandonedWG.Wait()
+
+	// Mutate the live plugin list before ReloadProvider overflows the abandoned requests.
+	require.NoError(t, client.RemovePlugin("a", []schemas.PluginType{schemas.PluginTypeLLM}))
+	require.NoError(t, client.ReloadPlugin(newOrderedPlugin("d", "d", order), []schemas.PluginType{schemas.PluginTypeLLM}))
+
+	// Shrink the queue so at least two buffered abandoned messages overflow during ReloadProvider.
+	account.configs[schemas.OpenAI].ConcurrencyAndBufferSize.BufferSize = 1
+	require.NoError(t, client.ReloadProvider(schemas.OpenAI))
+
+	releaseHandler()
+	<-leadDone
+
+	// Every one of the 1 + queuedCount requests must complete terminal post-hooks on c, b, a.
+	const totalRequests = 1 + queuedCount
+	require.Eventually(t, func() bool {
+		return order.terminalCount() == totalRequests*3
+	}, 5*time.Second, time.Millisecond)
+
+	order.mu.Lock()
+	defer order.mu.Unlock()
+	require.Len(t, order.pre, totalRequests*3)
+	require.Len(t, order.terminal, totalRequests*3)
+	for _, id := range order.terminal {
+		assert.NotEqual(t, "d", id, "plugin added after pre-hooks must never run on overflowed requests")
+	}
+	counts := map[string]int{}
+	for _, id := range order.terminal {
+		counts[id]++
+	}
+	assert.Equal(t, map[string]int{"a": totalRequests, "b": totalRequests, "c": totalRequests}, counts)
+}
+
 type postHookResponsePreservingPlugin struct {
 	fakeRoutingPlugin
 	block                 bool
@@ -4899,6 +5310,7 @@ func TestReleaseChannelMessage_ClearsPooledReferences(t *testing.T) {
 	}
 	msg := b.getChannelMessage(req)
 	msg.Context = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	msg.prePlugins = []schemas.LLMPlugin{&fakeRoutingPlugin{}}
 
 	// Simulate an undelivered response and error sitting in the channels.
 	respCh := msg.Response
@@ -4913,6 +5325,9 @@ func TestReleaseChannelMessage_ClearsPooledReferences(t *testing.T) {
 	}
 	if msg.Context != nil {
 		t.Error("releaseChannelMessage should clear the Context reference")
+	}
+	if msg.prePlugins != nil {
+		t.Error("releaseChannelMessage should clear the plugins the message carries")
 	}
 	select {
 	case <-respCh:
