@@ -156,6 +156,8 @@ The URL points at a Bifrost dashboard page. It shows:
 
 After completing upstream OAuth, the user is redirected back to `/api/oauth/callback`, the code is exchanged for tokens server-side, and the token is stored against the identity.
 
+The sign-in has to finish in the browser that started it. Opening the authentication page sets a cookie in that browser, and the callback is accepted only when it comes back with that cookie. A callback that arrives in another browser is turned away and the sign-in stays pending, so the user can open the authentication link again in one browser. A sign-in that was already in progress when Bifrost was upgraded to this behavior has no such cookie: start it again from the Bifrost authentication link rather than from an upstream URL opened earlier.
+
 <Frame>
   <img src="/media/ui-mcp-per-user-oauth-consent-flow.png" alt="Bifrost consent page at /workspace/mcp-sessions/auth?flow=<id>, showing the MCP server, the identity, and an Authenticate button" />
 </Frame>
