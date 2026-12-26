@@ -193898,6 +193898,332 @@
           }
         },
         {
+          "name": "openai async-submit-admission setup: create a run-scoped virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on the key name.",
+                  "function startFresh() {",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkId');",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkValue');",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkJobId');",
+                  "  pm.collectionVariables.set('asyncAdmissionVkName', 'harness-async-submit-admission-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                  "}",
+                  "// A key a previous run failed to delete is retained; delete it before this run replaces it.",
+                  "var staleVkId = pm.collectionVariables.get('asyncAdmissionVkId');",
+                  "if (!staleVkId) {",
+                  "  startFresh();",
+                  "} else {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + staleVkId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('async-submit-admission: the retained virtual key from an earlier run is deleted', function () {",
+                  "      pm.expect(err, 'stale key ' + staleVkId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'stale key ' + staleVkId + ' not deleted: ' + response.text()).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { startFresh(); return; }",
+                  "    pm.collectionVariables.unset('asyncAdmissionVkValue');",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: run-scoped virtual key created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "pm.test('async-submit-admission: run-scoped virtual key has an id and a value', function () {",
+                  "  pm.expect(vk.id, 'no id: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
+                  "  pm.expect(vk.value, 'no value: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
+                  "});",
+                  "if (vk.id) { pm.collectionVariables.set('asyncAdmissionVkId', vk.id); }",
+                  "if (vk.value) { pm.collectionVariables.set('asyncAdmissionVkValue', vk.value); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{asyncAdmissionVkName}}\",\"provider_configs\":[{\"provider\":\"openai\",\"allowed_models\":[\"*\"],\"key_ids\":[\"*\"],\"weight\":1}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-202] openai/gpt-4o-mini native async chat submit with an active virtual key is accepted (POST /v1/async/chat/completions with x-bf-vk) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('prerequisite: the run-scoped virtual key was created - async-submit-admission', function () { pm.expect(pm.collectionVariables.get('asyncAdmissionVkValue'), 'the key setup step did not create a key, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!pm.collectionVariables.get('asyncAdmissionVkValue') && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.collectionVariables.set('asyncAdmissionVkJobId', '');",
+                  "pm.test('async submit with an active virtual key is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(202);",
+                  "});",
+                  "pm.test('returns an async job id', function () {",
+                  "  pm.expect(json.id, 'no job id: ' + text).to.be.a('string').that.is.not.empty;",
+                  "  pm.collectionVariables.set('asyncAdmissionVkJobId', json.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{asyncAdmissionVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/async/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"max_tokens\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai async-submit-admission deactivate the run-scoped virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('asyncAdmissionVkId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: run-scoped virtual key deactivated', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "pm.test('async-submit-admission: the key reads back as inactive', function () {",
+                  "  pm.expect(vk.is_active, 'key still active: ' + pm.response.text()).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{asyncAdmissionVkId}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"is_active\":false}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-404] openai/gpt-4o-mini async chat retrieve with the deactivated virtual key is refused (GET /v1/async/chat/completions/{job_id} with x-bf-vk) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('prerequisite: the active-key submit returned a job id - async-submit-admission', function () { pm.expect(pm.collectionVariables.get('asyncAdmissionVkJobId'), 'the active-key submit did not return a job id, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!pm.collectionVariables.get('asyncAdmissionVkJobId') && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('a deactivated key is not served the job it submitted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404, got: ' + text).to.equal(404);",
+                  "});",
+                  "pm.test('no job result is returned', function () {",
+                  "  pm.expect(text, 'a job body was returned: ' + text).to.not.include('\"status\":\"completed\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{asyncAdmissionVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/async/chat/completions/{{asyncAdmissionVkJobId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-401] openai/gpt-4o-mini native async chat submit with the deactivated virtual key is refused and returns no job (POST /v1/async/chat/completions with x-bf-vk) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('prerequisite: the run-scoped virtual key was created - async-submit-admission', function () { pm.expect(pm.collectionVariables.get('asyncAdmissionVkValue'), 'the key setup step did not create a key, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!pm.collectionVariables.get('asyncAdmissionVkValue') && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('a submit with a deactivated virtual key answers 401', function () {",
+                  "  pm.expect(pm.response.code, 'expected 401, got: ' + text).to.equal(401);",
+                  "});",
+                  "pm.test('no job is returned', function () {",
+                  "  pm.expect(text, 'a job was returned: ' + text).to.not.include('\"status\":\"pending\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{asyncAdmissionVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/async/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"max_tokens\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai async-submit-admission cleanup: delete the run-scoped virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('asyncAdmissionVkId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: run-scoped virtual key deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkId');",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkValue');",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkName');",
+                  "  pm.collectionVariables.unset('asyncAdmissionVkJobId');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{asyncAdmissionVkId}}"
+          },
+          "response": []
+        },
+        {
           "name": "[EXPECT-200] openai async-submit-admission restore original config",
           "event": [
             {
@@ -202924,6 +203250,95 @@
                   "key": "api-version",
                   "value": "{{azureApiVersion}}"
                 }
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex minimaxai/minimax-m2-maas /genai_passthrough/v1/projects/{project}/locations/global/endpoints/openapi/chat/completions streamed with no stream_options ends with a usage chunk - passthrough-stream-usage",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A streamed completion reports what it consumed only in a trailing chunk that carries a",
+                  "// usage object, sent before the [DONE] line. The passthrough route asks the upstream for that",
+                  "// chunk on every streamed chat or text completion, whatever the caller put in the body.",
+                  "// The Vertex OpenAI-compatible MaaS endpoint takes stream_options as the typed route sends it.",
+                  "var text = pm.response.text();",
+                  "pm.test('vertex MaaS passthrough stream, no stream_options: status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.equal(200); });",
+                  "var frames = 0;",
+                  "var doneSeen = false;",
+                  "var usageBeforeDone = null;",
+                  "var usageAfterDone = false;",
+                  "var dataAfterDone = false;",
+                  "var errorFrame = null;",
+                  "var badFrames = 0;",
+                  "var generated = '';",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data) { return; }",
+                  "  // [DONE] is the last data line of the stream: anything after it is a failure.",
+                  "  if (doneSeen) { dataAfterDone = true; }",
+                  "  if (data === '[DONE]') { doneSeen = true; return; }",
+                  "  var frame;",
+                  "  // A data line that is not JSON is corrupted completion data, not something to skip.",
+                  "  try { frame = JSON.parse(data); } catch (e) { badFrames += 1; return; }",
+                  "  frames += 1;",
+                  "  if (frame && frame.error && !errorFrame) { errorFrame = frame.error; }",
+                  "  // The text the model produced: delta.content on a chat stream, text on a text completion stream.",
+                  "  (frame && frame.choices || []).forEach(function (c) { generated += (c && c.delta && typeof c.delta.content === 'string' ? c.delta.content : '') + (c && c.delta && typeof c.delta.reasoning_content === 'string' ? c.delta.reasoning_content : '') + (c && typeof c.text === 'string' ? c.text : ''); });",
+                  "  if (frame && frame.usage && typeof frame.usage === 'object' && frame.usage.total_tokens > 0) {",
+                  "    if (doneSeen) { usageAfterDone = true; } else { usageBeforeDone = frame.usage; }",
+                  "  }",
+                  "});",
+                  "pm.test('vertex MaaS passthrough stream, no stream_options: response is an SSE stream that ends with [DONE]', function () {",
+                  "  pm.expect(frames, 'no SSE data chunks: ' + text).to.be.above(0);",
+                  "  pm.expect(doneSeen, 'no [DONE] line: ' + text).to.be.true;",
+                  "  pm.expect(dataAfterDone, 'a data line arrived after [DONE]: ' + text).to.be.false;",
+                  "  pm.expect(errorFrame, 'the stream carried an error frame: ' + text).to.equal(null);",
+                  "  pm.expect(badFrames, badFrames + ' data line(s) were not valid JSON: ' + text).to.equal(0);",
+                  "  pm.expect(generated.length, 'the stream carried no generated text: ' + text).to.be.above(0);",
+                  "});",
+                  "pm.test('vertex MaaS passthrough stream, no stream_options: a chunk carries usage.total_tokens above 0 before [DONE]', function () {",
+                  "  pm.expect(usageBeforeDone, 'no usage chunk before [DONE]: ' + text).to.be.an('object');",
+                  "  pm.expect(usageBeforeDone.total_tokens, 'usage: ' + JSON.stringify(usageBeforeDone)).to.be.above(0);",
+                  "  pm.expect(usageAfterDone, 'usage chunk arrived after [DONE]: ' + text).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"minimaxai/minimax-m2-maas\",\n  \"stream\": true,\n  \"max_tokens\": 64,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say hi.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/endpoints/openapi/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "endpoints",
+                "openapi",
+                "chat",
+                "completions"
               ]
             }
           }

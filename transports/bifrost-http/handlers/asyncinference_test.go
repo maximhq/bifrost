@@ -56,6 +56,14 @@ func TestSendSubmitJobError_NotAdmittedIsUnauthorized(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
 }
 
+// A submit whose virtual key is unknown, inactive or expired is a credential problem,
+// not a server one: it answers 401.
+func TestSendSubmitJobError_UnusableVirtualKeyAnswers401(t *testing.T) {
+	var ctx fasthttp.RequestCtx
+	sendSubmitJobError(&ctx, logstore.ErrAsyncJobVirtualKeyNotUsable)
+	assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+}
+
 func TestGetResultTTLFromHeaderWithDefault_IsBounded(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	ctx.Request.Header.Set(schemas.AsyncHeaderResultTTL, "3153600000")

@@ -709,6 +709,9 @@ func TestSubmitJob_AdmissionRunsBeforeAnyWork(t *testing.T) {
 	assert.EqualValues(t, 1, jobRows(), "an admitted submit writes its job row")
 }
 
+// TestResolveAsyncJobResultTTL pins how a requested result TTL is resolved: absent, malformed or
+// negative values fall back to the default, values above 30 days are clamped to it, and a configured
+// default longer than 30 days raises the ceiling to itself.
 func TestResolveAsyncJobResultTTL(t *testing.T) {
 	const day = 24 * 60 * 60
 	tests := []struct {
@@ -734,6 +737,8 @@ func TestResolveAsyncJobResultTTL(t *testing.T) {
 	}
 }
 
+// BenchmarkResolveAsyncJobResultTTL measures resolving the result TTL header on an async submit for an
+// absent, an in-range and an over-long value; it runs once per submit and must not allocate.
 func BenchmarkResolveAsyncJobResultTTL(b *testing.B) {
 	for name, requested := range map[string]string{"absent": "", "in range": "7200", "above the ceiling": "3153600000"} {
 		b.Run(name, func(b *testing.B) {
@@ -743,4 +748,33 @@ func BenchmarkResolveAsyncJobResultTTL(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A submit or read whose virtual key the lookup does not accept (unknown, inactive or
+// expired) fails with ErrAsyncJobVirtualKeyNotUsable, so the HTTP layer answers 401.
+func TestAsyncJobExecutor_UnusableVirtualKeyIsNotUsableError(t *testing.T) {
+	executor := newTestAsyncExecutor(t)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-gone")
+	var ran atomic.Bool
+	job, err := executor.SubmitJob(ctx, 3600, func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+		ran.Store(true)
+		return nil, nil
+	}, schemas.ChatCompletionRequest)
+	require.ErrorIs(t, err, ErrAsyncJobVirtualKeyNotUsable)
+	assert.Nil(t, job)
+	assert.False(t, ran.Load(), "no job runs for a key the lookup refuses")
+
+	owner := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	owner.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-test")
+	var done atomic.Bool
+	stored, err := executor.SubmitJob(owner, 3600, func(*schemas.BifrostContext) (any, *schemas.BifrostError) {
+		done.Store(true)
+		return map[string]string{"status": "ok"}, nil
+	}, schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	waitForJobCompletion(t, &done)
+	got, err := executor.RetrieveJob(context.Background(), stored.ID, new("sk-bf-gone"), schemas.ChatCompletionRequest)
+	require.ErrorIs(t, err, ErrAsyncJobVirtualKeyNotUsable)
+	assert.Nil(t, got)
 }
