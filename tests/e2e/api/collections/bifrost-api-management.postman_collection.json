@@ -8335,6 +8335,26 @@
           }
         },
         {
+          "name": "OpenCode Skills Catalog",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/skills/serve/opencode/index.json",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "skills",
+                "serve",
+                "opencode",
+                "index.json"
+              ]
+            }
+          }
+        },
+        {
           "name": "Download All Skills Zip",
           "request": {
             "method": "GET",

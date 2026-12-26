@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "Git-URL für Claude Desktop- und Cowork-Marketplace kopieren",
 		"copyClaudeCode": "Claude Code-Befehl kopieren",
 		"copyCodex": "Codex-Befehl kopieren",
+		"copyOpenCode": "URL des OpenCode-Skills-Katalogs kopieren",
 		"deleteConfirmation": "Diese Aktion kann nicht rückgängig gemacht werden. Der Skill, seine Dateien und der Versionsverlauf werden dauerhaft gelöscht.",
 		"loadFailed": "Fehler beim Laden der Skills",
 		"readMoreAria": "Mehr über Skills erfahren (öffnet in neuem Tab)",

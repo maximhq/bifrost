@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -627,6 +628,97 @@ func TestSkillSourceFailuresKeepURLCredentialsOutOfLogs(t *testing.T) {
 	}
 }
 
+// TestOpenCodeSkillsCatalogServesEverySkillWithoutGit reads the catalog the way OpenCode does:
+// <base>/index.json, then every listed file resolved as a URL relative to <base>/<skill-name>/.
+func TestOpenCodeSkillsCatalogServesEverySkillWithoutGit(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := newTestConfigStore(t)
+	textFile := func(filePath, content string) tables.TableSkillFile {
+		return tables.TableSkillFile{Path: filePath, SourceType: tables.SkillSourceTypeText, InlineContent: &content}
+	}
+	require.NoError(t, store.CreateSkill(ctx, &tables.TableSkill{
+		Name:        "review-migrations",
+		Description: "Review database migrations",
+		SkillMDBody: "Read [the schema notes](references/schema notes.md) first.",
+		Files: []tables.TableSkillFile{
+			textFile("references/schema notes.md", "schema notes"),
+			textFile("scripts/check.sh", "#!/bin/sh\n"),
+			textFile("SKILL.md", "attached, not composed"),
+			textFile("100%.md", "OpenCode would request 100%.md decoded"),
+			textFile("notes:v2.md", "OpenCode reads this path as a URL"),
+		},
+	}, "1.2.0", nil))
+	require.NoError(t, store.CreateSkill(ctx, &tables.TableSkill{Name: "commit-style", Description: "Write commit messages", SkillMDBody: "Use the imperative mood."}, "1.0.0", nil))
+
+	h, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("https://skills.example")}}))
+	require.NoError(t, err)
+	h.gitAvailable = false
+	r := router.New()
+	h.RegisterRoutes(r)
+	client := skillsServingTestServer(t, r)
+
+	code, body, header := getSkillsServing(t, client, "/api/skills/serve/opencode/index.json")
+	require.Equal(t, fasthttp.StatusOK, code, string(body))
+	require.Equal(t, "application/json", string(header.ContentType()))
+	var catalog openCodeCatalog
+	require.NoError(t, json.Unmarshal(body, &catalog))
+	require.Equal(t, openCodeCatalog{Skills: []openCodeCatalogSkill{
+		{Name: "commit-style", Version: "1.0.0", Files: []string{"SKILL.md"}},
+		{Name: "review-migrations", Version: "1.2.0", Files: []string{"SKILL.md", "references/schema notes.md", "scripts/check.sh"}},
+	}}, catalog)
+
+	base, err := url.Parse("http://bifrost/api/skills/serve/opencode/")
+	require.NoError(t, err)
+	served := map[string]string{}
+	for _, skill := range catalog.Skills {
+		skillURL := base.ResolveReference(&url.URL{Path: skill.Name + "/"})
+		for _, file := range skill.Files {
+			fileURL := skillURL.ResolveReference(&url.URL{Path: file})
+			code, body, _ := getSkillsServing(t, client, fileURL.RequestURI())
+			require.Equal(t, fasthttp.StatusOK, code, "%s: %s", fileURL.RequestURI(), body)
+			served[skill.Name+"/"+file] = string(body)
+		}
+	}
+	require.Equal(t, "schema notes", served["review-migrations/references/schema notes.md"])
+	require.Equal(t, "#!/bin/sh\n", served["review-migrations/scripts/check.sh"])
+	require.Contains(t, served["review-migrations/SKILL.md"], "name: \"review-migrations\"\ndescription: \"Review database migrations\"\n")
+	require.True(t, strings.HasSuffix(served["review-migrations/SKILL.md"], "---\nRead [the schema notes](references/schema notes.md) first."))
+	require.True(t, strings.HasPrefix(served["commit-style/SKILL.md"], "---\nname: \"commit-style\"\n"))
+
+	for _, missing := range []string{
+		"/api/skills/serve/opencode/review-migrations/references/missing.md",
+		"/api/skills/serve/opencode/no-such-skill/SKILL.md",
+	} {
+		code, _, _ := getSkillsServing(t, client, missing)
+		require.Equal(t, fasthttp.StatusNotFound, code, missing)
+	}
+	// The catalog's static segment leaves the per-skill download routes reachable.
+	code, _, _ = getSkillsServing(t, client, "/api/skills/serve/review-migrations/download.zip")
+	require.Equal(t, fasthttp.StatusOK, code)
+	code, body, _ = getSkillsServing(t, client, "/api/skills/serve/review-migrations/files/references/schema%20notes.md")
+	require.Equal(t, fasthttp.StatusOK, code)
+	require.Equal(t, "schema notes", string(body))
+}
+
+func TestIsOpenCodeCatalogPath(t *testing.T) {
+	for filePath, want := range map[string]bool{
+		"references/schema notes.md": true,
+		"docs/notes:v2.md":           true,
+		"2026:plan.md":               true,
+		"références/ü.md":            true,
+		"notes:v2.md":                false,
+		"100%.md":                    false,
+		"a%2Fb.md":                   false,
+		"what?.md":                   false,
+		"issue#1.md":                 false,
+		"tab\tname.md":               false,
+		"line\nbreak.md":             false,
+	} {
+		require.Equal(t, want, isOpenCodeCatalogPath(filePath), filePath)
+	}
+}
+
 // TestSkillsMarketplaceRequiresExternalURL pins marketplace gating, header independence, and live configuration changes.
 func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 	SetLogger(&mockLogger{})
@@ -648,6 +740,8 @@ func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 		{"POST", "/api/skills/serve/codex/git-upload-pack"},
 		{"GET", "/api/skills/serve/codex/plugins/bifrost-url-skill/info/refs"},
 		{"POST", "/api/skills/serve/claude-code/plugins/bifrost-url-skill/git-upload-pack"},
+		{"GET", "/api/skills/serve/opencode/index.json"},
+		{"GET", "/api/skills/serve/opencode/url-skill/SKILL.md"},
 	}
 	for _, route := range paths {
 		ctx := &fasthttp.RequestCtx{}

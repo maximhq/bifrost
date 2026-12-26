@@ -700,6 +700,7 @@
 		"copyClaudeDesktop": "Скопировать Git URL marketplace для Claude Desktop и Cowork",
 		"copyClaudeCode": "Скопировать команду Claude Code",
 		"copyCodex": "Скопировать команду Codex",
+		"copyOpenCode": "Скопировать URL каталога навыков для OpenCode",
 		"deleteConfirmation": "Это действие нельзя отменить. Навык, его файлы и история версий будут удалены безвозвратно.",
 		"loadFailed": "Не удалось загрузить навыки",
 		"readMoreAria": "Подробнее о навыках (откроется в новой вкладке)",

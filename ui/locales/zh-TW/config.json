@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "複製 Claude Desktop 和 Cowork 外掛市場的 Git URL",
 		"copyClaudeCode": "複製 Claude Code 命令",
 		"copyCodex": "複製 Codex 命令",
+		"copyOpenCode": "複製 OpenCode 技能目錄 URL",
 		"deleteConfirmation": "此操作無法撤銷。該 Skill、其檔案和版本歷史將被永久刪除。",
 		"loadFailed": "載入 Skill 列表失敗",
 		"readMoreAria": "瞭解有關 Skill 的更多資訊（在新標籤頁中開啟）",

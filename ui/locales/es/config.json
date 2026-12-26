@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "Copia Claude Desktop y Cowork marketplace Git URL",
 		"copyClaudeCode": "Copia del código de Claude",
 		"copyCodex": "Copiar el comando Codex",
+		"copyOpenCode": "Copiar la URL del catálogo de skills de OpenCode",
 		"deleteConfirmation": "Esta acción no se puede deshacer. La habilidad, tus archivos, y la historia de la versión se eliminarán permanentemente.",
 		"loadFailed": "Error al cargar las skills",
 		"readMoreAria": "Leer más sobre habilidades (opens en nueva pestaña)",

@@ -694,6 +694,7 @@
 		"copyClaudeDesktop": "Copy Claude Desktop and Cowork marketplace Git URL",
 		"copyClaudeCode": "Copy Claude Code command",
 		"copyCodex": "Copy Codex command",
+		"copyOpenCode": "Copy OpenCode skills catalog URL",
 		"deleteConfirmation": "This action cannot be undone. The skill, its files, and version history will be permanently deleted.",
 		"loadFailed": "Failed to load skills",
 		"readMoreAria": "Read more about skills (opens in new tab)",

@@ -1,3 +1,5 @@
+- feat: configstore - `SkillListQueryParams.IncludeFiles` lists each skill's served files, without blob data, in one query
+- feat: configstore - `opencode` is a reserved skill name, taken by the OpenCode skills catalog route
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
 - feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project

@@ -1,6 +1,6 @@
 ---
 title: "Skills Repository"
-description: "Create, version, and publish Agent Skills from Bifrost, then install them in Claude Code, Codex, and other skill-aware harnesses."
+description: "Create, version, and publish Agent Skills from Bifrost, then install them in Claude Code, Codex, OpenCode, and other skill-aware harnesses."
 icon: "book"
 ---
 
@@ -13,7 +13,7 @@ Use it when you want to:
 - create and maintain skills from the Bifrost dashboard
 - attach reference files, examples, scripts, or assets to a skill
 - publish immutable versions with SemVer
-- register Bifrost as a skills marketplace for Claude Code and Codex
+- register Bifrost as a skills marketplace for Claude Code, Codex, and OpenCode
 - install either one skill at a time or the bundled `bifrost-all-skills` plugin
 
 <Note>
@@ -47,7 +47,7 @@ Click **Metadata** to open the key-value table editor for optional metadata nest
 Version is not entered inline. You choose it in a dialog when you click **Create Skill**, right before publishing.
 
 <Warning>
-  Do not use reserved names like `all-skills`, `all`, `claude-code`, or `codex`. These are used by the serving and marketplace routes.
+  Do not use reserved names like `all-skills`, `all`, `claude-code`, `codex`, or `opencode`. These are used by the serving and marketplace routes.
 </Warning>
 
 <Frame>
@@ -256,10 +256,10 @@ Shifting changes which version is served to marketplaces and downloads. It does 
 
 ### Configure marketplace access
 
-Marketplace registration and serving require both:
+Marketplace registration and serving require:
 
 - An **External Client URL** in **Skills → Skills Settings**. Set Bifrost's public base URL, such as `https://bifrost.example.com`, and select **Save Changes**. Use an address reachable by the clients installing skills.
-- The `git` binary on the Bifrost server's `PATH`. Restart Bifrost after installing Git so it detects the binary.
+- For Claude Desktop, Cowork, Claude Code, and Codex, the `git` binary on the Bifrost server's `PATH`. Restart Bifrost after installing Git so it detects the binary. OpenCode downloads its catalog over HTTP and does not need Git.
 
 You can also set the URL in `config.json`:
 
@@ -281,11 +281,11 @@ bifrost:
 
 The field supports environment references such as `env.BIFROST_SKILLS_URL` and vault references. Through the [configuration API](/api-reference/configuration/update-configuration), update `client_config.skills_external_client_url` while preserving your other configuration fields.
 
-If the URL is unset or resolves to an empty value, the dashboard disables **Register as Marketplace**, and marketplace catalog and Git endpoints return **503 Service Unavailable** when Git is installed. Bifrost does not derive marketplace URLs from `Host` or forwarded request headers. If Git is missing, marketplace routes are not registered.
+If the URL is unset or resolves to an empty value, the dashboard disables **Register as Marketplace**, and the OpenCode catalog and, when Git is installed, the Claude Code and Codex marketplace catalog and Git endpoints return **503 Service Unavailable**. Bifrost does not derive marketplace URLs from `Host` or forwarded request headers. If Git is missing, the Claude Code and Codex marketplace routes are not registered, and **Register as Marketplace** offers only OpenCode.
 
 Skill creation, import, editing, versioning, and direct downloads remain available without a marketplace URL or Git. Only marketplace registration and serving are disabled.
 
-Once the prerequisites above are configured and your repository has skills, click **Register as Marketplace** in the Skills Repository header. The menu provides a Git repository URL for Claude Desktop and Cowork, plus CLI commands for Claude Code and Codex.
+Once the prerequisites above are configured and your repository has skills, click **Register as Marketplace** in the Skills Repository header. The menu provides a Git repository URL for Claude Desktop and Cowork, CLI commands for Claude Code and Codex, and the catalog URL for OpenCode.
 
 <Frame>
   <img src="/media/skills-repository/claude-desktop-marketplace-url.png" alt="Bifrost Register as Marketplace menu showing the Claude Desktop and Cowork Git URL" />
@@ -347,8 +347,24 @@ claude plugin marketplace add <your-bifrost-url>/api/skills/serve/claude-code/.c
 codex plugin marketplace add <your-bifrost-url>/api/skills/serve/codex
 ```
 
+### OpenCode
+
+OpenCode reads skills from an HTTP catalog, so this works without Git on the Bifrost server. Add the catalog URL to the `skills` list in `opencode.json`:
+
+```json
+{
+  "skills": ["<your-bifrost-url>/api/skills/serve/opencode"]
+}
+```
+
+OpenCode reads `index.json` from that URL and downloads every served skill under its own name, such as `review-migrations`, with its `SKILL.md` and attached files. It caches the files and downloads a skill again only when its served version changes, so publish a new version or shift the served version to update OpenCode users. See the [OpenCode skills documentation](https://opencode.ai/docs/skills/).
+
 <Note>
-  If **Register as Marketplace** is disabled, check the URL in **Skills → Skills Settings** and Git availability on the server. See [Configure marketplace access](#configure-marketplace-access).
+  OpenCode cannot download a file whose path contains `%`, `?`, `#`, a tab, or a line break, or begins like a URL scheme, such as `notes:v2.md`. Bifrost leaves these files out of the OpenCode catalog and logs a warning. Rename them so OpenCode users receive them.
+</Note>
+
+<Note>
+  If **Register as Marketplace** is disabled, check the URL in **Skills → Skills Settings**. If it lists only OpenCode, install Git on the server to add Claude Desktop, Cowork, Claude Code, and Codex. See [Configure marketplace access](#configure-marketplace-access).
 </Note>
 
 ## Install skills from the marketplace
@@ -371,7 +387,7 @@ Claude Desktop, Cowork, and Claude Code show each Bifrost skill as a separate in
   <img src="/media/skills-repository/claude-code-skill-plugin.png" alt="Claude Code showing individual Bifrost skill plugins" />
 </Frame>
 
-Codex exposes the same plugins through its CLI flow.
+Codex exposes the same plugins through its CLI flow. OpenCode has no plugins: its catalog lists every served skill under the skill's own name, without the `bifrost-` prefix.
 
 <Frame>
   <img src="/media/skills-repository/codex-cli-skill-plugin.png" alt="Codex CLI showing individual Bifrost skill plugins" />

@@ -50,20 +50,28 @@ test.describe('Skills marketplace URL settings', () => {
       await page.goto('/workspace/skills-repo')
       const register = page.getByTestId('skill-marketplace-register-btn')
       await expect(page.getByTestId('skill-download-all-btn')).toBeEnabled()
-      if (state.git && state.baseUrl) {
+      if (state.baseUrl) {
+        // OpenCode downloads its catalog over HTTP, so it is offered with or without Git.
         await expect(register).toBeEnabled()
         await register.click()
-        await expect(page.getByTestId('skill-copy-marketplace-claude-desktop')).toContainText(`${state.baseUrl}/api/skills/serve/claude-code.git`)
-        await expect(page.getByTestId('skill-copy-marketplace-codex')).toContainText(`${state.baseUrl}/api/skills/serve/codex`)
+        await expect(page.getByTestId('skill-copy-marketplace-opencode')).toContainText(`${state.baseUrl}/api/skills/serve/opencode`)
+        if (state.git) {
+          await expect(page.getByTestId('skill-copy-marketplace-claude-desktop')).toContainText(`${state.baseUrl}/api/skills/serve/claude-code.git`)
+          await expect(page.getByTestId('skill-copy-marketplace-codex')).toContainText(`${state.baseUrl}/api/skills/serve/codex`)
+          await expect(page.getByTestId('skill-marketplace-git-unavailable')).toHaveCount(0)
+        } else {
+          await expect(page.getByTestId('skill-copy-marketplace-claude-desktop')).toHaveCount(0)
+          await expect(page.getByTestId('skill-copy-marketplace-claude')).toHaveCount(0)
+          await expect(page.getByTestId('skill-copy-marketplace-codex')).toHaveCount(0)
+          await expect(page.getByTestId('skill-marketplace-git-unavailable')).toBeVisible()
+        }
       } else {
         await expect(register).toBeDisabled()
-        if (state.git) {
-          await page.getByTestId('skill-marketplace-disabled-trigger').hover()
-          await page.getByTestId('skill-marketplace-settings-link').first().click()
-          await expect(page).toHaveURL(/\/workspace\/config\/skills$/)
-          await expect(page.getByTestId('skills-external-client-url-input')).toBeVisible()
-          await page.goto('/workspace/skills-repo')
-        }
+        await page.getByTestId('skill-marketplace-disabled-trigger').hover()
+        await page.getByTestId('skill-marketplace-settings-link').first().click()
+        await expect(page).toHaveURL(/\/workspace\/config\/skills$/)
+        await expect(page.getByTestId('skills-external-client-url-input')).toBeVisible()
+        await page.goto('/workspace/skills-repo')
       }
       const settingsLink = page.getByTestId('sidebar-subitem-link-skills-settings')
       await expect(settingsLink).toBeVisible()

@@ -598,6 +598,92 @@ codex-skills-marketplace:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
 
+opencode-skills-catalog:
+  get:
+    operationId: getOpenCodeSkillsCatalog
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get OpenCode skills catalog
+    description: |
+      Public `index.json` of the OpenCode skills catalog. Add `<your-bifrost-url>/api/skills/serve/opencode` to the `skills` list in `opencode.json`, and OpenCode downloads each listed file from `/api/skills/serve/opencode/{skill-name}/{filepath}`. Does not need the `git` binary.
+    tags:
+      - Skills
+    # Public: marketplace URLs cannot securely carry dashboard credentials.
+    security: []
+    responses:
+      '200':
+        description: OpenCode skills catalog
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/skills.yaml#/OpenCodeSkillCatalog'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        description: Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
+opencode-skill-file:
+  get:
+    operationId: getOpenCodeSkillFile
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | None | Public endpoint - no authentication required |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get OpenCode skill file
+    description: |
+      Public download of a file listed in the OpenCode skills catalog: `SKILL.md` composed from the skill's fields, or a file attached to the currently served version.
+    tags:
+      - Skills
+    # Public: marketplace URLs cannot securely carry dashboard credentials.
+    security: []
+    parameters:
+      - name: skill-name
+        in: path
+        required: true
+        description: Skill name.
+        schema:
+          type: string
+      - name: filepath
+        in: path
+        required: true
+        description: Relative file path inside the skill package, or `SKILL.md`.
+        schema:
+          type: string
+    responses:
+      '200':
+        description: Raw file content
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        description: Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+
 all-skills-download:
   get:
     operationId: downloadAllSkills

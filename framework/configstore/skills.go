@@ -109,8 +109,10 @@ var SkillHarnessNames = []string{"claude-code", "codex"}
 
 // SkillReservedNames lists skill names that are reserved by the serving
 // layer (static routes that would shadow dynamic skill-name routes).
-// Built from SkillHarnessNames plus additional synthetic names.
-var SkillReservedNames = append([]string{"all-skills", "all"}, SkillHarnessNames...)
+// Built from SkillHarnessNames plus additional synthetic names. "opencode" is
+// the OpenCode skills catalog, which is served over plain HTTP rather than Git,
+// so it is reserved without being a SkillHarnessNames entry.
+var SkillReservedNames = append([]string{"all-skills", "all", "opencode"}, SkillHarnessNames...)
 
 var (
 	skillNamePattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
@@ -961,6 +963,11 @@ func (s *RDBConfigStore) ListSkills(ctx context.Context, params SkillListQueryPa
 		for i := range skills {
 			skills[i].FileCount = fileCounts[skills[i].ID]
 		}
+		if params.IncludeFiles {
+			if err := populateServedSkillFiles(s.ScopedDB(ctx), skills); err != nil {
+				return nil, 0, fmt.Errorf("load serving files: %w", err)
+			}
+		}
 	}
 	return skills, total, nil
 }
@@ -1100,6 +1107,28 @@ func populateSkillFiles(tx *gorm.DB, skill *tables.TableSkill) error {
 	}
 	skill.Files = version.Files
 	skill.FileCount = int64(len(version.Files))
+	return nil
+}
+
+// populateServedSkillFiles fills each skill's transient Files with the file rows of the version
+// it serves, ordered by path, in one query for all skills. Blob data is not loaded.
+func populateServedSkillFiles(tx *gorm.DB, skills []tables.TableSkill) error {
+	var versions []tables.TableSkillVersion
+	if err := tx.
+		Select("skill_versions.id", "skill_versions.skill_id").
+		Joins("JOIN skills ON skills.id = skill_versions.skill_id AND skills.latest_version = skill_versions.version").
+		Where("skill_versions.skill_id IN ?", skillIDs(skills)).
+		Preload("Files", func(db *gorm.DB) *gorm.DB { return db.Order("path ASC") }).
+		Find(&versions).Error; err != nil {
+		return err
+	}
+	files := make(map[string][]tables.TableSkillFile, len(versions))
+	for _, version := range versions {
+		files[version.SkillID] = version.Files
+	}
+	for i := range skills {
+		skills[i].Files = files[skills[i].ID]
+	}
 	return nil
 }
 
