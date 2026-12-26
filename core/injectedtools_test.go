@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/toolsearch"
@@ -1543,4 +1544,111 @@ func TestGatewayToolSearch_CodexDeferredNamespaceOnVertex(t *testing.T) {
 	require.NotNil(t, geminiReq.ToolConfig)
 	require.NotNil(t, geminiReq.ToolConfig.FunctionCallingConfig)
 	assert.Equal(t, []string{"mcp__demo__tool_42"}, geminiReq.ToolConfig.FunctionCallingConfig.AllowedFunctionNames, "the choice is realiased to the declared member")
+}
+
+func TestConverseNovaGroundingPin_WithGatewayWebSearch(t *testing.T) {
+	src := fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{
+			"tavily-search": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name:        "search",
+					Description: schemas.Ptr("Search the web"),
+					Parameters:  &schemas.ToolFunctionParameters{Type: "object"},
+				},
+			},
+		},
+	}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "web_search", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ResponsesRequest, nil)
+	require.NotNil(t, set)
+	require.Equal(t, "web_search", set.webSearchName)
+
+	t.Run("converse_nova_grounding_with_pin_passes_after_gateway_rewrite", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: string(bedrock.BedrockSystemToolNovaGrounding)},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		bedrockReq, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.NoError(t, err, "valid Converse nova_grounding + pin must not 400 when gateway web search replaces web_search")
+		require.NotNil(t, bedrockReq.ToolConfig)
+		assert.Nil(t, bedrockReq.ToolConfig.ToolChoice, "reconciliation drops unsendable nova_grounding pin when only injected web_search is sent")
+	})
+
+	t.Run("converse_nova_grounding_with_unsubmitted_pin_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		converseReq := &bedrock.BedrockConverseRequest{
+			ModelID: "amazon.nova-pro-v1:0",
+			Messages: []bedrock.BedrockMessage{
+				{
+					Role:    bedrock.BedrockMessageRoleUser,
+					Content: []bedrock.BedrockContentBlock{{Text: schemas.Ptr("hello")}},
+				},
+			},
+			ToolConfig: &bedrock.BedrockToolConfig{
+				Tools: []bedrock.BedrockTool{
+					{SystemTool: &bedrock.BedrockSystemTool{Name: bedrock.BedrockSystemToolNovaGrounding}},
+				},
+				ToolChoice: &bedrock.BedrockToolChoice{
+					Tool: &bedrock.BedrockToolChoiceTool{Name: "never_submitted"},
+				},
+			},
+		}
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+
+		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "never_submitted")
+	})
+
+	t.Run("direct_responses_pin_nova_grounding_without_provenance_still_400s", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		directReq := &schemas.BifrostResponsesRequest{
+			Model: "amazon.nova-pro-v1:0",
+			Input: []schemas.ResponsesMessage{
+				{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+				},
+			},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{Type: schemas.ResponsesToolTypeWebSearch},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeFunction,
+						Name: schemas.Ptr(string(bedrock.BedrockSystemToolNovaGrounding)),
+					},
+				},
+			},
+		}
+		rewritten := applyInjectedToolsResponses(directReq, set)
+		_, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), string(bedrock.BedrockSystemToolNovaGrounding))
+	})
 }
