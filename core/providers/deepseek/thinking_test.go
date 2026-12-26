@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/internal/llmtests"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -160,6 +161,28 @@ func TestChatCompletion_OpenAIEndpointKeepsThinkingWhenToolCallReasoningReplayed
 	toolCallMsg := assistantMessageAt(t, captured, 1)
 	if got, ok := toolCallMsg["reasoning_content"].(string); !ok || got != reasoning {
 		t.Fatalf("reasoning_content must be preserved on the assistant tool-call turn, got %#v", toolCallMsg["reasoning_content"])
+	}
+}
+
+func TestChatCompletion_OpenAIEndpointKeepsThinkingOnFallbackFromMistral(t *testing.T) {
+	var in openai.OpenAIChatRequest
+	if err := schemas.Unmarshal([]byte(`{"model":"mistral/zai-glm-5-3","messages":[
+		{"role":"user","content":"What time is it?"},
+		{"role":"assistant","content":null,"reasoning_details":[{"type":"reasoning.text","text":"check the clock"}],
+		 "tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"12:00"}
+	]}`), &in); err != nil {
+		t.Fatal(err)
+	}
+	primary := in.ToBifrostChatRequest(schemas.NewBifrostContext(t.Context(), schemas.NoDeadline))
+	fallback := *primary
+	fallback.Provider, fallback.Model = schemas.DeepSeek, "deepseek-v4-flash"
+	captured := captureDeepSeekChatBody(t, &fallback)
+	if thinking, ok := captured["thinking"]; ok {
+		t.Errorf("thinking must stay on when the OpenAI adapter projected reasoning, got %v", thinking)
+	}
+	if got := assistantMessageAt(t, captured, 1)["reasoning_content"]; got != "check the clock" {
+		t.Errorf("reasoning_content = %v, want the projected tool-call trace", got)
 	}
 }
 

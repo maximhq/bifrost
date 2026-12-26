@@ -339,6 +339,24 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // /openai/v1/files), and that keyword must not pull it into the other partition.
   const declared = declaredProviderOf(item);
   if (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared)) return declared === provider;
+  // The chat route specifies a dialect, not a destination. Keep this override
+  // specific to Mistral: a Vertex publisher name or nested model is not a Mistral call.
+  const req = item.request || {};
+  const url = (typeof req.url === "string" ? req.url : req.url?.raw) || "";
+  const raw = req.body?.raw;
+  if (/\/(?:v1\/chat\/completions|anthropic\/v1\/messages)(?:\?|$)/.test(url) && raw?.includes("mistral")) {
+    let model;
+    try {
+      model = JSON.parse(raw)?.model;
+    } catch {
+      // Templates that are not yet JSON retain the keyword rules below.
+    }
+    if (typeof model === "string" && model.includes("/")) {
+      const host = model.split("/", 1)[0];
+      if (host === "mistral") return provider === host;
+      if (provider === "mistral" && Object.hasOwn(PROVIDER_KEYWORDS, host)) return false;
+    }
+  }
   // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
   // another provider's prefix runs on that provider: the route only picks the wire shape. The
   // route keyword must not pull it into the route's own partition, and the prefix decides.
