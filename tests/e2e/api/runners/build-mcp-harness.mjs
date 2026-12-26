@@ -10275,6 +10275,45 @@ const FAIL28 = folder("FAIL-28 Upstream needs a client capability", "Setup: flee
   deleteClient("FAIL-28", "fail28-c"),
 ]);
 
+// FAIL29_MARKER stands for a credential in a server's URL: it names the fleet server, so it is in the URL's path, and
+// is a query value too. The client is named without it.
+const FAIL29_MARKER = "fail29-url-secret";
+const FAIL29_KINDS = [
+  ["call", "HTTP per call", httpClient, "mcp", { needs_session_stickiness: false, tool_sync_interval: "2s" }],
+  ["kept", "HTTP sticky", httpClient, "mcp", { needs_session_stickiness: true }],
+  ["sse", "SSE", sseClient, "sse", {}],
+];
+const fail29NoMarker = A.custom("the answer does not hold the URL's marker", [`pm.expect(pm.response.text()).to.not.include(${lit(FAIL29_MARKER)});`]);
+// fail29LastFailure checks the client is unstable, with a last failure at stage that says something and not the marker.
+const fail29LastFailure = (id, title, stage) => getClient("FAIL-29", id, title, [clientState("unstable"), clientField("last_failure.stage", stage), A.custom("last_failure has a message without the URL's marker", [
+  "var failure = pm.response.json().clients[0].last_failure || {};",
+  "pm.expect(failure.message, 'last_failure: ' + JSON.stringify(failure)).to.be.a('string').and.not.equal('');",
+  `pm.expect(JSON.stringify(failure)).to.not.include(${lit(FAIL29_MARKER)});`,
+])], { pre: waitForClient(id, "c.state === 'unstable'", 80) });
+const FAIL29 = folder("FAIL-29 A failed connection never shows the server's URL", `Setup: fleet server ${FAIL29_MARKER} (echo_tool), whose name is in the path of every client's URL and in its query (?key=${FAIL29_MARKER}); an HTTP per-call (tool_sync_interval 2s), an HTTP sticky and an SSE client on it, one at a time, tools_to_execute ["*"]; the server refuses connections at the create, and again once the client is healthy.`, FAIL29_KINDS.flatMap(([kind, label, client, endpoint, over]) => {
+  const id = `fail29-${kind}`;
+  const cfg = client(id, `fail29_${kind}`, FAIL29_MARKER, { connection_string: `${CHAOS}/s/${FAIL29_MARKER}/${endpoint}?key=${FAIL29_MARKER}`, tools_to_execute: ["*"], ...over });
+  const refuse = (title) => mockPost("FAIL-29", FAIL29_MARKER, "faults", title, { faults: { refuse: true } });
+  return [
+    ...freshServer("FAIL-29", FAIL29_MARKER, ["echo_tool"]),
+    refuse(`setup: the server refuses connections (${label})`),
+    refusedCreate("FAIL-29", `${label}: create a client the server refuses`, cfg, "", [fail29NoMarker]),
+    mockPost("FAIL-29", FAIL29_MARKER, "faults/clear", "setup: the server accepts connections again"),
+    createClient("FAIL-29", cfg, `setup: create the ${label} client`),
+    getClient("FAIL-29", id, `setup: the ${label} client is healthy`, [clientState("healthy")]),
+    refuse("setup: the server refuses connections to the healthy client"),
+    // A per-call client holds no connection to reconnect: its next check fails instead.
+    ...(kind === "call" ? [fail29LastFailure(id, `${label}: the failed check is the last failure`, "tool_discovery")] : [
+      request("FAIL-29", `${label}: reconnect`, "POST", `/api/mcp/client/${id}/reconnect`, { asserts: [A.skip(A.status(422)), A.msgContains("Failed to reconnect MCP client: "), fail29NoMarker] }),
+      fail29LastFailure(id, `${label}: the failed reconnect is the last failure`, "connect"),
+    ]),
+    execTool("FAIL-29", `${label}: execute echo_tool`, `fail29_${kind}-echo_tool`, [A.status(400), fail29NoMarker], { headers: [reqId(`${id}-r`)] }),
+    logRow("FAIL-29", `${label}: the failed call's log entry`, `${id}-r`, [rowIs("status", "error"), rowIs("tool_name", "echo_tool"), fail29NoMarker]),
+    mockPost("FAIL-29", FAIL29_MARKER, "faults/clear", "teardown: clear the server's faults"),
+    deleteClient("FAIL-29", id),
+  ];
+}));
+
 // ================================================================ GOV-36 every surface agrees for every grant
 
 // Four fleet servers serve echo and add each. g36a is not allowed by default; g36b and g36g are, and
@@ -15888,7 +15927,7 @@ const collection = {
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
-    section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
+    section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28, FAIL29]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
