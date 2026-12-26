@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -112,6 +113,116 @@ func (f *dumpSkipFixture) bumpRateLimitTokens(t *testing.T, id string, tokens in
 	t.Helper()
 	require.NotNil(t, f.store.LoadRateLimit(context.Background(), id))
 	require.NoError(t, f.store.BumpRateLimitUsageBy(context.Background(), id, tokens, 0))
+}
+
+// TestDumpComparesBoundariesAcrossOffsets verifies that SQLite protects newer
+// windows and persists current usage even when the stored offsets differ.
+func TestDumpComparesBoundariesAcrossOffsets(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	db := f.configStore.DB().Session(&gorm.Session{SkipHooks: true})
+	incoming := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	west := time.FixedZone("UTC-05", -5*3600)
+	for _, tc := range []struct {
+		name   string
+		stored time.Time
+	}{
+		{"same instant", incoming.In(ist)},
+		{"newer stored", incoming.Add(time.Hour).In(west)},
+		{"older stored", incoming.Add(-150 * time.Minute).In(ist)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", "b1").Updates(map[string]any{
+				"current_usage": 10, "last_reset": tc.stored, "usage_reset_epoch": 1,
+				"override_amount": 50, "override_mode": configstoreTables.BudgetOverrideModeForever,
+			}).Error)
+			require.NoError(t, db.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", "r1").Updates(map[string]any{
+				"token_current_usage": 10, "token_last_reset": tc.stored, "token_usage_reset_epoch": 1,
+				"request_current_usage": 10, "request_last_reset": incoming.Add(-time.Hour).In(ist), "request_usage_reset_epoch": 1,
+			}).Error)
+			require.NoError(t, f.store.writeBudgetBatch(ctx, db, []budgetDumpRow{{
+				ID: "b1", CurrentUsage: 20, LastReset: incoming, UsageResetEpoch: 2,
+				OverrideAmount: 25, OverrideMode: configstoreTables.BudgetOverrideModeForever,
+			}}, "<="))
+			require.NoError(t, f.store.dumpRateLimitBatch(ctx, db, []rateLimitDumpRow{{
+				ID: "r1", TokenCurrentUsage: 20, TokenLastReset: incoming, TokenUsageResetEpoch: 2,
+				RequestCurrentUsage: 30, RequestLastReset: incoming, RequestUsageResetEpoch: 2,
+			}}))
+			budget, err := f.configStore.GetBudget(ctx, "b1")
+			require.NoError(t, err)
+			rate, err := f.configStore.GetRateLimit(ctx, "r1")
+			require.NoError(t, err)
+			wantUsage, wantBoundary, wantEpoch := 20, incoming, int64(2)
+			if tc.stored.After(incoming) {
+				wantUsage, wantBoundary, wantEpoch = 10, tc.stored, 1
+			}
+			wantOverride := float64(50)
+			if tc.stored.Before(incoming) {
+				wantOverride = 25
+			}
+			assert.Equal(t, float64(wantUsage), budget.CurrentUsage)
+			assert.True(t, wantBoundary.Equal(budget.LastReset))
+			assert.Equal(t, wantEpoch, budget.UsageResetEpoch)
+			assert.Equal(t, wantOverride, budget.OverrideAmount)
+			assert.Equal(t, int64(wantUsage), rate.TokenCurrentUsage)
+			assert.True(t, wantBoundary.Equal(rate.TokenLastReset))
+			assert.Equal(t, wantEpoch, rate.TokenUsageResetEpoch)
+			assert.Equal(t, int64(30), rate.RequestCurrentUsage)
+			assert.True(t, incoming.Equal(rate.RequestLastReset))
+			assert.Equal(t, int64(2), rate.RequestUsageResetEpoch)
+		})
+	}
+}
+
+// TestResetComparesBoundariesAcrossOffsets verifies that the SQLite reset paths,
+// which use a strict boundary guard, reset a row only when its stored boundary is
+// an older instant, whatever offset either side was written with.
+func TestResetComparesBoundariesAcrossOffsets(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	db := f.configStore.DB().Session(&gorm.Session{SkipHooks: true})
+	incoming := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	west := time.FixedZone("UTC-05", -5*3600)
+	for _, tc := range []struct {
+		name      string
+		stored    time.Time
+		wantReset bool
+	}{
+		{"same instant", incoming.In(ist), false},
+		{"newer stored", incoming.Add(time.Hour).In(west), false},
+		{"older stored", incoming.Add(-150 * time.Minute).In(ist), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", "b1").Updates(map[string]any{
+				"current_usage": 10, "last_reset": tc.stored, "usage_reset_epoch": 1,
+			}).Error)
+			require.NoError(t, db.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", "r1").Updates(map[string]any{
+				"token_current_usage": 10, "token_last_reset": tc.stored, "token_usage_reset_epoch": 1,
+			}).Error)
+			require.NoError(t, f.store.writeBudgetBatch(ctx, db, []budgetDumpRow{{
+				ID: "b1", CurrentUsage: 0, LastReset: incoming, UsageResetEpoch: 2,
+			}}, "<"))
+			require.NoError(t, f.store.resetRateLimitDimensionBatch(ctx, db, "token_current_usage", "token_last_reset", []rateLimitBoundaryRow{{
+				ID: "r1", Boundary: incoming, UsageResetEpoch: 2,
+			}}))
+			budget, err := f.configStore.GetBudget(ctx, "b1")
+			require.NoError(t, err)
+			rate, err := f.configStore.GetRateLimit(ctx, "r1")
+			require.NoError(t, err)
+			wantUsage, wantBoundary, wantEpoch := 10, tc.stored, int64(1)
+			if tc.wantReset {
+				wantUsage, wantBoundary, wantEpoch = 0, incoming, 2
+			}
+			assert.Equal(t, float64(wantUsage), budget.CurrentUsage)
+			assert.True(t, wantBoundary.Equal(budget.LastReset))
+			assert.Equal(t, wantEpoch, budget.UsageResetEpoch)
+			assert.Equal(t, int64(wantUsage), rate.TokenCurrentUsage)
+			assert.True(t, wantBoundary.Equal(rate.TokenLastReset))
+			assert.Equal(t, wantEpoch, rate.TokenUsageResetEpoch)
+		})
+	}
 }
 
 // TestDumpRetriesFailedWrites pins that a failed or deadlocked dump loses no

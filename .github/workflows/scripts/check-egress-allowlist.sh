@@ -249,6 +249,12 @@ NOT_DIALLED_HOSTS = {
     "vinfrastructure.it": "web_search_result URL replayed as history; nothing fetches it",
     "www.progressiverobot.com": "web_search_result URL replayed as history; nothing fetches it",
     "www.virten.net": "web_search_result URL replayed as history; nothing fetches it",
+    "cosmin.us": "web_search_result URL replayed as history; nothing fetches it",
+    "endoflife.ai": "web_search_result URL replayed as history; nothing fetches it",
+    "tinkertry.com": "web_search_result URL replayed as history; nothing fetches it",
+    "www.dell.com": "web_search_result URL replayed as history; nothing fetches it",
+    "www.h3c.com": "web_search_result URL replayed as history; nothing fetches it",
+    "www.scribd.com": "web_search_result URL replayed as history; nothing fetches it",
     "runware.ai": "doc link in a folder description",
     "ai.google.dev": "doc link in a folder or request description",
     "code.claude.com": "doc link in a folder description",
@@ -256,6 +262,7 @@ NOT_DIALLED_HOSTS = {
     # Identifiers inside request bodies that name a format, not a server.
     "www.w3.org": "SSML xmlns namespace URI in Azure speech bodies; namespaces are names, not fetches",
     "www.ietf.org": "RTP header-extension URI on an SDP extmap line in WebRTC offers; an identifier, not a fetch",
+    "json-schema.org": "$schema dialect URI in tool input schemas; an identifier, not a fetch",
     "petstore3.swagger.io": "servers URL in inline OpenAPI specs; an openapi MCP client is served in-process and calls its base URL only for a tool call, and no case calls a petstore tool",
     # Header values the gateway compares and never dials.
     "evil.example": "an Origin or forwarded-host header value; a header, not a URL anyone fetches",
@@ -265,6 +272,7 @@ NOT_DIALLED_HOSTS = {
     # Configurations Bifrost refuses, or stores without dialling.
     "auth.example.invalid": "OAuth URLs in an MCP client create Bifrost refuses with a 400 before connecting",
     "mcp.example.invalid": "MCP connection_string in a client create Bifrost refuses with a 400 before connecting",
+    "app.example.invalid": "return_url and return URL allowlist values in an MCP client create and a config update Bifrost refuses with a 400",
     "idp.example": "token_url of provider key configs Bifrost refuses at save with a 400",
     "harness-endpoint-guard.example.invalid": "Azure key endpoint in an update Bifrost refuses with a 401",
     "harness-plugin-guard.example.invalid": "otel collector_url in a disabled plugin config Bifrost refuses with a 401",

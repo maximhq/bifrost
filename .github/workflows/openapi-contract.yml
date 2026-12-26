@@ -18,6 +18,8 @@ permissions:
 
 jobs:
   operationid-contract:
+    # Fork pull requests are skipped: these checks run for branches of this repository only.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
     name: operationId contract
     runs-on: ubuntu-latest
     steps:
