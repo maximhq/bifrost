@@ -1,21 +1,16 @@
 package tables
 
-import "testing"
+import (
+	"testing"
 
-// TestBeforeSave_ProjectScope verifies that a project-scoped model config is accepted by
-// BeforeSave. ModelConfigScopeProject is read by the governance store's scope resolution
-// (plugins/governance/store.go's modelConfigScopeFor), so it must be a valid, creatable
-// scope in its own right, not just a constant referenced for reads.
-func TestBeforeSave_ProjectScope(t *testing.T) {
-	scopeID := "proj-123"
-	mc := &TableModelConfig{
-		ID:        "mc-1",
-		ModelName: "gpt-4o",
-		Scope:     ModelConfigScopeProject,
-		ScopeID:   &scopeID,
-	}
+	"github.com/stretchr/testify/require"
+)
 
-	if err := mc.BeforeSave(nil); err != nil {
-		t.Fatalf("BeforeSave rejected a project-scoped model config: %v", err)
-	}
+// TestAModelConfigHasAScopeSomebodyRegistered checks a scope is one a model config can have once a build registers it, and
+// refused before.
+func TestAModelConfigHasAScopeSomebodyRegistered(t *testing.T) {
+	mc := &TableModelConfig{ID: "mc", ModelName: "gpt-4o", Scope: "guild", ScopeID: new("g")}
+	require.ErrorContains(t, mc.BeforeSave(nil), `invalid scope "guild"`)
+	RegisterModelConfigScope("guild")
+	require.NoError(t, mc.BeforeSave(nil))
 }

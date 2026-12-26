@@ -228,11 +228,10 @@ const URL_TABLE_MAP = [
   },
   {
     pattern: /\/api\/governance\/model-configs\/([^/?#]+)/,
-    table: 'governance_model_configs', idParam: 1, idColumn: 'id',
-    verifyFields: ['id', 'model_name', 'provider'],
-    storedAs: storedModelConfig,
+    table: 'governance_limits', idParam: 1, idColumn: 'id',
+    verifyFields: ['id', 'model', 'provider'],
     bodyId:     (b) => b && (b.id || (b.model_config && b.model_config.id)),
-    bodyFields: (b) => b && (b.model_config || b),
+    bodyFields: (b) => b && modelConfigFields(b.model_config || b),
   },
   {
     pattern: /\/api\/governance\/providers\/([^/?#]+)/,
@@ -324,11 +323,10 @@ const URL_TABLE_MAP = [
   },
   {
     pattern: /\/api\/governance\/model-configs$/,
-    table: 'governance_model_configs', idParam: null, idColumn: 'id',
-    verifyFields: ['id', 'model_name', 'provider'],
-    storedAs: storedModelConfig,
+    table: 'governance_limits', idParam: null, idColumn: 'id',
+    verifyFields: ['id', 'model', 'provider'],
     bodyId:     (b) => b && (b.id || (b.model_config && b.model_config.id)),
-    bodyFields: (b) => b && (b.model_config || b),
+    bodyFields: (b) => b && modelConfigFields(b.model_config || b),
   },
   {
     pattern: /\/api\/providers$/,
@@ -403,8 +401,8 @@ const URL_TABLE_MAP = [
   { pattern: /\/api\/keys$/,                    table: 'config_keys', idParam: null, idColumn: 'id', verifyFields: [], bodyId: () => null, bodyFields: () => null },
   { pattern: /\/api\/models$/,                  table: 'config_providers', idParam: null, idColumn: 'name', verifyFields: [], bodyId: () => null, bodyFields: () => null },
   { pattern: /\/api\/models\/base$/,           table: 'config_providers', idParam: null, idColumn: 'name', verifyFields: [], bodyId: () => null, bodyFields: () => null },
-  { pattern: /\/api\/governance\/budgets$/,     table: 'governance_budgets', idParam: null, idColumn: 'id', verifyFields: [], bodyId: () => null, bodyFields: () => null },
-  { pattern: /\/api\/governance\/rate-limits$/, table: 'governance_rate_limits', idParam: null, idColumn: 'id', verifyFields: [], bodyId: () => null, bodyFields: () => null },
+  { pattern: /\/api\/governance\/budgets$/,     table: 'governance_limit_windows', idParam: null, idColumn: 'id', verifyFields: [], bodyId: () => null, bodyFields: () => null },
+  { pattern: /\/api\/governance\/rate-limits$/, table: 'governance_limits', idParam: null, idColumn: 'id', verifyFields: [], bodyId: () => null, bodyFields: () => null },
   { pattern: /\/api\/governance\/providers$/,   table: 'config_providers', idParam: null, idColumn: 'name', verifyFields: [], bodyId: () => null, bodyFields: () => null },
 
   // Logs aggregate endpoints — verify the table is accessible (COUNT check)
@@ -427,22 +425,9 @@ const URL_TABLE_MAP = [
   { pattern: /\/api\/mcp-logs$/,             table: 'mcp_tool_logs', idParam: null, idColumn: 'id', logsDb: true, verifyFields: [], bodyId: () => null, bodyFields: () => null },
 ];
 
-// storedModelConfig picks the mapping of the table that holds a model config. A limit of the whole deployment
-// is a governance_limits row under the same id, whose model column is what the API calls model_name; one of a
-// virtual key or another scope is a governance_model_configs row.
-async function storedModelConfig(db, mapping, id) {
-  if (!id) return mapping;
-  const { rows } = await db.query('SELECT id FROM governance_limits WHERE id = $1', [id]);
-  if (!rows.length) return mapping;
-  return {
-    ...mapping,
-    table: 'governance_limits',
-    verifyFields: ['id', 'model', 'provider'],
-    bodyFields: (b) => {
-      const fields = mapping.bodyFields(b);
-      return fields && { ...fields, model: fields.model_name };
-    },
-  };
+// modelConfigFields gives a model config of an answer the name its governance_limits row has for the model.
+function modelConfigFields(mc) {
+  return { ...mc, model: mc.model_name };
 }
 
 function matchMapping(urlPath) {
@@ -592,7 +577,6 @@ async function verifyDeleted(db, m, id, name) {
 }
 
 async function runVerification(db, method, mapping, id, body, name) {
-  if (mapping.storedAs) mapping = await mapping.storedAs(db, mapping, id);
   switch (method) {
     case 'POST':   return verifyCreated(db, mapping, id, body, name);
     case 'GET':    return verifyExists(db, mapping, id, body, name);

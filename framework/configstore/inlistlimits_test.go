@@ -99,64 +99,6 @@ func inListSyntheticIDs(prefix string, count int) []string {
 	return ids
 }
 
-// inListCountRows returns the row count of table matching where.
-func inListCountRows(t *testing.T, db *gorm.DB, table, where string, args ...any) int64 {
-	t.Helper()
-	var n int64
-	require.NoError(t, db.Table(table).Where(where, args...).Count(&n).Error)
-	return n
-}
-
-// TestInListLimitDeleteModelConfigsWhere pins that tearing down a provider with
-// more model configs than the bind-parameter limit succeeds and still removes
-// every owned budget (multi-budget and legacy) and rate limit, while leaving
-// another provider's configs untouched.
-func TestInListLimitDeleteModelConfigsWhere(t *testing.T) {
-	for _, ns := range inListLimitStores(t) {
-		t.Run(ns.name, func(t *testing.T) {
-			ctx := context.Background()
-			db := ns.db
-			inListSeedSeries(t, db, inListOverLimit, `INSERT INTO governance_model_configs
-				(id, model_name, provider, scope, calendar_aligned, config_hash, created_at, updated_at)
-				SELECT 'mc-' || i, 'model-' || i, 'openai', 'global', false, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM n`)
-
-			now := time.Now()
-			mc1, mc2, mc3 := "mc-1", "mc-2", "mc-3"
-			for _, b := range []tables.TableBudget{
-				{ID: "b-multi-1", MaxLimit: 1, ResetDuration: "1d", LastReset: now, ModelConfigID: &mc1},
-				{ID: "b-multi-2", MaxLimit: 1, ResetDuration: "1w", LastReset: now, ModelConfigID: &mc1},
-				{ID: "b-legacy", MaxLimit: 1, ResetDuration: "1d", LastReset: now},
-				{ID: "b-keep", MaxLimit: 1, ResetDuration: "1d", LastReset: now},
-			} {
-				require.NoError(t, db.Create(&b).Error)
-			}
-			require.NoError(t, db.Create(&tables.TableRateLimit{ID: "rl-1", TokenLastReset: now, RequestLastReset: now}).Error)
-			require.NoError(t, db.Create(&tables.TableRateLimit{ID: "rl-keep", TokenLastReset: now, RequestLastReset: now}).Error)
-			require.NoError(t, db.Exec("UPDATE governance_model_configs SET budget_id = ? WHERE id = ?", "b-legacy", mc2).Error)
-			require.NoError(t, db.Exec("UPDATE governance_model_configs SET rate_limit_id = ? WHERE id = ?", "rl-1", mc3).Error)
-
-			otherProvider := "anthropic"
-			keepBudgetID, keepRateLimitID := "b-keep", "rl-keep"
-			require.NoError(t, db.Create(&tables.TableModelConfig{
-				ID: "mc-keep", ModelName: "model-keep", Provider: &otherProvider, Scope: "global",
-				BudgetID: &keepBudgetID, RateLimitID: &keepRateLimitID,
-			}).Error)
-
-			err := db.Transaction(func(tx *gorm.DB) error {
-				return ns.store.deleteModelConfigsWhere(ctx, tx, "provider = ?", "openai")
-			})
-			require.NoError(t, err)
-
-			require.Zero(t, inListCountRows(t, db, "governance_model_configs", "provider = ?", "openai"))
-			require.Equal(t, int64(1), inListCountRows(t, db, "governance_model_configs", "id = ?", "mc-keep"))
-			require.Zero(t, inListCountRows(t, db, "governance_budgets", "id IN ?", []string{"b-multi-1", "b-multi-2", "b-legacy"}))
-			require.Equal(t, int64(1), inListCountRows(t, db, "governance_budgets", "id = ?", "b-keep"))
-			require.Zero(t, inListCountRows(t, db, "governance_rate_limits", "id = ?", "rl-1"))
-			require.Equal(t, int64(1), inListCountRows(t, db, "governance_rate_limits", "id = ?", "rl-keep"))
-		})
-	}
-}
-
 // TestInListLimitMCPSessionFilters pins that the MCP sessions list accepts
 // search-resolved, user-filter and virtual-key-filter id lists larger than the
 // bind-parameter limit and still matches the one real row inside them.

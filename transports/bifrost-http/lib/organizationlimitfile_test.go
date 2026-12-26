@@ -306,7 +306,7 @@ func TestAnEditOfAnOwnersBudgetInTheFile(t *testing.T) {
 		{"team", "in the entry", true, "moves"},
 		{"team", "listed for the owner", false, "stays"},
 		{"customer", "in the entry", false, "moves"},
-		{"customer", "listed for the owner", false, "goes"},
+		{"customer", "listed for the owner", false, "moves"},
 		{"customer", "named by the entry", false, "moves"},
 	} {
 		for _, edit := range []struct {
@@ -356,7 +356,7 @@ func TestAnEditOfAnOwnersBudgetInTheFile(t *testing.T) {
 							f.start(file(way.kind, way.name, " renamed", append([]budget{edit.b}, edit.more...)...), func(config *Config) {
 								require.Equal(t, want, storedOrganizationLimits(t, config), "start %d on the edited file", start+1)
 							})
-							require.Empty(t, log.fatals)
+							require.Empty(t, log.Fatals())
 						}
 					})
 				}
@@ -406,7 +406,7 @@ func TestABudgetMovesBetweenOwnersInTheFile(t *testing.T) {
 							})
 							for start := range 2 {
 								f.start(file(after), func(config *Config) {
-									require.Empty(t, log.fatals)
+									require.Empty(t, log.Fatals())
 									require.Equal(t, map[string][]string{to + ": *": want}, storedLimits(t, config), "start %d on the edited file", start+1)
 								})
 							}
@@ -480,7 +480,7 @@ func TestAFileTakesNoBudgetForAGovernedOwner(t *testing.T) {
 				for start := range 3 {
 					log := initTestLogger()
 					require.Equal(t, want, f.start(file(own+", "+x, "", ""), nil), "start %d", start+1)
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					if start == 0 { // the entry changed
 						require.Contains(t, strings.Join(log.Warnings(), " "), "config.json declares limits for "+kind+" ml, which is governed by access profile")
 					}
@@ -540,10 +540,10 @@ func TestABudgetOfTwoOwnersInAFile(t *testing.T) {
 							require.Equal(t, want, caps, owner)
 						}
 					})
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 				}
 				if tc.without != "" {
-					require.Contains(t, strings.Join(log.errors, "; "), fmt.Sprintf("config.json names budget %q for more than one owner: %s has it, and %s has no budget from it", "x", tc.owner, tc.without))
+					require.Contains(t, strings.Join(log.Errors(), "; "), fmt.Sprintf("config.json names budget %q for more than one owner: %s has it, and %s has no budget from it", "x", tc.owner, tc.without))
 				}
 			})
 		}
@@ -565,10 +565,10 @@ func TestACustomerThatNamesABudgetTheFileNoLongerHas(t *testing.T) {
 			for range 2 {
 				log := initTestLogger()
 				f.start(file(left), func(config *Config) {
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					require.Equal(t, map[string][]string{"customer acme": {}}, storedOrganizationLimits(t, config))
 				})
-				errors := strings.Join(log.errors, "; ")
+				errors := strings.Join(log.Errors(), "; ")
 				require.Contains(t, errors, "acme")
 				require.Contains(t, errors, `"x"`)
 			}
@@ -593,7 +593,7 @@ func TestACustomersBudgetThatIsListedForATeam(t *testing.T) {
 			f.start(file(""), nil)
 			for range 3 {
 				f.start(file(x+`, "team_id": "ml"}`), func(config *Config) { require.Equal(t, want, storedOrganizationLimits(t, config)) })
-				require.Empty(t, log.fatals)
+				require.Empty(t, log.Fatals())
 			}
 		})
 	}
@@ -617,8 +617,8 @@ func TestABudgetThatNamesAnOwnerTheFileNoLongerHas(t *testing.T) {
 				f.start(file(""), func(config *Config) {
 					require.Equal(t, map[string][]string{kind + " stays": {}}, storedOrganizationLimits(t, config))
 				})
-				require.Empty(t, log.fatals)
-				require.Contains(t, strings.Join(log.errors, "; "), fmt.Sprintf(`budget "x" names %s "gone"`, kind))
+				require.Empty(t, log.Fatals())
+				require.Contains(t, strings.Join(log.Errors(), "; "), fmt.Sprintf(`budget "x" names %s "gone"`, kind))
 			}
 		})
 	}
@@ -760,9 +760,6 @@ func TestAStartLeavesTheLimitOfAGovernedOwnerAlone(t *testing.T) {
 							rows = append(rows, fmt.Sprintf("%s used %d", rl.ID, rl.TokenCurrentUsage))
 						}
 						require.Equal(t, kept, rows, "the rows beside the limit")
-						var unheld int64
-						require.NoError(t, configstore.WithoutKeptRateLimits(db.Model(&tables.TableRateLimit{})).Count(&unheld).Error)
-						require.Zero(t, unheld, "the kept rate limit is still its owner's")
 					})
 				}
 			})
@@ -845,7 +842,7 @@ func TestAListedBudgetThatNamesItsOwnerNoMore(t *testing.T) {
 						f.start(tc.after, func(config *Config) {
 							require.Equal(t, map[string][]string{kind + " acme": want}, storedOrganizationLimits(t, config), "start %d on the edited file", start+1)
 						})
-						require.Empty(t, log.fatals)
+						require.Empty(t, log.Fatals())
 					}
 				})
 			}
@@ -891,7 +888,7 @@ func TestARateLimitAnEntryStatesWithoutAnIDHoldsNobody(t *testing.T) {
 					f.start(`{"`+kind+`s": [{"id": "o1", "name": "o1", `+rateLimit+`}, {"id": "o2", "name": "o2", "budgets": [{"id": "b", "max_limit": 5, "reset_duration": "1d"}], `+rateLimit+`}]}`, func(config *Config) {
 						require.Equal(t, map[string][]string{kind + " o1": {}, kind + " o2": {"b 5/1d used 0"}}, storedOrganizationLimits(t, config))
 					})
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 				}
 			})
 		}
@@ -916,11 +913,7 @@ func TestACapOfAnOwnerUnderAProfileStopsNoStart(t *testing.T) {
 					for range 2 {
 						log := initTestLogger()
 						f.start(text, func(config *Config) { require.Equal(t, want, storedOrganizationLimits(t, config)) })
-						if name == "tokens" && !strings.Contains(before, `"b"`) {
-							require.NotEmpty(t, log.fatals, "a listed rate limit that is not stored is written whoever names it")
-							continue
-						}
-						require.Empty(t, log.fatals)
+						require.Empty(t, log.Fatals())
 						require.Contains(t, strings.Join(log.Warnings(), " "), "config.json declares limits for "+kind+" acme, which is governed by access profile")
 					}
 				})
@@ -933,7 +926,7 @@ func TestACapOfAnOwnerUnderAProfileStopsNoStart(t *testing.T) {
 			governs(t, "acme")
 			log := initTestLogger()
 			f.start(file("1d", 0, `, {"id": "beta", "name": "beta", "rate_limit_id": "r"}`), nil)
-			require.NotEmpty(t, log.fatals)
+			require.NotEmpty(t, log.Fatals())
 		})
 	}
 }
@@ -976,7 +969,7 @@ func TestACustomersOwnCapOfAListedBudget(t *testing.T) {
 					f.start(tc.after, func(config *Config) {
 						require.Equal(t, map[string][]string{"customer acme": {fmt.Sprintf("b %d/1M used %d", cap, used)}}, storedOrganizationLimits(t, config), "start %d on the edited file", start+1)
 					})
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 				}
 			})
 		}
@@ -1041,7 +1034,7 @@ func TestAListedBudgetHasItsOwnCapOnceTheEntryStatesNone(t *testing.T) {
 					for start := range 3 {
 						require.Equal(t, caps(tc.want, 3), f.start(tc.after, nil), "start %d on the edited file", start+1)
 					}
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 				})
 			}
 		}

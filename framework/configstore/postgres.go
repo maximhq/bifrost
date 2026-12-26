@@ -81,11 +81,6 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 	// and owned vault secrets are cleaned up on delete.
 	RegisterVaultCallbacks(db)
 	storehooks.PoolOpened(storehooks.RoleConfig, db)
-	if err := FollowKeptLimits(ctx, db); err != nil {
-		logger.Error("configstore: %v", err)
-		postgresconn.Close(db, logger)
-		return nil, err
-	}
 	logger.Info("configstore: runtime connection pool ready")
 
 	d := &RDBConfigStore{logger: logger}
@@ -122,10 +117,6 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 		}
 		RegisterVaultCallbacks(newDB)
 		storehooks.PoolOpened(storehooks.RoleConfig, newDB)
-		if err := FollowKeptLimits(ctx, newDB); err != nil {
-			postgresconn.Close(newDB, logger)
-			return err
-		}
 		oldDB := d.db.Swap(newDB)
 		if oldDB != nil {
 			postgresconn.Close(oldDB, logger)

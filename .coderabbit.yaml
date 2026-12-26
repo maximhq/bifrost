@@ -250,9 +250,8 @@ reviews:
         - The deployment's own limits (a model's, a provider's) and a key's are limits with windows of scopes global and
           virtual_key (AGENTS.md "The deployment's and a key's limits are limits with windows"). The API and config.json
           keep the shape of a model config with budgets and a rate limit, translated only by tables.V2FromLimit and
-          LimitConfig.EditV2. Flag a budget, rate limit or model config row written for those scopes, a provider, a key
-          or a key's provider config, a read of those tables without the WithoutKept* filters, and a refresh of a limit
-          before the saved counters of its new windows are loaded, or a load of those of a window memory holds. A model
+          LimitConfig.EditV2. Flag a budget, rate limit or model config row written, deleted or read
+          outside a migration, whoever its owner is, and a refresh of a limit before the saved counters of its new windows are loaded, or a load of those of a window memory holds. A model
           limit without a cap is not stored, on purpose.
         - The own limit of a team or a customer is a limit with windows of scope team or customer (AGENTS.md "An
           owner's own limit is a limit with windows"), shown and edited as budgets and a rate limit by the same
@@ -571,12 +570,12 @@ reviews:
       instructions: |
         Rule: The config.json governance sync is one transaction (AGENTS.md, the rule of that name).
 
-        - Everything between reading the stored governance rows and applying the calendar alignment runs in the one
+        - Everything from reading the stored governance rows to saving the limits and the prune runs in the one
           transaction `mergeGovernanceConfig` opens. Flag a governance read, a prune guard's included, that goes through
           the store's own connection instead of `tx` (the lookups of provider key, MCP client, relay and agent names
           aside), a second transaction, and a value published before the commit.
-        - `lockGovernanceLimits` locks the limits in ID order before the first write. Flag a budget or rate limit the
-          sync writes, unlinks or deletes that `governanceSyncLockSet` does not return, and limits written in file order.
+        - `limitSync` locks the limits it compares in ID order (`LockScopeLimits`) before the first write of one. Flag a
+          limit the sync writes or deletes without that lock, and a budget, rate limit or model config written as a row.
         - The whole sync is retried from a fresh parse. Flag an error a step logs or turns fatal instead of returning
           (a prune guard's, which keeps the rows it was asked about, aside), and a load-time rewrite of the governance
           section outside `prepareGovernance`.

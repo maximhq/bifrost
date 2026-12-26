@@ -232,8 +232,9 @@ func countTableRows(t *testing.T, db *gorm.DB, table, where string, args ...any)
 }
 
 // TestHighFixDeleteProviderCleansProviderConfigsSetBased pins H14: deleting a
-// provider removes its VK provider configs, their join rows, budgets and rate
-// limits with a constant number of statements, and leaves other providers intact.
+// provider removes its VK provider configs and their join rows with a constant
+// number of statements, and leaves other providers and the rows an older version
+// kept limits in intact.
 func TestHighFixDeleteProviderCleansProviderConfigsSetBased(t *testing.T) {
 	for _, ns := range highFixStores(t) {
 		t.Run(ns.name, func(t *testing.T) {
@@ -249,9 +250,9 @@ func TestHighFixDeleteProviderCleansProviderConfigsSetBased(t *testing.T) {
 
 			require.Zero(t, countTableRows(t, db, "governance_virtual_key_provider_configs", "provider = ?", "openai"))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_configs", "provider = ?", "anthropic"))
-			require.Zero(t, countTableRows(t, db, "governance_budgets", "id LIKE ?", "b-openai-%"))
+			require.EqualValues(t, 10, countTableRows(t, db, "governance_budgets", "id LIKE ?", "b-openai-%"))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_budgets", "id LIKE ?", "b-anthropic-%"))
-			require.Zero(t, countTableRows(t, db, "governance_rate_limits", "id LIKE ?", "rl-openai-%"))
+			require.EqualValues(t, 10, countTableRows(t, db, "governance_rate_limits", "id LIKE ?", "rl-openai-%"))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_rate_limits", "id LIKE ?", "rl-anthropic-%"))
 			require.Zero(t, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id IN ?", []uint{fx.keyIDs["k1"], fx.keyIDs["k2"]}))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["a1"]))

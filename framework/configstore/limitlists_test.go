@@ -107,13 +107,11 @@ func everyKindOfLimit(now time.Time) map[string][]storedWindow {
 }
 
 // listsOfWholeLimits builds the two lists from the limits as every other read shows them, a limit read whole and with
-// both its halves: the rows without a limit first, then the limits listed as model configs, those of teams and those of
+// both its halves: the limits listed as model configs, those of teams and those of
 // customers, each kind by ID and all in the order they were made.
 func listsOfWholeLimits(t *testing.T, s *RDBConfigStore, visible func(*gorm.DB) *gorm.DB) (budgets []tables.TableBudget, rateLimits []tables.TableRateLimit) {
 	t.Helper()
 	db := s.DB().WithContext(t.Context())
-	require.NoError(t, WithoutKeptBudgets(db).Find(&budgets).Error)
-	require.NoError(t, WithoutKeptRateLimits(db).Find(&rateLimits).Error)
 	shown, err := ModelConfigsFromLimits(t.Context(), s.DB(), visible)
 	require.NoError(t, err)
 	for _, scope := range []string{tables.LimitScopeTeam, tables.LimitScopeCustomer} {

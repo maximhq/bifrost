@@ -29,15 +29,14 @@ const (
 const ModelConfigAllModels = "*"
 
 // validModelConfigScopes is the runtime registry of accepted scope values.
-// OSS seeds it with global + virtual_key; downstream consumers (e.g. the
-// enterprise build registering "access_profile") extend it at startup via
-// RegisterModelConfigScope. Guarded by validModelConfigScopesMu.
+// OSS seeds it with global + virtual_key; downstream consumers extend it at
+// startup via RegisterModelConfigScope, before config.json is loaded. Guarded
+// by validModelConfigScopesMu.
 var (
 	validModelConfigScopesMu sync.RWMutex
 	validModelConfigScopes   = map[string]bool{
 		ModelConfigScopeGlobal:     true,
 		ModelConfigScopeVirtualKey: true,
-		ModelConfigScopeProject:    true,
 	}
 )
 
@@ -69,7 +68,6 @@ type SourceRef struct {
 	// SourceName is the human-readable label for SourceID.
 	SourceName string `gorm:"-" json:"source_name,omitempty"`
 }
-
 
 // IsValidModelConfigScope reports whether scope is a recognized model config scope.
 func IsValidModelConfigScope(scope string) bool {

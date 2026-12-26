@@ -540,7 +540,7 @@ func (r *fileLimitReader) build() error {
 	unstated := map[string]configstoreTables.LimitPlace{} // the rate limits of the limits the file cannot state
 	for i := range r.stored.ModelConfigs {
 		mc := &r.stored.ModelConfigs[i]
-		if mc.RateLimitID == nil || !configstore.ModelConfigsAreLimits(mc.Scope) || fileStatesLimitsOf(mc.Scope) {
+		if mc.RateLimitID == nil || fileStatesLimitsOf(mc.Scope) {
 			continue
 		}
 		if to := findModelConfig(r.file.ModelConfigs, mc.ID); to == nil || modelConfigPlace(to) == modelConfigPlace(mc) {
@@ -571,7 +571,7 @@ func (r *fileLimitReader) build() error {
 				return fmt.Errorf("%s names rate limit %q, which does not exist", r.entryName(key), id)
 			}
 			held, named := keptBy[id]
-			if !named && limitsHaveWindows(key.Scope) {
+			if !named {
 				held, named = unstated[id]
 				named = named && held != key.LimitPlace
 			}

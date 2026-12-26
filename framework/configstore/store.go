@@ -16,14 +16,14 @@ import (
 
 // VirtualKeyQueryParams holds pagination, filtering, and search parameters for virtual key queries.
 type VirtualKeyQueryParams struct {
-	Limit                              int
-	Offset                             int
-	Search                             string
-	CustomerID                         string
-	TeamID                             string
-	BusinessUnitID                     string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
-	UserID                             string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
-	SortBy                             string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
+	Limit          int
+	Offset         int
+	Search         string
+	CustomerID     string
+	TeamID         string
+	BusinessUnitID string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
+	UserID         string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
+	SortBy         string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
 
 	Order                              string // asc, desc (default: asc)
 	Export                             bool   // When true, skip default pagination limits (caller controls limit)
@@ -535,24 +535,12 @@ type ConfigStore interface {
 	UpdateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error
 	DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error
 
-	// Rate limit CRUD
+	// The budgets and rate limits of every limit, as the governance API shows them. Neither is stored as such: a write
+	// goes through SaveOwnerLimits and the other writes of limits below.
 	GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error)
-	GetRateLimit(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableRateLimit, error)
-	CreateRateLimit(ctx context.Context, rateLimit *tables.TableRateLimit, tx ...*gorm.DB) error
-	UpdateRateLimit(ctx context.Context, rateLimit *tables.TableRateLimit, tx ...*gorm.DB) error
-	UpdateRateLimits(ctx context.Context, rateLimits []*tables.TableRateLimit, tx ...*gorm.DB) error
-	DeleteRateLimit(ctx context.Context, id string, tx ...*gorm.DB) error
-
-	// Budget CRUD
 	GetBudgets(ctx context.Context) ([]tables.TableBudget, error)
-	GetBudget(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableBudget, error)
-	CreateBudget(ctx context.Context, budget *tables.TableBudget, tx ...*gorm.DB) error
-	UpdateBudget(ctx context.Context, budget *tables.TableBudget, tx ...*gorm.DB) error
-	UpdateBudgets(ctx context.Context, budgets []*tables.TableBudget, tx ...*gorm.DB) error
-	DeleteBudget(ctx context.Context, id string, tx ...*gorm.DB) error
-	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
 
-	// Model config CRUD
+	// Model configs, each a limit with windows (SaveModelConfigLimit writes one).
 	// GetModelConfigs reads every model config with no row-visibility scope. It serves internal
 	// callers that must see all rows (the governance load, the name collision check); a listing
 	// for a caller goes through GetModelConfigsPaginated.
@@ -562,11 +550,8 @@ type ConfigStore interface {
 	GetModelConfigsPaginated(ctx context.Context, params ModelConfigsQueryParams) ([]tables.TableModelConfig, int64, error)
 	GetModelConfig(ctx context.Context, scope string, scopeID *string, modelName string, provider *string) (*tables.TableModelConfig, error)
 	GetModelConfigByID(ctx context.Context, id string) (*tables.TableModelConfig, error)
-	CreateModelConfig(ctx context.Context, modelConfig *tables.TableModelConfig, tx ...*gorm.DB) error
-	UpdateModelConfig(ctx context.Context, modelConfig *tables.TableModelConfig, tx ...*gorm.DB) error
-	UpdateModelConfigs(ctx context.Context, modelConfigs []*tables.TableModelConfig, tx ...*gorm.DB) error
 	DeleteModelConfig(ctx context.Context, id string, tx ...*gorm.DB) error
-	// DeleteModelConfigsForScope deletes all model configs (and their owned budgets/rate-limits) for a scope owner. Must run inside the owner-delete transaction.
+	// DeleteModelConfigsForScope deletes the limits of a scope owner, its model configs among them. Must run inside the owner-delete transaction.
 	DeleteModelConfigsForScope(ctx context.Context, tx *gorm.DB, scope, scopeID string) error
 	// GetModelConfigsForScope loads all model configs (with Budgets/RateLimit) for a scope owner
 	// within the given transaction, so a caller mid-transaction sees its own uncommitted writes

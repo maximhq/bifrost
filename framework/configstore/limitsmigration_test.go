@@ -1044,8 +1044,7 @@ func TestConvertedLimitsTakeOverProviderJobs(t *testing.T) {
 }
 
 // TestKeptV2LimitsRefuseNoDelete drops the foreign keys of converted limits and checks that no row, column or index
-// went with them, that a key, a provider, a team and a customer can be deleted beside their kept rows, and that a project's model config
-// still takes its budgets and rate limit along.
+// went with them, and that a key, a provider, a team and a customer can be deleted beside their kept rows.
 func TestKeptV2LimitsRefuseNoDelete(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
 		s := v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
@@ -1106,14 +1105,5 @@ func TestKeptV2LimitsRefuseNoDelete(t *testing.T) {
 		var kept int64
 		require.NoError(t, db.Model(&tables.TableBudget{}).Count(&kept).Error)
 		require.EqualValues(t, 6, kept)
-
-		store := &RDBConfigStore{logger: testMigrationLogger}
-		store.db.Store(raw)
-		require.NoError(t, store.DeleteModelConfig(t.Context(), "mc-project"))
-		var left int64
-		require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b-project").Count(&left).Error)
-		require.Zero(t, left)
-		require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "r-project").Count(&left).Error)
-		require.Zero(t, left)
 	})
 }

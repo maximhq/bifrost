@@ -201,7 +201,7 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 	}
 	for i := range cfg.ModelConfigs {
 		mc := &cfg.ModelConfigs[i]
-		if !configstore.ModelConfigsAreLimits(mc.Scope) {
+		if !configstore.ScopeHasModelConfigs(mc.Scope) {
 			continue
 		}
 		place := tables.LimitPlace{Scope: cmp.Or(mc.Scope, tables.ModelConfigScopeGlobal), ScopeID: deref(mc.ScopeID), Provider: deref(mc.Provider), Model: mc.ModelName}

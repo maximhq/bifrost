@@ -1931,10 +1931,9 @@ func gwKey(name string, weight float64) schemas.Key {
 	return schemas.Key{ID: name, Name: name, Value: *schemas.NewSecretVar("sk-" + name), Models: schemas.WhiteList{"*"}, Weight: weight}
 }
 
-// storeGovernance writes gov's rate limits, customers, teams, virtual keys (with their provider
-// configs, allowed keys resolved by key ID) and budgets to c's config store, as the governance API
-// would, and refreshes the keys, teams and customers into c's live store, which reads their limits
-// with them. Limits nested under a key, team or customer are written once, by ID; a key's as its limit.
+// storeGovernance writes gov's customers, teams and virtual keys (with their provider configs, allowed keys resolved by
+// key ID) to c's config store, as the governance API would, and refreshes them into c's live store, which reads their
+// limits with them. A key's limits are read from the key.
 func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) {
 	t.Helper()
 	must := func(err error, what string) {
@@ -1947,25 +1946,6 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 	}
 	ctx := context.Background()
 	store := c.ConfigStore
-	rateLimits := map[string]configstoreTables.TableRateLimit{}
-	budgets := map[string]configstoreTables.TableBudget{}
-	for _, rl := range gov.RateLimits {
-		rateLimits[rl.ID] = rl
-	}
-	for _, b := range gov.Budgets {
-		budgets[b.ID] = b
-	}
-	for _, vk := range gov.VirtualKeys {
-		if vk.RateLimit != nil {
-			delete(rateLimits, vk.RateLimit.ID)
-		}
-		for _, b := range vk.Budgets {
-			delete(budgets, b.ID)
-		}
-	}
-	for _, rl := range rateLimits {
-		must(store.CreateRateLimit(ctx, &rl), "rate limit "+rl.ID)
-	}
 	var refs []livestore.Ref
 	for _, customer := range gov.Customers {
 		customer.Teams, customer.VirtualKeys, customer.Budgets, customer.RateLimit = nil, nil, nil, nil
@@ -1993,9 +1973,6 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 			must(saveKeyLimit(store, vk.ID, limit, true), "limit of "+vk.ID)
 		}
 		refs = append(refs, livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
-	}
-	for _, b := range budgets {
-		must(store.CreateBudget(ctx, &b), "budget "+b.ID)
 	}
 	must(c.LiveStore.Refresh(ctx, refs), "refresh")
 }

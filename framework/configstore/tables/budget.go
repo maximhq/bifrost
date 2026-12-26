@@ -83,8 +83,7 @@ type TableBudget struct {
 	// Deliberately not indexed. Nothing filters, joins or orders by this column: it is
 	// written with the rest of the override state and read back as part of the row. The
 	// only predicate on it is the one-time backfill's IS NULL, which scans regardless.
-	// An index here would add write cost to every budget update, and DumpBudgets
-	// rewrites the whole table on its dump tick.
+	// An index here would add write cost to every budget update.
 	OverrideAnchorReset *time.Time `json:"override_anchor_reset,omitempty"`
 
 	// ResetConfigJSON holds ResetConfig as a JSON blob, serialized by BeforeSave
@@ -242,48 +241,6 @@ func (b *TableBudget) WindowStart(now time.Time) time.Time {
 		anchor = b.LastReset
 	}
 	return RollingWindowStart(anchor, duration, now)
-}
-
-// AdoptCalendarAlignment re-anchors an already-open window onto the calendar grid
-// it has just been told to follow, and reports whether it moved.
-//
-// Called once, on the transition from rolling to calendar-aligned. Without it the
-// switch is destructive: the reset path resets whenever WindowStart(now) is after
-// LastReset, and for a freshly aligned budget WindowStart is the most recent
-// boundary, so any window that opened before that boundary is instantly due and
-// its usage is cleared. That is most of the month for a monthly budget.
-//
-// Moving LastReset up to the boundary makes the window current instead of overdue,
-// so nothing resets now and the first aligned reset lands on the next boundary.
-// The move is forward-only, which is the one direction every persistence path
-// allows: rewinding would re-open a window the cluster already treated as spent.
-// CurrentUsage is deliberately untouched - the operator asked to change a
-// schedule, not to forgive spend.
-//
-// Returns false, changing nothing, when the budget is not aligned, when its
-// duration has no calendar boundary (sub-day windows stay rolling), or when the
-// window already opened at or after the boundary and is therefore current.
-func (b *TableBudget) AdoptCalendarAlignment(now time.Time) bool {
-	if b == nil || !b.IsCalendarAligned || !IsCalendarAlignableDuration(b.ResetDuration) {
-		return false
-	}
-	// Read through WindowStart rather than GetCalendarPeriodStart directly so the
-	// boundary adopted here can never drift from the one the reset path compares
-	// against.
-	start := b.WindowStart(now)
-	if !start.After(b.LastReset) {
-		return false
-	}
-	b.LastReset = start
-	return true
-}
-
-// RollingWindowEnded reports whether the budget's window has already run out on its rolling schedule, so
-// its usage belongs to a period that is over. A caller that applies a calendar switch made while no node
-// ran leaves such a window to the reset sweep: AdoptCalendarAlignment would carry its usage into the
-// calendar period.
-func (b *TableBudget) RollingWindowEnded(now time.Time) bool {
-	return b != nil && rollingWindowEnded(b.ResetDuration, b.CreatedAt, b.LastReset, now)
 }
 
 // StampCalendarAlignment copies an owner's calendar-alignment flag onto the

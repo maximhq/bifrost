@@ -201,11 +201,11 @@ var ignoreGoFields = map[string]string{
 	// on governance.budgets with a warning (ignoreBudgetBusinessUnitIDs). Mirrors excludedGoFields in
 	// transports/bifrost-http/lib/config_test.go.
 	"/properties/governance/properties/budgets/items|business_unit_id": "owner FK set from business_units[]; the loader clears it on governance.budgets (ignoreBudgetBusinessUnitIDs)",
-	// Runtime reset evidence: reconcileFileResetEpochs overwrites file values with the stored epoch.
+	// Runtime reset evidence: a start takes none from the file.
 	// Mirrors excludedGoFields in transports/bifrost-http/lib/config_test.go.
-	"/properties/governance/properties/budgets/items|usage_reset_epoch":             "runtime reset evidence; reconcileFileResetEpochs ignores file values",
-	"/properties/governance/properties/rate_limits/items|token_usage_reset_epoch":   "runtime reset evidence; reconcileFileResetEpochs ignores file values",
-	"/properties/governance/properties/rate_limits/items|request_usage_reset_epoch": "runtime reset evidence; reconcileFileResetEpochs ignores file values",
+	"/properties/governance/properties/budgets/items|usage_reset_epoch":             "runtime reset evidence; a start takes none from the file",
+	"/properties/governance/properties/rate_limits/items|token_usage_reset_epoch":   "runtime reset evidence; a start takes none from the file",
+	"/properties/governance/properties/rate_limits/items|request_usage_reset_epoch": "runtime reset evidence; a start takes none from the file",
 	// relay_grants shares TableVirtualKeyRelayGrant with relay_configs, but the deprecated shape only names a relay.
 	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|virtual_key_id": "owner FK filled from the enclosing virtual key, not user-configurable via config.json",
 	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|routes":         "deprecated relay_grants grant every route; per-route access is configured through relay_configs",

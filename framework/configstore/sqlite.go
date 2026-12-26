@@ -67,7 +67,7 @@ func newSqliteConfigStore(ctx context.Context, config *SQLiteConfig, logger sche
 	s.migrateOnFreshFn = func(ctx context.Context, fn func(context.Context, *gorm.DB) error) error {
 		return fn(ctx, s.DB())
 	}
-	s.refreshPoolFn = func(ctx context.Context) error { return FollowKeptLimits(ctx, s.DB()) }
+	s.refreshPoolFn = func(ctx context.Context) error { return nil }
 
 	logger.Debug("running migration to remove duplicate keys")
 	// Run migration to remove duplicate keys before AutoMigrate
@@ -81,9 +81,6 @@ func newSqliteConfigStore(ctx context.Context, config *SQLiteConfig, logger sche
 	// Encrypt any plaintext rows if encryption is enabled
 	if err := s.EncryptPlaintextRows(ctx); err != nil {
 		return nil, fmt.Errorf("failed to encrypt plaintext rows: %w", err)
-	}
-	if err := FollowKeptLimits(ctx, db); err != nil {
-		return nil, err
 	}
 	return s, nil
 }

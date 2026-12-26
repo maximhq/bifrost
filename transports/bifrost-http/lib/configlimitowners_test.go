@@ -168,6 +168,7 @@ func TestAKindABuildAddsHasTheLimitsOfTheFile(t *testing.T) {
 				useLimits(t, config)
 			}))
 			require.Equal(t, created, f.writes)
+			require.NotContains(t, strings.Join(log.Warnings(), " "), "no owner has", "a club has what its entry names")
 
 			require.Equal(t, caps(100, 10, 3, 4), f.start(clubs, governance, func(config *Config) {
 				require.Len(t, config.GovernanceFileSync.RegisteredOwners, len(again))
@@ -190,8 +191,8 @@ func TestAKindABuildAddsHasTheLimitsOfTheFile(t *testing.T) {
 			require.Equal(t, map[string][]string{"chess: *": {"own 20/1d used 3"}},
 				f.start(`{"id": "chess", "name": "Chess", "budgets": [{"id": "own", "max_limit": 20, "reset_duration": "1d"}]}`, "", nil), "the entry names less")
 			require.Empty(t, f.start(`{"id": "chess", "name": "Chess"}`, "", nil), "the entry states nothing")
-			require.Empty(t, log.fatals)
-			require.Empty(t, aboutClubs(log.warnings))
+			require.Empty(t, log.Fatals())
+			require.Empty(t, aboutClubs(log.Warnings()))
 			require.Empty(t, aboutClubs(log.Errors()))
 		})
 	}
@@ -227,10 +228,10 @@ func TestAWrongEntryOfAKindABuildAddsIsSkipped(t *testing.T) {
 					require.Equal(t, want, f.start(good+","+tc.entry, "", func(config *Config) {
 						require.Equal(t, map[string]string{"chess": "Chess", "go": "Go"}, clubRows(t, config))
 					}), "start %d", i+1)
-					warnings := aboutClubs(log.warnings)
+					warnings := aboutClubs(log.Warnings())
 					require.Len(t, warnings, 1)
 					require.Contains(t, warnings[0], tc.warning)
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					require.Empty(t, aboutClubs(log.Errors()))
 				}
 			})
@@ -244,8 +245,8 @@ func TestABudgetWithoutAnIDOfAKindABuildAddsIsLeftOut(t *testing.T) {
 	f := newClubFile(t, "")
 	require.Equal(t, map[string][]string{"chess: *": {"own 10/1d used 0"}}, f.start(
 		`{"id": "chess", "name": "Chess", "budgets": [{"max_limit": 5, "reset_duration": "1M"}, {"id": "own", "max_limit": 10, "reset_duration": "1d"}]}`, "", nil))
-	require.Equal(t, []string{`config.json: a budget of club "chess" on "1M" is left out, because it has no ID`}, aboutClubs(log.warnings))
-	require.Empty(t, log.fatals)
+	require.Equal(t, []string{`config.json: a budget of club "chess" on "1M" is left out, because it has no ID`}, aboutClubs(log.Warnings()))
+	require.Empty(t, log.Fatals())
 }
 
 // TestAnEntryThatNamesABudgetOfASkippedOneStarts checks a club that names a budget only a skipped club states: it gets no
@@ -297,7 +298,7 @@ func TestWhoHasABudgetThatAKindABuildAddsStates(t *testing.T) {
 							useLimits(t, config)
 						}
 					}))
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					require.Contains(t, strings.Join(log.Errors(), "\n"), tc.loser+" has no budget from it")
 					used = 3
 				}
@@ -370,7 +371,7 @@ func TestALimitGoesToTheOwnerTheFileNames(t *testing.T) {
 						for start := range 3 {
 							require.Equal(t, want, f.start(clubs, governance, nil), "start %d", start+1)
 						}
-						require.Empty(t, log.fatals)
+						require.Empty(t, log.Fatals())
 					})
 				}
 			}
@@ -391,7 +392,7 @@ func TestAnAccessProfileAndTheFileOverAKindABuildAdds(t *testing.T) {
 		f.governor = governor
 		var rows map[string]string
 		limits := f.start(funded, "", func(config *Config) { rows = clubRows(t, config) })
-		require.Empty(t, log.fatals)
+		require.Empty(t, log.Fatals())
 		return f, log, limits, rows
 	}
 	gold := func(string) (string, error) { return "Gold", nil }
@@ -401,7 +402,7 @@ func TestAnAccessProfileAndTheFileOverAKindABuildAdds(t *testing.T) {
 		require.Empty(t, limits)
 		require.Equal(t, map[string]string{"chess": "Chess plays"}, rows)
 		require.Equal(t, []string{"update chess, keeps its limits"}, f.writes)
-		warnings := aboutClubs(log.warnings)
+		warnings := aboutClubs(log.Warnings())
 		require.Len(t, warnings, 1)
 		require.Contains(t, warnings[0], refused)
 		require.Empty(t, f.start(funded, "", nil))
@@ -423,7 +424,7 @@ func TestAnAccessProfileAndTheFileOverAKindABuildAdds(t *testing.T) {
 		require.Equal(t, map[string][]string{"chess: *": {"own 10/1d used 0"}}, limits)
 		require.Equal(t, map[string]string{"chess": "Chess plays calendar"}, rows)
 		require.Equal(t, []string{"update chess"}, f.writes)
-		require.Empty(t, aboutClubs(log.warnings))
+		require.Empty(t, aboutClubs(log.Warnings()))
 	})
 }
 
@@ -440,7 +441,7 @@ func TestAFailedSaveOfAKindABuildAddsStopsTheStart(t *testing.T) {
 		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableTeam{}).Count(&teams).Error)
 		require.Zero(t, teams)
 	}))
-	require.Equal(t, []string{`failed to sync governance config: failed to save club "chess": connection lost`}, log.fatals)
+	require.Equal(t, []string{`failed to sync governance config: failed to save club "chess": connection lost`}, log.Fatals())
 }
 
 // TestAClubGoneWhileItsEntryIsSavedIsTriedAgain checks that the sync starts over when the build finds no row to update.
@@ -457,5 +458,5 @@ func TestAClubGoneWhileItsEntryIsSavedIsTriedAgain(t *testing.T) {
 	clubs, governance := clubsWithLimits(100, 10, "")
 	require.Len(t, f.start(clubs, governance, nil)["chess: *"], 3)
 	require.Equal(t, []string{"create chess", "create chess"}, f.writes)
-	require.Empty(t, log.fatals)
+	require.Empty(t, log.Fatals())
 }
