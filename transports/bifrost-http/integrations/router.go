@@ -251,6 +251,9 @@ type BatchRetrieveResponseConverter func(ctx *schemas.BifrostContext, resp *sche
 // It takes a BifrostBatchCancelResponse and returns the format expected by the specific integration.
 type BatchCancelResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostBatchCancelResponse) (interface{}, error)
 
+// batchResultsJSONL is an already encoded result download, not a JSON value.
+type batchResultsJSONL []byte
+
 // BatchResultsResponseConverter is a function that converts BifrostBatchResultsResponse to integration-specific format.
 // It takes a BifrostBatchResultsResponse and returns the format expected by the specific integration.
 type BatchResultsResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostBatchResultsResponse) (interface{}, error)
@@ -2274,6 +2277,12 @@ func (g *GenericRouter) handleBatchRequest(ctx *fasthttp.RequestCtx, config Rout
 	}
 
 	lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, bifrostExtraFields)
+	if body, ok := response.(batchResultsJSONL); ok {
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetContentType("application/x-ndjson")
+		ctx.Response.SetBodyRaw(body)
+		return
+	}
 	g.sendSuccess(ctx, bifrostCtx, config.ErrorConverter, response, nil)
 }
 

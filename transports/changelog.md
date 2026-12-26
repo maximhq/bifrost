@@ -4,22 +4,7 @@
 ## 🔒 Security
 
 - **Passthrough default for virtual keys (breaking)** - A built-in provider with no passthrough policy now forwards only its inference routes to a caller with a virtual key: model calls (chat, completions, Responses, Messages, embeddings, audio, images, video generation, Gemini and Vertex model calls, including calls to a deployed Vertex endpoint such as a tuned model), the model list, and the routes that continue a run: Responses reads, cancels and deletes, Interactions reads, cancels and deletes, video reads, edits, extensions and remixes, and Veo operation polls. Video deletion is refused. Gemini routes are classified under the API version of the provider's configured base URL (v1beta by default), the version the request is sent to. Interactions carry no virtual-key ownership, so their continuation routes are open to any virtual key that knows the id. Management routes (files, uploads, fine-tuning, batches, vector stores, assistants, cached contents, voices, organization and account routes), any route Bifrost cannot classify, and a request that carries a method override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are refused with `403 passthrough_route_not_allowed`. Callers without a virtual key are unchanged. Custom providers keep the routes their own policy allows, subject to the new path, method override and host refusals for virtual keys. The two Codex routes sent on the caller's ChatGPT sign-in token, over HTTP or the Codex WebSocket, use no operator key and pass every policy unless they carry a method override; an Anthropic OAuth token now gets the default like any other virtual-key request, which keeps Claude Code's messages and token counting. Bedrock and SageMaker already forward only runtime operations and are unaffected. Azure (deployment model calls, `/openai/v1` Responses and Anthropic Messages), ElevenLabs (speech, transcription, sound and the model list) and Runware (inference tasks, its OpenAI- and Anthropic-compatible routes and decision models) get the same default; Azure moderations and image variations, ElevenLabs voices and Runware management tasks are refused. Explicit policies change in one way: a virtual key can no longer send an unrooted path, a method override or a request that names its own upstream host under them. Those refusals say what to remove; an unlisted route still says to add it to the allowed routes.
-  <Warning>
-  If virtual keys use management routes through passthrough, add an explicit `passthrough` policy to the existing provider entry before upgrading. Keep the entry's `keys` and other settings as they are: with `source_of_truth` set to config.json, an entry without its keys removes the stored keys. An explicit policy governs every caller, so list the inference routes too, or allow everything with `/**`:
-
-  ```json
-  "passthrough": {
-    "allowed_routes": [
-      { "methods": ["POST"], "path": "/v1/chat/completions" },
-      { "methods": ["POST"], "path": "/v1/responses" },
-      { "path": "/v1/files/**" },
-      { "path": "/v1/batches/**" }
-    ]
-  }
-  ```
-
-  An allowed route still passes governance's object ownership checks when `client.enforce_vk_object_ownership` is on (the default) and a config store is present: then listing files or reading another key's batch stays refused to a virtual key whatever the policy lists. During a rolling upgrade, nodes on the previous version keep forwarding every route to virtual keys until they are upgraded, so set the explicit policy before the first node upgrades, or upgrade every node before relying on the default.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.
 - **Session-cookie writes and WebSocket upgrades are accepted only from the dashboard origin** - A state-changing request or WebSocket upgrade whose only credential is the dashboard session cookie (or the setup session cookie) must now come from the gateway's own origin, so a page on another port or a sibling subdomain is not treated as the dashboard. Requests with an `Origin: null`, a foreign `Origin`, or a `Sec-Fetch-Site` naming another site get a 403. Requests authenticated by an `Authorization` header, a virtual key or the setup token header, and API clients that send no browser headers, are unaffected. A dashboard served from a different origin keeps working when that origin is listed exactly in `client_config.allowed_origins`; the bare `*` and wildcard patterns such as `https://*.example.com` do not count for this check, even though CORS still honors them. Behind a reverse proxy that rewrites the `Host` header, the dashboard's origin no longer matches the gateway's, so its writes pass only on the browser's `Sec-Fetch-Site: same-origin` header (older browsers without Fetch Metadata are refused): forward the original `Host`, or list the public dashboard origin in `allowed_origins`. The same rule now applies when the MCP sign-in page starts a per-user OAuth flow, which no longer trusts other localhost ports or wildcard patterns. In development the dashboard reaches the gateway through the Vite dev server's proxy (`/api/`, `/oauth2/device/verify`, `/ws`) on its own origin, and the proxy keeps the page's `Host` so WebSocket upgrades, which carry no `Sec-Fetch-Site`, still match.
 - **Dependency security updates** - `golang.org/x/net` 0.62.0 (CVE-2026-78661 excessive resource use parsing HTML, CVE-2026-97045 incorrect HTML rendering), `github.com/klauspost/compress` 1.20.3 (CVE-2026-116591 crash processing compressed data) and `github.com/andybalholm/brotli` 1.2.8 (CVE-2026-111497 excessive memory use decompressing data).
@@ -30,26 +15,14 @@
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
-  <Warning>
-  Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
-
-  ```json
-  "batch_s3_config": { "allow_any_bucket": true }
-  ```
-
-  Virtual-key batch jobs that set `role_arn` in `extra_params`: set that role as the key's `batch_role_arn`. Another caller role is refused with a 403.
-
-  In a cluster, upgrade every serving node before relying on the refusal: nodes still on the old version keep accepting any bucket.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **Bifrost User-Agent** - HTTP requests to provider APIs carry a `bifrost/<version>` User-Agent instead of the HTTP library default, so a provider can identify Bifrost traffic. A User-Agent a request already has is kept. Relay requests whose caller sends no User-Agent (or Go's default `Go-http-client/1.1`) carry it too, and on Bedrock Go's default is replaced as well. Sign-in token requests and WebSocket connections are not covered. Turn it off with `client.disable_bifrost_user_agent` or the new switch in the dashboard client settings; a change takes a restart (thanks [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)!)
 - **Model Routers** - Named model routers classify each request into SIMPLE, MEDIUM or COMPLEX with a semantic, decision-model or LLM classifier, and send each tier to its own weighted provider/model/key targets with fallbacks. A router takes the requests its routing matches (global, team, customer, virtual key or user scope, an optional CEL condition and a priority) after the routing rules run. Routers are managed from the new Routers section in the dashboard, under `/api/routing/model-routers`, or in config.json, and request logs record which router routed each request. The existing Complexity Router config keeps filling `complexity_tier` for routing rules unchanged, and the router page warns about routing rules that still read `complexity_tier`
 - **Complexity Router Phrase Suggestions** - A model router can sample its traffic, cluster it on a schedule within a spend budget and suggest phrases for each tier. The suggestions view shows their impact on past traffic, adds accepted phrases to the router, backfills its window from existing logs, and can classify a test statement against the router's tiers. Runs can also be started on demand through the API. The dashboard view is behind a feature flag
 - **Bifrost MCP Server** - `POST /v1/mcp` serves Bifrost's own HTTP API as MCP tools, so MCP clients such as Claude Code can manage a gateway and call its inference routes. Every tool call runs through the same auth and permission checks as a direct `/api` request. Configured with `client.bifrost_url`, `client.bifrost_mcp_allow_writes` (reads only by default) and `framework.pricing.openapi_url`, or `BIFROST_MCP_SPEC` for air-gapped installs
 - **Warp Management Actions** - Warp answers questions about the gateway's configuration and can create resources through the Bifrost MCP. Every write ends the turn with a confirmation card that shows the tool, its arguments and whether it is destructive, and runs only after the user confirms. Writes are off unless enabled in Warp settings. New endpoints shared with Warp: `GET /api/session/me`, user limit lookups, `GET /api/logs/search` (semantic search) and `GET /api/logs/{id}/trace`
 - **Claude Code Gateway Sign-In** - Claude Code can sign in to Bifrost with `/login` (Cloud gateway) at `<issuer_url>/gateway/claude-code`: device-code sign-in through the OAuth consent page (virtual key, user or anonymous), silent token refresh, Messages inference resolved to the approved virtual key, managed settings, and optional forwarding of Claude Code's OTLP telemetry to your collectors, stamped with the signed-in virtual key, team, customer or user. The consent page requires the code shown in the terminal and can deny a sign-in, users with no access are refused, and enabling a gateway or changing its managed settings needs an admin session. Configured under `oauth2_server_config.gateways.claude_code` or on the new Settings → Gateways page, independent of the MCP auth mode
-  <Warning>
-  The gateway reserves the `/gateway` route prefix. A `server.base_path` whose first segment is `gateway` is refused at startup, so move such a deployment to another prefix before upgrading.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **Realtime Speech and Live Sessions** - `/v1/realtime` serves Gemini Live on the Gemini API and Vertex AI, ElevenLabs Scribe and Soniox real-time transcription (`intent=transcription`). GenAI SDK clients in Vertex mode can open Live sessions on `/genai`. A new WebSocket at `/v1/audio/speech/stream` streams text in and audio back while the text is still arriving, billed once per session and logged with the full spoken text
 - **ElevenLabs Drop-In Routes** - ElevenLabs SDKs and raw clients can point at `{gateway}/elevenlabs` and send a Bifrost virtual key in `xi-api-key`: text-to-speech (with and without timestamps), the model list filtered to the key's models, and the native Scribe and text-to-dialogue WebSockets, with governance, logging and cost tracking. `/elevenlabs_passthrough` forwards any other ElevenLabs route
 - **Vertex Text-to-Speech** - Vertex serves `/v1/audio/speech` through Cloud Text-to-Speech (Chirp 3 HD and other Google voices) and through Gemini TTS models, including streaming for Gemini TTS
@@ -58,9 +31,7 @@
 - **Kimchi Provider** - New `kimchi` provider for chat, Responses, embeddings and list models (thanks [@arnasnn](https://github.com/arnasnn)!)
 - **MachGen Provider** - New `machgen` provider for MachGen's image and video models: text-to-image, image edit, and async video generation with retrieve and download, settled and priced by the video job sweeper. `/v1/models` lists the models each key can use, with their task types. Set up from the UI or `providers.machgen` in config.json (thanks [@nishkarsh-machgen](https://github.com/nishkarsh-machgen)!)
 - **Sarvam Token Factory v2** - Sarvam chat and model listing move to Token Factory v2, and Sarvam Prism serves `/v1/decisions` (thanks [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)!)
-  <Warning>
-  `sarvam-30b` is no longer served. Use `sarvam-105b`.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **Gemini Decisions** - Gemini decision models (`gemini-decision-*`) serve `/v1/decisions` natively, and a new `input_file` part carries PDFs, audio and video. Empty or mistyped input is rejected before the call (thanks [@Xytronix](https://github.com/Xytronix)!)
 - **Regex Key Aliases** - A key alias can be a `regex:` pattern over the requested model, with a `model_id` template that reuses its capture groups (for example `regex:(claude-.*)` → `global.anthropic.$1`), so one row aliases a whole model family. The model catalog resolves pattern aliases, and the key deployments table shows pattern rows
 - **Datasheet Overrides** - Model pricing and capabilities can be edited from a datasheet editor under Models, through new override endpoints or `datasheet_overrides` in config.json. Overrides are stored separately and survive every upstream datasheet sync
@@ -82,6 +53,62 @@
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
 
+## ⚠️ Breaking Changes
+
+- **Anthropic Message Batch downloads** - The Anthropic SDK now downloads results through Bifrost as JSONL. [@Constantine3](https://github.com/Constantine3)
+  <Warning>
+  Direct HTTP clients now receive a relative `results_url` and one JSON object per line. Append the path to your configured SDK base URL, including any deployment prefix and `/anthropic`, and read the response as JSONL. For a single JSON envelope, use `GET /v1/batches/{batch_id}/results?provider=anthropic`.
+  </Warning>
+- **Virtual-key passthrough** - Built-in providers restrict virtual keys to inference routes by default.
+  <Warning>
+  If virtual keys use management routes through passthrough, add an explicit `passthrough` policy to the existing provider entry before upgrading. Keep the entry's `keys` and other settings as they are: with `source_of_truth` set to config.json, an entry without its keys removes the stored keys. An explicit policy governs every caller, so list the inference routes too, or allow everything with `/**`:
+
+  ```json
+  "passthrough": {
+    "allowed_routes": [
+      { "methods": ["POST"], "path": "/v1/chat/completions" },
+      { "methods": ["POST"], "path": "/v1/responses" },
+      { "path": "/v1/files/**" },
+      { "path": "/v1/batches/**" }
+    ]
+  }
+  ```
+
+  An allowed route still passes governance's object ownership checks when `client.enforce_vk_object_ownership` is on (the default) and a config store is present: then listing files or reading another key's batch stays refused to a virtual key whatever the policy lists. During a rolling upgrade, nodes on the previous version keep forwarding every route to virtual keys until they are upgraded, so set the explicit policy before the first node upgrades, or upgrade every node before relying on the default.
+  </Warning>
+- **Bedrock S3 access** - Virtual-key requests that use S3 require an allowed bucket or an explicit opt-in to any bucket.
+  <Warning>
+  Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
+
+  ```json
+  "batch_s3_config": { "allow_any_bucket": true }
+  ```
+
+  Virtual-key batch jobs that set `role_arn` in `extra_params`: set that role as the key's `batch_role_arn`. Another caller role is refused with a 403.
+
+  In a cluster, upgrade every serving node before relying on the refusal: nodes still on the old version keep accepting any bucket.
+  </Warning>
+- **Gateway base path** - Bifrost now reserves the first path segment `gateway`.
+  <Warning>
+  The gateway reserves the `/gateway` route prefix. A `server.base_path` whose first segment is `gateway` is refused at startup, so move such a deployment to another prefix before upgrading.
+  </Warning>
+- **Sarvam models** - Token Factory v2 retires `sarvam-30b`.
+  <Warning>
+  `sarvam-30b` is no longer served. Use `sarvam-105b`.
+  </Warning>
+- **A2A push registrations** - The gateway treats callback credentials as literal values.
+  <Warning>
+  Push registrations stored by an earlier release whose token or credentials start with `env.` or `vault.` are suspended on upgrade: their deliveries dead-letter on the first attempt with an error asking the client to register the push configuration again. Stop every node on an earlier release, including delivery-only nodes, before upgraded nodes take traffic. Dead-lettered deliveries are not retried; clients read the task's current state and re-register with the same task ID and config ID. Bifrost does not delete the shared vault entries earlier releases wrote under `<vault prefix>/config_agent_push_configs/<agent>/`; remove them once no node runs an earlier release. A downgrade target before this release resolves stored secrets again: keep push notifications off on it by setting `"a2a_external_client_url": ""` explicitly (removing the key keeps a URL saved in the database), checking that every node shows no External Client URL and its push ingress returns `503`, and deleting pending push deliveries first.
+  </Warning>
+- **ElevenLabs speech alignment** - Character timestamps now use seconds in the Go SDK and JSON responses.
+  <Warning>
+  Breaking for Go SDK users: `SpeechAlignment.CharStartTimesMs` / `CharEndTimesMs` are renamed to `CharacterStartTimesSeconds` / `CharacterEndTimesSeconds`, and the JSON fields `char_*_times_ms` become `character_*_times_seconds`, in seconds.
+  </Warning>
+- **Plugin download hosts** - URL-based plugin downloads require an explicit host allowlist.
+  <Warning>
+  The allowlist is empty by default, so no plugin URL is fetched until its host is listed. Set `BIFROST_PLUGIN_URL_ALLOWLIST` (comma-separated hosts, `*.example.com` or `*`) before upgrading if you load plugins from a URL.
+  </Warning>
+
 ## 🐞 Fixed
 
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
@@ -89,9 +116,7 @@
 
 - **Anonymous Model Listing** - With auth enforced on inference, a model listing that presents no credential (`GET /v1/models`, `/openai/v1/models`, `/anthropic/v1/models`, `/genai/v1beta/models`) is refused once with the `virtual_key_required` 401 instead of being sent to every configured provider first, which logged one warning per provider for each anonymous request. The refusal no longer names a provider in `extra_fields.provider`
 - **A2A push callback secrets stay the caller's values** - The notification token and callback credentials a client registers for an Agent Gateway push callback are stored exactly as given and sent back as the caller's values (HTTP drops leading whitespace from a token header), even when they start with `env.` or `vault.`; the gateway no longer reads them as references to its own environment or vault, and never writes them to a vault. With an encryption key they are encrypted. On a deployment with vault writes and no encryption key, a registration that carries a token or credentials is refused (JSON-RPC invalid params, REST `400`, naming the encryption key); registrations without them still work. Configure the same encryption key on every node before sending push traffic: a node that cannot decrypt a registration's secrets dead-letters its deliveries with `encryption key unavailable or wrong`.
-  <Warning>
-  Push registrations stored by an earlier release whose token or credentials start with `env.` or `vault.` are suspended on upgrade: their deliveries dead-letter on the first attempt with an error asking the client to register the push configuration again. Stop every node on an earlier release, including delivery-only nodes, before upgraded nodes take traffic. Dead-lettered deliveries are not retried; clients read the task's current state and re-register with the same task ID and config ID. Bifrost does not delete the shared vault entries earlier releases wrote under `<vault prefix>/config_agent_push_configs/<agent>/`; remove them once no node runs an earlier release. A downgrade target before this release resolves stored secrets again: keep push notifications off on it by setting `"a2a_external_client_url": ""` explicitly (removing the key keeps a URL saved in the database), checking that every node shows no External Client URL and its push ingress returns `503`, and deleting pending push deliveries first.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **Longer Default MCP Tool Timeout** - The default MCP tool execution timeout is now 180 seconds instead of 30 in the server defaults, `config.schema.json` and the dashboard. Tools backed by mail, SSH or build servers routinely ran past 30 seconds and failed. The same default bounds a whole code mode script, so a script can now run for up to 180 seconds; an auth-failure or dead-session retry shares the call's budget, so a hung server holds one call for at most 180 seconds. A stored timeout is kept across the upgrade unless startup applies `config.json`: with the default `split` source of truth that happens only when the file's `mcp.tool_manager_config` or `client` section changed, and with `source_of_truth: "config.json"` on every start for the sections the file has; a timeout the file omits then becomes 180 seconds and dashboard edits are replaced. The Helm chart keeps rendering `"30s"`, which a `sourceOfTruth: config.json` install reapplies on every start. For a change that lasts, set the timeout in `config.json` or the chart values. The stored hash of a `config.json` with only `mcp.tool_manager_config` now covers just what the file sets, so a later change to a default no longer reads as a file edit
 - **Anthropic Passthrough Header Forwarding** - Claude Code API-key requests on `/v1/messages` now merge whitelisted Anthropic passthrough headers (`anthropic-beta`, `anthropic-version`, `anthropic-dangerous-direct-browser-access`) into existing `BifrostContextKeyExtraHeaders` instead of overwriting them, preserving headers forwarded via `header_filter_config.allowlist` (such as `User-Agent`) or `x-bf-eh-*`
 - **A2A Push Relay Startup** - The HTTP server initializes tracing before the relay's first cleanup, fixing a startup data race for programs that embed Bifrost
@@ -116,9 +141,7 @@
 - **Gemini Image Output Format** - `output_format` and `output_compression` map to Gemini image output options on Vertex, and the Gemini API no longer receives options it rejects (thanks [@carlreid](https://github.com/carlreid)!)
 - **Mistral Reasoning Effort** - `reasoning_effort` follows each Mistral model's ladder instead of being rewritten to `high`
 - **ElevenLabs Timestamps** - Speech `with_timestamps` returns character times instead of null (thanks [@abmorrill4](https://github.com/abmorrill4)!)
-  <Warning>
-  Breaking for Go SDK users: `SpeechAlignment.CharStartTimesMs` / `CharEndTimesMs` are renamed to `CharacterStartTimesSeconds` / `CharacterEndTimesSeconds`, and the JSON fields `char_*_times_ms` become `character_*_times_seconds`, in seconds.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **ElevenLabs WAV and Scribe Access** - Non-streaming `wav` speech returns a real WAV file, and Scribe transcription works with wildcard virtual keys
 - **Empty Transcriptions** - Transcribing silence with `text`, `srt` or `vtt` output returns empty text instead of a 500
 - **Unsupported Streaming Speech Models** - Streaming speech on OpenAI `tts-1` and `tts-1-hd` returns a 400 instead of a 500
@@ -148,9 +171,7 @@
 - **Log Filters** - Relay Logs filter values are read from the last 30 days, and MCP log team and customer filters match calls recorded under several of them
 - **Encoded Request Paths** - Transport plugins see the raw encoded path, so an encoded traversal cannot disguise the route
 - **Plugin Downloads** - URL-based plugins download only from hosts listed in `BIFROST_PLUGIN_URL_ALLOWLIST`, checked on every redirect
-  <Warning>
-  The allowlist is empty by default, so no plugin URL is fetched until its host is listed. Set `BIFROST_PLUGIN_URL_ALLOWLIST` (comma-separated hosts, `*.example.com` or `*`) before upgrading if you load plugins from a URL.
-  </Warning>
+  See Breaking Changes for upgrade instructions.
 - **Dashboard** - Log headers and the date picker fit on mobile, the upgrading screen appears only when the server confirms a chunk is gone, and the datasheet editor hides entries without a provider
 
 ## 🔧 Maintenance

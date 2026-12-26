@@ -776,6 +776,58 @@ func CreateAnthropicCountTokensRouteConfigs(pathPrefix string, handlerStore lib.
 	}
 }
 
+// prepareAnthropicBatch rewrites only the SDK-facing copy. The SDK resolves a
+// relative results_url against its configured base URL, which already includes
+// the deployment prefix and /anthropic. An absolute upstream URL bypasses both.
+func prepareAnthropicBatch(batch *anthropic.AnthropicBatchResponse, provider schemas.ModelProvider) {
+	if provider == schemas.Gemini {
+		batch.ID = strings.Replace(batch.ID, "batches/", "batches-", 1)
+	}
+	if batch.ResultsURL == nil || *batch.ResultsURL == "" {
+		return
+	}
+	id, err := providerUtils.EscapeResourceID(batch.ID, "batch_id")
+	if err != nil {
+		batch.ResultsURL = nil
+		return
+	}
+	batch.ResultsURL = schemas.Ptr("/v1/messages/batches/" + id + "/results")
+}
+
+// anthropicBatchResults encodes the rows returned by post-hooks. The SDK expects
+// one result per line, with any error inside the result object.
+func anthropicBatchResults(resp *schemas.BifrostBatchResultsResponse) (batchResultsJSONL, error) {
+	// JSONL has no envelope for parse errors. Never serve a partial download as complete.
+	if len(resp.ExtraFields.ParseErrors) > 0 {
+		return nil, errors.New("malformed Anthropic batch results")
+	}
+	var body batchResultsJSONL
+	for _, item := range resp.Results {
+		if item.Result == nil || item.Result.Type == "" || item.CustomID == "" {
+			return nil, errors.New("incomplete Anthropic batch result")
+		}
+		var row struct {
+			CustomID string `json:"custom_id"`
+			Result   struct {
+				*schemas.BatchResultData
+				Error json.RawMessage `json:"error,omitempty"`
+			} `json:"result"`
+		}
+		row.CustomID = item.CustomID
+		row.Result.BatchResultData = item.Result
+		if item.Error != nil {
+			row.Result.Error = json.RawMessage(item.Error.NativeErrorResponse)
+		}
+		line, err := providerUtils.MarshalSorted(row)
+		if err != nil {
+			return nil, err
+		}
+		body = append(body, line...)
+		body = append(body, '\n')
+	}
+	return body, nil
+}
+
 // CreateAnthropicBatchRouteConfigs creates route configurations for Anthropic Batch API endpoints.
 func CreateAnthropicBatchRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) []RouteConfig {
 	var routes []RouteConfig
@@ -853,10 +905,9 @@ func CreateAnthropicBatchRouteConfigs(pathPrefix string, handlerStore lib.Handle
 			return nil, errors.New("invalid batch create request type")
 		},
 		BatchCreateResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostBatchCreateResponse) (interface{}, error) {
-			if resp.ExtraFields.Provider == schemas.Gemini {
-				resp.ID = strings.Replace(resp.ID, "batches/", "batches-", 1)
-			}
-			return anthropic.ToAnthropicBatchCreateResponse(resp), nil
+			batch := anthropic.ToAnthropicBatchCreateResponse(resp)
+			prepareAnthropicBatch(batch, resp.ExtraFields.Provider)
+			return batch, nil
 		},
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return anthropic.ToAnthropicChatCompletionError(err)
@@ -893,15 +944,11 @@ func CreateAnthropicBatchRouteConfigs(pathPrefix string, handlerStore lib.Handle
 			return nil, errors.New("invalid batch list request type")
 		},
 		BatchListResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostBatchListResponse) (interface{}, error) {
-			if resp.ExtraFields.RawResponse != nil && resp.ExtraFields.Provider == schemas.Anthropic {
-				return resp.ExtraFields.RawResponse, nil
+			list := anthropic.ToAnthropicBatchListResponse(resp)
+			for i := range list.Data {
+				prepareAnthropicBatch(&list.Data[i], resp.ExtraFields.Provider)
 			}
-			if resp.ExtraFields.Provider == schemas.Gemini {
-				for i, batch := range resp.Data {
-					resp.Data[i].ID = strings.Replace(batch.ID, "batches/", "batches-", 1)
-				}
-			}
-			return anthropic.ToAnthropicBatchListResponse(resp), nil
+			return list, nil
 		},
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return anthropic.ToAnthropicChatCompletionError(err)
@@ -937,10 +984,9 @@ func CreateAnthropicBatchRouteConfigs(pathPrefix string, handlerStore lib.Handle
 			return nil, errors.New("invalid batch retrieve request type")
 		},
 		BatchRetrieveResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostBatchRetrieveResponse) (interface{}, error) {
-			if resp.ExtraFields.Provider == schemas.Gemini {
-				resp.ID = strings.Replace(resp.ID, "batches/", "batches-", 1)
-			}
-			return anthropic.ToAnthropicBatchRetrieveResponse(resp), nil
+			batch := anthropic.ToAnthropicBatchRetrieveResponse(resp)
+			prepareAnthropicBatch(batch, resp.ExtraFields.Provider)
+			return batch, nil
 		},
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return anthropic.ToAnthropicChatCompletionError(err)
@@ -1015,6 +1061,9 @@ func CreateAnthropicBatchRouteConfigs(pathPrefix string, handlerStore lib.Handle
 			return nil, errors.New("invalid batch results request type")
 		},
 		BatchResultsResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostBatchResultsResponse) (interface{}, error) {
+			if resp.Endpoint == schemas.BatchEndpointMessages || resp.ExtraFields.Provider == schemas.Anthropic {
+				return anthropicBatchResults(resp)
+			}
 			if resp.ExtraFields.RawResponse != nil {
 				return resp.ExtraFields.RawResponse, nil
 			}

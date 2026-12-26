@@ -93,6 +93,63 @@ func TestAnthropic(t *testing.T) {
 	})
 }
 
+func batchResultsProvider(t testing.TB, results string) *anthropic.AnthropicProvider {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(results))
+	}))
+	t.Cleanup(server.Close)
+	return anthropic.NewAnthropicProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+}
+
+func BenchmarkAnthropicBatchResults(b *testing.B) {
+	const row = `{"custom_id":"one","result":{"type":"succeeded","message":{"content":[{"type":"tool_use","input":{"record_id":9007199254740993,"count":7}}]}}}`
+	provider := batchResultsProvider(b, strings.Repeat(row+"\n", 64))
+	keys := []schemas.Key{{Value: *schemas.NewSecretVar("sk-ant-test")}}
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+	req := &schemas.BifrostBatchResultsRequest{BatchID: "msgbatch_1"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if resp, err := provider.BatchResults(ctx, keys, req); err != nil || resp == nil || len(resp.Results) != 64 {
+			b.Fatalf("failed to retrieve 64 rows: %v", err)
+		}
+	}
+}
+
+func TestAnthropicBatchResultsNativeFields(t *testing.T) {
+	const envelope = `{"type":"error","error":{"type":"invalid_request_error","message":"invalid input"},"request_id":"req_123"}`
+	provider := batchResultsProvider(t, `{"custom_id":"one","result":{"type":"errored","error":`+envelope+`}}
+{"custom_id":"two","result":{"type":"succeeded","message":{"usage":{"output_tokens":7}}}}`)
+	keys := []schemas.Key{{Value: *schemas.NewSecretVar("sk-ant-test")}}
+	for _, integration := range []string{"anthropic", "openai"} {
+		t.Run(integration, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, integration)
+			resp, err := provider.BatchResults(ctx, keys, &schemas.BifrostBatchResultsRequest{BatchID: "msgbatch_1"})
+			require.Nil(t, err)
+			require.Len(t, resp.Results, 2)
+			item := resp.Results[0]
+			require.True(t, item.Failed())
+			require.NotNil(t, item.Error)
+			require.NotNil(t, resp.Results[1].Result)
+			usage := resp.Results[1].Result.Message["usage"]
+			if integration == "anthropic" {
+				require.JSONEq(t, envelope, item.Error.NativeErrorResponse)
+				require.Equal(t, map[string]any{"output_tokens": json.Number("7")}, usage)
+			} else {
+				require.Empty(t, item.Error.NativeErrorResponse)
+				require.Equal(t, map[string]any{"output_tokens": float64(7)}, usage)
+			}
+			wire, marshalErr := json.Marshal(item)
+			require.NoError(t, marshalErr)
+			require.NotContains(t, string(wire), "req_123")
+		})
+	}
+}
+
 // A retrieve must send Anthropic's own auth headers, return the dated model an alias
 // resolves to, carry created_at as a Unix timestamp, surface an upstream 404, and refuse
 // a path-shaping id before anything is dispatched.
