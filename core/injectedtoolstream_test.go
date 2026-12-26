@@ -1435,6 +1435,58 @@ func TestInjectedResponsesStream_TruncatedIncompleteResponse(t *testing.T) {
 		require.Len(t, last.event.Response.Output, 1, "client call must survive while incomplete injected call stays hidden")
 		assert.Equal(t, "c1", *last.event.Response.Output[0].CallID)
 	})
+
+	t.Run("unnamed skeleton without output_item.done stays hidden on response.incomplete while releasing classified client call", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		sparseAdded := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("fc_pending"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		}
+		incompleteEv := r.ev(schemas.ResponsesStreamResponseTypeIncomplete)
+		incompleteEv.Response = &schemas.BifrostResponsesResponse{
+			ID:    schemas.Ptr("resp_1"),
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12},
+		}
+		customCall := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("ctc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("c1"),
+				Name:   schemas.Ptr("code_exec"),
+				ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{
+					Input: "print(1)",
+				},
+			},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, sparseAdded),
+			r.argsDelta(0, "fc_pending", `{"query":"secret`),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, customCall),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, customCall),
+			incompleteEv,
+		)
+		assert.False(t, s.continues())
+		for _, emit := range emits {
+			if emit.event.ItemID != nil {
+				assert.NotEqual(t, "fc_pending", *emit.event.ItemID, "unresolved skeleton delta must not reach client")
+			}
+			if emit.event.Item != nil && emit.event.Item.ID != nil {
+				assert.NotEqual(t, "fc_pending", *emit.event.Item.ID, "unresolved skeleton item must not reach client")
+			}
+		}
+		// Expect: response.created, custom call added (output_index 0), custom call done (output_index 0), response.incomplete.
+		require.Len(t, emits, 4)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeOutputItemAdded, emits[1].event.Type)
+		assert.Equal(t, 0, *emits[1].event.OutputIndex)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeOutputItemDone, emits[2].event.Type)
+		assert.Equal(t, 0, *emits[2].event.OutputIndex)
+		last := emits[len(emits)-1]
+		require.True(t, last.terminal)
+		require.Len(t, last.event.Response.Output, 1)
+		assert.Equal(t, "c1", *last.event.Response.Output[0].CallID)
+	})
 }
 
 func TestResponsesStream_GatewayToolSearchDropsClientCustomCall(t *testing.T) {

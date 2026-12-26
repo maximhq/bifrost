@@ -857,11 +857,14 @@ func (s *injectedResponsesStream) dropClientCalls() {
 }
 
 // releaseHeld sends the held events that still belong to the client, in arrival order.
+// Any item still routePending at turn end (for example on a truncated response.incomplete
+// without output_item.done) is discarded so an unresolved call that could be injected
+// never leaks to the client.
 func (s *injectedResponsesStream) releaseHeld() []responsesEmit {
 	var emits []responsesEmit
 	for _, ev := range s.held {
 		upstream, route, known := s.routeFor(ev)
-		if !known || route == routeDropped || route == routeInjected {
+		if !known || route == routeDropped || route == routeInjected || route == routePending {
 			continue
 		}
 		index := s.clientIndex(upstream)
