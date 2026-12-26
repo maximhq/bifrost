@@ -1014,3 +1014,57 @@ func TestPreRequestHooksDoneIsConsumedOnceAndNotInherited(t *testing.T) {
 		t.Fatal("the mark is consumed by the first take")
 	}
 }
+
+// TestRestrictCallerStorageLocations_PublicWritersNeverSetTheMark pins the storage restriction mark
+// as written only by governance's one-way setter. It is a reserved key, and no public writer sets
+// it, with reserved writes blocked or not. The key is named by its string value so this pin runs on
+// any build.
+func TestRestrictCallerStorageLocations_PublicWritersNeverSetTheMark(t *testing.T) {
+	key := BifrostContextKey("bifrost-restrict-caller-storage-locations")
+	if !isReservedKey(key) {
+		t.Error("the restrict-caller-storage-locations key must be a reserved key")
+	}
+	writers := map[string]func(*BifrostContext){
+		"SetValue":                 func(c *BifrostContext) { c.SetValue(key, true) },
+		"WithValue":                func(c *BifrostContext) { c.WithValue(key, true) },
+		"GetAndSetValue":           func(c *BifrostContext) { c.GetAndSetValue(key, true) },
+		"SetValueForRealtimeTurns": func(c *BifrostContext) { c.SetValueForRealtimeTurns(key, true) },
+		"updateValue":              func(c *BifrostContext) { c.updateValue(key, func(any) any { return true }) },
+	}
+	for _, blocked := range []bool{false, true} {
+		for name, write := range writers {
+			ctx := NewBifrostContext(context.Background(), NoDeadline)
+			if blocked {
+				ctx.BlockRestrictedWrites()
+			}
+			write(ctx)
+			if v := ctx.Value(key); v != nil {
+				t.Errorf("%s (reserved writes blocked: %v) wrote the storage restriction: got %v, want nil", name, blocked, v)
+			}
+			ctx.Cancel()
+		}
+	}
+}
+
+// BenchmarkSetValue measures the public write path, which checks every key against the storage
+// restriction mark and, while reserved writes are blocked, the reserved key set.
+func BenchmarkSetValue(b *testing.B) {
+	key := BifrostContextKey("bench-plain-key")
+	for _, blocked := range []bool{false, true} {
+		name := "writes open"
+		if blocked {
+			name = "reserved writes blocked"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := NewBifrostContext(context.Background(), NoDeadline)
+			defer ctx.Cancel()
+			if blocked {
+				ctx.BlockRestrictedWrites()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.SetValue(key, true)
+			}
+		})
+	}
+}
