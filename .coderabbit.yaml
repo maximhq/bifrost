@@ -95,6 +95,15 @@ reviews:
         filter (grant.LimitsFrom) or it will record limits that were never charged.
         Do not flag existing call sites a PR leaves untouched, and do not flag the governance plugin keeping these
         keys populated for readers that have not moved to the Grant yet.
+    - path: "tests/lint/{rawmaps,managersplit}/allowlist.txt"
+      instructions: |
+        Rule: Allowlist changes need the owner's approval first (AGENTS.md section of that name).
+
+        Flag every line the PR adds, edits or removes in this file, however good its reason reads, unless the PR
+        description lists that exact change, its group and reason included, and names the repository owner who approved
+        it. A general statement that the owner approved is not enough. Ask for the owner's approval in the comment, and say
+        what the code would need to change to do without the entry. Do not judge the reason acceptable on the owner's
+        behalf, and never suggest adding an entry here as the fix for a finding in another file.
     - path: "**/*.go"
       instructions: |
         Rule: Data lives in the live store (AGENTS.md "Data lives in the live store", skill .claude/skills/live-store/SKILL.md).
@@ -107,7 +116,7 @@ reviews:
           a miss means the row does not exist), a cache (only what was asked for; a miss means go fetch), or a table
           (what the process writes itself; a miss means nothing was written yet; state keyed by a record uses NewTable with KeyedBy).
         - Components keep only handles (connections, goroutines, locks, compiled programs) and per-request buffers.
-        - A map that genuinely cannot move must be added to tests/lint/rawmaps/allowlist.txt with its group and a reason;
+        - A map that genuinely cannot move needs an entry in tests/lint/rawmaps/allowlist.txt, approved by the owner first;
           TestRepositoryKeepsDataInTheLiveStore fails otherwise.
         In-flight working state is allowed in a map: state for one request, stream or run, keyed by its request, stream
         or job ID and removed when that ends (stream accumulators, pending log entries, traces being built, running jobs),

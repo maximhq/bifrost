@@ -149,3 +149,42 @@ func TestReplayImpactJudgesTheDraftAtItsOwnFloor(t *testing.T) {
 		assert.Equal(t, none, c.To)
 	}
 }
+
+// A sample of the window is uniform, holds each request at most once, never
+// reaches outside the window, and says how many the window held.
+func TestSampleCapturedTakesAUniformSampleOfTheWindow(t *testing.T) {
+	now := time.Now()
+	space := &fakeSpace{}
+	space.add("inside", 0, 10, now.Add(-30*time.Minute))
+	space.add("before", 1, 3, now.Add(-3*time.Hour))
+
+	ids, total, err := SampleCaptured(context.Background(), space, now.Add(-time.Hour), now, 4, 1)
+	require.NoError(t, err)
+	assert.Equal(t, 10, total)
+	require.Len(t, ids, 4)
+	seen := map[string]bool{}
+	for _, id := range ids {
+		assert.Contains(t, id, "inside-")
+		assert.False(t, seen[id], "a request is sampled at most once")
+		seen[id] = true
+	}
+
+	all, total, err := SampleCaptured(context.Background(), space, now.Add(-time.Hour), now, 20, 1)
+	require.NoError(t, err)
+	assert.Equal(t, 10, total)
+	assert.Len(t, all, 10, "a window smaller than the sample is taken whole")
+
+	// Every request is as likely to be sampled as any other.
+	counts := map[string]int{}
+	for seed := range int64(2000) {
+		ids, _, err := SampleCaptured(context.Background(), space, now.Add(-time.Hour), now, 2, seed)
+		require.NoError(t, err)
+		for _, id := range ids {
+			counts[id]++
+		}
+	}
+	require.Len(t, counts, 10)
+	for id, n := range counts {
+		assert.InDelta(t, 400, n, 80, "%s is sampled about 2 in 10 times", id)
+	}
+}

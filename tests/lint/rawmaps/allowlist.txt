@@ -161,6 +161,7 @@ lockedmap	plugins/routing	complexitySuggestions.cancelled	inflight: suggestion r
 lockedmap	plugins/routing	complexitySuggestions.inline	inflight: suggestion runs in flight
 lockedmap	plugins/routing	complexitySuggestions.inlineCancels	handle: cancel funcs of suggestion runs in flight
 lockedmap	plugins/routing	decisionTierDecider.criteria	inflight: one suggestion run's immutable criteria, built per run
+lockedmap	plugins/routing/complexity	DecisionSuggestionSpace.tiers	inflight: one suggestion run's logged tiers for its window, on the space built per run
 lockedmap	plugins/routing/complexity	RequestCapture.forgottenIDs	inflight: captured requests being forgotten
 lockedmap	plugins/routing/complexity	RequestCapture.pending	inflight: captures pending a write
 lockedmap	plugins/routing/complexity	SemanticClassifier.deleting	inflight: namespace deletes in flight

@@ -30,7 +30,7 @@ func permitWithProviders(permitType grant.PermitType, id, name string, providers
 			KeyIDs:        []string{"*"},
 		})
 	}
-	return grant.NewPermit(permitType, id, name, true, false, providerPermits, nil)
+	return grant.NewPermit(permitType, id, name, true, false, grant.WithProviderPermits(providerPermits))
 }
 
 // ---------------------------------------------------------------------------
@@ -705,9 +705,9 @@ func TestResolveAccess(t *testing.T) {
 
 	t.Run("a store answering with intersecting levels caps the caller's permits", func(t *testing.T) {
 		// The key allows every openai model and the team only one, so only that one is left.
-		team := grant.NewPermit(grant.PermitTeamAccessProfile, "t1", "Team", true, false, []schemas.ProviderPermit{{
+		team := grant.NewPermit(grant.PermitTeamAccessProfile, "t1", "Team", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 			Provider: "openai", AllowedModels: []string{"gpt-4o-mini"}, KeyIDs: []string{"*"},
-		}}, nil, grant.WithLevel(1))
+		}}), grant.WithLevel(1))
 		store := &permitStore{above: []schemas.Permit{team}, levelMode: grant.Intersect}
 		plugin := newAccessTestPlugin(t, vk, store)
 
@@ -1752,7 +1752,7 @@ func TestEvaluateJudgesEveryPermit(t *testing.T) {
 
 	scopingIn := func(isActive, isExpired bool) *permitStore {
 		providers := permitWithProviders("scope", "s1", "Scope", "openai").ProviderPermits()
-		scoping := grant.NewPermit("scope", "s1", "Scope", isActive, isExpired, providers, nil)
+		scoping := grant.NewPermit("scope", "s1", "Scope", isActive, isExpired, grant.WithProviderPermits(providers))
 		return &permitStore{baseOverride: base, scoping: scoping, mode: grant.Intersect}
 	}
 
