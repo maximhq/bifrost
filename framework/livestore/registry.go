@@ -3,6 +3,7 @@ package livestore
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -214,13 +215,20 @@ type Singletons struct {
 // singletons from the database, or LoadRecords from config.json when there is none, and the views
 // follow every publish, the load included. A build that adds kinds registers them on the returned
 // store before either runs.
+// It fails when WithHooks was given a nil hook.
 func New(opts ...StoreOption) (*Store, error) {
 	var o storeOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
+	for i, h := range o.hooks {
+		if h == nil {
+			return nil, fmt.Errorf("livestore: WithHooks was given a nil hook (hook %d of %d)", i+1, len(o.hooks))
+		}
+	}
 	s := newStore()
 	s.kindOptions = o.kinds
+	s.hooks = o.hooks
 	cols, err := registerCollections(s, &o)
 	if err != nil {
 		return nil, err
@@ -294,10 +302,23 @@ func ModelConfigScope(parent Kind, scope string, toParent, toScope func(string) 
 }
 
 // storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
-// (LimitOwners) and the options it adds to kinds (KindOptions).
+// (LimitOwners), the options it adds to kinds (KindOptions) and the hooks the store calls as its
+// memory changes (WithHooks).
 type storeOptions struct {
 	limits registry.LimitReads
 	kinds  map[Kind][]any
+	hooks  []Hook
+}
+
+// WithHooks gives the store hooks, which it calls as Hook says for as long as it lives; they cannot
+// be changed or removed afterwards. Each call adds its hooks after those of the calls before it, so
+// WithHooks(a), WithHooks(b) and WithHooks(a, b) both give a then b, and the store calls them in
+// that order. New fails on a nil hook. New sets the store's hooks before it returns and nothing
+// changes them after, so the store reads them without a lock.
+func WithHooks(hooks ...Hook) StoreOption {
+	return func(o *storeOptions) {
+		o.hooks = append(o.hooks, hooks...)
+	}
 }
 
 // KindOptions adds opts to the registration of kind, for a build that links its own kinds to a kind
