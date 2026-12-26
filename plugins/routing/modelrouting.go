@@ -115,6 +115,7 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 	}
 
 	provider, model := arrivedProvider, arrivedModel
+	now := time.Now()
 	var (
 		last  *routerChoice       // the last router's choice, the one applied
 		fired map[string]struct{} // chained routers that have chosen already, by their own fire key and their rule's
@@ -131,7 +132,7 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
 				fmt.Sprintf("Chain step %d: re-evaluating with provider=%s, model=%s", step, provider, model))
 		}
-		choice, tookThisPass, err := p.walkModelRouters(ctx, req, scope, provider, model, largePayload, fired)
+		choice, tookThisPass, err := p.walkModelRouters(ctx, req, scope, provider, model, now, largePayload, fired)
 		took = took || tookThisPass
 		if err != nil {
 			p.logger.Error("failed to match model routers: %v", err)
@@ -178,6 +179,7 @@ func (p *RoutingPlugin) walkModelRouters(
 	scope rules.GovernanceScope,
 	provider schemas.ModelProvider,
 	model string,
+	now time.Time,
 	largePayload bool,
 	fired map[string]struct{},
 ) (choice *routerChoice, took bool, err error) {
@@ -193,6 +195,7 @@ func (p *RoutingPlugin) walkModelRouters(
 		// Read for the provider and model of this pass, so a chained
 		// router's choice is tested against its own budget and limits.
 		BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model, nil, nil, nil),
+		Now:                      now,
 	}
 	// A router that fired is passed over by its own id, which needs no record, so one
 	// whose record is deleted during the walk is passed over too. A router whose

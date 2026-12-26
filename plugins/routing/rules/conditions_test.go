@@ -2,6 +2,7 @@ package rules
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -846,6 +847,9 @@ func TestModelRouterConditionsCompile(t *testing.T) {
 		{expr: "headers['x-tier'] == 'premium'", program: true},
 		{expr: "tokens_used >= 80.0", program: true},
 		{expr: "budget_used < 100.0", program: true},
+		{expr: "now.getHours() == 23 && now.getMinutes() >= 15", program: true},
+		{expr: "now >= timestamp('2026-01-01T00:00:00Z')", program: true},
+		{expr: "now == 'x'", err: true},
 		{expr: "model == 'gpt-4o' && team_name == 'premium' && tokens_used >= 80.0", program: true},
 		{expr: "", program: false},
 		{expr: "model == gpt-4o'", err: true},
@@ -930,4 +934,104 @@ func BenchmarkBuildScopeChain(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestEvaluateCELExpression_TimeBasedRouting verifies UTC time-window evaluation using the now
+// timestamp variable across boundary minutes, midnight wrap-around, day-of-week checks,
+// non-UTC input locations, and the zero-time default.
+func TestEvaluateCELExpression_TimeBasedRouting(t *testing.T) {
+	matcher := newTestModelRouterMatcher(t)
+
+	evalAt := func(t *testing.T, program cel.Program, model string, at time.Time) bool {
+		t.Helper()
+		vars, err := extractRoutingVariables(&EvaluationContext{Model: model, Now: at})
+		require.NoError(t, err)
+		matched, err := evaluateCELExpression(program, vars)
+		require.NoError(t, err)
+		return matched
+	}
+
+	t.Run("daily window 23:15-00:00 UTC", func(t *testing.T) {
+		program, err := matcher.compile("model == 'deepseek' && now.getHours() == 23 && now.getMinutes() >= 15")
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name string
+			at   time.Time
+			want bool
+		}{
+			{name: "before window 23:14:59 UTC", at: time.Date(2026, 12, 27, 23, 14, 59, 0, time.UTC), want: false},
+			{name: "window start 23:15:00 UTC", at: time.Date(2026, 12, 27, 23, 15, 0, 0, time.UTC), want: true},
+			{name: "window end 23:59:59 UTC", at: time.Date(2026, 12, 27, 23, 59, 59, 0, time.UTC), want: true},
+			{name: "after midnight 00:00:00 UTC", at: time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC), want: false},
+			{name: "midday 12:30:00 UTC", at: time.Date(2026, 12, 27, 12, 30, 0, 0, time.UTC), want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, evalAt(t, program, "deepseek", tc.at))
+			})
+		}
+	})
+
+	t.Run("midnight wrap-around 23:15-01:30 UTC", func(t *testing.T) {
+		expr := "(now.getHours() * 60 + now.getMinutes()) >= 23 * 60 + 15 || (now.getHours() * 60 + now.getMinutes()) < 1 * 60 + 30"
+		program, err := matcher.compile(expr)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name string
+			at   time.Time
+			want bool
+		}{
+			{name: "23:14 UTC", at: time.Date(2026, 12, 27, 23, 14, 0, 0, time.UTC), want: false},
+			{name: "23:15 UTC", at: time.Date(2026, 12, 27, 23, 15, 0, 0, time.UTC), want: true},
+			{name: "23:59 UTC", at: time.Date(2026, 12, 27, 23, 59, 0, 0, time.UTC), want: true},
+			{name: "00:00 UTC", at: time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC), want: true},
+			{name: "01:29 UTC", at: time.Date(2026, 12, 28, 1, 29, 0, 0, time.UTC), want: true},
+			{name: "01:30 UTC", at: time.Date(2026, 12, 28, 1, 30, 0, 0, time.UTC), want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, evalAt(t, program, "deepseek", tc.at))
+			})
+		}
+	})
+
+	t.Run("day of week in UTC", func(t *testing.T) {
+		// CEL getDayOfWeek() uses 0 = Sunday .. 6 = Saturday.
+		program, err := matcher.compile("now.getDayOfWeek() in [1, 2, 3, 4, 5]")
+		require.NoError(t, err)
+
+		// 2026-12-27 is Sunday, 2026-12-28 is Monday.
+		assert.False(t, evalAt(t, program, "deepseek", time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)))
+		assert.True(t, evalAt(t, program, "deepseek", time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)))
+	})
+
+	t.Run("non-UTC location normalizes to UTC", func(t *testing.T) {
+		program, err := matcher.compile("now.getHours() == 23 && now.getMinutes() == 15")
+		require.NoError(t, err)
+
+		plus8 := time.FixedZone("UTC+8", 8*3600)
+		// 2026-12-28 07:15:00+08:00 == 2026-12-27 23:15:00 UTC
+		assert.True(t, evalAt(t, program, "deepseek", time.Date(2026, 12, 28, 7, 15, 0, 0, plus8)))
+	})
+
+	t.Run("zero Now defaults to current UTC time", func(t *testing.T) {
+		vars, err := extractRoutingVariables(&EvaluationContext{Model: "deepseek"})
+		require.NoError(t, err)
+
+		got, ok := vars["now"].(time.Time)
+		require.True(t, ok)
+		assert.Equal(t, time.UTC, got.Location())
+		assert.WithinDuration(t, time.Now().UTC(), got, time.Second)
+	})
+
+	t.Run("matcher priority falls through outside time window", func(t *testing.T) {
+		m := newTestModelRouterMatcher(t)
+		require.NoError(t, m.Set("window", "Window", routerRouting("global", "", 1, "model == 'deepseek' && now.getHours() == 23 && now.getMinutes() >= 15")))
+		require.NoError(t, m.Set("default", "Default", routerRouting("global", "", 2, "model == 'deepseek'")))
+
+		assert.Equal(t, "default", matchID(t, m, &EvaluationContext{Model: "deepseek", Now: time.Date(2026, 12, 27, 23, 14, 59, 0, time.UTC)}))
+		assert.Equal(t, "window", matchID(t, m, &EvaluationContext{Model: "deepseek", Now: time.Date(2026, 12, 27, 23, 15, 0, 0, time.UTC)}))
+		assert.Equal(t, "window", matchID(t, m, &EvaluationContext{Model: "deepseek", Now: time.Date(2026, 12, 27, 23, 59, 59, 0, time.UTC)}))
+		assert.Equal(t, "default", matchID(t, m, &EvaluationContext{Model: "deepseek", Now: time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)}))
+	})
 }

@@ -553,3 +553,26 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", "router", fallbacks)
 	}
 }
+
+// TestPreRequestHook_TimeBasedRouterEvaluatesNow verifies that PreRequestHook supplies the
+// request evaluation timestamp through applyModelRouters and walkModelRouters so CEL conditions
+// referencing now match during live request routing.
+func TestPreRequestHook_TimeBasedRouterEvaluatesNow(t *testing.T) {
+	plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Time Router",
+		"model == 'deepseek' && now.getHours() >= 0 && now.getHours() <= 23 && now.getMinutes() >= 0 && now.getMinutes() <= 59",
+		configstoreTables.TableModelRouterTarget{
+			Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-sonnet-4"), Weight: 1,
+		},
+	)
+
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "deepseek"},
+	}
+	_, scoped := restrictedContext()
+	require.NoError(t, plugin.PreRequestHook(scoped, req))
+
+	provider, model, _ := req.GetRequestFields()
+	assert.Equal(t, schemas.Anthropic, provider)
+	assert.Equal(t, "claude-sonnet-4", model)
+}

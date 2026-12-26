@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -54,6 +55,7 @@ type EvaluationContext struct {
 	QueryParams              map[string]string                    // Query parameters for dynamic routing
 	BudgetAndRateLimitStatus *governance.BudgetAndRateLimitStatus // Budget and rate limit status by provider/model
 	ComputeComplexity        func() *complexity.ComplexityResult  // Lazy complexity computation; called at most once when a rule references "complexity_tier"
+	Now                      time.Time                            // Request evaluation timestamp; zero defaults to time.Now().UTC()
 }
 
 // GovernanceStore is the slice of governance state router conditions read: the virtual key
@@ -194,6 +196,12 @@ func extractRoutingVariables(ctx *EvaluationContext) (map[string]interface{}, er
 	// once it has taken the request. Set so every declared variable has a value.
 	variables["complexity_tier"] = ""
 
+	now := ctx.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	variables["now"] = now.UTC()
+
 	return variables, nil
 }
 
@@ -307,5 +315,8 @@ func createCELEnvironment() (*cel.Env, error) {
 		// Complexity tier. When analysis is unavailable, evaluation marks this
 		// variable as CEL unknown so complexity-dependent predicates do not match.
 		cel.Variable("complexity_tier", cel.StringType),
+
+		// Current UTC timestamp for time-based routing conditions.
+		cel.Variable("now", cel.TimestampType),
 	)
 }
