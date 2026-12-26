@@ -441,6 +441,9 @@ const OAS08 = folder("OAS-08 Registration bounds", `Setup: ${BOTH}.`, withMode("
   regRaw("OAS-08", "33 redirect_uris are rejected", regBodyPre(`{ redirect_uris: (function () { var a = []; for (var i = 0; i < 33; i++) { a.push('http://127.0.0.1:' + (9000 + i) + '/cb'); } return a; })() }`), [A.status(400), O.error("invalid_redirect_uri"), O.desc("at most 32")]),
   regRaw("OAS-08", "a 2049-byte redirect_uri is rejected", regBodyPre(`{ redirect_uris: ['http://127.0.0.1:9999/' + ${repeatA(2049 - "http://127.0.0.1:9999/".length)}] }`), [A.status(400)]),
   regRaw("OAS-08", "empty redirect_uris are rejected", regBodyPre(`{ redirect_uris: [] }`), [A.status(400), O.descEquals("redirect_uris is required")]),
+  // Validation runs before the per-address registration count, so a request that is not a valid
+  // registration is told what is wrong whatever the count; the Go test pins that it is not counted.
+  request("OAS-08", "a body with no redirect_uris is rejected", "POST", "/oauth2/register", { noAuth: true, body: { client_name: "OAS-08 client" }, asserts: [A.status(400), O.error("invalid_redirect_uri"), O.descEquals("redirect_uris is required")] }),
   request("OAS-08", "a malformed body is rejected", "POST", "/oauth2/register", { noAuth: true, raw: "{", asserts: [A.status(400), O.error("invalid_request")] }),
   regRaw("OAS-08", "a 2048-byte client_name is accepted", regBodyPre(`{ client_name: ${repeatA(2048)}, redirect_uris: [${lit(LOOPBACK_CB)}] }`), [A.status(201)]),
 ]));
