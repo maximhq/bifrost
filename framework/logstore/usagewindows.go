@@ -18,7 +18,8 @@ type UsageWindowKey struct {
 }
 
 // UsageWindow is one counter of a limit with windows the totals follow. A row counts for it when it names the
-// counter's limit and consumer in limit_refs and its timestamp is not older than Since.
+// counter's limit and consumer in limit_refs and its timestamp is not older than Since; a zero Since has no start,
+// so the reads are not bounded by time at all.
 //
 // BudgetID and RateLimitID are set for a counter that continues a budget or a rate limit: a row logged before the
 // change names those instead. Its cost counts for the budget's counter, its tokens and requests for the rate
@@ -44,16 +45,17 @@ type WindowUsage struct {
 	Requests int64
 }
 
-// windowTotal is the running total of one counter of a limit with windows. cut is nil while it is followed. Once it
-// is retired on a store with sparse cuts, cut is the number each table was read up to, as retiredCounter's is.
+// windowTotal is the running total of one counter. cut is nil while it is followed. Once it is retired on a store with
+// sparse cuts, cut is the number each table was read up to, which its batch's value covers.
 type windowTotal struct {
 	UsageWindow
+	// since is Since as Unix nanoseconds, or unboundedSince.
 	since int64
 	usage WindowUsage
 	cut   map[string]int64
 }
 
-// usageWindows is the part of UsageTotals that follows limits with windows.
+// usageWindows is the counters of UsageTotals, by what a row can name them with.
 type usageWindows struct {
 	byKey       map[UsageWindowKey]*windowTotal
 	byRef       map[schemas.LimitRef][]*windowTotal // an entry with no counters is a ref the discoverer knows none for
@@ -157,13 +159,10 @@ func (w *usageWindows) charge(row *UsageRow, fn func(total *windowTotal, used Wi
 		return
 	}
 	stamp := row.Timestamp.UnixNano()
-	tokens := func(total *windowTotal) int64 {
-		return int64(row.valueFor(UsageRateLimitTokens, total.ExcludeCachedReads))
-	}
 	for _, ref := range row.LimitRefs {
 		for _, total := range w.byRef[ref] {
 			if stamp >= total.since {
-				fn(total, WindowUsage{Cost: row.Cost, Tokens: tokens(total), Requests: row.Requests})
+				fn(total, WindowUsage{Cost: row.Cost, Tokens: row.tokensFor(total.ExcludeCachedReads), Requests: row.Requests})
 			}
 		}
 	}
@@ -177,7 +176,7 @@ func (w *usageWindows) charge(row *UsageRow, fn func(total *windowTotal, used Wi
 	for _, id := range row.RateLimitIDs {
 		for _, total := range w.byRateLimit[id] {
 			if stamp >= total.since && !slices.Contains(row.LimitRefs, total.ref()) {
-				fn(total, WindowUsage{Tokens: tokens(total), Requests: row.Requests})
+				fn(total, WindowUsage{Tokens: row.tokensFor(total.ExcludeCachedReads), Requests: row.Requests})
 			}
 		}
 	}
@@ -196,16 +195,6 @@ func (w *usageWindows) retired(row *UsageRow) []LateUsage {
 	return out
 }
 
-// Windows calls fn with every followed counter of a limit with windows, the discovered ones included, and what the
-// logs say it is, in no order.
-func (t *UsageTotals) Windows(fn func(window UsageWindow, usage WindowUsage)) {
-	for _, total := range t.windows.byKey {
-		if total.cut == nil {
-			fn(total.UsageWindow, total.usage)
-		}
-	}
-}
-
 // WindowValue returns what the logs say a counter is for its window, and whether the counter is followed.
 func (t *UsageTotals) WindowValue(key UsageWindowKey) (usage WindowUsage, since time.Time, ok bool) {
 	total, ok := t.windows.byKey[key]
@@ -215,7 +204,11 @@ func (t *UsageTotals) WindowValue(key UsageWindowKey) (usage WindowUsage, since 
 	return total.usage, windowStart(total.since), true
 }
 
-// RetireWindows is Retire for the counters of limits with windows of one batch.
+// RetireWindows stops following the counters of one batch, so rows read from now on do not count for them. On a store
+// with sparse cuts it keeps each counter's window start, so a row the late sweep finds can still be charged to it, and the
+// number each table was read up to, the cut the batch's values cover. A store with dense cuts never queues a sweep, so
+// the entries are freed. The caller retires counters right after the CatchUp whose values it installed, with no CatchUp
+// in between.
 func (t *UsageTotals) RetireWindows(keys ...UsageWindowKey) {
 	w := &t.windows
 	var cut map[string]int64

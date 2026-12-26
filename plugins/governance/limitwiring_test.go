@@ -232,24 +232,17 @@ func TestStatusReadsTheFullestWindow(t *testing.T) {
 	require.Equal(t, BudgetAndRateLimitStatus{BudgetPercentUsed: 75, RateLimitTokenPercentUsed: 60, RateLimitRequestPercentUsed: 50}, *status)
 }
 
-// The tracker's periodic pass and its startup pass each start the next period of an ended window.
-func TestTheTrackersResetPassesStartTheNextPeriodOfAWindow(t *testing.T) {
+// The tracker's pass starts the next period of an ended window.
+func TestTheTrackersResetPassStartsTheNextPeriodOfAWindow(t *testing.T) {
 	plugin, store := newWindowPlugin(t)
-	configStore, _ := harnessDBs.Load(store.live)
-	plugin.tracker.configStore = configStore.(configstore.ConfigStore) // the startup pass runs only with one
 	putWindow(t, store.LocalGovernanceStore, "l", nil, nil, schemas.Ptr(int64(1)))
 	// The window is an hour old, so a day-long period begun before it has ended.
 	ended := CounterState{TotalUsage: CounterUsage{Requests: 1}, Start: time.Now().Add(-48 * time.Hour).UnixNano()}
-	for name, pass := range map[string]func(){
-		"periodic": func() { plugin.tracker.resetExpiredCounters(context.Background()) },
-		"startup":  func() { require.NoError(t, plugin.tracker.PerformStartupResets(context.Background())) },
-	} {
-		holdCounter(store.LocalGovernanceStore, CounterKey{WindowID: "l"}, ended)
-		pass()
-		got := counterOf(t, store.LocalGovernanceStore, "l", schemas.LimitRef{})
-		require.Zero(t, got.TotalUsage, name)
-		require.Greater(t, got.Start, ended.Start, name)
-	}
+	holdCounter(store.LocalGovernanceStore, CounterKey{WindowID: "l"}, ended)
+	plugin.tracker.resetExpiredCounters(context.Background())
+	got := counterOf(t, store.LocalGovernanceStore, "l", schemas.LimitRef{})
+	require.Zero(t, got.TotalUsage)
+	require.Greater(t, got.Start, ended.Start)
 }
 
 // Every path records the counters it was charged to, two consumers of one limit as two, and an attempt

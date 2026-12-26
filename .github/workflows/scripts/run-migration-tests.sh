@@ -6826,9 +6826,7 @@ compare_postgres_snapshots() {
       local table_ignore_columns="$ignore_columns"
       if [ "$table" = "governance_budgets" ]; then
         # virtual_key_id, provider_config_id, team_id: new FK columns added by multi-budget migration
-        # current_usage: DumpBudgets runs on every startup and writes the float64 value back,
-        #   changing the DECIMAL column representation (e.g. 100.00 → 100) without changing the value
-        table_ignore_columns="$table_ignore_columns virtual_key_id provider_config_id team_id current_usage"
+        table_ignore_columns="$table_ignore_columns virtual_key_id provider_config_id team_id"
       fi
       # tool_sync_interval: migrationConvertMCPClientToolSyncIntervalMinutesToSeconds converts
       # legacy minute values to seconds (e.g. 5 → 300), so this column intentionally changes.
@@ -6921,39 +6919,6 @@ compare_postgres_snapshots() {
         print out
       }
     ' | sort > "$after_comparable"
-
-    # governance_rate_limits: ratelimit-migration-test-1 has a 1-minute reset window, so
-    # PerformStartupResets may legitimately zero its usage counters and advance its
-    # last_reset timestamps on startup. Blank out only those four fields for that one row
-    # (on both sides) instead of skipping the whole row, so immutable fields like
-    # token_max_limit / token_reset_duration are still verified for it. ratelimit-migration-test-2
-    # (1-day window, never expected to reset) is compared unchanged, including its usage/reset
-    # columns.
-    if [ "$table" = "governance_rate_limits" ]; then
-      local reset_field_idx=""
-      local reset_field_pos=1
-      for compare_col in $compare_cols; do
-        case "$compare_col" in
-          token_current_usage|token_last_reset|request_current_usage|request_last_reset)
-            reset_field_idx="${reset_field_idx:+$reset_field_idx }$reset_field_pos"
-            ;;
-        esac
-        reset_field_pos=$((reset_field_pos + 1))
-      done
-      if [ -n "$reset_field_idx" ]; then
-        for comparable_file in "$before_comparable" "$after_comparable"; do
-          awk -F'|' -v OFS='|' -v idxs="$reset_field_idx" '
-            BEGIN { n = split(idxs, arr, " ") }
-            {
-              if ($1 == "ratelimit-migration-test-1") {
-                for (i = 1; i <= n; i++) $arr[i] = "<reset-managed>"
-              }
-              print
-            }
-          ' "$comparable_file" > "${comparable_file}.tmp" && mv "${comparable_file}.tmp" "$comparable_file"
-        done
-      fi
-    fi
 
     # For grow-allowed tables, restrict the value comparison to the seeded test rows. The
     # migration-added rows carry random UUID ids and are not part of the data contract, so

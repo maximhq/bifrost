@@ -647,13 +647,6 @@ func (m *commitPointTestManager) ReloadModelConfig(context.Context, string, ...l
 	return nil
 }
 
-func (m *commitPointTestManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
-	if m.fail == "ResetBudgetUsageInMemory" {
-		return errCommitPointInjected
-	}
-	return nil
-}
-
 func (m *commitPointTestManager) ReloadPricingOverride(context.Context, string, ...livestore.RefreshOption) error {
 	if m.fail == "ReloadPricingOverride" {
 		return errCommitPointInjected
@@ -2171,19 +2164,9 @@ func (s *governanceReadBackFailingStore) GetModelConfigByID(ctx context.Context,
 }
 
 // readBackArmingManager reloads cleanly and arms the store, so only the reads after the reload fail.
-// It counts its in-memory usage resets in resets when that is set.
 type readBackArmingManager struct {
 	*commitPointTestManager
-	store  *governanceReadBackFailingStore
-	resets *atomic.Int32
-}
-
-// ResetBudgetUsageInMemory counts the reset, then resets as the embedded manager does.
-func (m readBackArmingManager) ResetBudgetUsageInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string) error {
-	if m.resets != nil {
-		m.resets.Add(1)
-	}
-	return m.commitPointTestManager.ResetBudgetUsageInMemory(ctx, owner, budgetIDs)
+	store *governanceReadBackFailingStore
 }
 
 // ReloadVirtualKey arms the store.
@@ -2313,13 +2296,9 @@ func TestLimitUpdatesLeaveTheResetAndTheCalendarToTheirSave(t *testing.T) {
 			requireStatus(t, seeded, fasthttp.StatusOK)
 
 			failing := &governanceReadBackFailingStore{ConfigStore: store}
-			var resets atomic.Int32
-			h := &GovernanceHandler{configStore: failing, manager: readBackArmingManager{commitPointTestManager: &commitPointTestManager{}, store: failing, resets: &resets}}
+			h := &GovernanceHandler{configStore: failing, manager: readBackArmingManager{commitPointTestManager: &commitPointTestManager{}, store: failing}}
 			ctx := send(h, `{"budgets":[{"max_limit":20,"reset_duration":"1d"}],"reset_budget_usage":true,"calendar_aligned":true}`)
 			requireSavedNotLoaded(t, ctx, tc.saved)
-			if resets.Load() != 0 {
-				t.Fatalf("memory was asked for %d usage resets, want none", resets.Load())
-			}
 		})
 	}
 }

@@ -3,43 +3,10 @@ package logstore
 import (
 	"context"
 	"fmt"
-	"maps"
 	"math"
 	"sync/atomic"
 	"time"
 )
-
-// UsageKind is the kind of counter a usage sync rebuilds. A rate limit has two independent windows, so its
-// token window and its request window are two counters.
-type UsageKind uint8
-
-const (
-	// UsageBudget is a budget's spend.
-	UsageBudget UsageKind = iota
-	// UsageRateLimitTokens is a rate limit's token window.
-	UsageRateLimitTokens
-	// UsageRateLimitRequests is a rate limit's request window.
-	UsageRateLimitRequests
-)
-
-// UsageCounter names one counter the totals follow and the start of its current window. A row counts for a
-// counter only when its timestamp is not older than Since. ExcludeCachedReads is set for the token window of a
-// rate limit that leaves prompt cache reads out: a row adds its tokens less its cached reads to it.
-type UsageCounter struct {
-	Kind               UsageKind
-	ID                 string
-	Since              time.Time
-	ExcludeCachedReads bool
-}
-
-// usageTotal is the running total of one counter.
-type usageTotal struct {
-	// since is the window start as Unix nanoseconds, or unboundedSince for a window with no start.
-	since int64
-	value float64
-	// excludeCachedReads is UsageCounter.ExcludeCachedReads.
-	excludeCachedReads bool
-}
 
 // UsageTotals follows the logs for a fixed set of counters and keeps what the logs say each of them is.
 //
@@ -52,19 +19,18 @@ type usageTotal struct {
 // the moment a CatchUp ended.
 //
 // Memory is one map entry per counter (see BenchmarkUsageTotalsMemory), built once for a run and dropped
-// with the value. Retire takes a counter out once its batch is committed.
+// with the value. RetireWindows takes a counter out once its batch is committed.
 //
 // When paced, CatchUp rests after each chunk for as long as the chunk's query took, so the read never keeps
 // one database backend busy all the time; the owner sets it between CatchUps. The rows passed are counted
 // atomically because the coordinator's status refresher reads them while a CatchUp is still running. The
 // late-row sweep of sparse cuts (see usagelate.go) keeps the windows queued to be read again, the rows read in
 // them by id with their numbers, each table's latest window floor, and the window start and cut of each
-// retired counter, so usage found late can still be charged to it.
+// retired counter, so usage found late can still be charged to it. The counters are in windows (see Follow).
 type UsageTotals struct {
 	reader     UsageCutReader
-	floor      int64                           // oldest window start as usageTotal stores it, math.MaxInt64 with no counter
+	floor      int64                           // oldest window start in Unix nanoseconds, unboundedSince for none, math.MaxInt64 with no counter
 	since      time.Time                       // oldest window start of the counters; zero when one is unbounded
-	totals     [3]map[string]usageTotal        // per kind, keyed by counter ID
 	started    bool                            // the unnumbered rows of every table were read
 	legacy     map[string]UsageRowKey          // per table, the key the unnumbered rows were read up to
 	legacyRead map[string]bool                 // per table, whether its unnumbered rows were all read
@@ -75,24 +41,14 @@ type UsageTotals struct {
 	paced      bool                            // rest after each chunk (see above)
 	rows       atomic.Int64                    // insert-order numbers passed, counted or not
 
-	sweeps    []lateSweep                  // late-sweep windows still to read
-	seen      map[string]map[string]int64  // per table, rows the sweeps may read again, with their numbers
-	lateFloor map[string]int64             // per table, the latest sweep window floor
-	retired   [3]map[string]retiredCounter // per kind, each retired counter
-	windows   usageWindows                 // counters of limits with windows (see Follow)
-	settled   []LateUsage                  // charges for retired counters from rows that settled late; see lateSettled
+	sweeps    []lateSweep                 // late-sweep windows still to read
+	seen      map[string]map[string]int64 // per table, rows the sweeps may read again, with their numbers
+	lateFloor map[string]int64            // per table, the latest sweep window floor
+	windows   usageWindows                // the counters, followed and retired (see Follow)
+	settled   []LateUsage                 // charges for retired counters from rows that settled late; see lateSettled
 }
 
-// retiredCounter is what the late sweep needs of a counter that is no longer followed: its window start, the
-// number each table was read up to when it was retired, which its batch's value covers, and whether it leaves
-// cached reads out.
-type retiredCounter struct {
-	since              int64
-	cut                map[string]int64
-	excludeCachedReads bool
-}
-
-// unboundedSince is the stored window start of a counter whose Since is zero: every row is in its window.
+// unboundedSince is the stored window start of a counter whose Since is zero: every row counts for it.
 const unboundedSince = math.MinInt64
 
 // windowStart turns a stored window start back into the counter's Since, zero for an unbounded window.
@@ -103,10 +59,9 @@ func windowStart(since int64) time.Time {
 	return time.Unix(0, since)
 }
 
-// NewUsageTotals returns totals for counters, read through reader. A counter listed twice keeps its last window.
-// A counter with a zero Since has no window start, and then the reads are not bounded by time at all.
-func NewUsageTotals(reader UsageCutReader, counters []UsageCounter) *UsageTotals {
-	t := &UsageTotals{
+// NewUsageTotals returns totals that follow no counter yet, read through reader. Follow and DiscoverWindows add them.
+func NewUsageTotals(reader UsageCutReader) *UsageTotals {
+	return &UsageTotals{
 		reader:     reader,
 		floor:      math.MaxInt64,
 		after:      make(map[string]int64, len(usageSources)),
@@ -117,21 +72,6 @@ func NewUsageTotals(reader UsageCutReader, counters []UsageCounter) *UsageTotals
 		seen:       make(map[string]map[string]int64, len(usageSources)),
 		lateFloor:  make(map[string]int64, len(usageSources)),
 	}
-	for kind := range t.totals {
-		t.totals[kind] = make(map[string]usageTotal)
-		t.retired[kind] = make(map[string]retiredCounter)
-	}
-	for _, counter := range counters {
-		t.totals[counter.Kind][counter.ID] = usageTotal{since: sinceNanos(counter.Since), excludeCachedReads: counter.ExcludeCachedReads}
-	}
-	// The read floor comes from the windows the counters ended up with, after a later entry replaced an
-	// earlier one. A zero since reads every row, which an unbounded counter needs.
-	for kind := range t.totals {
-		for _, total := range t.totals[kind] {
-			t.lowerFloor(windowStart(total.since))
-		}
-	}
-	return t
 }
 
 // paceNow is the clock a paced CatchUp times its chunk queries with. Tests replace it to give each query a
@@ -354,27 +294,7 @@ func (t *UsageTotals) add(table string, rows []UsageRow) {
 				delete(t.processing, table)
 			}
 		}
-		if row.Cost != 0 {
-			t.addTo(UsageBudget, row.BudgetIDs, &row)
-		}
-		if row.Tokens != 0 {
-			t.addTo(UsageRateLimitTokens, row.RateLimitIDs, &row)
-		}
-		if row.Requests != 0 {
-			t.addTo(UsageRateLimitRequests, row.RateLimitIDs, &row)
-		}
 		t.addToWindows(&row)
-	}
-}
-
-// addTo adds a row to each named counter of a kind whose window the row falls in.
-func (t *UsageTotals) addTo(kind UsageKind, ids []string, row *UsageRow) {
-	counters, stamp := t.totals[kind], row.Timestamp.UnixNano()
-	for _, id := range ids {
-		if total, ok := counters[id]; ok && stamp >= total.since {
-			total.value += row.valueFor(kind, total.excludeCachedReads)
-			counters[id] = total
-		}
 	}
 }
 
@@ -417,24 +337,6 @@ func (t *UsageTotals) ExpectedRows(ctx context.Context) (rows int64, sparse bool
 		rows += count
 	}
 	return rows, true, nil
-}
-
-// Value returns what the logs say a counter is for its window, and whether the counter is followed.
-func (t *UsageTotals) Value(kind UsageKind, id string) (value float64, since time.Time, ok bool) {
-	total, ok := t.totals[kind][id]
-	return total.value, windowStart(total.since), ok
-}
-
-// Retire stops following a counter, so rows read from now on do not count for it and its entry is freed.
-// On a store with sparse cuts it remembers the counter's window start, so a row the late sweep finds can still
-// be charged to it, and the number each table was read up to, the cut its batch's value covers. A store with
-// dense cuts never queues a sweep, so nothing is kept. The caller retires a counter right after the CatchUp
-// whose value it installed, with no CatchUp in between.
-func (t *UsageTotals) Retire(kind UsageKind, id string) {
-	if total, ok := t.totals[kind][id]; ok && t.sparse {
-		t.retired[kind][id] = retiredCounter{since: total.since, cut: maps.Clone(t.after), excludeCachedReads: total.excludeCachedReads}
-	}
-	delete(t.totals[kind], id)
 }
 
 // Rows is how many log rows the cursor has passed in all, including those of a CatchUp still running. It

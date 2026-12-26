@@ -41,7 +41,7 @@ func TestCountUsageRowsCountsOnlyRowsThatNameACounter(t *testing.T) {
 			_, err = store.CountUsageRows(ctx, "agent_logs", time.Time{})
 			require.Error(t, err, "a table the sync does not read is refused")
 
-			expected, sparse, err := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour))).ExpectedRows(ctx)
+			expected, sparse, err := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour))).ExpectedRows(ctx)
 			require.NoError(t, err)
 			require.False(t, sparse)
 			require.Zero(t, expected, "dense numbers tell the total through Lag")
@@ -72,7 +72,7 @@ func TestClickHouseExpectedRowsMatchesTheFirstCatchUp(t *testing.T) {
 	budgets, limits := `["b1"]`, `["r1"]`
 	require.NoError(t, ch.BatchCreateMCPToolLogsIfNotExists(ctx, []*MCPToolLog{{ID: "tool", Timestamp: now.Add(-10 * time.Minute), ToolName: "t", ServerLabel: "s", Status: "success", Cost: &cost, BudgetIDs: &budgets, RateLimitIDs: &limits, CreatedAt: now}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	expected, sparse, err := totals.ExpectedRows(ctx)
 	require.NoError(t, err)
 	require.True(t, sparse)

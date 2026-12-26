@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
-	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
 // UsageUpdate contains data for VK-level usage tracking
@@ -64,10 +62,9 @@ type UsageUpdate struct {
 
 // UsageTracker manages VK-level usage tracking and budget management
 type UsageTracker struct {
-	store       GovernanceStore
-	resolver    *BudgetResolver
-	configStore configstore.ConfigStore
-	logger      schemas.Logger
+	store    GovernanceStore
+	resolver *BudgetResolver
+	logger   schemas.Logger
 
 	// Background workers
 	trackerCtx    context.Context
@@ -110,11 +107,10 @@ const (
 )
 
 // NewUsageTracker creates a new usage tracker for the hierarchical budget system
-func NewUsageTracker(ctx context.Context, store GovernanceStore, resolver *BudgetResolver, configStore configstore.ConfigStore, logger schemas.Logger) *UsageTracker {
+func NewUsageTracker(ctx context.Context, store GovernanceStore, resolver *BudgetResolver, logger schemas.Logger) *UsageTracker {
 	tracker := &UsageTracker{
 		store:       store,
 		resolver:    resolver,
-		configStore: configStore,
 		logger:      logger,
 		done:        make(chan struct{}),
 		billed:      make(map[string]time.Time),
@@ -255,7 +251,7 @@ func (t *UsageTracker) startWorkers(ctx context.Context) {
 	go t.resetWorker(ctx)
 }
 
-// resetWorker manages periodic resets of rate limit and usage counters
+// resetWorker runs resetExpiredCounters at every tick until the tracker stops
 func (t *UsageTracker) resetWorker(ctx context.Context) {
 	defer t.wg.Done()
 
@@ -276,70 +272,19 @@ func (t *UsageTracker) resetWorker(ctx context.Context) {
 	}
 }
 
-// resetExpiredCounters manages periodic resets of usage counters AND budgets using flexible durations.
+// resetExpiredCounters starts the next period of every counter whose period has ended, saves the counters and drops
+// those of removed windows and expired billing keys.
 //
-// This pass is the only thing that advances the persisted last_reset boundary
-// for a budget under steady traffic, because the request-time reset path in
-// BumpBudgetUsage rolls counters over in memory and leaves persistence to the
-// dump below. It also runs on a ticker, and a Go ticker drops ticks when the
-// receiver is slow, so a pass that overruns workerInterval silently stretches
-// the real reset cadence for the whole node. That is otherwise invisible:
-// enforcement keeps working off the in-memory counters while the persisted
-// boundary falls further behind, so the only symptom is a stale last_reset.
-// The overrun warning below exists to make that state say so out loud.
+// Requests are judged by the counters in memory, so a pass that overruns workerInterval delays no reset they see: a
+// Go ticker drops the ticks a slow receiver misses, and what falls behind is the saved usage. The warning below makes
+// that visible.
 func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
 	start := time.Now()
-
-	// ==== PART 1: Reset Rate Limits ====
-	resetRateLimits := t.store.ResetExpiredRateLimitsInMemory(ctx, true)
-	if err := t.store.ResetExpiredRateLimits(ctx, resetRateLimits); err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			return
-		}
-		t.logger.Error("failed to reset expired rate limits: %v", err)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-
-	// ==== PART 2: Reset Budgets ====
-	t.store.ResetExpiredCounters() // the counters of limits with windows, cost, tokens and requests at once
-	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx, true)
-	if err := t.store.ResetExpiredBudgets(ctx, resetBudgets); err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			return
-		}
-		t.logger.Error("failed to reset expired budgets: %v", err)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-
-	// ==== PART 3: Dump all rate limits and budgets to database ====
-	dumper := t.store.GetRateLimitDumper(ctx, nil, nil)
-	if err := dumper(ctx); err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			return
-		}
-		t.logger.Error("failed to dump rate limits to database: %v", err)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	dumper = t.store.GetBudgetDumper(ctx, nil)
-	if err := dumper(ctx); err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			return
-		}
-		t.logger.Error("failed to dump budgets to database: %v", err)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	dumper = t.store.GetLimitCounterDumper(ctx, nil, nil)
+	reset := t.store.ResetExpiredCounters()
+	dumper := t.store.GetLimitCounterDumper(ctx, nil, nil)
 	if err := dumper(ctx); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
@@ -351,14 +296,11 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 		t.logger.Error("failed to clean up the counters of removed limit windows: %v", err)
 	}
 
-	// ==== PART 4: Sweep expired billing-idempotency keys ====
 	t.sweepBilled()
 
 	if total := time.Since(start); total > workerInterval {
-		// The next tick is already overdue, so resets are no longer landing at
-		// workerInterval granularity.
-		t.logger.Warn("reset cycle took %s, longer than the %s worker interval (%d rate limits, %d budgets reset): reset cadence has slipped and persisted last_reset will lag the window boundary",
-			total, workerInterval, len(resetRateLimits), len(resetBudgets))
+		// The next tick is already overdue, so the counters are no longer saved every workerInterval.
+		t.logger.Warn("reset cycle took %s, longer than the %s worker interval (%d counters reset): the saved usage falls behind", total, workerInterval, len(reset))
 	}
 }
 
@@ -433,88 +375,12 @@ func (t *UsageTracker) tryClaimBatchBilling(claim settlementClaim) bool {
 	return true
 }
 
-// Public methods for monitoring and admin operations
-
-// PerformStartupResets checks and resets any expired rate limits and budgets on startup
-func (t *UsageTracker) PerformStartupResets(ctx context.Context) error {
-	if t.configStore == nil {
-		t.logger.Warn("config store is not available, skipping initialization of usage tracker")
-		return nil
-	}
-
-	t.logger.Debug("performing startup reset check for expired rate limits and budgets")
-	var errs []string
-	for _, err := range t.validateStartupResetDurations(ctx) {
-		errs = append(errs, err.Error())
-	}
-
-	// ==== RESET EXPIRED RATE LIMITS ====
-	// Reuse the shared in-memory reset path so startup, ticker, and request-time
-	// resets all apply the same LastDB baseline and reset-hook side effects.
-	rateLimitResetStart := time.Now()
-	resetRateLimits := t.store.ResetExpiredRateLimitsInMemory(ctx, true)
-	t.logger.Info("[startup-timing] PerformStartupResets in-memory reset of %d rate limits took %v", len(resetRateLimits), time.Since(rateLimitResetStart))
-	if err := t.store.ResetExpiredRateLimits(ctx, resetRateLimits); err != nil {
-		errs = append(errs, fmt.Sprintf("failed to reset expired rate limits: %s", err.Error()))
-	}
-
-	// DB reset is also handled by this function
-	budgetResetStart := time.Now()
-	t.store.ResetExpiredCounters()
-	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx, true)
-	t.logger.Info("[startup-timing] PerformStartupResets in-memory reset of %d budgets took %v", len(resetBudgets), time.Since(budgetResetStart))
-	if err := t.store.ResetExpiredBudgets(ctx, resetBudgets); err != nil {
-		errs = append(errs, fmt.Sprintf("failed to reset expired budgets: %s", err.Error()))
-	}
-	if len(errs) > 0 {
-		t.logger.Error("startup reset encountered %d errors: %v", len(errs), errs)
-		return fmt.Errorf("startup reset completed with %d errors", len(errs))
-	}
-
-	return nil
-}
-
-func (t *UsageTracker) validateStartupResetDurations(ctx context.Context) []error {
-	data := t.store.GetGovernanceData(ctx)
-	if data == nil {
-		return nil
-	}
-
-	var errs []error
-	for _, budget := range data.Budgets {
-		if budget == nil || budget.ResetDuration == "" || budget.IsCalendarAligned {
-			continue
-		}
-		if _, err := configstoreTables.ParseDuration(budget.ResetDuration); err != nil {
-			errs = append(errs, fmt.Errorf("invalid budget reset duration for budget %s: %w", budget.ID, err))
-		}
-	}
-
-	for _, rateLimit := range data.RateLimits {
-		if rateLimit == nil || rateLimit.IsCalendarAligned {
-			continue
-		}
-		if rateLimit.TokenResetDuration != nil {
-			if _, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err != nil {
-				errs = append(errs, fmt.Errorf("invalid token reset duration for rate limit %s: %w", rateLimit.ID, err))
-			}
-		}
-		if rateLimit.RequestResetDuration != nil {
-			if _, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err != nil {
-				errs = append(errs, fmt.Errorf("invalid request reset duration for rate limit %s: %w", rateLimit.ID, err))
-			}
-		}
-	}
-
-	return errs
-}
-
 // Cleanup stops all background workers and flushes pending operations
 func (t *UsageTracker) Cleanup() error {
 	// Stop and join the periodic worker before taking the final snapshots. A
 	// final dump must be the last database writer: otherwise an in-flight cycle
 	// can be cancelled after mutating in-memory reset state, or can race the
-	// final rate-limit dump with a stale snapshot.
+	// final dump with a stale snapshot.
 	if t.trackerCancel != nil {
 		t.trackerCancel()
 	}
@@ -526,16 +392,8 @@ func (t *UsageTracker) Cleanup() error {
 
 	// Flush all in-memory state after the worker has fully stopped. The plugin
 	// waits for its asynchronous accounting goroutines before calling Cleanup,
-	// so these snapshots include every accepted update since the last tick.
-	dumper := t.store.GetBudgetDumper(context.Background(), nil)
-	if err := dumper(context.Background()); err != nil {
-		t.logger.Error("final budget dump on shutdown failed: %v", err)
-	}
-	dumper = t.store.GetRateLimitDumper(context.Background(), nil, nil)
-	if err := dumper(context.Background()); err != nil {
-		t.logger.Error("final rate-limit dump on shutdown failed: %v", err)
-	}
-	dumper = t.store.GetLimitCounterDumper(context.Background(), nil, nil)
+	// so this snapshot includes every accepted update since the last tick.
+	dumper := t.store.GetLimitCounterDumper(context.Background(), nil, nil)
 	if err := dumper(context.Background()); err != nil {
 		t.logger.Error("final limit counter dump on shutdown failed: %v", err)
 	}

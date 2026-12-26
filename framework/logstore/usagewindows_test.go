@@ -59,7 +59,7 @@ func TestUsageTotalsCountEachConsumerOfALimit(t *testing.T) {
 			day, month := consumerWindow("day", "ana", now.Add(-24*time.Hour)), consumerWindow("month", "ana", now.Add(-30*24*time.Hour))
 			bo := consumerWindow("day", "bo", now.Add(-24*time.Hour))
 			bo.ExcludeCachedReads = true
-			totals := NewUsageTotals(store, nil)
+			totals := NewUsageTotals(store)
 			totals.Follow(day, month, bo)
 			_, err = totals.CatchUp(context.Background())
 			require.NoError(t, err)
@@ -90,7 +90,7 @@ func TestUsageTotalsCountRowsThatNameTheBudgetACounterContinues(t *testing.T) {
 			month, day := consumerWindow("month", "ana", now.Add(-time.Hour)), consumerWindow("day", "ana", now.Add(-time.Hour))
 			month.BudgetID, month.RateLimitID, day.RateLimitID = "b", "r", "r"
 			other := consumerWindow("month", "bo", now.Add(-time.Hour))
-			totals := NewUsageTotals(store, nil)
+			totals := NewUsageTotals(store)
 			totals.Follow(month, day, other)
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
@@ -113,7 +113,7 @@ func TestUsageTotalsDiscoverTheCountersOnlyTheLogsName(t *testing.T) {
 			}
 			asked := make(map[schemas.LimitRef]int)
 			found := consumerWindow("week", "bo", now.Add(-7*24*time.Hour))
-			totals := NewUsageTotals(store, nil)
+			totals := NewUsageTotals(store)
 			totals.Follow(consumerWindow("day", "ana", now.Add(-24*time.Hour)))
 			totals.DiscoverWindows(now.Add(-7*24*time.Hour), func(ref schemas.LimitRef) []UsageWindow {
 				asked[ref]++
@@ -126,9 +126,7 @@ func TestUsageTotalsDiscoverTheCountersOnlyTheLogsName(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, map[schemas.LimitRef]int{consumerRef("bo"): 1, consumerRef("gone"): 1}, asked)
 			requireWindow(t, totals, found, WindowUsage{Cost: 2, Tokens: 200, Requests: 2}, "the reads went back to the discovery's start")
-			followed := 0
-			totals.Windows(func(UsageWindow, WindowUsage) { followed++ })
-			require.Equal(t, 2, followed)
+			require.Len(t, totals.windows.byKey, 2, "one followed and one found")
 
 			totals.DiscoverWindows(time.Time{}, nil)
 			logRefs(t, store, "later", now, schemas.LimitRefs{consumerRef("new")}, nil, nil)
@@ -158,7 +156,7 @@ func TestLateSweepReturnsWhatALimitsConsumersMissed(t *testing.T) {
 	}
 	ana, bo := consumerWindow("day", "ana", now.Add(-24*time.Hour)), consumerWindow("day", "bo", now.Add(-48*time.Hour))
 	ana.ExcludeCachedReads = true
-	totals := NewUsageTotals(reader, nil)
+	totals := NewUsageTotals(reader)
 	totals.Follow(ana, bo)
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)

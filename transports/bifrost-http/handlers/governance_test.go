@@ -5657,24 +5657,17 @@ func TestReconcileOwnedBudgets(t *testing.T) {
 	assert.Equal(t, yearly.ID, second[1].ID, "matched by id")
 	assert.Equal(t, "2Y", second[1].ResetDuration, "and moved onto the window the request names")
 
-	// Left out: deleted. Reset: zeroed and reported.
+	// Left out: deleted. Reset: zeroed.
 	reset := &budgetUsageReset{requested: true}
 	third, err := reconcileOwned(t, store, second, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, reset)
 	require.NoError(t, err)
 	require.Len(t, third, 1)
 	assert.Zero(t, third[0].CurrentUsage)
-	assert.Equal(t, []string{monthly.ID}, reset.budgetIDs, "the in-memory pass is told which rows were zeroed")
 	persisted, err := store.GetBudget(ctx, monthly.ID)
 	require.NoError(t, err)
 	assert.Zero(t, persisted.CurrentUsage, "the reset reached the column the store owns")
 	_, err = store.GetBudget(ctx, yearly.ID)
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "a row the request leaves out is deleted")
-
-	// Nothing reset when nothing was asked for.
-	quiet := &budgetUsageReset{requested: false}
-	_, err = reconcileOwned(t, store, third, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, quiet)
-	require.NoError(t, err)
-	assert.Empty(t, quiet.budgetIDs)
 }
 func TestReconcileOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
 	store := newOwnedBudgetsStore(t)
@@ -6094,11 +6087,6 @@ func (m *rateLimitFlagTestGovernanceManager) ReloadModelConfig(ctx context.Conte
 
 // RemoveModelConfig has nothing in memory to drop in these tests.
 func (m *rateLimitFlagTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
-	return nil
-}
-
-// ResetBudgetUsageInMemory has nothing in memory to reset in these tests.
-func (m *rateLimitFlagTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }
 

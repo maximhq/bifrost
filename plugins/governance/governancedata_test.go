@@ -50,8 +50,7 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	chargeDeploymentRateLimits(store, ctx, "gpt-4o", schemas.OpenAI, 70, true, true)
 	require.NoError(t, os.Unsetenv("GOVERNANCE_TEST_KEY_VALUE"))
 
-	budgets, rateLimits := store.GetGovernanceUsageData(ctx)
-	data, err := GovernanceDataFromRows(ctx, h.configStore, budgets, rateLimits, store.OverlayLiveUsage)
+	data, err := GovernanceDataFromRows(ctx, h.configStore, store.OverlayLiveUsage)
 	require.NoError(t, err)
 
 	require.Contains(t, data.Budgets, "everyones-budget", "a limit of the deployment is listed as the budget it shows")
@@ -157,65 +156,13 @@ func TestALimitsSettingsChangeKeepsItAnswering(t *testing.T) {
 	require.Zero(t, missed.Load(), "a lookup during a settings-only refresh found no limit at its place")
 }
 
-// recordingLocker is a sync.Locker that records whether it is held and how often it was taken.
-type recordingLocker struct {
-	mu    sync.Mutex
-	held  bool
-	taken int
-}
-
-// Lock takes the lock and records it.
-func (l *recordingLocker) Lock() {
-	l.mu.Lock()
-	l.held = true
-	l.taken++
-}
-
-// Unlock records the release and releases the lock.
-func (l *recordingLocker) Unlock() {
-	l.held = false
-	l.mu.Unlock()
-}
-
-// TestLimitHooksWrapLimitChanges checks that the store applies the limit changes it follows from the
-// live store under the hooks' lock, and reports the limits it removed while still holding it.
-func TestLimitHooksWrapLimitChanges(t *testing.T) {
-	ctx := context.Background()
-	mc := buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", buildBudget("mc-budget", 10, "1d"), buildRateLimit("mc-rate-limit", 100, 100))
-	h := newLiveHarness(t, &configstore.GovernanceConfig{ModelConfigs: []configstoreTables.TableModelConfig{*mc}}, nil)
-	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	lock := &recordingLocker{}
-	var removedBudgets, removedRateLimits []string
-	store.SetLimitHooks(LimitHooks{
-		Lock: lock,
-		Removed: func(_ context.Context, budgetIDs, rateLimitIDs []string) {
-			require.True(t, lock.held, "removals are reported under the lock")
-			removedBudgets = append(removedBudgets, budgetIDs...)
-			removedRateLimits = append(removedRateLimits, rateLimitIDs...)
-		},
-	})
-
-	h.putModelConfig(buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", buildBudget("mc-budget", 20, "1d"), buildRateLimit("mc-rate-limit", 100, 100)))
-	require.Equal(t, 20.0, store.LoadBudget(ctx, "mc-budget").MaxLimit)
-	require.Positive(t, lock.taken, "installs take the lock")
-	require.Empty(t, removedBudgets, "an install removes nothing")
-
-	h.deleteModelConfig("mc-1")
-	require.Equal(t, []string{"mc-budget"}, removedBudgets)
-	require.Equal(t, []string{"mc-rate-limit"}, removedRateLimits)
-	require.False(t, lock.held)
-}
-
 // TestGetGovernanceDataHoldsTheRecords checks the snapshot a governance store hands out: the
-// collections' own records of every key, team, customer and model config, each list in ID order and
-// a key whose value could not be resolved included, and every budget and rate limit with the usage
-// charged since it was loaded.
+// collections' own records of every key, team and customer, each list in ID order and
+// a key whose value could not be resolved included.
 func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 	const valueEnv = "BIFROST_GOVERNANCE_SNAPSHOT_TEST_KEY_VALUE"
 	t.Setenv(valueEnv, "sk-bf-from-env")
 	ctx := context.Background()
-	budget := buildBudget("mc-budget", 100, "1d")
-	rateLimit := buildRateLimit("mc-rate-limit", 1000, 10)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Customers: []configstoreTables.TableCustomer{*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil)},
 		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil)},
@@ -223,14 +170,10 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 			*buildVirtualKey("vk-2", "sk-bf-resolved", "resolved", true),
 			*buildVirtualKey("vk-1", "env."+valueEnv, "from env", true),
 		},
-		ModelConfigs: []configstoreTables.TableModelConfig{*buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", budget, rateLimit)},
-		Budgets:      []configstoreTables.TableBudget{*budget},
-		RateLimits:   []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil)
 	require.NoError(t, os.Unsetenv(valueEnv))
 	h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: "vk-1"})
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	require.NoError(t, store.BumpBudgetUsage(ctx, budget.ID, 12.5))
 
 	snapshot := store.GetGovernanceData(ctx)
 	require.NotNil(t, snapshot)
@@ -254,12 +197,4 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 		require.True(t, ok, id)
 		assert.Same(t, record, snapshot.Customers[i], "customer %s", id)
 	}
-	require.Len(t, snapshot.ModelConfigs, 1)
-	modelConfig, ok := collections.ModelConfigs.Get("mc-1")
-	require.True(t, ok)
-	assert.Same(t, modelConfig, snapshot.ModelConfigs[0])
-
-	require.Contains(t, snapshot.Budgets, budget.ID)
-	assert.Equal(t, 12.5, snapshot.Budgets[budget.ID].CurrentUsage, "budgets carry live usage")
-	assert.Contains(t, snapshot.RateLimits, rateLimit.ID)
 }

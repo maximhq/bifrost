@@ -30,9 +30,6 @@ func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Contex
 func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
 	return false
 }
-func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
-	return nil
-}
 
 // ReloadVirtualKey reloads nothing.
 func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error {

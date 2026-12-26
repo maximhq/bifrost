@@ -158,7 +158,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		if err != nil {
 			return nil, err
 		}
-		governancePlugin.StartResetWorkers(ctx)
+		governancePlugin.StartResetWorkers()
 		return governancePlugin, nil
 
 	case routing.PluginName:

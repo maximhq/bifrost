@@ -40,9 +40,25 @@ func storeOver(t *testing.T, configStore configstore.ConfigStore) *LocalGovernan
 	return store
 }
 
+// rowPeriod is when the period of a budget or a rate limit's side holding at began, and whether that is a later one than
+// the one the row counts: a calendar period of an aligned owner's limit begins on its boundary, any other a whole number
+// of lengths after the row's creation, and a limit that never resets has one period.
+func rowPeriod(period string, aligned bool, created, last, at time.Time) (time.Time, bool) {
+	length := configstoreTables.ResetLength(period)
+	if length <= 0 {
+		return last, false
+	}
+	if aligned && configstoreTables.IsCalendarAlignableDuration(period) {
+		began := configstoreTables.GetCalendarPeriodStart(period, at, time.January)
+		return began, began.After(last)
+	}
+	began := configstoreTables.RollingWindowStart(created, length, at)
+	return began, configstoreTables.RollingResetDue(created, last, began, length)
+}
+
 // TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid converts budgets and rate limits of every period kind, age,
 // last reset, usage and raised cap, and checks each window against the rows it came from: the next request gets the
-// same decision and words, the window reads the usage and period the row would have at any later time, and what a
+// decision the rows' caps, usage and periods give, the window reads the usage and period the row would have at any later time, and what a
 // reset sweep leaves answers the same again.
 func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 	ctx := context.Background()
@@ -50,6 +66,8 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 	type conversionCase struct {
 		id, period         string
 		aligned, cost, use bool // cost is a budget, use a rate limit on tokens and requests
+		budget             configstoreTables.TableBudget
+		rateLimit          configstoreTables.TableRateLimit
 	}
 	var cases []conversionCase
 	var configs []configstoreTables.TableModelConfig
@@ -76,7 +94,7 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 									continue
 								}
 								id := fmt.Sprintf("%s-%t-%s-last%d-spent%d-raised%d-%t%t", period, aligned, age, l, spent, mode, sides.cost, sides.use)
-								cases = append(cases, conversionCase{id: id, period: period, aligned: aligned, cost: sides.cost, use: sides.use})
+								tc := conversionCase{id: id, period: period, aligned: aligned, cost: sides.cost, use: sides.use}
 								mc := configstoreTables.TableModelConfig{ID: id, Scope: "global", ModelName: id, CalendarAligned: aligned, CreatedAt: created, UpdatedAt: now}
 								if sides.cost {
 									b := configstoreTables.TableBudget{ID: id, ModelConfigID: &id, MaxLimit: 10, ResetDuration: period, CurrentUsage: []float64{4, 10, 12}[spent], CreatedAt: created, LastReset: last, UpdatedAt: now}
@@ -86,19 +104,20 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 									if override == configstoreTables.BudgetOverrideModeCycles {
 										b.OverrideCyclesRemaining, b.OverrideCyclesTotal, b.OverrideAnchorReset = 1, 2, &last
 									}
-									budgets = append(budgets, b)
+									budgets, tc.budget = append(budgets, b), b
 								}
 								if sides.use {
 									tokensLast, requestsLast := last, last
 									if sides.cost { // one of them can be over while another runs
 										tokensLast, requestsLast = lasts[(l+1)%4], lasts[(l+2)%4]
 									}
-									rateLimits = append(rateLimits, configstoreTables.TableRateLimit{ID: id, CreatedAt: created, UpdatedAt: now,
+									tc.rateLimit = configstoreTables.TableRateLimit{ID: id, CreatedAt: created, UpdatedAt: now,
 										TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: &period, TokenCurrentUsage: []int64{40, 100, 120}[spent], TokenLastReset: tokensLast,
-										RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: &period, RequestCurrentUsage: []int64{2, 2, 5}[spent], RequestLastReset: requestsLast})
+										RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: &period, RequestCurrentUsage: []int64{2, 2, 5}[spent], RequestLastReset: requestsLast}
+									rateLimits = append(rateLimits, tc.rateLimit)
 									mc.RateLimitID = &id
 								}
-								configs = append(configs, mc)
+								cases, configs = append(cases, tc), append(configs, mc)
 							}
 						}
 					}
@@ -106,81 +125,76 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 			}
 		}
 	}
-	converted, db := convertedStore(t, rateLimits, configs, budgets)
-	// Given to a user, the rows hold somebody again, so one store holds both forms of each limit.
-	require.NoError(t, db.Model(&configstoreTables.TableModelConfig{}).Where("scope = ?", "global").UpdateColumns(map[string]any{"scope": userScope, "scope_id": "user"}).Error)
-	store := storeOver(t, converted.configStore)
+	store, _ := convertedStore(t, rateLimits, configs, budgets)
 
-	// requireSame checks that a request is answered the same by both engines.
-	requireSame := func(tc conversionCase, held []schemas.Limit, when string) {
+	// requireDecision checks that a request is answered as the rows say: a side whose period is over holds nobody back.
+	requireDecision := func(tc conversionCase, held []schemas.Limit, when string) Decision {
 		t.Helper()
-		want, wantErr := store.CheckRateLimits(ctx, held, nil, nil)
-		if want == DecisionAllow {
-			want, wantErr = store.CheckBudgets(ctx, held, nil)
+		spent := func(use bool, last time.Time, reached bool) bool {
+			created := tc.rateLimit.CreatedAt
+			if tc.cost {
+				created = tc.budget.CreatedAt
+			}
+			_, over := rowPeriod(tc.period, tc.aligned, created, last, now)
+			return use && !over && reached
 		}
-		got, gotErr := store.CheckLimits(ctx, held, nil)
+		tokens := spent(tc.use, tc.rateLimit.TokenLastReset, tc.rateLimit.TokenCurrentUsage >= 100)
+		requests := spent(tc.use, tc.rateLimit.RequestLastReset, tc.rateLimit.RequestCurrentUsage >= 5)
+		want := DecisionAllow
+		switch {
+		case tokens && requests:
+			want = DecisionRateLimited
+		case tokens:
+			want = DecisionTokenLimited
+		case requests:
+			want = DecisionRequestLimited
+		case spent(tc.cost, tc.budget.LastReset, tc.budget.CurrentUsage >= tc.budget.EffectiveMaxLimit()):
+			want = DecisionBudgetExceeded
+		}
+		got, err := store.CheckLimits(ctx, held, nil)
 		require.Equal(t, want, got, "%s, %s", tc.id, when)
-		require.Equal(t, wantErr, gotErr, "%s, %s", tc.id, when)
+		require.Equal(t, want != DecisionAllow, err != nil, "%s, %s", tc.id, when)
+		return got
 	}
 	refused := 0
 	for _, tc := range cases {
-		held := []schemas.Limit{{ID: tc.id, OwnerKind: "model config", OwnerName: "m"}}
-		windowID := tc.id
+		windowID, created := tc.id, tc.budget.CreatedAt
+		last, want := tc.budget.LastReset, CounterUsage{Cost: tc.budget.CurrentUsage}
 		if !tc.cost {
-			windowID = configstoreTables.DerivedWindowID(tc.id, tc.period)
+			windowID, created = configstoreTables.DerivedWindowID(tc.id, tc.period), tc.rateLimit.CreatedAt
+			last, want = tc.rateLimit.TokenLastReset, CounterUsage{Tokens: tc.rateLimit.TokenCurrentUsage, Requests: tc.rateLimit.RequestCurrentUsage}
 		}
 		limit, w, ok := store.limitOfWindow(windowID)
 		require.True(t, ok, tc.id)
 		require.Len(t, limit.Windows, 1, tc.id)
 		st := counterOf(t, store, w.ID, schemas.LimitRef{})
-		if d, _ := store.CheckLimits(ctx, held, nil); d != DecisionAllow {
+		if requireDecision(tc, []schemas.Limit{{ID: tc.id, OwnerKind: "model config", OwnerName: "m"}}, "on the next request") != DecisionAllow {
 			refused++
 		}
-		requireSame(tc, held, "on the next request")
 		for _, later := range []time.Duration{0, 30 * time.Minute, 5 * time.Hour, 26 * time.Hour, 8 * 24 * time.Hour, 33 * 24 * time.Hour, 100 * 24 * time.Hour, 400 * 24 * time.Hour} {
 			at := now.Add(later)
 			start, over := periodOver(limit, w, &st, at)
-			usage := st.TotalUsage
+			usage, want := st.TotalUsage, want
 			if over {
 				usage = CounterUsage{}
 			} else {
 				start = st.Start
 			}
-			var due bool
-			var target time.Time
-			var want CounterUsage
-			if tc.cost {
-				settings, state, ok := store.budgetAt(tc.id)
-				require.True(t, ok)
-				budget := budgetView(settings, state)
-				want.Cost = budget.CurrentUsage
-				if reset := store.budgetResetTarget(&budget, at); reset != nil {
-					due, target = true, *reset
-				}
-			} else {
-				settings, state, ok := store.rateLimitAt(tc.id)
-				require.True(t, ok)
-				rate := rateLimitView(settings, state)
-				want.Tokens, want.Requests = rate.TokenCurrentUsage, rate.RequestCurrentUsage
-				target, due = store.rateLimitResetDue(rate.TokenResetDuration, rate.IsCalendarAligned, rate.CreatedAt, rate.TokenLastReset, at, false)
-			}
 			if tc.cost && tc.use {
 				usage.Tokens, usage.Requests = 0, 0 // the budget is asked here
 			}
-			if due {
+			if began, due := rowPeriod(tc.period, tc.aligned, created, last, at); due {
 				want = CounterUsage{}
-				require.True(t, timeOfNanos(start, time.UTC).Equal(target), "%s, %s later: the new period's start", tc.id, later)
+				require.True(t, timeOfNanos(start).Equal(began), "%s, %s later: the new period's start", tc.id, later)
 			}
 			require.Equal(t, want, usage, "%s, %s later: usage", tc.id, later)
 		}
 	}
 	require.Greater(t, refused, 100, "some of the limits are spent")
 
-	store.ResetExpiredBudgetsInMemory(ctx, false)
-	store.ResetExpiredRateLimitsInMemory(ctx, false)
 	store.ResetExpiredCounters()
 	for _, tc := range cases {
-		requireSame(tc, []schemas.Limit{{ID: tc.id, OwnerKind: "model config", OwnerName: "m"}}, "after a reset sweep")
+		requireDecision(tc, []schemas.Limit{{ID: tc.id, OwnerKind: "model config", OwnerName: "m"}}, "after a reset sweep")
 	}
 }
 
@@ -201,12 +215,15 @@ func TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce(t *testing.T) {
 	require.NoError(t, db.Where("id = ?", "job").First(&job).Error)
 	require.NoError(t, db.Where("id = ?", "relay").First(&relay).Error)
 	report := jobaccounting.UsageReport{RequestID: "job", Provider: schemas.OpenAI, Cost: 3, TokensUsed: 50, LimitRefs: job.LimitRefs}
-	plugin := &GovernancePlugin{store: store, tracker: NewUsageTracker(ctx, store, nil, nil, NewMockLogger()), logger: NewMockLogger()}
+	plugin := &GovernancePlugin{store: store, tracker: NewUsageTracker(ctx, store, nil, NewMockLogger()), logger: NewMockLogger()}
 	for range 2 {
 		require.NoError(t, plugin.ReportUsage(ctx, report))
 		require.NoError(t, plugin.ReportRelayUsage(ctx, jobaccounting.RelayUsageReport{RequestID: "relay", Cost: 2, LimitRefs: relay.LimitRefs}))
 	}
 	require.Equal(t, CounterUsage{Cost: 6, Tokens: 60, Requests: 1}, counterOf(t, store, "b", schemas.LimitRef{}).TotalUsage)
-	require.Nil(t, store.LoadBudget(ctx, "b"), "the kept budget holds nobody")
-	require.Nil(t, store.LoadRateLimit(ctx, "r"), "the kept rate limit holds nobody")
+	var budget configstoreTables.TableBudget
+	var rateLimit configstoreTables.TableRateLimit
+	require.NoError(t, db.First(&budget, "id = ?", "b").Error)
+	require.NoError(t, db.First(&rateLimit, "id = ?", "r").Error)
+	require.Equal(t, []any{1.0, int64(10), int64(0)}, []any{budget.CurrentUsage, rateLimit.TokenCurrentUsage, rateLimit.RequestCurrentUsage}, "the kept rows count nothing")
 }

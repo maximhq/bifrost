@@ -237,17 +237,16 @@ reviews:
           update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
         - Limit owners behave alike (AGENTS.md "Limit owners behave alike"): every owner of budgets and rate limits (a
           virtual key and each of its tiers, a holder a build adds)
-          takes one adoption step and one overlay. A write that switches calendar alignment on moves the open windows of
-          the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
-          store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
-          writes the flag on every tier the owner holds, both directions, as one column in the write's transaction, never
-          through the budget reconcile, so the write itself resets no usage. Reload* return only an error: a
+          takes the same calendar step and one overlay. A write that switches calendar alignment writes it on every limit
+          the owner holds, both directions, in its transaction, and marks each window with when it was switched on and
+          from which period, never a counter: each counter works out its carried period from the mark, so the write
+          itself resets no usage. Reload* return only an error: a
           handler that answers with the owner reads its row itself after the reload, and a write's response that shows a limit
-          overlays it with the governance store's OverlayLiveUsage (the store's usage, last resets, reset epochs)
-          after the reload and its usage reset and calendar adoption. Flag a Reload* that returns more than an error, an
-          owner or tier a switch does not reach, a flag written through a path that can reset usage, a response
-          computing a limit's usage another way, showing the stored figure or overlaid before a usage reset the same
-          write makes, and a new owner or write route with no row or stated skip in limitownercontract_test.go.
+          overlays it with the governance store's OverlayLiveUsage (the store's usage and its period's start)
+          after the reload. Flag a Reload* that returns more than an error, an
+          owner or tier a switch does not reach, a switch that writes counters or resets usage, a response
+          computing a limit's usage another way, showing the stored figure or overlaid before the
+          reload, and a new owner or write route with no row or stated skip in limitownercontract_test.go.
         - The deployment's own limits (a model's, a provider's) and a key's are limits with windows of scopes global and
           virtual_key (AGENTS.md "The deployment's and a key's limits are limits with windows"). The API and config.json
           keep the shape of a model config with budgets and a rate limit, translated only by tables.V2FromLimit and
@@ -525,10 +524,8 @@ reviews:
         Review only writes the PR adds or changes.
         - Flag a raw statement (`Exec`, `Raw`) in run-time code that inserts, updates, deletes or truncates rows of a
           config table outside a migration (the SQLite store's cleanup of duplicate and null keys, which runs at open
-          before its migrations, is one) and the governance store's batched PostgreSQL updates (the usage dump and the
-          rate limit reset) of usage, reset and override bookkeeping columns: counters, reset boundaries and epochs,
-          override cycles (a test fixture's setup or cleanup is not a run-time write; a batch that also sets a
-          configuration column is flagged). Ask for the GORM equivalent (`Model` or `Table` with `Where`, then
+          before its migrations, is one)
+          (a test fixture's setup or cleanup is not a run-time write). Ask for the GORM equivalent (`Model` or `Table` with `Where`, then
           `UpdateColumn` or `Delete`; `Association` for a relation), so the callbacks on the config store pools see
           the write.
     - path: "core/**"
@@ -554,7 +551,7 @@ reviews:
         Preserve Bifrost configstore/logstore patterns: duration JSON fields are milliseconds, mutable map config such as ExtraHeaders must be defensively copied, and migration/runtime hash generation must stay parity-tested.
         Config hashes: every field config.json can set on an entry boot compares by hash goes into that kind's `Generate...Hash` (framework/configstore/clientconfig.go), with a case in its hash test. Flag a new config field the hash skips, and in a merge, a hash function that lost a block either side has.
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
-        Usage rebuilt from logs (AGENTS.md "Usage Rebuilt from Logs Follows What Governance Charges"): the usage sync (`usageSourceRow`, `UsageRow.valueFor`) and node usage recovery (`GetNodeUsageAfter`) count a log row as governance charged it. Flag a limit setting that changes how a limit counts and reaches only one of the two, or that is applied to a whole row instead of per counter.
+        Usage rebuilt from logs (AGENTS.md "Usage Rebuilt from Logs Follows What Governance Charges"): the usage sync (`usageSourceRow`, `UsageRow.tokensFor`) and node usage recovery (`GetNodeUsageAfter`) count a log row as governance charged it. Flag a limit setting that changes how a limit counts and reaches only one of the two, or that is applied to a whole row instead of per counter.
         Limits are stored as limits and windows (AGENTS.md, the rule of that name): `governance_limit_counters` has no foreign key on purpose (a window can have a counter per consumer, so its removal does not delete them in its transaction; the counters of a window that is gone are cleaned in batches), and no table has one on the consumer (`consumer_type`, `consumer_id`), whose type decides the table it names: do not ask for either. Flag a counter or override keyed by a consumer joined into one string, an empty pair read as anything but the limit's owner, a window written past its rules (`TableLimitWindow.BeforeSave`, `LimitConfig.Validate`), a derived window ID not made by `tables.DerivedWindowID`, a lookup of limits by the bare `scope_id` column, a `NOT IN (subquery)`, or an `IN (subquery)` beside an `OR`, over the rows of all keys, users or limits, a counter's saved period start read without the window's `CarriedPeriod` or a calendar switch that writes counters, and a live-store kind or cache that holds `governance_limit_v2_rows` in memory.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.

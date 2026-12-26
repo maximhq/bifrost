@@ -63,7 +63,7 @@ func newAccountingFixture(t *testing.T) *accountingFixture {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 
 	return &accountingFixture{t: t, store: store, tracker: tracker}
@@ -346,7 +346,7 @@ func newModelScopedFixture(t *testing.T) *modelScopedFixture {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 
 	return &modelScopedFixture{t: t, store: store, tracker: tracker}
@@ -417,7 +417,7 @@ func TestReportUsage_BatchModelUsageIsChargedWithoutAliasExpansion(t *testing.T)
 	logger := NewMockLogger()
 	resolver, err := NewBudgetResolver(store, nil, h.live, logger)
 	require.NoError(t, err)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 	plugin := &GovernancePlugin{store: store, tracker: tracker}
 	usage := func(id string) float64 {
@@ -1153,23 +1153,13 @@ func TestAccountingUsesRequestStartWhenChargeTriggersReset(t *testing.T) {
 	ctx := context.Background()
 	store := newStandaloneStore(t)
 	anchor := time.Now().Add(-2 * time.Hour)
-	budget := buildBudgetWithUsage("budget", 100, 12, "1h")
-	budget.LastReset = anchor
-	putBudget(t, store, budget.ID, budget)
-	rate := buildRateLimit("rate", 100, 100)
-	hour := "1h"
-	rate.TokenResetDuration, rate.RequestResetDuration = &hour, &hour
-	rate.TokenLastReset, rate.RequestLastReset = anchor, anchor
-	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 9, 8
-	putRateLimit(t, store, rate.ID, rate)
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1h", MaxCost: schemas.Ptr(100.0), CreatedAt: anchor})
+	holdCounter(store, CounterKey{WindowID: "w"}, CounterState{TotalUsage: CounterUsage{Cost: 12, Tokens: 9, Requests: 8}, Start: anchor.UnixNano()})
 
-	requestCtx := withUsageSettlement(ctx, anchor.Add(time.Minute), 0)
-	require.NoError(t, store.BumpBudgetUsage(requestCtx, budget.ID, 2))
-	require.NoError(t, store.BumpRateLimitUsage(requestCtx, rate.ID, 3, true, true))
-	require.Zero(t, loadBudget(t, store, budget.ID).CurrentUsage)
-	got := loadRateLimit(t, store, rate.ID)
-	require.Zero(t, got.TokenCurrentUsage)
-	require.Zero(t, got.RequestCurrentUsage)
+	store.ChargeLimits(withUsageSettlement(ctx, anchor.Add(time.Minute), 0), []schemas.Limit{{ID: "l"}}, CounterUsage{Cost: 2, Tokens: 3, Requests: 1})
+	got := counterOf(t, store, "w", schemas.LimitRef{})
+	require.Zero(t, got.TotalUsage)
+	require.Greater(t, got.Start, anchor.UnixNano(), "the charge began the current period")
 }
 
 // TestPostHookWorkerReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
@@ -1239,7 +1229,7 @@ func newCachedReadFixture(t *testing.T, optOut func(*configstoreTables.TableRate
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 	return &cachedReadFixture{
 		t: t, store: store,
@@ -1480,7 +1470,7 @@ func newJobCachedReadFixture(t *testing.T, optOut func(*configstoreTables.TableR
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 	return &jobCachedReadFixture{t: t, store: store, plugin: &GovernancePlugin{ctx: context.Background(), store: store, tracker: tracker}}
 }
@@ -1542,7 +1532,7 @@ func newCachedReadBudgetFixture(t *testing.T) *cachedReadBudgetFixture {
 		RateLimits:  []configstoreTables.TableRateLimit{*keyLimit, *requestsOnly},
 	}, nil, nil)
 	require.NoError(t, err)
-	tracker := NewUsageTracker(context.Background(), store, budgetResolverForTest(t, store, nil, logger), nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, budgetResolverForTest(t, store, nil, logger), logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 	return &cachedReadBudgetFixture{store: store, tracker: tracker}
 }
@@ -1605,26 +1595,6 @@ func TestUsageResetBeforeAChargeKeepsTheChargeOutOfALimitThatLeavesCachedReadsOu
 	key = loadRateLimit(t, f.store, "rl-key")
 	assert.Equal(t, int64(11400), key.TokenCurrentUsage, "a request after the reset adds its total minus its reads")
 	assert.Equal(t, int64(2), key.RequestCurrentUsage)
-}
-
-// TestBumpRateLimitUsageByTakesCarriedDeltasAsGiven pins how usage carried from elsewhere is folded
-// into a limit that leaves cached reads out: the token and request deltas, negative ones included, are
-// added exactly as given.
-func TestBumpRateLimitUsageByTakesCarriedDeltasAsGiven(t *testing.T) {
-	ctx := context.Background()
-	store := newStandaloneStore(t)
-	rl := buildRateLimit("rl-carried", 1_000_000_000, 1_000_000)
-	rl.ExcludeCachedReadTokens = true
-	putRateLimit(t, store, rl.ID, rl)
-
-	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rl.ID, 9420, 1))
-	got := loadRateLimit(t, store, rl.ID)
-	require.True(t, got.ExcludeCachedReadTokens, "the limit leaves cached reads out")
-	assert.Equal(t, int64(9420), got.TokenCurrentUsage, "carried tokens are not reduced by any cached read count")
-	assert.Equal(t, int64(1), got.RequestCurrentUsage)
-
-	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rl.ID, -420, 0))
-	assert.Equal(t, int64(9000), loadRateLimit(t, store, rl.ID).TokenCurrentUsage, "a negative delta is taken as given too")
 }
 
 // TestUsageSettlementKeepsTheRequestStartForResetChecks pins what the settlement value hands the
@@ -1694,7 +1664,7 @@ func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
 			}, nil, nil)
 			require.NoError(b, err)
 			resolver := budgetResolverForTest(b, store, nil, logger)
-			tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+			tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 			b.Cleanup(func() { _ = tracker.Cleanup() })
 			plugin := &GovernancePlugin{ctx: context.Background(), store: store, tracker: tracker}
 			settled := settleLimits(store, "sk-bf-bench", schemas.OpenAI, "gpt-4o", &UsageUpdate{})

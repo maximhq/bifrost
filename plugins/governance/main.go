@@ -239,7 +239,7 @@ func Init(
 	}
 
 	// 3. Tracker (business logic owner, depends on store and resolver)
-	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
+	tracker := NewUsageTracker(ctx, governanceStore, resolver, logger)
 
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
@@ -319,7 +319,7 @@ func InitFromStore(
 	if err != nil {
 		return nil, err
 	}
-	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
+	tracker := NewUsageTracker(ctx, governanceStore, resolver, logger)
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
 		tickets:      usageticket.NewBook(),
@@ -338,9 +338,9 @@ func InitFromStore(
 	return plugin, nil
 }
 
-// StartResetWorkers resets expired counters after all governance state has been hydrated,
-// then starts periodic reset processing.
-func (p *GovernancePlugin) StartResetWorkers(ctx context.Context) {
+// StartResetWorkers starts the next period of every counter whose period ended while the gateway was off, once all
+// governance state has been hydrated, then starts periodic reset processing.
+func (p *GovernancePlugin) StartResetWorkers() {
 	p.resetWorkersOnce.Do(func() {
 		p.lifecycleMutex.Lock()
 		defer p.lifecycleMutex.Unlock()
@@ -348,32 +348,7 @@ func (p *GovernancePlugin) StartResetWorkers(ctx context.Context) {
 		if p.cleanedUp {
 			return
 		}
-
-		if p.configStore != nil {
-			lockManager := configstore.NewDistributedLockManager(p.configStore, p.logger, configstore.WithDefaultTTL(30*time.Second))
-			lock, err := lockManager.NewLock("governance_startup_reset")
-			if err != nil {
-				p.logger.Warn("failed to create governance startup reset lock: %v", err)
-			} else {
-				lockAcquired := true
-				lockWaitStart := time.Now()
-				if err := lock.LockWithRetry(ctx, 10); err != nil {
-					p.logger.Warn("failed to acquire governance startup reset lock, skipping startup reset: %v", err)
-					lockAcquired = false
-				}
-				p.logger.Info("[startup-timing] governance_startup_reset lock acquisition took %v (acquired=%t)", time.Since(lockWaitStart), lockAcquired)
-				if lockAcquired {
-					resetStart := time.Now()
-					if err := p.tracker.PerformStartupResets(ctx); err != nil {
-						p.logger.Warn("startup reset failed: %v", err)
-					}
-					p.logger.Info("[startup-timing] PerformStartupResets took %v", time.Since(resetStart))
-					if err := lock.Unlock(ctx); err != nil && !errors.Is(err, configstore.ErrLockNotHeld) {
-						p.logger.Warn("failed to release governance startup reset lock: %v", err)
-					}
-				}
-			}
-		}
+		p.store.ResetExpiredCounters()
 		p.tracker.startWorkers(p.ctx)
 	})
 }

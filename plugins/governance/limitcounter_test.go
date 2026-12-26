@@ -74,195 +74,6 @@ func limitsFor(refs ...schemas.LimitRef) []schemas.Limit {
 	return limits
 }
 
-// besideCase is one limit held three ways under one ID: a budget and a rate limit in the engine for
-// those, and a window capping the same three units in the engine for windows.
-type besideCase struct {
-	id      string
-	created time.Time
-	aligned bool
-	period  string
-}
-
-// putBeside writes tc's budget, rate limit and limit with the same caps.
-func (tc besideCase) putBeside(tb testing.TB, store *LocalGovernanceStore, cost float64, tokens, requests int64) {
-	tb.Helper()
-	period := tc.period
-	putBudget(tb, store, tc.id, &configstoreTables.TableBudget{MaxLimit: cost, ResetDuration: period, CreatedAt: tc.created, LastReset: tc.created, IsCalendarAligned: tc.aligned})
-	putRateLimit(tb, store, tc.id, &configstoreTables.TableRateLimit{
-		TokenMaxLimit: &tokens, TokenResetDuration: &period, RequestMaxLimit: &requests, RequestResetDuration: &period,
-		CreatedAt: tc.created, TokenLastReset: tc.created, RequestLastReset: tc.created, IsCalendarAligned: tc.aligned,
-	})
-	putLimit(tb, store, configstoreTables.TableLimit{ID: tc.id, CalendarAligned: tc.aligned}, configstoreTables.TableLimitWindow{
-		ID: tc.id, ResetPeriod: period, MaxCost: &cost, MaxTokens: &tokens, MaxRequests: &requests, CreatedAt: tc.created,
-	})
-}
-
-// holdBeside gives both engines the same usage, period start and last clear.
-func (tc besideCase) holdBeside(store *LocalGovernanceStore, usage CounterUsage, start time.Time, resetAt int64) {
-	setUsage(store.budgetUsage, tc.id, func(s *LimitState) {
-		s.Usage[BudgetSlot], s.ResetEpoch[BudgetSlot] = DollarCount(usage.Cost), resetAt
-		s.setLastReset(BudgetSlot, start)
-	})
-	setUsage(store.rateLimitUsage, tc.id, func(s *LimitState) {
-		s.Usage = [2]Count{WholeCount(usage.Tokens), WholeCount(usage.Requests)}
-		s.ResetEpoch = [2]int64{resetAt, resetAt}
-		s.setLastReset(TokenSlot, start)
-		s.setLastReset(RequestSlot, start)
-	})
-	holdCounter(store, CounterKey{WindowID: tc.id}, CounterState{TotalUsage: usage, Start: unixNanos(start), ResetAt: resetAt})
-}
-
-// requireSame fails unless both engines hold the same usage, period start and charge cutoff.
-func (tc besideCase) requireSame(tb testing.TB, store *LocalGovernanceStore, what string) {
-	tb.Helper()
-	budget, _ := store.budgetUsage.Get(tc.id)
-	rate, _ := store.rateLimitUsage.Get(tc.id)
-	got := counterOf(tb, store, tc.id, schemas.LimitRef{})
-	require.Equal(tb, CounterUsage{Cost: budget.Usage[BudgetSlot].Dollars(), Tokens: rate.Usage[TokenSlot].Whole(), Requests: rate.Usage[RequestSlot].Whole()}, got.TotalUsage, "%s: usage", what)
-	require.Equal(tb, budget.LastReset[BudgetSlot], got.Start, "%s: the period's start", what)
-	require.Equal(tb, budget.ResetEpoch[BudgetSlot], got.chargeCutoff(), "%s: the oldest request that still counts", what)
-}
-
-// besideCases is every period kind, rolling and calendar aligned, for limits made minutes, weeks and
-// more than a year ago.
-func besideCases(now time.Time) []besideCase {
-	var out []besideCase
-	for _, period := range []string{"1h", "1d", "7d", "1w", "1M", "1Y", "never"} {
-		for _, aligned := range []bool{false, true} {
-			for _, age := range []time.Duration{10 * time.Minute, 40*24*time.Hour + 7*time.Hour, 500*24*time.Hour + 3*time.Hour} {
-				out = append(out, besideCase{id: fmt.Sprintf("%s-aligned=%t-%s", period, aligned, age), created: now.Add(-age), aligned: aligned, period: period})
-			}
-		}
-	}
-	return out
-}
-
-// TestWindowsCountAsBudgetsAndRateLimitsDo runs the window engine beside the budget and rate limit
-// engine over the same limits: from every starting usage, period start and last clear, both answer a
-// check with the same decision and words, and hold the same usage, period start and charge cutoff after
-// a charge and a reset sweep.
-func TestWindowsCountAsBudgetsAndRateLimitsDo(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now().UTC()
-	store := newStandaloneStore(t)
-	compared := 0
-	for _, tc := range besideCases(now) {
-		for _, caps := range []CounterUsage{{Cost: 10, Tokens: 100, Requests: 5}, {}} {
-			tc.putBeside(t, store, caps.Cost, caps.Tokens, caps.Requests)
-			held := []schemas.Limit{{ID: tc.id, OwnerKind: "virtual_key", OwnerName: "vk"}}
-			for _, usage := range []CounterUsage{{}, {Cost: 4, Tokens: 40, Requests: 2}, {Cost: 10, Tokens: 40, Requests: 2}, {Cost: 10, Tokens: 40, Requests: 5}, {Cost: 12, Tokens: 120, Requests: 6}} {
-				for _, open := range []time.Duration{time.Minute, 26 * time.Hour, 35 * 24 * time.Hour, 400 * 24 * time.Hour} {
-					start := now.Add(-open)
-					for _, resetAt := range []int64{0, unixNanos(start)} {
-						what := fmt.Sprintf("%s caps %v usage %v opened %s ago, cleared %t", tc.id, caps, usage, open, resetAt != 0)
-						tc.holdBeside(store, usage, start, resetAt)
-
-						want, wantErr := store.CheckRateLimits(ctx, held, nil, nil)
-						if want == DecisionAllow {
-							want, wantErr = store.CheckBudgets(ctx, held, nil)
-						}
-						got, gotErr := store.CheckLimits(ctx, held, nil)
-						require.Equal(t, want, got, what)
-						require.Equal(t, wantErr, gotErr, what)
-
-						for _, started := range []time.Time{{}, now, now.Add(-30 * time.Hour), now.Add(-450 * 24 * time.Hour)} {
-							tc.holdBeside(store, usage, start, resetAt)
-							charge := withUsageSettlement(ctx, started, 0)
-							require.NoError(t, store.ChargeRateLimits(charge, held, 7, true, true))
-							require.NoError(t, store.ChargeBudgets(charge, held, 0.5))
-							store.ChargeLimits(charge, held, CounterUsage{Cost: 0.5, Tokens: 7, Requests: 1})
-							tc.requireSame(t, store, what+", charged")
-							compared++
-						}
-
-						tc.holdBeside(store, usage, start, resetAt)
-						store.ResetExpiredBudgetsInMemory(ctx, false, tc.id)
-						store.ResetExpiredRateLimitsInMemory(ctx, false, tc.id)
-						store.ResetExpiredCounters()
-						tc.requireSame(t, store, what+", swept")
-					}
-				}
-			}
-			store.limitCounters.Delete(CounterKey{WindowID: tc.id})
-		}
-	}
-	require.Greater(t, compared, 10000)
-}
-
-// TestACounterNoChargeHasWrittenReadsAsAnIdleLimitDoes checks the counter a window has before its first
-// charge: it holds the period start and charge cutoff an idle budget holds after its sweep, and zero
-// usage.
-func TestACounterNoChargeHasWrittenReadsAsAnIdleLimitDoes(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now().UTC()
-	store := newStandaloneStore(t)
-	for _, tc := range besideCases(now) {
-		tc.putBeside(t, store, 10, 100, 5)
-		opened := tc.created
-		if tc.aligned {
-			opened = configstoreTables.GetCalendarPeriodStart(tc.period, tc.created, time.January)
-		}
-		setUsage(store.budgetUsage, tc.id, func(s *LimitState) { s.setLastReset(BudgetSlot, opened) })
-		store.ResetExpiredBudgetsInMemory(ctx, false, tc.id)
-		want, _ := store.budgetUsage.Get(tc.id)
-
-		limit, w, ok := store.limitOfWindow(tc.id)
-		require.True(t, ok)
-		got := counterAt(limit, w, w.CreatedAt, nil, now)
-		require.Zero(t, got.TotalUsage, tc.id)
-		require.Equal(t, want.LastReset[BudgetSlot], got.Start, "%s: the period's start", tc.id)
-		require.Equal(t, want.ResetEpoch[BudgetSlot], got.chargeCutoff(), "%s: the oldest request that still counts", tc.id)
-		_, over := periodOver(limit, w, &got, now)
-		require.False(t, over, "%s: a period read as current is not over", tc.id)
-	}
-}
-
-// TestAPeriodChangeKeepsUsageAsABudgetDoes checks an edit that changes a limit's period, turns calendar
-// alignment on or does both in one write, from what the reset sweep left before it: the window holds the usage
-// and period start the budget holds after the next sweep, a budget being moved onto the calendar in memory.
-func TestAPeriodChangeKeepsUsageAsABudgetDoes(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now().UTC()
-	store := newStandaloneStore(t)
-	periods := []string{"1h", "1d", "1w", "1M", "1Y"}
-	for _, from := range periods {
-		for _, to := range periods {
-			for _, switched := range []bool{false, true} {
-				for _, open := range []time.Duration{time.Minute, 3 * time.Hour, 26 * time.Hour, 9 * 24 * time.Hour} {
-					what := fmt.Sprintf("%s to %s, calendar switched on %t, opened %s ago", from, to, switched, open)
-					tc := besideCase{id: "edited " + what, created: now.Add(-open), period: from}
-					ownerID := "config " + what
-					ownerDB := harnessDB(t, store).Session(&gorm.Session{SkipHooks: true})
-					require.NoError(t, ownerDB.Create(schemas.Ptr(modelConfigHolding(ownerID, nil))).Error)
-					tc.putBeside(t, store, 10, 100, 5)
-					require.NoError(t, ownerDB.Model(&configstoreTables.TableBudget{}).Where("id = ?", tc.id).UpdateColumn("model_config_id", ownerID).Error)
-					refreshLimit(t, store, livestore.KindBudget, tc.id, false)
-					usage := CounterUsage{Cost: 4, Tokens: 40, Requests: 2}
-					tc.holdBeside(store, usage, now.Add(-open), 0)
-					store.ResetExpiredBudgetsInMemory(ctx, false, tc.id)
-					store.ResetExpiredCounters()
-					var switchedAt *time.Time
-					if switched {
-						store.AdoptCalendarAlignmentInMemory(ctx, tc.id, now)
-						switchedAt = &now
-					}
-					require.NoError(t, ownerDB.Model(&configstoreTables.TableModelConfig{}).Where("id = ?", ownerID).UpdateColumn("calendar_aligned", switched).Error)
-					writeLimitRow(t, store, &configstoreTables.TableBudget{ID: tc.id, MaxLimit: 10, ModelConfigID: &ownerID, ResetDuration: to, CreatedAt: tc.created, LastReset: tc.created})
-					refreshLimit(t, store, livestore.KindBudget, tc.id, false)
-					putLimit(t, store, configstoreTables.TableLimit{ID: tc.id, CalendarAligned: switched}, configstoreTables.TableLimitWindow{ID: tc.id, ResetPeriod: to, MaxCost: schemas.Ptr(10.0), CreatedAt: tc.created, CalendarAlignedAt: switchedAt, AlignedFromPeriod: &from})
-					store.ResetExpiredBudgetsInMemory(ctx, false, tc.id)
-					store.ResetExpiredCounters()
-					want, _ := store.budgetUsage.Get(tc.id)
-					held := counterOf(t, store, tc.id, schemas.LimitRef{})
-					got := store.currentCounter(CounterKey{WindowID: tc.id}, &held, now)
-					require.Equal(t, want.Usage[BudgetSlot].Dollars(), got.TotalUsage.Cost, what)
-					require.Equal(t, want.LastReset[BudgetSlot], got.Start, what)
-				}
-			}
-		}
-	}
-}
-
 // TestACalendarSwitchCarriesTheOpenPeriodOver checks how a counter reads once its window's limit was switched to
 // calendar periods on 18 March at 10:00: the rolling period open then keeps its usage and last clear and counts
 // from the calendar boundary, also when its reset period changed with the switch or since, and one that had ended
@@ -328,7 +139,7 @@ func TestACalendarSwitchCarriesTheOpenPeriodOver(t *testing.T) {
 			}
 			got := read(held)
 			require.Equal(t, tc.usage, got.TotalUsage.Cost)
-			require.Equal(t, tc.start, timeOfNanos(got.Start, time.UTC))
+			require.Equal(t, tc.start, timeOfNanos(got.Start))
 			require.Equal(t, cleared, got.ResetAt)
 			if tc.schedule.IsZero() && tc.period != "7h" {
 				none := read(nil)
@@ -912,13 +723,124 @@ func BenchmarkLimitWindows(b *testing.B) {
 	}
 }
 
+// aPeriod is one period kind, rolling or calendar aligned, of a window made at created.
+type aPeriod struct {
+	id, period string
+	created    time.Time
+	aligned    bool
+}
+
+// everyPeriod is every period kind, rolling and calendar aligned, of windows made minutes, weeks and more than a year
+// before now.
+func everyPeriod(now time.Time) []aPeriod {
+	var out []aPeriod
+	for _, period := range []string{"1h", "1d", "7d", "1w", "1M", "1Y", "never"} {
+		for _, aligned := range []bool{false, true} {
+			for _, age := range []time.Duration{10 * time.Minute, 40*24*time.Hour + 7*time.Hour, 500*24*time.Hour + 3*time.Hour} {
+				out = append(out, aPeriod{id: fmt.Sprintf("%s-aligned=%t-%s", period, aligned, age), created: now.Add(-age), aligned: aligned, period: period})
+			}
+		}
+	}
+	return out
+}
+
+// TestAPeriodEndsWhereItsResetPeriodSays checks when a counted period is over and when the next one began, for every
+// period kind. A rolling period is a whole number of lengths after the window's creation, a calendar one begins on its
+// boundary however long the period before it was, and a reset period without a boundary rolls although the limit is
+// calendar aligned. Periods nobody counted in are passed over at once.
+func TestAPeriodEndsWhereItsResetPeriodSays(t *testing.T) {
+	at := func(value string) time.Time {
+		instant, err := time.Parse("2006-01-02 15:04", value)
+		require.NoError(t, err)
+		return instant
+	}
+	for _, tc := range []struct {
+		name, period  string
+		aligned       bool
+		quarter       time.Month // when the first quarter begins, zero for January
+		made, counted string     // the window's creation and the start of the period the counter holds
+		open          string     // still in that period
+		over, next    string     // no longer in it, and when the period holding over began; empty for never
+	}{
+		{name: "rolling hour", period: "1h", made: "2026-01-10 09:20", counted: "2026-01-10 09:20", open: "2026-01-10 10:19", over: "2026-01-10 10:20", next: "2026-01-10 10:20"},
+		{name: "rolling hour, idle for days", period: "1h", made: "2026-01-10 09:20", counted: "2026-01-10 09:20", open: "2026-01-10 09:21", over: "2026-01-14 03:05", next: "2026-01-14 02:20"},
+		{name: "rolling month", period: "1M", made: "2026-01-10 09:00", counted: "2026-01-10 09:00", open: "2026-02-09 08:59", over: "2026-02-09 09:00", next: "2026-02-09 09:00"},
+		{name: "rolling, counted from just before the creation", period: "1h", made: "2026-01-10 09:01", counted: "2026-01-10 09:00", open: "2026-01-10 10:00", over: "2026-01-10 10:01", next: "2026-01-10 10:01"},
+		{name: "rolling, a whole period before the creation", period: "1h", made: "2026-01-10 09:00", counted: "2026-01-10 07:00", over: "2026-01-10 09:10", next: "2026-01-10 09:00"},
+		{name: "calendar day", period: "1d", aligned: true, made: "2026-01-10 09:20", counted: "2026-01-10 00:00", open: "2026-01-10 23:59", over: "2026-01-11 00:00", next: "2026-01-11 00:00"},
+		{name: "calendar week", period: "1w", aligned: true, made: "2026-01-07 09:20", counted: "2026-01-05 00:00", open: "2026-01-11 23:59", over: "2026-01-12 00:00", next: "2026-01-12 00:00"},
+		{name: "calendar month of 31 days", period: "1M", aligned: true, made: "2025-12-05 09:20", counted: "2026-01-01 00:00", open: "2026-01-31 23:59", over: "2026-02-01 00:00", next: "2026-02-01 00:00"},
+		{name: "calendar month of 28 days", period: "1M", aligned: true, made: "2025-12-05 09:20", counted: "2026-02-01 00:00", open: "2026-02-28 23:59", over: "2026-03-01 00:00", next: "2026-03-01 00:00"},
+		{name: "calendar quarter of 92 days", period: "1Q", aligned: true, made: "2026-01-10 09:20", counted: "2026-07-01 00:00", open: "2026-09-30 23:59", over: "2026-10-01 00:00", next: "2026-10-01 00:00"},
+		{name: "calendar quarter from February", period: "1Q", aligned: true, quarter: time.February, made: "2026-01-10 09:20", counted: "2026-02-01 00:00", open: "2026-04-30 23:59", over: "2026-05-02 10:00", next: "2026-05-01 00:00"},
+		{name: "calendar leap year", period: "1Y", aligned: true, made: "2026-01-10 09:20", counted: "2028-01-01 00:00", open: "2028-12-31 23:59", over: "2029-01-01 00:00", next: "2029-01-01 00:00"},
+		{name: "calendar limit, an hour", period: "1h", aligned: true, made: "2026-01-10 09:20", counted: "2026-01-10 14:20", open: "2026-01-10 15:19", over: "2026-01-10 15:20", next: "2026-01-10 15:20"},
+		{name: "calendar limit, five hours", period: "5h", aligned: true, made: "2026-01-10 09:20", counted: "2026-01-10 14:20", open: "2026-01-10 19:19", over: "2026-01-11 01:00", next: "2026-01-11 00:20"},
+		{name: "calendar limit, seven days", period: "7d", aligned: true, made: "2026-01-07 09:20", counted: "2026-01-07 09:20", open: "2026-01-14 09:19", over: "2026-01-14 09:20", next: "2026-01-14 09:20"},
+		{name: "never reset", period: "never", made: "2026-01-10 09:20", counted: "2026-01-10 09:20", open: "2036-01-10 09:20"},
+		{name: "never reset, calendar limit", period: "never", aligned: true, made: "2026-01-10 09:20", counted: "2026-01-10 09:20", open: "2036-01-10 09:20"},
+		{name: "no length", period: "0s", made: "2026-01-10 09:20", counted: "2026-01-10 09:20", open: "2036-01-10 09:20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := &registry.Limit{TableLimit: configstoreTables.TableLimit{CalendarAligned: tc.aligned}}
+			w := &registry.LimitWindow{TableLimitWindow: configstoreTables.TableLimitWindow{ResetPeriod: tc.period, CreatedAt: at(tc.made)}, ParsedResetPeriod: configstoreTables.ResetLength(tc.period)}
+			if tc.quarter != 0 {
+				w.ResetConfig = &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(tc.quarter)}
+			}
+			st := &CounterState{TotalUsage: CounterUsage{Cost: 7}, Start: unixNanos(at(tc.counted))}
+			if tc.open != "" {
+				_, over := periodOver(limit, w, st, at(tc.open))
+				require.False(t, over, "still open at %s", tc.open)
+			}
+			if tc.over == "" {
+				return
+			}
+			next, over := periodOver(limit, w, st, at(tc.over))
+			require.True(t, over, "over at %s", tc.over)
+			require.Equal(t, at(tc.next), timeOfNanos(next))
+			st.begin(next)
+			_, over = periodOver(limit, w, st, at(tc.over))
+			require.False(t, over, "the period begun is the current one")
+			idle := counterAt(limit, w, at(tc.made), nil, at(tc.over))
+			require.Equal(t, at(tc.next), timeOfNanos(idle.Start), "a window nobody counted on has the same period")
+		})
+	}
+}
+
+// TestAPeriodChangeKeepsTheUsageOfAPeriodStillOpen checks what a changed reset period does to a counter: its usage
+// stays while the new period holding the change began no later than the counted one, and it begins again otherwise.
+func TestAPeriodChangeKeepsTheUsageOfAPeriodStillOpen(t *testing.T) {
+	made := time.Date(2026, 3, 10, 9, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		period  string
+		aligned bool
+		start   time.Time // the start of the period the counter holds
+		over    bool
+		next    time.Time
+	}{
+		"longer, rolling":                    {period: "1M", start: made.AddDate(0, 0, 8)},
+		"longer, calendar":                   {period: "1M", aligned: true, start: made.AddDate(0, 0, 8)},
+		"shorter, just begun":                {period: "1h", start: made.AddDate(0, 0, 8).Add(3 * time.Hour)},
+		"shorter, begun long ago":            {period: "1d", start: made, over: true, next: made.AddDate(0, 0, 8)},
+		"shorter, begun before the boundary": {period: "1d", aligned: true, start: made, over: true, next: time.Date(2026, 3, 18, 0, 0, 0, 0, time.UTC)},
+	} {
+		limit := &registry.Limit{TableLimit: configstoreTables.TableLimit{CalendarAligned: tc.aligned}}
+		w := &registry.LimitWindow{TableLimitWindow: configstoreTables.TableLimitWindow{ResetPeriod: tc.period, CreatedAt: made}, ParsedResetPeriod: configstoreTables.ResetLength(tc.period)}
+		next, over := periodOver(limit, w, &CounterState{Start: unixNanos(tc.start)}, made.AddDate(0, 0, 8).Add(3*time.Hour+30*time.Minute))
+		require.Equal(t, tc.over, over, name)
+		if over {
+			require.Equal(t, tc.next, timeOfNanos(next), name)
+		}
+	}
+}
+
 // TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes runs an override beside a budget's: for every
 // period kind, grant length and number of periods since the grant, both refuse at the same dollar and
 // both report the same percentage used. A consumer's cap is not raised by the owner's override.
 func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
 	now := time.Now().UTC()
 	store := newStandaloneStore(t)
-	for _, tc := range besideCases(now) {
+	for _, tc := range everyPeriod(now) {
 		w := &registry.LimitWindow{
 			TableLimitWindow:  configstoreTables.TableLimitWindow{ID: tc.id, ResetPeriod: tc.period, MaxCost: schemas.Ptr(10.0)},
 			ParsedResetPeriod: configstoreTables.ResetLength(tc.period),

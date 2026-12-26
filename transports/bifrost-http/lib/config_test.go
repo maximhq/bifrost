@@ -31180,10 +31180,9 @@ func TestSQLite_CalendarAlignedSwitchedOnKeepsSpend(t *testing.T) {
 					store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
 					require.NoError(t, err)
 					defer store.Close()
-					resets := store.ResetExpiredBudgetsInMemory(ctx, false, tc.budgets...)
+					resets := store.ResetExpiredCounters()
 					skipIfWindowMoved(t, boundary, opened)
-					assert.Empty(t, resets, "the reset sweep cleared the budgets")
-					assert.Empty(t, store.ResetExpiredCounters(), "the reset sweep cleared the usage of a window")
+					assert.Empty(t, resets, "the reset sweep cleared the usage of a window")
 				})
 			}
 		}

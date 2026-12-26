@@ -267,11 +267,8 @@ func limitOwnerRows() []limitOwnerRow {
 	}
 }
 
-// heldBudget is what memory holds of a budget, or of the window that has its ID, nil when it holds neither.
+// heldBudget is what memory holds of the window with a budget's ID, nil for none.
 func heldBudget(gs *governance.LocalGovernanceStore, id string) *configstoreTables.TableBudget {
-	if live := gs.LoadBudget(context.Background(), id); live != nil {
-		return live
-	}
 	shown := []configstoreTables.TableBudget{{ID: id}}
 	gs.OverlayLimitUsage([][]configstoreTables.TableBudget{shown}, nil, nil)
 	if shown[0].LastReset.IsZero() {
@@ -280,11 +277,8 @@ func heldBudget(gs *governance.LocalGovernanceStore, id string) *configstoreTabl
 	return &shown[0]
 }
 
-// heldRateLimit is what memory holds of a rate limit, or of the limit that has its ID, nil when it holds neither.
+// heldRateLimit is what memory holds of the limit with a rate limit's ID, nil for none.
 func heldRateLimit(gs *governance.LocalGovernanceStore, id string) *configstoreTables.TableRateLimit {
-	if live := gs.LoadRateLimit(context.Background(), id); live != nil {
-		return live
-	}
 	shown := &configstoreTables.TableRateLimit{ID: id}
 	gs.OverlayLimitUsage(nil, []*configstoreTables.TableRateLimit{shown}, nil)
 	if shown.TokenLastReset.IsZero() && shown.RequestLastReset.IsZero() {
@@ -350,16 +344,12 @@ func storedRateLimit(t *testing.T, server *BifrostHTTPServer, id string) *config
 }
 
 // ageLimits puts every limit in budgetIDs and rateLimitIDs in a window opened at opened, with usage
-// counted in it, as an owner holding them since then would: their rows are rewritten, and their
-// records dropped and read again, so memory takes them from the rows as limits it first sees.
+// counted in it, as an owner holding them since then would: their windows and counters are rewritten, and
+// their records dropped and read again, so memory takes them from the rows as limits it first sees.
 func ageLimits(t *testing.T, server *BifrostHTTPServer, opened time.Time, budgetIDs, rateLimitIDs []string) {
 	t.Helper()
 	ctx := context.Background()
 	db := server.Config.ConfigStore.DB().Session(&gorm.Session{SkipHooks: true})
-	require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id IN ?", budgetIDs).
-		Updates(map[string]any{"last_reset": opened, "current_usage": 7}).Error)
-	require.NoError(t, db.Model(&configstoreTables.TableRateLimit{}).Where("id IN ?", rateLimitIDs).
-		Updates(map[string]any{"token_last_reset": opened, "request_last_reset": opened, "token_current_usage": 17, "request_current_usage": 19}).Error)
 	windows := map[string]governance.CounterUsage{}
 	for _, id := range budgetIDs {
 		windows[id] = governance.CounterUsage{Cost: 7}
@@ -374,23 +364,11 @@ func ageLimits(t *testing.T, server *BifrostHTTPServer, opened time.Time, budget
 	var drop, read []livestore.Ref
 	for id, used := range windows {
 		var window configstoreTables.TableLimitWindow
-		found := db.Where("id = ?", id).Limit(1).Find(&window)
-		require.NoError(t, found.Error)
-		if found.RowsAffected == 0 {
-			continue
-		}
+		require.NoError(t, db.First(&window, "id = ?", id).Error)
 		require.NoError(t, db.Model(&window).UpdateColumn("created_at", opened).Error)
 		require.NoError(t, db.Save(&configstoreTables.TableLimitCounter{WindowID: id, Cost: used.Cost, Tokens: used.Tokens, Requests: used.Requests, WindowStart: &opened}).Error)
 		drop = append(drop, livestore.Ref{Kind: livestore.KindLimit, ID: window.LimitID, Remove: true})
 		read = append(read, livestore.Ref{Kind: livestore.KindLimit, ID: window.LimitID})
-	}
-	for _, id := range budgetIDs {
-		drop = append(drop, livestore.Ref{Kind: livestore.KindBudget, ID: id, Remove: true})
-		read = append(read, livestore.Ref{Kind: livestore.KindBudget, ID: id})
-	}
-	for _, id := range rateLimitIDs {
-		drop = append(drop, livestore.Ref{Kind: livestore.KindRateLimit, ID: id, Remove: true})
-		read = append(read, livestore.Ref{Kind: livestore.KindRateLimit, ID: id})
 	}
 	require.NoError(t, server.Config.LiveStore.Refresh(ctx, drop))
 	plugin, err := server.getGovernancePlugin()
@@ -400,23 +378,13 @@ func ageLimits(t *testing.T, server *BifrostHTTPServer, opened time.Time, budget
 }
 
 // requireRecordsAligned checks that the record of every limit carries want as its calendar flag.
-func requireRecordsAligned(t *testing.T, server *BifrostHTTPServer, want bool, budgetIDs, rateLimitIDs []string) {
+func requireRecordsAligned(t *testing.T, server *BifrostHTTPServer, want bool, rateLimitIDs []string) {
 	t.Helper()
-	for _, id := range rateLimitIDs {
-		if rec, ok := server.Config.LiveStore.Collections.Limits.Get(id); ok {
-			require.Equal(t, want, rec.CalendarAligned, "limit %s takes the switch", id)
-			return // the budgets and the rate limit of the owner are this one limit
-		}
-	}
-	for _, id := range budgetIDs {
-		rec, ok := server.Config.LiveStore.Collections.Budgets.Get(id)
-		require.True(t, ok, "budget %s", id)
-		require.Equal(t, want, rec.IsCalendarAligned, "budget %s takes the switch", id)
-	}
-	for _, id := range rateLimitIDs {
-		rec, ok := server.Config.LiveStore.Collections.RateLimits.Get(id)
-		require.True(t, ok, "rate limit %s", id)
-		require.Equal(t, want, rec.IsCalendarAligned, "rate limit %s takes the switch", id)
+	require.NotEmpty(t, rateLimitIDs)
+	for _, id := range rateLimitIDs { // the budgets of an owner are windows of the limit its rate limit names
+		rec, ok := server.Config.LiveStore.Collections.Limits.Get(id)
+		require.True(t, ok, "limit %s", id)
+		require.Equal(t, want, rec.CalendarAligned, "limit %s takes the switch", id)
 	}
 }
 
@@ -425,7 +393,6 @@ func requireRecordsAligned(t *testing.T, server *BifrostHTTPServer, want bool, b
 // no window is due.
 func requireWindowsAdopted(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, lastReset time.Time, budgetIDs, rateLimitIDs []string) {
 	t.Helper()
-	ctx := context.Background()
 	for _, id := range budgetIDs {
 		live := heldBudget(gs, id)
 		require.Equal(t, 7.0, live.CurrentUsage, "budget %s keeps its usage", id)
@@ -443,8 +410,7 @@ func requireWindowsAdopted(t *testing.T, server *BifrostHTTPServer, gs *governan
 		require.Zero(t, live.TokenUsageResetEpoch, "rate limit %s: no reset happened", id)
 		require.Zero(t, live.RequestUsageResetEpoch, "rate limit %s: no reset happened", id)
 	}
-	require.Empty(t, gs.ResetExpiredBudgetsInMemory(ctx, false, budgetIDs...), "no budget window is due")
-	require.Empty(t, gs.ResetExpiredRateLimitsInMemory(ctx, false, rateLimitIDs...), "no rate limit window is due")
+	require.Empty(t, gs.ResetExpiredCounters(), "no window is due")
 }
 
 // requireFlags checks that the owner and every tier it holds carry want as their calendar flag in
@@ -486,14 +452,14 @@ func TestEveryLimitOwnerTakesTheCalendarSwitchOnEveryTier(t *testing.T) {
 			status, body := callGovernanceRoute(r, fasthttp.MethodPut, owner.path, `{"calendar_aligned":true,"reset_budget_usage":true}`)
 			require.Equal(t, fasthttp.StatusOK, status, body)
 			requireFlags(t, owner, true)
-			requireRecordsAligned(t, server, true, budgetIDs, rateLimitIDs)
+			requireRecordsAligned(t, server, true, rateLimitIDs)
 			requireWindowsAdopted(t, server, gs, boundary, budgetIDs, rateLimitIDs)
 			adopted := limitsHeld(t, gs, budgetIDs, rateLimitIDs)
 
 			status, body = callGovernanceRoute(r, fasthttp.MethodPut, owner.path, `{"calendar_aligned":false}`)
 			require.Equal(t, fasthttp.StatusOK, status, body)
 			requireFlags(t, owner, false)
-			requireRecordsAligned(t, server, false, budgetIDs, rateLimitIDs)
+			requireRecordsAligned(t, server, false, rateLimitIDs)
 			if !owner.opened.IsZero() {
 				// A limit with windows counts its rolling periods from its creation again.
 				for id, b := range adopted.budgets {
@@ -579,23 +545,11 @@ type heldUsage struct {
 // memory then holds for each.
 func countUsage(t *testing.T, gs *governance.LocalGovernanceStore, budgetIDs, rateLimitIDs []string) heldUsage {
 	t.Helper()
-	ctx := context.Background()
-	resetAt := time.Now()
 	for _, id := range budgetIDs {
-		if countOnLimit(gs, []string{id}, governance.CounterUsage{Cost: 3}) {
-			continue
-		}
-		_, ok := gs.ResetBudgetAt(ctx, id, resetAt)
-		require.True(t, ok, "budget %s", id)
-		require.NoError(t, gs.BumpBudgetUsage(ctx, id, 3))
+		require.True(t, countOnLimit(gs, []string{id}, governance.CounterUsage{Cost: 3}), "budget %s", id)
 	}
 	for _, id := range rateLimitIDs {
-		if countOnLimit(gs, limitWindowIDs(gs, id), governance.CounterUsage{Tokens: 40, Requests: 1}) {
-			continue
-		}
-		_, ok := gs.ResetRateLimitAt(ctx, id, &resetAt, &resetAt)
-		require.True(t, ok, "rate limit %s", id)
-		require.NoError(t, gs.BumpRateLimitUsage(ctx, id, 40, true, true))
+		require.True(t, countOnLimit(gs, limitWindowIDs(gs, id), governance.CounterUsage{Tokens: 40, Requests: 1}), "rate limit %s", id)
 	}
 	held := limitsHeld(t, gs, budgetIDs, rateLimitIDs)
 	for id, b := range held.budgets {

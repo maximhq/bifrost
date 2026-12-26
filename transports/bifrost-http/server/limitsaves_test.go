@@ -187,25 +187,16 @@ func (s *limitSaves) keyLimit(id, provider, model string) shownLimit {
 // as the periodic save writes it.
 func (s *limitSaves) spend(limit shownLimit, cost float64, tokens int64) {
 	s.t.Helper()
-	ctx := context.Background()
-	db := s.server.Config.ConfigStore.DB()
 	for _, c := range limit.costs {
-		if countOnLimit(s.gs, []string{c.id}, governance.CounterUsage{Cost: cost - c.usage}) {
-			s.saveCounter(c.id)
-			continue
-		}
-		require.NoError(s.t, s.gs.BumpBudgetUsage(ctx, c.id, cost-c.usage))
-		require.NoError(s.t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", c.id).UpdateColumn("current_usage", cost).Error)
+		require.True(s.t, countOnLimit(s.gs, []string{c.id}, governance.CounterUsage{Cost: cost - c.usage}))
+		s.saveCounter(c.id)
 	}
 	if limit.tokens != nil {
-		if windows := limitWindowIDs(s.gs, limit.tokens.id); countOnLimit(s.gs, windows, governance.CounterUsage{Tokens: tokens - int64(limit.tokens.usage)}) {
-			for _, id := range windows {
-				s.saveCounter(id)
-			}
-			return
+		windows := limitWindowIDs(s.gs, limit.tokens.id)
+		require.True(s.t, countOnLimit(s.gs, windows, governance.CounterUsage{Tokens: tokens - int64(limit.tokens.usage)}))
+		for _, id := range windows {
+			s.saveCounter(id)
 		}
-		require.NoError(s.t, s.gs.BumpRateLimitUsage(ctx, limit.tokens.id, tokens-int64(limit.tokens.usage), true, false))
-		require.NoError(s.t, db.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", limit.tokens.id).UpdateColumn("token_current_usage", tokens).Error)
 	}
 }
 
@@ -223,14 +214,7 @@ func (s *limitSaves) saveCounter(windowID string) {
 // memory follows the database.
 func (s *limitSaves) limitsLeft() []string {
 	s.t.Helper()
-	data := s.gs.GetGovernanceData(context.Background())
 	held := []string{}
-	for id := range data.Budgets {
-		held = append(held, id)
-	}
-	for id := range data.RateLimits {
-		held = append(held, id)
-	}
 	s.server.Config.LiveStore.Collections.Limits.Range(func(limit *registry.Limit) bool {
 		_, windows := s.gs.LimitUse(schemas.LimitRef{ID: limit.ID}, nil)
 		uses := make([]configstoreTables.LimitWindowUse, len(windows))

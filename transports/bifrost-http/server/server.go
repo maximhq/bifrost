@@ -629,45 +629,6 @@ func (s *BifrostHTTPServer) OverlayLiveUsage(ctx context.Context, budgets [][]ta
 	return true
 }
 
-// heldUnaligned reports whether the live store holds model config id with calendar alignment off, so a row of it
-// read with alignment on is the config switching it on.
-func (s *BifrostHTTPServer) heldUnaligned(id string) bool {
-	live, err := s.liveStore()
-	if err != nil {
-		return false
-	}
-	rec, ok := live.Collections.ModelConfigs.Get(id)
-	return ok && !rec.CalendarAligned
-}
-
-// adoptCalendarBeforeRefresh moves onto the calendar grid the open windows of the limits a written
-// owner's row names that memory still holds unaligned, when switchedOn: the row has calendar
-// alignment on and memory holds the owner with it off (see heldUnaligned). It runs before the
-// refresh brings the limits in with the owner's flag, since brought in first an open window would
-// read as overdue and a sweep or charge would clear its usage. A limit memory does not hold, or an
-// owner it does not hold yet, has nothing to move. Memory holds each limit's previous settings
-// until the refresh, so a window whose duration the same write changes is moved here on the
-// previous duration's grid, and by governance onto the new duration's once the refresh brings it in
-// when that boundary is later. A window never moves back, so its next reset is the new duration's
-// next boundary either way.
-func adoptCalendarBeforeRefresh(ctx context.Context, store governance.GovernanceStore, switchedOn bool, budgets []tables.TableBudget, rateLimitID *string) {
-	if !switchedOn {
-		return
-	}
-	now := time.Now()
-	for i := range budgets {
-		if live := store.LoadBudget(ctx, budgets[i].ID); live != nil && !live.IsCalendarAligned {
-			store.AdoptCalendarAlignmentInMemory(ctx, budgets[i].ID, now)
-		}
-	}
-	if rateLimitID == nil || *rateLimitID == "" {
-		return
-	}
-	if live := store.LoadRateLimit(ctx, *rateLimitID); live != nil && !live.IsCalendarAligned {
-		store.AdoptRateLimitCalendarAlignmentInMemory(ctx, *rateLimitID, now)
-	}
-}
-
 // refreshRows runs one live store refresh of refs through lib.RefreshLiveStore: its callers answer
 // for a write they just made, so when the retries run out, or there is no live store, it returns a
 // saved-but-not-loaded error for the caller to report, the refresh keeping the previous records.
@@ -805,69 +766,6 @@ func (s *BifrostHTTPServer) refreshVirtualMCPAssignment(ctx context.Context, vkI
 	return nil
 }
 
-// ResetBudgetUsageInMemory clears usage for the given budgets in the governance
-// store that enforces spend, leaving each reset boundary untouched.
-//
-// The database write happens inside the update transaction through
-// UpdateBudgetUsage, but the in-memory store is what enforcement actually reads,
-// and ReloadVirtualKey deliberately carries the cached usage forward on a config
-// reload. Without this step the reset would be visible in the database and
-// nowhere else, and the next dump tick would write the cached value back over it.
-//
-// Missing budgets are not an error: a budget can legitimately have been deleted
-// in the same request that asked for the reset.
-func (s *BifrostHTTPServer) ResetBudgetUsageInMemory(ctx context.Context, owner handlers.BudgetUsageResetOwner, budgetIDs []string) error {
-	if len(budgetIDs) == 0 {
-		return nil
-	}
-	governancePlugin, err := s.getGovernancePlugin()
-	if err != nil {
-		return err
-	}
-	store := governancePlugin.GetGovernanceStore()
-	for _, budgetID := range budgetIDs {
-		if _, ok := store.ResetBudgetUsageInMemory(ctx, budgetID); !ok {
-			logger.Debug("budget %s not present in the governance store; skipping usage reset", budgetID)
-		}
-	}
-	return nil
-}
-
-// AdoptCalendarAlignmentInMemory re-anchors an owner's budgets and rate limits
-// onto their calendar boundaries after alignment was switched on.
-//
-// Only meaningful on the false-to-true transition. The in-memory store is what
-// the reset sweep reads, and a window that opened before the current boundary
-// reads as already due the moment the flag flips, so without this the operator
-// loses the usage they were still accumulating. Adoption moves the boundary
-// forward instead, which every persistence path allows, and the next dump tick
-// carries the new boundary to the database the same way an ordinary reset does.
-//
-// Missing entries are not an error: a budget or rate limit can legitimately have
-// been deleted in the same request that turned alignment on.
-func (s *BifrostHTTPServer) AdoptCalendarAlignmentInMemory(ctx context.Context, owner handlers.BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error {
-	if len(budgetIDs) == 0 && len(rateLimitIDs) == 0 {
-		return nil
-	}
-	governancePlugin, err := s.getGovernancePlugin()
-	if err != nil {
-		return err
-	}
-	store := governancePlugin.GetGovernanceStore()
-	now := time.Now()
-	for _, budgetID := range budgetIDs {
-		if !store.AdoptCalendarAlignmentInMemory(ctx, budgetID, now) {
-			logger.Debug("budget %s needed no calendar adoption (absent, unalignable, or already current)", budgetID)
-		}
-	}
-	for _, rateLimitID := range rateLimitIDs {
-		if !store.AdoptRateLimitCalendarAlignmentInMemory(ctx, rateLimitID, now) {
-			logger.Debug("rate limit %s needed no calendar adoption (absent, unalignable, or already current)", rateLimitID)
-		}
-	}
-	return nil
-}
-
 // RemoveVirtualKey drops a deleted virtual key from memory without reading its row, with its
 // budgets, rate limit, key-scoped model configs and vk-mode per-user discoveries, which the live
 // store removes with it, and evicts the caches bound to the key on every exit; see
@@ -970,11 +868,9 @@ const modelConfigReloadReadTimeout = 30 * time.Second
 
 // ReloadModelConfig brings a written model config into memory, with its budgets and rate limit, as
 // ReloadTeam brings a team; a handler that answers with the config reads its row itself after the
-// reload. The row is read first, for the calendar adoption below, through lib.ReadDBRowWithRetries
-// with opts, as ReloadTeam reads its own. The live store is refreshed even without the governance
-// plugin, whose absence is still the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
+// reload. The row is read first, through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
+// The live store is refreshed even without the governance plugin, whose absence is still the error
+// returned.
 func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
@@ -1011,8 +907,6 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 				return &lib.SavedNotAppliedError{Err: err}
 			}
 		}
-	} else if pluginErr == nil && modelConfig != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), modelConfig.CalendarAligned && s.heldUnaligned(id), modelConfig.Budgets, modelConfig.RateLimitID)
 	}
 	refreshErr := s.refreshRow(readCtx, kind, id, opts...)
 	if pluginErr != nil {
@@ -1402,11 +1296,7 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 	if err != nil || s.Config.ConfigStore == nil {
 		return nil
 	}
-	snapshot := governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
-	if snapshot == nil {
-		return nil
-	}
-	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, snapshot.Budgets, snapshot.RateLimits, governancePlugin.GetGovernanceStore().OverlayLiveUsage)
+	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, governancePlugin.GetGovernanceStore().OverlayLiveUsage)
 	if err != nil {
 		logger.Error("failed to read governance rows for the governance snapshot: %v", err)
 		return nil
