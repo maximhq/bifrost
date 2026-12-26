@@ -335,8 +335,11 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		upstreamEvent = message
 	}
 
-	// Try native WS upstream first
-	if h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
+	// A turn with MCP tools to inject takes the HTTP bridge: the native WS upstream
+	// forwards the client's event as written, so it never sees the tools core
+	// injects into an HTTP Responses request, and no agent loop auto-executes them.
+	// The bridge runs the same injection and loop as POST /v1/responses.
+	if !h.client.HasMCPToolsToInject(bifrostCtx) && h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
 		cancel()
 		return
 	}
@@ -1068,6 +1071,26 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 				if b, err := strconv.ParseBool(v); err == nil {
 					ctx.SetValue(schemas.BifrostContextKeyStoreRawRequestResponse, b)
 				}
+			case k == "x-bf-mcp-include-clients" || k == "x-bf-mcp-include-tools":
+				// The MCP include filters, parsed as ConvertToBifrostContext parses
+				// them on HTTP: comma-separated, trimmed, an empty value kept as one
+				// empty entry. Without them a session could not opt into injection
+				// when auto tool injection is disabled, nor scope it when it is not.
+				key := schemas.MCPContextKeyIncludeClients
+				if k == "x-bf-mcp-include-tools" {
+					key = schemas.MCPContextKeyIncludeTools
+				}
+				parsed := []string{}
+				if v != "" {
+					for _, part := range strings.Split(v, ",") {
+						if trimmed := strings.TrimSpace(part); trimmed != "" {
+							parsed = append(parsed, trimmed)
+						}
+					}
+				} else {
+					parsed = []string{""}
+				}
+				ctx.SetValue(key, parsed)
 			case strings.HasPrefix(k, "x-bf-eh-"):
 				addForwardedHeader(extraHeaders, matcher, strings.TrimPrefix(k, "x-bf-eh-"), v)
 			case matcher != nil && matcher.HasAllowlist() && matcher.MatchesAllow(k):
@@ -1160,6 +1183,92 @@ func hasWebSocketForwardedHeaders(ctx *schemas.BifrostContext) bool {
 	return false
 }
 
+// synthesizeWSResponsesEvents expands a non-streaming response into the
+// event sequence WebSocket clients expect: created, per-item added/delta/done
+// events carrying text and tool calls, then a terminal event chosen from the
+// response status so incomplete/failed turns are not reported as completed.
+func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*schemas.BifrostResponsesStreamResponse {
+	seq := 0
+	next := func(e *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+		e.SequenceNumber = seq
+		seq++
+		return e
+	}
+	events := []*schemas.BifrostResponsesStreamResponse{
+		next(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCreated, Response: resp}),
+	}
+	if resp != nil {
+		for i := range resp.Output {
+			item := &resp.Output[i]
+			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(i), Item: item,
+			}))
+			if item.Content != nil {
+				for j := range item.Content.ContentBlocks {
+					block := &item.Content.ContentBlocks[j]
+					if block.Text == nil || *block.Text == "" {
+						continue
+					}
+					deltaType := schemas.ResponsesStreamResponseTypeOutputTextDelta
+					doneType := schemas.ResponsesStreamResponseTypeOutputTextDone
+					if block.Type == schemas.ResponsesOutputMessageContentTypeRefusal {
+						deltaType = schemas.ResponsesStreamResponseTypeRefusalDelta
+						doneType = schemas.ResponsesStreamResponseTypeRefusalDone
+					} else if block.Type != schemas.ResponsesOutputMessageContentTypeText {
+						continue
+					}
+					events = append(events,
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: schemas.ResponsesStreamResponseTypeContentPartAdded, OutputIndex: schemas.Ptr(i),
+							ContentIndex: schemas.Ptr(j), ItemID: item.ID, Part: block,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: deltaType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
+							ItemID: item.ID, Delta: block.Text,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: doneType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
+							ItemID: item.ID, Text: block.Text, Refusal: block.Text,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(i),
+							ContentIndex: schemas.Ptr(j), ItemID: item.ID, Part: block,
+						}),
+					)
+				}
+			}
+			if item.ResponsesToolMessage != nil && item.Arguments != nil && *item.Arguments != "" {
+				events = append(events,
+					next(&schemas.BifrostResponsesStreamResponse{
+						Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Delta: item.Arguments,
+					}),
+					next(&schemas.BifrostResponsesStreamResponse{
+						Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: item.Arguments,
+					}),
+				)
+			}
+			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(i), Item: item,
+			}))
+		}
+	}
+	terminal := schemas.ResponsesStreamResponseTypeCompleted
+	if resp != nil && resp.Status != nil {
+		switch *resp.Status {
+		case "incomplete":
+			terminal = schemas.ResponsesStreamResponseTypeIncomplete
+		case "failed", "cancelled":
+			terminal = schemas.ResponsesStreamResponseTypeFailed
+		}
+	}
+	if resp != nil && resp.Error != nil {
+		terminal = schemas.ResponsesStreamResponseTypeFailed
+	}
+	return append(events, next(&schemas.BifrostResponsesStreamResponse{Type: terminal, Response: resp}))
+}
+
 // executeHTTPBridge runs the response through the existing streaming inference pipeline.
 func (h *WSResponsesHandler) executeHTTPBridge(
 	session *bfws.Session,
@@ -1172,6 +1281,41 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 	// to the log store. Without this, the trace is created by tryStreamRequest
 	// but never flushed — logs won't appear in the dashboard.
 	defer completeTrace(ctx)
+
+	// A turn routed here for MCP injection must run the agent loop, which only
+	// exists on the non-streaming ResponsesRequest path: the streaming path
+	// injects tools but returns the provider stream without auto-executing
+	// calls. Run it non-streaming and emit the terminal events, preserving
+	// ExtraParams (parallel_tool_calls, service_tier, ...) the native path
+	// would have forwarded unchanged.
+	if h.client.HasMCPToolsToInject(ctx) {
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		resp, bifrostErr := h.client.ResponsesRequest(ctx, req)
+		if bifrostErr != nil {
+			writeWSBifrostError(session, bifrostErr)
+			return
+		}
+		for _, event := range synthesizeWSResponsesEvents(resp) {
+			chunkJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{
+				BifrostResponsesStreamResponse: event,
+			})
+			if err != nil {
+				logger.Warn("failed to marshal stream chunk: %v", err)
+				continue
+			}
+			if writeErr := session.WriteMessage(ws.TextMessage, chunkJSON); writeErr != nil {
+				return
+			}
+		}
+		session.MarkResponsesTurnCompleted()
+		if resp != nil && resp.ID != nil && *resp.ID != "" {
+			session.SetLastResponseID(*resp.ID)
+		}
+		if keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string); keyID != "" {
+			session.SetResponsesKey(req.Provider, keyID)
+		}
+		return
+	}
 
 	stream, bifrostErr := h.client.ResponsesStreamRequest(ctx, req)
 	if bifrostErr != nil {

@@ -192,7 +192,8 @@ type clientConn struct {
 var internalClientConfig = &schemas.MCPClientConfig{
 	ID:             BifrostMCPClientKey,
 	Name:           BifrostMCPClientKey, // Use same value as ID for consistent prefixing
-	ToolsToExecute: []string{"*"},       // Allow all tools for internal client
+	ConnectionType: schemas.MCPConnectionTypeInProcess,
+	ToolsToExecute: []string{"*"}, // Allow all tools for internal client
 }
 
 // config returns the configuration of the MCP client with this ID as the Account serves it now,
@@ -511,6 +512,12 @@ func (m *MCPManager) AddToolsToRequest(ctx *schemas.BifrostContext, req *schemas
 
 func (m *MCPManager) GetAvailableTools(ctx *schemas.BifrostContext) []schemas.ChatTool {
 	return m.toolsManager.GetAvailableTools(ctx)
+}
+
+// HasInjectableTools reports whether AddToolsToRequest would inject MCP tools
+// into a chat or responses request carrying ctx.
+func (m *MCPManager) HasInjectableTools(ctx *schemas.BifrostContext) bool {
+	return m.toolsManager.HasInjectableTools(ctx)
 }
 
 // UpdateCodeModeLimits replaces the per-execution code mode limits at runtime.

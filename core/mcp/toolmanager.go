@@ -290,6 +290,31 @@ func (m *ToolsManager) GetAvailableTools(ctx *schemas.BifrostContext) []schemas.
 	return tools
 }
 
+// toolInjectionAllowed reports whether ParseAndAddToolsToRequest may inject tools
+// into a request carrying ctx. When auto tool injection is disabled, only a request
+// with explicit context filters set (e.g. via the x-bf-mcp-include-tools header)
+// gets tools injected.
+func (m *ToolsManager) toolInjectionAllowed(ctx *schemas.BifrostContext) bool {
+	if !m.disableAutoToolInject.Load() {
+		return true
+	}
+	return ctx.Value(schemas.MCPContextKeyIncludeTools) != nil ||
+		ctx.Value(schemas.MCPContextKeyIncludeClients) != nil
+}
+
+// HasInjectableTools reports whether ParseAndAddToolsToRequest would inject MCP
+// tools into a chat or responses request carrying ctx: injection is allowed for
+// the request and the caller can reach at least one tool. A transport that can
+// forward a request without core's injection (a native WebSocket upstream) uses
+// it to route such a turn through core instead, where injection and the agent
+// loop run.
+func (m *ToolsManager) HasInjectableTools(ctx *schemas.BifrostContext) bool {
+	if !m.toolInjectionAllowed(ctx) {
+		return false
+	}
+	return len(m.GetAvailableTools(ctx)) > 0
+}
+
 // availableTools is GetAvailableTools over the caller's discovery, also naming which
 // of the tools are connect tools; nil when none is.
 func (m *ToolsManager) availableTools(ctx *schemas.BifrostContext, callerDiscovery CallerDiscovery) ([]schemas.ChatTool, map[string]struct{}) {
@@ -562,14 +587,8 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 		return req
 	}
 
-	// When auto tool injection is disabled, only inject tools if the request
-	// has explicit context filters set (e.g. via x-bf-mcp-include-tools header).
-	if m.disableAutoToolInject.Load() {
-		includeTools := ctx.Value(schemas.MCPContextKeyIncludeTools)
-		includeClients := ctx.Value(schemas.MCPContextKeyIncludeClients)
-		if includeTools == nil && includeClients == nil {
-			return req
-		}
+	if !m.toolInjectionAllowed(ctx) {
+		return req
 	}
 
 	// One CallerDiscovery gives the request its tools, its connect tools and, on the turn
