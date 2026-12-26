@@ -33,11 +33,11 @@ Vertex AI is Google's unified ML platform providing access to Google's Gemini mo
 | Speech (TTS)         | ✅            | ✅ (Gemini TTS) | `/text:synthesize` (Cloud Text-to-Speech), `:generateContent` (Gemini TTS) |
 | Transcriptions (STT) | ❌            | ❌        | -                                         |
 | Realtime (Gemini Live) | -           | ✅        | `/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent` (WebSocket) |
-| Files                | ❌            | ❌        | -                                         |
-| Batch                | ❌            | ❌        | -                                         |
+| Files                | ✅            | -         | Cloud Storage JSON API (`storage.googleapis.com`), limited by the key's `batch_gcs_config` bucket list; a key whose list is empty or absent reaches any bucket its Google credentials can |
+| Batch                | ✅            | -         | `/batchPredictionJobs` (create, list, retrieve, cancel, delete, results) |
 
 <Note>
-**Unsupported Operations** (❌): Text Completions, Transcriptions, Files, and Batch are not supported by Vertex AI. These return `UnsupportedOperationError`.
+**Unsupported Operations** (❌): Image Variation, Text Completions and Transcriptions are not supported by Vertex AI. These return `UnsupportedOperationError`.
 
 **Vertex-specific**: Endpoints vary by model type. Responses API available for both Gemini and Anthropic models. Speech is served by Cloud Text-to-Speech rather than Vertex AI, see [Speech](#speech).
 
