@@ -1,0 +1,18 @@
+# Advisories the gateway's release gate accepts (the vuln-gate job of
+# .github/workflows/release-pipeline.yml; the tool is
+# .github/workflows/scripts/vulngate).
+#
+# One advisory per line:
+#   <advisory ID> <expiry YYYY-MM-DD> <reason>
+#
+# The ID is a Go vulnerability database ID (GO-2026-0001) or, for an advisory
+# published only on a dependency's own repository, its GHSA ID.
+#
+# Add a line only when no fixed version can be used yet, with a reason that is
+# true for the gateway. The gate blocks the release again the day after the
+# expiry date, so every entry must be revisited.
+#
+# An advisory reported for a fork (a dependency replaced by another module) is
+# listed here only when the fork does not carry the upstream fix yet and the
+# gateway's use of the code is made safe another way. Rebase the fork and raise
+# the required upstream version to clear it for good.
