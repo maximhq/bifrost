@@ -1925,6 +1925,123 @@ func TestToBifrostResponsesStreamResponse_ReasoningOpensThinkingBlock(t *testing
 	}
 }
 
+// The Chat-Completions fallback streams reasoning as reasoning_summary_text.delta, so
+// it must follow the Responses API summary-part lifecycle: the item opens with a
+// summary array, reasoning_summary_part.added opens summary_index 0 before the first
+// delta, every delta carries that summary_index, and reasoning_summary_text.done and
+// reasoning_summary_part.done carry the full text before output_item.done. Without
+// the part, the official OpenAI SDKs' stream accumulators abort on the first delta
+// ("missing content at index undefined").
+func TestToBifrostResponsesStreamResponse_ReasoningFollowsSummaryPartLifecycle(t *testing.T) {
+	state := AcquireChatToResponsesStreamState()
+	defer ReleaseChatToResponsesStreamState(state)
+
+	chunks := []*BifrostChatResponse{
+		streamChunk("c1", &ChatStreamResponseChoiceDelta{Role: Ptr("assistant"), Reasoning: Ptr("")}, nil),
+		streamChunk("c1", &ChatStreamResponseChoiceDelta{Reasoning: Ptr("Need")}, nil),
+		streamChunk("c1", &ChatStreamResponseChoiceDelta{Reasoning: Ptr(" a greeting.")}, nil),
+		streamChunk("c1", &ChatStreamResponseChoiceDelta{Content: Ptr("Hi!")}, nil),
+		streamChunk("c1", &ChatStreamResponseChoiceDelta{}, Ptr("stop")),
+	}
+	var events []*BifrostResponsesStreamResponse
+	for _, c := range chunks {
+		events = append(events, c.ToBifrostResponsesStreamResponse(state)...)
+	}
+
+	const fullText = "Need a greeting."
+	var order []ResponsesStreamResponseType
+	for i, e := range events {
+		if i > 0 && e.SequenceNumber <= events[i-1].SequenceNumber {
+			t.Fatalf("event %d (%s): sequence_number %d does not increase", i, e.Type, e.SequenceNumber)
+		}
+		switch e.Type {
+		case ResponsesStreamResponseTypeOutputItemAdded, ResponsesStreamResponseTypeOutputItemDone:
+			if e.Item == nil || e.Item.Type == nil || *e.Item.Type != ResponsesMessageTypeReasoning {
+				continue
+			}
+			if e.Type == ResponsesStreamResponseTypeOutputItemAdded {
+				raw, err := Marshal(e.Item)
+				if err != nil {
+					t.Fatalf("marshal reasoning item: %v", err)
+				}
+				if !strings.Contains(string(raw), `"summary":[]`) {
+					t.Fatalf("reasoning output_item.added must open with an empty summary array, got %s", raw)
+				}
+			} else if e.Item.ResponsesReasoning == nil || len(e.Item.ResponsesReasoning.Summary) != 1 ||
+				e.Item.ResponsesReasoning.Summary[0].Text != fullText {
+				t.Fatalf("reasoning output_item.done must carry the streamed summary %q, got %+v", fullText, e.Item.ResponsesReasoning)
+			}
+		case ResponsesStreamResponseTypeReasoningSummaryPartAdded,
+			ResponsesStreamResponseTypeReasoningSummaryTextDelta,
+			ResponsesStreamResponseTypeReasoningSummaryTextDone,
+			ResponsesStreamResponseTypeReasoningSummaryPartDone:
+			if e.SummaryIndex == nil || *e.SummaryIndex != 0 {
+				t.Fatalf("event %d (%s): summary_index = %v, want 0", i, e.Type, e.SummaryIndex)
+			}
+			if e.ItemID == nil || *e.ItemID == "" {
+				t.Fatalf("event %d (%s) has no item_id", i, e.Type)
+			}
+			if e.Type == ResponsesStreamResponseTypeReasoningSummaryTextDone && (e.Text == nil || *e.Text != fullText) {
+				t.Fatalf("reasoning_summary_text.done text = %v, want %q", e.Text, fullText)
+			}
+			if e.Type == ResponsesStreamResponseTypeReasoningSummaryPartDone && (e.Part == nil || e.Part.Text == nil || *e.Part.Text != fullText) {
+				t.Fatalf("reasoning_summary_part.done part = %+v, want text %q", e.Part, fullText)
+			}
+		default:
+			continue
+		}
+		if len(order) == 0 || order[len(order)-1] != e.Type {
+			order = append(order, e.Type)
+		}
+	}
+
+	want := []ResponsesStreamResponseType{
+		ResponsesStreamResponseTypeOutputItemAdded,
+		ResponsesStreamResponseTypeReasoningSummaryPartAdded,
+		ResponsesStreamResponseTypeReasoningSummaryTextDelta,
+		ResponsesStreamResponseTypeReasoningSummaryTextDone,
+		ResponsesStreamResponseTypeReasoningSummaryPartDone,
+		ResponsesStreamResponseTypeOutputItemDone,
+	}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("reasoning event order = %v, want %v", order, want)
+	}
+}
+
+// benchmarkChatToResponsesStream converts one whole chat stream to Responses
+// events per iteration: 20 deltas, then the finish chunk.
+func benchmarkChatToResponsesStream(b *testing.B, delta func(i int) *ChatStreamResponseChoiceDelta) {
+	chunks := []*BifrostChatResponse{streamChunk("c1", &ChatStreamResponseChoiceDelta{Role: Ptr("assistant")}, nil)}
+	for i := 0; i < 20; i++ {
+		chunks = append(chunks, streamChunk("c1", delta(i), nil))
+	}
+	chunks = append(chunks, streamChunk("c1", &ChatStreamResponseChoiceDelta{}, Ptr("stop")))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		state := AcquireChatToResponsesStreamState()
+		for _, c := range chunks {
+			_ = c.ToBifrostResponsesStreamResponse(state)
+		}
+		ReleaseChatToResponsesStreamState(state)
+	}
+}
+
+func BenchmarkChatToResponsesStream_Reasoning(b *testing.B) {
+	benchmarkChatToResponsesStream(b, func(i int) *ChatStreamResponseChoiceDelta {
+		if i < 10 {
+			return &ChatStreamResponseChoiceDelta{Reasoning: Ptr("think ")}
+		}
+		return &ChatStreamResponseChoiceDelta{Content: Ptr("text ")}
+	})
+}
+
+func BenchmarkChatToResponsesStream_TextOnly(b *testing.B) {
+	benchmarkChatToResponsesStream(b, func(int) *ChatStreamResponseChoiceDelta {
+		return &ChatStreamResponseChoiceDelta{Content: Ptr("text ")}
+	})
+}
+
 // responseFormatAsMap reads a converted chat response_format regardless of its
 // representation. The Responses to Chat conversion emits raw JSON (the same
 // representation the chat wire decode produces), so tests read it through the
