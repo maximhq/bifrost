@@ -775,8 +775,9 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 // (the checker, RefreshClientTools) and fires the change callback on a genuine change. A
 // connGeneration mismatch means the connection or the client's credentials were replaced
 // meanwhile, so the result is dropped. State is left to the connection checker. Instructions are
-// only replaced when instructionsKnown (the discovery ran initialize). Returns whether the write
-// landed.
+// only replaced when instructionsKnown (the discovery ran initialize). The tools and prompts are
+// installed under the client's current name, whatever it was named when the discovery began. Returns
+// whether the write landed.
 func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, discovery *schemas.MCPDiscovery, instructionsKnown bool) bool {
 	// Precompute serialized JSON before the lock (see precomputeToolSerialization),
 	// so per-request logging/marshal reuse the bytes and the manager mutex isn't
@@ -795,12 +796,13 @@ func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, 
 		m.logger.Debug("%s Skipping tool write-back for %s: the connection or the client's credentials were replaced during discovery", MCPLogPrefix, clientID)
 		return false
 	}
+	tools, prompts := namedAfterClient(config.Name, discovery.Tools, discovery.Prompts)
 	installed := &schemas.MCPDiscovery{
-		Tools:             discovery.Tools,
+		Tools:             tools,
 		Instructions:      m.discoveryStore.GetDiscovery(m.ctx, config).GetInstructions(),
 		Resources:         discovery.Resources,
 		ResourceTemplates: discovery.ResourceTemplates,
-		Prompts:           discovery.Prompts,
+		Prompts:           prompts,
 		DiscoveredAt:      time.Now(),
 	}
 	if instructionsKnown {
@@ -1824,12 +1826,13 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 		tools = make(map[string]schemas.ChatTool)
 	}
 	precomputeToolSerialization(tools)
+	tools, prompts := namedAfterClient(config.Name, tools, discovery.Prompts)
 	m.discoveryStore.SetDiscovery(m.ctx, config, &schemas.MCPDiscovery{
 		Tools:             tools,
 		Instructions:      instructions,
 		Resources:         discovery.Resources,
 		ResourceTemplates: discovery.ResourceTemplates,
-		Prompts:           discovery.Prompts,
+		Prompts:           prompts,
 		DiscoveredAt:      time.Now(),
 	})
 	// Only the admin's own verification moves a pending client here (the
@@ -2272,6 +2275,23 @@ func rebindToolsToClientName(tools map[string]schemas.ChatTool, clientName strin
 		rebound[newToolName] = tool
 	}
 	return rebound
+}
+
+// namedAfterClient returns what a discovery found under clientName: as given, unless the client was
+// renamed while its server was asked. Every install of a discovery on a client goes through it with
+// the client's current name, under m.mu. A rename that late is rare, so serializing the tools there is fine.
+func namedAfterClient(clientName string, tools map[string]schemas.ChatTool, prompts []mcp.Prompt) (map[string]schemas.ChatTool, []mcp.Prompt) {
+	for name := range tools {
+		if !strings.HasPrefix(name, clientName+"-") {
+			tools = rebindToolsToClientName(tools, clientName)
+			precomputeToolSerialization(tools)
+			break
+		}
+	}
+	if slices.ContainsFunc(prompts, func(p mcp.Prompt) bool { return !strings.HasPrefix(p.Name, clientName+"-") }) {
+		prompts = rebindPromptsToClientName(prompts, clientName)
+	}
+	return tools, prompts
 }
 
 // rebindName swaps the <client>- prefix of a tool or prompt name for clientName.
@@ -3583,12 +3603,13 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	// Replace the tool set wholesale (the store may still hold the previous
 	// connection's tools on the make-before-break path).
 	precomputeToolSerialization(tools)
+	tools, prompts := namedAfterClient(m.configOrDialed(config.ID, client).Name, tools, discovery.Prompts)
 	m.discoveryStore.SetDiscovery(m.ctx, config, &schemas.MCPDiscovery{
 		Tools:             tools,
 		Instructions:      instructions,
 		Resources:         discovery.Resources,
 		ResourceTemplates: discovery.ResourceTemplates,
-		Prompts:           discovery.Prompts,
+		Prompts:           prompts,
 		DiscoveredAt:      time.Now(),
 	})
 
