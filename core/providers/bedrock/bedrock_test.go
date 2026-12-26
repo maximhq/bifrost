@@ -4060,9 +4060,9 @@ func toolIDAnthropicMessages(turns []toolIDTurn) []map[string]any {
 	return messages
 }
 
-// TestConflictingToolIDs covers #9540: a turn that repeats a tool call ID with different data was
-// reduced to the first call or result and answered 200, where Bedrock answers 400. An exact repeat
-// is still sent once (TestToolCallDeduplication, TestToolResultDeduplication).
+// TestConflictingToolIDs covers a turn that repeats a tool call ID: conflicting data is refused on
+// every route, and an exact repeat is sent once (see also TestToolCallDeduplication and
+// TestToolResultDeduplication).
 func TestConflictingToolIDs(t *testing.T) {
 	cases := []struct {
 		name    string

@@ -3830,10 +3830,10 @@ func (m *ToolCallStateManager) HasPendingResults() bool {
 	return len(m.pendingResults) > 0
 }
 
-// rejectConflictingToolIDs returns a caller-fault error when one turn repeats a tool call ID with
-// different data (#9540). ToolCallStateManager keeps the first call and the first result for an ID,
-// so without this check the others would be dropped and the request answered 200, where Bedrock
-// answers 400. An exact repeat loses nothing and is still sent once.
+// rejectConflictingToolIDs returns a caller-fault error when one turn repeats a tool call ID with a
+// different tool, different arguments or a different result. ToolCallStateManager keeps only the
+// first call and the first result for an ID, so the converter cannot represent the others. An exact
+// repeat is allowed and sent once.
 //
 // Only repeats inside one run of calls or one run of results are compared: some models number their
 // calls per turn, so the same ID in a later turn is not treated as a conflict. A run of calls lasts
