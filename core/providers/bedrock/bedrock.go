@@ -783,51 +783,54 @@ func awsAuthConfig(keyCfg *schemas.BedrockKeyConfig) awsauth.Config {
 	}
 }
 
-// listModelsByKey performs a list models request to Bedrock's API for a single key.
-// It retrieves all foundation models available in Amazon Bedrock for a specific key.
 // listMantleModels fetches the Bedrock Mantle (OpenAI-compatible) /v1/models catalog; listModelsByKey
 // filters it through the key's pipeline. The bare /v1/models path returns the full mantle catalog
 // (including the mantle-only gpt-5.x / gemma-4 models that ListFoundationModels omits).
 // The request is signed as it is sent (mantleSigV4Headers signs POST and can't be reused
 // for this GET). Best-effort: returns nil on any failure so the foundation-model list is
-// still returned.
-func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, key schemas.Key, region string) *openai.OpenAIListModelsResponse {
-	mURL := mantleOpenAIURL(bedrockEndpoints(key.BedrockKeyConfig), region, "", "models")
+// still returned. partial is false when Mantle answers 403 or 404 or the default regional host has no
+// DNS record (no access, or not offered in the region) and true for any other failure, a configured
+// endpoint that does not resolve included.
+func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, key schemas.Key, region string) (response *openai.OpenAIListModelsResponse, partial bool) {
+	endpoints := bedrockEndpoints(key.BedrockKeyConfig)
+	mURL := mantleOpenAIURL(endpoints, region, "", "models")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mURL, nil)
 	if err != nil {
 		provider.logger.Warn("failed to build mantle list-models request: %v", err)
-		return nil
+		return nil, true
 	}
 	providerUtils.SetExtraHeadersHTTP(ctx, req, WithMantleProject(provider.networkConfig.ExtraHeaders, MantleOpenAIProjectHeader, resolveMantleProjectID(ctx, key)), nil)
 	if key.Value.GetValue() != "" {
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", key.Value.GetValue()))
 	} else if bifrostErr := signAWSRequest(ctx, req, key.BedrockKeyConfig, region, bedrockMantleSigningService); bifrostErr != nil {
 		provider.logger.Warn("failed to sign mantle list-models request: %v", bifrostErr.Error.Message)
-		return nil
+		return nil, true
 	}
 
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	if err != nil {
 		provider.logger.Warn("mantle list-models request failed: %v", err)
-		return nil
+		var dnsErr *net.DNSError
+		customHost := endpoints != nil && schemas.NormalizeEndpointHost(endpoints.Mantle) != ""
+		return nil, customHost || !errors.As(err, &dnsErr) || !dnsErr.IsNotFound
 	}
 	responseBody, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
 		provider.logger.Warn("failed to read mantle list-models response: %v", err)
-		return nil
+		return nil, true
 	}
 	if resp.StatusCode != http.StatusOK {
 		provider.logger.Warn("mantle list-models returned status %d", resp.StatusCode)
-		return nil
+		return nil, !isExpectedListAbsence(resp.StatusCode)
 	}
 
 	mantleResponse := &openai.OpenAIListModelsResponse{}
 	if err := sonic.Unmarshal(responseBody, mantleResponse); err != nil {
 		provider.logger.Warn("failed to parse mantle list-models response: %v", err)
-		return nil
+		return nil, true
 	}
-	return mantleResponse
+	return mantleResponse, false
 }
 
 // bedrockInferenceProfilesMaxPages bounds ListInferenceProfiles pagination (1000 per page).
@@ -836,9 +839,11 @@ const bedrockInferenceProfilesMaxPages = 10
 // listInferenceProfiles fetches the SYSTEM_DEFINED (cross-region) inference profiles callable
 // from the key's region via ListInferenceProfiles. Profiles are per source region, so a us-east-1
 // key yields us./global. IDs and an eu-west-1 key yields eu./global. IDs; the multi-key fan-out
-// unions them. Best-effort: returns nil on any failure (e.g. IAM lacking
-// bedrock:ListInferenceProfiles) so the foundation-model list is still returned.
-func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostContext, key schemas.Key, region string) *BedrockListInferenceProfilesResponse {
+// unions them. Best-effort: returns nil on any failure so the foundation-model list is still
+// returned. partial is false when the first page answers 403 or 404 (e.g. IAM lacking
+// bedrock:ListInferenceProfiles) and true for any other failure, for a failure after the first
+// page, and when pages remain past the page limit.
+func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostContext, key schemas.Key, region string) (response *BedrockListInferenceProfilesResponse, partial bool) {
 	host := resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceControlPlane, region)
 	merged := &BedrockListInferenceProfilesResponse{}
 	nextToken := ""
@@ -852,46 +857,55 @@ func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostConte
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://%s/inference-profiles?%s", host, params.Encode()), nil)
 		if err != nil {
 			provider.logger.Warn("failed to build list-inference-profiles request: %v", err)
-			return nil
+			return nil, true
 		}
 		providerUtils.SetExtraHeadersHTTP(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 		if key.Value.GetValue() != "" {
 			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", key.Value.GetValue()))
 		} else if bifrostErr := signAWSRequest(ctx, req, key.BedrockKeyConfig, region, bedrockSigningService); bifrostErr != nil {
 			provider.logger.Warn("failed to sign list-inference-profiles request: %v", bifrostErr.Error.Message)
-			return nil
+			return nil, true
 		}
 
 		resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 		if err != nil {
 			provider.logger.Warn("list-inference-profiles request failed: %v", err)
-			return nil
+			return nil, true
 		}
 		responseBody, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			provider.logger.Warn("failed to read list-inference-profiles response: %v", err)
-			return nil
+			return nil, true
 		}
 		if resp.StatusCode != http.StatusOK {
 			provider.logger.Warn("list-inference-profiles returned status %d", resp.StatusCode)
-			return nil
+			return nil, nextToken != "" || !isExpectedListAbsence(resp.StatusCode)
 		}
 
 		page := &BedrockListInferenceProfilesResponse{}
 		if err := sonic.Unmarshal(responseBody, page); err != nil {
 			provider.logger.Warn("failed to parse list-inference-profiles response: %v", err)
-			return nil
+			return nil, true
 		}
 		merged.InferenceProfileSummaries = append(merged.InferenceProfileSummaries, page.InferenceProfileSummaries...)
 		if page.NextToken == nil || *page.NextToken == "" {
-			return merged
+			return merged, false
 		}
 		nextToken = *page.NextToken
 	}
-	return merged
+	provider.logger.Warn("list-inference-profiles still had pages after %d; listing is incomplete", bedrockInferenceProfilesMaxPages)
+	return merged, true
 }
 
+// isExpectedListAbsence reports whether a best-effort list call's status means the source is not
+// available to the key (no permission, or not offered in the region) rather than a failed call.
+func isExpectedListAbsence(status int) bool {
+	return status == http.StatusForbidden || status == http.StatusNotFound
+}
+
+// listModelsByKey merges foundation, inference-profile and Mantle models, marking the listing partial
+// when a source that is available to the key fails.
 func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	providerName := provider.GetProviderKey()
 	config := key.BedrockKeyConfig
@@ -997,7 +1011,8 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 		// Cross-region inference profiles (us./eu./apac./global. ...): ListFoundationModels returns only
 		// bare IDs, and most Claude/Llama/Stability models are invokable only through a profile. With
 		// by* filters set, only profiles whose foundation model survived the filter are kept.
-		if profilesResponse := provider.listInferenceProfiles(ctx, key, region); profilesResponse != nil {
+		profilesResponse, profilesPartial := provider.listInferenceProfiles(ctx, key, region)
+		if profilesResponse != nil {
 			foundationModels := make(map[string]*BedrockModel, len(bedrockResponse.ModelSummaries))
 			for i := range bedrockResponse.ModelSummaries {
 				foundationModels[bedrockResponse.ModelSummaries[i].ModelID] = &bedrockResponse.ModelSummaries[i]
@@ -1007,9 +1022,11 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 
 		// Mantle catalog: ListFoundationModels omits the mantle-only models (gpt-5.x, gemma-4, ...)
 		// served on the OpenAI-compatible endpoint.
-		if mantleResponse := provider.listMantleModels(ctx, key, region); mantleResponse != nil {
+		mantleResponse, mantlePartial := provider.listMantleModels(ctx, key, region)
+		if mantleResponse != nil {
 			response.Data = append(response.Data, toBifrostMantleModels(mantleResponse, providerName, pipeline, included)...)
 		}
+		response.IsPartial = profilesPartial || mantlePartial
 
 		// Sources dedupe on the exact ID, so aliases differing only by case are both listed; backfill
 		// compares case-insensitively and takes lowercased keys.

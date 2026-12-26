@@ -389,6 +389,7 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	var rawRequests []interface{}
 	var rawResponses []interface{}
 	pageToken := ""
+	partial := false
 
 	// Getting oauth2 token
 	// An API-key-only key gets here only on an unfiltered listing; "not supported" keeps ListAllModels treating it as expected.
@@ -437,8 +438,9 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 				respBody := append([]byte(nil), resp.Body()...)
 				fasthttp.ReleaseRequest(req)
 				fasthttp.ReleaseResponse(resp)
-				// Non-Google publishers may not be available in all regions; skip on error
+				// Keep best-effort results, but a transport failure is not regional unavailability.
 				if publisher != "google" {
+					partial = true
 					break
 				}
 				return nil, providerUtils.EnrichError(ctx, bifrostErr, nil, respBody, provider.sendBackRawRequest, provider.sendBackRawResponse)
@@ -464,6 +466,8 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 				// skip only on 403/404 which indicate regional unavailability.
 				// Surface other errors (401, 429, 5xx) so they aren't silently swallowed.
 				if publisher != "google" && (resp.StatusCode() == fasthttp.StatusForbidden || resp.StatusCode() == fasthttp.StatusNotFound) {
+					// Pages already read show the publisher is available, so a later page that fails leaves the listing partial.
+					partial = partial || pageToken != ""
 					wait()
 					fasthttp.ReleaseRequest(req)
 					fasthttp.ReleaseResponse(resp)
@@ -516,6 +520,7 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	}
 
 	response := aggregatedResponse.ToBifrostListModelsResponse(key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
+	response.IsPartial = partial
 
 	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
 		response.ExtraFields.RawRequest = rawRequests

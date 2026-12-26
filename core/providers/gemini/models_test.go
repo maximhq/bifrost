@@ -152,3 +152,14 @@ func TestModelRetrieve(t *testing.T) {
 	require.NotNil(t, bifrostErr)
 	assert.Equal(t, schemas.Ptr(http.StatusBadRequest), bifrostErr.StatusCode)
 }
+
+// TestToBifrostListModelsResponse_PartialWhenPagesRemain marks a listing incomplete when Gemini has further pages.
+func TestToBifrostListModelsResponse_PartialWhenPagesRemain(t *testing.T) {
+	for token, wantPartial := range map[string]bool{"": false, "next": true} {
+		response := (&GeminiListModelsResponse{Models: []GeminiModel{{Name: "models/listed"}}, NextPageToken: token}).
+			ToBifrostListModelsResponse(schemas.Gemini, schemas.WhiteList{"*"}, nil, nil, true)
+		require.Len(t, response.Data, 1)
+		assert.Equal(t, wantPartial, response.IsPartial, "token %q", token)
+		assert.Empty(t, response.NextPageToken, "a client pages with Bifrost's own tokens")
+	}
+}

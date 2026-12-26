@@ -125,7 +125,8 @@ func (response *CohereListModelsResponse) ToBifrostListModelsResponse(providerKe
 	}
 
 	bifrostResponse := &schemas.BifrostListModelsResponse{
-		Data: make([]schemas.Model, 0, len(response.Models)),
+		Data:      make([]schemas.Model, 0, len(response.Models)),
+		IsPartial: response.NextPageToken != "", // only the first page is fetched
 	}
 
 	pipeline := &providerUtils.ListModelsPipeline{

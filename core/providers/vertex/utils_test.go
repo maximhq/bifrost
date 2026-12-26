@@ -3542,6 +3542,65 @@ func TestVertexSendsBetasAsHeader(t *testing.T) {
 	})
 }
 
+// TestVertexListModelsPartialPublisher separates transport failures from publishers unavailable in a region.
+func TestVertexListModelsPartialPublisher(t *testing.T) {
+	for _, tc := range []struct {
+		publisher string
+		status    int
+		laterPage bool
+	}{
+		{"anthropic", 0, false}, {"mistralai", 0, false},
+		{"anthropic", http.StatusForbidden, false}, {"mistralai", http.StatusNotFound, false},
+		{"anthropic", http.StatusForbidden, true},
+	} {
+		for _, unfiltered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/status=%d/laterPage=%t/unfiltered=%t", tc.publisher, tc.status, tc.laterPage, unfiltered), func(t *testing.T) {
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					publisher := strings.Split(r.URL.Path, "/")[3]
+					if publisher == tc.publisher && tc.laterPage && r.URL.Query().Get("pageToken") == "" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"publisherModels":[{"name":"publishers/%s/models/%s-first","versionId":"default"}],"nextPageToken":"next"}`, publisher, publisher)
+						return
+					}
+					if publisher == tc.publisher {
+						if tc.status == 0 {
+							conn, _, err := w.(http.Hijacker).Hijack()
+							if err == nil {
+								_ = conn.Close()
+							}
+						} else {
+							w.WriteHeader(tc.status)
+						}
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"publisherModels":[{"name":"publishers/%s/models/%s-model","versionId":"default"}]}`, publisher, publisher)
+				}))
+				key.ID, key.Models = "key", schemas.WhiteList{"*"}
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				response, bfErr := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+					Provider: schemas.Vertex, KeyID: &key.ID, Unfiltered: unfiltered,
+				})
+				if bfErr != nil {
+					t.Fatalf("best-effort listing: %s", bfErr.GetErrorString())
+				}
+				wantModels, wantPartial := 2, tc.status == 0
+				if tc.laterPage {
+					// The first page shows the publisher is available, so losing the next one is a partial listing.
+					wantModels, wantPartial = 3, true
+				}
+				if len(response.Data) != wantModels {
+					t.Fatalf("models = %v, want %d", response.Data, wantModels)
+				}
+				if response.IsPartial != wantPartial {
+					t.Fatalf("partial = %t, want %t", response.IsPartial, wantPartial)
+				}
+			})
+		}
+	}
+}
+
 // vertexModelGarden serves ids as the google publisher's catalog and answers 404 for the
 // other publishers, the way a region without their models does. It counts every request.
 func vertexModelGarden(hits *atomic.Int32, ids ...string) http.Handler {

@@ -115,9 +115,11 @@ func (provider *OpenRouterProvider) validateKey(ctx *schemas.BifrostContext, key
 const openRouterEmbeddingModelsPath = "/v1/embeddings/models"
 
 // fetchSupplementalModels fetches one of the model catalogs OpenRouter's default
-// /v1/models omits (embedding models, decision models) from path. Best-effort: any
-// failure is logged and swallowed so it never fails the primary ListModels call.
-func (provider *OpenRouterProvider) fetchSupplementalModels(ctx *schemas.BifrostContext, key schemas.Key, path string) []schemas.Model {
+// /v1/models omits (embedding models, decision models) from path. Best-effort: a
+// failure is logged and never fails the primary ListModels call. partial reports a
+// failure other than a 403 or 404 (the catalog is not offered), so the listing is
+// served but not saved as complete.
+func (provider *OpenRouterProvider) fetchSupplementalModels(ctx *schemas.BifrostContext, key schemas.Key, path string) (models []schemas.Model, partial bool) {
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseRequest(req)
@@ -134,17 +136,21 @@ func (provider *OpenRouterProvider) fetchSupplementalModels(ctx *schemas.Bifrost
 
 	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
-	if bifrostErr != nil || resp.StatusCode() != fasthttp.StatusOK {
+	if bifrostErr != nil {
 		provider.logger.Debug(fmt.Sprintf("openrouter: failed to fetch models from %s, skipping", path))
-		return nil
+		return nil, true
+	}
+	if status := resp.StatusCode(); status != fasthttp.StatusOK {
+		provider.logger.Debug(fmt.Sprintf("openrouter: failed to fetch models from %s (status %d), skipping", path, status))
+		return nil, status != fasthttp.StatusForbidden && status != fasthttp.StatusNotFound
 	}
 
 	var modelsResponse schemas.BifrostListModelsResponse
 	if _, _, bifrostErr := providerUtils.HandleProviderResponse(resp.Body(), &modelsResponse, nil, false, false); bifrostErr != nil {
 		provider.logger.Debug(fmt.Sprintf("openrouter: failed to parse models from %s, skipping", path))
-		return nil
+		return nil, true
 	}
-	return modelsResponse.Data
+	return modelsResponse.Data, false
 }
 
 // listModelsByKey performs a list models request for a single key.
@@ -244,7 +250,10 @@ func (provider *OpenRouterProvider) listModelsByKey(ctx *schemas.BifrostContext,
 		for _, m := range openrouterResponse.Data {
 			existing[strings.ToLower(m.ID)] = true
 		}
-		for _, m := range slices.Concat(provider.fetchSupplementalModels(ctx, key, openRouterEmbeddingModelsPath), provider.fetchSupplementalModels(ctx, key, openRouterDecisionModelsPath)) {
+		embeddingModels, embeddingPartial := provider.fetchSupplementalModels(ctx, key, openRouterEmbeddingModelsPath)
+		decisionModels, decisionPartial := provider.fetchSupplementalModels(ctx, key, openRouterDecisionModelsPath)
+		openrouterResponse.IsPartial = embeddingPartial || decisionPartial
+		for _, m := range slices.Concat(embeddingModels, decisionModels) {
 			if !existing[strings.ToLower(m.ID)] {
 				openrouterResponse.Data = append(openrouterResponse.Data, m)
 				existing[strings.ToLower(m.ID)] = true
