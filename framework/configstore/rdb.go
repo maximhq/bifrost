@@ -577,6 +577,16 @@ func IsRetryableTransactionError(err error) bool {
 		strings.Contains(msg, "deadlock detected")
 }
 
+// IsRefusedRow reports whether err says that a row cannot be stored as it is: another one has its name (ErrAlreadyExists),
+// or a value breaks a constraint or does not fit its column. The same write fails again until the row changes.
+func IsRefusedRow(err error) bool {
+	if errors.Is(err, ErrAlreadyExists) || isUniqueConstraintError(err) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23"))
+}
+
 // UpdateFrameworkConfig updates the framework configuration in the database.
 func (s *RDBConfigStore) UpdateFrameworkConfig(ctx context.Context, config *tables.TableFrameworkConfig) error {
 	// Update the framework configuration

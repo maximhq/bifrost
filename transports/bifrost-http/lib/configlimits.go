@@ -142,23 +142,30 @@ func declaredLimits(configData *ConfigData, stored *configstore.GovernanceConfig
 }
 
 // index fills the maps the entries are looked up in. A budget or rate limit that is stored but not in its section is
-// left out when the file decides, since the start removes it. A provider config's number is the stored row's, else that of the
-// entry about to be stored under it.
+// left out when the file decides, since the start removes it, but for one of an owner of a kind a build adds, which keeps it.
+// A provider config's number is the stored row's, else that of the entry about to be stored under it.
 func (r *fileLimitReader) index() {
+	ofRegistered := map[string]bool{} // the rate limits
+	for i := range r.stored.RegisteredOwners {
+		if id := r.stored.RegisteredOwners[i].RateLimitID; id != nil {
+			ofRegistered[*id] = true
+		}
+	}
 	for _, governance := range []*configstore.GovernanceConfig{r.stored, r.file} {
-		if governance == r.file || !r.speaksFor("budgets") {
-			for i := range governance.Budgets {
-				r.budgetRows[governance.Budgets[i].ID] = &governance.Budgets[i]
+		for i := range governance.Budgets {
+			b := &governance.Budgets[i]
+			if o := budgetNames(b); governance == r.file || !r.speaksFor("budgets") || o != nil && o.write != nil {
+				r.budgetRows[b.ID] = b
 			}
 		}
-		if governance == r.file || !r.speaksFor("rate_limits") {
-			for i := range governance.RateLimits {
-				r.rateLimitRows[governance.RateLimits[i].ID] = &governance.RateLimits[i]
+		for i := range governance.RateLimits {
+			rl := &governance.RateLimits[i]
+			if governance == r.file || !r.speaksFor("rate_limits") || ofRegistered[rl.ID] {
+				r.rateLimitRows[rl.ID] = rl
 			}
 		}
 	}
-	for i := range limitOwners {
-		o := &limitOwners[i]
+	for _, o := range limitOwners {
 		for _, governance := range []*configstore.GovernanceConfig{r.stored, r.file} {
 			entries := o.entries(governance)
 			for j := range entries {
@@ -304,8 +311,7 @@ func (r *fileLimitReader) readProviders() {
 // readOwners reads the limits that the entries of the owners state: of the kinds that share their places with model
 // configs, or of the others.
 func (r *fileLimitReader) readOwners(withModelConfigs bool) {
-	for i := range limitOwners {
-		o := &limitOwners[i]
+	for _, o := range limitOwners {
 		if (o.link == configstoreTables.V2LinkModelConfig) != withModelConfigs {
 			continue
 		}
@@ -313,7 +319,7 @@ func (r *fileLimitReader) readOwners(withModelConfigs bool) {
 			for _, l := range e.limits {
 				place := l.place(o, e.id)
 				s := r.source(place, o.link)
-				if s == nil {
+				if s == nil || e.wrong {
 					continue
 				}
 				if withModelConfigs {
@@ -478,8 +484,8 @@ func (r *fileLimitReader) readBudgetOwners() error {
 
 // budgetNames is the kind of owner a row of governance.budgets names by a field of its own, nil for none.
 func budgetNames(b *configstoreTables.TableBudget) *limitOwner {
-	for i := range limitOwners {
-		if o := &limitOwners[i]; *o.budget(b) != nil {
+	for _, o := range limitOwners {
+		if *o.budget(b) != nil {
 			return o
 		}
 	}
@@ -511,10 +517,11 @@ func (r *fileLimitReader) build() error {
 		key := r.budgetOwner[id]
 		b := r.budgetRows[id]
 		if b == nil {
-			if !r.speaksFor("budgets") {
+			// An owner of a kind a build adds can name a budget of an entry that was skipped since.
+			if owner := limitOwnerOf(key.Scope); !r.speaksFor("budgets") && (owner == nil || owner.write == nil) {
 				return fmt.Errorf("%s names budget %q, which does not exist", r.entryName(key), id)
 			}
-			r.fail("config.json: %s names budget %q, which governance.budgets does not have, and gets no budget from it", r.entryName(key), id)
+			r.fail("config.json: %s names budget %q, which does not exist, and gets no budget from it", r.entryName(key), id)
 			delete(r.budgetOwner, id)
 			continue
 		}
@@ -608,6 +615,8 @@ func (r *fileLimitReader) build() error {
 // Otherwise only an entry that is applied can remove a cap, and only those it lists as a whole: a model config's
 // budget_ids, a rate limit, a provider's or customer's budget, and all limits on a provider a key no longer has. A budget of
 // governance.budgets that is applied names its owner too, so one without an owner leaves the team or customer that had it.
+// An owner of a kind a build adds keeps its limits as long as the file has no entry that speaks for them, also when it
+// decides.
 func (f *fileLimitSet) keeps(place configstoreTables.LimitPlace, row configstoreTables.TableLimitV2Row, ownerEdited, modelConfigEdited, rowEdited bool) bool {
 	ownerEdited, modelConfigEdited, rowEdited = ownerEdited || f.fileDecides, modelConfigEdited || f.fileDecides, rowEdited || f.fileDecides
 	if f.governed != nil && f.governed(place.Scope, place.ScopeID) {
@@ -638,11 +647,11 @@ func (f *fileLimitSet) keeps(place configstoreTables.LimitPlace, row configstore
 	}
 	owner := limitOwnerOf(place.Scope)
 	if owner != nil && key.link == owner.link && owner.link != configstoreTables.V2LinkModelConfig {
-		if cost && listed && rowEdited {
+		if cost && listed && rowEdited && owner.write == nil { // no row names an owner of a kind a build adds
 			return false
 		}
 		if source == nil || !source.entry {
-			return left
+			return left || owner.write != nil
 		}
 		return !ownerEdited || cost && left && !owner.allBudgets
 	}
@@ -728,7 +737,7 @@ func (f *fileLimitSet) speaksFor(section string) bool { return f.fileDecides && 
 // removes reports whether the start removes the owner of a place, because the file decides and leaves it out.
 func (f *fileLimitSet) removes(place configstoreTables.LimitPlace) bool {
 	o := limitOwnerOf(place.Scope)
-	return o != nil && f.speaksFor(o.section) && !f.isProtected(place) && f.owners[ownerID{place.Scope, place.ScopeID}].file == nil
+	return o != nil && o.write == nil && f.speaksFor(o.section) && !f.isProtected(place) && f.owners[ownerID{place.Scope, place.ScopeID}].file == nil
 }
 
 // isProtected reports whether place is of a virtual key that stays though the file leaves it out.

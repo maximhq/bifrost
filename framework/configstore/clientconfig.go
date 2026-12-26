@@ -3310,6 +3310,25 @@ type GovernanceConfig struct {
 	PricingOverrides         []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
 	AuthConfig               *AuthConfig                   `json:"auth_config,omitempty"`
 	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"` // read from config.json only so the loader can drop it with a warning
+	// RegisteredOwners are the owners of limits a build adds to config.json (RegisterLimitOwnerKinds of the HTTP
+	// transport), none without such a build. Only the config.json sync fills and reads them.
+	RegisteredOwners []RegisteredOwner `json:"-"`
+}
+
+// RegisteredOwner is one owner of a kind a build adds, as config.json or the store has it: who it is and what limits it
+// states on all its use. BudgetID names a row of governance.budgets and RateLimitID one of governance.rate_limits.
+// ConfigHash is that of the whole entry, the build's own fields included.
+type RegisteredOwner struct {
+	Scope           string `gorm:"-"` // the scope of its limits
+	ID, Name        string
+	CalendarAligned bool
+	Budgets         []tables.TableBudget `gorm:"-"`
+	BudgetID        *string              `gorm:"-"`
+	RateLimitID     *string              `gorm:"-"`
+	ConfigHash      string
+	// Wrong is whether the entry cannot be applied. It says then no more than that the file has the owner, which keeps
+	// what it has.
+	Wrong bool `gorm:"-"`
 }
 
 // MaxOpenAPIURLLength bounds the framework config's openapi_url, matching config.schema.json.

@@ -769,14 +769,17 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// GovernanceFileSync names the teams and customers a LoadConfig wrote from config.json, as the file
-// declares them: the ones that are new, or whose declaration changed since the hash stored at the last
-// sync - every one the file declares, under source_of_truth config.json. Enterprise reads it to apply
-// what an entry declares beyond the OSS fields, such as access_profile, exactly where the entry
-// changed, so a dashboard edit to an unchanged entity is left alone.
+// GovernanceFileSync names the teams, the customers and the owners of the kinds a build adds
+// (RegisterLimitOwnerKinds) that a LoadConfig wrote from config.json, as the file declares them: the
+// ones that are new, or whose declaration changed since the hash stored at the last sync - every one
+// the file declares, under source_of_truth config.json. A registered owner's entry says no more than
+// which owner it is. Enterprise reads them to apply what an entry declares beyond the OSS fields, such
+// as access_profile, exactly where the entry changed, so a dashboard edit to an unchanged entity is
+// left alone.
 type GovernanceFileSync struct {
-	Teams     []configstoreTables.TableTeam
-	Customers []configstoreTables.TableCustomer
+	Teams            []configstoreTables.TableTeam
+	Customers        []configstoreTables.TableCustomer
+	RegisteredOwners []configstore.RegisteredOwner
 }
 
 // Config represents a high-performance in-memory configuration store for Bifrost.
@@ -802,7 +805,7 @@ type Config struct {
 
 	configPath string
 
-	// GovernanceFileSync is what the last LoadConfig wrote from config.json's teams and customers.
+	// GovernanceFileSync is what the last LoadConfig wrote of config.json's owners.
 	GovernanceFileSync GovernanceFileSync
 
 	// Stores
@@ -5409,6 +5412,9 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			changes.providersToAdd = append(changes.providersToAdd, configData.Governance.Providers[i])
 		}
 	}
+	if limits != nil {
+		limits.compareRegistered(configData, changes, forceFileSync)
+	}
 	// The boot copy is the snapshot plus the adds, which the writes and the prune below read; with a
 	// store, memory is loaded from the database after the commit.
 	config.boot.governance.Budgets = append(governanceConfig.Budgets, changes.budgetsToAdd...)
@@ -5421,10 +5427,13 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	config.boot.governance.Providers = append(governanceConfig.Providers, changes.providersToAdd...)
 	var governed governedConfigEntities
 	if limits != nil {
-		// Which teams, customers and virtual keys an access profile governs, settled before the first limit is written:
-		// what the file declares for them is left out.
+		// Which owners and virtual keys an access profile governs, settled before the first limit is written: what the file
+		// declares for them is left out.
 		var err error
 		if governed, err = governedEntitiesInConfig(ctx, config, tx, forceFileSync, changes, configData.Governance, limits.unsaved(configData.Governance)); err != nil {
+			return nil, err
+		}
+		if err := limits.writeRegistered(ctx, tx, configData.Governance, changes, &governed); err != nil {
 			return nil, err
 		}
 		var protected map[string]bool
@@ -5452,7 +5461,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		len(changes.teamsToAdd) > 0 || len(changes.teamsToUpdate) > 0 ||
 		len(changes.virtualKeysToAdd) > 0 || len(changes.virtualKeysToUpdate) > 0 ||
 		len(pricingOverridesToAdd) > 0 || len(pricingOverridesToUpdate) > 0 ||
-		len(changes.modelConfigsToAdd) > 0 || len(changes.modelConfigsToUpdate) > 0
+		len(changes.modelConfigsToAdd) > 0 || len(changes.modelConfigsToUpdate) > 0 || len(changes.registered) > 0
 	// Taken before the writes, which strip inline budgets from the change sets in place.
 	changed := &configstore.GovernanceConfig{
 		Budgets:      slices.Concat(changes.budgetsToAdd, changes.budgetsToUpdate),
@@ -5473,7 +5482,7 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		if alignmentBefore, err = readLimitAlignmentBefore(ctx, tx, budgetIDs, rateLimitIDs); err != nil {
 			return nil, err
 		}
-		fileSync := GovernanceFileSync{Teams: changed.Teams, Customers: changed.Customers}
+		fileSync := GovernanceFileSync{Teams: changed.Teams, Customers: changed.Customers, RegisteredOwners: changes.registered}
 		afterCommit = func() { config.GovernanceFileSync = fileSync }
 		err = updateGovernanceConfigInStore(ctx, config, tx, locks, changed, before,
 			changes.budgetsToAdd, changes.budgetsToUpdate,
@@ -9790,12 +9799,13 @@ func DeepCopy[T any](in T) (T, error) {
 // one or the other. Until they do, none of the file's limits are applied to it: not the budgets, not
 // the rate limit, and not the links to either.
 type governedConfigEntities struct {
-	customers map[string]bool
-	teams     map[string]bool
+	customers  map[string]bool
+	teams      map[string]bool
+	registered map[ownerID]bool // of the kinds a build adds
 	// rateLimits are the rows only governed virtual keys link. A rate limit is declared once in config.json and
 	// referenced by id, so this is what tells a row belonging to a governed key from any other.
 	rateLimits map[string]bool
-	// limitsUnknown are the entities, as "customer:<id>" or "team:<id>", handled as governed only
+	// limitsUnknown are the entities, as "<scope of their limits>:<id>", handled as governed only
 	// because the lookup failed. They are saved without a config hash, so the next boot retries their
 	// limits rather than matching a hash whose limits were never applied.
 	limitsUnknown map[string]bool
@@ -9809,8 +9819,8 @@ type governedConfigEntities struct {
 	tx         *gorm.DB          // the sync's transaction, which the guard reads through
 }
 
-// governedEntitiesInConfig asks which of the teams and customers this reconcile touches are governed by
-// an access profile.
+// governedEntitiesInConfig asks which of the teams and customers, and of the owners of the kinds a build adds, this
+// reconcile touches are governed by an access profile.
 //
 // Settled before anything is written, because the writes come in an order that would otherwise decide
 // it too late: the rate-limit rows are saved first, and by the time a governed key is reached its
@@ -9849,6 +9859,7 @@ func governedEntitiesInConfig(
 	governed := governedConfigEntities{
 		customers:     map[string]bool{},
 		teams:         map[string]bool{},
+		registered:    map[ownerID]bool{},
 		rateLimits:    map[string]bool{},
 		limitsUnknown: map[string]bool{},
 		answers:       map[string]string{},
@@ -9918,9 +9929,27 @@ func governedEntitiesInConfig(
 		}
 	}
 
+	registeredCandidates := map[ownerID]bool{}
+	for i := range changes.registered {
+		if e := &changes.registered[i]; statesLimits(e) {
+			registeredCandidates[ownerID{e.Scope, e.ID}] = true
+		}
+	}
+	if governanceInConfigJSON != nil {
+		for i := range governanceInConfigJSON.RegisteredOwners {
+			if e := &governanceInConfigJSON.RegisteredOwners[i]; e.BudgetID != nil && writingBudget[*e.BudgetID] || e.RateLimitID != nil && writing[*e.RateLimitID] {
+				registeredCandidates[ownerID{e.Scope, e.ID}] = true
+			}
+		}
+	}
+
 	// Reached only because the store lacks a limit of theirs: the start that brought the entry gave the warning.
 	unsavedKeys := map[string]bool{}
 	for _, owner := range unsaved {
+		if o := limitOwnerOf(owner.scope); o != nil && o.write != nil {
+			registeredCandidates[owner] = registeredCandidates[owner]
+			continue
+		}
 		candidates := unsavedKeys
 		switch owner.scope {
 		case configstoreTables.LimitScopeTeam:
@@ -9948,6 +9977,15 @@ func governedEntitiesInConfig(
 		}
 		governed.teams[id] = true
 		governed.limitsUnknown["team:"+id] = governedBy == governorUnknown
+	}
+	for owner, declaresLimits := range registeredCandidates {
+		governedBy := governingAccessProfile(ctx, tx, owner.scope, owner.id, declaresLimits)
+		governed.answers[owner.scope+":"+owner.id] = governedBy
+		if governedBy == "" {
+			continue
+		}
+		governed.registered[owner] = true
+		governed.limitsUnknown[owner.scope+":"+owner.id] = governedBy == governorUnknown
 	}
 
 	var keysInConfigJSON []configstoreTables.TableVirtualKey
@@ -10168,8 +10206,10 @@ func (g *governedConfigEntities) isOwner(scope, id string) bool {
 		return g.teams[id]
 	case configstoreTables.LimitScopeCustomer:
 		return g.customers[id]
+	case configstoreTables.ModelConfigScopeVirtualKey:
+		return g.isKey(id)
 	}
-	return g.isKey(id)
+	return g.registered[ownerID{scope, id}]
 }
 
 // isKey reports whether a profile governs the virtual key through its owner.
@@ -10226,13 +10266,14 @@ const governorUnknown = "(unknown: the lookup failed)"
 // applies.
 func governingAccessProfile(ctx context.Context, tx *gorm.DB, holderKind, id string, warn bool) string {
 	governedBy, err := governance.LegacyLimitsGovernedBy(ctx, tx, holderKind, id)
+	noun := strings.ReplaceAll(holderKind, "_", " ")
 	if err != nil {
-		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", holderKind, id, err)
+		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", noun, id, err)
 		governedBy = governorUnknown
 		warn = false
 	}
 	if warn && governedBy != "" {
-		logger.Warn("config.json declares limits for %s %s, which is governed by access profile %q: they are not applied, since an entity cannot have both. Edit the profile, or remove the limits from config.json.", holderKind, id, governedBy)
+		logger.Warn("config.json declares limits for %s %s, which is governed by access profile %q: they are not applied, since an entity cannot have both. Edit the profile, or remove the limits from config.json.", noun, id, governedBy)
 	}
 	return governedBy
 }
