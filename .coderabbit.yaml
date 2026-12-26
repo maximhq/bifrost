@@ -338,7 +338,9 @@ reviews:
           record (removeRecord) before it has the runtime build, or that returns a failed build as anything but a
           *lib.NotAppliedError, or a failed re-read as anything but a *lib.SavedNotAppliedError;
         - a core Reload<X> that stops or replaces the running runtime before the new one is built, or drops it when a
-          build fails.
+          build fails;
+        - a rebuild of every record of a kind that reports its failures as one error with no record named: it returns
+          a *lib.NotAppliedError per record that failed, joined, as the relay rebuild does through relay.SkippedError.
         TestAFailedBuildKeepsThePreviousRuntime and TestRepositoryHandlersRollBackNothingAfterACommit pin this.
     - path: "{core/mcp/**,core/internal/mcptests/**,framework/mcpcatalog/**,framework/oauth2/**,framework/modelcatalog/mcp_library_sync.go,plugins/governance/mcp*.go,transports/bifrost-http/handlers/mcp*.go,transports/bifrost-http/handlers/bifrostmcp.go,transports/bifrost-http/handlers/virtualmcp.go,transports/bifrost-http/lib/config_virtual_mcp.go}"
       instructions: |
