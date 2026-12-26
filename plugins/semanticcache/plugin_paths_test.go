@@ -1169,9 +1169,7 @@ func TestPostLLMHook_SkipsWriteWhenSemanticOnlyEmbeddingFails(t *testing.T) {
 				if len(written) != 0 {
 					t.Fatalf("expected no cache write for a semantic-only request whose embedding failed, got writes under %v (request id %s)", written, requestID)
 				}
-				if _, ok := plugin.streamAccumulators.Load(requestID); ok {
-					t.Fatal("expected no stream accumulator left behind for the skipped write")
-				}
+				assertNoStreamAccumulator(t, plugin, ctx)
 			})
 		}
 	}
@@ -1581,9 +1579,20 @@ func TestPostLLMHook_StreamMarshalFailureWarnsOnceAndSkipsWrite(t *testing.T) {
 func assertNoStreamAccumulator(t *testing.T, plugin *Plugin, ctx *schemas.BifrostContext) {
 	t.Helper()
 	requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
-	if _, ok := plugin.streamAccumulators.Load(requestID); ok {
-		t.Fatalf("stream accumulator for request %s was not dropped", requestID)
+	if state := plugin.resolveAttemptCacheState(ctx, requestID); state != nil {
+		if _, ok := plugin.streamAccumulators.Load(state.accumulatorKey(requestID)); ok {
+			t.Fatalf("stream accumulator for request %s (%s) was not dropped", requestID, state.accumulatorKey(requestID))
+		}
+		return
 	}
+	prefix := requestID + "#"
+	plugin.streamAccumulators.Range(func(key, _ interface{}) bool {
+		k, _ := key.(string)
+		if k == requestID || strings.HasPrefix(k, prefix) {
+			t.Fatalf("stream accumulator for request %s (%s) was not dropped", requestID, k)
+		}
+		return true
+	})
 }
 
 // TestPostLLMHook_StreamWithUnserializableMiddleChunkIsNotCached: one lost
@@ -1679,9 +1688,10 @@ func TestPostLLMHook_RecoversStreamFlushPanic(t *testing.T) {
 func backdateStreamAccumulator(t *testing.T, plugin *Plugin, ctx *schemas.BifrostContext) {
 	t.Helper()
 	requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
-	value, ok := plugin.streamAccumulators.Load(requestID)
+	accKey := plugin.resolveAttemptCacheState(ctx, requestID).accumulatorKey(requestID)
+	value, ok := plugin.streamAccumulators.Load(accKey)
 	if !ok {
-		t.Fatalf("no stream accumulator for request %s to backdate", requestID)
+		t.Fatalf("no stream accumulator for request %s (%s) to backdate", requestID, accKey)
 	}
 	accumulator := value.(*StreamAccumulator)
 	accumulator.mu.Lock()
@@ -2158,7 +2168,8 @@ func TestCacheSkipKey_LateMidStreamAndErrorPaths(t *testing.T) {
 				t.Fatalf("chunk %d failed: %v", i, err)
 			}
 		}
-		if _, exists := plugin.streamAccumulators.Load(reqID); !exists {
+		accKey := plugin.resolveAttemptCacheState(ctx, reqID).accumulatorKey(reqID)
+		if _, exists := plugin.streamAccumulators.Load(accKey); !exists {
 			t.Fatal("expected accumulator after buffering chunks 0..1")
 		}
 
@@ -2326,6 +2337,220 @@ func TestCacheSkipKey_ConcurrentSameRequestID(t *testing.T) {
 	}
 	wg.Wait()
 	plugin.WaitForPendingOperations()
+}
+
+func TestCacheSkipKey_OverlappingStreamsWithSharedRequestID(t *testing.T) {
+	t.Run("mid-stream skip stays sticky when overlapping stream reuses request ID", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		const sharedID = "shared-overlap-id"
+
+		newSharedCtx := func() *schemas.BifrostContext {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, sharedID)
+			ctx.SetValue(CacheKey, "overlap-key")
+			ctx.SetValue(CacheTypeKey, CacheTypeDirect)
+			return ctx
+		}
+
+		ctxA := newSharedCtx()
+		mustPreLLMHookMiss(t, plugin, ctxA, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("overlap prompt A", 0.7, 50),
+		})
+		stateA := plugin.getCacheState(sharedID)
+		if stateA == nil || stateA.DirectCacheID == "" {
+			t.Fatal("expected stream A DirectCacheID")
+		}
+		directIDA := stateA.DirectCacheID
+
+		// Stream A buffers an initial chunk, then skips mid-stream.
+		ctxA.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctxA, newChatStreamChunk(0, "a0", nil), nil); err != nil {
+			t.Fatalf("stream A chunk 0 failed: %v", err)
+		}
+		ctxA.SetValue(CacheSkipKey, true)
+		if _, _, err := plugin.PostLLMHook(ctxA, newChatStreamChunk(1, "a1", nil), nil); err != nil {
+			t.Fatalf("stream A chunk 1 failed: %v", err)
+		}
+
+		// Stream B starts with the same caller-supplied request ID and buffers chunk 0.
+		ctxB := newSharedCtx()
+		mustPreLLMHookMiss(t, plugin, ctxB, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("overlap prompt B", 0.7, 50),
+		})
+		stateB := plugin.getCacheState(sharedID)
+		if stateB == nil || stateB.DirectCacheID == "" || stateB.DirectCacheID == directIDA {
+			t.Fatalf("expected distinct stream B DirectCacheID, got %v vs %s", stateB, directIDA)
+		}
+		directIDB := stateB.DirectCacheID
+
+		ctxB.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctxB, newChatStreamChunk(0, "b0", nil), nil); err != nil {
+			t.Fatalf("stream B chunk 0 failed: %v", err)
+		}
+
+		// Stream A clears CacheSkipKey before its final chunk; its sticky skip must still hold
+		// and must not flush or disturb stream B.
+		ctxA.ClearValue(CacheSkipKey)
+		ctxA.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctxA, newChatStreamChunk(2, "a2", nil), nil); err != nil {
+			t.Fatalf("stream A final chunk failed: %v", err)
+		}
+
+		// Stream B finishes and must persist its own intact 2-chunk entry.
+		ctxB.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctxB, newChatStreamChunk(1, "b1", nil), nil); err != nil {
+			t.Fatalf("stream B final chunk failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+
+		store.mu.Lock()
+		writtenIDs := append([]string(nil), store.addIDs...)
+		entryB, hasB := store.chunks[directIDB]
+		store.mu.Unlock()
+
+		if len(writtenIDs) != 1 || writtenIDs[0] != directIDB {
+			t.Fatalf("expected only stream B (%s) to be stored, got writes %v (stream A=%s)", directIDB, writtenIDs, directIDA)
+		}
+		if !hasB {
+			t.Fatalf("expected stored entry for stream B (%s)", directIDB)
+		}
+		rawChunks, ok := entryB.Properties["stream_chunks"].([]string)
+		if !ok || len(rawChunks) != 2 {
+			t.Fatalf("expected stream B to have 2 chunks, got %T %v", entryB.Properties["stream_chunks"], entryB.Properties["stream_chunks"])
+		}
+		for i, raw := range rawChunks {
+			if strings.Contains(raw, `"a0"`) || strings.Contains(raw, `"a1"`) || strings.Contains(raw, `"a2"`) {
+				t.Fatalf("stream B chunk %d was polluted with stream A content: %s", i, raw)
+			}
+		}
+		if !strings.Contains(rawChunks[0], `"b0"`) || !strings.Contains(rawChunks[1], `"b1"`) {
+			t.Fatalf("expected stream B chunks b0 and b1, got %v", rawChunks)
+		}
+		assertNoStreamAccumulator(t, plugin, ctxA)
+		if plugin.getCacheState(sharedID) != nil {
+			t.Fatal("expected cacheState to be cleared after both streams completed")
+		}
+	})
+
+	t.Run("PreLLMHook skip does not steal or disturb overlapping stream with same request ID", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		const sharedID = "shared-overlap-preskip-id"
+
+		newSharedCtx := func() *schemas.BifrostContext {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, sharedID)
+			ctx.SetValue(CacheKey, "overlap-key")
+			ctx.SetValue(CacheTypeKey, CacheTypeDirect)
+			return ctx
+		}
+
+		ctxB := newSharedCtx()
+		mustPreLLMHookMiss(t, plugin, ctxB, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("overlap preskip B", 0.7, 50),
+		})
+		directIDB := plugin.getCacheState(sharedID).DirectCacheID
+
+		ctxB.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctxB, newChatStreamChunk(0, "b0", nil), nil); err != nil {
+			t.Fatalf("stream B chunk 0 failed: %v", err)
+		}
+
+		// Stream A skips in PreLLMHook while Stream B is in flight with the same request ID.
+		ctxA := newSharedCtx()
+		ctxA.SetValue(CacheSkipKey, true)
+		if _, sc, err := plugin.PreLLMHook(ctxA, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("overlap preskip A", 0.7, 50),
+		}); err != nil || sc != nil {
+			t.Fatalf("stream A PreLLMHook unexpected result: sc=%v err=%v", sc, err)
+		}
+		ctxA.ClearValue(CacheSkipKey)
+		ctxA.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		chunkA := newChatStreamChunk(0, "a0", nil)
+		if _, _, err := plugin.PostLLMHook(ctxA, chunkA, nil); err != nil {
+			t.Fatalf("stream A PostLLMHook failed: %v", err)
+		}
+		if chunkA.GetExtraFields().CacheDebug != nil {
+			t.Fatalf("expected skipped stream A to have nil CacheDebug, got %+v", chunkA.GetExtraFields().CacheDebug)
+		}
+
+		// Stream B finishes and must still persist its intact 2-chunk entry.
+		ctxB.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctxB, newChatStreamChunk(1, "b1", nil), nil); err != nil {
+			t.Fatalf("stream B final chunk failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+
+		store.mu.Lock()
+		writtenIDs := append([]string(nil), store.addIDs...)
+		entryB, hasB := store.chunks[directIDB]
+		store.mu.Unlock()
+
+		if len(writtenIDs) != 1 || writtenIDs[0] != directIDB || !hasB {
+			t.Fatalf("expected only stream B (%s) stored, got %v", directIDB, writtenIDs)
+		}
+		rawChunks, ok := entryB.Properties["stream_chunks"].([]string)
+		if !ok || len(rawChunks) != 2 || !strings.Contains(rawChunks[0], `"b0"`) || !strings.Contains(rawChunks[1], `"b1"`) {
+			t.Fatalf("expected intact stream B chunks [b0, b1], got %v", rawChunks)
+		}
+		assertNoStreamAccumulator(t, plugin, ctxB)
+		if plugin.getCacheState(sharedID) != nil {
+			t.Fatal("expected cacheState to be cleared after stream B completed")
+		}
+	})
+
+	t.Run("skipped stream A final chunk stores nothing when stream B completes lookup before A finishes", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+		const sharedID = "shared-overlap-no-b-chunks-id"
+
+		newSharedCtx := func() *schemas.BifrostContext {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, sharedID)
+			ctx.SetValue(CacheKey, "overlap-key")
+			ctx.SetValue(CacheTypeKey, CacheTypeDirect)
+			return ctx
+		}
+
+		// 1. Stream A completes lookup and sets CacheSkipKey=true on chunk 0.
+		ctxA := newSharedCtx()
+		mustPreLLMHookMiss(t, plugin, ctxA, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("coderabbit step 1 A", 0.7, 50),
+		})
+		ctxA.SetValue(CacheSkipKey, true)
+		ctxA.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(ctxA, newChatStreamChunk(0, "a0", nil), nil); err != nil {
+			t.Fatalf("stream A chunk 0 failed: %v", err)
+		}
+
+		// 2. Stream B completes a cache miss with the same request ID (no chunks yet).
+		ctxB := newSharedCtx()
+		mustPreLLMHookMiss(t, plugin, ctxB, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("coderabbit step 2 B", 0.7, 50),
+		})
+
+		// 3. Stream A clears CacheSkipKey before its final chunk.
+		ctxA.ClearValue(CacheSkipKey)
+		ctxA.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		if _, _, err := plugin.PostLLMHook(ctxA, newChatStreamChunk(1, "a1", nil), nil); err != nil {
+			t.Fatalf("stream A final chunk failed: %v", err)
+		}
+		plugin.WaitForPendingOperations()
+
+		// 4. Stream A must have stored nothing at all, and stream B's state stays intact.
+		assertNoCacheWrites(t, store)
+		assertNoStreamAccumulator(t, plugin, ctxA)
+		if plugin.getCacheState(sharedID) == nil {
+			t.Fatal("expected stream B cacheState to remain intact while B is still in flight")
+		}
+	})
 }
 
 type skipSetterPlugin struct {

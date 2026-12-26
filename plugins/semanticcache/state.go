@@ -1,9 +1,19 @@
 package semanticcache
 
 import (
+	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// attemptStateKey binds a request's cacheState to its BifrostContext so an
+// overlapping request reusing a caller-supplied request ID cannot overwrite or
+// clear another request's state, writeSkipped latch, or stream accumulator.
+type attemptStateKey struct {
+	plugin *Plugin
+}
 
 // cacheState holds per-request state for the semantic cache plugin. It's
 // keyed by the request ID and lives between PreLLMHook (where it's populated)
@@ -45,8 +55,20 @@ type cacheState struct {
 	// directCacheID (Weaviate 422 "id already exists").
 	ShortCircuited bool
 	writeSkipped   atomic.Bool // sticky write-skip flag set by PostLLMHook for this attempt
+	ctxBound       bool        // true when bound to a request BifrostContext by PreLLMHook
+	requestID      string      // request ID under which this state was published in cacheStates
+	streamKey      string      // per-attempt key in streamAccumulators, isolated from duplicate request IDs
 
 	CreatedAt time.Time
+}
+
+// accumulatorKey returns the per-attempt stream accumulator key when set,
+// falling back to requestID for unit tests that seed cacheState directly.
+func (s *cacheState) accumulatorKey(requestID string) string {
+	if s != nil && s.streamKey != "" {
+		return s.streamKey
+	}
+	return requestID
 }
 
 // cacheStateMaxAge bounds how long an orphaned cacheState may live in memory
@@ -72,6 +94,79 @@ func (p *Plugin) createCacheState(requestID string) *cacheState {
 // observe partially initialized fields.
 func (p *Plugin) storeCacheState(requestID string, state *cacheState) {
 	p.cacheStates.Store(requestID, state)
+}
+
+// nextStreamKey allocates an internal per-attempt key for streamAccumulators
+// so concurrent streams sharing a caller-supplied request ID never mingle
+// chunks or drop each other's buffers.
+func (p *Plugin) nextStreamKey(requestID string) string {
+	return requestID + "#" + strconv.FormatUint(p.nextAttemptID.Add(1), 36)
+}
+
+// bindCacheState binds a populated cacheState to ctx and publishes it in
+// cacheStates for requestID. Any prior attempt state on the same ctx (from a
+// retry or fallback) has its stream accumulator and matching cacheStates entry
+// cleared first.
+func (p *Plugin) bindCacheState(ctx *schemas.BifrostContext, requestID string, state *cacheState) {
+	if prior := p.getBoundCacheState(ctx); prior != nil {
+		priorReqID := prior.requestID
+		if priorReqID == "" {
+			priorReqID = requestID
+		}
+		p.cleanupStreamAccumulator(prior.accumulatorKey(priorReqID))
+		if priorReqID != "" {
+			p.cacheStates.CompareAndDelete(priorReqID, prior)
+		}
+	}
+	state.ctxBound = true
+	state.requestID = requestID
+	state.streamKey = p.nextStreamKey(requestID)
+	ctx.SetValue(attemptStateKey{plugin: p}, state)
+	p.storeCacheState(requestID, state)
+}
+
+// getBoundCacheState returns the cacheState bound directly to ctx for this
+// plugin instance, or nil if none is bound.
+func (p *Plugin) getBoundCacheState(ctx *schemas.BifrostContext) *cacheState {
+	if v := ctx.Value(attemptStateKey{plugin: p}); v != nil {
+		if state, ok := v.(*cacheState); ok {
+			return state
+		}
+	}
+	return nil
+}
+
+// resolveAttemptCacheState returns the cacheState for this attempt: the
+// context-bound state created by PreLLMHook, or an unbound cacheStates entry
+// seeded directly by a unit test. A context without a bound state never adopts
+// another request's context-bound entry sharing the same request ID.
+func (p *Plugin) resolveAttemptCacheState(ctx *schemas.BifrostContext, requestID string) *cacheState {
+	if state := p.getBoundCacheState(ctx); state != nil {
+		return state
+	}
+	if state := p.getCacheState(requestID); state != nil && !state.ctxBound {
+		return state
+	}
+	return nil
+}
+
+// clearBoundCacheState clears state from ctx and removes it from cacheStates
+// only if cacheStates still points to that same instance, leaving any
+// overlapping request's state untouched.
+func (p *Plugin) clearBoundCacheState(ctx *schemas.BifrostContext, requestID string, state *cacheState) {
+	if state == nil {
+		return
+	}
+	if p.getBoundCacheState(ctx) == state {
+		ctx.ClearValue(attemptStateKey{plugin: p})
+	}
+	key := state.requestID
+	if key == "" {
+		key = requestID
+	}
+	if key != "" {
+		p.cacheStates.CompareAndDelete(key, state)
+	}
 }
 
 // getCacheState returns the cacheState for requestID, or nil if none exists.
