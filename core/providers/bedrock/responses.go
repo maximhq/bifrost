@@ -3925,6 +3925,7 @@ func comparableToolOutput(output *schemas.ResponsesToolMessageOutputStruct) sche
 	out.ResponsesFunctionToolCallOutputBlocks = slices.Clone(output.ResponsesFunctionToolCallOutputBlocks)
 	for i := range out.ResponsesFunctionToolCallOutputBlocks {
 		out.ResponsesFunctionToolCallOutputBlocks[i].CacheControl = nil
+		out.ResponsesFunctionToolCallOutputBlocks[i].PromptCacheBreakpoint = nil
 	}
 	return out
 }

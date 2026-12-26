@@ -4229,15 +4229,19 @@ func TestConflictingToolIDsAcrossMessages(t *testing.T) {
 // TestConflictingToolIDsIgnoreCacheControl covers a repeat that differs only in where the client
 // put its cache breakpoint: the result is the same, so it is not a conflict.
 func TestConflictingToolIDsIgnoreCacheControl(t *testing.T) {
-	req := &schemas.BifrostResponsesRequest{}
-	require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"us.anthropic.claude-sonnet-4-6","input":[
-		{"type":"message","role":"user","content":"What time is it?"},
-		{"type":"function_call","call_id":"dup1","name":"get_time","arguments":"{}"},
-		{"type":"function_call_output","call_id":"dup1","output":[{"type":"input_text","text":"12:00"}]},
-		{"type":"function_call_output","call_id":"dup1","output":[{"type":"input_text","text":"12:00","cache_control":{"type":"ephemeral"}}]}
-	]}`), req))
-	_, err := bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
-	require.NoError(t, err)
+	for _, marker := range []string{`"cache_control":{"type":"ephemeral"}`, `"prompt_cache_breakpoint":{"mode":"explicit"}`} {
+		t.Run(marker, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{}
+			require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"us.anthropic.claude-sonnet-4-6","input":[
+				{"type":"message","role":"user","content":"What time is it?"},
+				{"type":"function_call","call_id":"dup1","name":"get_time","arguments":"{}"},
+				{"type":"function_call_output","call_id":"dup1","output":[{"type":"input_text","text":"12:00"}]},
+				{"type":"function_call_output","call_id":"dup1","output":[{"type":"input_text","text":"12:00",`+marker+`}]}
+			]}`), req))
+			_, err := bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
+			require.NoError(t, err)
+		})
+	}
 }
 
 // TestAnthropicReasoningConfigUsesThinkinField verifies that Anthropic models use
