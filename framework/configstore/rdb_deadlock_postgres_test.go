@@ -348,6 +348,62 @@ func TestPostgresGrantRevocationCatchesConcurrentTokenRefresh(t *testing.T) {
 	require.Zero(t, active, "a token minted by a concurrent refresh must not outlive the revocation")
 }
 
+// waitForPostgresLockWaiter waits until another backend in this database is waiting on a lock
+// (a row lock or an advisory lock), polling pg_stat_activity on a connection of its own, and fails
+// the test when none is after timeout.
+func waitForPostgresLockWaiter(t *testing.T, store *RDBConfigStore, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		var waiting int64
+		require.NoError(t, store.DB().Raw("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()").Scan(&waiting).Error)
+		if waiting > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no backend was waiting on a lock after %s", timeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestPostgresSignOutCatchesConcurrentTokenRefresh checks that a sign-out holds the subject lock a
+// refresh takes, so a token minted by a refresh racing the sign-out is revoked with its family.
+func TestPostgresSignOutCatchesConcurrentTokenRefresh(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+
+	current := makeRefreshToken("rt-signout-current", "family-signout", "c", "h-signout-current")
+	current.BfSub = "vk-signout"
+	require.NoError(t, store.DB().Create(current).Error)
+
+	revokeDone := make(chan error, 1)
+	var once sync.Once
+	require.NoError(t, store.DB().Callback().Update().After("gorm:update").Register("test:pause_signout_refresh", func(db *gorm.DB) {
+		once.Do(func() {
+			go func() { _, err := store.RevokeOAuth2RefreshTokensByFamilyID(ctx, "family-signout"); revokeDone <- err }()
+			// The rotation stays paused until the sign-out is blocked on a lock the rotation holds,
+			// so the sign-out provably overlaps the refresh rather than running after its commit.
+			waitForPostgresLockWaiter(t, store, 10*time.Second)
+		})
+	}))
+	t.Cleanup(func() { _ = store.DB().Callback().Update().Remove("test:pause_signout_refresh") })
+
+	replacement := makeRefreshToken("rt-signout-replacement", "family-signout", "c", "h-signout-replacement")
+	replacement.BfSub = "vk-signout"
+	require.NoError(t, store.RotateOAuth2RefreshToken(ctx, "rt-signout-current", replacement))
+
+	select {
+	case err := <-revokeDone:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("sign-out did not finish after the refresh committed")
+	}
+	active, err := store.OAuth2RefreshTokenFamilyActive(ctx, "family-signout")
+	require.NoError(t, err)
+	require.False(t, active, "a token minted by a concurrent refresh must not outlive the sign-out")
+}
+
 // Nodes creating the same datasheet override target at once all succeed and
 // converge on one row, rather than one losing to the unique target index.
 func TestPostgresDatasheetOverrideConcurrentCreateSameTarget(t *testing.T) {

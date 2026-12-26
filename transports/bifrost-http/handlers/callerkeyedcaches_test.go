@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/maximhq/bifrost/core/schemas"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -18,6 +20,33 @@ import (
 func TestHandlerCallerKeyedCachesFollowTheirOwners(t *testing.T) {
 	t.Run("verified gateway tokens", gatewayTokensLeaveWithTheirCaller)
 	t.Run("logs filter data", filterDataLeavesWithItsUserAndRole)
+	t.Run("gateway sign-ins", gatewaySignInsLeaveWithTheirCaller)
+}
+
+// gatewaySignInsLeaveWithTheirCaller checks that the gateway sign-ins are indexed by the caller
+// their tokens name: removing one caller sends its sign-ins back to the store on their next check
+// and keeps another caller's in memory.
+func gatewaySignInsLeaveWithTheirCaller(t *testing.T) {
+	reads := map[string]int{}
+	cfg := newTestOAuth2Config(t, nil, configtables.MCPServerAuthModeHeaders, false)
+	cfg.ConfigStore = familyReadStore{active: func(_ context.Context, familyID string) (bool, error) {
+		reads[familyID]++
+		return true, nil
+	}}
+	check := func(familyID string, mode schemas.MCPAuthMode, subject string) {
+		live, checked, err := cfg.GatewaySignInLive(context.Background(), familyID, mode, subject)
+		require.NoError(t, err)
+		require.True(t, live)
+		require.True(t, checked)
+	}
+	check("fam-vk", schemas.MCPAuthModeVK, "vk-1")
+	check("fam-user", schemas.MCPAuthModeUser, "alice")
+
+	cfg.LiveStore.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk-1"))
+	check("fam-vk", schemas.MCPAuthModeVK, "vk-1")
+	check("fam-user", schemas.MCPAuthModeUser, "alice")
+	assert.Equal(t, 2, reads["fam-vk"], "the removed caller's sign-in is read again")
+	assert.Equal(t, 1, reads["fam-user"], "another caller's sign-in stays")
 }
 
 // gatewayTokensLeaveWithTheirCaller checks that the verified gateway tokens are indexed by the

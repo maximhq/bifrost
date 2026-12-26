@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -121,6 +122,131 @@ const (
 	oauth2SigningKeyCacheKey = "key"
 )
 
+// gatewaySignInsCache names the cache of gateway sign-ins by grant family, created by
+// AttachLiveStore.
+const gatewaySignInsCache = "gateway_sign_ins"
+
+// GatewaySignInConfirmTTL is how long a sign-in found live is trusted before its grant family is read
+// again, so a sign-out taken by another process is seen here within this window.
+const GatewaySignInConfirmTTL = 30 * time.Second
+
+// gatewaySignInReadTimeout bounds one read of a grant family; a read past it fails, and the request
+// that needed it gets that error.
+const gatewaySignInReadTimeout = 5 * time.Second
+
+// gatewaySignIn is what a process knows about one sign-in's grant family: the caller its tokens
+// were issued to, and whether the sign-in has ended.
+type gatewaySignIn struct {
+	mode      schemas.MCPAuthMode
+	subject   string
+	ended     bool
+	readStart time.Time // when the read that found this began; a live sign-in is trusted for GatewaySignInConfirmTTL from then
+}
+
+// gatewaySignInRequest is what a load of one grant family needs: the family, the caller its tokens
+// were issued to (stored on the entry so the caller's removal drops it), and the store that answers.
+type gatewaySignInRequest struct {
+	familyID string
+	mode     schemas.MCPAuthMode
+	subject  string
+	checker  GrantFamilyLivenessChecker
+}
+
+// GrantFamilyLivenessChecker is the config store capability that says whether a grant family still
+// holds a refresh token that is not revoked. RDBConfigStore implements it; with a store that does
+// not, no sign-in is checked.
+type GrantFamilyLivenessChecker interface {
+	OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error)
+}
+
+// newGatewaySignInsCache creates the cache of gateway sign-ins on live. A live sign-in is kept for
+// GatewaySignInConfirmTTL, an ended one for the access token lifetime c's settings give at the time
+// it is stored, since no token of an ended sign-in outlives that. Each entry is filed under the
+// caller its tokens name, so removing the caller, or changing its access, drops it.
+//
+// Retained memory: one entry per grant family a gateway token was checked for in the window: the
+// family ID key (36 bytes), the caller's mode and subject, a flag and the read's start time, under
+// 200 bytes with the table slot. A live entry is freed 30 seconds after its read began, an ended one after the access
+// token lifetime (10 minutes by default), and either at once by a sign-out or a removal of its
+// caller.
+func (c *Config) newGatewaySignInsCache(live *livestore.Store) (*livestore.Cache[gatewaySignInRequest, gatewaySignIn], error) {
+	// caller-keyed: gateway sign-ins
+	return live.NewCache[gatewaySignInRequest, gatewaySignIn](context.Background(), gatewaySignInsCache,
+		func(req gatewaySignInRequest) string { return req.familyID }, loadGatewaySignIn,
+		livestore.WithCacheTTL(c.gatewaySignInTTL),
+		livestore.WithCacheLabels(func(_ string, s gatewaySignIn) []string {
+			if s.subject == "" {
+				return nil
+			}
+			return []string{registry.CallerLabel(s.mode, s.subject)}
+		}))
+}
+
+// gatewaySignInTTL is how long the cache keeps s. A live sign-in is trusted for
+// GatewaySignInConfirmTTL from the start of the read that found it, not from when the read
+// finished, so a sign-out that lands while the read runs is still seen within that window; a read
+// that used up the window returns a negative TTL and is not stored (zero would mean no expiry). An
+// ended sign-in is kept for the access token lifetime, since no token of it outlives that.
+func (c *Config) gatewaySignInTTL(s gatewaySignIn) time.Duration {
+	if s.ended {
+		return c.accessTokenTTL()
+	}
+	if remaining := GatewaySignInConfirmTTL - time.Since(s.readStart); remaining > 0 {
+		return remaining
+	}
+	return -1
+}
+
+// accessTokenTTL is the lifetime of the access tokens the OAuth2 server issues, from the client
+// settings, or the default when none are set.
+func (c *Config) accessTokenTTL() time.Duration {
+	ttl := configstoreTables.DefaultAccessTokenTTL
+	if cc := c.ClientSettings(); cc != nil && cc.OAuth2ServerConfig != nil && cc.OAuth2ServerConfig.AccessTokenTTL > 0 {
+		ttl = cc.OAuth2ServerConfig.AccessTokenTTL
+	}
+	return time.Duration(ttl) * time.Second
+}
+
+// GatewaySignInLive reports whether the sign-in whose grant family is familyID may still be used: its
+// family holds a refresh token that is not revoked. mode and subject name the caller the sign-in's
+// tokens were issued to. A hit is one cache load, with no store read and no allocation. A miss reads
+// the family on its own deadline, and requests that miss it while that read runs share one
+// follow-up read, as the cache's Get describes. checked is
+// false, and live true, when the config store cannot say, so its tokens keep working until they
+// expire. An error means the family could not be read; nothing is cached for it.
+func (c *Config) GatewaySignInLive(ctx context.Context, familyID string, mode schemas.MCPAuthMode, subject string) (live, checked bool, err error) {
+	if s, ok := c.gatewaySignIns.Peek(familyID); ok {
+		return !s.ended, true, nil
+	}
+	checker, ok := c.ConfigStore.(GrantFamilyLivenessChecker)
+	if !ok {
+		return true, false, nil
+	}
+	s, err := c.gatewaySignIns.Get(ctx, gatewaySignInRequest{familyID: familyID, mode: mode, subject: subject, checker: checker})
+	if err != nil {
+		return false, true, err
+	}
+	return !s.ended, true, nil
+}
+
+// loadGatewaySignIn reads whether req's grant family still holds a refresh token that is not
+// revoked, on its own deadline so one slow read does not outlive gatewaySignInReadTimeout whatever
+// the waiting request's deadline is.
+func loadGatewaySignIn(_ context.Context, req gatewaySignInRequest) (gatewaySignIn, string, error) {
+	readStart := time.Now()
+	readCtx, cancel := context.WithTimeout(context.Background(), gatewaySignInReadTimeout)
+	defer cancel()
+	active, err := req.checker.OAuth2RefreshTokenFamilyActive(readCtx, req.familyID)
+	return gatewaySignIn{mode: req.mode, subject: req.subject, ended: !active, readStart: readStart}, "", err
+}
+
+// EvictGatewaySignIn drops what this process holds for the sign-in whose grant family is familyID,
+// after a sign-out revoked it, so its tokens are checked against the store again on their next use.
+// A read in flight when it runs is not stored.
+func (c *Config) EvictGatewaySignIn(familyID string) {
+	c.gatewaySignIns.Evict(familyID)
+}
+
 // AttachLiveStore makes live the config's live store, creates the shared tables and the signing
 // key cache on it, and keeps the views derived from it current: a provider's "name/model" prefix is
 // registered when its record is published and unregistered when it is removed, and the MCP header
@@ -148,9 +274,14 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	if err != nil {
 		return err
 	}
+	signIns, err := c.newGatewaySignInsCache(live)
+	if err != nil {
+		return err
+	}
 	c.LiveStore = live
 	c.SharedTables = shared
 	c.oauth2SigningKey = signingKey
+	c.gatewaySignIns = signIns
 	live.Collections.Providers.Subscribe(func(_ context.Context, changes []livestore.Change[registry.Provider]) {
 		for _, change := range changes {
 			if change.New != nil {

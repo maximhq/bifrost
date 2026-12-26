@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -772,6 +774,24 @@ func TestClaudeCodeGateway_DeviceAuthorizationRateLimit(t *testing.T) {
 	assert.Equal(t, "slow_down", oauthErrorCode(t, ctx))
 }
 
+// TestClaudeCodeGateway_RevokeRateLimit pins that sign-out answers a limited number of requests
+// per address, like the device endpoints: an unknown token is looked up and, when it reads as an
+// access token, verified, so past the limit the endpoint answers 429 slow_down before any of that
+// work.
+func TestClaudeCodeGateway_RevokeRateLimit(t *testing.T) {
+	h, _, _, _ := newClaudeCodeGateway(t, false)
+	for i := 0; i < clientGatewayRevokeLimit; i++ {
+		ctx := formPostCtx("token=not-a-known-token")
+		h.handleRevoke(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	ctx := formPostCtx("token=not-a-known-token")
+	h.handleRevoke(ctx)
+	assert.Equal(t, fasthttp.StatusTooManyRequests, ctx.Response.StatusCode())
+	assert.Equal(t, "slow_down", oauthErrorCode(t, ctx))
+	assert.Equal(t, "60", string(ctx.Response.Header.Peek("Retry-After")))
+}
+
 // TestClaudeCodeGatewayTokenCache pins the verified-token cache: an entry only
 // answers for the resource it was verified against and only until the token
 // expires, tokens without an expiry are not kept, and the cache never grows past
@@ -871,10 +891,12 @@ func BenchmarkClaudeCodeGatewayBearerMiddleware(b *testing.B) {
 		sub  string
 		bf   schemas.MCPAuthMode
 		iss  string // empty: the primary issuer
+		fid  string // non-empty: the token names this sign-in, confirmed live
 	}{
-		{"vk", vk.ID, schemas.MCPAuthModeVK, ""},
-		{"user", "user-bench", schemas.MCPAuthModeUser, ""},
-		{"vk, tunnel token on the primary host", vk.ID, schemas.MCPAuthModeVK, testTunnelIssuer},
+		{"vk", vk.ID, schemas.MCPAuthModeVK, "", ""},
+		{"user", "user-bench", schemas.MCPAuthModeUser, "", ""},
+		{"vk, tunnel token on the primary host", vk.ID, schemas.MCPAuthModeVK, testTunnelIssuer, ""},
+		{"vk, signed-in grant (live sign-in cached)", vk.ID, schemas.MCPAuthModeVK, "", "fam-bench"},
 	} {
 		token := "Bearer " + mintTestToken(b, priv, signingKey.KID, func(c jwt.MapClaims) {
 			c["aud"] = jwt.ClaimStrings{testClaudeCodeResource}
@@ -884,8 +906,15 @@ func BenchmarkClaudeCodeGatewayBearerMiddleware(b *testing.B) {
 			}
 			c["bf_mode"] = string(mode.bf)
 			c["sub"] = mode.sub
+			if mode.fid != "" {
+				c["bf_fid"] = mode.fid
+			}
 		})
 		b.Run(mode.name, func(b *testing.B) {
+			if mode.fid != "" {
+				cfg.ConfigStore = familyReadStore{ConfigStore: store, active: func(context.Context, string) (bool, error) { return true, nil }}
+				b.Cleanup(func() { cfg.ConfigStore = store })
+			}
 			var req fasthttp.Request
 			req.Header.SetMethod("POST")
 			ctx := initCtx(&req)
@@ -990,11 +1019,41 @@ func TestClaudeCodeUserCode(t *testing.T) {
 	assert.Equal(t, "WDJBMJHT", normalizeGatewayUserCode("WDJB MJHT"))
 }
 
+// gatewayManager stands for the server behind a client gateway handler in tests: a sign-out's
+// eviction is recorded and applied to cfg, as the server applies it to its own config.
+type gatewayManager struct {
+	cfg     *lib.Config
+	mu      sync.Mutex
+	evicted []string
+}
+
+// gatewayManagerFor returns a gatewayManager applying evictions to cfg; nil cfg only records them.
+func gatewayManagerFor(cfg *lib.Config) *gatewayManager {
+	return &gatewayManager{cfg: cfg}
+}
+
+// EvictGatewaySignIn records familyID and drops it from m's config.
+func (m *gatewayManager) EvictGatewaySignIn(_ context.Context, familyID string) {
+	m.mu.Lock()
+	m.evicted = append(m.evicted, familyID)
+	m.mu.Unlock()
+	if m.cfg != nil {
+		m.cfg.EvictGatewaySignIn(familyID)
+	}
+}
+
+// evictions returns the grant families m was asked to drop, in order.
+func (m *gatewayManager) evictions() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.evicted...)
+}
+
 // newClientGatewaysForTest builds the client gateway handler over cfg's live store for profiles,
 // failing the test on an error and closing the handler when the test ends.
 func newClientGatewaysForTest(t testing.TB, cfg *lib.Config, profiles ...ClientGatewayProfile) *ClientGatewayHandler {
 	t.Helper()
-	h, err := NewClientGatewayHandler(cfg, nil, nil, profiles...)
+	h, err := NewClientGatewayHandler(gatewayManagerFor(cfg), cfg, nil, nil, profiles...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1010,7 +1069,7 @@ func newClientGatewaysForTest(t testing.TB, cfg *lib.Config, profiles ...ClientG
 func TestClientGatewayKeepsItsPacingInTheLiveStore(t *testing.T) {
 	cfg := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	live := cfg.LiveStore
-	h, err := NewClientGatewayHandler(cfg, nil, nil)
+	h, err := NewClientGatewayHandler(gatewayManagerFor(cfg), cfg, nil, nil)
 	require.NoError(t, err)
 	names := []string{clientGatewayDeviceAuthWindowsTable, clientGatewayDeviceVerifyWindowsTable, clientGatewayTelemetryWindowsTable, clientGatewayDevicePollsTable, clientGatewayVerifiedTokensTable}
 	requireHeld := func(why string) {
@@ -1025,14 +1084,14 @@ func TestClientGatewayKeepsItsPacingInTheLiveStore(t *testing.T) {
 	now := time.Now()
 	require.True(t, h.deviceAuthLimiter.allow(ip, now))
 
-	_, err = NewClientGatewayHandler(cfg, nil, nil)
+	_, err = NewClientGatewayHandler(gatewayManagerFor(cfg), cfg, nil, nil)
 	require.Error(t, err, "a second handler on the same store is refused")
 	requireHeld("a refused handler leaves the first handler's tables in place")
 	_, ok := h.deviceAuthLimiter.windows.Get(ip)
 	require.True(t, ok, "a refused handler leaves the first handler's entries in place")
 
 	h.Close(context.Background())
-	again, err := NewClientGatewayHandler(cfg, nil, nil)
+	again, err := NewClientGatewayHandler(gatewayManagerFor(cfg), cfg, nil, nil)
 	require.NoError(t, err, "closing drops the tables, so a new handler can create them")
 	require.True(t, again.deviceAuthLimiter.allow(ip, now))
 	h.Close(context.Background())
@@ -1040,7 +1099,7 @@ func TestClientGatewayKeepsItsPacingInTheLiveStore(t *testing.T) {
 	_, ok = again.deviceAuthLimiter.windows.Get(ip)
 	require.True(t, ok, "closing the retired handler again leaves its replacement's entries in place")
 	again.Close(context.Background())
-	_, err = NewClientGatewayHandler(&lib.Config{}, nil, nil)
+	_, err = NewClientGatewayHandler(gatewayManagerFor(nil), &lib.Config{}, nil, nil)
 	require.ErrorIs(t, err, ErrMissingDependency)
 }
 
@@ -1049,4 +1108,343 @@ func tableLen[K comparable, V any](t *livestore.Table[K, V]) int {
 	n := 0
 	t.Range(func(K, V) bool { n++; return true })
 	return n
+}
+
+// signInClaudeCodeWithVK runs a full device sign-in for the virtual key value and returns the
+// access and refresh tokens it issues.
+func signInClaudeCodeWithVK(t *testing.T, h *clientGatewayEndpoint, consent *OAuth2ConsentHandler, vkValue string) (accessToken, refreshToken string) {
+	t.Helper()
+	deviceCode, userCode := startDeviceSignIn(t, h)
+	approveWithVK(t, h, consent, userCode, vkValue)
+	h.polls.forget(hashSHA256Hex(deviceCode))
+	issued := pollDeviceToken(h, deviceCode)
+	require.Equal(t, fasthttp.StatusOK, issued.Response.StatusCode(), string(issued.Response.Body()))
+	accessToken, _ = jsonBody(t, issued)["access_token"].(string)
+	refreshToken, _ = jsonBody(t, issued)["refresh_token"].(string)
+	require.NotEmpty(t, accessToken)
+	require.NotEmpty(t, refreshToken)
+	return accessToken, refreshToken
+}
+
+// newSecondGatewayNode builds a second gateway process over the same config store: its own config
+// and live store, holding the virtual keys vkIDs as the server would after loading them.
+func newSecondGatewayNode(t *testing.T, store configstore.ConfigStore, vkIDs ...string) *clientGatewayEndpoint {
+	t.Helper()
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, true)
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.Gateways = &configtables.ClientGatewaysConfig{ClaudeCode: &configtables.ClaudeCodeGatewayConfig{Enabled: true}}
+	})
+	for _, id := range vkIDs {
+		refreshGatewayVK(t, cfg, id)
+	}
+	return newClientGatewaysForTest(t, cfg).endpoint("claude-code")
+}
+
+// gatewayBearerStatus sends token through h's bearer middleware and returns the status: 200 when
+// the request reached the next handler.
+func gatewayBearerStatus(h *clientGatewayEndpoint, token string) int {
+	ctx := bearerCtx(token)
+	h.BearerMiddleware(func(c *fasthttp.RequestCtx) { c.SetStatusCode(fasthttp.StatusOK) })(ctx)
+	return ctx.Response.StatusCode()
+}
+
+// revokeAtGateway posts token to h's sign-out endpoint and requires the RFC 7009 200.
+func revokeAtGateway(t *testing.T, h *clientGatewayEndpoint, token string) {
+	t.Helper()
+	revoke := formPostCtx(url.Values{"token": {token}}.Encode())
+	h.handleRevoke(revoke)
+	require.Equal(t, fasthttp.StatusOK, revoke.Response.StatusCode(), string(revoke.Response.Body()))
+}
+
+// decodeJWTPayload returns the unverified claims of token.
+func decodeJWTPayload(t *testing.T, token string) map[string]any {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	_, _, err := jwt.NewParser().ParseUnverified(token, claims)
+	require.NoError(t, err)
+	return claims
+}
+
+// signInFamily returns the grant family of the sign-in a refresh token belongs to.
+func signInFamily(t *testing.T, store configstore.ConfigStore, refreshToken string) string {
+	t.Helper()
+	rt, err := store.GetOAuth2RefreshTokenByHash(bgCtx(), hashSHA256Hex(refreshToken))
+	require.NoError(t, err)
+	return rt.FamilyID
+}
+
+// activeFamilyRows counts the refresh tokens of familyID that are not revoked.
+func activeFamilyRows(t *testing.T, store configstore.ConfigStore, familyID string) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, store.DB().Model(&configtables.TableOAuth2RefreshToken{}).Where("family_id = ? AND revoked_at IS NULL", familyID).Count(&n).Error)
+	return n
+}
+
+// TestClaudeCodeGateway_SignOutEndsTheAccessToken: signing out ends the sign-in, not only its
+// refresh. After a sign-out with either token of the sign-in, the access token it issued is
+// refused with 401 by every gateway process sharing the store, including one that never saw the
+// sign-out, and the refresh token stops working.
+func TestClaudeCodeGateway_SignOutEndsTheAccessToken(t *testing.T) {
+	for _, signOutWith := range []string{"refresh token", "access token"} {
+		t.Run("sign-out with the "+signOutWith, func(t *testing.T) {
+			h, consent, store, cfg := newClaudeCodeGateway(t, true)
+			vk := seedGatewayVK(t, cfg, "vk-signout", "sk-bf-signout")
+			otherNode := newSecondGatewayNode(t, store, vk.ID)
+			accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+			require.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken), "control: the access token works before sign-out")
+
+			token := refreshToken
+			if signOutWith == "access token" {
+				token = accessToken
+			}
+			revokeAtGateway(t, h, token)
+
+			assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(otherNode, accessToken), "another gateway process must refuse the access token of a signed-out sign-in")
+			afterRevoke := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}}.Encode())
+			h.handleToken(afterRevoke)
+			assert.Equal(t, "invalid_grant", oauthErrorCode(t, afterRevoke), "the refresh token of a signed-out sign-in must stop working")
+		})
+	}
+}
+
+// TestClaudeCodeGateway_SignOutEndsTheAccessTokenOnTheSameNode: the process that takes the sign-out
+// drops the sign-in at once, so an access token it confirmed a moment earlier is refused on the
+// next request.
+func TestClaudeCodeGateway_SignOutEndsTheAccessTokenOnTheSameNode(t *testing.T) {
+	h, consent, _, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-same-node", "sk-bf-same-node")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	require.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken), "control: confirmed live on this node")
+
+	revokeAtGateway(t, h, refreshToken)
+	assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(h, accessToken))
+}
+
+// TestClaudeCodeGateway_SignOutLeavesOtherSignInsAlone pins what sign-out must not touch: another
+// sign-in of the same virtual key, a token the gateway does not know, and an access token minted
+// without a sign-in record behind it (as tokens issued before an upgrade are) all keep working.
+func TestClaudeCodeGateway_SignOutLeavesOtherSignInsAlone(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-two-signins", "sk-bf-two-signins")
+	otherNode := newSecondGatewayNode(t, store, vk.ID)
+	firstAccess, firstRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	secondAccess, secondRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+
+	signingKey, err := store.GetOAuth2SigningKey(bgCtx())
+	require.NoError(t, err)
+	priv, err := parseRSAPrivateKeyPEM(signingKey.PrivateKeyPEM)
+	require.NoError(t, err)
+	standalone := mintTestToken(t, priv, signingKey.KID, func(c jwt.MapClaims) {
+		c["aud"] = jwt.ClaimStrings{testClaudeCodeResource}
+		c["sub"] = vk.ID
+	})
+
+	revokeAtGateway(t, h, "not-a-token-this-gateway-issued")
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, firstAccess), "an unknown token's sign-out changes nothing")
+
+	revokeAtGateway(t, h, firstRefresh)
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, secondAccess), "another sign-in of the same key keeps working")
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, standalone), "a token with no sign-in record keeps working until it expires")
+	refresh := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {secondRefresh}}.Encode())
+	h.handleToken(refresh)
+	assert.Equal(t, fasthttp.StatusOK, refresh.Response.StatusCode(), "the other sign-in still refreshes: %s", refresh.Response.Body())
+}
+
+// TestClaudeCodeGateway_SignOutWithAnExpiredAccessToken: a client signs out with the access token
+// it last held, which may have expired. The token still names its sign-in, so the sign-out ends the
+// grant and its refresh token is refused afterwards. An expired token issued for another client's
+// resource is left alone, and so is that client's sign-in.
+func TestClaudeCodeGateway_SignOutWithAnExpiredAccessToken(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-expired", "sk-bf-expired")
+	_, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	_, otherRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	signingKey, err := store.GetOAuth2SigningKey(bgCtx())
+	require.NoError(t, err)
+	priv, err := parseRSAPrivateKeyPEM(signingKey.PrivateKeyPEM)
+	require.NoError(t, err)
+	expired := func(audience, familyID string) string {
+		return mintTestToken(t, priv, signingKey.KID, func(c jwt.MapClaims) {
+			c["aud"] = jwt.ClaimStrings{audience}
+			c["sub"] = vk.ID
+			c["bf_fid"] = familyID
+			c["iat"] = time.Now().Add(-2 * time.Hour).Unix()
+			c["nbf"] = time.Now().Add(-2 * time.Hour).Unix()
+			c["exp"] = time.Now().Add(-time.Hour).Unix()
+		})
+	}
+	ownExpired := expired(testClaudeCodeResource, signInFamily(t, store, refreshToken))
+	require.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(h, ownExpired), "control: the expired token authorizes nothing")
+
+	revokeAtGateway(t, h, expired("https://other.example.com/mcp", signInFamily(t, store, otherRefresh)))
+	refresh := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {otherRefresh}}.Encode())
+	h.handleToken(refresh)
+	assert.Equal(t, fasthttp.StatusOK, refresh.Response.StatusCode(), "another client's token signs nothing out: %s", refresh.Response.Body())
+
+	revokeAtGateway(t, h, ownExpired)
+	afterRevoke := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}}.Encode())
+	h.handleToken(afterRevoke)
+	assert.Equal(t, "invalid_grant", oauthErrorCode(t, afterRevoke), "the expired access token ended its sign-in")
+}
+
+// TestSignAccessTokenRefusesTheFamilyClaim: bf_fid names the sign-in a token belongs to and only the
+// server sets it, so an extension grant cannot pass it as an extra claim.
+func TestSignAccessTokenRefusesTheFamilyClaim(t *testing.T) {
+	h, _, _, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-reserved", "sk-bf-reserved")
+	_, err := h.issuance.SignAccessToken(initCtx(&fasthttp.Request{}), AccessTokenSpec{
+		Mode: string(schemas.MCPAuthModeVK), Subject: vk.ID, Scope: "mcp", Audience: []string{testClaudeCodeResource},
+		ExtraClaims: map[string]any{"bf_fid": "family-of-another-sign-in"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bf_fid is reserved")
+}
+
+// TestClaudeCodeGateway_AccessTokenNamesItsSignIn pins the grant family claim: an access token from
+// a sign-in carries bf_fid equal to its refresh token's family.
+func TestClaudeCodeGateway_AccessTokenNamesItsSignIn(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-claim", "sk-bf-claim")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	assert.Equal(t, signInFamily(t, store, refreshToken), decodeJWTPayload(t, accessToken)["bf_fid"])
+}
+
+// TestClaudeCodeGateway_ExtensionGrantTokenHasNoSignIn pins that a token signed outside a sign-in
+// (an extension grant's) carries no family, so it keeps working until it expires, whatever sign-in
+// ends meanwhile.
+func TestClaudeCodeGateway_ExtensionGrantTokenHasNoSignIn(t *testing.T) {
+	h, consent, _, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-extension", "sk-bf-extension")
+	_, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	extensionToken, err := h.issuance.signAccessToken(initCtx(&fasthttp.Request{}), AccessTokenSpec{
+		Mode: string(schemas.MCPAuthModeVK), Subject: vk.ID, Scope: "mcp", Audience: []string{testClaudeCodeResource},
+		ExtraClaims: map[string]any{"ext": "value"},
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, decodeJWTPayload(t, extensionToken), "bf_fid")
+
+	revokeAtGateway(t, h, refreshToken)
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, extensionToken))
+}
+
+// TestClaudeCodeGateway_StoreWithoutTheFamilyCheck pins that a store which cannot say whether a
+// sign-in is live keeps the access tokens of a signed-out sign-in working until they expire.
+func TestClaudeCodeGateway_StoreWithoutTheFamilyCheck(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-no-check", "sk-bf-no-check")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	revokeAtGateway(t, h, refreshToken)
+
+	otherNode := newSecondGatewayNode(t, plainConsentStore{ConfigStore: store}, vk.ID)
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(otherNode, accessToken))
+}
+
+// TestClaudeCodeGateway_SignOutRacingKeyRotationAndReplay runs a key rotation, a sign-out and a
+// refresh-token replay of the same sign-in at once. Each finishes without error or deadlock, and
+// the sign-in ends: every refresh token of its family is revoked and the access token is refused
+// by another gateway process.
+func TestClaudeCodeGateway_SignOutRacingKeyRotationAndReplay(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-race", "sk-bf-race")
+	_, firstRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	refresh := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {firstRefresh}}.Encode())
+	h.handleToken(refresh)
+	require.Equal(t, fasthttp.StatusOK, refresh.Response.StatusCode(), string(refresh.Response.Body()))
+	accessToken := jsonBody(t, refresh)["access_token"].(string)
+	family := signInFamily(t, store, jsonBody(t, refresh)["refresh_token"].(string))
+	rotator, err := NewVirtualKeyRotator(store, pricingOverrideTestGovernanceManager{}, cfg.LiveStore)
+	require.NoError(t, err)
+	otherNode := newSecondGatewayNode(t, store, vk.ID)
+
+	var wg sync.WaitGroup
+	var rotateErr error
+	signOut := formPostCtx(url.Values{"token": {accessToken}}.Encode())
+	replay := formPostCtx(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {firstRefresh}}.Encode())
+	wg.Add(3)
+	go func() { defer wg.Done(); _, rotateErr = rotator.RotateVirtualKey(bgCtx(), vk.ID) }()
+	go func() { defer wg.Done(); h.handleRevoke(signOut) }()
+	go func() { defer wg.Done(); h.handleToken(replay) }()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotation, sign-out and replay did not all finish")
+	}
+
+	require.NoError(t, rotateErr)
+	assert.Equal(t, fasthttp.StatusOK, signOut.Response.StatusCode(), string(signOut.Response.Body()))
+	assert.Equal(t, "invalid_grant", oauthErrorCode(t, replay))
+	assert.Zero(t, activeFamilyRows(t, store, family), "every refresh token of the sign-in is revoked")
+	refreshGatewayVK(t, otherNode.store, vk.ID)
+	assert.Equal(t, fasthttp.StatusUnauthorized, gatewayBearerStatus(otherNode, accessToken))
+}
+
+// familyRevokeFailingStore fails the family revocation of a sign-out, over a real store.
+type familyRevokeFailingStore struct {
+	configstore.ConfigStore
+}
+
+// RevokeOAuth2RefreshTokensByFamilyID always fails.
+func (familyRevokeFailingStore) RevokeOAuth2RefreshTokensByFamilyID(context.Context, string) (int64, error) {
+	return 0, errors.New("store unavailable")
+}
+
+// familyReadStore answers the grant family read with active, over a real store.
+type familyReadStore struct {
+	configstore.ConfigStore
+	active func(ctx context.Context, familyID string) (bool, error)
+}
+
+// OAuth2RefreshTokenFamilyActive answers with s.active.
+func (s familyReadStore) OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error) {
+	return s.active(ctx, familyID)
+}
+
+// TestClaudeCodeGateway_SignOutAsksTheManagerToDropTheSignIn pins the handler and manager split: a
+// sign-out with either token asks the manager to drop the sign-in's grant family once, also when the
+// revocation fails (503), and a token that names no sign-in asks nothing.
+func TestClaudeCodeGateway_SignOutAsksTheManagerToDropTheSignIn(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	manager := h.manager.(*gatewayManager)
+	vk := seedGatewayVK(t, cfg, "vk-manager", "sk-bf-manager")
+	firstAccess, firstRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	_, secondRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	_, thirdRefresh := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	first, second, third := signInFamily(t, store, firstRefresh), signInFamily(t, store, secondRefresh), signInFamily(t, store, thirdRefresh)
+
+	revokeAtGateway(t, h, "not-a-token-this-gateway-issued")
+	assert.Empty(t, manager.evictions())
+	revokeAtGateway(t, h, firstAccess)
+	revokeAtGateway(t, h, secondRefresh)
+	assert.Equal(t, []string{first, second}, manager.evictions())
+
+	cfg.ConfigStore = familyRevokeFailingStore{ConfigStore: store}
+	failed := formPostCtx(url.Values{"token": {thirdRefresh}}.Encode())
+	h.handleRevoke(failed)
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, failed.Response.StatusCode())
+	assert.Equal(t, []string{first, second, third}, manager.evictions(), "the eviction runs when the revocation fails")
+}
+
+// TestClaudeCodeGateway_StoreDownForASignInCheck: a sign-in confirmed a moment ago is answered from
+// memory without the store; once its confirmation is gone (expired, or dropped) and the store cannot
+// answer, the gateway answers 503, never 200 or 401.
+func TestClaudeCodeGateway_StoreDownForASignInCheck(t *testing.T) {
+	h, consent, store, cfg := newClaudeCodeGateway(t, true)
+	vk := seedGatewayVK(t, cfg, "vk-store-down", "sk-bf-store-down")
+	accessToken, refreshToken := signInClaudeCodeWithVK(t, h, consent, vk.Value.GetValue())
+	require.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken))
+
+	var reads atomic.Int32
+	cfg.ConfigStore = familyReadStore{ConfigStore: store, active: func(context.Context, string) (bool, error) {
+		reads.Add(1)
+		return false, errors.New("store unavailable")
+	}}
+	assert.Equal(t, fasthttp.StatusOK, gatewayBearerStatus(h, accessToken), "a fresh confirmation needs no store read")
+	assert.Zero(t, reads.Load())
+
+	cfg.EvictGatewaySignIn(signInFamily(t, store, refreshToken))
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, gatewayBearerStatus(h, accessToken))
+	assert.Equal(t, int32(1), reads.Load())
 }

@@ -44,6 +44,7 @@ type AccessTokenSpec struct {
 	// registered or bf_ claim name the server sets itself.
 	ExtraClaims map[string]any
 	issuer      string // iss, set by this package from the grant; empty means the request's issuer
+	familyID    string // bf_fid, the refresh-token family a grant's access token belongs to; set only by issueTokenPair
 }
 
 // OAuth2TokenIssuer is the authorization server as an extension grant sees it:
@@ -65,7 +66,7 @@ type OAuth2TokenIssuer interface {
 
 // reservedTokenClaims are the claims SignAccessToken sets itself.
 var reservedTokenClaims = map[string]struct{}{
-	"iss": {}, "aud": {}, "sub": {}, "bf_mode": {}, "scope": {}, "iat": {}, "nbf": {}, "exp": {},
+	"iss": {}, "aud": {}, "sub": {}, "bf_mode": {}, "scope": {}, "iat": {}, "nbf": {}, "exp": {}, "bf_fid": {},
 }
 
 // SignAccessToken implements OAuth2TokenIssuer.
@@ -106,6 +107,9 @@ func (h *OAuth2IssuanceHandler) signAccessToken(ctx *fasthttp.RequestCtx, spec A
 	}
 	for name, value := range spec.ExtraClaims {
 		claims[name] = value
+	}
+	if spec.familyID != "" {
+		claims["bf_fid"] = spec.familyID
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	tok.Header["kid"] = signingKey.KID

@@ -321,7 +321,7 @@ The developer then runs `/login` in Claude Code, presses Enter on the **Cloud ga
 Claude Code never receives the virtual key itself. It gets a signed token bound to the key (audience `https://bifrost.example.com/gateway/claude-code`, so it is refused on `/mcp`), which Bifrost resolves back to the key on every request. Access tokens last for the configured `access_token_ttl` (10 minutes by default, set under **Settings → Gateways** and shared with MCP OAuth), and Claude Code refreshes them silently.
 
 <Note>
-Deactivating or deleting the key, or deactivating the user, cuts the session off on the next request: Bifrost re-checks the identity on every call. Revoking the grant under **OAuth grants**, or signing out with `/logout`, stops the session from refreshing, but the access token Claude Code already holds keeps working until it expires, for up to the `access_token_ttl` in effect when it was issued. To cut a session off immediately, deactivate the key or the user. Lowering `access_token_ttl` shortens the window only for tokens issued after the change, including on refresh.
+Deactivating or deleting the key, or deactivating the user, cuts the session off on the next request: Bifrost re-checks the identity on every call. Revoking the grant under **OAuth grants**, or signing out with `/logout`, ends the whole sign-in: its refresh token stops at once, and its access tokens, including ones already issued, stop at once on the node that receives the sign-out and within 30 seconds on other nodes (see [Signing out](#signing-out)). Access tokens issued before Bifrost recorded the sign-in on them keep working until they expire, for up to the `access_token_ttl` in effect when they were issued. To cut a session off immediately, deactivate the key or the user. Lowering `access_token_ttl` shortens the window only for tokens issued after the change, including on refresh.
 </Note>
 
 ### Who can approve a sign-in
@@ -380,6 +380,16 @@ On an OSS deployment with no admin account yet, or with dashboard authentication
 | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models` | Inference |
 | `GET /managed/settings` | Managed settings |
 | `POST /v1/metrics`, `/v1/logs`, `/v1/traces` | Telemetry (discarded, or forwarded when `telemetry` is on) |
+
+### Signing out
+
+`POST /oauth/revoke` takes either token of a sign-in: the refresh token, or an access token the gateway issued, including one that has expired (its signature, issuer and audience are still checked). Either one ends the whole sign-in. Its refresh token stops working at once, and so do the access tokens it already issued that carry its sign-in ID (the `bf_fid` claim). Access tokens issued before that claim existed carry no sign-in ID and keep working until they expire, for up to the `access_token_ttl` in effect when they were issued:
+
+- On the node that receives the sign-out, those access tokens are refused on the next request.
+- Other nodes confirm a sign-in against the config store at most every 30 seconds, so they refuse its access tokens within 30 seconds.
+- When a node needs that confirmation and the config store cannot answer, the request gets `503`, never a pass. A sign-in confirmed less than 30 seconds earlier keeps working without the store.
+
+Revoking a caller's sign-ins in bulk and detecting a reused refresh token end the sign-in the same way: its refresh token at once, and its access tokens within 30 seconds on every node. Updating, rotating or deleting the virtual key a sign-in used drops what each node holds for that key's sign-ins as it applies the change, so their access tokens are checked against the config store on their next request.
 
 <Note>
 Gateway sign-in always runs the browser flow, so it does not suit unattended CI jobs. Use a virtual key with `ANTHROPIC_AUTH_TOKEN` there.
