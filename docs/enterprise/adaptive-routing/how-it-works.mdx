@@ -201,7 +201,7 @@ When a provider gives one of these answers, adaptive routing **holds** the key. 
 | Region blocked | `region_blocked` | The model | 15 minutes |
 | Rate limited | `rate_limit` | The model | 2 minutes |
 
-Transient failures (network errors, and a `500`, `502`, `503`, `504` or `529` that does not report a rate limit), request errors (`caller_fault`), timeouts (`timeout`), cancellations (`cancelled`) and unrecognised failures (`unknown`) never hold a key. A `5xx` that reports a rate limit is classed `rate_limit` and holds the model like a `429`.
+Transient failures (network errors, and a `500`, `502`, `503`, `504`, `520`-`523` or `529` that does not report a rate limit), request errors (`caller_fault`), timeouts (`timeout`), cancellations (`cancelled`) and unrecognised failures (`unknown`) never hold a key. A `5xx` that reports a rate limit is classed `rate_limit` and holds the model like a `429`.
 
 A hold on one model leaves the key serving its other models. A key that cannot reach `gpt-4o` on one Azure resource keeps serving `gpt-4o-mini` there.
 

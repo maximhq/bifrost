@@ -40,7 +40,7 @@ Every failed attempt gets a `failure_class`, recorded on the `attempt_trail` (se
 | `model_gone` | The provider retired the model: Groq `model_decommissioned`, Azure `ServiceModelDeprecating` or a `410`, or a model error saying deprecated, decommissioned, retired, end of life, no longer available or removed | Yes | Permanent, no backoff |
 | `region_blocked` | The provider refuses the request's location: OpenAI `403 unsupported_country_region_territory`, Gemini "User location is not supported" / "not available in your country", Anthropic on Bedrock "not allowed from unsupported countries". The block can be bound to the key rather than the gateway: Gemini refuses a free-tier project where a billed project is served from the same address, and Bedrock checks the account's billing address as well as the caller's, so the next key is tried. When the block is the gateway's own address (OpenAI checks only that), the walk ends with the provider's error after one refused call per key | Yes | Permanent, no backoff |
 | `rate_limit` | Any other `429`, or a rate-limit message pattern at any status other than `401`/`403` (a `5xx` whose body says the limit was hit rotates, as it always has) | Yes | Rotate; key may be retried later in the request |
-| `transient` | Network error, or `500`/`502`/`503`/`504`/`529` | Yes | No, same key |
+| `transient` | Network error, or `500`/`502`/`503`/`504`/`520`-`523`/`529` | Yes | No, same key |
 | `caller_fault` | The request itself was refused: `400`/`409`/`413`/`415`/`422` with a provider error body and no rate-limit wording, or a `404` naming a request field (a file, a previous response). A `403` refused by a guardrail or moderation stays `credential`, since guardrails can be set per key or workspace and another key may serve the request | No | No |
 | `unknown` | A `4xx` with no signal Bifrost recognises, such as a bodyless or HTML `404` from a proxy or a wrong base URL | No | No |
 | `timeout` | The attempt ran out of time: the provider did not answer within the request timeout, a stream produced no first token within its TTFT limit, or the request's own deadline passed. Recorded with status `504` and `fail_reason` `request_timed_out` (a stream cut by a TTFT limit keeps `ttft_timeout`). Fallbacks run after a provider or TTFT timeout; an expired request deadline ends the request, so no fallback runs | No | No |
@@ -124,7 +124,8 @@ With the defaults of `retry_backoff_initial = 500ms` and `retry_backoff_max = 50
 | Condition | Retried? | Key rotation? | Backoff before next attempt? |
 |-----------|----------|---------------|-------------------------------|
 | Network error (DNS, connection refused) | Yes | No - same key reused | Yes |
-| `5xx` server errors (500, 502, 503, 504) | Yes | No - same key reused | Yes |
+| `5xx` server errors (500, 502, 503, 504, 520-523, 529) | Yes | No - same key reused | Yes |
+| Cloudflare `524` (origin accepted the request but did not answer in time) | No, unless the error message matches another row (such as a rate limit) | - | - |
 | Rate limit (`429` or rate-limit message pattern) | Yes | Yes - rate-limited key may be retried later in the cycle | Yes - account-level quotas may be shared across keys |
 | Rejected credential (`401`, bare `403`, or the provider's own code for a bad key) | Yes | Yes - failing key marked **permanently dead** for this request | No - waiting can't revive a bad credential |
 | Exhausted quota (`402`, OpenAI `insufficient_quota`, Anthropic "credit balance") | Yes | Yes - failing key marked **permanently dead** for this request | No - waiting can't refill an account |
