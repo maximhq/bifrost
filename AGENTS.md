@@ -395,6 +395,8 @@ func NewProvider(config schemas.ProviderConfig) (*Provider, error) {
 
 **Streaming vs unary client:** Every provider holds two clients — `client` for unary requests (`ReadTimeout=30s` bounds the whole response) and `streamingClient` for SSE / EventStream / chunked paths (`ReadTimeout=0`; the per-chunk `NewIdleTimeoutReader` is the only governor). Pass `provider.streamingClient` to every `Handle*Streaming` / `Handle*StreamRequest` helper and to direct `Do` calls inside `*Stream` methods. For new providers, apply the same pattern — missing the switch means streams get killed at 30s.
 
+**Streamed and unary answers end alike:** a converter that builds an answer from neutral items shapes its end the same way in the stream and in the unary answer. An Anthropic-format answer leaves out the signature-only reasoning (`redacted_thinking`) that follows its text with nothing after it in both (`holdTrailingSignature` in the stream, the trailing flush of `ToAnthropicResponsesResponse`), and keeps thinking that ends an answer cut off while thinking. A change to one path's ending changes the other's, with a case for each.
+
 **Note:** Bedrock uses `net/http` (not fasthttp) with HTTP/2 support. Its `http.Transport` is configured with `ForceAttemptHTTP2: true` and `MaxConnsPerHost` from `NetworkConfig` to allow multiple HTTP/2 connections when the server's per-connection stream limit (100 for AWS Bedrock) is reached. Use `providerUtils.BuildStreamingHTTPClient(client)` to derive the streaming variant — it shares the base `Transport` (safe for concurrent reuse) but clears `Client.Timeout`.
 
 ### The Provider Interface

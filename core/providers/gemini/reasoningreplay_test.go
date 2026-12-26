@@ -932,6 +932,34 @@ func TestAnthropicRouteEndsTextTurnOnText(t *testing.T) {
 			anthropic.AnthropicContentBlockTypeToolUse,
 		}, blocks)
 	})
+
+	for name, parts := range map[string][]*Part{
+		"non-streaming signature on its own part":  {{Text: "안녕하세요"}, {ThoughtSignature: []byte("signature")}},
+		"non-streaming signature on the text part": {{Text: "안녕하세요", ThoughtSignature: []byte("signature")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp := &GenerateContentResponse{ModelVersion: "gemini-4-neon", Candidates: []*Candidate{{
+				Content: &Content{Role: "model", Parts: parts}, FinishReason: FinishReasonStop,
+			}}}
+			blocks := anthropic.ToAnthropicResponsesResponse(ctx, resp.ToResponsesBifrostResponsesResponse()).Content
+			require.NotEmpty(t, blocks)
+			last := blocks[len(blocks)-1]
+			assert.Equal(t, anthropic.AnthropicContentBlockTypeText, last.Type)
+			for _, b := range blocks {
+				assert.NotEqual(t, anthropic.AnthropicContentBlockTypeRedactedThinking, b.Type)
+			}
+
+			// The answer replays to Gemini without its signature, which Gemini accepts for text turns.
+			out := buildGeminiRequestFromAnthropic(t, []anthropic.AnthropicMessage{
+				anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "Say hello in Korean."),
+				{Role: anthropic.AnthropicMessageRoleAssistant, Content: anthropic.AnthropicContent{ContentBlocks: blocks}},
+				anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "Again."),
+			}, nil)
+			require.Len(t, out.Contents, 3)
+			assert.Equal(t, "model", out.Contents[1].Role)
+		})
+	}
 }
 
 func TestGeminiStreamCallIDCollision(t *testing.T) {

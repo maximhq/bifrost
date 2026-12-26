@@ -24,6 +24,7 @@ When reviewing a PR, first identify which Bifrost area is touched:
 - Provider converters must remain pure transformation functions with no HTTP calls, logging, or side effects.
 - OpenAI provider converter changes affect OpenAI-compatible providers that delegate to OpenAI helpers, including Groq, Cerebras, Ollama, Perplexity, OpenRouter, Parasail, Nebius, xAI, and SGL.
 - Streaming provider paths must use the provider streaming client, not the unary client.
+- A streamed answer and its unary answer end alike (AGENTS.md, "Streamed and unary answers end alike"). An Anthropic-format answer leaves out signature-only reasoning (`redacted_thinking`) after its text with nothing after it in both paths and keeps thinking that ends an answer. Flag a change to how one path ends an answer without the same change and a case on the other.
 - Provider HTTP code uses `fasthttp` acquire/release patterns. Verify requests, responses, scanner buffers, and streaming responses are released on every success and error path.
 - Provider interface changes are high-blast-radius: check all providers, request type constants, allowed-request gates, handlers, integrations, config schema, UI constants, docs, and tests.
 - Pooled objects must have every field reset before returning to a pool.

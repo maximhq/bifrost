@@ -362,6 +362,8 @@ func (s *anthropicToResponsesStreamState) holdPreviousSignature() {
 
 // Keep consecutive redacted items following text until more content confirms
 // they belong in the answer. A terminal event drops the entire suffix (#5820).
+// An item can carry its payload only once it is done, so one that shows neither
+// a summary nor a payload yet is kept too, until its next event says which it is.
 func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.BifrostResponsesStreamResponse) ([]*schemas.BifrostResponsesStreamResponse, bool) {
 	if s.passthrough {
 		return nil, false
@@ -371,8 +373,8 @@ func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.Bi
 		schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeInProgress, schemas.ResponsesStreamResponseTypeQueued:
 		return nil, false
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
-		if encrypted, hasSummary := reasoningPayloadAndSummary(resp.Item); s.emittedText &&
-			isReasoningItem(resp.Item) && encrypted != "" && !hasSummary {
+		if _, hasSummary := reasoningPayloadAndSummary(resp.Item); s.emittedText &&
+			isReasoningItem(resp.Item) && !hasSummary {
 			if len(s.heldSignature) > 0 {
 				s.holdPreviousSignature()
 			}
@@ -382,6 +384,17 @@ func (s *anthropicToResponsesStreamState) holdTrailingSignature(resp *schemas.Bi
 		}
 	case schemas.ResponsesStreamResponseTypeOutputItemDone:
 		if len(s.heldSignature) == 1 && reverseStreamItemKey(resp) == reverseStreamItemKey(s.heldSignature[0]) {
+			encrypted, hasSummary := reasoningPayloadAndSummary(resp.Item)
+			opened, _ := reasoningPayloadAndSummary(s.heldSignature[0].Item)
+			if opened == "" && hasSummary {
+				break
+			}
+			if opened == "" && encrypted != "" {
+				// Opened with its payload, the item is one redacted block if it is released.
+				added := *s.heldSignature[0]
+				added.Item = resp.Item
+				s.heldSignature[0] = &added
+			}
 			s.heldSignature = append(s.heldSignature, resp)
 			return nil, true
 		}
@@ -6390,6 +6403,9 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	var pendingToolResultBlocks []AnthropicContentBlock
 	var pendingToolOutputTexts []AnthropicMessage
 	var pendingReasoningContentBlocks []AnthropicContentBlock
+	// How many of the pending blocks come up to the last item with visible thinking. The ones after it are
+	// signature-only items.
+	pendingThroughThinking := 0
 	var currentAssistantMessage *AnthropicMessage
 
 	// Track tool call IDs for each assistant turn to properly match tool results
@@ -6792,7 +6808,14 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 			// Handle reasoning as thinking content
 			reasoningBlocks := convertBifrostReasoningToAnthropicThinking(ctx, &msg, caps.Provider(), caps.Model(), bridgedFromChat)
+			if len(pendingReasoningContentBlocks) == 0 {
+				pendingThroughThinking = 0
+			}
 			pendingReasoningContentBlocks = append(pendingReasoningContentBlocks, reasoningBlocks...)
+			// An item's thinking comes before its encrypted content, which stays with it.
+			if len(reasoningBlocks) > 0 && reasoningBlocks[0].Type == AnthropicContentBlockTypeThinking {
+				pendingThroughThinking = len(pendingReasoningContentBlocks)
+			}
 
 		case schemas.ResponsesMessageTypeFunctionCall:
 			// Flush any pending tool results before processing function calls
@@ -7163,7 +7186,12 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	// A response can end in thinking (a max_tokens stop after the model thought), and that
 	// reasoning has no later item to join. It goes out last, after every committed block, so
 	// the response keeps what the model produced in order. A request leaves it out: a
-	// replayed turn may not end in thinking.
+	// replayed turn may not end in thinking. Signature-only items after the answer's text
+	// carry no thinking and would end the answer in redacted_thinking, so they are left out,
+	// as the stream drops them. Encrypted content stays with the thinking of its own item.
+	if !isRequestMessage && len(pendingReasoningContentBlocks) > pendingThroughThinking && hasAnthropicText(anthropicMessages) {
+		pendingReasoningContentBlocks = pendingReasoningContentBlocks[:pendingThroughThinking]
+	}
 	if !isRequestMessage && len(pendingReasoningContentBlocks) > 0 {
 		anthropicMessages = append(anthropicMessages, AnthropicMessage{
 			Role:    AnthropicMessageRoleAssistant,
@@ -7191,6 +7219,21 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	}
 
 	return anthropicMessages, systemContent
+}
+
+// hasAnthropicText reports whether any of messages holds non-empty text, as a string or a text block.
+func hasAnthropicText(messages []AnthropicMessage) bool {
+	for _, message := range messages {
+		if message.Content.ContentStr != nil && *message.Content.ContentStr != "" {
+			return true
+		}
+		for _, block := range message.Content.ContentBlocks {
+			if block.Type == AnthropicContentBlockTypeText && block.Text != nil && *block.Text != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Helper function to convert Anthropic system content to Bifrost messages
