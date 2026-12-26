@@ -84,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **Partial config updates** - `PUT /api/config` now preserves omitted logging headers, log filters and per-request overrides (thanks [@Constantine3](https://github.com/Constantine3)!).
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
