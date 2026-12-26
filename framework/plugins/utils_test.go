@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,5 +220,26 @@ func TestProxiedPluginDownloadClientHonoursGlobalProxy(t *testing.T) {
 			continue
 		}
 		proxytest.AssertRoute(t, set, tt.want, tt.target, nil)
+	}
+}
+
+// TestDownloadPlugin_ErrorsNameNoURL checks that a plugin URL that cannot be parsed or reached is not
+// quoted in the error, since it can be a signed one.
+func TestDownloadPlugin_ErrorsNameNoURL(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "127.0.0.1")
+	const marker = "signature-marker-0123456789"
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, pluginURL := range []string{gone.URL + "/p.so?signature=" + marker, "http://127.0.0.1/%zz?signature=" + marker} {
+		_, err := DownloadPlugin(pluginURL, ".so", newPlainClient())
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("the error quotes the URL: %v", err)
+		}
+	}
+	if err := CheckPluginURLAllowed("http://127.0.0.1/%zz?signature=" + marker); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatalf("the error quotes the URL, or there is none: %v", err)
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/mcp/utils"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -1644,6 +1645,7 @@ func retrieveExternalToolsDetailed(ctx context.Context, client *client.Client, c
 		func() error {
 			var retrieveErr error
 			toolsResponse, retrieveErr = client.ListTools(ctx, listRequest)
+			retrieveErr = network.WithoutURL(retrieveErr)
 			return retrieveErr
 		},
 		retryConfig,
@@ -2739,7 +2741,7 @@ func initializeClient(ctx context.Context, c *client.Client, request mcp.Initial
 		result, err = c.Initialize(ctx, request)
 	}
 	if err != nil {
-		return nil, err
+		return nil, network.WithoutURL(err)
 	}
 	if negotiated := c.ProtocolVersion(); maxVersion != "" && negotiated > maxVersion {
 		return nil, fmt.Errorf("%w: upstream negotiated %s, newer than this client's max protocol version %s", ErrMCPProtocolVersionAboveMax, negotiated, maxVersion)
