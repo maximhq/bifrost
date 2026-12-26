@@ -94,6 +94,14 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
   assert.equal(usage && usage.usage.cost, 0);
 });
 
+test("upstream-large-headers answers a completion behind a header block over 4 KB", async (t) => {
+  const post = await startFixture(t);
+  const res = await post({ model: "upstream-large-headers", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get("set-cookie").length > 4096);
+  assert.equal((await res.json()).choices[0].message.content, "hello");
+});
+
 test("embeddings take a string or a non-empty list of strings, and refuse a request without one", async (t) => {
   const post = await startFixture(t);
   for (const input of ["say hello", ["TIER=COMPLEX", "say hello"]]) {
