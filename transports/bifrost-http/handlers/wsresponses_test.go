@@ -1414,3 +1414,48 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 		t.Errorf("access_programs must be typed, not an extra param")
 	}
 }
+
+func TestSynthesizeWSResponsesEvents(t *testing.T) {
+	text := "hello"
+	args := `{"x":1}`
+	msgType := schemas.ResponsesMessageTypeMessage
+	fcType := schemas.ResponsesMessageTypeFunctionCall
+	status := "incomplete"
+	resp := &schemas.BifrostResponsesResponse{
+		Status: &status,
+		Output: []schemas.ResponsesMessage{
+			{ID: schemas.Ptr("msg_1"), Type: &msgType, Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: &text}},
+			}},
+			{ID: schemas.Ptr("fc_1"), Type: &fcType, ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: &args}},
+		},
+	}
+	events := synthesizeWSResponsesEvents(resp)
+	var types []schemas.ResponsesStreamResponseType
+	for i, e := range events {
+		types = append(types, e.Type)
+		if e.SequenceNumber != i {
+			t.Fatalf("event %d sequence = %d", i, e.SequenceNumber)
+		}
+	}
+	want := []schemas.ResponsesStreamResponseType{
+		schemas.ResponsesStreamResponseTypeCreated,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeContentPartAdded,
+		schemas.ResponsesStreamResponseTypeOutputTextDelta,
+		schemas.ResponsesStreamResponseTypeOutputTextDone,
+		schemas.ResponsesStreamResponseTypeContentPartDone,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		schemas.ResponsesStreamResponseTypeIncomplete,
+	}
+	if fmt.Sprint(types) != fmt.Sprint(want) {
+		t.Fatalf("types = %v, want %v", types, want)
+	}
+	if *events[3].Delta != "hello" || *events[8].Delta != args {
+		t.Fatalf("delta payloads lost: %+v %+v", events[3], events[8])
+	}
+}

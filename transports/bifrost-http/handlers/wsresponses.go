@@ -1080,7 +1080,7 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 				if k == "x-bf-mcp-include-tools" {
 					key = schemas.MCPContextKeyIncludeTools
 				}
-				var parsed []string
+				parsed := []string{}
 				if v != "" {
 					for _, part := range strings.Split(v, ",") {
 						if trimmed := strings.TrimSpace(part); trimmed != "" {
@@ -1183,6 +1183,92 @@ func hasWebSocketForwardedHeaders(ctx *schemas.BifrostContext) bool {
 	return false
 }
 
+// synthesizeWSResponsesEvents expands a non-streaming response into the
+// event sequence WebSocket clients expect: created, per-item added/delta/done
+// events carrying text and tool calls, then a terminal event chosen from the
+// response status so incomplete/failed turns are not reported as completed.
+func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*schemas.BifrostResponsesStreamResponse {
+	seq := 0
+	next := func(e *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+		e.SequenceNumber = seq
+		seq++
+		return e
+	}
+	events := []*schemas.BifrostResponsesStreamResponse{
+		next(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCreated, Response: resp}),
+	}
+	if resp != nil {
+		for i := range resp.Output {
+			item := &resp.Output[i]
+			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(i), Item: item,
+			}))
+			if item.Content != nil {
+				for j := range item.Content.ContentBlocks {
+					block := &item.Content.ContentBlocks[j]
+					if block.Text == nil || *block.Text == "" {
+						continue
+					}
+					deltaType := schemas.ResponsesStreamResponseTypeOutputTextDelta
+					doneType := schemas.ResponsesStreamResponseTypeOutputTextDone
+					if block.Type == schemas.ResponsesOutputMessageContentTypeRefusal {
+						deltaType = schemas.ResponsesStreamResponseTypeRefusalDelta
+						doneType = schemas.ResponsesStreamResponseTypeRefusalDone
+					} else if block.Type != schemas.ResponsesOutputMessageContentTypeText {
+						continue
+					}
+					events = append(events,
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: schemas.ResponsesStreamResponseTypeContentPartAdded, OutputIndex: schemas.Ptr(i),
+							ContentIndex: schemas.Ptr(j), ItemID: item.ID, Part: block,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: deltaType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
+							ItemID: item.ID, Delta: block.Text,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: doneType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
+							ItemID: item.ID, Text: block.Text, Refusal: block.Text,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(i),
+							ContentIndex: schemas.Ptr(j), ItemID: item.ID, Part: block,
+						}),
+					)
+				}
+			}
+			if item.ResponsesToolMessage != nil && item.Arguments != nil && *item.Arguments != "" {
+				events = append(events,
+					next(&schemas.BifrostResponsesStreamResponse{
+						Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Delta: item.Arguments,
+					}),
+					next(&schemas.BifrostResponsesStreamResponse{
+						Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: item.Arguments,
+					}),
+				)
+			}
+			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(i), Item: item,
+			}))
+		}
+	}
+	terminal := schemas.ResponsesStreamResponseTypeCompleted
+	if resp != nil && resp.Status != nil {
+		switch *resp.Status {
+		case "incomplete":
+			terminal = schemas.ResponsesStreamResponseTypeIncomplete
+		case "failed", "cancelled":
+			terminal = schemas.ResponsesStreamResponseTypeFailed
+		}
+	}
+	if resp != nil && resp.Error != nil {
+		terminal = schemas.ResponsesStreamResponseTypeFailed
+	}
+	return append(events, next(&schemas.BifrostResponsesStreamResponse{Type: terminal, Response: resp}))
+}
+
 // executeHTTPBridge runs the response through the existing streaming inference pipeline.
 func (h *WSResponsesHandler) executeHTTPBridge(
 	session *bfws.Session,
@@ -1209,14 +1295,9 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 			writeWSBifrostError(session, bifrostErr)
 			return
 		}
-		for i, typ := range []schemas.ResponsesStreamResponseType{
-			schemas.ResponsesStreamResponseTypeCreated,
-			schemas.ResponsesStreamResponseTypeCompleted,
-		} {
+		for _, event := range synthesizeWSResponsesEvents(resp) {
 			chunkJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{
-				BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
-					Type: typ, SequenceNumber: i, Response: resp,
-				},
+				BifrostResponsesStreamResponse: event,
 			})
 			if err != nil {
 				logger.Warn("failed to marshal stream chunk: %v", err)
