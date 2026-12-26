@@ -1727,12 +1727,12 @@ func TestClickHouseNodeUsageCursorDoesNotRewind(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second).Add(288 * time.Millisecond)
 
 	nodeID := "node-1"
-	budgetIDs := `["b1"]`
+	limits := schemas.LimitRefs{{ID: "l"}}
 	mk := func(id string, ts time.Time, cost float64) *Log {
 		l := chTestLog(id, ts)
 		l.Status = "success"
 		l.ClusterNodeID = &nodeID
-		l.BudgetIDs = &budgetIDs
+		l.LimitRefs = limits
 		l.Cost = &cost
 		return l
 	}
@@ -1745,18 +1745,16 @@ func TestClickHouseNodeUsageCursorDoesNotRewind(t *testing.T) {
 	ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, 0
 	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
 
-	first, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base.Add(-time.Hour)}, NodeUsageWindows{})
-	require.NoError(t, err)
-	assert.Equal(t, 2, first.RowCount)
-	assert.InDelta(t, 3.0, first.BudgetCosts["b1"], 1e-9)
+	first := scanNodeUsage(t, store, nodeID, NodeUsageCursor{Timestamp: base.Add(-time.Hour)})
+	assert.Equal(t, 2, first.rows)
+	assert.InDelta(t, 3.0, first.used[limits[0]].Cost, 1e-9)
 
 	// Re-scan from the advanced cursor: nothing new, so nothing may be
-	// re-aggregated - a rewound (seconds-truncated) cursor would return both
-	// rows again and double-count the budget spend.
-	second, err := store.GetNodeUsageAfter(ctx, nodeID, first.NextCursor, NodeUsageWindows{})
-	require.NoError(t, err)
-	assert.Equal(t, 0, second.RowCount, "cursor must not rewind into already-counted rows")
-	assert.Empty(t, second.BudgetCosts)
+	// read again - a rewound (seconds-truncated) cursor would return both
+	// rows again and double-count the spend.
+	second := scanNodeUsage(t, store, nodeID, first.next)
+	assert.Zero(t, second.rows, "cursor must not rewind into already-counted rows")
+	assert.Empty(t, second.used)
 }
 
 func TestClickHouseAsyncJobs(t *testing.T) {
@@ -2880,17 +2878,14 @@ VALUES (?, now64(3), 'chat.completion', 'openai', 'm', 'success', 1, '["b1"]', '
 	}
 	ghost("ghost-old", current-((2*time.Hour).Milliseconds()<<22))
 	ghost("ghost-fresh", current)
-	agg, err := ch.GetNodeUsageAfter(ctx, "n1", NodeUsageCursor{Timestamp: now.Add(-time.Hour)}, NodeUsageWindows{})
-	require.NoError(t, err)
-	require.Equal(t, 1, agg.RowCount, "the row numbered within the window waits for the next scan")
+	agg := scanNodeUsage(t, ch, "n1", NodeUsageCursor{Timestamp: now.Add(-time.Hour)})
+	require.Equal(t, 1, agg.rows, "the row numbered within the window waits for the next scan")
 	ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, time.Hour
-	agg, err = ch.GetNodeUsageAfter(ctx, "n1", agg.NextCursor, NodeUsageWindows{})
-	require.NoError(t, err)
-	require.Zero(t, agg.RowCount, "the row numbered within the skew waits too")
+	agg = scanNodeUsage(t, ch, "n1", agg.next)
+	require.Zero(t, agg.rows, "the row numbered within the skew waits too")
 	ClickHouseMaxClockSkew = 0
-	agg, err = ch.GetNodeUsageAfter(ctx, "n1", agg.NextCursor, NodeUsageWindows{})
-	require.NoError(t, err)
-	require.Equal(t, 1, agg.RowCount, "the next scan picks it up, by inc_number")
+	agg = scanNodeUsage(t, ch, "n1", agg.next)
+	require.Equal(t, 1, agg.rows, "the next scan picks it up, by inc_number")
 }
 
 // chVerMillis is the unix millisecond, on the test server's clock, of the snowflake millisecond of number

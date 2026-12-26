@@ -125,8 +125,7 @@ type parityLogSpec struct {
 	content                    string
 	parentID                   *string
 	nodeID                     *string
-	budgetIDs                  *string
-	rateLimitIDs               *string
+	limits                     schemas.LimitRefs
 	toolCallNames              *string
 	// A row from before model routers carries a routing rule; one written since, a model router.
 	ruleID, ruleName     *string
@@ -185,8 +184,7 @@ func (s parityLogSpec) toLog(base time.Time) *Log {
 		ContentSummary:        s.content,
 		ParentRequestID:       s.parentID,
 		ClusterNodeID:         s.nodeID,
-		BudgetIDs:             s.budgetIDs,
-		RateLimitIDs:          s.rateLimitIDs,
+		LimitRefs:             s.limits,
 		RoutingRuleID:         s.ruleID,
 		RoutingRuleName:       s.ruleName,
 		ModelRouterID:         s.routerID,
@@ -234,10 +232,10 @@ func paritySpecs() []parityLogSpec {
 		// Cluster-governance rows for GetNodeUsageAfter parity.
 		{id: "p9", offsetSec: 20, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
 			cost: f64PtrP(1.0), latency: f64PtrP(90), tokens: [3]int{40, 20, 60},
-			nodeID: strPtrP("pnode"), budgetIDs: strPtrP(`["bud1"]`), rateLimitIDs: strPtrP(`["rl1"]`)},
+			nodeID: strPtrP("pnode"), limits: schemas.LimitRefs{{ID: "l1"}}},
 		{id: "p10", offsetSec: 10, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
 			cost: f64PtrP(2.0), latency: f64PtrP(110), tokens: [3]int{80, 40, 120},
-			nodeID: strPtrP("pnode"), budgetIDs: strPtrP(`["bud1","bud2"]`), rateLimitIDs: strPtrP(`["rl1"]`)},
+			nodeID: strPtrP("pnode"), limits: schemas.LimitRefs{{ID: "l1"}, {ID: "l2"}}},
 		// Enterprise user/AP path: the hierarchy lives in the JSON arrays and the
 		// scalar ids stay NULL, so the dimension readers must fan out. p11 spans
 		// two teams / two customers, p12 a single one, and p13 carries a scalar
@@ -1083,29 +1081,20 @@ func TestLogStoreParity(t *testing.T) {
 		oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
 		ClickHouseLateWindow, ClickHouseMaxClockSkew = 0, 0
 		t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
-		project := func(a *NodeUsageAggregate) any {
-			return map[string]any{
-				"budget_costs": a.BudgetCosts, "rl_requests": a.RateLimitRequests,
-				"rl_tokens": a.RateLimitTokens, "rows": a.RowCount,
-				"max_ts_ms": a.MaxTimestamp.UnixMilli(), "max_log_id": a.MaxLogID,
-			}
-		}
 		start := NodeUsageCursor{Timestamp: base.Add(-time.Hour)}
 		assertParity(t, stores, 1e-6, func(ctx context.Context, s LogStore) (any, error) {
-			a, err := s.GetNodeUsageAfter(ctx, "pnode", start, NodeUsageWindows{})
-			if err != nil {
-				return nil, err
-			}
-			return project(a), nil
+			charged := make([]any, 0, 3)
+			next, rows, err := s.GetNodeUsageAfter(ctx, "pnode", start, func(ref schemas.LimitRef, usage LoggedUsage) {
+				charged = append(charged, map[string]any{"limit": ref.ID, "ts_ms": usage.Timestamp.UnixMilli(), "cost": usage.Cost, "tokens": usage.Tokens})
+			})
+			return map[string]any{"charged": charged, "rows": rows, "max_ts_ms": next.Timestamp.UnixMilli(), "max_log_id": next.LogID}, err
 		})
 		// Cursor advance parity: a second scan from each store's own returned
-		// cursor must aggregate nothing on every backend.
+		// cursor must read nothing on every backend.
 		for name, s := range stores {
-			first, err := s.GetNodeUsageAfter(ctx, "pnode", start, NodeUsageWindows{})
-			require.NoError(t, err, name)
-			second, err := s.GetNodeUsageAfter(ctx, "pnode", first.NextCursor, NodeUsageWindows{})
-			require.NoError(t, err, name)
-			assert.Zero(t, second.RowCount, "%s: cursor must not re-aggregate", name)
+			first := scanNodeUsage(t, s, "pnode", start)
+			assert.Equal(t, 3, first.limits, "%s: each row is charged to each of its limits", name)
+			assert.Zero(t, scanNodeUsage(t, s, "pnode", first.next).rows, "%s: cursor must not read a row again", name)
 		}
 	})
 

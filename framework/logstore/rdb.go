@@ -1282,38 +1282,20 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 	})
 }
 
-// GetNodeUsageAfter returns per-budget cost and per-rate-limit request/token usage
-// for a specific cluster node after a stable cursor. The first scan uses the
-// timestamp/log-id lower bound for the ghost's detection point. Once DB-assigned
-// inc_number values are observed, subsequent scans use inc_number so rows flushed
-// late by the async log writer are not skipped. Actual-reset windows filter each
-// resource and dimension before aggregation; excluded rows still advance the cursor.
-// A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
-// its cached read tokens, never below zero; the cached read column is selected only
-// when that set is non-empty or windows.OnLimitUsage is set, which also selects the
-// row's limit refs and receives each of them.
-func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
-	type logRow struct {
-		ID           string    `gorm:"column:id"`
-		Timestamp    time.Time `gorm:"column:timestamp"`
-		IncNumber    *int64    `gorm:"column:inc_number"`
-		Cost         float64   `gorm:"column:cost"`
-		TotalTokens  int64     `gorm:"column:total_tokens"`
-		BudgetIDs    *string   `gorm:"column:budget_ids"`
-		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
-	}
-	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when some rate
-	// limit leaves cached reads out or the caller charges limits, which adds the row's refs.
-	type cachedReadLogRow struct {
-		ID           string    `gorm:"column:id"`
-		Timestamp    time.Time `gorm:"column:timestamp"`
-		IncNumber    *int64    `gorm:"column:inc_number"`
-		Cost         float64   `gorm:"column:cost"`
-		TotalTokens  int64     `gorm:"column:total_tokens"`
-		CachedReads  int64     `gorm:"column:cached_read_tokens"`
-		BudgetIDs    *string   `gorm:"column:budget_ids"`
-		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
-		LimitRefs    *string   `gorm:"column:limit_refs"`
+// GetNodeUsageAfter reads the rows a cluster node logged after a stable cursor and calls onUsage once for every limit
+// counter each row was charged to, after all rows are read. The first scan uses the timestamp/log-id lower bound for the
+// ghost's detection point. Once DB-assigned inc_number values are observed, subsequent scans use inc_number so rows
+// flushed late by the async log writer are not skipped. A row that names no limit still advances the cursor. It
+// returns the cursor for the next scan and how many rows it read.
+func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, onUsage func(ref schemas.LimitRef, usage LoggedUsage)) (NodeUsageCursor, int, error) {
+	var rows []struct {
+		ID               string
+		Timestamp        time.Time
+		IncNumber        *int64
+		Cost             float64
+		TotalTokens      int64
+		CachedReadTokens int64
+		LimitRefs        *string
 	}
 
 	query := s.db.WithContext(ctx).Model(&Log{}).
@@ -1332,7 +1314,7 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		// row could be held back while a later-numbered one is returned and moves the cursor past it.
 		var now int64
 		if err := s.db.WithContext(ctx).Raw("SELECT toInt64(generateSnowflakeID())").Scan(&now).Error; err != nil {
-			return nil, fmt.Errorf("failed to read the ClickHouse snowflake clock: %w", err)
+			return cursor, 0, fmt.Errorf("failed to read the ClickHouse snowflake clock: %w", err)
 		}
 		query = query.Where("(ifNull(inc_number, -1) = -1 OR inc_number <= ?)", now-lateSpan())
 	}
@@ -1356,129 +1338,38 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		query = query.Where("timestamp > ?", cursor.Timestamp)
 	}
 
-	budgetCosts := make(map[string]float64)
-	rateLimitRequests := make(map[string]int64)
-	rateLimitTokens := make(map[string]int64)
-	maxCursor := cursor // preserve incoming cursor so zero rows don't rewind
-
-	// addRow advances the cursor past row and adds it to the budgets and rate limits it
-	// names; cachedRead is the row's cached read count, read only for the rate limits
-	// that leave cached reads out.
-	addRow := func(row *logRow, cachedRead int64) {
-		if row.Timestamp.After(maxCursor.Timestamp) || (row.Timestamp.Equal(maxCursor.Timestamp) && row.ID > maxCursor.LogID) {
-			maxCursor.Timestamp = row.Timestamp
-			maxCursor.LogID = row.ID
+	if err := query.
+		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, limit_refs").
+		Order(orderBy).
+		Find(&rows).Error; err != nil {
+		return cursor, 0, fmt.Errorf("failed to get node usage: %w", err)
+	}
+	next := cursor // zero rows leave the cursor where it was
+	for i := range rows {
+		row := &rows[i]
+		if row.Timestamp.After(next.Timestamp) || (row.Timestamp.Equal(next.Timestamp) && row.ID > next.LogID) {
+			next.Timestamp = row.Timestamp
+			next.LogID = row.ID
 		}
-		if row.IncNumber != nil && (maxCursor.IncNumber == nil || *row.IncNumber > *maxCursor.IncNumber) {
-			incNumber := *row.IncNumber
-			maxCursor.IncNumber = &incNumber
+		if row.IncNumber != nil && (next.IncNumber == nil || *row.IncNumber > *next.IncNumber) {
+			next.IncNumber = row.IncNumber
 		}
-
-		// Attribute cost to each budget that governed this request.
-		if row.BudgetIDs != nil && *row.BudgetIDs != "" {
-			var budgetIDs []string
-			if err := sonic.Unmarshal([]byte(*row.BudgetIDs), &budgetIDs); err != nil {
-				s.logger.Warn(fmt.Sprintf("logstore: skipping malformed budget_ids JSON in node usage aggregate: %s", err))
-			} else {
-				// Deduplicate IDs so a row with ["b1","b1"] doesn't double-count cost.
-				seen := make(map[string]struct{}, len(budgetIDs))
-				for _, id := range budgetIDs {
-					if _, dup := seen[id]; !dup {
-						seen[id] = struct{}{}
-						if cutoff := windows.Budgets[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
-							budgetCosts[id] += row.Cost
-						}
-					}
-				}
-			}
+		if row.LimitRefs == nil {
+			continue
 		}
-
-		// Attribute request count and tokens to each rate limit that governed this request.
-		if row.RateLimitIDs != nil && *row.RateLimitIDs != "" {
-			var rateLimitIDs []string
-			if err := sonic.Unmarshal([]byte(*row.RateLimitIDs), &rateLimitIDs); err != nil {
-				s.logger.Warn(fmt.Sprintf("logstore: skipping malformed rate_limit_ids JSON in node usage aggregate: %s", err))
-			} else {
-				// Deduplicate IDs so a row with ["r1","r1"] doesn't double-count.
-				seen := make(map[string]struct{}, len(rateLimitIDs))
-				for _, id := range rateLimitIDs {
-					if _, dup := seen[id]; !dup {
-						seen[id] = struct{}{}
-						if cutoff := windows.Requests[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
-							rateLimitRequests[id]++
-						}
-						if cutoff := windows.Tokens[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
-							if windows.ExcludeCachedReadTokens[id] {
-								rateLimitTokens[id] += max(row.TotalTokens-max(cachedRead, 0), 0)
-							} else {
-								rateLimitTokens[id] += row.TotalTokens
-							}
-						}
-					}
-				}
+		var refs schemas.LimitRefs
+		if err := refs.Scan(*row.LimitRefs); err != nil {
+			s.logger.Warn(fmt.Sprintf("logstore: skipping malformed limit_refs JSON in node usage: %s", err))
+			continue
+		}
+		// A ref named twice is charged once.
+		for n, ref := range refs {
+			if !slices.Contains(refs[:n], ref) {
+				onUsage(ref, LoggedUsage{Timestamp: row.Timestamp, Cost: row.Cost, Tokens: row.TotalTokens, CachedReadTokens: row.CachedReadTokens})
 			}
 		}
 	}
-
-	// The cached read column is scanned only when some rate limit leaves cached
-	// reads out or the caller charges limits, so a scan with none reads and allocates what it did without it.
-	// Either way each scanned row is added once, with no second copy of the result.
-	rowCount := 0
-	if len(windows.ExcludeCachedReadTokens) > 0 || windows.OnLimitUsage != nil {
-		columns := "id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids"
-		if windows.OnLimitUsage != nil {
-			columns += ", limit_refs"
-		}
-		var withReads []cachedReadLogRow
-		if err := query.
-			Select(columns).
-			Order(orderBy).
-			Find(&withReads).Error; err != nil {
-			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
-		}
-		for i := range withReads {
-			r := &withReads[i]
-			row := logRow{ID: r.ID, Timestamp: r.Timestamp, IncNumber: r.IncNumber, Cost: r.Cost, TotalTokens: r.TotalTokens, BudgetIDs: r.BudgetIDs, RateLimitIDs: r.RateLimitIDs}
-			addRow(&row, r.CachedReads)
-			if windows.OnLimitUsage == nil || r.LimitRefs == nil {
-				continue
-			}
-			var refs schemas.LimitRefs
-			if err := refs.Scan(*r.LimitRefs); err != nil {
-				s.logger.Warn(fmt.Sprintf("logstore: skipping malformed limit_refs JSON in node usage aggregate: %s", err))
-				continue
-			}
-			// A ref named twice is charged once, as a repeated budget ID is.
-			for n, ref := range refs {
-				if !slices.Contains(refs[:n], ref) {
-					windows.OnLimitUsage(ref, LoggedUsage{Timestamp: r.Timestamp, Cost: r.Cost, Tokens: r.TotalTokens, CachedReadTokens: r.CachedReads})
-				}
-			}
-		}
-		rowCount = len(withReads)
-	} else {
-		var rows []logRow
-		if err := query.
-			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
-			Order(orderBy).
-			Find(&rows).Error; err != nil {
-			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
-		}
-		for i := range rows {
-			addRow(&rows[i], 0)
-		}
-		rowCount = len(rows)
-	}
-
-	return &NodeUsageAggregate{
-		BudgetCosts:       budgetCosts,
-		RateLimitRequests: rateLimitRequests,
-		RateLimitTokens:   rateLimitTokens,
-		RowCount:          rowCount,
-		MaxTimestamp:      maxCursor.Timestamp,
-		MaxLogID:          maxCursor.LogID,
-		NextCursor:        maxCursor,
-	}, nil
+	return next, len(rows), nil
 }
 
 // serializeLogUpdateEntry serializes parsed Log fields before passing the

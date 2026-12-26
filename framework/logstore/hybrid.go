@@ -2880,11 +2880,9 @@ func (h *HybridLogStore) BulkUpdateCost(ctx context.Context, updates map[string]
 	return h.inner.BulkUpdateCost(ctx, updates)
 }
 
-// GetNodeUsageAfter delegates to the inner store and returns usage
-// aggregates for the given node since cursor, used by the cluster gossip
-// path to ship incremental usage to peers.
-func (h *HybridLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
-	return h.inner.GetNodeUsageAfter(ctx, nodeID, cursor, windows)
+// GetNodeUsageAfter delegates to the inner store, whose rows hold all it reads.
+func (h *HybridLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, onUsage func(ref schemas.LimitRef, usage LoggedUsage)) (NodeUsageCursor, int, error) {
+	return h.inner.GetNodeUsageAfter(ctx, nodeID, cursor, onUsage)
 }
 
 // Flush delegates to the inner store and forces any buffered DB writes since

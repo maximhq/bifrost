@@ -2,7 +2,6 @@ package logstore
 
 import (
 	"context"
-	"fmt"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -14,7 +13,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -259,8 +257,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 	ctx := context.Background()
 	nodeID := "node-ghost"
 	otherNodeID := "node-other"
-	budgetIDs := []string{"budget-1"}
-	rateLimitIDs := []string{"rl-1"}
+	limits := schemas.LimitRefs{{ID: "l"}}
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	cost1 := 1.25
 	cost2 := 2.50
@@ -271,45 +268,42 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 
 	entries := []*Log{
 		{
-			ID:                 "usage-1",
-			IncNumber:          &inc1,
-			Timestamp:          base.Add(time.Second),
-			Object:             "chat.completion",
-			Provider:           "openai",
-			Model:              "gpt-4o-mini",
-			Status:             "success",
-			ClusterNodeID:      &nodeID,
-			BudgetIDsParsed:    budgetIDs,
-			RateLimitIDsParsed: rateLimitIDs,
-			Cost:               &cost1,
-			TotalTokens:        10,
+			ID:            "usage-1",
+			IncNumber:     &inc1,
+			Timestamp:     base.Add(time.Second),
+			Object:        "chat.completion",
+			Provider:      "openai",
+			Model:         "gpt-4o-mini",
+			Status:        "success",
+			ClusterNodeID: &nodeID,
+			LimitRefs:     limits,
+			Cost:          &cost1,
+			TotalTokens:   10,
 		},
 		{
-			ID:                 "usage-2",
-			IncNumber:          &inc2,
-			Timestamp:          base.Add(2 * time.Second),
-			Object:             "chat.completion",
-			Provider:           "openai",
-			Model:              "gpt-4o-mini",
-			Status:             "success",
-			ClusterNodeID:      &nodeID,
-			BudgetIDsParsed:    budgetIDs,
-			RateLimitIDsParsed: rateLimitIDs,
-			Cost:               &cost2,
-			TotalTokens:        20,
+			ID:            "usage-2",
+			IncNumber:     &inc2,
+			Timestamp:     base.Add(2 * time.Second),
+			Object:        "chat.completion",
+			Provider:      "openai",
+			Model:         "gpt-4o-mini",
+			Status:        "success",
+			ClusterNodeID: &nodeID,
+			LimitRefs:     limits,
+			Cost:          &cost2,
+			TotalTokens:   20,
 		},
 		{
-			ID:                 "usage-other-node",
-			Timestamp:          base.Add(3 * time.Second),
-			Object:             "chat.completion",
-			Provider:           "openai",
-			Model:              "gpt-4o-mini",
-			Status:             "success",
-			ClusterNodeID:      &otherNodeID,
-			BudgetIDsParsed:    budgetIDs,
-			RateLimitIDsParsed: rateLimitIDs,
-			Cost:               &otherCost,
-			TotalTokens:        100,
+			ID:            "usage-other-node",
+			Timestamp:     base.Add(3 * time.Second),
+			Object:        "chat.completion",
+			Provider:      "openai",
+			Model:         "gpt-4o-mini",
+			Status:        "success",
+			ClusterNodeID: &otherNodeID,
+			LimitRefs:     limits,
+			Cost:          &otherCost,
+			TotalTokens:   100,
 		},
 	}
 	for _, entry := range entries {
@@ -320,76 +314,66 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		setTestIncNumber(t, store, entry.ID, picked)
 	}
 
-	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base}, NodeUsageWindows{})
-	if err != nil {
-		t.Fatalf("GetNodeUsageSince() error = %v", err)
+	usage := scanNodeUsage(t, store, nodeID, NodeUsageCursor{Timestamp: base})
+	if usage.rows != 2 {
+		t.Fatalf("expected 2 rows, got %d", usage.rows)
 	}
-	if usage.RowCount != 2 {
-		t.Fatalf("expected 2 rows, got %d", usage.RowCount)
+	if got := usage.used[limits[0]].Cost; got != cost1+cost2 {
+		t.Fatalf("expected cost %.2f, got %.2f", cost1+cost2, got)
 	}
-	if got := usage.BudgetCosts["budget-1"]; got != cost1+cost2 {
-		t.Fatalf("expected budget cost %.2f, got %.2f", cost1+cost2, got)
+	if got := usage.limits; got != 2 {
+		t.Fatalf("expected 2 charged rows, got %d", got)
 	}
-	if got := usage.RateLimitRequests["rl-1"]; got != 2 {
-		t.Fatalf("expected 2 rate-limit requests, got %d", got)
+	if got := usage.used[limits[0]].Tokens; got != 30 {
+		t.Fatalf("expected 30 tokens, got %d", got)
 	}
-	if got := usage.RateLimitTokens["rl-1"]; got != 30 {
-		t.Fatalf("expected 30 rate-limit tokens, got %d", got)
+	if !usage.next.Timestamp.Equal(base.Add(2 * time.Second)) {
+		t.Fatalf("expected max timestamp %s, got %s", base.Add(2*time.Second), usage.next.Timestamp)
 	}
-	if !usage.MaxTimestamp.Equal(base.Add(2 * time.Second)) {
-		t.Fatalf("expected max timestamp %s, got %s", base.Add(2*time.Second), usage.MaxTimestamp)
+	if usage.next.LogID != "usage-2" {
+		t.Fatalf("expected max log ID usage-2, got %s", usage.next.LogID)
 	}
-	if usage.MaxLogID != "usage-2" {
-		t.Fatalf("expected max log ID usage-2, got %s", usage.MaxLogID)
-	}
-	if usage.NextCursor.Timestamp != usage.MaxTimestamp || usage.NextCursor.LogID != usage.MaxLogID || usage.NextCursor.IncNumber == nil || *usage.NextCursor.IncNumber != inc2 {
-		t.Fatalf("expected next cursor to match max row and inc_number, got %+v", usage.NextCursor)
+	if usage.next.IncNumber == nil || *usage.next.IncNumber != inc2 {
+		t.Fatalf("expected next cursor to have the last row's inc_number, got %+v", usage.next)
 	}
 
 	lateCost := 3.75
 	lateEntry := &Log{
-		ID:                 "usage-late",
-		IncNumber:          &inc3,
-		Timestamp:          base.Add(time.Second),
-		Object:             "chat.completion",
-		Provider:           "openai",
-		Model:              "gpt-4o-mini",
-		Status:             "success",
-		ClusterNodeID:      &nodeID,
-		BudgetIDsParsed:    budgetIDs,
-		RateLimitIDsParsed: rateLimitIDs,
-		Cost:               &lateCost,
-		TotalTokens:        30,
+		ID:            "usage-late",
+		IncNumber:     &inc3,
+		Timestamp:     base.Add(time.Second),
+		Object:        "chat.completion",
+		Provider:      "openai",
+		Model:         "gpt-4o-mini",
+		Status:        "success",
+		ClusterNodeID: &nodeID,
+		LimitRefs:     limits,
+		Cost:          &lateCost,
+		TotalTokens:   30,
 	}
 	if err := store.Create(ctx, lateEntry); err != nil {
 		t.Fatalf("Create(%s) error = %v", lateEntry.ID, err)
 	}
 	setTestIncNumber(t, store, lateEntry.ID, &inc3)
 
-	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
-	if err != nil {
-		t.Fatalf("GetNodeUsageAfter(after inc cursor) error = %v", err)
+	usage = scanNodeUsage(t, store, nodeID, usage.next)
+	if usage.rows != 1 {
+		t.Fatalf("expected late row with higher inc_number, got rows=%d", usage.rows)
 	}
-	if usage.RowCount != 1 {
-		t.Fatalf("expected late row with higher inc_number, got rows=%d", usage.RowCount)
+	if got := usage.used[limits[0]].Cost; got != lateCost {
+		t.Fatalf("expected late cost %.2f, got %.2f", lateCost, got)
 	}
-	if got := usage.BudgetCosts["budget-1"]; got != lateCost {
-		t.Fatalf("expected late budget cost %.2f, got %.2f", lateCost, got)
-	}
-	if usage.NextCursor.IncNumber == nil || *usage.NextCursor.IncNumber != inc3 {
-		t.Fatalf("expected next cursor inc_number %d, got %+v", inc3, usage.NextCursor)
+	if usage.next.IncNumber == nil || *usage.next.IncNumber != inc3 {
+		t.Fatalf("expected next cursor inc_number %d, got %+v", inc3, usage.next)
 	}
 
-	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
-	if err != nil {
-		t.Fatalf("GetNodeUsageAfter(after max) error = %v", err)
-	}
-	if usage.RowCount != 0 {
-		t.Fatalf("expected no rows after exclusive cursor, got rows=%d", usage.RowCount)
+	usage = scanNodeUsage(t, store, nodeID, usage.next)
+	if usage.rows != 0 {
+		t.Fatalf("expected no rows after exclusive cursor, got rows=%d", usage.rows)
 	}
 	// When no rows are returned, NextCursor should preserve the incoming cursor (not rewind).
-	if !usage.NextCursor.Timestamp.Equal(base.Add(2*time.Second)) || usage.NextCursor.LogID != "usage-2" || usage.NextCursor.IncNumber == nil || *usage.NextCursor.IncNumber != inc3 {
-		t.Fatalf("expected cursor to be preserved when no rows returned, got %+v", usage.NextCursor)
+	if !usage.next.Timestamp.Equal(base.Add(2*time.Second)) || usage.next.LogID != "usage-2" || usage.next.IncNumber == nil || *usage.next.IncNumber != inc3 {
+		t.Fatalf("expected cursor to be preserved when no rows returned, got %+v", usage.next)
 	}
 }
 
@@ -397,8 +381,7 @@ func TestGetNodeUsageAfterIncludesSameTimestampGreaterLogIDs(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := context.Background()
 	nodeID := "node-ghost"
-	budgetIDs := []string{"budget-1"}
-	rateLimitIDs := []string{"rl-1"}
+	limits := schemas.LimitRefs{{ID: "l"}}
 	timestamp := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	cost1 := 1.0
 	cost2 := 2.0
@@ -406,43 +389,40 @@ func TestGetNodeUsageAfterIncludesSameTimestampGreaterLogIDs(t *testing.T) {
 
 	entries := []*Log{
 		{
-			ID:                 "usage-1",
-			Timestamp:          timestamp,
-			Object:             "chat.completion",
-			Provider:           "openai",
-			Model:              "gpt-4o-mini",
-			Status:             "success",
-			ClusterNodeID:      &nodeID,
-			BudgetIDsParsed:    budgetIDs,
-			RateLimitIDsParsed: rateLimitIDs,
-			Cost:               &cost1,
-			TotalTokens:        10,
+			ID:            "usage-1",
+			Timestamp:     timestamp,
+			Object:        "chat.completion",
+			Provider:      "openai",
+			Model:         "gpt-4o-mini",
+			Status:        "success",
+			ClusterNodeID: &nodeID,
+			LimitRefs:     limits,
+			Cost:          &cost1,
+			TotalTokens:   10,
 		},
 		{
-			ID:                 "usage-2",
-			Timestamp:          timestamp,
-			Object:             "chat.completion",
-			Provider:           "openai",
-			Model:              "gpt-4o-mini",
-			Status:             "success",
-			ClusterNodeID:      &nodeID,
-			BudgetIDsParsed:    budgetIDs,
-			RateLimitIDsParsed: rateLimitIDs,
-			Cost:               &cost2,
-			TotalTokens:        20,
+			ID:            "usage-2",
+			Timestamp:     timestamp,
+			Object:        "chat.completion",
+			Provider:      "openai",
+			Model:         "gpt-4o-mini",
+			Status:        "success",
+			ClusterNodeID: &nodeID,
+			LimitRefs:     limits,
+			Cost:          &cost2,
+			TotalTokens:   20,
 		},
 		{
-			ID:                 "usage-3",
-			Timestamp:          timestamp,
-			Object:             "chat.completion",
-			Provider:           "openai",
-			Model:              "gpt-4o-mini",
-			Status:             "success",
-			ClusterNodeID:      &nodeID,
-			BudgetIDsParsed:    budgetIDs,
-			RateLimitIDsParsed: rateLimitIDs,
-			Cost:               &cost3,
-			TotalTokens:        40,
+			ID:            "usage-3",
+			Timestamp:     timestamp,
+			Object:        "chat.completion",
+			Provider:      "openai",
+			Model:         "gpt-4o-mini",
+			Status:        "success",
+			ClusterNodeID: &nodeID,
+			LimitRefs:     limits,
+			Cost:          &cost3,
+			TotalTokens:   40,
 		},
 	}
 	for _, entry := range entries {
@@ -452,24 +432,21 @@ func TestGetNodeUsageAfterIncludesSameTimestampGreaterLogIDs(t *testing.T) {
 	}
 
 	// Cursor after usage-1: should get usage-2 and usage-3 (same timestamp, greater IDs)
-	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: timestamp, LogID: "usage-1"}, NodeUsageWindows{})
-	if err != nil {
-		t.Fatalf("GetNodeUsageAfter() error = %v", err)
+	usage := scanNodeUsage(t, store, nodeID, NodeUsageCursor{Timestamp: timestamp, LogID: "usage-1"})
+	if usage.rows != 2 {
+		t.Fatalf("expected 2 same-timestamp rows after usage-1, got %d", usage.rows)
 	}
-	if usage.RowCount != 2 {
-		t.Fatalf("expected 2 same-timestamp rows after usage-1, got %d", usage.RowCount)
+	if got := usage.used[limits[0]].Cost; got != cost2+cost3 {
+		t.Fatalf("expected cost %.2f, got %.2f", cost2+cost3, got)
 	}
-	if got := usage.BudgetCosts["budget-1"]; got != cost2+cost3 {
-		t.Fatalf("expected budget cost %.2f, got %.2f", cost2+cost3, got)
+	if got := usage.limits; got != 2 {
+		t.Fatalf("expected 2 charged rows, got %d", got)
 	}
-	if got := usage.RateLimitRequests["rl-1"]; got != 2 {
-		t.Fatalf("expected 2 rate-limit requests, got %d", got)
+	if got := usage.used[limits[0]].Tokens; got != 60 {
+		t.Fatalf("expected 60 tokens, got %d", got)
 	}
-	if got := usage.RateLimitTokens["rl-1"]; got != 60 {
-		t.Fatalf("expected 60 rate-limit tokens, got %d", got)
-	}
-	if !usage.MaxTimestamp.Equal(timestamp) || usage.MaxLogID != "usage-3" {
-		t.Fatalf("expected cursor %s/usage-3, got %s/%s", timestamp, usage.MaxTimestamp, usage.MaxLogID)
+	if !usage.next.Timestamp.Equal(timestamp) || usage.next.LogID != "usage-3" {
+		t.Fatalf("expected cursor %s/usage-3, got %s/%s", timestamp, usage.next.Timestamp, usage.next.LogID)
 	}
 }
 
@@ -811,247 +788,32 @@ func BenchmarkLogListSelectColumns(b *testing.B) {
 	}
 }
 
-// TestNodeUsageWindowsFilterBeforeAggregation keeps dimensions and insertion cursors independent.
-func TestNodeUsageWindowsFilterBeforeAggregation(t *testing.T) {
+// TestNodeUsageHandsOverCachedReads checks that a scan hands over each row's cached reads and time beside its total, so
+// the caller can leave either out of a window, that a row inserted late moves the cursor however old it is, and that the
+// hybrid store reads the same.
+func TestNodeUsageHandsOverCachedReads(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := context.Background()
 	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
-	node := "ghost"
-	boundary := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
-	for i, stamp := range []time.Time{boundary.Add(-time.Minute), boundary.Add(time.Minute)} {
-		cost := []float64{4, 7}[i]
-		inc := int64(i + 1)
-		require.NoError(t, store.Create(ctx, &Log{ID: []string{"before", "after"}[i], Timestamp: stamp, Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: (i + 1) * 10, BudgetIDsParsed: []string{"b", "b"}, RateLimitIDsParsed: []string{"r", "r"}}))
-		setTestIncNumber(t, store, []string{"before", "after"}[i], &inc)
+	node, start := "disconnected", time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	limits := schemas.LimitRefs{{ID: "l"}}
+	insert := func(id string, inc int64, at time.Time, total, read int) {
+		require.NoError(t, store.Create(ctx, &Log{ID: id, Timestamp: at, Object: "chat.completion", Provider: "anthropic", Model: "test", Status: "success",
+			ClusterNodeID: &node, TotalTokens: total, CachedReadTokens: read, LimitRefs: limits}))
+		setTestIncNumber(t, store, id, &inc)
 	}
-	cursor := NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)}
-	windows := NodeUsageWindows{Budgets: map[string]int64{"b": boundary.UnixNano()}, Tokens: map[string]int64{"r": boundary.UnixNano()}, Requests: map[string]int64{"r": boundary.Add(2 * time.Minute).UnixNano()}}
-	usage, err := store.GetNodeUsageAfter(ctx, node, cursor, windows)
-	require.NoError(t, err)
-	require.Equal(t, 7.0, usage.BudgetCosts["b"])
-	require.Equal(t, int64(20), usage.RateLimitTokens["r"])
-	require.Zero(t, usage.RateLimitRequests["r"])
-	require.Equal(t, 2, usage.RowCount)
-	require.NotNil(t, usage.NextCursor.IncNumber)
-	// A late-inserted old request is scanned, excluded, and acknowledged by the cursor.
-	cost := 9.0
-	inc := int64(3)
-	require.NoError(t, store.Create(ctx, &Log{ID: "late-old", Timestamp: boundary.Add(-time.Second), Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: 99, BudgetIDsParsed: []string{"b"}, RateLimitIDsParsed: []string{"r"}}))
-	setTestIncNumber(t, store, "late-old", &inc)
-	late, err := store.GetNodeUsageAfter(ctx, node, usage.NextCursor, windows)
-	require.NoError(t, err)
-	require.Empty(t, late.BudgetCosts)
-	require.Empty(t, late.RateLimitTokens)
-	require.Empty(t, late.RateLimitRequests)
-	require.Greater(t, *late.NextCursor.IncNumber, *usage.NextCursor.IncNumber)
-	legacy, err := store.GetNodeUsageAfter(ctx, node, cursor, NodeUsageWindows{})
-	require.NoError(t, err)
-	require.Equal(t, 20.0, legacy.BudgetCosts["b"])
-	// Hybrid storage must use the same row filtering rather than its legacy aggregate reader.
-	hybrid := &HybridLogStore{inner: store}
-	wrapped, err := hybrid.GetNodeUsageAfter(ctx, node, cursor, windows)
-	require.NoError(t, err)
-	require.Equal(t, 7.0, wrapped.BudgetCosts["b"])
-}
+	insert("mostly-cached", 1, start.Add(time.Minute), 1000, 800)
+	insert("no-reads", 2, start.Add(2*time.Minute), 500, 0)
+	from := NodeUsageCursor{Timestamp: start}
+	want := map[schemas.LimitRef]LoggedUsage{limits[0]: {Timestamp: start.Add(2 * time.Minute), Tokens: 1500, CachedReadTokens: 800}}
+	got := scanNodeUsage(t, store, node, from)
+	require.Equal(t, want, got.used)
+	require.Equal(t, want, scanNodeUsage(t, &HybridLogStore{inner: store}, node, from).used)
 
-// seedCachedReadNodeUsage writes a disconnected node's log rows charged to two rate limits, "net" and
-// "gross": one row before net's token reset, one mostly read from the cache, one with no reads, and
-// one whose read count exceeds its total. It returns the cursor that starts before all of them and
-// windows holding net's token and request resets.
-func seedCachedReadNodeUsage(t *testing.T, store *RDBLogStore, node string) (NodeUsageCursor, NodeUsageWindows) {
-	t.Helper()
-	ctx := context.Background()
-	boundary := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
-	rows := []struct {
-		id          string
-		at          time.Time
-		total, read int
-	}{
-		{"before-reset", boundary.Add(-time.Minute), 50, 10},
-		{"mostly-cached", boundary.Add(time.Minute), 1000, 800},
-		{"no-reads", boundary.Add(2 * time.Minute), 500, 0},
-		{"reads-above-total", boundary.Add(3 * time.Minute), 100, 300},
-	}
-	for i, row := range rows {
-		inc := int64(i + 1)
-		require.NoError(t, store.Create(ctx, &Log{
-			ID: row.id, Timestamp: row.at, Object: "chat.completion", Provider: "anthropic",
-			Model: "test", Status: "success", ClusterNodeID: &node, TotalTokens: row.total, CachedReadTokens: row.read,
-			RateLimitIDsParsed: []string{"net", "gross"},
-		}))
-		setTestIncNumber(t, store, row.id, &inc)
-	}
-	return NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)},
-		NodeUsageWindows{Tokens: map[string]int64{"net": boundary.UnixNano()}, Requests: map[string]int64{"net": boundary.UnixNano()}}
-}
-
-// TestNodeUsageRecoveryCountsCachedReadsByDefault pins how a disconnected node's rows are counted by default:
-// every rate limit on a row takes the row's total, cached reads included, within its own reset window.
-func TestNodeUsageRecoveryCountsCachedReadsByDefault(t *testing.T) {
-	store := newTestSQLiteStore(t)
-	ctx := context.Background()
-	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
-	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
-
-	usage, err := store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
-	require.NoError(t, err)
-	require.Equal(t, int64(1600), usage.RateLimitTokens["net"], "rows after net's reset, cached reads included")
-	require.Equal(t, int64(1650), usage.RateLimitTokens["gross"], "every row, cached reads included")
-	require.Equal(t, int64(3), usage.RateLimitRequests["net"])
-	require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
-}
-
-// TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits: when the windows name a rate limit as one
-// that leaves cached reads out, each of its rows contributes its total minus its cached reads, never
-// below zero, while a limit on the same rows that is not named takes the totals. Requests, the reset
-// windows and the cursor behave as for any limit, and the hybrid store reads the same way.
-func TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits(t *testing.T) {
-	store := newTestSQLiteStore(t)
-	ctx := context.Background()
-	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
-	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
-	windows.ExcludeCachedReadTokens = map[string]bool{"net": true}
-	queries := captureNodeUsageQueries(t, store)
-
-	for name, read := range map[string]func() (*NodeUsageAggregate, error){
-		"rdb": func() (*NodeUsageAggregate, error) {
-			return store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
-		},
-		"hybrid": func() (*NodeUsageAggregate, error) {
-			return (&HybridLogStore{inner: store}).GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			usage, err := read()
-			require.NoError(t, err)
-			require.Equal(t, int64(700), usage.RateLimitTokens["net"], "200 + 500 + 0: reads left out, clamped at zero, the row before the reset skipped")
-			require.True(t, queries.readCachedReads(t), "the scan reads the cached read column when a limit leaves reads out")
-			require.Equal(t, int64(1650), usage.RateLimitTokens["gross"], "the limit not named takes every total")
-			require.Equal(t, int64(3), usage.RateLimitRequests["net"])
-			require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
-			require.Equal(t, 4, usage.RowCount)
-			require.NotNil(t, usage.NextCursor.IncNumber)
-			require.Equal(t, int64(4), *usage.NextCursor.IncNumber)
-		})
-	}
-}
-
-// BenchmarkGetNodeUsageAfterCachedReads measures one scan of a disconnected node's 500 rows, each
-// charged to two rate limits, with no limit leaving cached reads out and with one that does.
-func BenchmarkGetNodeUsageAfterCachedReads(b *testing.B) {
-	ctx := context.Background()
-	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(b.TempDir(), "logs.db")}, testLogger{})
-	require.NoError(b, err)
-	b.Cleanup(func() { _ = store.Close(ctx) })
-	node := "disconnected"
-	start := time.Now().Add(-time.Hour).UTC()
-	for i := range 500 {
-		inc := int64(i + 1)
-		require.NoError(b, store.Create(ctx, &Log{
-			ID: fmt.Sprintf("row-%03d", i), Timestamp: start.Add(time.Duration(i) * time.Second),
-			Object: "chat.completion", Provider: "anthropic", Model: "test", Status: "success", ClusterNodeID: &node,
-			TotalTokens: 1000, CachedReadTokens: 800, RateLimitIDsParsed: []string{"net", "gross"},
-		}))
-		require.NoError(b, store.db.Exec("UPDATE logs SET inc_number = ? WHERE id = ?", inc, fmt.Sprintf("row-%03d", i)).Error)
-	}
-	cursor := NodeUsageCursor{Timestamp: start.Add(-time.Minute)}
-	for _, bc := range []struct {
-		name    string
-		windows NodeUsageWindows
-	}{
-		{name: "no opted-in limits"},
-		{name: "one opted-in limit", windows: NodeUsageWindows{ExcludeCachedReadTokens: map[string]bool{"net": true}}},
-	} {
-		b.Run(bc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := store.GetNodeUsageAfter(ctx, node, cursor, bc.windows); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// nodeUsageQueries records the SQL of the node usage scans run on a store since it was set up.
-type nodeUsageQueries struct {
-	mu  sync.Mutex
-	sql []string
-}
-
-// captureNodeUsageQueries records every query the store runs against the logs table that filters by
-// cluster node, so a test can tell which columns a node usage scan selected.
-func captureNodeUsageQueries(t *testing.T, store *RDBLogStore) *nodeUsageQueries {
-	t.Helper()
-	q := &nodeUsageQueries{}
-	name := "test:capture_node_usage_" + strings.ReplaceAll(t.Name(), "/", "_")
-	require.NoError(t, store.db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
-		sql := tx.Statement.SQL.String()
-		if strings.Contains(sql, "cluster_node_id") {
-			q.mu.Lock()
-			q.sql = append(q.sql, sql)
-			q.mu.Unlock()
-		}
-	}))
-	t.Cleanup(func() { _ = store.db.Callback().Query().Remove(name) })
-	return q
-}
-
-// readCachedReads reports whether the last recorded scan selected the cached read column; it fails
-// the test when no scan was recorded.
-func (q *nodeUsageQueries) readCachedReads(t *testing.T) bool {
-	t.Helper()
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.sql) == 0 {
-		t.Fatal("no node usage scan was recorded")
-	}
-	return strings.Contains(q.sql[len(q.sql)-1], "cached_read_tokens")
-}
-
-// TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads pins a scan of a disconnected node's rows
-// where no rate limit on the rows leaves cached reads out: windows that name no limit, name an empty
-// set, or name only a limit with no rows here all count every limit's totals, on the rdb and hybrid
-// stores. Only the last selects the cached read column; the first two read the columns a scan read
-// before the setting existed.
-func TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads(t *testing.T) {
-	store := newTestSQLiteStore(t)
-	ctx := context.Background()
-	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
-	cursor, base := seedCachedReadNodeUsage(t, store, "disconnected")
-	queries := captureNodeUsageQueries(t, store)
-
-	for _, variant := range []struct {
-		name      string
-		optedIn   map[string]bool
-		readsRead bool
-	}{
-		{name: "unset", optedIn: nil},
-		{name: "empty", optedIn: map[string]bool{}},
-		{name: "a limit with no rows here", optedIn: map[string]bool{"elsewhere": true}, readsRead: true},
-	} {
-		windows := base
-		windows.ExcludeCachedReadTokens = variant.optedIn
-		for name, read := range map[string]func() (*NodeUsageAggregate, error){
-			"rdb": func() (*NodeUsageAggregate, error) {
-				return store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
-			},
-			"hybrid": func() (*NodeUsageAggregate, error) {
-				return (&HybridLogStore{inner: store}).GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
-			},
-		} {
-			t.Run(variant.name+"/"+name, func(t *testing.T) {
-				usage, err := read()
-				require.NoError(t, err)
-				require.Equal(t, int64(1600), usage.RateLimitTokens["net"], "rows after net's reset, cached reads included")
-				require.Equal(t, int64(1650), usage.RateLimitTokens["gross"])
-				require.Equal(t, int64(3), usage.RateLimitRequests["net"])
-				require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
-				require.Equal(t, 4, usage.RowCount)
-				require.Equal(t, variant.readsRead, queries.readCachedReads(t), "whether the scan selects the cached read column")
-			})
-		}
-	}
+	insert("late-old", 3, start.Add(-time.Second), 99, 0)
+	late := scanNodeUsage(t, store, node, got.next)
+	require.Equal(t, map[schemas.LimitRef]LoggedUsage{limits[0]: {Timestamp: start.Add(-time.Second), Tokens: 99}}, late.used)
+	require.Equal(t, int64(3), *late.next.IncNumber)
 }
 
 // setTestIncNumber writes the insert-order number a test picked for row id, when it picked one. The store never

@@ -3361,23 +3361,6 @@ type DashboardResult struct {
 	MCP               DashboardMCP                       `json:"mcp"`
 }
 
-// NodeUsageWindows holds actual-reset cutoffs in Unix nanoseconds, independently
-// for budgets, tokens and requests. Missing or zero values mean no known reset.
-// Callers own the maps and must not mutate them during a read.
-// ExcludeCachedReadTokens names the rate limits that leave prompt cache reads out
-// of their token count: a row adds its total minus its cached reads to them,
-// never below zero.
-type NodeUsageWindows struct {
-	Budgets                 map[string]int64
-	Tokens                  map[string]int64
-	Requests                map[string]int64
-	ExcludeCachedReadTokens map[string]bool
-
-	// OnLimitUsage, when set, is called once for every limit counter a row was charged to, after all rows are read. It
-	// changes nothing itself: the caller decides which windows the usage counts in.
-	OnLimitUsage func(ref schemas.LimitRef, usage LoggedUsage)
-}
-
 // LoggedUsage is what one log row used.
 type LoggedUsage struct {
 	Timestamp        time.Time
@@ -3395,20 +3378,6 @@ type NodeUsageCursor struct {
 	Timestamp time.Time `json:"timestamp"`
 	LogID     string    `json:"log_id"`
 	IncNumber *int64    `json:"inc_number,omitempty"`
-}
-
-// NodeUsageAggregate represents aggregated usage for a specific node from the logs table,
-// broken down by the budget and rate-limit IDs that each log entry was tagged with.
-// This ensures usage is attributed to the correct governance resource rather than
-// spread uniformly across all resources the node was tracking.
-type NodeUsageAggregate struct {
-	BudgetCosts       map[string]float64 `json:"budget_costs"`        // budget_id -> cumulative cost
-	RateLimitRequests map[string]int64   `json:"rate_limit_requests"` // rate_limit_id -> successful request count
-	RateLimitTokens   map[string]int64   `json:"rate_limit_tokens"`   // rate_limit_id -> total tokens
-	RowCount          int                `json:"row_count"`           // number of log rows included in the aggregate
-	MaxTimestamp      time.Time          `json:"max_timestamp"`       // highest log timestamp included in the aggregate
-	MaxLogID          string             `json:"max_log_id"`          // log ID tiebreaker for MaxTimestamp
-	NextCursor        NodeUsageCursor    `json:"next_cursor"`         // stable cursor for the next incremental query
 }
 
 // serializeTokenUsage converts the new tool_usage block back to completion_tokens_details.num_search_queries
