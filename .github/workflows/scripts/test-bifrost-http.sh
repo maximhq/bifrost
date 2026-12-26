@@ -34,6 +34,10 @@ fi
 mkdir -p transports/bifrost-http/ui
 [ -f transports/bifrost-http/ui/.gitkeep ] || echo "placeholder" > transports/bifrost-http/ui/.gitkeep
 
+# The license inventory generator that the image and release builds run
+echo "🧪 Checking the third-party license inventory generator..."
+bash transports/third-party-licenses.test.sh
+
 # Validate transport build
 echo "🔨 Validating transport build..."
 cd transports
