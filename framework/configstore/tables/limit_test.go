@@ -369,3 +369,57 @@ func TestAnEditOfALimitKeepsWhatItLeavesOut(t *testing.T) {
 	require.Equal(t, LimitConfig{Windows: []LimitWindowConfig{{ID: "d", Reset: "1d", Cost: &ten}, {Reset: "1h", Tokens: &few}}},
 		budget.EditV2(V2LimitEdit{RateLimit: &TableRateLimit{TokenMaxLimit: &few, TokenResetDuration: &hour, KeepStoredExcludeCachedReadTokens: true}}))
 }
+
+// TestLowestCapsKeepsOneCapPerUnitAndPeriod checks that of several caps of one unit on one period the lowest stays, with its
+// own usage and raise, that equal ones leave the most used, and that the rows given stay as they are.
+func TestLowestCapsKeepsOneCapPerUnitAndPeriod(t *testing.T) {
+	budget := func(id, period string, limit, used, raise float64) TableBudget {
+		return TableBudget{ID: id, ResetDuration: period, MaxLimit: limit, CurrentUsage: used, OverrideAmount: raise}
+	}
+	rate := func(id string, tokens, requests int64) *TableRateLimit {
+		return &TableRateLimit{ID: id, TokenMaxLimit: &tokens, TokenResetDuration: bifrost.Ptr("1h"), RequestMaxLimit: &requests, RequestResetDuration: bifrost.Ptr("1h")}
+	}
+	given := []V2LimitSource{
+		{CalendarAligned: true, Budgets: []TableBudget{budget("a", "1M", 100, 95, 50), budget("b", "1d", 5, 1, 0), budget("c", "", 7, 0, 0)}, RateLimit: rate("r1", 10, 900)},
+		{Budgets: []TableBudget{budget("d", "1M", 40, 10, 3), budget("e", "1d", 5, 2, 0), budget("f", ResetDurationNever, 6, 0, 0)}, RateLimit: rate("r2", 20, 300)},
+	}
+	kept := LowestCaps(time.Now(), given...)
+	require.Len(t, kept, 2)
+	require.True(t, kept[0].CalendarAligned)
+	require.Empty(t, kept[0].Budgets)
+	require.Equal(t, given[1].Budgets, kept[1].Budgets)
+	require.Equal(t, []any{int64(10), (*int64)(nil)}, []any{*kept[0].RateLimit.TokenMaxLimit, kept[0].RateLimit.RequestMaxLimit})
+	require.Equal(t, []any{(*int64)(nil), int64(300)}, []any{kept[1].RateLimit.TokenMaxLimit, *kept[1].RateLimit.RequestMaxLimit})
+	require.Len(t, given[0].Budgets, 3)
+	require.NotNil(t, given[0].RateLimit.RequestMaxLimit)
+}
+
+// TestOfEqualCapsTheOneWhosePeriodRunsStays checks that, of two equal caps on one period, the one whose period is over goes
+// however much was used of it, wherever it stands among the sources, on the calendar and off it.
+func TestOfEqualCapsTheOneWhosePeriodRunsStays(t *testing.T) {
+	now := time.Date(2026, time.March, 10, 12, 0, 0, 0, time.UTC)
+	day, cap := "1d", int64(10)
+	source := func(id string, aligned bool, used float64, last time.Time) V2LimitSource {
+		return V2LimitSource{CalendarAligned: aligned, Budgets: []TableBudget{{ID: id, ResetDuration: day, MaxLimit: 10, CurrentUsage: used, LastReset: last, CreatedAt: last}},
+			RateLimit: &TableRateLimit{ID: id, CreatedAt: last, TokenMaxLimit: &cap, TokenResetDuration: &day, TokenCurrentUsage: int64(used), TokenLastReset: last,
+				RequestMaxLimit: &cap, RequestResetDuration: &day, RequestCurrentUsage: int64(used), RequestLastReset: last}}
+	}
+	for _, aligned := range []bool{false, true} {
+		ended, running := source("ended", aligned, 9, now.Add(-48*time.Hour)), source("running", aligned, 4, now.Add(-time.Hour))
+		for _, given := range [][]V2LimitSource{{ended, running}, {running, ended}} {
+			var kept []string
+			for _, s := range LowestCaps(now, given...) {
+				for _, b := range s.Budgets {
+					kept = append(kept, b.ID)
+				}
+				if s.RateLimit.TokenMaxLimit != nil {
+					kept = append(kept, s.RateLimit.ID)
+				}
+				if s.RateLimit.RequestMaxLimit != nil {
+					kept = append(kept, s.RateLimit.ID)
+				}
+			}
+			require.Equal(t, []string{"running", "running", "running"}, kept)
+		}
+	}
+}

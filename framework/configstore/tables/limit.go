@@ -478,6 +478,100 @@ func LimitFromV2(sources ...V2LimitSource) LimitConfig {
 	return limit
 }
 
+// LowestCaps returns sources with one cap per unit and reset period, the lowest: a higher one is left out with what was
+// used of it and what it was raised by. Of equal ones one whose period still runs at now stays before one whose period is
+// over, then the most used, then the first by source and ID. The rows given are not changed.
+func LowestCaps(now time.Time, sources ...V2LimitSource) []V2LimitSource {
+	type unit struct{ name, period string }
+	type held struct {
+		source, budget int
+		limit, used    float64
+		over           bool
+	}
+	over := func(source V2LimitSource, period *string, quarter time.Month, created, last time.Time) bool {
+		if period == nil {
+			return false
+		}
+		_, _, over := V2Period(*period, source.CalendarAligned, quarter, created, last, now)
+		return over
+	}
+	on := func(name string, period *string) unit {
+		if period == nil || *period == "" {
+			return unit{name, ResetDurationNever}
+		}
+		return unit{name, *period}
+	}
+	lowest := map[unit]held{}
+	note := func(u unit, h held) {
+		other, ok := lowest[u]
+		if !ok || h.limit < other.limit || h.limit == other.limit && (other.over && !h.over || other.over == h.over && h.used > other.used) {
+			lowest[u] = h
+		}
+	}
+	out := slices.Clone(sources)
+	for i := range out {
+		out[i].Budgets = slices.SortedStableFunc(slices.Values(out[i].Budgets), func(a, b TableBudget) int { return strings.Compare(a.ID, b.ID) })
+		for j := range out[i].Budgets {
+			b := &out[i].Budgets[j]
+			note(on("cost", &b.ResetDuration), held{i, j, b.MaxLimit, b.CurrentUsage, over(out[i], &b.ResetDuration, b.ResetConfig.QuarterStart(), b.CreatedAt, b.LastReset)})
+		}
+		if r := out[i].RateLimit; r != nil {
+			if r.TokenMaxLimit != nil {
+				note(on("tokens", r.TokenResetDuration), held{source: i, limit: float64(*r.TokenMaxLimit), used: float64(r.TokenCurrentUsage),
+					over: over(out[i], r.TokenResetDuration, QuarterStartNotApplicable, r.CreatedAt, r.TokenLastReset)})
+			}
+			if r.RequestMaxLimit != nil {
+				note(on("requests", r.RequestResetDuration), held{source: i, limit: float64(*r.RequestMaxLimit), used: float64(r.RequestCurrentUsage),
+					over: over(out[i], r.RequestResetDuration, QuarterStartNotApplicable, r.CreatedAt, r.RequestLastReset)})
+			}
+		}
+	}
+	for i := range out {
+		var budgets []TableBudget
+		for j, b := range out[i].Budgets {
+			if h := lowest[on("cost", &b.ResetDuration)]; h.source == i && h.budget == j {
+				budgets = append(budgets, b)
+			}
+		}
+		out[i].Budgets = budgets
+		if out[i].RateLimit == nil {
+			continue
+		}
+		r := *out[i].RateLimit
+		if h, ok := lowest[on("tokens", r.TokenResetDuration)]; ok && h.source != i {
+			r.TokenMaxLimit, r.TokenResetDuration = nil, nil
+		}
+		if h, ok := lowest[on("requests", r.RequestResetDuration)]; ok && h.source != i {
+			r.RequestMaxLimit, r.RequestResetDuration = nil, nil
+		}
+		out[i].RateLimit = &r
+	}
+	return out
+}
+
+// V2Period returns when the period a row last reset at last counts in began, when the period of now began, and
+// whether the first is over, by the rules budgets and rate limits reset by. A reset by hand does not move a rolling
+// schedule, so there the start is a point on the schedule and not the last reset.
+func V2Period(duration string, aligned bool, quarter time.Month, created, last, now time.Time) (start, current time.Time, over bool) {
+	if last.IsZero() {
+		last = created
+	}
+	if aligned && IsCalendarAlignableDuration(duration) {
+		current = GetCalendarPeriodStart(duration, now, quarter)
+		return last, current, current.After(last)
+	}
+	length := ResetLength(duration)
+	if length <= 0 || IsNeverResetDuration(duration) {
+		return last, last, false
+	}
+	anchor := created
+	if anchor.IsZero() {
+		anchor = last
+	}
+	current = RollingWindowStart(anchor, length, now)
+	return RollingWindowStart(anchor, length, last), current, RollingResetDue(anchor, last, current, length)
+}
+
 // LimitWindowUse is a window with what its limit's owner used of it in the period it counts, and the owner's raised
 // cap on it. ClearedAt is when that usage was last cleared, in Unix nanoseconds, 0 when it is not known.
 type LimitWindowUse struct {

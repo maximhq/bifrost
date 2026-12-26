@@ -185,8 +185,8 @@ func TestConvertedLimitsAnswerAsTheirBudgetsAndRateLimitsDid(t *testing.T) {
 	}
 }
 
-// TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce checks that a job started against a budget and a rate
-// limit charges the limit they became, once however often it settles, and neither of the rows.
+// TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce checks that a provider's job and a relay's, started against
+// a budget and a rate limit, each charge the limit they became, once however often they settle, and neither of the rows.
 func TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -196,9 +196,11 @@ func TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce(t *testing.T) {
 		&configstoreTables.TableModelConfig{ID: id, Scope: "global", ModelName: "m", RateLimitID: schemas.Ptr("r"), CreatedAt: now, UpdatedAt: now},
 		&configstoreTables.TableBudget{ID: "b", ModelConfigID: &id, MaxLimit: 10, ResetDuration: day, CurrentUsage: 1, CreatedAt: now, LastReset: now, UpdatedAt: now},
 		&configstoreTables.TableProviderJob{ID: "job", JobID: "job", Kind: "batch", Provider: "openai", AccountingStatus: "pending", BudgetIDs: schemas.Ptr(`["b"]`), RateLimitIDs: schemas.Ptr(`["r"]`), CreatedAt: now, UpdatedAt: now},
+		&configstoreTables.TableProviderJob{ID: "relay", JobID: "relay", Kind: configstoreTables.ProviderJobKindRelay, Provider: "relay", AccountingStatus: "pending", BudgetIDs: schemas.Ptr(`["b"]`), RateLimitIDs: schemas.Ptr(`["r"]`), CreatedAt: now, UpdatedAt: now},
 	)
-	var job configstoreTables.TableProviderJob
+	var job, relay configstoreTables.TableProviderJob
 	require.NoError(t, db.Where("id = ?", "job").First(&job).Error)
+	require.NoError(t, db.Where("id = ?", "relay").First(&relay).Error)
 	report := jobaccounting.UsageReport{RequestID: "job", Provider: schemas.OpenAI, Cost: 3, TokensUsed: 50, LimitRefs: job.LimitRefs}
 	for column, ids := range map[*string]*[]string{job.BudgetIDs: &report.BudgetIDs, job.RateLimitIDs: &report.RateLimitIDs} {
 		if column != nil {
@@ -208,8 +210,9 @@ func TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce(t *testing.T) {
 	plugin := &GovernancePlugin{store: store, tracker: NewUsageTracker(ctx, store, nil, nil, NewMockLogger()), logger: NewMockLogger()}
 	for range 2 {
 		require.NoError(t, plugin.ReportUsage(ctx, report))
+		require.NoError(t, plugin.ReportRelayUsage(ctx, jobaccounting.RelayUsageReport{RequestID: "relay", Cost: 2, LimitRefs: relay.LimitRefs}))
 	}
-	require.Equal(t, CounterUsage{Cost: 4, Tokens: 60, Requests: 1}, counterOf(t, store, "b", schemas.LimitRef{}).TotalUsage)
+	require.Equal(t, CounterUsage{Cost: 6, Tokens: 60, Requests: 1}, counterOf(t, store, "b", schemas.LimitRef{}).TotalUsage)
 	require.Nil(t, store.LoadBudget(ctx, "b"), "the kept budget holds nobody")
 	require.Nil(t, store.LoadRateLimit(ctx, "r"), "the kept rate limit holds nobody")
 }

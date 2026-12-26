@@ -1834,6 +1834,7 @@ func (g *limitSync) saveLimit(ctx context.Context, store configstore.ConfigStore
 	for _, c := range s.kept {
 		sources = append(sources, c.sources...)
 	}
+	lowest := configstoreTables.LowestCaps(time.Now(), sources...)
 	config := configstoreTables.LimitFromV2(sources...)
 	config.CalendarAligned = g.alignment(s, config.CalendarAligned)
 	newID := cmp.Or(file.ID, s.place.DerivedLimitID())
@@ -1849,9 +1850,9 @@ func (g *limitSync) saveLimit(ctx context.Context, store configstore.ConfigStore
 			return fmt.Errorf("failed to leave the caps that stay at their place: %w", err)
 		}
 	}
-	nameWindows(config.Windows, sources, inPlace, cmp.Or(stored.ID, newID), held)
+	nameWindows(config.Windows, sources, inPlace, s.from, cmp.Or(stored.ID, newID), held)
 	placed := configstore.PlacedLimit{Provider: providerOrNil(s.place.Provider), Model: s.place.Model, Config: config,
-		NewID: newID, NewWindowsTakeTheirIDs: true, NewWindowUsage: g.windowUsage(sources, counted, s.from)}
+		NewID: newID, NewWindowsTakeTheirIDs: true, NewWindowUsage: g.windowUsage(lowest, counted, s.from)}
 	if s.stored != nil {
 		from := storedPlace(&stored.TableLimit)
 		placed.MovedFrom = &from
@@ -1867,10 +1868,33 @@ func (g *limitSync) saveLimit(ctx context.Context, store configstore.ConfigStore
 	if err := saveRows(ctx, tx, saved, s, windows); err != nil {
 		return err
 	}
-	if err := raiseNewWindows(ctx, store, tx, windows, stored, file.Sources); err != nil {
+	if err := raiseNewWindows(ctx, store, tx, windows, stored, lowest[:len(file.Sources)]); err != nil {
 		return err
 	}
-	return g.moveRaises(ctx, store, tx, windows, sources, s.from)
+	if err := dropReplacedRaises(ctx, tx, windows, stored, lowest); err != nil {
+		return err
+	}
+	return g.moveRaises(ctx, store, tx, windows, lowest, s.from)
+}
+
+// dropReplacedRaises takes the raise off each window stored has that goes on with the lower cap of a budget it did not have:
+// what was raised is the cap that budget replaces. lowest are the caps the windows have now.
+func dropReplacedRaises(ctx context.Context, tx *gorm.DB, windows []configstoreTables.TableLimitWindow, stored *configstore.StoredLimit, lowest []configstoreTables.V2LimitSource) error {
+	for _, source := range lowest {
+		for _, b := range source.Budgets {
+			w := windowOn(windows, &b.ResetDuration)
+			if w == nil || budgetWindow(stored, b.ID) != nil {
+				continue
+			}
+			if had := windowOf(stored, &w.ID); had == nil || had.MaxCost == nil || *had.MaxCost <= b.MaxLimit {
+				continue
+			}
+			if err := tx.WithContext(ctx).Where("window_id = ?", w.ID).Delete(&configstoreTables.TableLimitOverride{}).Error; err != nil {
+				return fmt.Errorf("failed to drop the raise of the cap budget %s replaces: %w", b.ID, err)
+			}
+		}
+	}
+	return nil
 }
 
 // moveRaises gives each of windows whose cap is that of a budget from had the raised caps the budget had there, in place
@@ -1932,9 +1956,10 @@ func budgetWindow(stored *configstore.StoredLimit, id string) *configstoreTables
 
 // nameWindows gives each of windows, made from sources, the ID it is saved under. One that a budget of stored still feeds
 // goes on as that budget's window, with its usage, whatever joined or left it: of two such windows the one on its
-// period, else the one that has the budget the stored one is named after. Another takes its first budget's ID, and one no
-// budget feeds is matched by its period, or gets the ID derived from limitID. An ID in held is another window's.
-func nameWindows(windows []configstoreTables.LimitWindowConfig, sources []configstoreTables.V2LimitSource, stored *configstore.StoredLimit, limitID string, held map[string]bool) {
+// period, else the one that has the budget the stored one is named after. Another takes its first budget's ID. One no
+// budget feeds is matched by its period, unless a rate limit from had caps it, whose usage it takes along, or gets the ID
+// derived from limitID. An ID in held is another window's.
+func nameWindows(windows []configstoreTables.LimitWindowConfig, sources []configstoreTables.V2LimitSource, stored, from *configstore.StoredLimit, limitID string, held map[string]bool) {
 	budgets := make([][]string, len(windows))
 	for _, source := range sources {
 		for _, b := range source.Budgets {
@@ -1965,12 +1990,20 @@ func nameWindows(windows []configstoreTables.LimitWindowConfig, sources []config
 			}
 		}
 	}
+	// comes reports whether a rate limit from had caps tokens or requests on period.
+	comes := func(period string) bool {
+		return from != nil && slices.ContainsFunc(sources, func(source configstoreTables.V2LimitSource) bool {
+			rl := source.RateLimit
+			return rl != nil && rl.ID != "" && slices.ContainsFunc(from.V2Rows, sameEntry(&configstoreTables.TableLimitV2Row{Kind: configstoreTables.V2KindRateLimit, V2ID: rl.ID})) &&
+				(rl.TokenMaxLimit != nil && periodOrNever(rl.TokenResetDuration) == period || rl.RequestMaxLimit != nil && periodOrNever(rl.RequestResetDuration) == period)
+		})
+	}
 	for i := range windows {
 		w := &windows[i]
 		if goesOn[i] || w.ID != "" && !held[w.ID] {
 			continue
 		}
-		if len(budgets[i]) == 0 && slices.ContainsFunc(stored.Windows, func(o configstoreTables.TableLimitWindow) bool {
+		if len(budgets[i]) == 0 && !comes(w.Reset) && slices.ContainsFunc(stored.Windows, func(o configstoreTables.TableLimitWindow) bool {
 			return o.ResetPeriod == w.Reset && held[o.ID] && !named[o.ID]
 		}) {
 			continue

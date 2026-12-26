@@ -2,8 +2,10 @@ package configstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,7 +65,7 @@ func contentOf(t *testing.T, db *gorm.DB, names []string) map[string][]map[strin
 	t.Helper()
 	out := make(map[string][]map[string]any)
 	for _, name := range names {
-		order := map[string]string{"governance_limit_counters": "window_id", "governance_limit_overrides": "window_id", "governance_limit_v2_rows": "kind, v2_id"}[name]
+		order := map[string]string{"governance_limit_counters": "window_id, consumer_id", "governance_limit_overrides": "window_id", "governance_limit_v2_rows": "kind, v2_id"}[name]
 		if order == "" {
 			order = "id"
 		}
@@ -296,6 +298,36 @@ func convertOrganization(ctx context.Context, db *gorm.DB, log schemas.Logger) e
 	return ConvertV2Limits(ctx, db, log, "test_convert_customers", tables.LimitScopeCustomer, "governance_customers")
 }
 
+// TestTheBudgetsOfAPageOfKeysAreReadTogether checks that what the conversion reads of keys whose provider configs hold
+// budgets takes as many statements for many configs as for one, and gives each config its own budgets, in ID order.
+func TestTheBudgetsOfAPageOfKeysAreReadTogether(t *testing.T) {
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		s := v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		var ids []string
+		for i := range uint(20) {
+			id := fmt.Sprintf("key-%02d", i)
+			ids = append(ids, id)
+			require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": id, "name": id, "value": "sk-" + id, "value_hash": id, "created_at": s.now, "updated_at": s.now}).Error)
+			require.NoError(t, db.Table("governance_virtual_key_provider_configs").Create(map[string]any{"id": i + 1, "virtual_key_id": id, "provider": "openai"}).Error)
+			s.budget("month of "+id, "1M", 100, 1, time.Hour, ofKeyProvider(i+1))
+			s.budget("day of "+id, "1d", 10, 1, time.Hour, ofKeyProvider(i+1))
+		}
+		statements := countStatements(t, db, func(string) bool { return true })
+		_, err := keyHolders(db, ids[:1])
+		require.NoError(t, err)
+		one := statements.count()
+		holders, err := keyHolders(db, ids)
+		require.NoError(t, err)
+		require.Equal(t, one, statements.count()-one)
+		require.Len(t, holders, 20)
+		for i, h := range holders {
+			require.Equal(t, ids[i], h.Place.ScopeID)
+			require.Len(t, h.Budgets, 2)
+			require.Equal(t, []string{"day of " + ids[i], "month of " + ids[i]}, []string{h.Budgets[0].ID, h.Budgets[1].ID})
+		}
+	})
+}
+
 // TestConvertV2Limits converts one place per way v2 can hold the limits of a provider, a model or a virtual key, and
 // per conflict between them, with pages smaller than the data.
 func TestConvertV2Limits(t *testing.T) {
@@ -445,8 +477,12 @@ func TestConvertV2Limits(t *testing.T) {
 
 		openai := limitAtPlace(t, db, "global", "", "openai", "*")
 		require.Equal(t, []any{"mc-openai", true}, []any{openai.ID, openai.CalendarAligned}, "the model config's ID and calendar")
-		openai.requireWindow(t, "1d", "b-openai-model", 5.0, 1000, nil, [3]float64{3, 20, 0}, tables.GetCalendarPeriodStart("1d", s.now, time.January), "b-openai", "r-openai")
-		require.Equal(t, 2.0, openai.overrides["1d"].Amount, "the raised cap updated last")
+		began := s.ago(3 * hour) // when the lower budget's period did, unless the calendar began another since
+		if day := tables.GetCalendarPeriodStart("1d", s.now, time.January); day.After(began) {
+			began = day
+		}
+		openai.requireWindow(t, "1d", "b-openai-model", 5.0, 1000, nil, [3]float64{3, 20, 0}, began, "b-openai", "r-openai")
+		require.Equal(t, 2.0, openai.overrides["1d"].Amount, "the raise of the lower cap")
 		alone := limitAtPlace(t, db, "global", "", "anthropic", "*")
 		alone.requireWindow(t, "1d", "b-alone", 5.0, nil, nil, [3]float64{1, 0, 0}, s.ago(3*hour), "b-alone", "")
 		require.False(t, alone.CalendarAligned)
@@ -455,9 +491,9 @@ func TestConvertV2Limits(t *testing.T) {
 		require.True(t, stray.CalendarAligned, "the key's calendar")
 		stray.requireWindow(t, "1M", "b-stray", 7.0, nil, nil, [3]float64{6, 0, 0}, month, "b-stray", "")
 		stray.requireWindow(t, "1h", tables.DerivedWindowID(stray.ID, "1h"), nil, nil, 50, [3]float64{0, 0, 5}, s.ago(20*time.Minute), "", "r-stray")
-		limitAtPlace(t, db, "virtual_key", "stray", "openai", "*").requireWindow(t, "1h", "b-stray-model", 3.0, nil, nil, [3]float64{2, 0, 0}, s.ago(20*time.Minute), "b-stray-openai", "")
+		limitAtPlace(t, db, "virtual_key", "stray", "openai", "*").requireWindow(t, "1h", "b-stray-model", 3.0, nil, nil, [3]float64{2, 0, 0}, s.ago(10*time.Minute), "b-stray-openai", "")
 
-		require.Len(t, log.with("warn: [configstore] the limits on provider config 8 of virtual key stray are not converted: provider nobody is gone"), 1)
+		require.Len(t, log.with("warn: [configstore] the limits of virtual_key stray provider nobody (virtual_key_provider 8) are not converted: the provider is gone"), 1)
 
 		limitAtPlace(t, db, "virtual_key", "shared-a", "", "*").requireWindow(t, "1h", tables.DerivedWindowID("z-shared", "1h"), nil, 1000, nil, [3]float64{0, 11, 0}, s.ago(10*time.Minute), "", "r-shared")
 		require.Nil(t, limitAtPlace(t, db, "virtual_key", "shared-b", "", "*"), "its only cap stays with the first owner")
@@ -667,12 +703,210 @@ func TestConvertV2TeamAndCustomerLimits(t *testing.T) {
 	})
 }
 
+// TestAConvertedCounterHasTheUsageOfTheBudgetThatStillRuns checks that, of two budgets with one cap on one period, the
+// counter of their window goes on with the one whose period is open, not with the more used one whose period is over.
+func TestAConvertedCounterHasTheUsageOfTheBudgetThatStillRuns(t *testing.T) {
+	now := time.Now().UTC()
+	budget := func(id string, used float64, ago time.Duration) tables.V2LimitSource {
+		return tables.V2LimitSource{Budgets: []tables.TableBudget{{ID: id, ResetDuration: "1d", MaxLimit: 10, CurrentUsage: used, LastReset: now.Add(-ago), CreatedAt: now.Add(-ago)}}}
+	}
+	window := tables.TableLimitWindow{ID: "w", ResetPeriod: "1d", CreatedAt: now.Add(-time.Hour)}
+	counter, ok := CounterFromV2(&window, false, now, budget("ended", 9, 48*time.Hour), budget("running", 4, time.Hour))
+	require.True(t, ok)
+	require.Equal(t, 4.0, counter.Cost)
+	require.Equal(t, "running", *counter.V2BudgetID)
+	require.WithinDuration(t, now.Add(-time.Hour), *counter.WindowStart, time.Second)
+}
+
+// TestConvertV2LimitsOfDescribedOwners converts the owners of two scopes a caller describes, regions with their limits on their
+// own rows and then shops, which also have limits per provider, on model configs and per customer of a shop, and checks
+// what they share with the scopes converted before.
+func TestConvertV2LimitsOfDescribedOwners(t *testing.T) {
+	page := v2LimitsPage
+	v2LimitsPage = 2
+	t.Cleanup(func() { v2LimitsPage = page })
+	const hour, day = time.Hour, 24 * time.Hour
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		s := v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		for _, table := range []string{"test_regions", "test_shops"} {
+			require.NoError(t, db.Exec("CREATE TABLE "+table+" (id VARCHAR(255) PRIMARY KEY, rate_limit_id VARCHAR(255), calendar_aligned BOOLEAN NOT NULL DEFAULT false)").Error)
+		}
+		require.NoError(t, db.Table("config_providers").Create(map[string]any{"name": "openai", "created_at": s.now, "updated_at": s.now}).Error)
+		owner := func(table, id, rate string) {
+			t.Helper()
+			require.NoError(t, db.Table(table).Create(map[string]any{"id": id, "rate_limit_id": notEmpty(rate)}).Error)
+		}
+		ofRegion := func(id string) func(*tables.TableBudget) {
+			return func(b *tables.TableBudget) { b.BusinessUnitID = &id }
+		}
+		s.rate("r-north", "1d", 30, "", 0, hour)
+		owner("test_regions", "north", "r-north")
+		s.budget("b-north", "1d", 10, 4, hour, ofRegion("north"))
+		s.budget("b-north-2", "1d", 8, 5, hour, ofRegion("north"))
+		s.config("mc-north", "region", "north", "", "gpt") // of a scope whose model configs limited nobody
+		s.budget("b-mc-north", "1d", 1, 1, hour, ofConfig("mc-north"))
+		// A rate limit a team and a region name, and one of a region, a shop and a shop's provider.
+		s.rate("r-team", "1h", 1, "", 0, 10*time.Minute)
+		s.create(&tables.TableTeam{ID: "ml", Name: "ml", RateLimitID: schemas.Ptr("r-team"), CreatedAt: s.now, UpdatedAt: s.now})
+		owner("test_regions", "south", "r-team")
+		s.rate("r-region", "1h", 2, "", 0, 10*time.Minute)
+		owner("test_regions", "west", "r-region")
+		owner("test_shops", "a", "r-region")
+		// Shop b has a limit of its own, one on a provider beside a model config on it, and one on a provider that is gone.
+		s.rate("r-shop", "1h", 3, "1d", 4, 10*time.Minute)
+		owner("test_shops", "b", "r-shop")
+		s.budget("b-shop-openai", "1d", 6, 1, hour)
+		s.budget("b-shop-gone", "1d", 6, 1, hour)
+		s.config("mc-b-openai", "shop", "b", "openai", "*")
+		s.budget("b-mc-openai", "1d", 5, 2, 2*hour, ofConfig("mc-b-openai"))
+		s.config("mc-b-gpt", "shop", "b", "openai", "gpt")
+		s.budget("b-mc-gpt", "1w", 7, 3, day, ofConfig("mc-b-gpt"))
+		// What customer ann of shop b used, on rows no owner names.
+		s.budget("b-ann", "1d", 3, 1.5, hour)
+		s.rate("r-ann", "1h", 20, "1d", 2, 10*time.Minute)
+		job := func(id, budgets, rates string) {
+			s.create(&tables.TableProviderJob{ID: id, JobID: id, Kind: "batch", Provider: "openai", AccountingStatus: "pending", BudgetIDs: notEmpty(budgets), RateLimitIDs: notEmpty(rates), CreatedAt: s.now, UpdatedAt: s.now})
+		}
+		job("ann", `["b-shop-openai","b-ann"]`, `["r-shop","r-ann"]`)
+		job("other", `["b-other"]`, "")
+
+		shopPlace := func(id, provider string) tables.LimitPlace {
+			return tables.LimitPlace{Scope: "shop", ScopeID: id, Provider: provider, Model: "*"}
+		}
+		named := func(tx *gorm.DB, ids []string) ([]V2LimitHolder, error) {
+			var out []V2LimitHolder
+			for _, scope := range []string{"region", "shop"} {
+				var rows []struct{ ID, RateLimitID string }
+				if err := tx.Table("test_"+scope+"s").Where("rate_limit_id IN ?", ids).Find(&rows).Error; err != nil {
+					return nil, err
+				}
+				for _, row := range rows {
+					out = append(out, V2LimitHolder{Place: tables.LimitPlace{Scope: scope, ScopeID: row.ID, Model: "*"}, RateLimitID: row.RateLimitID})
+				}
+			}
+			if slices.Contains(ids, "r-region") {
+				out = append(out, V2LimitHolder{Place: shopPlace("b", "openai"), RateLimitID: "r-region"})
+			}
+			return out, nil
+		}
+		regions := V2LimitOwners{Scope: "region", Table: "test_regions", Holders: V2OwnerRowHolders("region", "test_regions", "business_unit_id"), RateLimitHolders: named}
+		shops := V2LimitOwners{Scope: "shop", Table: "test_shops", ModelConfigs: true, RateLimitHolders: named,
+			Holders: func(tx *gorm.DB, ids []string) ([]V2LimitHolder, error) {
+				holders, err := V2OwnerRowHolders("shop", "test_shops", "business_unit_id")(tx, ids)
+				if err != nil || !slices.Contains(ids, "b") {
+					return holders, err
+				}
+				for provider, budget := range map[string]string{"openai": "b-shop-openai", "gone": "b-shop-gone"} {
+					h := V2LimitHolder{Place: shopPlace("b", provider), Link: "shop_provider", ID: provider}
+					if provider == "openai" {
+						h.RateLimitID = "r-region"
+					}
+					if err := tx.Where("id = ?", budget).Find(&h.Budgets).Error; err != nil {
+						return nil, err
+					}
+					holders = append(holders, h)
+				}
+				return holders, nil
+			},
+			Finish: func(tx *gorm.DB, now time.Time) error {
+				var used tables.V2LimitSource
+				if err := tx.Where("id = ?", "b-ann").Find(&used.Budgets).Error; err != nil {
+					return err
+				}
+				if err := tx.Where("id = ?", "r-ann").First(&used.RateLimit).Error; err != nil {
+					return err
+				}
+				var windows []tables.TableLimitWindow
+				if err := tx.Where("limit_id = ?", shopPlace("b", "").DerivedLimitID()).Order("reset_period").Find(&windows).Error; err != nil {
+					return err
+				}
+				for i := range windows {
+					counter, ok := CounterFromV2(&windows[i], false, now, used)
+					if !ok {
+						return fmt.Errorf("nothing counts on %s", windows[i].ResetPeriod)
+					}
+					counter.ConsumerType, counter.ConsumerID = "shop_customer", "ann"
+					if err := tx.Create(&counter).Error; err != nil {
+						return err
+					}
+				}
+				if _, ok := CounterFromV2(&tables.TableLimitWindow{ID: "w", ResetPeriod: "1M"}, false, now, used); ok {
+					return errors.New("no row counts by the month")
+				}
+				return nil
+			}}
+		convert := func(log schemas.Logger) error {
+			return errors.Join(convertBoth(t.Context(), raw, log), convertOrganization(t.Context(), raw, log),
+				ConvertV2LimitsOf(t.Context(), raw, log, "test_convert_regions", regions), ConvertV2LimitsOf(t.Context(), raw, log, "test_convert_shops", shops))
+		}
+		// A failure at the very end leaves nothing of the scope.
+		failing := shops
+		failing.Finish = func(*gorm.DB, time.Time) error { return errors.New("no") }
+		require.ErrorContains(t, ConvertV2LimitsOf(t.Context(), raw, testMigrationLogger, "test_convert_shops", failing), "no")
+		require.Empty(t, contentOf(t, db, limitTables)["governance_limits"])
+
+		log := newFormattingLogger()
+		require.NoError(t, convert(log))
+
+		limitAtPlace(t, db, "region", "north", "", "*").requireWindow(t, "1d", "b-north", 8.0, 1000, nil, [3]float64{5, 30, 0}, s.ago(hour), "b-north-2", "r-north")
+		require.Nil(t, limitAtPlace(t, db, "region", "north", "", "gpt"))
+		require.Nil(t, limitAtPlace(t, db, "region", "south", "", "*"), "the team keeps its rate limit")
+		west := limitAtPlace(t, db, "region", "west", "", "*")
+		west.requireWindow(t, "1h", tables.DerivedWindowID(west.ID, "1h"), nil, 1000, nil, [3]float64{0, 2, 0}, s.ago(10*time.Minute), "", "r-region")
+		require.Nil(t, limitAtPlace(t, db, "shop", "a", "", "*"), "the region keeps its rate limit")
+		openai := limitAtPlace(t, db, "shop", "b", "openai", "*")
+		require.Equal(t, "mc-b-openai", openai.ID)
+		require.Len(t, openai.windows, 1)
+		openai.requireWindow(t, "1d", "b-mc-openai", 5.0, nil, nil, [3]float64{2, 0, 0}, s.ago(2*hour), "b-mc-openai", "")
+		limitAtPlace(t, db, "shop", "b", "openai", "gpt").requireWindow(t, "1w", "b-mc-gpt", 7.0, nil, nil, [3]float64{3, 0, 0}, s.ago(day), "b-mc-gpt", "")
+		require.Nil(t, limitAtPlace(t, db, "shop", "b", "gone", "*"))
+
+		own := shopPlace("b", "").DerivedLimitID()
+		var ann []tables.TableLimitCounter
+		require.NoError(t, db.Where("consumer_type = ? AND consumer_id = ?", "shop_customer", "ann").Order("tokens").Find(&ann).Error)
+		require.Len(t, ann, 2)
+		require.Equal(t, []any{tables.DerivedWindowID(own, "1d"), 1.5, int64(0), int64(2)}, []any{ann[0].WindowID, ann[0].Cost, ann[0].Tokens, ann[0].Requests})
+		require.WithinDuration(t, s.ago(hour), *ann[0].WindowStart, 0, "a budget's period goes before a rate limit's")
+		require.Equal(t, []any{tables.DerivedWindowID(own, "1h"), 0.0, int64(20), int64(0)}, []any{ann[1].WindowID, ann[1].Cost, ann[1].Tokens, ann[1].Requests})
+		var jobs []tables.TableProviderJob
+		require.NoError(t, db.Order("id").Find(&jobs).Error)
+		require.Equal(t, schemas.LimitRefs{{ID: "mc-b-openai"}, {ID: own, ConsumerType: "shop_customer", ConsumerID: "ann"}, {ID: own}}, jobs[0].LimitRefs)
+		require.Equal(t, []any{(*string)(nil), (*string)(nil)}, []any{jobs[0].BudgetIDs, jobs[0].RateLimitIDs})
+		require.Equal(t, `["b-other"]`, *jobs[1].BudgetIDs)
+
+		rates, budgets := v2RowsOf(t, db, "rate_limit"), v2RowsOf(t, db, "budget")
+		require.Equal(t, []string{"region", "team", "region", "shop"}, []string{rates["r-north"].Link, rates["r-team"].Link, rates["r-region"].Link, rates["r-shop"].Link})
+		require.Equal(t, []string{"region", "b-north", "shop_provider", "b-mc-openai"}, []string{budgets["b-north-2"].Link, *budgets["b-north-2"].WindowID, budgets["b-shop-openai"].Link, *budgets["b-shop-openai"].WindowID})
+		for rate, lines := range map[string][]string{
+			"r-team":   {"team ml keeps it; no rate limit from it for region south"},
+			"r-region": {"region west keeps it; no rate limit from it for shop a, shop b provider openai"},
+		} {
+			got := log.with("rate limit " + rate + " is named by more than one owner")
+			require.Len(t, got, len(lines), "%v", got)
+			for i := range lines {
+				require.True(t, strings.HasSuffix(got[i], lines[i]), got[i])
+			}
+		}
+		require.Len(t, log.with("1 model configs of scope region limited nobody"), 1)
+		require.Len(t, log.with("shop b provider gone (shop_provider gone) are not converted"), 1)
+		require.Empty(t, log.with("outside its model configs"), "that is where these owners' limits are")
+
+		after := contentOf(t, db, limitTables)
+		require.NoError(t, convert(log))
+		forgetMigration(t, db, "test_convert_regions")
+		forgetMigration(t, db, "test_convert_shops")
+		require.NoError(t, convert(log))
+		require.Equal(t, after, contentOf(t, db, limitTables), "a second run changes nothing")
+	})
+}
+
 // TestConvertV2LimitsRefusesProfileScopes checks that the scopes of access profiles, which are converted from other
 // tables, and a scope without its owners' table, are refused before anything is written.
 func TestConvertV2LimitsRefusesProfileScopes(t *testing.T) {
 	for _, tc := range [][2]string{{"access_profile", "x"}, {"entity_access_profile", "x"}, {"virtual_key", ""}, {"global", "x"}} {
 		require.Error(t, ConvertV2Limits(t.Context(), nil, testMigrationLogger, "test_refused", tc[0], tc[1]), "%v", tc)
 	}
+	require.Error(t, ConvertV2LimitsOf(t.Context(), nil, testMigrationLogger, "test_refused", V2LimitOwners{Table: "x"}), "no scope")
 }
 
 // TestAFailedConversionLeavesNothing fails the conversion after its first page and checks that it left no row, and
