@@ -37,6 +37,13 @@ describe("providerCollision", () => {
 		]);
 	});
 
+	it("flags a custom provider set up for GMI Cloud before first-party support", () => {
+		expect(findCustomProviderCollisions([custom("gmi"), custom("GMI Cloud"), custom("gmi-sidecar")])).toEqual([
+			{ customName: "gmi", knownProvider: "gmi" },
+			{ customName: "GMI Cloud", knownProvider: "gmi" },
+		]);
+	});
+
 	it("only reports custom providers that collide with a first-party provider", () => {
 		const providers: ModelProvider[] = [
 			custom("Databricks"),

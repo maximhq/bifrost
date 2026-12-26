@@ -46,6 +46,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/fireworks"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/providers/githubcopilot"
+	"github.com/maximhq/bifrost/core/providers/gmi"
 	"github.com/maximhq/bifrost/core/providers/groq"
 	"github.com/maximhq/bifrost/core/providers/huggingface"
 	"github.com/maximhq/bifrost/core/providers/kimchi"
@@ -5443,6 +5444,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return coreweaveforge.NewCoreWeaveForgeProvider(config, bifrost.logger)
 	case schemas.Alchemy:
 		return alchemy.NewAlchemyProvider(config, bifrost.logger)
+	case schemas.GMI:
+		return gmi.NewGMIProvider(config, bifrost.logger)
 	case schemas.Cloudflare:
 		return cloudflare.NewCloudflareProvider(config, bifrost.logger)
 	case schemas.Gemini:

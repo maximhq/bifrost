@@ -46,6 +46,7 @@ ModelProvider:
     - soniox
     - coreweave_forge
     - alchemy
+    - gmi
 
 Fallback:
   type: object
