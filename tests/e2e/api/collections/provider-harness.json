@@ -395216,6 +395216,143 @@
           }
         }
       ]
+    },
+    {
+      "name": "601. Bedrock Converse Nova hosted tools routed to OpenAI models (#9797)",
+      "item": [
+        {
+          "name": "Bedrock Converse Nova grounding via openai/ model - hosted tool carries no top-level name - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811 (round 14): Nova's nova_grounding systemTool",
+                  "// stays nameless on the neutral tool (pin matching lives in the Bedrock",
+                  "// validator), so routing to an openai/ model emits no top-level name.",
+                  "// Assert the Converse response also surfaces the nova_grounding server_tool_use",
+                  "// and nova_grounding_result blocks so a dropped tool cannot pass.",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('Bedrock Converse nova_grounding on openai/ model returns 200 without name error', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "  var j = {};",
+                  "  try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); }",
+                  "  pm.expect(j.error, 'unexpected error: ' + raw).to.be.undefined;",
+                  "  pm.expect(j.output && j.output.message, 'expected output.message: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.output.message.role, 'expected assistant role: ' + raw.slice(0, 300)).to.equal('assistant');",
+                  "  pm.expect(j.output.message.content, 'expected non-empty content: ' + raw.slice(0, 300)).to.be.an('array').and.not.be.empty;",
+                  "  var content = j.output.message.content;",
+                  "  var hasGroundingUse = content.some(function (b) {",
+                  "    return b && b.toolUse && b.toolUse.name === 'nova_grounding' && b.toolUse.type === 'server_tool_use';",
+                  "  });",
+                  "  var hasGroundingResult = content.some(function (b) {",
+                  "    return b && b.toolResult && b.toolResult.type === 'nova_grounding_result';",
+                  "  });",
+                  "  pm.expect(hasGroundingUse, 'expected nova_grounding server_tool_use in output.message.content: ' + raw.slice(0, 500)).to.be.true;",
+                  "  pm.expect(hasGroundingResult, 'expected nova_grounding_result in output.message.content: ' + raw.slice(0, 500)).to.be.true;",
+                  "  pm.expect(j.stopReason, 'expected stopReason: ' + raw.slice(0, 300)).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(j.usage, 'expected usage: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.usage.inputTokens, 'expected usage.inputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
+                  "  pm.expect(j.usage.outputTokens, 'expected usage.outputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"What is the current weather in Tokyo?\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_grounding\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"any\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 256\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/openai%2Fgpt-4o/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "openai%2Fgpt-4o",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock Converse Nova code interpreter via openai/ model - hosted tool carries no top-level name - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811 (round 14): Nova's nova_code_interpreter systemTool",
+                  "// stays nameless on the neutral tool (pin matching lives in the Bedrock",
+                  "// validator), so routing to an openai/ model emits no top-level name.",
+                  "// Assert the Converse response also surfaces the nova_code_interpreter",
+                  "// server_tool_use and nova_code_interpreter_result blocks so a dropped tool cannot pass.",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('Bedrock Converse nova_code_interpreter on openai/ model returns 200 without name error', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "  var j = {};",
+                  "  try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); }",
+                  "  pm.expect(j.error, 'unexpected error: ' + raw).to.be.undefined;",
+                  "  pm.expect(j.output && j.output.message, 'expected output.message: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.output.message.role, 'expected assistant role: ' + raw.slice(0, 300)).to.equal('assistant');",
+                  "  pm.expect(j.output.message.content, 'expected non-empty content: ' + raw.slice(0, 300)).to.be.an('array').and.not.be.empty;",
+                  "  var content = j.output.message.content;",
+                  "  var hasCodeUse = content.some(function (b) {",
+                  "    return b && b.toolUse && b.toolUse.name === 'nova_code_interpreter' && b.toolUse.type === 'server_tool_use';",
+                  "  });",
+                  "  var hasCodeResult = content.some(function (b) {",
+                  "    return b && b.toolResult && b.toolResult.type === 'nova_code_interpreter_result';",
+                  "  });",
+                  "  pm.expect(hasCodeUse, 'expected nova_code_interpreter server_tool_use in output.message.content: ' + raw.slice(0, 500)).to.be.true;",
+                  "  pm.expect(hasCodeResult, 'expected nova_code_interpreter_result in output.message.content: ' + raw.slice(0, 500)).to.be.true;",
+                  "  pm.expect(j.stopReason, 'expected stopReason: ' + raw.slice(0, 300)).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(j.usage, 'expected usage: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.usage.inputTokens, 'expected usage.inputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
+                  "  pm.expect(j.usage.outputTokens, 'expected usage.outputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Run Python code using the code execution tool to compute 127 * 389, then state the result.\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_code_interpreter\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"any\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 512\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/openai%2Fgpt-4o/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "openai%2Fgpt-4o",
+                "converse"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
