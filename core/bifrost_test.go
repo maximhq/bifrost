@@ -4356,13 +4356,16 @@ func TestPostHooksSkipPluginsWhosePreHookNeverRan(t *testing.T) {
 
 	t.Run("abandoned unary", func(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			close(started)
 			<-release
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
 		}))
-		defer server.Close()
+		t.Cleanup(server.Close)
+		defer releaseHandler()
 		order := &hookOrder{}
 		client := newStreamTestClient(t, oneWorkerOpenAIAccount(server.URL, 0),
 			newOrderedPlugin("a", "a", order), emptyShortCircuitPlugin{newOrderedPlugin("b", "b", order)}, newOrderedPlugin("c", "c", order))
@@ -4376,7 +4379,7 @@ func TestPostHooksSkipPluginsWhosePreHookNeverRan(t *testing.T) {
 		<-started
 		cancel()
 		<-done
-		close(release)
+		releaseHandler()
 		require.Eventually(t, func() bool {
 			return order.terminalCount() == 2
 		}, 5*time.Second, time.Millisecond)
@@ -4420,7 +4423,7 @@ func TestReloadProviderOverflowRunsAbandonedPostHooks(t *testing.T) {
 	inFlight := make(chan struct{}, 2)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		select {
@@ -4431,7 +4434,10 @@ func TestReloadProviderOverflowRunsAbandonedPostHooks(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
 	}))
-	defer server.Close()
+	// Register server close before newStreamTestClient's client.Shutdown so cleanup
+	// closes the handler via defer first, then shuts down the client, then closes the server.
+	t.Cleanup(server.Close)
+	defer releaseHandler()
 
 	account := NewMockAccount()
 	account.AddProviderWithBaseURL(schemas.OpenAI, 1, queuedCount, server.URL)
@@ -4484,7 +4490,7 @@ func TestReloadProviderOverflowRunsAbandonedPostHooks(t *testing.T) {
 	account.configs[schemas.OpenAI].ConcurrencyAndBufferSize.BufferSize = 1
 	require.NoError(t, client.ReloadProvider(schemas.OpenAI))
 
-	releaseOnce.Do(func() { close(release) })
+	releaseHandler()
 	<-leadDone
 
 	// Every one of the 1 + queuedCount requests must complete terminal post-hooks on c, b, a.
