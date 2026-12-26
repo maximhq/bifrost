@@ -81,6 +81,7 @@ var enterprisePlugins = []string{
 type Managers interface {
 	handlers.AgentManager
 	handlers.ConfigManager
+	handlers.FeatureFlagManager
 	handlers.GovernanceManager
 	handlers.MCPManager
 	handlers.PluginManager
@@ -1468,6 +1469,12 @@ func (s *BifrostHTTPServer) ReloadWebhookEndpoint(ctx context.Context, id string
 // the removal.
 func (s *BifrostHTTPServer) RemoveWebhookEndpoint(ctx context.Context, id string) error {
 	return s.removeRecord(ctx, livestore.KindWebhookEndpoint, id)
+}
+
+// ReloadFeatureFlag re-reads a toggled flag's saved override into the live store, which the flag
+// store reads. A server that embeds this one may override it to act after the refresh.
+func (s *BifrostHTTPServer) ReloadFeatureFlag(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindFeatureFlag, ID: id}}, opts...)
 }
 
 // EvictOauthTokenCacheByID drops the cached per-user MCP OAuth access token
@@ -3492,7 +3499,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if h, ok := CreateHandler(handlers.NewPromptsHandler(s.Config.ConfigStore, managers)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
-	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
+	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(managers, s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
 	// The client builds the relay runtime (RelaysConfig), only with a config store.

@@ -73,6 +73,9 @@ const KindPricingOverride Kind = "pricing_override"
 // KindWebhookEndpoint names the webhook endpoint collection.
 const KindWebhookEndpoint Kind = "webhook_endpoint"
 
+// KindFeatureFlag names the feature flag override collection.
+const KindFeatureFlag Kind = "feature_flag"
+
 // KindFolder, KindPrompt and KindPromptVersion name the prompt collections: folders, prompts, and
 // their versions with their messages.
 const (
@@ -123,6 +126,9 @@ type Collections struct {
 	// WebhookEndpoints holds every webhook endpoint, by ID and by name, for async job submissions
 	// and the delivery worker.
 	WebhookEndpoints *Collection[registry.WebhookEndpoint]
+	// FeatureFlags holds every saved feature flag override. The flag store (framework/featureflags)
+	// lays config.json's pins over them and the code defaults under them; read a flag through it.
+	FeatureFlags *Collection[registry.FeatureFlag]
 	// PromptVersions holds every prompt version, by prompt and number and as each prompt's latest;
 	// a prompt's refresh re-reads its versions and its removal removes them.
 	PromptVersions *Collection[registry.PromptVersion]
@@ -450,6 +456,13 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.WebhookEndpointsPage,
 		ByID: registry.WebhookEndpointsByID,
 	}, UniqueIndex(registry.WebhookEndpointByName, registry.WebhookEndpointName)); err != nil {
+		return nil, err
+	}
+	if c.FeatureFlags, err = s.Register(KindFeatureFlag, nil, Loader[registry.FeatureFlag]{
+		ID:   registry.FeatureFlagID,
+		Page: registry.FeatureFlagsPage,
+		ByID: registry.FeatureFlagsByID,
+	}); err != nil {
 		return nil, err
 	}
 	if c.Folders, err = s.Register(KindFolder, nil, Loader[registry.Folder]{
