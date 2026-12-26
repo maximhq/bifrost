@@ -3,8 +3,10 @@ package bedrock
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2927,7 +2929,7 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 	}
 
 	provider.logger.Debug("uploading file to s3: %s", s3Key)
-	latency, bifrostErr := provider.putS3Object(ctx, key, region, bucketName, s3Key, "application/octet-stream", request.File)
+	latency, bifrostErr := provider.putS3Object(ctx, key, region, bucketName, s3Key, "application/octet-stream", request.File, false)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -2952,46 +2954,89 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 }
 
 // putS3Object writes content to bucket/objectKey with the key's own credentials (static, its
-// assumed role, or the default chain, as every other signed call) through the key's S3 endpoint.
-// The bucket is checked first, before any credential is resolved, since it is part of the URL.
-func (provider *BedrockProvider) putS3Object(ctx *schemas.BifrostContext, key schemas.Key, region, bucket, objectKey, contentType string, content []byte) (time.Duration, *schemas.BifrostError) {
+// assumed role, or the default chain, as every other signed call) through the key's S3 endpoint,
+// the same one its reads use (s3URL). The bucket is checked first, before any credential is
+// resolved, since it is part of the URL. Every upload carries a signed SHA-256 checksum of its
+// body and names the algorithm, as the AWS SDK did, since S3 requires one on a bucket with Object
+// Lock default retention. retry marks the inline batch input, which the AWS SDK used to send: a
+// temporary failure (s3UploadTemporary) is tried up to s3UploadAttempts times. The PUT is
+// idempotent, so a retry writes the same object. A cancel, during a request or while waiting to
+// retry, returns RequestCancelled.
+func (provider *BedrockProvider) putS3Object(ctx *schemas.BifrostContext, key schemas.Key, region, bucket, objectKey, contentType string, content []byte, retry bool) (time.Duration, *schemas.BifrostError) {
 	if bucketErr := validateS3Bucket(bucket); bucketErr != nil {
 		return 0, bucketErr
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, s3URL(key, region, bucket, escapeS3KeyForURL(objectKey)), bytes.NewReader(content))
-	if err != nil {
-		return 0, providerUtils.NewBifrostOperationError("error creating request", err)
+	reqURL, attempts := s3URL(key, region, bucket, escapeS3KeyForURL(objectKey)), 1
+	if retry {
+		attempts = s3UploadAttempts
 	}
-	httpReq.Header.Set("Content-Type", contentType)
-	httpReq.ContentLength = int64(len(content))
-	if bifrostErr := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); bifrostErr != nil {
-		provider.logger.Error("error signing request: %s", bifrostErr.Error.Message)
-		return 0, bifrostErr
-	}
-	startTime := time.Now()
-	resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
-	latency := time.Since(startTime)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return latency, &schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}
+	sum := sha256.Sum256(content)
+	checksum := base64.StdEncoding.EncodeToString(sum[:])
+	var latency time.Duration
+	for attempt := 1; ; attempt++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(content))
+		if err != nil {
+			return 0, providerUtils.NewBifrostOperationError("error creating request", err)
 		}
-		return latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+		httpReq.Header.Set("Content-Type", contentType)
+		httpReq.Header.Set("x-amz-checksum-sha256", checksum)
+		httpReq.Header.Set("x-amz-sdk-checksum-algorithm", "SHA256")
+		httpReq.ContentLength = int64(len(content))
+		if bifrostErr := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); bifrostErr != nil {
+			provider.logger.Error("error signing request: %s", bifrostErr.Error.Message)
+			return 0, bifrostErr
+		}
+		startTime := time.Now()
+		resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
+		latency += time.Since(startTime)
+		if err != nil && errors.Is(err, context.Canceled) {
+			return latency, s3UploadCancelled(err)
+		}
+		var bifrostErr *schemas.BifrostError
+		temporary := err != nil
+		if err != nil {
+			bifrostErr = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+		} else {
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+				body, _ := io.ReadAll(resp.Body)
+				provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
+				bifrostErr = providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+				temporary = s3UploadTemporary(resp.StatusCode, body)
+			}
+			resp.Body.Close()
+		}
+		if bifrostErr == nil || !temporary || attempt == attempts {
+			return latency, bifrostErr
+		}
+		select {
+		case <-ctx.Done():
+			return latency, s3UploadCancelled(ctx.Err())
+		case <-time.After(time.Duration(attempt) * s3UploadRetryDelay):
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
-		return latency, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
-	}
-	return latency, nil
 }
+
+// s3UploadCancelled is the error an upload returns when its caller cancelled it, wrapping err (the
+// request's error or the context's) so errors.Is still finds context.Canceled.
+func s3UploadCancelled(err error) *schemas.BifrostError {
+	return &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: schemas.ErrRequestCancelled, Error: err}}
+}
+
+// s3UploadTemporary reports whether an S3 upload that answered status with body may succeed if
+// sent again: 429, any 5xx, or a 400 whose S3 error code is RequestTimeout (S3's answer to an
+// upload it stopped reading), the cases the AWS SDK retries. Any other answer is final.
+func s3UploadTemporary(status int, body []byte) bool {
+	if status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
+		return true
+	}
+	return status == http.StatusBadRequest && bytes.Contains(body, []byte("<Code>RequestTimeout</Code>"))
+}
+
+// s3UploadAttempts matches the AWS SDK's default attempt count for the inline batch upload.
+const s3UploadAttempts = 3
+
+// s3UploadRetryDelay is the wait before the second attempt; each later attempt waits one more.
+var s3UploadRetryDelay = 100 * time.Millisecond
 
 // FileList lists files in the S3 bucket used for Bedrock batch processing from all provided keys.
 // FileList lists S3 files using serial pagination across keys.
@@ -3553,7 +3598,7 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 			return nil, bucketErr
 		}
 		inputS3URI := fmt.Sprintf("s3://%s/%s", bucket, s3Key)
-		if _, bifrostErr := provider.putS3Object(ctx, key, region, bucket, s3Key, "application/jsonl", jsonlData); bifrostErr != nil {
+		if _, bifrostErr := provider.putS3Object(ctx, key, region, bucket, s3Key, "application/jsonl", jsonlData, true); bifrostErr != nil {
 			return nil, bifrostErr
 		}
 

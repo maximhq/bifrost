@@ -5,10 +5,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -2273,5 +2276,220 @@ func BenchmarkBedrockCallerStorageKeys(b *testing.B) {
 				_ = provider.CallerStorageKeys(ctx, tc.req, tc.keys)
 			}
 		})
+	}
+}
+
+// scriptedTransport records the method and URL of each request and answers from answer (called
+// with the request and how many requests with the same method came before it), with no network.
+type scriptedTransport struct {
+	mu     sync.Mutex
+	seen   []string
+	counts map[string]int
+	answer func(r *http.Request, n int) (int, string)
+}
+
+// RoundTrip records r and returns the scripted answer.
+func (s *scriptedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	if s.counts == nil {
+		s.counts = map[string]int{}
+	}
+	n := s.counts[r.Method]
+	s.counts[r.Method]++
+	s.seen = append(s.seen, r.Method+" "+r.URL.String())
+	s.mu.Unlock()
+	status, body := s.answer(r, n)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: r}, nil
+}
+
+// requests returns the recorded "METHOD URL" lines.
+func (s *scriptedTransport) requests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.seen)
+}
+
+// scriptedProvider returns a Bedrock provider whose every request goes to transport.
+func scriptedProvider(t *testing.T, transport *scriptedTransport) *BedrockProvider {
+	t.Helper()
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 5}}
+	config.CheckAndSetDefaults()
+	provider, err := NewBedrockProvider(config, noopLogger{})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: transport}
+	return provider
+}
+
+// The inline batch input goes to the same S3 endpoint as every other S3 call the key makes (file
+// reads, deletes, batch result reads): the key's own S3 endpoint when it sets one, else the
+// public host of its region. The AWS endpoint environment variables are not read, so the input is
+// never written somewhere the key's reads do not look.
+func TestBedrockInlineBatchUploadGoesWhereTheKeysReadsGo(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env      map[string]string
+		endpoint string
+		want     string
+	}{
+		"AWS_ENDPOINT_URL_S3 is not read": {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9"}, want: "https://team-files.s3.us-east-1.amazonaws.com/"},
+		"AWS_ENDPOINT_URL is not read":    {env: map[string]string{"AWS_ENDPOINT_URL": "https://s3.internal.example/"}, want: "https://team-files.s3.us-east-1.amazonaws.com/"},
+		"the key's S3 endpoint":           {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9"}, endpoint: "s3.vpce.example", want: "https://team-files.s3.vpce.example/"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, v := range []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"} {
+				t.Setenv(v, tc.env[v])
+			}
+			transport := &scriptedTransport{answer: func(*http.Request, int) (int, string) {
+				return http.StatusForbidden, "<Error><Code>AccessDenied</Code></Error>"
+			}}
+			key := s3KeyWithBatchConfig(t, "k", "AKIASTATIC", "")
+			if tc.endpoint != "" {
+				key.BedrockKeyConfig.Endpoints = &schemas.BedrockEndpoints{S3: schemas.NewSecretVar(tc.endpoint)}
+			}
+			req := storageBatchRequest("", "s3://team-files/out/")
+			req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+			_, bifrostErr := scriptedProvider(t, transport).BatchCreate(testBedrockCtx(), key, req)
+			require.NotNil(t, bifrostErr)
+			sent := transport.requests()
+			require.Len(t, sent, 1, "a 403 is not retried")
+			assert.True(t, strings.HasPrefix(sent[0], "PUT "+tc.want), "upload went to %s, want %s...", sent[0], tc.want)
+			assert.True(t, strings.HasPrefix(sent[0], "PUT "+s3URL(key, "us-east-1", "team-files", "")), "the upload and the key's reads use one endpoint: %s", sent[0])
+		})
+	}
+}
+
+// The AWS SDK retried a temporary S3 failure; the inline batch input keeps that: a 503 then a 200
+// uploads the same object twice and creates exactly one job. A failure that is not temporary is
+// not retried, and three temporary failures stop before any job is created.
+func TestBedrockInlineBatchUploadRetriesATemporaryFailure(t *testing.T) {
+	delay := s3UploadRetryDelay
+	s3UploadRetryDelay = time.Millisecond
+	t.Cleanup(func() { s3UploadRetryDelay = delay })
+	t.Setenv("AWS_ENDPOINT_URL_S3", "")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	type answer struct {
+		status int
+		body   string
+	}
+	runAnswers := func(puts ...answer) ([]string, *schemas.BifrostError) {
+		transport := &scriptedTransport{answer: func(r *http.Request, n int) (int, string) {
+			if r.Method == http.MethodPut {
+				a := puts[min(n, len(puts)-1)]
+				return a.status, a.body
+			}
+			return http.StatusOK, `{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/abc"}`
+		}}
+		req := storageBatchRequest("", "s3://team-files/out/")
+		req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+		_, bifrostErr := scriptedProvider(t, transport).BatchCreate(testBedrockCtx(), s3KeyWithBatchConfig(t, "k", "AKIASTATIC", ""), req)
+		return transport.requests(), bifrostErr
+	}
+	run := func(putStatuses ...int) ([]string, *schemas.BifrostError) {
+		puts := make([]answer, len(putStatuses))
+		for i, status := range putStatuses {
+			puts[i] = answer{status: status}
+		}
+		return runAnswers(puts...)
+	}
+	count := func(sent []string, prefix string) int {
+		n := 0
+		for _, line := range sent {
+			if strings.HasPrefix(line, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+	sent, bifrostErr := run(http.StatusServiceUnavailable, http.StatusOK)
+	require.Nil(t, bifrostErr, "%+v", bifrostErr)
+	assert.Equal(t, 2, count(sent, "PUT "), "%v", sent)
+	assert.Equal(t, 1, count(sent, "POST "), "exactly one job: %v", sent)
+
+	sent, bifrostErr = run(http.StatusForbidden)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{1, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+
+	sent, bifrostErr = run(http.StatusInternalServerError)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{s3UploadAttempts, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+
+	// S3 answers a slow upload with 400 RequestTimeout, which the AWS SDK retries by its code; any
+	// other 400 is not retried.
+	sent, bifrostErr = runAnswers(answer{http.StatusBadRequest, "<Error><Code>RequestTimeout</Code><Message>Your socket connection to the server was not read from or written to within the timeout period.</Message></Error>"}, answer{status: http.StatusOK})
+	require.Nil(t, bifrostErr, "%+v", bifrostErr)
+	assert.Equal(t, []int{2, 1}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+
+	sent, bifrostErr = runAnswers(answer{http.StatusBadRequest, "<Error><Code>InvalidArgument</Code></Error>"})
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{1, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+}
+
+// A caller who cancels while the upload waits to retry gets RequestCancelled, not the S3 failure
+// that started the wait, and no further PUT is sent.
+func TestBedrockInlineBatchUploadCancelledDuringItsRetryWait(t *testing.T) {
+	delay := s3UploadRetryDelay
+	s3UploadRetryDelay = time.Minute
+	t.Cleanup(func() { s3UploadRetryDelay = delay })
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	transport := &scriptedTransport{answer: func(r *http.Request, _ int) (int, string) {
+		if r.Method == http.MethodPut {
+			time.AfterFunc(10*time.Millisecond, cancel)
+		}
+		return http.StatusServiceUnavailable, "<Error><Code>SlowDown</Code></Error>"
+	}}
+	req := storageBatchRequest("", "s3://team-files/out/")
+	req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+	done := make(chan *schemas.BifrostError, 1)
+	go func() {
+		_, bifrostErr := scriptedProvider(t, transport).BatchCreate(ctx, s3KeyWithBatchConfig(t, "k", "AKIASTATIC", ""), req)
+		done <- bifrostErr
+	}()
+	var bifrostErr *schemas.BifrostError
+	select {
+	case bifrostErr = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the upload kept waiting after its request was cancelled")
+	}
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.Error)
+	require.NotNil(t, bifrostErr.Error.Type)
+	assert.Equal(t, schemas.RequestCancelled, *bifrostErr.Error.Type)
+	assert.ErrorIs(t, bifrostErr.Error.Error, context.Canceled)
+	sent := transport.requests()
+	require.Len(t, sent, 1, "no PUT after the cancel: %v", sent)
+	assert.True(t, strings.HasPrefix(sent[0], "PUT "), sent[0])
+}
+
+// Every S3 upload carries a SHA-256 checksum of its body and names the algorithm, both signed, as
+// the AWS SDK sent them: S3 requires one on a bucket with Object Lock default retention.
+func TestBedrockS3UploadsCarryASignedChecksum(t *testing.T) {
+	type put struct{ checksum, algorithm, signed, body string }
+	var puts []put
+	var mu sync.Mutex
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			puts = append(puts, put{r.Header.Get("x-amz-checksum-sha256"), r.Header.Get("x-amz-sdk-checksum-algorithm"), r.Header.Get("Authorization"), string(body)})
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(ts.Close)
+	provider := newTestProviderWithServer(t, ts)
+	key := s3KeyWithBatchConfig(t, "k", "AKIASTATIC", "")
+	_, _ = provider.FileUpload(testBedrockCtx(), key, &schemas.BifrostFileUploadRequest{Provider: schemas.Bedrock, Filename: "a.bin", File: []byte("file body"),
+		StorageConfig: &schemas.FileStorageConfig{S3: &schemas.S3StorageConfig{Bucket: "team-files"}}})
+	req := storageBatchRequest("", "s3://team-files/out/")
+	req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+	_, _ = provider.BatchCreate(testBedrockCtx(), key, req)
+	require.Len(t, puts, 2)
+	for _, p := range puts {
+		sum := sha256.Sum256([]byte(p.body))
+		assert.Equal(t, base64.StdEncoding.EncodeToString(sum[:]), p.checksum)
+		assert.Equal(t, "SHA256", p.algorithm)
+		assert.Contains(t, p.signed, "x-amz-checksum-sha256")
+		assert.Contains(t, p.signed, "x-amz-sdk-checksum-algorithm")
 	}
 }
