@@ -40,18 +40,14 @@ const (
 	KindMCPUserDiscoveryContent Kind = "mcp_user_discovery_content"
 )
 
-// Governance kinds: virtual keys, the teams and customers they sit under, the budgets and rate
-// limits those hold, limits with their windows, the raised caps of consumers on those windows,
-// model configs, and virtual MCPs.
+// Governance kinds: virtual keys, the teams and customers they sit under, limits with their windows, the raised caps of
+// consumers on those windows, and virtual MCPs.
 const (
 	KindVirtualKey    Kind = "virtual_key"
 	KindTeam          Kind = "team"
 	KindCustomer      Kind = "customer"
-	KindBudget        Kind = "budget"
-	KindRateLimit     Kind = "rate_limit"
 	KindLimit         Kind = "limit"
 	KindLimitOverride Kind = "limit_override"
-	KindModelConfig   Kind = "model_config"
 	KindVirtualMCP    Kind = "virtual_mcp"
 )
 
@@ -113,11 +109,8 @@ type Collections struct {
 	VirtualKeys        *Collection[registry.VirtualKey]
 	Teams              *Collection[registry.Team]
 	Customers          *Collection[registry.Customer]
-	Budgets            *Collection[registry.Budget]
-	RateLimits         *Collection[registry.RateLimit]
 	Limits             *Collection[registry.Limit]         // every limit, each with its windows
 	LimitOverrides     *Collection[registry.LimitOverride] // the raised caps of consumers
-	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
 	Relays             *Collection[registry.Relay]  // every relay by name, its secrets decrypted
@@ -152,7 +145,7 @@ type Collections struct {
 // loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
-		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.Limits)+len(fc.PricingOverrides)+len(fc.Plugins))
+		len(fc.Customers)+len(fc.Limits)+len(fc.PricingOverrides)+len(fc.Plugins))
 	for _, p := range fc.Providers {
 		recs = append(recs, Rec(c.Providers, p))
 	}
@@ -167,15 +160,6 @@ func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	}
 	for _, cu := range fc.Customers {
 		recs = append(recs, Rec(c.Customers, cu))
-	}
-	for _, b := range fc.Budgets {
-		recs = append(recs, Rec(c.Budgets, b))
-	}
-	for _, r := range fc.RateLimits {
-		recs = append(recs, Rec(c.RateLimits, r))
-	}
-	for _, m := range fc.ModelConfigs {
-		recs = append(recs, Rec(c.ModelConfigs, m))
 	}
 	for _, l := range fc.Limits {
 		recs = append(recs, Rec(c.Limits, l))
@@ -244,7 +228,7 @@ func New(opts ...StoreOption) (*Store, error) {
 	s := newStore()
 	s.kindOptions = o.kinds
 	s.hooks = o.hooks
-	cols, err := registerCollections(s, &o)
+	cols, err := registerCollections(s)
 	if err != nil {
 		return nil, err
 	}
@@ -342,13 +326,11 @@ func LimitConsumer(consumer Kind, consumerType string, recordID, consumerID func
 	}, Cascade)
 }
 
-// storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
-// (LimitOwners), the options it adds to kinds (KindOptions) and the hooks the store calls as its
-// memory changes (WithHooks).
+// storeOptions holds what the StoreOptions given to New set: the options a build adds to kinds
+// (KindOptions) and the hooks the store calls as its memory changes (WithHooks).
 type storeOptions struct {
-	limits registry.LimitReads
-	kinds  map[Kind][]any
-	hooks  []Hook
+	kinds map[Kind][]any
+	hooks []Hook
 }
 
 // WithHooks gives the store hooks, which it calls as Hook says for as long as it lives; they cannot
@@ -377,25 +359,9 @@ func KindOptions[T any](kind Kind, opts ...Option[T]) StoreOption {
 	}
 }
 
-// LimitOwners adds a build's own owners of budgets and rate limits to the ones the registry knows,
-// for a build whose own entities hold limits. Every read of budgets and rate limits reads them in
-// the same query as the registry's own, and a limit no holder the registry knows holds is calendar
-// aligned when one of these owners holds it with its flag on. An owner that names a Parent makes
-// its limits children of that kind, which the build registers: a refresh of a holder re-reads the
-// limits it holds, keeps one that moved to another holder of the kind, drops one no holder of the
-// kind holds any more, and removing a holder removes its limits (Cascade), as for a key or a team.
-// New fails on owners registry.LimitReads cannot link, and LoadAll on a Parent no collection
-// registers. A read that fails, these owners' part included, fails the load or the refresh, so the
-// records stay as they were.
-func LimitOwners(budgets, rateLimits []registry.LimitOwner) StoreOption {
-	return func(o *storeOptions) {
-		o.limits = registry.LimitReads{BudgetOwners: budgets, RateLimitOwners: rateLimits}
-	}
-}
-
 // registerCollections registers the collection of each config store table on s, with the
 // registry's reads as its loader.
-func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
+func registerCollections(s *Store) (*Collections, error) {
 	c := &Collections{}
 	var err error
 	if c.grantSets, err = s.RegisterInterned[registry.GrantSet](KindGrantSet, func(g *registry.GrantSet) Hash { return Hash(g.PoolKey()) }); err != nil {
@@ -432,7 +398,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	if err := registerMCPUserDiscoveries(s, c); err != nil {
 		return nil, err
 	}
-	if err := registerGovernance(s, c, o); err != nil {
+	if err := registerGovernance(s, c); err != nil {
 		return nil, err
 	}
 	if c.Agents, err = s.Register(KindAgent, nil, Loader[registry.Agent]{
@@ -622,18 +588,16 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 	s.Views.routerRankingGroups.Put(routerRankingGroupsKey, groups)
 }
 
-// registerGovernance registers the governance collections on s. A limit follows its holder: a
-// refresh of a model config re-reads the budgets and rate limits it holds, one of a key, team or customer its limits
-// with windows, and removing the holder removes them. Keys and teams keep their records when the team or customer above
-// them is removed, re-read with the reference cleared. Every read of keys goes through o's keyReads, interning the
-// keys' grant sets, at most DefaultReadBatch keys at a time, since each key read binds the keys' IDs
-// again in its grant preloads; and every read of budgets and rate limits reads o's limit owners with
-// the registry's own. Limits (KindLimit) are read with their windows, found by a
+// registerGovernance registers the governance collections on s. A limit follows its owner: a refresh of a key, a team or
+// a customer re-reads its limits and removing it removes them. Keys and teams keep their records when the team or
+// customer above them is removed, re-read with the reference cleared. A read of keys interns their grant sets and takes
+// at most DefaultReadBatch keys at a time, since it binds the keys' IDs again in its grant preloads.
+// Limits (KindLimit) are read with their windows, found by a
 // window's ID through registry.LimitByWindow and an owner's through registry.LimitByScope, and go with the provider they name; a build whose own kinds
 // own limits links them with LimitScope. The raised caps of template
 // consumers (KindLimitOverride) are records of their own, children of their limit: raising one consumer's cap
 // reads one record, and a limit's refresh re-reads the ones on it, some of which its write may have ended.
-func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
+func registerGovernance(s *Store, c *Collections) error {
 	var err error
 	if c.Customers, err = s.Register(KindCustomer, nil, Loader[registry.Customer]{
 		ID:   registry.CustomerID,
@@ -670,43 +634,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	}, keyOpts...); err != nil {
 		return err
 	}
-	if c.ModelConfigs, err = s.Register(KindModelConfig, []Kind{KindBudget, KindRateLimit}, Loader[registry.ModelConfig]{
-		ID:   registry.ModelConfigID,
-		Page: registry.ModelConfigsPage,
-		ByID: registry.ModelConfigsByID,
-	},
-		MultiIndex(registry.ModelConfigByScope, func(m *registry.ModelConfig) []string { return []string{registry.ModelConfigScope(m)} }),
-		References(KindProvider, registry.ModelConfigProviders, Cascade),
-	); err != nil {
-		return err
-	}
-	// The limits of a build's owner with a Parent are children of that kind too.
-	budgetLinks, err := o.limits.BudgetLinks()
-	if err != nil {
-		return err
-	}
-	rateLimitLinks, err := o.limits.RateLimitLinks()
-	if err != nil {
-		return err
-	}
-	if c.Budgets, err = s.Register(KindBudget, nil, Loader[registry.Budget]{
-		ID:   registry.BudgetID,
-		Page: o.limits.BudgetsPage,
-		ByID: o.limits.BudgetsByID,
-	}, append([]Option[registry.Budget]{
-		ChildOf(KindModelConfig, registry.BudgetModelConfigID, o.limits.BudgetsByModelConfigs, Cascade),
-	}, buildLimitLinks(budgetLinks)...)...); err != nil {
-		return err
-	}
-	if c.RateLimits, err = s.Register(KindRateLimit, nil, Loader[registry.RateLimit]{
-		ID:   registry.RateLimitID,
-		Page: o.limits.RateLimitsPage,
-		ByID: o.limits.RateLimitsByID,
-	}, append([]Option[registry.RateLimit]{
-		ChildOf(KindModelConfig, registry.RateLimitModelConfigID, o.limits.RateLimitsByModelConfigs, Cascade),
-	}, buildLimitLinks(rateLimitLinks)...)...); err != nil {
-		return err
-	}
 	if c.Limits, err = s.Register(KindLimit, nil, Loader[registry.Limit]{
 		ID:   registry.LimitID,
 		Page: registry.LimitsPage,
@@ -739,16 +666,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		return err
 	}
 	return nil
-}
-
-// buildLimitLinks declares each link of the limits a build's own kinds hold as a ChildIDsOf link,
-// removed with its holder.
-func buildLimitLinks[T any](links []registry.LimitLink[T]) []Option[T] {
-	opts := make([]Option[T], 0, len(links))
-	for _, l := range links {
-		opts = append(opts, ChildIDsOf(Kind(l.Parent), l.ParentID, l.ChildIDs, Cascade))
-	}
-	return opts
 }
 
 // registerMCPUserDiscoveries registers the per-user MCP discoveries: bindings keyed by caller and

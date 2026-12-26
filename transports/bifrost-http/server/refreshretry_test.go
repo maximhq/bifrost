@@ -347,8 +347,8 @@ func TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails(t *testing.T) 
 			},
 			held: func(server *BifrostHTTPServer) bool {
 				_, provider := server.Config.LiveStore.Collections.Providers.Get("openai")
-				_, modelConfig := server.Config.LiveStore.Collections.ModelConfigs.Get("mc-openai")
-				return provider || modelConfig
+				_, limit := server.Config.LiveStore.Collections.Limits.Get("mc-openai")
+				return provider || limit
 			},
 			stale: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) bool {
 				vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")

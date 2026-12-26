@@ -18,8 +18,7 @@ import (
 )
 
 // governanceDB returns a SQLite config store holding a team with a limit with windows, two keys under it, and three
-// limits of the first key: its own, one on a provider and one on a model. It also holds a project's model config with a
-// budget and a rate limit.
+// limits of the first key: its own, one on a provider and one on a model.
 func governanceDB(t *testing.T) configstore.ConfigStore {
 	t.Helper()
 	ctx := context.Background()
@@ -38,22 +37,18 @@ func governanceDB(t *testing.T) configstore.ConfigStore {
 		}
 	}
 	limit := func(requests int64) *int64 { return &requests }
-	window := "1m"
 	cost := func(amount float64) *float64 { return &amount }
 	ref := func(s string) *string { return &s }
 	create(
-		&tables.TableRateLimit{ID: "rl-mc", RequestMaxLimit: limit(3), RequestResetDuration: &window},
 		&tables.TableTeam{ID: "team-1", Name: "Platform"},
 		&tables.TableVirtualKey{ID: "vk-1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), TeamID: ref("team-1")},
 		&tables.TableVirtualKey{ID: "vk-2", Name: "two", Value: *schemas.NewSecretVar("sk-2"), TeamID: ref("team-1")},
-		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ref("p-1"), RateLimitID: ref("rl-mc")},
 	)
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}}
 	create(pc)
 	create(
 		&tables.TableLimit{ID: "l-team", Scope: tables.LimitScopeTeam, ScopeID: ref("team-1"), Model: "*"},
 		&tables.TableLimitWindow{ID: "w-team", LimitID: "l-team", ResetPeriod: "1d", MaxCost: cost(10), MaxRequests: limit(1)},
-		&tables.TableBudget{ID: "b-mc", MaxLimit: 40, ResetDuration: "1d", ModelConfigID: ref("mc-1")},
 	)
 	for _, l := range []struct {
 		id, model string
@@ -112,7 +107,7 @@ func TestRefreshOfKeyRereadsItsLimits(t *testing.T) {
 }
 
 // TestRemoveOfKeyDropsWhatItHolds checks that a Remove ref of a key drops its limits, those on a provider or a model
-// included, while the team's records, the project's and the other key stay.
+// included, while the team's limit and the other key stay.
 func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	ctx := context.Background()
 	s := loadedGovernance(t, governanceDB(t).DB())
@@ -125,8 +120,6 @@ func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	require.False(t, ok)
 	require.Empty(t, keyLimits(s, "vk-1"))
 	_, ok = cols.VirtualKeys.Get("vk-2")
-	require.True(t, ok)
-	_, ok = cols.Budgets.Get("b-mc")
 	require.True(t, ok)
 	_, ok = cols.Limits.Get("l-team")
 	require.True(t, ok)
@@ -191,62 +184,6 @@ func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	_, ok = cols.Limits.Get("l-team")
 	require.False(t, ok, "the team's limit goes with it")
 	require.Len(t, keyLimits(s, "vk-1"), 3, "the keys' own limits stay")
-}
-
-// TestLimitOwnersFlagUnheldLimits checks that a store built with LimitOwners reads the owners a
-// build adds with the registry's own: a budget or rate limit no registry holder holds is calendar
-// aligned when one of the build's owners holds it with its flag on, on the load and on a refresh; a
-// limit a registry holder holds keeps that holder's flag whatever the build's owners say; and a read
-// of the build's owners that fails fails the refresh, leaving the record as it was.
-func TestLimitOwnersFlagUnheldLimits(t *testing.T) {
-	ctx := context.Background()
-	store := governanceDB(t)
-	db := store.DB()
-	window := "1m"
-	requests := int64(5)
-	require.NoError(t, db.Exec("CREATE TABLE build_limit_owners (id VARCHAR(64) PRIMARY KEY, budget_id VARCHAR(64), rate_limit_id VARCHAR(64), calendar_aligned BOOLEAN NOT NULL)").Error)
-	owner := func(id, budgetID, rateLimitID string, aligned bool) {
-		t.Helper()
-		require.NoError(t, db.Exec("INSERT INTO build_limit_owners (id, budget_id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?, ?)", id, budgetID, rateLimitID, aligned).Error)
-	}
-	rolling := "config-build-rolling"
-	require.NoError(t, db.Create(&tables.TableModelConfig{ID: rolling, ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: &rolling}).Error)
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-owned", MaxLimit: 1, ResetDuration: "1d"}).Error)
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-plain", MaxLimit: 1, ResetDuration: "1d"}).Error)
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-config", MaxLimit: 1, ResetDuration: "1d", ModelConfigID: &rolling}).Error)
-	require.NoError(t, db.Create(&tables.TableRateLimit{ID: "rl-build-owned", RequestMaxLimit: &requests, RequestResetDuration: &window}).Error)
-	owner("o-1", "b-build-owned", "", false)
-	owner("o-2", "b-build-owned", "rl-build-owned", true)
-	owner("o-3", "b-build-config", "", true)
-
-	budgetOwners := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.budget_id", Calendar: "o.calendar_aligned"}}
-	rateLimitOwners := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned"}}
-	s, err := New(LimitOwners(budgetOwners, rateLimitOwners))
-	require.NoError(t, err)
-	t.Cleanup(s.Close)
-	require.NoError(t, s.LoadAll(ctx, db))
-	cols := s.Collections
-
-	budgetAligned := func(id string) bool {
-		b, ok := cols.Budgets.Get(id)
-		require.True(t, ok, id)
-		return b.IsCalendarAligned
-	}
-	require.True(t, budgetAligned("b-build-owned"), "an unheld budget an aligned owner holds is calendar aligned")
-	require.False(t, budgetAligned("b-build-plain"))
-	require.False(t, budgetAligned("b-build-config"), "a model config's budget takes its config's flag, not a build owner's")
-	r, ok := cols.RateLimits.Get("rl-build-owned")
-	require.True(t, ok)
-	require.True(t, r.IsCalendarAligned)
-
-	require.NoError(t, db.Exec("UPDATE build_limit_owners SET calendar_aligned = ? WHERE id = ?", false, "o-2").Error)
-	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindBudget, ID: "b-build-owned"}}))
-	require.False(t, budgetAligned("b-build-owned"), "a refresh reads the owners again")
-
-	require.NoError(t, db.Exec("UPDATE build_limit_owners SET calendar_aligned = ? WHERE id = ?", true, "o-2").Error)
-	require.NoError(t, db.Exec("DROP TABLE build_limit_owners").Error)
-	require.Error(t, s.Refresh(ctx, []Ref{{Kind: KindBudget, ID: "b-build-owned"}}))
-	require.False(t, budgetAligned("b-build-owned"), "a failed read leaves the record as it was")
 }
 
 // TestKeysShareTheirGrantSet checks that keys granted the same things hold one grant set, that a

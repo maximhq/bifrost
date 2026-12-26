@@ -866,7 +866,7 @@ func (s *BifrostHTTPServer) ModelConfigIndexKey(model string, provider *string) 
 // own context, since it does not inherit the caller's context.
 const modelConfigReloadReadTimeout = 30 * time.Second
 
-// ReloadModelConfig brings a written model config into memory, with its budgets and rate limit, as
+// ReloadModelConfig brings a written model config into memory, as the limit it is stored as, the way
 // ReloadTeam brings a team; a handler that answers with the config reads its row itself after the
 // reload. The row is read first, through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
 // The live store is refreshed even without the governance plugin, whose absence is still the error
@@ -885,7 +885,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		readCtx, cancel = context.WithDeadline(readCtx, deadline)
 		defer cancel()
 	}
-	modelConfig, err := lib.ReadDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
+	_, err := lib.ReadDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
 		// Each read is bounded on its own, so one that stalls ends even without a caller deadline.
 		ctx, cancel := context.WithTimeout(ctx, modelConfigReloadReadTimeout)
 		defer cancel()
@@ -896,19 +896,15 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	kind := livestore.KindModelConfig
-	if modelConfig != nil && configstore.ModelConfigsAreLimits(modelConfig.Scope) {
-		kind = livestore.KindLimit
-		if pluginErr == nil {
-			if err := s.loadLimitUsage(readCtx, governancePlugin.GetGovernanceStore(), func(ctx context.Context, db *gorm.DB) ([]*registry.Limit, error) {
-				return registry.LimitsByID(ctx, db, []string{id})
-			}, opts...); err != nil {
-				logger.Error("failed to load the usage of model config %s: %v", id, err)
-				return &lib.SavedNotAppliedError{Err: err}
-			}
+	if pluginErr == nil {
+		if err := s.loadLimitUsage(readCtx, governancePlugin.GetGovernanceStore(), func(ctx context.Context, db *gorm.DB) ([]*registry.Limit, error) {
+			return registry.LimitsByID(ctx, db, []string{id})
+		}, opts...); err != nil {
+			logger.Error("failed to load the usage of model config %s: %v", id, err)
+			return &lib.SavedNotAppliedError{Err: err}
 		}
 	}
-	refreshErr := s.refreshRow(readCtx, kind, id, opts...)
+	refreshErr := s.refreshRow(readCtx, livestore.KindLimit, id, opts...)
 	if pluginErr != nil {
 		return pluginErr
 	}
@@ -963,10 +959,10 @@ func (s *BifrostHTTPServer) loadLimitUsage(ctx context.Context, store governance
 	return err
 }
 
-// RemoveModelConfig drops a deleted model config from memory, without reading its row, with its budgets and rate limit,
-// or its windows when it was stored as a limit; see removeGoverned.
+// RemoveModelConfig drops the limit a deleted model config was stored as from memory, with its windows and without
+// reading its row; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) error {
-	return errors.Join(s.removeGoverned(ctx, livestore.KindModelConfig, id), s.removeGoverned(ctx, livestore.KindLimit, id))
+	return s.removeGoverned(ctx, livestore.KindLimit, id)
 }
 
 // ReloadProvider makes memory and the runtime follow a provider write the caller committed, an add

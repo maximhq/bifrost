@@ -15,12 +15,11 @@ func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
 	insert(t, db,
-		rateLimitRow("rl-team", 1), rateLimitRow("rl-cust", 2),
 		&tables.TableCustomer{ID: "cust-c", Name: "Charlie"},
-		&tables.TableCustomer{ID: "cust-a", Name: "Alpha", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
+		&tables.TableCustomer{ID: "cust-a", Name: "Alpha", CalendarAligned: true},
 		&tables.TableCustomer{ID: "cust-b", Name: "Bravo"},
 		&tables.TableTeam{ID: "team-c", Name: "Core", DisableContentLogging: ptr(false)},
-		&tables.TableTeam{ID: "team-a", Name: "Apps", CustomerID: ptr("cust-a"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
+		&tables.TableTeam{ID: "team-a", Name: "Apps", CustomerID: ptr("cust-a"), CalendarAligned: true, DisableContentLogging: ptr(true)},
 		&tables.TableTeam{ID: "team-b", Name: "Billing", CustomerID: ptr("cust-a")},
 	)
 

@@ -10,7 +10,6 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -119,42 +118,22 @@ func TestAgentsByNameReadsMoreNamesThanTheParameterLimit(t *testing.T) {
 	require.Equal(t, "alpha", rows[0].Name)
 }
 
-// TestLimitReadsReadMoreIDsThanTheParameterLimit checks that every budget and rate limit reader,
-// by ID and by holder, still reads the limits that exist when it is given more IDs than one
-// statement may bind, the holder reads that filter a holder table in a subquery included.
+// TestLimitReadsReadMoreIDsThanTheParameterLimit checks that reading limits by ID and by owner still reads the ones that
+// exist, with their windows, when it is given more IDs than one statement may bind.
 func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
-	limitHolders(t, db)
-	var lr LimitReads
-	budgetReads := []struct {
-		name string
-		read func(context.Context, *gorm.DB, []string) ([]*Budget, error)
-		id   string
-		want []string
-	}{
-		{"by ID", lr.BudgetsByID, "b-mc", []string{"b-mc"}},
-		{"by model configs", lr.BudgetsByModelConfigs, "mc-a", []string{"b-mc"}},
-	}
-	for _, c := range budgetReads {
-		rows, err := c.read(ctx, db, withMissingIDs(c.id))
-		require.NoError(t, err, "budgets %s", c.name)
-		require.ElementsMatch(t, c.want, budgetIDsOf(rows), "budgets %s", c.name)
-	}
-	rateLimitReads := []struct {
-		name string
-		read func(context.Context, *gorm.DB, []string) ([]*RateLimit, error)
-		id   string
-		want []string
-	}{
-		{"by ID", lr.RateLimitsByID, "rl-mc", []string{"rl-mc"}},
-		{"by model configs", lr.RateLimitsByModelConfigs, "mc-a", []string{"rl-mc"}},
-	}
-	for _, c := range rateLimitReads {
-		rows, err := c.read(ctx, db, withMissingIDs(c.id))
-		require.NoError(t, err, "rate limits %s", c.name)
-		require.ElementsMatch(t, c.want, rateLimitIDsOf(rows), "rate limits %s", c.name)
-	}
+	insert(t, db,
+		&tables.TableLimit{ID: "l-key", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-a")},
+		&tables.TableLimitWindow{ID: "w-key", LimitID: "l-key", ResetPeriod: "1d", MaxCost: ptr(1.0)},
+	)
+	want := map[string][]string{"l-key": {"w-key"}}
+	byID, err := LimitsByID(ctx, db, withMissingIDs("l-key"))
+	require.NoError(t, err)
+	require.Equal(t, want, limitWindowIDs(byID))
+	byOwner, err := LimitsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, withMissingIDs("vk-a"))
+	require.NoError(t, err)
+	require.Equal(t, want, limitWindowIDs(byOwner))
 }
 
 // TestModelRoutersByIDReadsMoreRoutersThanTheParameterLimit checks that a refresh of more model
