@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "SearchApi",
+      "description": "Connect AI tools to SearchApi for Google web search, Maps, Shopping, Flights, Hotels, News, Scholar, Jobs and Trends, plus Bing, YouTube and Amazon results. Hosted remotely by SearchApi.",
+      "category": "Search",
+      "connection_type": "http",
+      "connection_url": "https://www.searchapi.io/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://www.searchapi.io/integrations/mcp",
+      "publisher": "SearchApi",
+      "tags": [
+        "searchapi",
+        "search",
+        "web-search",
+        "google",
+        "serp"
+      ],
+      "icon_url": "/images/mcp-servers/searchapi.svg"
     }
   ]
 }
