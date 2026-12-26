@@ -54,10 +54,10 @@ type cacheState struct {
 	// addStreamingResponse and trigger a duplicate write at the same
 	// directCacheID (Weaviate 422 "id already exists").
 	ShortCircuited bool
-	writeSkipped   atomic.Bool // sticky write-skip flag set by PostLLMHook for this attempt
-	ctxBound       bool        // true when bound to a request BifrostContext by PreLLMHook
-	requestID      string      // request ID under which this state was published in cacheStates
-	streamKey      string      // per-attempt key in streamAccumulators, isolated from duplicate request IDs
+	writeSkipped   atomic.Bool             // sticky write-skip flag set by PostLLMHook for this attempt
+	ownerRoot      *schemas.BifrostContext // root BifrostContext that owns this bound state (nil for unbound test states)
+	requestID      string                  // request ID under which this state was published in cacheStates
+	streamKey      string                  // per-attempt key in streamAccumulators, isolated from duplicate request IDs
 
 	CreatedAt time.Time
 }
@@ -69,7 +69,7 @@ func (s *cacheState) accumulatorKey(requestID string) string {
 	if s == nil {
 		return ""
 	}
-	if s.ctxBound {
+	if s.ownerRoot != nil {
 		return s.streamKey
 	}
 	return requestID
@@ -111,7 +111,7 @@ func (p *Plugin) nextStreamKey(requestID string) string {
 // allocating a unique per-attempt key on the first stream accumulator use so
 // unary requests and cache hits avoid extra allocations.
 func (p *Plugin) ensureAccumulatorKey(state *cacheState, requestID string) string {
-	if state == nil || !state.ctxBound {
+	if state == nil || state.ownerRoot == nil {
 		return requestID
 	}
 	if state.streamKey == "" {
@@ -129,10 +129,11 @@ func (p *Plugin) cleanupAttemptStreamAccumulator(state *cacheState, requestID st
 	}
 }
 
-// bindCacheState binds a populated cacheState to ctx and publishes it in
-// cacheStates for requestID. Any prior attempt state on the same ctx (from a
-// retry or fallback) has its stream accumulator and matching cacheStates entry
-// cleared first.
+// bindCacheState binds a populated cacheState to ctx's root BifrostContext and
+// publishes it in cacheStates for requestID. Any prior attempt state owned by
+// the same root (from a retry or fallback) has its stream accumulator and
+// matching cacheStates entry cleared first, while state inherited from a
+// parent request's root context is left untouched.
 func (p *Plugin) bindCacheState(ctx *schemas.BifrostContext, requestID string, state *cacheState) {
 	if prior := p.getBoundCacheState(ctx); prior != nil {
 		priorReqID := prior.requestID
@@ -144,17 +145,23 @@ func (p *Plugin) bindCacheState(ctx *schemas.BifrostContext, requestID string, s
 			p.cacheStates.CompareAndDelete(priorReqID, prior)
 		}
 	}
-	state.ctxBound = true
+	state.ownerRoot = ctx.Root()
 	state.requestID = requestID
 	ctx.SetValue(attemptStateKey{plugin: p}, state)
 	p.storeCacheState(requestID, state)
 }
 
-// getBoundCacheState returns the cacheState bound directly to ctx for this
-// plugin instance, or nil if none is bound.
+// getBoundCacheState returns the cacheState bound to ctx's root BifrostContext
+// for this plugin instance, ignoring any state inherited from a parent
+// request's context. Plugin-scoped contexts delegating to the same root still
+// match via ctx.Root().
 func (p *Plugin) getBoundCacheState(ctx *schemas.BifrostContext) *cacheState {
+	root := ctx.Root()
+	if root == nil {
+		return nil
+	}
 	if v := ctx.Value(attemptStateKey{plugin: p}); v != nil {
-		if state, ok := v.(*cacheState); ok {
+		if state, ok := v.(*cacheState); ok && state.ownerRoot == root {
 			return state
 		}
 	}
@@ -162,14 +169,15 @@ func (p *Plugin) getBoundCacheState(ctx *schemas.BifrostContext) *cacheState {
 }
 
 // resolveAttemptCacheState returns the cacheState for this attempt: the
-// context-bound state created by PreLLMHook, or an unbound cacheStates entry
-// seeded directly by a unit test. A context without a bound state never adopts
-// another request's context-bound entry sharing the same request ID.
+// context-bound state created by PreLLMHook for ctx's root, or an unbound
+// cacheStates entry seeded directly by a unit test. A context without its own
+// bound state never adopts another request's bound entry, whether from a
+// parent context or an overlapping request sharing the same request ID.
 func (p *Plugin) resolveAttemptCacheState(ctx *schemas.BifrostContext, requestID string) *cacheState {
 	if state := p.getBoundCacheState(ctx); state != nil {
 		return state
 	}
-	if state := p.getCacheState(requestID); state != nil && !state.ctxBound {
+	if state := p.getCacheState(requestID); state != nil && state.ownerRoot == nil {
 		return state
 	}
 	return nil

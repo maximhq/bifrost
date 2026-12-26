@@ -384,7 +384,7 @@ func (plugin *Plugin) clearAttemptCacheContext(ctx *schemas.BifrostContext, requ
 		plugin.cleanupAttemptStreamAccumulator(state, requestID)
 		plugin.clearBoundCacheState(ctx, requestID, state)
 	} else if requestID != "" {
-		if stale := plugin.getCacheState(requestID); stale != nil && !stale.ctxBound {
+		if stale := plugin.getCacheState(requestID); stale != nil && stale.ownerRoot == nil {
 			plugin.clearCacheState(requestID)
 			plugin.cleanupStreamAccumulator(requestID)
 		}

@@ -2754,6 +2754,134 @@ func TestCacheSkipKey_OverlappingStreamsWithSharedRequestID(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("child context derived from live parent stream does not disturb parent state or accumulator", func(t *testing.T) {
+		for _, childMode := range []string{"child_miss", "child_skip", "child_post_only"} {
+			t.Run(childMode, func(t *testing.T) {
+				store := newObservableStore()
+				plugin := newTestPlugin(t, store)
+
+				parentCtx := CreateContextWithCacheKeyAndType(t, "parent-child-isolation", CacheTypeDirect)
+				parentReq := &schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionStreamRequest,
+					ChatRequest: CreateBasicChatRequest("parent live stream "+childMode, 0.7, 50),
+				}
+				mustPreLLMHookMiss(t, plugin, parentCtx, parentReq)
+				parentState := plugin.getBoundCacheState(parentCtx)
+				if parentState == nil || parentState.DirectCacheID == "" {
+					t.Fatal("expected parent DirectCacheID")
+				}
+				parentDirectID := parentState.DirectCacheID
+
+				// Parent stream buffers chunk 0 and stays in flight.
+				parentCtx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+				if _, _, err := plugin.PostLLMHook(parentCtx, newChatStreamChunk(0, "p0", nil), nil); err != nil {
+					t.Fatalf("parent chunk 0 failed: %v", err)
+				}
+
+				// Derive a child BifrostContext from the live parent streaming context.
+				childCtx := schemas.NewBifrostContext(parentCtx, schemas.NoDeadline)
+				childCtx.SetValue(schemas.BifrostContextKeyRequestID, "child-req-"+childMode)
+				childReq := &schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionRequest,
+					ChatRequest: CreateBasicChatRequest("child nested request "+childMode, 0.7, 50),
+				}
+				childRes := &schemas.BifrostResponse{
+					ChatResponse: &schemas.BifrostChatResponse{
+						Choices:     []schemas.BifrostResponseChoice{{ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: bifrost.Ptr("child-ok")}}}}},
+						ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionRequest, Provider: schemas.OpenAI, OriginalModelRequested: "gpt-4o-mini"},
+					},
+				}
+
+				switch childMode {
+				case "child_miss":
+					mustPreLLMHookMiss(t, plugin, childCtx, childReq)
+					if _, _, err := plugin.PostLLMHook(childCtx, childRes, nil); err != nil {
+						t.Fatalf("child PostLLMHook failed: %v", err)
+					}
+				case "child_skip":
+					childCtx.SetValue(CacheSkipKey, true)
+					if _, sc, err := plugin.PreLLMHook(childCtx, childReq); err != nil || sc != nil {
+						t.Fatalf("child skip PreLLMHook unexpected result: sc=%v err=%v", sc, err)
+					}
+					if _, _, err := plugin.PostLLMHook(childCtx, childRes, nil); err != nil {
+						t.Fatalf("child skip PostLLMHook failed: %v", err)
+					}
+					if childRes.GetExtraFields().CacheDebug != nil {
+						t.Fatalf("expected nil CacheDebug on skipped child, got %+v", childRes.GetExtraFields().CacheDebug)
+					}
+				case "child_post_only":
+					// Simulates an earlier plugin short-circuiting child before semanticcache.PreLLMHook.
+					if _, _, err := plugin.PostLLMHook(childCtx, childRes, nil); err != nil {
+						t.Fatalf("child post-only PostLLMHook failed: %v", err)
+					}
+					if childRes.GetExtraFields().CacheDebug != nil {
+						t.Fatalf("expected nil CacheDebug when child never ran PreLLMHook, got %+v", childRes.GetExtraFields().CacheDebug)
+					}
+				}
+
+				// Parent stream finishes via a plugin-scoped context delegating to parentCtx.
+				scopeName := "semantic_cache"
+				parentScoped := parentCtx.WithPluginScope(&scopeName)
+				defer parentScoped.ReleasePluginScope()
+				parentScoped.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				if _, _, err := plugin.PostLLMHook(parentScoped, newChatStreamChunk(1, "p1", nil), nil); err != nil {
+					t.Fatalf("parent final chunk failed: %v", err)
+				}
+				plugin.WaitForPendingOperations()
+
+				// Parent's cached entry must contain BOTH p0 and p1 (p0 must not have been deleted by child).
+				store.mu.Lock()
+				entry, ok := store.chunks[parentDirectID]
+				store.mu.Unlock()
+				if !ok {
+					t.Fatalf("expected parent stream entry %s to be stored", parentDirectID)
+				}
+				rawChunks, ok := entry.Properties["stream_chunks"].([]string)
+				if !ok || len(rawChunks) != 2 || !strings.Contains(rawChunks[0], `"p0"`) || !strings.Contains(rawChunks[1], `"p1"`) {
+					t.Fatalf("expected parent stream chunks [p0, p1], got %v", rawChunks)
+				}
+			})
+		}
+	})
+
+	t.Run("same-root plugin-scoped fallback still clears prior attempt state and accumulator", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := newTestPlugin(t, store)
+
+		rootCtx := CreateContextWithCacheKeyAndType(t, "same-root-scope-fallback", CacheTypeDirect)
+		reqID, _ := rootCtx.Value(schemas.BifrostContextKeyRequestID).(string)
+		scopeName := "semantic_cache"
+
+		scope1 := rootCtx.WithPluginScope(&scopeName)
+		mustPreLLMHookMiss(t, plugin, scope1, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("fallback scoped attempt 1", 0.7, 50),
+		})
+		scope1.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+		if _, _, err := plugin.PostLLMHook(scope1, newChatStreamChunk(0, "attempt1", nil), nil); err != nil {
+			t.Fatalf("attempt 1 chunk 0 failed: %v", err)
+		}
+		scope1.ReleasePluginScope()
+
+		scope2 := rootCtx.WithPluginScope(&scopeName)
+		defer scope2.ReleasePluginScope()
+		scope2.SetValue(CacheSkipKey, true)
+		if _, sc, err := plugin.PreLLMHook(scope2, &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: CreateBasicChatRequest("fallback scoped attempt 2", 0.7, 50),
+		}); err != nil || sc != nil {
+			t.Fatalf("attempt 2 PreLLMHook unexpected result: sc=%v err=%v", sc, err)
+		}
+
+		if plugin.getBoundCacheState(rootCtx) != nil {
+			t.Fatal("expected prior bound state cleared by same-root scoped fallback")
+		}
+		if plugin.getCacheState(reqID) != nil {
+			t.Fatal("expected prior cacheStates entry cleared by same-root scoped fallback")
+		}
+		assertNoStreamAccumulator(t, plugin, rootCtx)
+	})
 }
 
 type inMemorySemanticStore struct {
