@@ -950,6 +950,40 @@ func TestRefreshKind(t *testing.T) {
 	}
 }
 
+// TestRefreshKindFollowsTheLinksOfTheRecordsItRemoves checks that a record RefreshKind finds gone
+// leaves memory as one a Refresh finds gone does: its Cascade children with it, and its SetNull
+// children re-read with the reference cleared.
+func TestRefreshKindFollowsTheLinksOfTheRecordsItRemoves(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	f.mustExec(t, f.db.Where("group_id = ?", "g1").Delete(&itemRow{}))
+	f.mustExec(t, f.db.Delete(&groupRow{ID: "g1"}))
+	if err := f.s.RefreshKind(context.Background(), Kind("group")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"i1", "i2"} {
+		if _, ok := f.items.Get(id); ok {
+			t.Fatalf("%s must leave with its removed group", id)
+		}
+	}
+	if _, ok := f.items.Get("i3"); !ok {
+		t.Fatal("i3 must stay under the group that is still there")
+	}
+
+	f2 := newFixture(t)
+	f2.seed(t)
+	f2.load(t)
+	f2.mustExec(t, f2.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
+	f2.mustExec(t, f2.db.Delete(&ownerRow{ID: "o1"}))
+	if err := f2.s.RefreshKind(context.Background(), Kind("owner")); err != nil {
+		t.Fatal(err)
+	}
+	if it, ok := f2.items.Get("i1"); !ok || it.OwnerID != "" {
+		t.Fatalf("i1 = %+v, %v; want it kept with the reference cleared", it, ok)
+	}
+}
+
 // TestSubscribers checks boot delivery, dependency order, one call per kind, cancel, and the
 // error for a write from inside a subscriber.
 func TestSubscribers(t *testing.T) {

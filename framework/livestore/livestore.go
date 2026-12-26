@@ -1128,8 +1128,10 @@ func conflictHolders(conflicts []*UniqueConflictError, refs []Ref) []Ref {
 // their records, and records whose rows are gone are removed. It lists and publishes under every
 // record lock, so its listing is never older than a record memory holds and a record it leaves out
 // is removed without a re-read; every other refresh waits meanwhile. It is meant for small kinds
-// whose change messages name no row. Children are not followed. If the rows would put two records
-// under one key of a unique index, nothing is published and it returns a UniqueConflictError.
+// whose change messages name no row. Children are followed as a Refresh follows them: a removed
+// record's Cascade children go with it and its SetNull children are re-read, and the children of
+// the records it read are read with them. If the rows would put two records under one key of a
+// unique index, nothing is published and it returns a UniqueConflictError.
 func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if err := inSubscriber(ctx); err != nil {
 		return err
@@ -1169,6 +1171,9 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 		if _, ok := seen[id]; !ok {
 			p.remove(kind, id)
 		}
+	}
+	if err := s.expandChildren(ctx, p); err != nil {
+		return fmt.Errorf("livestore: refresh %s: %w", kind, err)
 	}
 	if conflicts := s.publish(ctx, p); len(conflicts) > 0 {
 		return conflicts[0]
