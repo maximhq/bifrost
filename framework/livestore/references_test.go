@@ -961,6 +961,115 @@ func TestARefreshThatReadsARecordOnAnotherRowReadsTheRecordsNamingItAgain(t *tes
 	}
 }
 
+// TestARefreshThatReadsARecordMemoryDoesNotHoldReadsTheRecordsNamingItAgain refreshes a client memory
+// holds no record of while a grant still names its old row: once after the client was removed and the
+// read of the grants naming it failed, and once when memory never read the client. The grant is read
+// again both times, so the old row's entry goes.
+func TestARefreshThatReadsARecordMemoryDoesNotHoldReadsTheRecordsNamingItAgain(t *testing.T) {
+	ctx := context.Background()
+	recreate := func(t *testing.T, f *rowFixture, id string) {
+		t.Helper()
+		mustCreate(t, f.db, &rowClientRow{ID: id, RowID: "8"})
+		if err := f.s.Refresh(ctx, []Ref{{Kind: "client", ID: id}}); err != nil {
+			t.Fatal(err)
+		}
+		if c, ok := f.clients.Get(id); !ok || c.RowID != "8" {
+			t.Fatalf("%s = %+v, %v; want the record on row 8", id, c, ok)
+		}
+	}
+	t.Run("the read after its removal failed", func(t *testing.T) {
+		f := newRowFixture(t)
+		if err := f.db.Delete(&rowClientRow{ID: "c1"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := f.s.Refresh(cancelled, []Ref{{Kind: "client", ID: "c1", Remove: true}}); err == nil {
+			t.Fatal("the removal reported no failed read")
+		}
+		if entries, _ := f.entriesOf("h1"); !strings.Contains(entries, "c1@7") {
+			t.Fatalf("h1 = %q, want it as it was before the failed read", entries)
+		}
+		if err := f.db.Model(&rowGrantRow{}).Where("id = ?", "h1").Update("entries", "c2@3").Error; err != nil {
+			t.Fatal(err)
+		}
+		recreate(t, f, "c1")
+		if entries, _ := f.entriesOf("h1"); entries != "c2@3" {
+			t.Fatalf("h1 = %q, want its grant of c1's old row 7 gone", entries)
+		}
+	})
+	t.Run("memory never read it", func(t *testing.T) {
+		f := newRowFixture(t)
+		mustCreate(t, f.db, &rowGrantRow{ID: "h9", Entries: "c9@7"})
+		if err := f.s.Refresh(ctx, []Ref{{Kind: "grant", ID: "h9"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.Model(&rowGrantRow{}).Where("id = ?", "h9").Update("entries", "").Error; err != nil {
+			t.Fatal(err)
+		}
+		recreate(t, f, "c9")
+		if entries, ok := f.entriesOf("h9"); !ok || entries != "" {
+			t.Fatalf("h9 = %q, %v; want it with no entry, as its row is", entries, ok)
+		}
+	})
+}
+
+// TestALoadReadsTheKindsWithRowIDsBeforeTheRecordsNamingThem deletes a client and creates it again
+// under its ID while a store loads, right after the load read the grant naming the client. The next
+// refresh of the client finds its row replaced and reads the grant again. The clients' read waits a
+// while for the grants', so a load that starts both together reads the new client beside the old grant.
+func TestALoadReadsTheKindsWithRowIDsBeforeTheRecordsNamingThem(t *testing.T) {
+	ctx := context.Background()
+	db := newRowFixture(t).db
+	s := newStore()
+	t.Cleanup(s.Close)
+	recreated := make(chan struct{})
+	clientLoader := rowLoader(func(c *rowClient) string { return c.ID }, func(r rowClientRow) *rowClient { return &rowClient{ID: r.ID, RowID: r.RowID} }, nil)
+	readClients := clientLoader.Page
+	clientLoader.Page = func(ctx context.Context, db *gorm.DB, after string, limit int) ([]*rowClient, string, error) {
+		select {
+		case <-recreated:
+		case <-time.After(200 * time.Millisecond):
+		}
+		return readClients(ctx, db, after, limit)
+	}
+	if _, err := s.Register(Kind("client"), nil, clientLoader, RowID(func(c *rowClient) string { return c.RowID })); err != nil {
+		t.Fatal(err)
+	}
+	grantLoader := rowLoader(func(g *rowGrant) string { return g.ID }, buildRowGrant, nil)
+	readGrants := grantLoader.Page
+	grantLoader.Page = func(ctx context.Context, db *gorm.DB, after string, limit int) ([]*rowGrant, string, error) {
+		recs, next, err := readGrants(ctx, db, after, limit)
+		if err != nil {
+			return nil, "", err
+		}
+		defer close(recreated)
+		if err := db.Model(&rowClientRow{}).Where("id = ?", "c1").Update("row_id", "8").Error; err != nil {
+			return nil, "", err
+		}
+		return recs, next, db.Model(&rowGrantRow{}).Where("id = ?", "h1").Update("entries", "c2@3").Error
+	}
+	grants, err := s.Register(Kind("grant"), []Kind{"client"}, grantLoader, References(Kind("client"), func(g *rowGrant) []string {
+		out := make([]string, 0, len(g.Entries))
+		for _, e := range g.Entries {
+			out = append(out, e.ClientID)
+		}
+		return out
+	}, SetNull))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadAll(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Refresh(ctx, []Ref{{Kind: "client", ID: "c1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if h1, ok := grants.Get("h1"); !ok || len(h1.Entries) != 1 || h1.Entries[0].ClientID != "c2" {
+		t.Fatalf("h1 = %+v, %v; want its grant of c1's old row 7 gone", h1, ok)
+	}
+}
+
 // TestTheRecordsNamingARecordCreatedAgainAreReadAgainAsLoadsOfTheirOwn refreshes a client whose
 // row was deleted and created again under the same ID: the grants and notes its References links
 // find are read again, each link's batch a load of its own for the hooks, with a BeforeLoad that
