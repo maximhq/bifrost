@@ -1599,6 +1599,11 @@ func (brr *BifrostResponsesRequest) ToChatRequest() *BifrostChatRequest {
 			}
 		}
 
+		// Chat returns logprobs only when asked, and rejects top_logprobs without it.
+		if brr.Params.TopLogProbs != nil || slices.Contains(brr.Params.Include, ResponsesIncludeOutputTextLogProbs) {
+			bcr.Params.LogProbs = Ptr(true)
+		}
+
 		// Responses -> Chat fallback only supports function tools in a valid chat shape.
 		bcr.Params.Tools = sanitizeResponsesToolsForChatFallback(brr.Params.Tools)
 
@@ -1831,6 +1836,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesResponse() *BifrostResponsesRes
 		if choice.ChatNonStreamResponseChoice != nil && choice.ChatNonStreamResponseChoice.Message != nil {
 			// Convert ChatMessage to ResponsesMessages
 			responsesMessages := choice.ChatNonStreamResponseChoice.Message.ToResponsesMessages()
+			setResponsesTextLogProbs(responsesMessages, choice.LogProbs)
 			outputMessages = append(outputMessages, responsesMessages...)
 		}
 	}
@@ -1900,6 +1906,28 @@ func chatLogProbsFromResponsesMessage(msg *ResponsesMessage) *BifrostLogProbs {
 		return nil
 	}
 	return &BifrostLogProbs{Content: content}
+}
+
+// setResponsesTextLogProbs attaches a chat choice's logprobs to its first output_text block.
+func setResponsesTextLogProbs(messages []ResponsesMessage, logprobs *BifrostLogProbs) {
+	if logprobs == nil || len(logprobs.Content) == 0 {
+		return
+	}
+	for _, msg := range messages {
+		if msg.Type == nil || *msg.Type != ResponsesMessageTypeMessage || msg.Content == nil {
+			continue
+		}
+		for _, block := range msg.Content.ContentBlocks {
+			if block.Type == ResponsesOutputMessageContentTypeText && block.ResponsesOutputMessageContentText != nil {
+				textLogProbs := make([]ResponsesOutputMessageContentTextLogProb, len(logprobs.Content))
+				for i, lp := range logprobs.Content {
+					textLogProbs[i] = ResponsesOutputMessageContentTextLogProb(lp)
+				}
+				block.ResponsesOutputMessageContentText.LogProbs = textLogProbs
+				return
+			}
+		}
+	}
 }
 
 // chatLogProbsFromTextLogProbs converts one output_text block's logprobs; empty yields nil.
@@ -2009,6 +2037,9 @@ type ChatToResponsesStreamState struct {
 	ServiceTier           *BifrostServiceTier // Served tier from the latest chunk that carried one
 	Speed                 *string             // Served speed from the latest chunk that carried one
 	InferenceGeo          *string             // Served inference geo from the latest chunk that carried one
+
+	TextLogProbs     []ResponsesOutputMessageContentTextLogProb // Accumulated token logprobs of the text item
+	TextLogProbsSent int                                        // How many of TextLogProbs went out on deltas
 }
 
 // chatToResponsesStreamStatePool provides a pool for ChatToResponsesStreamState objects.
@@ -2074,6 +2105,8 @@ func AcquireChatToResponsesStreamState() *ChatToResponsesStreamState {
 	state.TextItemClosed = false
 	state.TextItemHasContent = false
 	state.TextBuffer = strings.Builder{}
+	state.TextLogProbs = nil
+	state.TextLogProbsSent = 0
 	state.TextOutputIndex = 0
 	state.ReasoningItemAdded = false
 	state.ReasoningItemClosed = false
@@ -2116,6 +2149,8 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.TextItemClosed = false
 		state.TextItemHasContent = false
 		state.TextBuffer = strings.Builder{}
+		state.TextLogProbs = nil
+		state.TextLogProbsSent = 0
 		state.TextOutputIndex = 0
 		state.ReasoningItemAdded = false
 		state.ReasoningItemClosed = false
@@ -2127,6 +2162,14 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.InferenceGeo = nil
 		chatToResponsesStreamStatePool.Put(state)
 	}
+}
+
+// textLogProbsFrom returns the text item's logprobs from index i, empty rather than nil.
+func (state *ChatToResponsesStreamState) textLogProbsFrom(i int) []ResponsesOutputMessageContentTextLogProb {
+	if i == len(state.TextLogProbs) {
+		return []ResponsesOutputMessageContentTextLogProb{}
+	}
+	return state.TextLogProbs[i:len(state.TextLogProbs):len(state.TextLogProbs)]
 }
 
 // ToBifrostResponsesStreamResponse converts the BifrostChatResponse from Chat streaming format to Responses streaming format
@@ -2307,6 +2350,15 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		state.SequenceNumber++
 	}
 
+	// A token logprob can arrive without text. Keep it for the next text delta
+	// or the finished text item.
+	if choice.LogProbs != nil && !state.TextItemClosed &&
+		(hasContent || (!hasReasoning && len(delta.ToolCalls) == 0)) {
+		for _, lp := range choice.LogProbs.Content {
+			state.TextLogProbs = append(state.TextLogProbs, ResponsesOutputMessageContentTextLogProb(lp))
+		}
+	}
+
 	// Text content delta. Reasoning (if any) is closed first so blocks never overlap.
 	// Content that arrives after a tool call closed the text item is dropped: that item
 	// already sent output_item.done, so another delta on it is a malformed stream.
@@ -2381,7 +2433,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			OutputIndex:    Ptr(state.TextOutputIndex),
 			ContentIndex:   Ptr(0),
 			Delta:          &contentDelta,
-			LogProbs:       []ResponsesOutputMessageContentTextLogProb{},
+			LogProbs:       state.textLogProbsFrom(state.TextLogProbsSent),
 			ExtraFields:    cr.ExtraFields,
 		}
 		if itemID != "" {
@@ -2390,6 +2442,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		responses = append(responses, response)
 		state.SequenceNumber++
 		state.TextItemHasContent = true
+		state.TextLogProbsSent = len(state.TextLogProbs)
 	}
 
 	if len(delta.ToolCalls) > 0 {
@@ -2430,7 +2483,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 						ContentIndex:   Ptr(0),
 						ItemID:         &itemID,
 						Text:           &finalText,
-						LogProbs:       []ResponsesOutputMessageContentTextLogProb{},
+						LogProbs:       state.textLogProbsFrom(0),
 						ExtraFields:    cr.ExtraFields,
 					})
 					state.SequenceNumber++
@@ -2440,7 +2493,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 						Type: ResponsesOutputMessageContentTypeText,
 						Text: &finalText,
 						ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-							LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
+							LogProbs:    state.textLogProbsFrom(0),
 							Annotations: []ResponsesOutputMessageContentTextAnnotation{},
 						},
 					}
@@ -2470,7 +2523,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 									Type: textType,
 									Text: &finalText,
 									ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-										LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
+										LogProbs:    state.textLogProbsFrom(0),
 										Annotations: []ResponsesOutputMessageContentTextAnnotation{},
 									},
 								},
@@ -2592,7 +2645,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 				ContentIndex:   Ptr(0),
 				ItemID:         &itemID,
 				Text:           &finalText,
-				LogProbs:       []ResponsesOutputMessageContentTextLogProb{},
+				LogProbs:       state.textLogProbsFrom(0),
 				ExtraFields:    cr.ExtraFields,
 			})
 			state.SequenceNumber++
@@ -2602,7 +2655,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 				Type: ResponsesOutputMessageContentTypeText,
 				Text: &finalText,
 				ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-					LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
+					LogProbs:    state.textLogProbsFrom(0),
 					Annotations: []ResponsesOutputMessageContentTextAnnotation{},
 				},
 			}
@@ -2632,7 +2685,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 							Type: textType,
 							Text: &finalText,
 							ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-								LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
+								LogProbs:    state.textLogProbsFrom(0),
 								Annotations: []ResponsesOutputMessageContentTextAnnotation{},
 							},
 						},
@@ -2775,7 +2828,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 							Type: textType,
 							Text: &finalText,
 							ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
-								LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
+								LogProbs:    state.textLogProbsFrom(0),
 								Annotations: []ResponsesOutputMessageContentTextAnnotation{},
 							},
 						},
