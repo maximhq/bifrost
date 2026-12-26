@@ -16,8 +16,10 @@ type TableCustomer struct {
 	BudgetID *string `gorm:"-" json:"budget_id,omitempty"`
 
 	// Relationships
-	Budgets     []TableBudget     `gorm:"foreignKey:CustomerID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"`
-	RateLimit   *TableRateLimit   `gorm:"foreignKey:RateLimitID" json:"rate_limit,omitempty"`
+	// Budgets and RateLimit show the limit the customer holds. Neither has a foreign key: the old rows they name outlive the
+	// customer, so a table created or migrated later must not bring one back.
+	Budgets     []TableBudget     `gorm:"foreignKey:CustomerID;constraint:-" json:"budgets,omitempty"`
+	RateLimit   *TableRateLimit   `gorm:"foreignKey:RateLimitID;constraint:-" json:"rate_limit,omitempty"`
 	Teams       []TableTeam       `gorm:"foreignKey:CustomerID" json:"teams"`
 	VirtualKeys []TableVirtualKey `gorm:"foreignKey:CustomerID" json:"virtual_keys"`
 

@@ -4044,342 +4044,31 @@ func TestValidateRoutingFallbacks(t *testing.T) {
 	}
 }
 
-// --- customer calendar_aligned handler tests ---
-
-type mockCustomerStore struct {
-	configstore.ConfigStore
-	customers      map[string]*configstoreTables.TableCustomer
-	createdBudgets []*configstoreTables.TableBudget
-	updatedBudgets []*configstoreTables.TableBudget
-	updatedRLs     []*configstoreTables.TableRateLimit
-}
-
-func newMockCustomerStore() *mockCustomerStore {
-	return &mockCustomerStore{customers: make(map[string]*configstoreTables.TableCustomer)}
-}
-
-// ExecuteTransaction runs fn with a placeholder transaction. The mock's methods ignore it, but a real
-// store never hands fn a nil one, and code that requires a transaction refuses nil.
-func (m *mockCustomerStore) ExecuteTransaction(_ context.Context, fn func(*gorm.DB) error) error {
-	return fn(&gorm.DB{})
-}
-func (m *mockCustomerStore) GetCustomer(_ context.Context, id string, _ ...*gorm.DB) (*configstoreTables.TableCustomer, error) {
-	c, ok := m.customers[id]
-	if !ok {
-		return nil, configstore.ErrNotFound
-	}
-	clone := *c
-	if len(c.Budgets) > 0 {
-		clonedBudgets := make([]configstoreTables.TableBudget, len(c.Budgets))
-		copy(clonedBudgets, c.Budgets)
-		clone.Budgets = clonedBudgets
-	}
-	if c.RateLimit != nil {
-		rl := *c.RateLimit
-		clone.RateLimit = &rl
-	}
-	return &clone, nil
-}
-func (m *mockCustomerStore) CreateCustomer(_ context.Context, customer *configstoreTables.TableCustomer, _ ...*gorm.DB) error {
-	m.customers[customer.ID] = customer
-	return nil
-}
-func (m *mockCustomerStore) UpdateCustomer(_ context.Context, customer *configstoreTables.TableCustomer, _ ...*gorm.DB) error {
-	m.customers[customer.ID] = customer
-	return nil
-}
-func (m *mockCustomerStore) CreateBudget(_ context.Context, budget *configstoreTables.TableBudget, _ ...*gorm.DB) error {
-	m.createdBudgets = append(m.createdBudgets, budget)
-	return nil
-}
-
-// UpdateBudget mirrors RDBConfigStore.UpdateBudget's contract: usage accounting is
-// runtime-owned and is carried forward from the stored row, never authored by a
-// configuration write. Without this the mock promises something the real store
-// does not honour, and a handler test can assert a config write changed usage
-// while production silently discards it - which is exactly how the dead
-// calendar-alignment snap survived for so long.
-func (m *mockCustomerStore) UpdateBudget(_ context.Context, budget *configstoreTables.TableBudget, _ ...*gorm.DB) error {
-	for _, customer := range m.customers {
-		for i := range customer.Budgets {
-			if customer.Budgets[i].ID != budget.ID {
-				continue
-			}
-			budget.CurrentUsage = customer.Budgets[i].CurrentUsage
-			budget.LastReset = customer.Budgets[i].LastReset
-		}
-	}
-	m.updatedBudgets = append(m.updatedBudgets, budget)
-	return nil
-}
-func (m *mockCustomerStore) CreateRateLimit(_ context.Context, rl *configstoreTables.TableRateLimit, _ ...*gorm.DB) error {
-	return nil
-}
-func (m *mockCustomerStore) UpdateRateLimit(_ context.Context, rl *configstoreTables.TableRateLimit, _ ...*gorm.DB) error {
-	m.updatedRLs = append(m.updatedRLs, rl)
-	return nil
-}
-func (m *mockCustomerStore) DeleteBudget(_ context.Context, _ string, _ ...*gorm.DB) error {
-	return nil
-}
-
-type mockCustomerGovernanceManager struct {
-	GovernanceManager
-	// adoptedBudgetIDs records what the handler asked to be re-anchored onto the
-	// calendar grid, so a test can tell "alignment was switched on" apart from
-	// "alignment was already on and nothing needed adopting".
-	adoptedBudgetIDs []string
-	adoptCalls       int
-}
-
-// OverlayLiveUsage changes nothing: the fake has no governance store.
-func (*mockCustomerGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
-	return false
-}
-
-func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context.Context, _ BudgetUsageResetOwner, budgetIDs []string, _ []string) error {
-	m.adoptCalls++
-	m.adoptedBudgetIDs = append(m.adoptedBudgetIDs, budgetIDs...)
-	return nil
-}
-
-// ReloadCustomer reloads nothing.
-func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string, opts ...livestore.RefreshOption) error {
-	return nil
-}
-
-// TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset verifies that when
-// calendar_aligned=true is set on create, the budget's LastReset is snapped to
-// the calendar period start rather than time.Now().
-func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
-
-	body, _ := json.Marshal(map[string]any{
-		"name":             "ACME",
-		"calendar_aligned": true,
-		"budget": map[string]any{
-			"max_limit":      100.0,
-			"reset_duration": "1M",
-		},
-	})
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.SetBody(body)
-
-	before := time.Now()
-	h.createCustomer(ctx)
-
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
-	}
-	if len(store.createdBudgets) != 1 {
-		t.Fatalf("expected 1 created budget, got %d", len(store.createdBudgets))
-	}
-	b := store.createdBudgets[0]
-	// Calendar-aligned LastReset must be at the start of the calendar period,
-	// which is always <= the beginning of the test, never a rolling time.Now().
-	if b.LastReset.After(before) {
-		t.Errorf("calendar-aligned budget LastReset %v should not be after test start %v (expected period start)", b.LastReset, before)
-	}
-	// Confirm the stored customer has CalendarAligned=true.
-	var created *configstoreTables.TableCustomer
-	for _, c := range store.customers {
-		created = c
-	}
-	if created == nil || !created.CalendarAligned {
-		t.Errorf("stored customer should have CalendarAligned=true")
-	}
-}
-
-// TestCreateCustomer_CalendarAligned_False verifies that when calendar_aligned is
-// not set, budget LastReset is a rolling time.Now() (not at a period boundary).
-func TestCreateCustomer_CalendarAligned_False(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
-
-	body, _ := json.Marshal(map[string]any{
-		"name": "Globex",
-		"budget": map[string]any{
-			"max_limit":      50.0,
-			"reset_duration": "1M",
-		},
-	})
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.SetBody(body)
-
-	before := time.Now()
-	h.createCustomer(ctx)
-	after := time.Now()
-
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
-	}
-	if len(store.createdBudgets) != 1 {
-		t.Fatalf("expected 1 created budget, got %d", len(store.createdBudgets))
-	}
-	b := store.createdBudgets[0]
-	// Rolling LastReset should be within the test window.
-	if b.LastReset.Before(before) || b.LastReset.After(after) {
-		t.Errorf("non-calendar-aligned budget LastReset %v should be between %v and %v", b.LastReset, before, after)
-	}
-}
-
-// TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets verifies that enabling
-// calendar alignment leaves existing budgets alone.
-//
-// This replaces a test that asserted the opposite - that the toggle snapped
-// LastReset to the period start and zeroed CurrentUsage - and passed for years
-// while the behaviour never happened. It asserted on what the handler passed to
-// UpdateBudget, against a mock that simply recorded the argument. The real store
-// copies CurrentUsage and LastReset back from the stored row on every config
-// write (rdb.go:4758-4769), so both values were discarded one layer below the
-// mock. The mock below now carries them forward the same way, which is what
-// keeps this class of test honest.
-//
-// Alignment still takes effect: the budget aligns from its next period boundary.
-func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := newMockCustomerStore()
-
-	budgetID := "bud-snap"
-	oldLastReset := time.Now().AddDate(0, -1, 0)
-	store.customers["cust-snap"] = &configstoreTables.TableCustomer{
-		ID:              "cust-snap",
-		Name:            "Initech",
-		CalendarAligned: false,
-		Budgets: []configstoreTables.TableBudget{{
-			ID:            budgetID,
-			MaxLimit:      200.0,
-			ResetDuration: "1M",
-			LastReset:     oldLastReset,
-			CurrentUsage:  99.0,
-		}},
-	}
-	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, manager: governanceManager}
-
-	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.SetBody(body)
-	ctx.SetUserValue("customer_id", "cust-snap")
-
-	h.updateCustomer(ctx)
-
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
-	}
-	if got := store.customers["cust-snap"].CalendarAligned; !got {
-		t.Errorf("calendar_aligned should be enabled on the customer, got %v", got)
-	}
-	for _, b := range store.customers["cust-snap"].Budgets {
-		if !b.LastReset.Equal(oldLastReset) {
-			t.Errorf("budget %s LastReset moved to %v; enabling alignment must not re-anchor the window", b.ID, b.LastReset)
-		}
-		if b.CurrentUsage != 99.0 {
-			t.Errorf("budget %s CurrentUsage changed to %v; enabling alignment must not clear usage", b.ID, b.CurrentUsage)
-		}
-	}
-	// The config write leaves the window alone, but on its own that is exactly the
-	// bug: the reset sweep would find the window overdue against the new boundary
-	// and clear the 99.0 above. The handler must hand the budget to the in-memory
-	// adoption, which re-anchors it forward instead.
-	if governanceManager.adoptCalls != 1 {
-		t.Errorf("expected exactly one calendar adoption call, got %d", governanceManager.adoptCalls)
-	}
-	if len(governanceManager.adoptedBudgetIDs) != 1 || governanceManager.adoptedBudgetIDs[0] != budgetID {
-		t.Errorf("expected budget %s to be adopted onto its calendar boundary, got %v", budgetID, governanceManager.adoptedBudgetIDs)
-	}
-}
-
 // TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind pins the deprecated single-budget update that
 // moves a quarterly budget to another window: the stored quarter start does not travel onto a window it
-// is invalid for, so the request succeeds instead of failing validation with a 500.
+// is invalid for, so the request succeeds instead of failing validation.
 func TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind(t *testing.T) {
 	SetLogger(&mockLogger{})
-	store := newMockCustomerStore()
-	store.customers["cust-q"] = &configstoreTables.TableCustomer{
-		ID:   "cust-q",
-		Name: "Quarterly",
-		Budgets: []configstoreTables.TableBudget{{
-			ID:            "bud-q",
-			MaxLimit:      500,
-			ResetDuration: "1Q",
-			ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: 4},
-			LastReset:     time.Now(),
-		}},
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
+	ctx, id := context.Background(), "cust-q"
+	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: "Quarterly"}))
+	send := func(body string) []configstoreTables.TableBudget {
+		put := newTestRequestCtx(body)
+		put.SetUserValue("customer_id", id)
+		handler.updateCustomer(put)
+		require.Equal(t, fasthttp.StatusOK, put.Response.StatusCode(), "body: %s", put.Response.Body())
+		customer, err := store.GetCustomer(ctx, id)
+		require.NoError(t, err)
+		require.Len(t, customer.Budgets, 1)
+		return customer.Budgets
 	}
-	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
+	budgets := send(`{"calendar_aligned":true,"budgets":[{"max_limit":500,"reset_duration":"1Q","reset_config":{"quarter_start_month":4}}]}`)
+	require.Equal(t, &configstoreTables.BudgetResetConfig{QuarterStartMonth: 4}, budgets[0].ResetConfig)
 
-	body, _ := json.Marshal(map[string]any{"budget": map[string]any{"reset_duration": "1M"}})
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.SetBody(body)
-	ctx.SetUserValue("customer_id", "cust-q")
-
-	h.updateCustomer(ctx)
-
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
-	}
-	budgets := store.customers["cust-q"].Budgets
-	if len(budgets) != 1 || budgets[0].ResetDuration != "1M" || budgets[0].MaxLimit != 500 {
-		t.Fatalf("expected the budget moved to 1M with its maximum, got %+v", budgets)
-	}
-	if budgets[0].ResetConfig != nil {
-		t.Fatalf("expected no quarter start on a monthly budget, got %+v", budgets[0].ResetConfig)
-	}
-}
-
-// TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled verifies that if
-// calendar_aligned is already true, no snap/UpdateBudget call occurs on update.
-func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := newMockCustomerStore()
-
-	store.customers["cust-already"] = &configstoreTables.TableCustomer{
-		ID:              "cust-already",
-		Name:            "Umbrella",
-		CalendarAligned: true, // already enabled
-		Budgets: []configstoreTables.TableBudget{
-			{
-				ID:            "bud-already-1",
-				MaxLimit:      300.0,
-				ResetDuration: "1M",
-				LastReset:     time.Now().AddDate(0, -1, 0),
-				CurrentUsage:  42.0,
-			},
-			{
-				ID:            "bud-already-2",
-				MaxLimit:      800.0,
-				ResetDuration: "1Y",
-				LastReset:     time.Now().AddDate(-1, 0, 0),
-				CurrentUsage:  10.0,
-			},
-		},
-	}
-	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, manager: governanceManager}
-
-	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.SetBody(body)
-	ctx.SetUserValue("customer_id", "cust-already")
-
-	h.updateCustomer(ctx)
-
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
-	}
-	if len(store.updatedBudgets) != 0 {
-		t.Errorf("expected no UpdateBudget call when calendar_aligned was already true, got %d", len(store.updatedBudgets))
-	}
-	// Adoption belongs to the switch-over only. A budget already on the calendar
-	// grid must not be re-anchored on every unrelated config write, which would
-	// keep pushing its boundary forward and stop it ever resetting.
-	if governanceManager.adoptCalls != 0 {
-		t.Errorf("alignment was already enabled, so no adoption should be requested; got %d calls", governanceManager.adoptCalls)
-	}
+	budgets = send(`{"budget":{"reset_duration":"1M"}}`)
+	require.Equal(t, []any{"1M", 500.0}, []any{budgets[0].ResetDuration, budgets[0].MaxLimit})
+	require.Nil(t, budgets[0].ResetConfig, "a monthly budget has no quarter start")
 }
 
 // TestApplyVKGovernanceFromModelConfigs_PreservesDirectlyAttachedBudget is a
@@ -6059,11 +5748,12 @@ func TestReconcileOwnedBudgetsNewWindowFollowsTheResetChoice(t *testing.T) {
 	}
 }
 
-// storeTeamLimit writes the limit a team has of its own: one window, and what was counted in its running period.
-func storeTeamLimit(t *testing.T, store configstore.ConfigStore, teamID string, window configstoreTables.TableLimitWindow, used configstoreTables.TableLimitCounter) {
+// storeOwnerLimit writes the limit a team or a customer has of its own: one window, and what was counted in its running
+// period.
+func storeOwnerLimit(t testing.TB, store configstore.ConfigStore, scope, id string, window configstoreTables.TableLimitWindow, used configstoreTables.TableLimitCounter) {
 	t.Helper()
 	now := time.Now().UTC()
-	limit := &configstoreTables.TableLimit{ID: "limit-of-" + teamID, Scope: configstoreTables.LimitScopeTeam, ScopeID: &teamID, Model: configstoreTables.ModelConfigAllModels}
+	limit := &configstoreTables.TableLimit{ID: "limit-of-" + id, Scope: scope, ScopeID: &id, Model: configstoreTables.ModelConfigAllModels}
 	window.LimitID, window.CreatedAt, used.WindowID, used.WindowStart = limit.ID, now, window.ID, &now
 	require.NoError(t, store.DB().Create(limit).Error)
 	require.NoError(t, store.DB().Omit("Limit").Create(&window).Error)
@@ -6090,7 +5780,7 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 			ctx := context.Background()
 			teamID := "team-carry"
 			require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Carry " + tc.name}))
-			storeTeamLimit(t, store, teamID, configstoreTables.TableLimitWindow{ID: "team-daily", ResetPeriod: "1d", MaxCost: new(10.0)}, configstoreTables.TableLimitCounter{Cost: 5})
+			storeOwnerLimit(t, store, configstoreTables.LimitScopeTeam, teamID, configstoreTables.TableLimitWindow{ID: "team-daily", ResetPeriod: "1d", MaxCost: new(10.0)}, configstoreTables.TableLimitCounter{Cost: 5})
 
 			body := fmt.Sprintf(`{"budgets":[{"id":"team-daily","max_limit":10,"reset_duration":"1d"},{"max_limit":100,"reset_duration":"1M"}],"reset_budget_usage":%t}`, tc.reset)
 			put := newGovernanceTeamIDCtx(teamID, body)
@@ -6406,11 +6096,6 @@ func (m *rateLimitFlagTestGovernanceManager) RemoveModelConfig(context.Context, 
 
 // ResetBudgetUsageInMemory has nothing in memory to reset in these tests.
 func (m *rateLimitFlagTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
-	return nil
-}
-
-// AdoptCalendarAlignmentInMemory has nothing in memory to align in these tests.
-func (m *rateLimitFlagTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
 	return nil
 }
 

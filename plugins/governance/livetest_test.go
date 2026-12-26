@@ -523,6 +523,9 @@ func (h *liveHarness) deleteTeam(id string) {
 func (h *liveHarness) putCustomer(customer *configstoreTables.TableCustomer) {
 	h.t.Helper()
 	h.must(h.writeCustomer(customer, nil, nil), "write customer "+customer.ID)
+	for _, store := range h.stores {
+		h.must(h.holdSavedCounters(store), "load the counters of "+customer.ID)
+	}
 	h.refresh(livestore.Ref{Kind: livestore.KindCustomer, ID: customer.ID})
 }
 
@@ -792,7 +795,7 @@ func (h *liveHarness) writeGovernance(cfg *configstore.GovernanceConfig) error {
 	// and legacy model config columns reference them.
 	var heldListed []configstoreTables.TableBudget
 	for _, b := range cfg.Budgets {
-		if nested[b.ID] || b.TeamID != nil {
+		if nested[b.ID] || b.TeamID != nil || b.CustomerID != nil {
 			continue
 		}
 		if budgetHolderCount(&b) == 0 {
@@ -881,22 +884,15 @@ func (h *liveHarness) writeHeldBudgets(budgets []configstoreTables.TableBudget, 
 	return nil
 }
 
-// writeCustomer writes a customer with its rate limit and budgets.
+// writeCustomer writes a customer and the limit its rate limit and budgets make.
 func (h *liveHarness) writeCustomer(c *configstoreTables.TableCustomer, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
 	row := *c
-	rlID, err := h.writeRateLimitOf(c.RateLimitID, c.RateLimit, listedRateLimits)
-	if err != nil {
-		return err
-	}
-	row.RateLimitID = rlID
+	row.RateLimitID = nil
 	if err := h.upsertByID(&row, row.ID); err != nil {
 		return err
 	}
-	if err := h.db.Where("customer_id = ?", c.ID).Delete(&configstoreTables.TableBudget{}).Error; err != nil {
-		return err
-	}
-	id := c.ID
-	return h.writeHeldBudgets(c.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.CustomerID = &id })
+	rateLimit := listedRateLimit(c.RateLimitID, c.RateLimit, listedRateLimits)
+	return h.writeOwnerLimit(configstoreTables.LimitScopeCustomer, c.ID, c.CalendarAligned, rateLimit, c.Budgets, listedBudgets)
 }
 
 // writeTeam writes a team and the limit its rate limit and budgets make, the listed budgets that name it included.
@@ -906,20 +902,26 @@ func (h *liveHarness) writeTeam(t *configstoreTables.TableTeam, listedBudgets ma
 	if err := h.upsertByID(&row, row.ID); err != nil {
 		return err
 	}
-	source := configstoreTables.V2LimitSource{CalendarAligned: t.CalendarAligned, RateLimit: listedRateLimit(t.RateLimitID, t.RateLimit, listedRateLimits)}
 	budgets := slices.Clone(t.Budgets)
 	for _, b := range listedBudgets {
 		if b.TeamID != nil && *b.TeamID == t.ID && !slices.ContainsFunc(budgets, func(own configstoreTables.TableBudget) bool { return own.ID == b.ID }) {
 			budgets = append(budgets, b)
 		}
 	}
+	rateLimit := listedRateLimit(t.RateLimitID, t.RateLimit, listedRateLimits)
+	return h.writeOwnerLimit(configstoreTables.LimitScopeTeam, t.ID, t.CalendarAligned, rateLimit, budgets, listedBudgets)
+}
+
+// writeOwnerLimit writes the limit of a team or a customer, each budget the listed copy when there is one.
+func (h *liveHarness) writeOwnerLimit(scope, id string, calendar bool, rateLimit *configstoreTables.TableRateLimit, budgets []configstoreTables.TableBudget, listed map[string]configstoreTables.TableBudget) error {
+	source := configstoreTables.V2LimitSource{CalendarAligned: calendar, RateLimit: rateLimit}
 	for _, b := range budgets {
-		if l, ok := listedBudgets[b.ID]; ok {
+		if l, ok := listed[b.ID]; ok {
 			b = l
 		}
 		source.Budgets = append(source.Budgets, b)
 	}
-	place := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: t.ID, Model: configstoreTables.ModelConfigAllModels}
+	place := configstoreTables.LimitPlace{Scope: scope, ScopeID: id, Model: configstoreTables.ModelConfigAllModels}
 	return h.writeLimit(place.DerivedLimitID(), place, source)
 }
 

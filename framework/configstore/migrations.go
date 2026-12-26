@@ -657,6 +657,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"drop_virtual_key_limit_keys"}, run: migrationDropVirtualKeyLimitKeys},
 	{IDs: []string{"convert_team_limits"}, run: migrationConvertTeamLimits},
 	{IDs: []string{"drop_team_limit_keys"}, run: migrationDropTeamLimitKeys},
+	{IDs: []string{"convert_customer_limits"}, run: migrationConvertCustomerLimits},
+	{IDs: []string{"drop_customer_limit_keys"}, run: migrationDropCustomerLimitKeys},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -11859,13 +11861,6 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 					)
 				`).Error; err != nil {
 					return fmt.Errorf("failed to backfill customer budget customer_id: %w", err)
-				}
-			}
-
-			// Create FK constraint with CASCADE delete (defined on TableCustomer.Budgets).
-			if !mg.HasConstraint(&tables.TableCustomer{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableCustomer{}, "Budgets"); err != nil {
-					return fmt.Errorf("failed to create FK constraint for Customer -> Budgets: %w", err)
 				}
 			}
 

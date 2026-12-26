@@ -756,7 +756,7 @@ func TestSeedConfigConcurrentDeletion(t *testing.T) {
 // owner's budgets and rate limit with it and hands each to the store as a limit row, whichever kind
 // of owner holds it.
 func TestOwnerCacheMissRefresh(t *testing.T) {
-	for _, owner := range []string{"customer"} {
+	for _, owner := range []string{"model config"} {
 		t.Run(owner, func(t *testing.T) {
 			for _, mode := range []string{"existing limits", "new limits"} {
 				t.Run(mode, func(t *testing.T) {
@@ -790,8 +790,8 @@ func TestOwnerCacheMissRefresh(t *testing.T) {
 					}
 					budgets := []configstoreTables.TableBudget{budget}
 					switch owner {
-					case "customer":
-						h.putCustomer(&configstoreTables.TableCustomer{ID: "customer", Name: "customer", Budgets: budgets, RateLimit: &rate})
+					case "model config":
+						h.putModelConfig(&configstoreTables.TableModelConfig{ID: "config", ModelName: "gpt-4o", Scope: userScope, ScopeID: storeTestDuration("user-1"), Budgets: budgets, RateLimit: &rate, RateLimitID: &rate.ID})
 					}
 					requireLimitAccounting(t, &wantBudget, &wantRate, loadBudget(t, store, budget.ID), loadRateLimit(t, store, rate.ID))
 				})

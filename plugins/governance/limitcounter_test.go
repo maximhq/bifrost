@@ -224,11 +224,11 @@ func TestAPeriodChangeKeepsUsageAsABudgetDoes(t *testing.T) {
 				for _, open := range []time.Duration{time.Minute, 3 * time.Hour, 26 * time.Hour, 9 * 24 * time.Hour} {
 					what := fmt.Sprintf("%s to %s, calendar switched on %t, opened %s ago", from, to, switched, open)
 					tc := besideCase{id: "edited " + what, created: now.Add(-open), period: from}
-					ownerID := "customer " + what
+					ownerID := "config " + what
 					ownerDB := harnessDB(t, store).Session(&gorm.Session{SkipHooks: true})
-					require.NoError(t, ownerDB.Create(&configstoreTables.TableCustomer{ID: ownerID, Name: ownerID}).Error)
+					require.NoError(t, ownerDB.Create(schemas.Ptr(modelConfigHolding(ownerID, nil))).Error)
 					tc.putBeside(t, store, 10, 100, 5)
-					require.NoError(t, ownerDB.Model(&configstoreTables.TableBudget{}).Where("id = ?", tc.id).UpdateColumn("customer_id", ownerID).Error)
+					require.NoError(t, ownerDB.Model(&configstoreTables.TableBudget{}).Where("id = ?", tc.id).UpdateColumn("model_config_id", ownerID).Error)
 					refreshLimit(t, store, livestore.KindBudget, tc.id, false)
 					usage := CounterUsage{Cost: 4, Tokens: 40, Requests: 2}
 					tc.holdBeside(store, usage, now.Add(-open), 0)
@@ -239,8 +239,8 @@ func TestAPeriodChangeKeepsUsageAsABudgetDoes(t *testing.T) {
 						store.AdoptCalendarAlignmentInMemory(ctx, tc.id, now)
 						switchedAt = &now
 					}
-					require.NoError(t, ownerDB.Model(&configstoreTables.TableCustomer{}).Where("id = ?", ownerID).UpdateColumn("calendar_aligned", switched).Error)
-					writeLimitRow(t, store, &configstoreTables.TableBudget{ID: tc.id, MaxLimit: 10, CustomerID: &ownerID, ResetDuration: to, CreatedAt: tc.created, LastReset: tc.created})
+					require.NoError(t, ownerDB.Model(&configstoreTables.TableModelConfig{}).Where("id = ?", ownerID).UpdateColumn("calendar_aligned", switched).Error)
+					writeLimitRow(t, store, &configstoreTables.TableBudget{ID: tc.id, MaxLimit: 10, ModelConfigID: &ownerID, ResetDuration: to, CreatedAt: tc.created, LastReset: tc.created})
 					refreshLimit(t, store, livestore.KindBudget, tc.id, false)
 					putLimit(t, store, configstoreTables.TableLimit{ID: tc.id, CalendarAligned: switched}, configstoreTables.TableLimitWindow{ID: tc.id, ResetPeriod: to, MaxCost: schemas.Ptr(10.0), CreatedAt: tc.created, CalendarAlignedAt: switchedAt, AlignedFromPeriod: &from})
 					store.ResetExpiredBudgetsInMemory(ctx, false, tc.id)

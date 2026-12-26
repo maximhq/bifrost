@@ -1589,16 +1589,17 @@ func TestUsageAFileStatesCountsWithoutADatabase(t *testing.T) {
 }
 
 // Without a database, a key of config.json is held to the limits its entry gives it, on every model, on one of its
-// providers and on a model of that provider, and its team is held to the limit of its entry, with the usage the file states.
+// providers and on a model of that provider, and its team and customer are held to the limit of their entries, with the usage the file states.
 func TestAKeysLimitsHoldWithoutADatabase(t *testing.T) {
 	log, dir, ctx := initTestLogger(), createTempDir(t), context.Background()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{
 		"$schema": "https://www.getbifrost.ai/schema", "config_store": {"enabled": false},
 		"providers": {"openai": {"keys": [{"name": "k", "value": "sk-1", "models": ["*"], "weight": 1}]}, "anthropic": {"keys": [{"name": "k2", "value": "sk-2", "models": ["*"], "weight": 1}]}},
 		"governance": {
-			"budgets": [{"id": "b-model", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "model_config_id": "m"}, {"id": "b-team", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "team_id": "ml"}],
-			"rate_limits": [{"id": "r", "token_max_limit": 100, "token_reset_duration": "1h", "token_current_usage": 100}],
+			"budgets": [{"id": "b-model", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "model_config_id": "m"}, {"id": "b-team", "max_limit": 10, "reset_duration": "1d", "current_usage": 10, "team_id": "ml"}, {"id": "b-customer", "max_limit": 10, "reset_duration": "1d", "current_usage": 9}],
+			"rate_limits": [{"id": "r", "token_max_limit": 100, "token_reset_duration": "1h", "token_current_usage": 100}, {"id": "r-customer", "token_max_limit": 100, "token_reset_duration": "1h", "token_current_usage": 100}],
 			"teams": [{"id": "ml", "name": "ml"}],
+			"customers": [{"id": "acme", "name": "acme", "budget_id": "b-customer", "rate_limit_id": "r-customer"}],
 			"virtual_keys": [
 				{"id": "spent", "name": "spent", "value": "sk-bf-spent", "is_active": true, "rate_limit_id": "r", "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1}]},
 				{"id": "ci", "name": "ci", "value": "sk-bf-ci", "is_active": true, "budgets": [{"id": "b-key", "max_limit": 10, "reset_duration": "1d", "current_usage": 9}],
@@ -1631,17 +1632,21 @@ func TestAKeysLimitsHoldWithoutADatabase(t *testing.T) {
 	}
 	decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: store.TeamLimits("ml")})
 	require.Equal(t, governance.DecisionBudgetExceeded, decision)
+	decision, _ = governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: store.CustomerLimits("acme")})
+	require.Equal(t, governance.DecisionTokenLimited, decision)
 }
 
 // A rate limit has the owner whose entry names it. One that several entries name stays with the first of them, and when that
-// one names it no more it goes to the other, from the first start on, though the other's entry is as it was. One the
-// dashboard removed does not come back. A model config stops the start when it names the rate limit of another model config,
-// which a key's limits are too.
+// one names it no more it goes to the other, from the first start on, though the other's entry is as it was and the hash of a
+// team's or a customer's leaves its rate limit out. One the dashboard removed does not come back. A model config stops the
+// start when it names the rate limit of another model config, which a key's limits are too, or of a team.
 func TestARateLimitGoesToTheOwnerTheFileNames(t *testing.T) {
 	type owner struct{ name, section, place, entry string }
 	owners := []owner{
 		{"key", "virtual_keys", "%s: *", `"id": "%[1]s", "name": "%[1]s", "value": "sk-bf-%[1]s"%[2]s`},
 		{"key's provider", "virtual_keys", "%s: * on openai", `"id": "%[1]s", "name": "%[1]s", "value": "sk-bf-%[1]s", "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1%[2]s}]`},
+		{"team", "teams", "%s: *", `"id": "%[1]s", "name": "%[1]s"%[2]s`},
+		{"customer", "customers", "%s: *", `"id": "%[1]s", "name": "%[1]s"%[2]s`},
 		{"model", "model_configs", "%s", `"id": "of %[1]s", "model_name": "%[1]s"%[2]s`},
 	}
 	// file has the owner "from" and the owner "to", each with or without the rate limit.
@@ -1674,10 +1679,10 @@ func TestARateLimitGoesToTheOwnerTheFileNames(t *testing.T) {
 					t.Run(fmt.Sprintf("source_of_truth=%s/%s to %s/named by both before=%t", mode, from.name, to.name, both), func(t *testing.T) {
 						log := initTestLogger()
 						f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
-						// refused checks a start that a model config stops, since a key or another model config has its rate limit.
+						// refused checks a start that a model config stops, since a key, a team or another model config has its rate limit.
 						refused := func() { require.Contains(t, strings.Join(log.fatals, "; "), `rate_limit_id "r" is already linked to`) }
 						had := f.start(file(from, to, true, both), func(config *Config) { useLimits(t, config) })
-						if both && from.name == "model" && to.name == "model" {
+						if both && (from.name == "model" && (to.name == "team" || to.name == "model") || from.name == "team" && to.name == "model") {
 							refused()
 							return
 						}
@@ -1690,8 +1695,9 @@ func TestARateLimitGoesToTheOwnerTheFileNames(t *testing.T) {
 							require.Equal(t, caps(at, 0), had)
 						}
 						for start := range 3 {
+							log = initTestLogger()
 							limits := f.start(file(from, to, false, true), nil)
-							if mode == "" && !both && to.name == "model" && from.section == "virtual_keys" {
+							if mode == "" && !both && to.name == "model" && (from.section == "virtual_keys" || from.name == "team") {
 								refused()
 								continue
 							}
@@ -1739,6 +1745,48 @@ func TestARateLimitTwoKeysStateHasTheCapsOfTheOneThatKeepsIt(t *testing.T) {
 	}
 }
 
+// A new model config whose entry states a budget that another owner has stored takes it whole, as one that lists the budget
+// by ID does: the budget has one owner, with the cap and period of the entry and nothing used, the other owner is left
+// without it, and the next start on the file changes nothing. The sync locks the owner that loses it. An owner the file
+// names too and that keeps the budget is TestABudgetAKeyAndATeamState's.
+func TestAModelConfigTakesABudgetItsEntryStatesFromItsOwner(t *testing.T) {
+	const budget = `"budgets": [{"id": "b", "max_limit": 100, "reset_duration": "1d"}]`
+	const file = `{"model_configs": [{"id": "new", "model_name": "gpt-4o", "budgets": [{"id": "b", "max_limit": 7, "reset_duration": "1M"}]}]}`
+	for _, owner := range []struct{ name, entry, place, scope, id string }{
+		{"a team", `"teams": [{"id": "ml", "name": "ml", ` + budget + `}]`, "ml: *", tables.LimitScopeTeam, "ml"},
+		{"a customer", `"customers": [{"id": "acme", "name": "acme", ` + budget + `}]`, "acme: *", tables.LimitScopeCustomer, "acme"},
+		{"a key", `"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", ` + budget + `}]`, "ci: *", tables.ModelConfigScopeVirtualKey, "ci"},
+		{"a key's provider", `"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "provider_configs": [{"provider": "openai", ` + budget + `}]}]`, "ci: * on openai", tables.ModelConfigScopeVirtualKey, "ci"},
+		{"another model config", `"model_configs": [{"id": "old", "model_name": "gpt-5", ` + budget + `}]`, "gpt-5", "", ""},
+		{"a provider", budget + `, "providers": [{"name": "openai", "budget_id": "b"}]`, "openai", "", ""},
+	} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run("source_of_truth="+mode+"/"+owner.name, func(t *testing.T) {
+				log := initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				first := f.start(`{`+owner.entry+`}`, func(config *Config) {
+					useLimits(t, config)
+					if owner.scope == "" {
+						return // the limits of the deployment are locked whole
+					}
+					stated := &configstore.GovernanceConfig{ModelConfigs: []tables.TableModelConfig{{ID: "new", ModelName: "gpt-4o", Budgets: []tables.TableBudget{{ID: "b"}}}}}
+					require.NoError(t, config.ConfigStore.DB().Transaction(func(tx *gorm.DB) error {
+						locked, err := lockLimitOwners(context.Background(), tx, &configstore.GovernanceConfig{}, stated, false)
+						require.Equal(t, []string{owner.id}, locked[owner.scope])
+						return err
+					}))
+				})
+				require.Equal(t, map[string][]string{owner.place: {"b 100/1d used 0"}}, first)
+				for i := range 2 {
+					limits := f.start(file, nil)
+					require.Empty(t, log.Fatals(), "start %d", i+1)
+					require.Equal(t, map[string][]string{"gpt-4o": {"b 7/1M used 0"}}, limits, "start %d", i+1)
+				}
+			})
+		}
+	}
+}
+
 // A start refuses a new budget that a key and a team or customer both state in their entries when governance.budgets lists
 // it as well. Any other budget they share goes to one of them, with an error in the log at every start, and a file that
 // started once starts again with the same limits, also when the key had the budget before the other entry stated it.
@@ -1751,7 +1799,7 @@ func TestABudgetAKeyAndATeamState(t *testing.T) {
 	x := budget("")
 	onKey, onProvider := file("", x, "", "", ""), file("", "", x, "", "")
 	fresh, kept := map[string][]string{"ci: *": {"x 10/1M used 0"}}, map[string][]string{"ci: *": {"x 10/1M used 3"}}
-	keptOnProvider, none := map[string][]string{"ci: * on openai": {"x 10/1M used 3"}}, map[string][]string{}
+	keptOnProvider := map[string][]string{"ci: * on openai": {"x 10/1M used 3"}}
 	theTeams := map[string][]string{"ml: *": {"x 10/1M used 0"}}
 	for _, tc := range []struct {
 		name, first, file string
@@ -1766,7 +1814,7 @@ func TestABudgetAKeyAndATeamState(t *testing.T) {
 		{"the key's, listed and with a team", onKey, file(x, x, "", x, ""), kept, kept},
 		{"the key's, with a customer", onKey, file("", x, "", "", x), kept, kept},
 		{"the key's, listed for a team", onKey, file(budget(`, "team_id": "ml"`), x, "", "", ""), theTeams, kept},
-		{"its provider's, listed for a customer", onProvider, file(budget(`, "customer_id": "acme"`), "", x, "", ""), none, keptOnProvider},
+		{"its provider's, listed for a customer", onProvider, file(budget(`, "customer_id": "acme"`), "", x, "", ""), map[string][]string{"acme: *": {"x 10/1M used 0"}}, keptOnProvider},
 	} {
 		for mode, want := range map[string]map[string][]string{"": tc.split, SourceOfTruthConfigJSON: tc.configJSON} {
 			t.Run("source_of_truth="+mode+"/"+tc.name, func(t *testing.T) {
@@ -1788,13 +1836,15 @@ func TestABudgetAKeyAndATeamState(t *testing.T) {
 	}
 }
 
-// The entry of a key or a team in a file keeps its calendar switch on its own row when it has no limit. A budget it gets in
-// the dashboard later takes the switch, which stays through a restart, and a switch turned off in an edited entry reaches
-// that budget. Without source_of_truth the switch alone does not make an entry an edited one.
+// The entry of a key, a team or a customer in a file keeps its calendar switch on its own row when it has no limit. A
+// budget it gets in the dashboard later takes the switch, which stays through a restart, and a switch turned off in an
+// edited entry reaches that budget. Without source_of_truth the switch alone does not make an entry an edited one, and an edited entry of a
+// customer states all its budgets, so the one of the dashboard goes.
 func TestAnOwnerOfAFileKeepsItsCalendarSwitchWithoutALimit(t *testing.T) {
 	for scope, entry := range map[string]string{
 		tables.ModelConfigScopeVirtualKey: `{"virtual_keys": [{"id": "ci", "name": "ci%[2]s", "value": "sk-bf-ci", "is_active": true, "calendar_aligned": %[1]v, "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1}]}]}`,
 		tables.LimitScopeTeam:             `{"budgets": [], "teams": [{"id": "ci", "name": "ci%[2]s", "calendar_aligned": %[1]v}]}`,
+		tables.LimitScopeCustomer:         `{"customers": [{"id": "ci", "name": "ci%[2]s", "calendar_aligned": %[1]v}]}`,
 	} {
 		t.Run(scope, func(t *testing.T) { checkCalendarSwitchWithoutALimit(t, scope, entry) })
 	}
@@ -1830,7 +1880,7 @@ func checkCalendarSwitchWithoutALimit(t *testing.T, scope, entry string) {
 		}{
 			{key(true, ""), true, mode == ""},
 			{key(false, ""), mode == "", mode == ""},
-			{key(false, "edited"), false, mode == ""},
+			{key(false, "edited"), false, mode == "" && !limitOwnerOf(scope).allBudgets},
 		} {
 			f.start(step.governance, func(config *Config) {
 				onKey, onLimits := switches(config)

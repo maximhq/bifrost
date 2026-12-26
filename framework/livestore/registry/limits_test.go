@@ -41,8 +41,8 @@ func rateLimitRow(id string, requests int64) *tables.TableRateLimit {
 }
 
 // limitHolders writes one holder of every kind, each holding a budget and a rate limit: a calendar-aligned
-// customer and project's model config, a project's model config that is not aligned, and the ones limits with windows were
-// made from: a team, a provider, a global model config, a key (directly and through a provider config) and another key. It also writes limits no holder here names: a
+// project's model config, a project's model config that is not aligned, and the ones limits with windows were
+// made from: a team, a customer, a provider, a global model config, a key (directly and through a provider config) and another key. It also writes limits no holder here names: a
 // budget held only by a business unit, a holderless budget and a rate limit nothing references.
 // It returns the provider config's row ID.
 func limitHolders(t *testing.T, db *gorm.DB) uint {
@@ -116,20 +116,19 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 		}
 		after = next
 	}
-	require.Equal(t, []string{"b-bu", "b-cust", "b-mc", "b-orphan", "b-rolling"}, budgetIDsOf(walked),
-		"in ID order, the business unit's and the holderless one included, without the ones on a team, a global model config, a provider and the keys")
+	require.Equal(t, []string{"b-bu", "b-mc", "b-orphan", "b-rolling"}, budgetIDsOf(walked),
+		"in ID order, the business unit's and the holderless one included, without the ones on a team, a customer, a global model config, a provider and the keys")
 
 	byID := make(map[string]*Budget, len(walked))
 	for _, b := range walked {
 		byID[b.ID] = b
 	}
 	type holderOf struct {
-		customer, modelConfig string
-		calendar              bool
+		modelConfig string
+		calendar    bool
 	}
 	want := map[string]holderOf{
 		"b-rolling": {modelConfig: "mc-rolling"},
-		"b-cust":    {customer: "cust-a", calendar: true},
 		"b-mc":      {modelConfig: "mc-a", calendar: true},
 		"b-bu":      {},
 		"b-orphan":  {},
@@ -137,16 +136,13 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 	for id, w := range want {
 		b := byID[id]
 		require.NotNil(t, b, id)
-		got := holderOf{BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
+		got := holderOf{BudgetModelConfigID(b), b.IsCalendarAligned}
 		require.Equal(t, w, got, id)
 	}
 	rows, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-key", "b-team", "b-bu", "b-orphan", "missing"})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"b-bu", "b-orphan"}, budgetIDsOf(rows), "a missing budget and those limits were made from are left out; unheld ones are read")
 
-	rows, err = LimitReads{}.BudgetsByCustomers(ctx, db, []string{"cust-a"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"b-cust"}, budgetIDsOf(rows))
 	rows, err = LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"b-mc"}, budgetIDsOf(rows))
@@ -175,31 +171,27 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 		}
 		after = next
 	}
-	require.Equal(t, []string{"rl-cust", "rl-mc", "rl-orphan"}, rateLimitIDsOf(walked),
-		"in ID order, the unreferenced one included, without the ones on a team, a global model config, a provider and a key")
+	require.Equal(t, []string{"rl-mc", "rl-orphan"}, rateLimitIDsOf(walked),
+		"in ID order, the unreferenced one included, without the ones on a team, a customer, a global model config, a provider and a key")
 
 	type holderOf struct {
-		customer, modelConfig string
-		calendar              bool
+		modelConfig string
+		calendar    bool
 	}
 	want := map[string]holderOf{
-		"rl-cust":   {customer: "cust-a", calendar: true},
 		"rl-mc":     {modelConfig: "mc-a", calendar: true},
 		"rl-orphan": {},
 	}
 	for _, r := range walked {
 		w := want[r.ID]
-		got := holderOf{RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
+		got := holderOf{RateLimitModelConfigID(r), r.IsCalendarAligned}
 		require.Equal(t, w, got, r.ID)
 	}
 
 	rows, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-cust", "rl-team", "rl-key", "rl-pc", "rl-orphan", "missing"})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"rl-cust", "rl-orphan"}, rateLimitIDsOf(rows), "a missing rate limit and those limits were made from are left out; an unreferenced one is read")
+	require.Equal(t, []string{"rl-orphan"}, rateLimitIDsOf(rows), "a missing rate limit and those limits were made from are left out; an unreferenced one is read")
 
-	rows, err = LimitReads{}.RateLimitsByCustomers(ctx, db, []string{"cust-a"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"rl-cust"}, rateLimitIDsOf(rows))
 	rows, err = LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"rl-mc"}, rateLimitIDsOf(rows))

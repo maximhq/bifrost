@@ -31,7 +31,7 @@ type FileRecords struct {
 	Budgets      []*Budget
 	RateLimits   []*RateLimit
 	ModelConfigs []*ModelConfig
-	Limits       []*Limit // what global model configs, providers, virtual keys and teams are held to
+	Limits       []*Limit // what global model configs, providers, virtual keys, teams and customers are held to
 	// PricingOverrides are the pricing overrides governance lists.
 	PricingOverrides []*PricingOverride
 	Plugins          []*Plugin
@@ -239,6 +239,10 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 		}
 		placed.add(tables.LimitPlace{Scope: tables.LimitScopeTeam, ScopeID: t.ID, Model: tables.ModelConfigAllModels}, source(t.CalendarAligned, budgets, t.RateLimitID, t.RateLimit))
 	}
+	for i := range cfg.Customers {
+		c := &cfg.Customers[i]
+		placed.add(tables.LimitPlace{Scope: tables.LimitScopeCustomer, ScopeID: c.ID, Model: tables.ModelConfigAllModels}, source(c.CalendarAligned, c.Budgets, c.RateLimitID, c.RateLimit))
+	}
 	for i := range cfg.VirtualKeys {
 		vk := &cfg.VirtualKeys[i]
 		place := tables.LimitPlace{Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk.ID, Model: tables.ModelConfigAllModels}
@@ -298,11 +302,7 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 	}
 
 	for i := range cfg.Customers {
-		c := &cfg.Customers[i]
-		rec := &Customer{ID: c.ID, Name: c.Name, CalendarAligned: c.CalendarAligned}
-		rec.BudgetIDs = holdBudgets(c.Budgets, c.CalendarAligned, func(b *Budget) { b.CustomerID = &c.ID })
-		rec.RateLimitID = holdRateLimit(c.RateLimitID, c.RateLimit, c.CalendarAligned, func(r *RateLimit) { r.CustomerID = c.ID })
-		g.Customers = append(g.Customers, rec)
+		g.Customers = append(g.Customers, &Customer{ID: cfg.Customers[i].ID, Name: cfg.Customers[i].Name})
 	}
 	for i := range cfg.Teams {
 		t := &cfg.Teams[i]

@@ -2,11 +2,13 @@ package governance
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,25 +50,9 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Which customer pays is decided when the owner's limits are resolved, so that is what this reads.
-	holds := func(limits []schemas.Limit, id string) bool {
-		for _, limit := range limits {
-			if limit.ID == id {
-				return true
-			}
-		}
-		return false
-	}
-	ownerLimits := func(ctx *schemas.BifrostContext) ([]schemas.Limit, []schemas.Limit) {
-		budgets, rateLimits, _ := store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
-		return budgets, rateLimits
-	}
-	hasCustomerBudget := func(ctx *schemas.BifrostContext) bool {
-		budgets, _ := ownerLimits(ctx)
-		return holds(budgets, "customer-budget")
-	}
-	hasCustomerRateLimit := func(ctx *schemas.BifrostContext) bool {
-		_, rateLimits := ownerLimits(ctx)
-		return holds(rateLimits, "customer-rl")
+	customerPays := func(ctx *schemas.BifrostContext) bool {
+		_, _, limits := store.OwnerLimits(ctx, store.permitForVirtualKey(ctx, rec))
+		return slices.ContainsFunc(limits, func(limit schemas.Limit) bool { return limit.OwnerKind == string(grant.LimitOwnerCustomer) })
 	}
 
 	scopedCtx := func(id string) *schemas.BifrostContext {
@@ -76,18 +62,15 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 	}
 
 	t.Run("no scope charges the scalar team customer", func(t *testing.T) {
-		assert.True(t, hasCustomerBudget(emptyCtx()))
-		assert.True(t, hasCustomerRateLimit(emptyCtx()))
+		assert.True(t, customerPays(emptyCtx()))
 	})
 
 	t.Run("scope matching the team customer charges it", func(t *testing.T) {
-		assert.True(t, hasCustomerBudget(scopedCtx("customer1")))
-		assert.True(t, hasCustomerRateLimit(scopedCtx("customer1")))
+		assert.True(t, customerPays(scopedCtx("customer1")))
 	})
 
 	t.Run("scope to a different customer skips the scalar team customer", func(t *testing.T) {
-		assert.False(t, hasCustomerBudget(scopedCtx("other-customer")), "scalar customer budget must be skipped when scoped elsewhere")
-		assert.False(t, hasCustomerRateLimit(scopedCtx("other-customer")), "scalar customer rate limit must be skipped when scoped elsewhere")
+		assert.False(t, customerPays(scopedCtx("other-customer")), "scalar customer limit must be skipped when scoped elsewhere")
 	})
 }
 

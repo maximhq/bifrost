@@ -14362,20 +14362,20 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredBudgets(t *testing.T) {
 	require.NoError(t, err)
 	defer config2.Close(ctx)
 
-	var stored tables.TableBudget
-	require.NoError(t, config2.ConfigStore.DB().Where("id = ?", "customer-1-budget").First(&stored).Error,
-		"the budget the customer already had was deleted while a profile governed it")
-	require.NotNil(t, stored.CustomerID, "the stored budget was unlinked from the customer it belongs to")
-	assert.Equal(t, "customer-1", *stored.CustomerID)
+	customer, err := config2.ConfigStore.GetCustomer(ctx, "customer-1")
+	require.NoError(t, err)
+	assert.Equal(t, "Renamed Customer", customer.Name)
+	require.Len(t, customer.Budgets, 1, "the budget the customer already had was deleted while a profile governed it")
+	assert.Equal(t, "customer-1-budget", customer.Budgets[0].ID, "config.json's budget was applied to a customer an access profile governs")
+	assert.Equal(t, 100.0, customer.Budgets[0].MaxLimit)
 
-	var fromFile int64
-	require.NoError(t, config2.ConfigStore.DB().Model(&tables.TableBudget{}).
-		Where("id = ?", "customer-1-budget-from-file").Count(&fromFile).Error)
-	assert.Zero(t, fromFile, "config.json's budget was applied to a customer an access profile governs")
+	var rows int64
+	require.NoError(t, config2.ConfigStore.DB().Model(&tables.TableBudget{}).Count(&rows).Error)
+	assert.Zero(t, rows, "config.json's budget was stored beside the customer's limit")
 }
 
-// The rate-limit rows are written before the customers that link them, so a governed customer's row
-// has to be known to be off-limits before the file's version of it is applied.
+// A rate limit the file lists does not name the customer that has it, so the customer's stored limit says that an
+// access profile decides it and the file does not.
 func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
@@ -14412,11 +14412,11 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) 
 	require.NoError(t, err)
 	defer config2.Close(ctx)
 
-	var stored tables.TableRateLimit
-	require.NoError(t, config2.ConfigStore.DB().Where("id = ?", "customer-1-rl").First(&stored).Error)
+	stored, err := limitRow[tables.TableRateLimit](t, config2, "customer-1-rl")
+	require.NoError(t, err)
 	require.NotNil(t, stored.TokenMaxLimit)
 	assert.EqualValues(t, 1000, *stored.TokenMaxLimit,
-		"config.json's rate limit was written onto the row a governed customer links")
+		"config.json's rate limit was written onto the limit of a governed customer")
 }
 
 // migratedTeamGuard answers the way the enterprise build does once team-1 has been migrated onto an
@@ -16597,20 +16597,20 @@ func TestSQLite_Governance_FileCannotSetUsageResetEpochs(t *testing.T) {
 	first, err := LoadConfig(ctx, dir)
 	require.NoError(t, err)
 	defer first.Close(ctx)
-	for _, id := range []string{"top", "customer-budget"} {
+	for _, id := range []string{"top"} {
 		stored, err := limitRow[tables.TableBudget](t, first, id)
 		require.NoError(t, err, "budget %s", id)
 		assert.Zero(t, stored.UsageResetEpoch, "budget %s", id)
 	}
 
-	for _, id := range []string{"top-rate", "customer-rate"} {
+	for _, id := range []string{"top-rate"} {
 		stored, err := limitRow[tables.TableRateLimit](t, first, id)
 		require.NoError(t, err, "rate limit %s", id)
 		assert.Zero(t, stored.TokenUsageResetEpoch, "rate limit %s", id)
 		assert.Zero(t, stored.RequestUsageResetEpoch, "rate limit %s", id)
 	}
 
-	// The limits of model configs, keys and teams count by window, and no counter is stored before its first use.
+	// The limits of model configs, keys, teams and customers count by window, and no counter is stored before its first use.
 	var counters int64
 	require.NoError(t, first.ConfigStore.DB().Model(&tables.TableLimitCounter{}).Where("usage_reset_at IS NOT NULL").Count(&counters).Error)
 	assert.Zero(t, counters)
@@ -18278,7 +18278,7 @@ func TestSQLite_CustomerBudgetLinkSurvivesRestarts(t *testing.T) {
 			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 			configData.SourceOfTruth = sourceOfTruth
 			configData.Governance = &configstore.GovernanceConfig{
-				Budgets: []tables.TableBudget{{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"}},
+				Budgets: []tables.TableBudget{{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1w"}}, // one of the same period would be the same window
 				Customers: []tables.TableCustomer{{ID: "cust-1", Name: "Cust 1", BudgetID: schemas.Ptr("cust-linked"),
 					Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}},
 			}
@@ -18289,8 +18289,8 @@ func TestSQLite_CustomerBudgetLinkSurvivesRestarts(t *testing.T) {
 				require.NoError(t, err)
 				assert.Empty(t, recorder.Fatals(), "boot %d", boot)
 				for _, id := range []string{"cust-linked", "cust-inline"} {
-					var budget tables.TableBudget
-					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+					budget, err := limitRow[tables.TableBudget](t, config, id)
+					require.NoError(t, err, "boot %d: budget %s", boot, id)
 					if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
 						assert.Equal(t, "cust-1", *budget.CustomerID)
 					}
@@ -18316,10 +18316,11 @@ func TestSQLite_CustomerEditKeepsItsBudgets(t *testing.T) {
 					configData.SourceOfTruth = sourceOfTruth
 					customer := tables.TableCustomer{ID: "cust-1", Name: name,
 						Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}
-					budgets := []tables.TableBudget{{ID: "cust-top", MaxLimit: 50, ResetDuration: "1M", CustomerID: schemas.Ptr("cust-1")}}
+					// A period of its own for each, which would otherwise be one window.
+					budgets := []tables.TableBudget{{ID: "cust-top", MaxLimit: 50, ResetDuration: "1w", CustomerID: schemas.Ptr("cust-1")}}
 					if linked {
 						customer.BudgetID = schemas.Ptr("cust-linked")
-						budgets = append(budgets, tables.TableBudget{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"})
+						budgets = append(budgets, tables.TableBudget{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1d"})
 					}
 					configData.Governance = &configstore.GovernanceConfig{Budgets: budgets, Customers: []tables.TableCustomer{customer}}
 					createConfigFile(t, tempDir, configData)
@@ -18331,7 +18332,9 @@ func TestSQLite_CustomerEditKeepsItsBudgets(t *testing.T) {
 				config, err := LoadConfig(ctx, tempDir)
 				require.NoError(t, err)
 				require.Empty(t, recorder.Fatals())
-				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id IN ?", ids).UpdateColumn("current_usage", 7).Error)
+				for _, id := range ids {
+					useLimitWindow(t, config, id, tables.TableLimitCounter{Cost: 7})
+				}
 				config.Close(ctx)
 
 				declare("Cust 1 renamed")
@@ -18340,8 +18343,8 @@ func TestSQLite_CustomerEditKeepsItsBudgets(t *testing.T) {
 					require.NoError(t, err)
 					assert.Empty(t, recorder.Fatals(), "boot %d", boot)
 					for _, id := range ids {
-						var budget tables.TableBudget
-						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+						budget, err := limitRow[tables.TableBudget](t, config, id)
+						require.NoError(t, err, "boot %d: budget %s", boot, id)
 						if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
 							assert.Equal(t, "cust-1", *budget.CustomerID)
 						}
@@ -18573,24 +18576,24 @@ func TestGovernanceSyncLockSet(t *testing.T) {
 	// A fresh snapshot per case, since the diff below overwrites entries in place.
 	storedFixture := func() *configstore.GovernanceConfig {
 		budgets := []tables.TableBudget{
-			{ID: "b-other-cust", CustomerID: str("c-other")}, {ID: "b-cust", CustomerID: str("c")},
-			{ID: "b-tier", ModelConfigID: str("tier")}, {ID: "b-standalone"},
+			{ID: "b-other-tier", ModelConfigID: str("tier-other")}, {ID: "b-tier", ModelConfigID: str("tier")}, {ID: "b-standalone"},
 			{ID: "b-prov"},
 		}
 		rateLimits := []tables.TableRateLimit{}
-		for _, id := range []string{"rl-other", "rl-cust", "rl-free", "rl-new", "rl-prov", "rl-tier"} {
+		for _, id := range []string{"rl-other", "rl-free", "rl-new", "rl-prov", "rl-tier"} {
 			rateLimits = append(rateLimits, tables.TableRateLimit{ID: id})
 		}
 		return &configstore.GovernanceConfig{
 			Budgets:    budgets,
 			RateLimits: rateLimits,
 			Teams:      []tables.TableTeam{{ID: "t"}},
-			Customers:  []tables.TableCustomer{{ID: "c", RateLimitID: str("rl-cust")}, {ID: "c-other", RateLimitID: str("rl-other")}},
+			Customers:  []tables.TableCustomer{{ID: "c"}},
 			VirtualKeys: []tables.TableVirtualKey{
 				{ID: "k", ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{ID: 7, VirtualKeyID: "k", Provider: "openai"}}},
 			},
 			ModelConfigs: []tables.TableModelConfig{
 				{ID: "tier", Scope: "user", ScopeID: str("u"), RateLimitID: str("rl-tier")},
+				{ID: "tier-other", Scope: "user", ScopeID: str("u2"), RateLimitID: str("rl-other")},
 			},
 			Providers: []tables.TableProvider{{Name: "openai", BudgetID: str("b-prov"), RateLimitID: str("rl-prov")}},
 		}
@@ -18638,15 +18641,14 @@ func TestGovernanceSyncLockSet(t *testing.T) {
 		}
 		return stored, before
 	}
-	lockedIDs := func(sot bool, changed *configstore.GovernanceConfig, preserved []string) ([]string, []string) {
+	lockedIDs := func(sot bool, changed *configstore.GovernanceConfig) ([]string, []string) {
 		stored, before := diff(changed)
-		return governanceSyncLockSet(sot, stored, file, changed, before, preserved)
+		return governanceSyncLockSet(sot, stored, file, changed, before)
 	}
 
 	cases := []struct {
 		name                string
 		changed             *configstore.GovernanceConfig
-		preserved           []string
 		budgets, rateLimits []string
 	}{
 		{name: "nothing changed", changed: &configstore.GovernanceConfig{}},
@@ -18655,11 +18657,12 @@ func TestGovernanceSyncLockSet(t *testing.T) {
 		{name: "standalone budget", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-standalone", MaxLimit: 5}}},
 			budgets: []string{"b-standalone"}},
 		// The rate limit it linked before the diff and the one it links now.
-		{name: "customer relinked", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c", RateLimitID: str("rl-new")}}},
-			budgets: []string{"b-cust"}, rateLimits: []string{"rl-new", "rl-cust"}},
-		{name: "customer", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c"}}},
-			budgets: []string{"b-cust"}, rateLimits: []string{"rl-cust"}},
-		// A key's and a team's limits have windows, so a budget naming one names no other row here.
+		{name: "model config relinked", changed: &configstore.GovernanceConfig{ModelConfigs: []tables.TableModelConfig{{ID: "tier", RateLimitID: str("rl-new")}}},
+			budgets: []string{"b-tier"}, rateLimits: []string{"rl-new", "rl-tier"}},
+		// The limits of keys, teams and customers have windows, so a budget naming one names no other row here.
+		{name: "customer", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c"}}}},
+		{name: "changed budget naming an unchanged customer", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-new", CustomerID: str("c")}}},
+			budgets: []string{"b-new"}},
 		{name: "team", changed: &configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t"}}}},
 		{name: "changed budget naming an unchanged team", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-new", TeamID: str("t")}}},
 			budgets: []string{"b-new"}},
@@ -18670,16 +18673,10 @@ func TestGovernanceSyncLockSet(t *testing.T) {
 			budgets: []string{"b-tier"}, rateLimits: []string{"rl-tier"}},
 		{name: "provider", changed: &configstore.GovernanceConfig{Providers: []tables.TableProvider{{Name: "openai", BudgetID: str("b-standalone")}}},
 			budgets: []string{"b-prov", "b-standalone"}, rateLimits: []string{"rl-prov"}},
-		// A governed customer keeps the rate limit it links in the store, whatever the file says.
-		{name: "access-profile-governed owner keeps its rate limit", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c-other"}}},
-			preserved: []string{"rl-preserved"}, budgets: []string{"b-other-cust"}, rateLimits: []string{"rl-other", "rl-preserved"}},
 		// A link is locked as written and trimmed: validators trim it, but a writer may use it raw.
 		{name: "padded link ids lock both forms", changed: &configstore.GovernanceConfig{ModelConfigs: []tables.TableModelConfig{{ID: "mc-new",
 			BudgetIDs: []string{" b-standalone "}, RateLimitID: str(" rl-free ")}}},
 			budgets: []string{" b-standalone ", "b-standalone"}, rateLimits: []string{" rl-free ", "rl-free"}},
-		// linkCustomerBudgetID checks and writes the raw budget_id.
-		{name: "padded customer budget_id locks both forms", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c", BudgetID: str(" b ")}}},
-			budgets: []string{"b-cust", " b ", "b"}, rateLimits: []string{"rl-cust"}},
 		// A row declared padded is stored padded, so its lock must name it as written.
 		{name: "padded row ids are not trimmed", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: " b-padded "}},
 			RateLimits: []tables.TableRateLimit{{ID: " rl-padded "}}},
@@ -18687,15 +18684,15 @@ func TestGovernanceSyncLockSet(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			budgets, rateLimits := lockedIDs(false, tc.changed, tc.preserved)
+			budgets, rateLimits := lockedIDs(false, tc.changed)
 			assert.ElementsMatch(t, tc.budgets, budgets)
 			assert.ElementsMatch(t, tc.rateLimits, rateLimits)
 		})
 	}
 	t.Run("source of truth locks everything", func(t *testing.T) {
-		budgets, rateLimits := lockedIDs(true, &configstore.GovernanceConfig{}, nil)
-		assert.ElementsMatch(t, []string{"b-other-cust", "b-cust", "b-tier", "b-standalone", "b-prov", "b-file-only"}, budgets)
-		assert.ElementsMatch(t, []string{"rl-other", "rl-cust", "rl-tier", "rl-free", "rl-new", "rl-prov"}, rateLimits)
+		budgets, rateLimits := lockedIDs(true, &configstore.GovernanceConfig{})
+		assert.ElementsMatch(t, []string{"b-other-tier", "b-tier", "b-standalone", "b-prov", "b-file-only"}, budgets)
+		assert.ElementsMatch(t, []string{"rl-other", "rl-tier", "rl-free", "rl-new", "rl-prov"}, rateLimits)
 	})
 }
 
@@ -18942,73 +18939,6 @@ func TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites(t *testing.T) {
 			})
 		}
 	}
-}
-
-// TestPostgres_GovernedOwnerRelinkedDuringTheSyncIsKept: a governed customer keeps the rate-limit link it has,
-// and its row is locked before that link is read. A relink committed by another writer just after the read
-// then waits for the sync and lands after it, instead of being overwritten with the link the sync read.
-func TestPostgres_GovernedOwnerRelinkedDuringTheSyncIsKept(t *testing.T) {
-	initTestLogger()
-	usePostgres := usePostgresConfigStore(t)
-	dir := createTempDir(t)
-	ctx := context.Background()
-	rateLimit := func(id string) tables.TableRateLimit {
-		return tables.TableRateLimit{ID: id, TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1M")}
-	}
-	file := func(name string) configstore.GovernanceConfig {
-		return configstore.GovernanceConfig{
-			RateLimits: []tables.TableRateLimit{rateLimit("r1"), rateLimit("r2")},
-			Customers:  []tables.TableCustomer{{ID: "c1", Name: name, RateLimitID: schemas.Ptr("r1")}},
-		}
-	}
-	config, log := bootGovernance(t, dir, "", file("c1"), usePostgres)
-	require.Empty(t, log.Fatals())
-	config.Close(ctx)
-
-	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
-		if holderKind == governance.LegacyLimitHolderCustomer && holderID == "c1" {
-			return "Finance Cap", nil
-		}
-		return "", nil
-	})
-	t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
-	// Right after the sync reads c1's link, another connection relinks c1 to r2. Unlocked, the relink commits
-	// at once and the sync then writes r1 back; locked, it waits for the sync.
-	relinked := make(chan error, 1)
-	var once sync.Once
-	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
-		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:relink", func(tx *gorm.DB) {
-			if _, one := tx.Statement.Dest.(*tables.TableCustomer); !one {
-				return
-			}
-			once.Do(func() {
-				go func() {
-					relinked <- store.DB().Model(&tables.TableCustomer{}).Where("id = ?", "c1").UpdateColumn("rate_limit_id", "r2").Error
-				}()
-				select {
-				case err := <-relinked:
-					relinked <- err
-				case <-time.After(500 * time.Millisecond):
-				}
-			})
-		}))
-	})
-	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
-
-	config, log = bootGovernance(t, dir, "", file("c1-edited"), usePostgres)
-	defer config.Close(ctx)
-	require.Empty(t, log.Fatals())
-	select {
-	case err := <-relinked:
-		require.NoError(t, err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("the relink never ran or never finished")
-	}
-	var customer tables.TableCustomer
-	require.NoError(t, config.ConfigStore.DB().First(&customer, "id = ?", "c1").Error)
-	assert.Equal(t, "c1-edited", customer.Name, "the sync did not write the customer")
-	require.NotNil(t, customer.RateLimitID)
-	assert.Equal(t, "r2", *customer.RateLimitID, "the sync wrote back the link it read before the relink")
 }
 
 // TestPostgres_GovernedOwnerLimitEditedAfterTheSnapshotIsReAnchored: a governed team keeps the limit it has, read once
@@ -31516,6 +31446,87 @@ func TestSQLite_CalendarAlignedSwitchedOnLeavesAnOverdueWindowToTheSweep(t *test
 			assert.Zero(t, windows[0].Tokens)
 			assert.False(t, windows[0].Start.Before(boundary), "a period from %s, before %s", windows[0].Start, boundary)
 		})
+	}
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnWithAShorterPeriodKeepsSpend: a file that turns calendar_aligned on and
+// makes a window's period shorter keeps the usage of the period still open under the old one. The window moves
+// onto the later of the two boundaries, and the next reset sweep leaves it.
+func TestSQLite_CalendarAlignedSwitchedOnWithAShorterPeriodKeepsSpend(t *testing.T) {
+	max := int64(1000)
+	budget := func(id, period string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: period}
+	}
+	limits := func(period string) []tables.TableRateLimit {
+		return []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &max, TokenResetDuration: &period, RequestMaxLimit: &max, RequestResetDuration: &period}}
+	}
+	cases := []struct {
+		name    string
+		declare func(aligned bool, period string) configstore.GovernanceConfig
+	}{
+		{"team", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: period, TeamID: schemas.Ptr("t")}},
+				Teams: []tables.TableTeam{{ID: "t", Name: "t-" + period, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl")}}}
+		}},
+		{"customer", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), Customers: []tables.TableCustomer{{ID: "c", Name: "c-" + period, CalendarAligned: aligned,
+				RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{budget("b", period)}}}}
+		}},
+		{"virtual key", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), VirtualKeys: []tables.TableVirtualKey{{ID: "k", Name: "k", Description: period, Value: *schemas.NewSecretVar("sk-bf-k"),
+				IsActive: schemas.Ptr(true), CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{budget("b", period)}}}}
+		}},
+		{"model config", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), Budgets: []tables.TableBudget{budget("b", period)},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o-" + period, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), BudgetIDs: []string{"b"}}}}
+		}},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				dir := createTempDir(t)
+				ctx := context.Background()
+				monday := calendarWeekStart(time.Now())
+				// Past a rolling week and inside a rolling month, on every day of this week.
+				opened := monday.Add(-10 * 24 * time.Hour)
+				config := bootCalendarGovernance(t, dir, mode, tc.declare(false, "1M"))
+				db := config.ConfigStore.DB()
+				require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("1 = 1").UpdateColumn("created_at", opened).Error)
+				useLimitWindow(t, config, "b", tables.TableLimitCounter{Cost: 7, Tokens: 7, Requests: 7})
+				config.Close(ctx)
+
+				// Another field changes too, so default mode rewrites the owner from the file.
+				config = bootCalendarGovernance(t, dir, mode, tc.declare(true, "1w"))
+				defer config.Close(ctx)
+				want := monday
+				if month := tables.GetCalendarPeriodStart("1M", monday.Add(6*24*time.Hour), tables.QuarterStartNotApplicable); month.After(monday) && !month.After(time.Now()) {
+					want = month // the old period's boundary fell inside this week, and a window never moves back
+				}
+				store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
+				require.NoError(t, err)
+				defer store.Close()
+				resets := store.ResetExpiredCounters()
+				if !calendarWeekStart(time.Now()).Equal(monday) {
+					t.Skip("the run reached the next week boundary")
+				}
+				assert.Empty(t, resets, "the reset sweep cleared the usage of a window")
+				var window tables.TableLimitWindow
+				require.NoError(t, config.ConfigStore.DB().First(&window, "id = ?", "b").Error)
+				assert.Equal(t, "1w", window.ResetPeriod)
+				b := []tables.TableBudget{{ID: "b", ResetDuration: "1w"}}
+				store.OverlayLiveUsage(ctx, [][]tables.TableBudget{b}, nil)
+				assert.EqualValues(t, 7, b[0].CurrentUsage)
+				assert.True(t, b[0].LastReset.Equal(want), "last_reset %s, want %s", b[0].LastReset, want)
+				var limit tables.TableLimit
+				require.NoError(t, config.ConfigStore.DB().First(&limit, "id = ?", window.LimitID).Error)
+				held, uses := store.LimitUse(schemas.LimitRef{ID: limit.ID}, nil)
+				require.NotNil(t, held)
+				require.Len(t, uses, 1)
+				assert.EqualValues(t, 7, uses[0].Tokens)
+				assert.EqualValues(t, 7, uses[0].Requests)
+			})
+		}
 	}
 }
 

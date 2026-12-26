@@ -119,21 +119,6 @@ func budgetNamesNoOwner(budget *tables.TableBudget) bool {
 		budget.ModelConfigID == nil && budget.CustomerID == nil && budget.BusinessUnitID == nil
 }
 
-// lockBudgetOwner locks the owning governance parent before mutating a budget row.
-func lockBudgetOwner(ctx context.Context, txDB *gorm.DB, budget tables.TableBudget) error {
-	switch {
-	case budget.CustomerID != nil && *budget.CustomerID != "":
-		var customer tables.TableCustomer
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&customer, "id = ?", *budget.CustomerID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
-	}
-	return nil
-}
-
 func toolExecutionTimeoutDurationToStoredSeconds(timeout time.Duration) int {
 	return int(math.Ceil(timeout.Seconds()))
 }
@@ -3701,7 +3686,8 @@ func (s *RDBConfigStore) GetRedactedCustomers(ctx context.Context, ids []string)
 	return customers, nil
 }
 
-// preloadCustomerRelations preloads the customer relations for a virtual key.
+// preloadCustomerRelations preloads the customer relations for a virtual key. The customer and its teams come without
+// their limits (showCustomers).
 func preloadCustomerRelations(db *gorm.DB, prefix string) *gorm.DB {
 	relation := func(name string) string {
 		if prefix == "" {
@@ -3709,25 +3695,7 @@ func preloadCustomerRelations(db *gorm.DB, prefix string) *gorm.DB {
 		}
 		return prefix + name
 	}
-	return preloadCustomerRelationsWithoutVirtualKeys(db, prefix).
-		Preload(relation("VirtualKeys"), withoutKeptRateLimitID)
-}
-
-// preloadCustomerRelationsWithoutVirtualKeys preloads every customer relation
-// except VirtualKeys. The paginated list path uses this and reports
-// VirtualKeyCount instead, so a customer with thousands of keys doesn't drag
-// them all into a page of 25 rows. The teams come without their limits (showTeamsOfCustomers).
-func preloadCustomerRelationsWithoutVirtualKeys(db *gorm.DB, prefix string) *gorm.DB {
-	relation := func(name string) string {
-		if prefix == "" {
-			return name
-		}
-		return prefix + name
-	}
-	return db.
-		Preload(relation("Teams")).
-		Preload(relation("Budgets")).
-		Preload(relation("RateLimit"), WithoutKeptRateLimits)
+	return db.Preload(relation("Teams")).Preload(relation("VirtualKeys"), withoutKeptRateLimitID)
 }
 
 // attachCustomerVirtualKeyCounts populates VirtualKeyCount on each customer
@@ -3804,13 +3772,16 @@ func withoutKeptRateLimitID(db *gorm.DB) *gorm.DB { return db.Omit("RateLimitID"
 // VirtualKeyCount goes with it, since it has no column.
 func TeamWithoutLimit(db *gorm.DB) *gorm.DB { return db.Omit("RateLimitID", "VirtualKeyCount") }
 
+// CustomerWithoutLimit does for customers what TeamWithoutLimit does for teams.
+func CustomerWithoutLimit(db *gorm.DB) *gorm.DB { return db.Omit("RateLimitID") }
+
 // preloadVirtualKeyBaseRelations preloads the base relationships for a virtual key. A key read from the store carries no
 // budget or rate limit: GetModelConfigsByScopeAndScopeIDs reads those of keys.
 func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
 	return withoutKeptRateLimitID(db).
 		Preload("Team", TeamWithoutLimit).
-		Preload("Team.Customer").
-		Preload("Customer").
+		Preload("Team.Customer", CustomerWithoutLimit).
+		Preload("Customer", CustomerWithoutLimit).
 		Preload("ProviderConfigs", withoutKeptRateLimitID).
 		Preload("ProviderConfigs.Keys", func(db *gorm.DB) *gorm.DB {
 			return db.Select("id, name, key_id, models_json, provider")
@@ -4295,7 +4266,7 @@ func showCustomersOfKeys(ctx context.Context, db *gorm.DB, keys []tables.TableVi
 			customers = append(customers, *keys[i].Customer)
 		}
 	}
-	if err := showTeamsOfCustomers(ctx, db, customers); err != nil {
+	if err := showCustomers(ctx, db, customers); err != nil {
 		return err
 	}
 	for i := range keys {
@@ -5471,7 +5442,7 @@ func (s *RDBConfigStore) DeleteVirtualKeyMCPConfig(ctx context.Context, id uint,
 
 const teamSelectWithVKCount = "governance_teams.*, (SELECT COUNT(*) FROM governance_virtual_keys WHERE team_id = governance_teams.id) AS virtual_key_count"
 
-// LoadedRateLimitID is the ID of the rate limit read with a team, customer or another owner. One the owner names and the read left out
+// LoadedRateLimitID is the ID of the rate limit read with an owner of one. One the owner names and the read left out
 // was kept by a limit with windows, so it is not the owner's: shown, or saved with the owner, it would seem to hold.
 func LoadedRateLimitID(loaded *tables.TableRateLimit) *string {
 	if loaded == nil {
@@ -5505,7 +5476,7 @@ func (s *RDBConfigStore) GetTeams(ctx context.Context, customerID string) ([]tab
 	// Preload relationships for complete information
 	query := s.ScopedDB(ctx).
 		Select(teamSelectWithVKCount).
-		Preload("Customer")
+		Preload("Customer", CustomerWithoutLimit)
 	// Optional filtering by customer
 	if customerID != "" {
 		query = query.Where("customer_id = ?", customerID)
@@ -5552,7 +5523,7 @@ func (s *RDBConfigStore) GetTeamsPaginated(ctx context.Context, params TeamsQuer
 	var teams []tables.TableTeam
 	if err := baseQuery.
 		Select(teamSelectWithVKCount).
-		Preload("Customer").
+		Preload("Customer", CustomerWithoutLimit).
 		Order("created_at ASC, id ASC").
 		Offset(offset).Limit(limit).
 		Find(&teams).Error; err != nil {
@@ -5575,7 +5546,7 @@ func (s *RDBConfigStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB)
 	var team tables.TableTeam
 	if err := s.ScopedDB(ctx, tx...).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").
+		Preload("Customer", CustomerWithoutLimit).
 		First(&team, "governance_teams.id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
@@ -5590,7 +5561,7 @@ func (s *RDBConfigStore) GetTeamByName(ctx context.Context, name string, custome
 	var team tables.TableTeam
 	q := s.DB().WithContext(ctx).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").
+		Preload("Customer", CustomerWithoutLimit).
 		Where("name = ?", name)
 	if customerID != "" {
 		q = q.Where("customer_id = ?", customerID)
@@ -5614,7 +5585,7 @@ func (s *RDBConfigStore) GetTeamBySourceID(ctx context.Context, sourceID string)
 	var team tables.TableTeam
 	if err := s.DB().WithContext(ctx).
 		Select(teamSelectWithVKCount).
-		Preload("Customer").
+		Preload("Customer", CustomerWithoutLimit).
 		Where("source_id = ?", sourceID).
 		First(&team).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -5712,6 +5683,15 @@ func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.
 	return nil
 }
 
+// showCustomers gives customers the budgets and the rate limit that show their limits, and does for the teams read with
+// them what showTeamsOfCustomers says.
+func showCustomers(ctx context.Context, db *gorm.DB, customers []tables.TableCustomer) error {
+	if err := ShowCustomerLimits(ctx, db, customers); err != nil {
+		return err
+	}
+	return showTeamsOfCustomers(ctx, db, customers)
+}
+
 // showTeamsOfCustomers gives the teams read with customers the budgets and the rate limit ID that show their limits.
 func showTeamsOfCustomers(ctx context.Context, db *gorm.DB, customers []tables.TableCustomer) error {
 	var teams []tables.TableTeam
@@ -5744,9 +5724,8 @@ func (s *RDBConfigStore) GetCustomers(ctx context.Context) ([]tables.TableCustom
 	}
 	for i := range customers {
 		customers[i].VirtualKeyCount = len(customers[i].VirtualKeys)
-		customers[i].RateLimitID = LoadedRateLimitID(customers[i].RateLimit)
 	}
-	if err := showTeamsOfCustomers(ctx, s.DB(), customers); err != nil {
+	if err := showCustomers(ctx, s.DB(), customers); err != nil {
 		return nil, err
 	}
 	return customers, nil
@@ -5779,8 +5758,6 @@ func (s *RDBConfigStore) GetCustomersPaginated(ctx context.Context, params Custo
 	}
 	var customers []tables.TableCustomer
 	if err := baseQuery.
-		Preload("Budgets").
-		Preload("RateLimit", WithoutKeptRateLimits).
 		Order("created_at ASC, id ASC").
 		Offset(offset).Limit(limit).
 		Find(&customers).Error; err != nil {
@@ -5792,8 +5769,8 @@ func (s *RDBConfigStore) GetCustomersPaginated(ctx context.Context, params Custo
 	if err := s.attachCustomerTeamCounts(ctx, customers); err != nil {
 		return nil, 0, err
 	}
-	for i := range customers {
-		customers[i].RateLimitID = LoadedRateLimitID(customers[i].RateLimit)
+	if err := ShowCustomerLimits(ctx, s.DB(), customers); err != nil {
+		return nil, 0, err
 	}
 	return customers, totalCount, nil
 }
@@ -5814,15 +5791,17 @@ func (s *RDBConfigStore) GetCustomer(ctx context.Context, id string, tx ...*gorm
 		return nil, err
 	}
 	customer.VirtualKeyCount = len(customer.VirtualKeys)
-	customer.RateLimitID = LoadedRateLimitID(customer.RateLimit)
 	shown := []tables.TableCustomer{customer}
-	if err := showTeamsOfCustomers(ctx, s.dbOf(tx), shown); err != nil {
+	if err := showCustomers(ctx, s.dbOf(tx), shown); err != nil {
 		return nil, err
 	}
 	return &shown[0], nil
 }
 
-// CreateCustomer creates a new customer in the database.
+// customerLimitFields are the fields of a customer that show its limit, as TeamLimitFields are a team's.
+var customerLimitFields = []string{"RateLimitID", "RateLimit", "Budgets"}
+
+// CreateCustomer creates a new customer in the database, without the limit customer shows.
 func (s *RDBConfigStore) CreateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error {
 	var txDB *gorm.DB
 	if len(tx) > 0 {
@@ -5830,13 +5809,13 @@ func (s *RDBConfigStore) CreateCustomer(ctx context.Context, customer *tables.Ta
 	} else {
 		txDB = s.DB()
 	}
-	if err := txDB.WithContext(ctx).Create(customer).Error; err != nil {
+	if err := txDB.WithContext(ctx).Omit(customerLimitFields...).Create(customer).Error; err != nil {
 		return s.parseGormError(err)
 	}
 	return nil
 }
 
-// UpdateCustomer updates an existing customer in the database.
+// UpdateCustomer updates an existing customer in the database, and not its limit.
 func (s *RDBConfigStore) UpdateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error {
 	var txDB *gorm.DB
 	if len(tx) > 0 {
@@ -5857,16 +5836,15 @@ func (s *RDBConfigStore) UpdateCustomer(ctx context.Context, customer *tables.Ta
 		}
 	}
 	// Saving the loaded teams and virtual keys would repoint each one's customer_id at this
-	// customer, including one that moved to another customer after this row was read. Budgets and
-	// the rate limit are still saved with the customer, which config sync relies on for inline
-	// declarations.
-	if err := txDB.WithContext(ctx).Omit("Teams", "VirtualKeys").Save(customer).Error; err != nil {
+	// customer, including one that moved to another customer after this row was read.
+	if err := txDB.WithContext(ctx).Omit(append([]string{"Teams", "VirtualKeys"}, customerLimitFields...)...).Save(customer).Error; err != nil {
 		return s.parseGormError(err)
 	}
 	return nil
 }
 
-// DeleteCustomer deletes a customer from the database.
+// DeleteCustomer deletes a customer from the database, with its limit and the rate limit that was made from, as DeleteTeam
+// does.
 func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
 	if len(tx) == 0 || tx[0] == nil {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
@@ -5891,15 +5869,13 @@ func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*g
 		return err
 	}
 	rateLimitID := customer.RateLimitID
-	// Explicitly delete owned budgets before the customer row. FK cascades cannot
-	// be relied on across all dialects for constraints added to pre-existing tables.
-	if err := txDB.WithContext(ctx).Where("customer_id = ?", id).Delete(&tables.TableBudget{}).Error; err != nil {
-		return err
-	}
 	if err := txDB.WithContext(ctx).Delete(&tables.TableCustomer{}, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
 		}
+		return err
+	}
+	if err := s.DeleteOwnerLimits(ctx, txDB, tables.LimitScopeCustomer, id); err != nil {
 		return err
 	}
 	if rateLimitID != nil {
@@ -5910,7 +5886,7 @@ func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*g
 	return nil
 }
 
-// GetRateLimits retrieves all rate limits from the database, those of teams and of model configs that are
+// GetRateLimits retrieves all rate limits from the database, those of teams, customers and of model configs that are
 // stored as limits included.
 func (s *RDBConfigStore) GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error) {
 	var rateLimits []tables.TableRateLimit
@@ -5921,11 +5897,14 @@ func (s *RDBConfigStore) GetRateLimits(ctx context.Context) ([]tables.TableRateL
 	if err != nil {
 		return nil, err
 	}
-	ofTeams, err := RateLimitsOfTeams(ctx, s.DB(), nil)
-	if err != nil {
-		return nil, err
+	rateLimits = append(rateLimits, ofLimits...)
+	for _, scope := range []string{tables.LimitScopeTeam, tables.LimitScopeCustomer} {
+		ofOwners, err := RateLimitsOfOwners(ctx, s.DB(), scope, nil)
+		if err != nil {
+			return nil, err
+		}
+		rateLimits = append(rateLimits, ofOwners...)
 	}
-	rateLimits = append(append(rateLimits, ofLimits...), ofTeams...)
 	slices.SortStableFunc(rateLimits, func(a, b tables.TableRateLimit) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return rateLimits, nil
 }
@@ -6047,8 +6026,8 @@ func (s *RDBConfigStore) DeleteRateLimit(ctx context.Context, id string, tx ...*
 	return nil
 }
 
-// GetBudgets retrieves all budgets from the database, those of teams and of model configs that are stored as
-// limits included.
+// GetBudgets retrieves all budgets from the database, those of teams, customers and of model configs that are stored
+// as limits included.
 func (s *RDBConfigStore) GetBudgets(ctx context.Context) ([]tables.TableBudget, error) {
 	var budgets []tables.TableBudget
 	if err := WithoutKeptBudgets(s.DB().WithContext(ctx)).Find(&budgets).Error; err != nil {
@@ -6058,11 +6037,14 @@ func (s *RDBConfigStore) GetBudgets(ctx context.Context) ([]tables.TableBudget, 
 	if err != nil {
 		return nil, err
 	}
-	ofTeams, err := BudgetsOfTeams(ctx, s.DB(), nil)
-	if err != nil {
-		return nil, err
+	budgets = append(budgets, ofLimits...)
+	for _, scope := range []string{tables.LimitScopeTeam, tables.LimitScopeCustomer} {
+		ofOwners, err := BudgetsOfOwners(ctx, s.DB(), scope, nil)
+		if err != nil {
+			return nil, err
+		}
+		budgets = append(budgets, ofOwners...)
 	}
-	budgets = append(append(budgets, ofLimits...), ofTeams...)
 	slices.SortStableFunc(budgets, func(a, b tables.TableBudget) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return budgets, nil
 }
@@ -6129,19 +6111,6 @@ func (s *RDBConfigStore) UpdateBudget(ctx context.Context, budget *tables.TableB
 	txDB := tx[0]
 	if budget.ID != "" {
 		var existing tables.TableBudget
-		if err := txDB.WithContext(ctx).First(&existing, "id = ?", budget.ID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
-		ownerBudget := *budget
-		if ownerBudget.CustomerID == nil {
-			ownerBudget.CustomerID = existing.CustomerID
-		}
-		if err := lockBudgetOwner(ctx, txDB, ownerBudget); err != nil {
-			return err
-		}
 		if err := dbForUpdate(txDB.WithContext(ctx)).First(&existing, "id = ?", budget.ID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNotFound
@@ -6200,15 +6169,6 @@ func (s *RDBConfigStore) DeleteBudget(ctx context.Context, id string, tx ...*gor
 
 	txDB := tx[0]
 	var existing tables.TableBudget
-	if err := txDB.WithContext(ctx).First(&existing, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
-		}
-		return err
-	}
-	if err := lockBudgetOwner(ctx, txDB, existing); err != nil {
-		return err
-	}
 	if err := dbForUpdate(txDB.WithContext(ctx)).First(&existing, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
@@ -6294,28 +6254,10 @@ func LockRowsInIDOrder(ctx context.Context, tx *gorm.DB, table string, ids []str
 // calendarAlignmentChunk bounds each IN list, below SQLite's default limit on query variables.
 const calendarAlignmentChunk = 500
 
-// ownerAlignment reads calendar_aligned of the given rows of model by id.
-func ownerAlignment(db *gorm.DB, model any, ids []string) (map[string]bool, error) {
-	aligned := map[string]bool{}
-	for chunk := range slices.Chunk(ids, calendarAlignmentChunk) {
-		var rows []struct {
-			ID              string
-			CalendarAligned bool
-		}
-		if err := db.Model(model).Select("id", "calendar_aligned").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			aligned[row.ID] = row.CalendarAligned
-		}
-	}
-	return aligned, nil
-}
-
-// GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an
-// aligned owner: a budget its owner's calendar_aligned, a rate limit whether any owner linking it is
-// aligned. The limits of virtual keys have windows and are not among them. Rows that don't exist are left out of the maps. A nil
-// tx (the mock store's transactions) reads nothing.
+// GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an aligned model
+// config: a budget the one it names, a rate limit any that names it. The limits of every other owner have windows and
+// are not among them. Rows that don't exist are left out of the maps. A nil tx (the mock store's transactions) reads
+// nothing.
 func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 	if tx == nil {
 		return nil, nil, nil
@@ -6323,41 +6265,19 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 	db := tx.WithContext(ctx)
 	budgets, rateLimits := map[string]bool{}, map[string]bool{}
 
-	type budgetOwners struct {
-		ID            string
-		CustomerID    *string
-		ModelConfigID *string
-	}
-	var budgetRows []budgetOwners
+	aligned := func() *gorm.DB { return db.Model(&tables.TableModelConfig{}).Where("calendar_aligned = ?", true) }
 	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
-		var rows []budgetOwners
-		if err := db.Model(&tables.TableBudget{}).Select("id", "customer_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
-			return nil, nil, fmt.Errorf("failed to read budget owners: %w", err)
+		var existing, following []string
+		if err := db.Model(&tables.TableBudget{}).Where("id IN ?", chunk).Pluck("id", &existing).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read budgets: %w", err)
 		}
-		budgetRows = append(budgetRows, rows...)
-	}
-	var customerIDs, modelConfigIDs []string
-	for _, b := range budgetRows {
-		if b.CustomerID != nil {
-			customerIDs = append(customerIDs, *b.CustomerID)
+		if err := db.Model(&tables.TableBudget{}).Where("id IN ? AND model_config_id IN (?)", chunk, aligned().Select("id")).Pluck("id", &following).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read the alignment of budgets: %w", err)
 		}
-		if b.ModelConfigID != nil {
-			modelConfigIDs = append(modelConfigIDs, *b.ModelConfigID)
+		for _, id := range existing {
+			budgets[id] = slices.Contains(following, id)
 		}
 	}
-	customers, err := ownerAlignment(db, &tables.TableCustomer{}, customerIDs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read customer alignment: %w", err)
-	}
-	modelConfigs, err := ownerAlignment(db, &tables.TableModelConfig{}, modelConfigIDs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read model config alignment: %w", err)
-	}
-	for _, b := range budgetRows {
-		budgets[b.ID] = (b.CustomerID != nil && customers[*b.CustomerID]) ||
-			(b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID])
-	}
-
 	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
 		if err := rateLimitChunkAlignment(db, chunk, rateLimits); err != nil {
 			return nil, nil, fmt.Errorf("failed to read rate limit alignment: %w", err)
@@ -6367,7 +6287,7 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 }
 
 // rateLimitChunkAlignment records in aligned whether each existing rate limit of chunk is linked by an
-// aligned owner.
+// aligned model config.
 func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]bool) error {
 	var existing []string
 	if err := db.Model(&tables.TableRateLimit{}).Where("id IN ?", chunk).Pluck("id", &existing).Error; err != nil {
@@ -6376,19 +6296,14 @@ func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]boo
 	for _, id := range existing {
 		aligned[id] = false
 	}
-	markLinked := func(linked []string) {
-		for _, id := range linked {
-			if _, ok := aligned[id]; ok {
-				aligned[id] = true
-			}
-		}
+	var linked []string
+	if err := db.Model(&tables.TableModelConfig{}).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
+		return err
 	}
-	for _, model := range []any{&tables.TableCustomer{}, &tables.TableModelConfig{}} {
-		var linked []string
-		if err := db.Model(model).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
-			return err
+	for _, id := range linked {
+		if _, ok := aligned[id]; ok {
+			aligned[id] = true
 		}
-		markLinked(linked)
 	}
 	return nil
 }
@@ -7202,6 +7117,16 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB
 			rateLimits = append(rateLimits, *teams[i].RateLimit)
 		}
 		teams[i].Budgets, teams[i].RateLimit = nil, nil
+	}
+	if err := ShowCustomerLimits(ctx, db, customers); err != nil {
+		return nil, err
+	}
+	for i := range customers {
+		budgets = append(budgets, customers[i].Budgets...)
+		if customers[i].RateLimit != nil {
+			rateLimits = append(rateLimits, *customers[i].RateLimit)
+		}
+		customers[i].Budgets, customers[i].RateLimit = nil, nil
 	}
 	if err := db.WithContext(ctx).Find(&providers).Error; err != nil {
 		return nil, err

@@ -2174,9 +2174,8 @@ func (s *governanceReadBackFailingStore) GetModelConfigByID(ctx context.Context,
 // It counts its in-memory usage resets in resets when that is set.
 type readBackArmingManager struct {
 	*commitPointTestManager
-	store     *governanceReadBackFailingStore
-	resets    *atomic.Int32
-	adoptions *atomic.Int32
+	store  *governanceReadBackFailingStore
+	resets *atomic.Int32
 }
 
 // ResetBudgetUsageInMemory counts the reset, then resets as the embedded manager does.
@@ -2185,14 +2184,6 @@ func (m readBackArmingManager) ResetBudgetUsageInMemory(ctx context.Context, own
 		m.resets.Add(1)
 	}
 	return m.commitPointTestManager.ResetBudgetUsageInMemory(ctx, owner, budgetIDs)
-}
-
-// AdoptCalendarAlignmentInMemory counts the adoption, then adopts as the embedded manager does.
-func (m readBackArmingManager) AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error {
-	if m.adoptions != nil {
-		m.adoptions.Add(1)
-	}
-	return m.commitPointTestManager.AdoptCalendarAlignmentInMemory(ctx, owner, budgetIDs, rateLimitIDs)
 }
 
 // ReloadVirtualKey arms the store.
@@ -2281,33 +2272,30 @@ func TestGovernanceWritesAnswerAFailedReadBackAsSavedNotApplied(t *testing.T) {
 	}
 }
 
-// TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack checks that an update asking
-// for a usage reset and switching calendar alignment on clears the usage and adopts its windows in
-// memory even when the row it reads back for its answer cannot be read: both are part of memory
-// following the write, and the read-back only builds the answer. The save of a model's or a provider's
-// limit clears usage and aligns its windows itself, so their handlers do neither.
-func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *testing.T) {
+// TestLimitUpdatesLeaveTheResetAndTheCalendarToTheirSave checks that an update asking for a usage reset and
+// switching calendar alignment on asks memory for no reset, before or after a read-back that fails: the save
+// clears the usage and aligns the windows itself, and the reload brings both in.
+func TestLimitUpdatesLeaveTheResetAndTheCalendarToTheirSave(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, tc := range []struct {
-		name      string
-		seed      func(t *testing.T, store configstore.ConfigStore)
-		params    map[string]string
-		route     func(h *GovernanceHandler) fasthttp.RequestHandler
-		saved     string
-		followUps int32 // the usage resets the handler asks memory for, and the calendar adoptions
+		name   string
+		seed   func(t *testing.T, store configstore.ConfigStore)
+		params map[string]string
+		route  func(h *GovernanceHandler) fasthttp.RequestHandler
+		saved  string
 	}{
 		{"team update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateTeam(context.Background(), &configstoreTables.TableTeam{ID: "team-1", Name: "Team"}))
-		}, map[string]string{"team_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateTeam }, "Team updated", 0},
+		}, map[string]string{"team_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateTeam }, "Team updated"},
 		{"customer update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-1", Name: "Customer"}))
-		}, map[string]string{"customer_id": "cust-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateCustomer }, "Customer updated", 1},
+		}, map[string]string{"customer_id": "cust-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateCustomer }, "Customer updated"},
 		{"model config update", func(t *testing.T, store configstore.ConfigStore) {
 			seedModelLimit(t, store, "mc-1", "gpt-4o", nil)
-		}, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }, "Model config updated", 0},
+		}, map[string]string{"mc_id": "mc-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateModelConfig }, "Model config updated"},
 		{"provider governance update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}))
-		}, map[string]string{"provider_name": "openai"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateProviderGovernance }, "Provider governance updated", 0},
+		}, map[string]string{"provider_name": "openai"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateProviderGovernance }, "Provider governance updated"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -2325,22 +2313,12 @@ func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *te
 			requireStatus(t, seeded, fasthttp.StatusOK)
 
 			failing := &governanceReadBackFailingStore{ConfigStore: store}
-			var resets, adoptions atomic.Int32
-			// The counts when the read-back makes its first read, so a handler that reads first and
-			// runs the follow-ups only once that read has failed does not pass.
-			resetsAtRead, adoptionsAtRead := int32(-1), int32(-1)
-			failing.firstArmedRead = func() { resetsAtRead, adoptionsAtRead = resets.Load(), adoptions.Load() }
-			h := &GovernanceHandler{configStore: failing, manager: readBackArmingManager{commitPointTestManager: &commitPointTestManager{}, store: failing, resets: &resets, adoptions: &adoptions}}
+			var resets atomic.Int32
+			h := &GovernanceHandler{configStore: failing, manager: readBackArmingManager{commitPointTestManager: &commitPointTestManager{}, store: failing, resets: &resets}}
 			ctx := send(h, `{"budgets":[{"max_limit":20,"reset_duration":"1d"}],"reset_budget_usage":true,"calendar_aligned":true}`)
 			requireSavedNotLoaded(t, ctx, tc.saved)
-			if resetsAtRead != tc.followUps || adoptionsAtRead != tc.followUps {
-				t.Fatalf("when the read-back started: usage resets = %d, calendar adoptions = %d; want %d of each (-1: no read-back)", resetsAtRead, adoptionsAtRead, tc.followUps)
-			}
-			if got := resets.Load(); got != tc.followUps {
-				t.Fatalf("in-memory usage resets = %d, want %d before the failed read-back", got, tc.followUps)
-			}
-			if got := adoptions.Load(); got != tc.followUps {
-				t.Fatalf("in-memory calendar adoptions = %d, want %d before the failed read-back", got, tc.followUps)
+			if resets.Load() != 0 {
+				t.Fatalf("memory was asked for %d usage resets, want none", resets.Load())
 			}
 		})
 	}

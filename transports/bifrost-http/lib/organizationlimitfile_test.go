@@ -43,7 +43,8 @@ func storedOrganizationLimits(t *testing.T, config *Config) map[string][]string 
 		add("team "+team.ID, team.Budgets, team.RateLimit)
 	}
 	var customers []tables.TableCustomer
-	require.NoError(t, db.Preload("Budgets").Preload("RateLimit").Find(&customers).Error)
+	require.NoError(t, db.Find(&customers).Error)
+	require.NoError(t, configstore.ShowCustomerLimits(context.Background(), db, customers))
 	for _, customer := range customers {
 		add("customer "+customer.ID, customer.Budgets, customer.RateLimit)
 	}
@@ -109,25 +110,24 @@ func organizationLimits(ml, globex, listed int, dashboard map[string]string) map
 // cost cap for team web and customer acme that the file never declares.
 func editOrganizationLimits(t *testing.T, config *Config) {
 	t.Helper()
-	ctx, db := context.Background(), config.ConfigStore.DB()
-	require.NoError(t, db.Model(&tables.TableBudget{}).Where("1 = 1").UpdateColumn("max_limit", 50).Error)
-	require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("1 = 1").UpdateColumn("token_max_limit", 50).Error)
+	db := config.ConfigStore.DB()
 	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("max_cost IS NOT NULL").UpdateColumn("max_cost", 50).Error)
 	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("max_tokens IS NOT NULL").UpdateColumn("max_tokens", 50).Error)
-	var web tables.TableLimit
-	require.NoError(t, db.Where("scope = ? AND scope_id = ?", tables.LimitScopeTeam, "web").First(&web).Error)
-	require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "added-to-web", LimitID: web.ID, ResetPeriod: "1d", MaxCost: schemas.Ptr(7.0)}).Error)
-	require.NoError(t, config.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: "added-to-acme", MaxLimit: 7, ResetDuration: "1d", CustomerID: schemas.Ptr("acme")}))
+	for scope, owner := range map[string]string{tables.LimitScopeTeam: "web", tables.LimitScopeCustomer: "acme"} {
+		var limit tables.TableLimit
+		require.NoError(t, db.Where("scope = ? AND scope_id = ?", scope, owner).First(&limit).Error)
+		require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "added-to-" + owner, LimitID: limit.ID, ResetPeriod: "1d", MaxCost: schemas.Ptr(7.0)}).Error)
+	}
 }
 
-// asBeforeTheUpgrade puts the limits of teams and keys back into the budgets and rate limits they were before they
+// asBeforeTheUpgrade puts the limits of teams, customers and keys back into the budgets and rate limits they were before they
 // had windows, as a version without windows left them, and has the next start convert them again. What an entry of the file
 // stated itself has no hash there.
 func asBeforeTheUpgrade(t *testing.T, config *Config) {
 	t.Helper()
 	require.NoError(t, config.ConfigStore.DB().Transaction(func(tx *gorm.DB) error {
 		tx = tx.Session(&gorm.Session{SkipHooks: true})
-		scopes := map[string]string{tables.LimitScopeTeam: "convert_team_limits", tables.ModelConfigScopeVirtualKey: "convert_virtual_key_model_configs_to_limits"}
+		scopes := map[string]string{tables.LimitScopeTeam: "convert_team_limits", tables.LimitScopeCustomer: "convert_customer_limits", tables.ModelConfigScopeVirtualKey: "convert_virtual_key_model_configs_to_limits"}
 		for scope, migration := range scopes {
 			var limits []tables.TableLimit
 			require.NoError(t, tx.Where("scope = ?", scope).Find(&limits).Error)
@@ -137,6 +137,8 @@ func asBeforeTheUpgrade(t *testing.T, config *Config) {
 				switch scope {
 				case tables.LimitScopeTeam:
 					budget.TeamID = limit.ScopeID
+				case tables.LimitScopeCustomer:
+					budget.CustomerID, owner = limit.ScopeID, &tables.TableCustomer{}
 				case tables.ModelConfigScopeVirtualKey:
 					config := tables.TableModelConfig{ID: "old-" + limit.ID, ModelName: limit.Model, Provider: limit.Provider, Scope: scope, ScopeID: limit.ScopeID}
 					require.NoError(t, tx.Omit(clause.Associations).Create(&config).Error)
@@ -216,23 +218,21 @@ func TestTeamAndCustomerLimitsInAFileFollowItAcrossStarts(t *testing.T) {
 		// file is started on after two starts on the original file and a dashboard edit.
 		file             string
 		split, fileIsLaw map[string][]string
-		// unstated is an owner whose limit the split mode case says nothing about.
-		unstated string
 	}{
 		{"the file as it was", organizationFileText(10, "listed", ""),
-			organizationLimits(50, 50, 50, both), organizationLimits(50, 10, 10, nil), ""},
+			organizationLimits(50, 50, 50, both), organizationLimits(50, 10, 10, nil)},
 		{"every cap changed, the owners' entries otherwise as they were", organizationFileText(20, "listed", ""),
-			organizationLimits(50, 50, 20, both), organizationLimits(50, 20, 20, nil), "customer acme"},
+			organizationLimits(50, 50, 20, both), organizationLimits(50, 20, 20, nil)},
 		{"every cap and the owners' entries changed", organizationFileText(20, "listed", "-2"),
-			organizationLimits(50, 20, 20, webOnly), organizationLimits(50, 20, 20, nil), ""},
+			organizationLimits(50, 20, 20, webOnly), organizationLimits(50, 20, 20, nil)},
 		{"the owners' budgets left out", organizationFileText(10, "left out", "-2"),
-			organizationLimits(50, 0, 50, webOnly), organizationLimits(0, 0, 10, nil), ""},
+			organizationLimits(50, 0, 50, webOnly), organizationLimits(0, 0, 10, nil)},
 		{"the owners' budgets empty", organizationFileText(10, "empty", "-2"),
-			organizationLimits(50, 0, 50, webOnly), organizationLimits(0, 0, 10, nil), ""},
+			organizationLimits(50, 0, 50, webOnly), organizationLimits(0, 0, 10, nil)},
 		{"every section left out", `{}`,
-			organizationLimits(50, 50, 50, both), organizationLimits(50, 50, 50, both), ""},
+			organizationLimits(50, 50, 50, both), organizationLimits(50, 50, 50, both)},
 		{"every section empty", `{"budgets": [], "rate_limits": [], "customers": [], "teams": []}`,
-			organizationLimits(50, 50, 50, both), map[string][]string{}, ""},
+			organizationLimits(50, 50, 50, both), map[string][]string{}},
 	} {
 		for mode, want := range map[string]map[string][]string{"": tc.split, SourceOfTruthConfigJSON: tc.fileIsLaw} {
 			for _, upgraded := range []bool{false, true} {
@@ -258,10 +258,6 @@ func TestTeamAndCustomerLimitsInAFileFollowItAcrossStarts(t *testing.T) {
 					}), "the same file again")
 					got := start(tc.file, nil)
 					require.Equal(t, got, start(tc.file, nil), "started again on the same file")
-					if tc.unstated != "" && mode == "" {
-						delete(got, tc.unstated)
-						delete(want, tc.unstated)
-					}
 					require.Equal(t, want, got)
 				})
 			}
@@ -281,21 +277,23 @@ func TestAnEditOfAnOwnersBudgetInTheFile(t *testing.T) {
 	file := func(kind, way, suffix string, budgets ...budget) string {
 		var listed, entries []string
 		for _, owner := range []string{"one", "two"} {
-			own, stated := []string{}, ""
+			own, named := []string{}, ""
 			for _, b := range budgets {
 				text := fmt.Sprintf(`{"id": "%s", "max_limit": %d, "reset_duration": "%s"`, b.id, b.cap, b.period)
 				switch {
 				case b.owner != owner:
 				case way == "in the entry":
 					own = append(own, text+"}")
-				default:
+				case way == "listed for the owner":
 					listed = append(listed, text+fmt.Sprintf(`, "%s_id": "%s"}`, kind, owner))
+				default:
+					listed, named = append(listed, text+"}"), fmt.Sprintf(`"budget_id": "%s", `, b.id)
 				}
 			}
 			if way == "in the entry" {
-				stated = `"budgets": [` + strings.Join(own, ", ") + `], `
+				named = `"budgets": [` + strings.Join(own, ", ") + `], `
 			}
-			entries = append(entries, fmt.Sprintf(`{"id": "%[1]s", "name": "%[1]s%[2]s", %[3]s"rate_limit_id": "rate-%[1]s"}`, owner, suffix, stated))
+			entries = append(entries, fmt.Sprintf(`{"id": "%[1]s", "name": "%[1]s%[2]s", %[3]s"rate_limit_id": "rate-%[1]s"}`, owner, suffix, named))
 		}
 		return `{"budgets": [` + strings.Join(listed, ", ") + `], "rate_limits": [{"id": "rate-one", "token_max_limit": 10, "token_reset_duration": "1h"}, {"id": "rate-two", "token_max_limit": 10, "token_reset_duration": "1h"}], "` + kind + `s": [` + strings.Join(entries, ", ") + `]}`
 	}
@@ -307,6 +305,9 @@ func TestAnEditOfAnOwnersBudgetInTheFile(t *testing.T) {
 	}{
 		{"team", "in the entry", true, "moves"},
 		{"team", "listed for the owner", false, "stays"},
+		{"customer", "in the entry", false, "moves"},
+		{"customer", "listed for the owner", false, "goes"},
+		{"customer", "named by the entry", false, "moves"},
 	} {
 		for _, edit := range []struct {
 			name string
@@ -319,6 +320,9 @@ func TestAnEditOfAnOwnersBudgetInTheFile(t *testing.T) {
 			{"owner", budget{"b", "two", "1M", 10}, nil},
 			{"owner, which has one", budget{"b", "two", "1M", 10}, []budget{other}},
 		} {
+			if way.name == "named by the entry" && len(edit.more) > 0 {
+				continue // an entry names one budget
+			}
 			for _, mode := range []string{"", SourceOfTruthConfigJSON} {
 				for _, upgraded := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/%s/source_of_truth=%s/upgraded=%t", way.kind, way.name, edit.name, mode, upgraded), func(t *testing.T) {
@@ -361,12 +365,12 @@ func TestAnEditOfAnOwnersBudgetInTheFile(t *testing.T) {
 	}
 }
 
-// A budget the file moves between a key and a team goes to its new owner from zero, beside the one that owner has,
+// A budget the file moves between a key, a team and a customer goes to its new owner from zero, beside the one that owner has,
 // on a database this version made and on one the start upgrades.
 func TestABudgetMovesBetweenOwnersInTheFile(t *testing.T) {
 	initTestLogger()
 	const b, other = `{"id": "b", "max_limit": 10, "reset_duration": "1M"}`, `{"id": "other", "max_limit": 30, "reset_duration": "1d"}`
-	kinds := []string{"virtual_key", "team"}
+	kinds := []string{"virtual_key", "team", "customer"}
 	file := func(budgets map[string]string) string {
 		var sections []string
 		for _, kind := range kinds {
@@ -454,11 +458,11 @@ func TestAFileNeverGivesAGovernedOwnerALimit(t *testing.T) {
 	}
 }
 
-// A budget that the file takes from another team or key for a team whose limits an access profile decides stays where it
-// is, at every start.
+// A budget that the file takes from another owner for a team or customer whose limits an access profile decides is not
+// given to it at any start. A team or key that had it keeps it. A customer does not, when its edited entry states it no more.
 func TestAFileTakesNoBudgetForAGovernedOwner(t *testing.T) {
 	const own, x = `{"id": "own", "max_limit": 5, "reset_duration": "1h"}`, `{"id": "x", "max_limit": 10, "reset_duration": "1d"}`
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		file := func(ml, web, key string) string {
 			return fmt.Sprintf(`{"%ss": [{"id": "ml", "name": "ml", "budgets": [%s]}, {"id": "web", "name": "web", "budgets": [%s]}], "virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "budgets": [%s]}]}`, kind, ml, web, key)
 		}
@@ -469,6 +473,9 @@ func TestAFileTakesNoBudgetForAGovernedOwner(t *testing.T) {
 				f.start(before, func(config *Config) { useLimits(t, config) })
 				want := f.start(before, nil)
 				require.Len(t, want, 2)
+				if kind == "customer" {
+					delete(want, "web: *") // the edited entry of a customer states all of its budgets
+				}
 				governs(t, "ml")
 				for start := range 3 {
 					log := initTestLogger()
@@ -485,7 +492,7 @@ func TestAFileTakesNoBudgetForAGovernedOwner(t *testing.T) {
 
 // A budget that a file gives to two owners goes to one of them, and an error in the log names both: of two kinds a key has
 // it before a team and a team before a customer, of one kind the later entry, and the owner governance.budgets lists it for
-// before one whose entry states it. A customer's own budget is a row, which refuses a second owner.
+// before one whose entry states or names it.
 func TestABudgetOfTwoOwnersInAFile(t *testing.T) {
 	initTestLogger()
 	const inline = `"budgets": [{"id": "x", "max_limit": 10, "reset_duration": "1M"}]`
@@ -501,17 +508,20 @@ func TestABudgetOfTwoOwnersInAFile(t *testing.T) {
 		}
 		return `{` + budgets + `"rate_limits": [], "customers": [` + customers + `], "teams": [` + teams + `]}`
 	}
-	for _, tc := range []struct{ name, before, file, refused, owner, without string }{
-		{"two customers", "", file("", acme+", "+beta, ""), "a record with this id already exists", "", ""},
-		{"a customer and a team", "", file("", acme, ml), "", "team ml", "customer acme"},
-		{"two customers name it", "", file("listed", named+`, {"id": "beta", "name": "beta", "budget_id": "x"}`, ""), "budget x is already owned by another entity", "", ""},
-		{"listed for a team and named by a customer", "", file(`listed, "team_id": "ml"`, named, bare("ml")), "", "team ml", "customer acme"},
-		{"listed for a team and stated by another", "", file(`listed, "team_id": "ml"`, "", bare("ml")+", "+ops), "", "team ml", "team ops"},
-		{"listed for a customer and stated by a team", "", file(`listed, "customer_id": "acme"`, bare("acme"), ml), "", "customer acme", "team ml"},
-		{"a second customer", file("", acme+", "+bare("beta"), ""), file("", acme+", "+beta, ""), "a record with this id already exists", "", ""},
-		{"a customer after a team", file("", bare("acme"), ml), file("", acme, ml), "", "team ml", "customer acme"},
-		{"two teams", "", file("", "", ml+", "+ops), "", "team ops", "team ml"},
-		{"a key and a team", "", strings.Replace(file("", "", ml), "{", "{"+keys, 1), "", "virtual_key ci", "team ml"},
+	for _, tc := range []struct{ name, before, file, owner, without string }{
+		{"two customers", "", file("", acme+", "+beta, ""), "customer beta", "customer acme"},
+		{"a customer and a team", "", file("", acme, ml), "team ml", "customer acme"},
+		{"two customers name it", "", file("listed", named+`, {"id": "beta", "name": "beta", "budget_id": "x"}`, ""), "customer beta", "customer acme"},
+		{"listed for a team and named by a customer", "", file(`listed, "team_id": "ml"`, named, bare("ml")), "team ml", "customer acme"},
+		{"listed for a team and stated by another", "", file(`listed, "team_id": "ml"`, "", bare("ml")+", "+ops), "team ml", "team ops"},
+		{"listed for a customer and stated by a team", "", file(`listed, "customer_id": "acme"`, bare("acme"), ml), "customer acme", "team ml"},
+		{"a second customer", file("", acme+", "+bare("beta"), ""), file("", acme+", "+beta, ""), "customer beta", "customer acme"},
+		{"a customer after a team", file("", bare("acme"), ml), file("", acme, ml), "team ml", "customer acme"},
+		{"two teams", "", file("", "", ml+", "+ops), "team ops", "team ml"},
+		{"a team's, listed for a customer", file("", bare("acme"), ml), file(`listed, "customer_id": "acme"`, bare("acme"), ml), "customer acme", "team ml"},
+		{"a key and a team", "", strings.Replace(file("", "", ml), "{", "{"+keys, 1), "virtual_key ci", "team ml"},
+		{"a key and a customer", "", strings.Replace(file("", acme, ""), "{", "{"+keys, 1), "virtual_key ci", "customer acme"},
+		{"from a customer to another", file("", acme+", "+bare("beta"), ""), file("", bare("acme")+", "+beta, ""), "customer beta", ""},
 	} {
 		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
 			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
@@ -520,11 +530,6 @@ func TestABudgetOfTwoOwnersInAFile(t *testing.T) {
 					f.start(tc.before, nil)
 				}
 				log := initTestLogger()
-				if tc.refused != "" {
-					f.start(tc.file, nil)
-					require.Contains(t, strings.Join(log.fatals, "; "), tc.refused)
-					return
-				}
 				for range 3 {
 					f.start(tc.file, func(config *Config) {
 						for owner, caps := range storedOrganizationLimits(t, config) {
@@ -537,16 +542,67 @@ func TestABudgetOfTwoOwnersInAFile(t *testing.T) {
 					})
 					require.Empty(t, log.fatals)
 				}
-				require.Contains(t, strings.Join(log.errors, "; "), fmt.Sprintf("config.json names budget %q for more than one owner: %s has it, and %s has no budget from it", "x", tc.owner, tc.without))
+				if tc.without != "" {
+					require.Contains(t, strings.Join(log.errors, "; "), fmt.Sprintf("config.json names budget %q for more than one owner: %s has it, and %s has no budget from it", "x", tc.owner, tc.without))
+				}
 			})
 		}
 	}
 }
 
-// Where config.json decides alone, a budget of governance.budgets that names a team the file no longer has limits
+// Where config.json decides alone, a budget that goes from governance.budgets goes from the customer that still names it
+// too. The gateway starts, now and later, and says in the log what is wrong with the file.
+func TestACustomerThatNamesABudgetTheFileNoLongerHas(t *testing.T) {
+	const x, y = `{"id": "x", "max_limit": 10, "reset_duration": "1M"}`, `{"id": "y", "max_limit": 5, "reset_duration": "1d"}`
+	file := func(budgets string) string {
+		return `{"budgets": [` + budgets + `], "customers": [{"id": "acme", "name": "acme", "budget_id": "x"}]}`
+	}
+	for name, left := range map[string]string{"none left": "", "another one left": y} {
+		t.Run(name, func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: SourceOfTruthConfigJSON}
+			f.start(file(x), nil)
+			for range 2 {
+				log := initTestLogger()
+				f.start(file(left), func(config *Config) {
+					require.Empty(t, log.fatals)
+					require.Equal(t, map[string][]string{"customer acme": {}}, storedOrganizationLimits(t, config))
+				})
+				errors := strings.Join(log.errors, "; ")
+				require.Contains(t, errors, "acme")
+				require.Contains(t, errors, `"x"`)
+			}
+		})
+	}
+}
+
+// Where config.json decides alone, a customer keeps a budget its entry states when governance.budgets gives it to a team as
+// well. Otherwise the team has it from the start on that brought the row.
+func TestACustomersBudgetThatIsListedForATeam(t *testing.T) {
+	const x = `{"id": "x", "max_limit": 10, "reset_duration": "1M"`
+	file := func(budgets string) string {
+		return `{"budgets": [` + budgets + `], "customers": [{"id": "acme", "name": "acme", "budgets": [` + x + `}]}], "teams": [{"id": "ml", "name": "ml"}]}`
+	}
+	for mode, want := range map[string]map[string][]string{
+		"":                      {"customer acme": {}, "team ml": {"x 10/1M used 0"}},
+		SourceOfTruthConfigJSON: {"customer acme": {"x 10/1M used 0"}, "team ml": {}},
+	} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			log := initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			f.start(file(""), nil)
+			for range 3 {
+				f.start(file(x+`, "team_id": "ml"}`), func(config *Config) { require.Equal(t, want, storedOrganizationLimits(t, config)) })
+				require.Empty(t, log.fatals)
+			}
+		})
+	}
+}
+
+// Where config.json decides alone, a budget of governance.budgets that names a team or a customer the file no longer has limits
 // nobody. The gateway starts, now and later, and says in the log what is wrong with the file.
 func TestABudgetThatNamesAnOwnerTheFileNoLongerHas(t *testing.T) {
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		t.Run(kind, func(t *testing.T) {
 			file := func(owners string) string {
 				return fmt.Sprintf(`{"budgets": [{"id": "x", "max_limit": 10, "reset_duration": "1M", "%[1]s_id": "gone"}], "%[1]ss": [{"id": "stays", "name": "stays"}%[2]s]}`, kind, owners)
@@ -574,7 +630,7 @@ func TestARateLimitOfTwoOwnersHasTheCapsOfTheOneThatKeepsIt(t *testing.T) {
 	entry := func(id string, tokens int) string {
 		return fmt.Sprintf(`{"id": "%[1]s", "name": "%[1]s", "rate_limit": {"id": "x", "token_max_limit": %[2]d, "token_reset_duration": "1h"}}`, id, tokens)
 	}
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
 			t.Run(kind+"/source_of_truth="+mode, func(t *testing.T) {
 				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
@@ -622,78 +678,140 @@ func TestCapsAnOwnerStatesItselfAreOnlyMade(t *testing.T) {
 	}
 }
 
-// A start leaves the limit of a team whose limits an access profile decides as it is, whatever the file says about the
-// budget and the rate limit it is made of: the caps, the usage and the rows an upgrade kept stay, and neither is stored
-// a second time beside it. A listed rate limit does not name its owner, so only the stored limit tells whose it is.
+// A start leaves the limit of a team or customer whose limits an access profile decides as it is, whatever the file says
+// about the budget and the rate limit it is made of: the caps, the usage and the rows an upgrade kept stay, and neither is
+// stored a second time beside it. A listed rate limit does not name its owner, nor does a budget a customer names with
+// budget_id, so only the stored limit tells whose they are.
 // With source_of_truth config.json the file decides for every owner.
 func TestAStartLeavesTheLimitOfAGovernedOwnerAlone(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
-	file := func(cap int) string {
-		return fmt.Sprintf(`{
+	owners := []struct {
+		name, scope, holderKind string
+		table                   any
+		file                    string
+		budget                  tables.TableBudget // as v2 stored it
+		limits, kept            []string           // what stays: the caps, and the rows an upgrade kept
+	}{
+		{"team ml", tables.LimitScopeTeam, governance.LegacyLimitHolderTeam, &tables.TableTeam{}, `{
 	"budgets": [{"id": "b", "max_limit": %[1]d, "reset_duration": "1M", "team_id": "ml"}],
 	"rate_limits": [{"id": "r", "token_max_limit": %[1]d, "token_reset_duration": "1h"}],
 	"teams": [{"id": "ml", "name": "ml %[1]d", "rate_limit_id": "r"}]
-}`, cap)
+}`, tables.TableBudget{TeamID: schemas.Ptr("ml")}, []string{"10 tokens/1h used 4", "b 10/1M used 3"}, []string{"b used 3", "r used 4"}},
+		{"customer ml", tables.LimitScopeCustomer, governance.LegacyLimitHolderCustomer, &tables.TableCustomer{}, `{
+	"budgets": [{"id": "b", "max_limit": %[1]d, "reset_duration": "1M"}],
+	"rate_limits": [{"id": "r", "token_max_limit": %[1]d, "token_reset_duration": "1h"}],
+	"customers": [{"id": "ml", "name": "ml %[1]d", "budget_id": "b", "rate_limit_id": "r"}]
+}`, tables.TableBudget{CustomerID: schemas.Ptr("ml")}, []string{"10 tokens/1h used 4", "b 10/1M used 3"}, []string{"b used 3", "r used 4"}},
+		{"customer acme", tables.LimitScopeCustomer, governance.LegacyLimitHolderCustomer, &tables.TableCustomer{}, `{
+	"budgets": [{"id": "b", "max_limit": %[1]d, "reset_duration": "1M"}],
+	"customers": [{"id": "acme", "name": "only the amount of its budget changes", "budget_id": "b"}]
+}`, tables.TableBudget{CustomerID: schemas.Ptr("acme")}, []string{"b 10/1M used 3"}, []string{"b used 3"}},
 	}
-	for _, upgraded := range []bool{false, true} {
-		t.Run(fmt.Sprintf("upgraded=%t", upgraded), func(t *testing.T) {
-			f := &limitFile{t: t, dir: createTempDir(t)}
-			f.start(file(10), func(config *Config) {
-				if !upgraded {
-					useLimits(t, config)
-					return
+	for _, owner := range owners {
+		file := func(cap int) string { return fmt.Sprintf(owner.file, cap) }
+		_, id, _ := strings.Cut(owner.name, " ")
+		for _, upgraded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/upgraded=%t", owner.name, upgraded), func(t *testing.T) {
+				f := &limitFile{t: t, dir: createTempDir(t)}
+				f.start(file(10), func(config *Config) {
+					if !upgraded {
+						useLimits(t, config)
+						return
+					}
+					db := config.ConfigStore.DB()
+					require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+						return config.ConfigStore.DeleteOwnerLimits(ctx, tx, owner.scope, id)
+					}))
+					if len(owner.kept) == 2 {
+						require.NoError(t, db.Create(&tables.TableRateLimit{ID: "r", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1h"), TokenCurrentUsage: 4}).Error)
+					}
+					budget := owner.budget
+					budget.ID, budget.MaxLimit, budget.ResetDuration, budget.CurrentUsage = "b", 10, "1M", 3
+					require.NoError(t, db.Create(&budget).Error)
+					if len(owner.kept) == 2 {
+						require.NoError(t, db.Model(owner.table).Where("id = ?", id).UpdateColumn("rate_limit_id", "r").Error)
+					}
+					require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "convert_again", owner.scope, limitOwnerOf(owner.scope).table))
+				})
+				governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+					if holderKind == owner.holderKind && holderID == id {
+						return "Engineering Baseline", nil
+					}
+					return "", nil
+				})
+				t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+				kept := []string{}
+				if upgraded {
+					kept = owner.kept
 				}
-				db := config.ConfigStore.DB()
-				require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-					return config.ConfigStore.DeleteOwnerLimits(ctx, tx, tables.LimitScopeTeam, "ml")
-				}))
-				require.NoError(t, db.Create(&tables.TableRateLimit{ID: "r", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1h"), TokenCurrentUsage: 4}).Error)
-				require.NoError(t, db.Create(&tables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1M", CurrentUsage: 3, TeamID: schemas.Ptr("ml")}).Error)
-				require.NoError(t, db.Model(&tables.TableTeam{}).Where("id = ?", "ml").UpdateColumn("rate_limit_id", "r").Error)
-				require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "convert_teams_again", tables.LimitScopeTeam, tables.TableTeam{}.TableName()))
-			})
-			governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
-				if holderKind == governance.LegacyLimitHolderTeam && holderID == "ml" {
-					return "Engineering Baseline", nil
+				for range 2 { // the second start on a file changes nothing
+					f.start(file(20), func(config *Config) {
+						require.Equal(t, map[string][]string{owner.name: owner.limits}, storedOrganizationLimits(t, config))
+						db, rows := config.ConfigStore.DB(), []string{}
+						var budgets []tables.TableBudget
+						require.NoError(t, db.Find(&budgets).Error)
+						for _, b := range budgets {
+							rows = append(rows, fmt.Sprintf("%s used %v", b.ID, b.CurrentUsage))
+						}
+						var rateLimits []tables.TableRateLimit
+						require.NoError(t, db.Find(&rateLimits).Error)
+						for _, rl := range rateLimits {
+							rows = append(rows, fmt.Sprintf("%s used %d", rl.ID, rl.TokenCurrentUsage))
+						}
+						require.Equal(t, kept, rows, "the rows beside the limit")
+						var unheld int64
+						require.NoError(t, configstore.WithoutKeptRateLimits(db.Model(&tables.TableRateLimit{})).Count(&unheld).Error)
+						require.Zero(t, unheld, "the kept rate limit is still its owner's")
+					})
 				}
-				return "", nil
 			})
-			t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
-			kept := []string{}
-			if upgraded {
-				kept = []string{"b used 3", "r used 4"}
-			}
-			for range 2 { // the second start on a file changes nothing
+		}
+	}
+}
+
+// A customer that names its budget with budget_id keeps it when only the budget's amount changes in the file: the new
+// amount, with what was used before, holds the customer after that start and after a second one on the same file.
+func TestAChangedAmountStaysOnTheCustomersBudget(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	file := func(amount int) string {
+		return fmt.Sprintf(`{
+	"budgets": [{"id": "acme-budget", "max_limit": %d, "reset_duration": "1M"}],
+	"customers": [{"id": "acme", "name": "acme", "budget_id": "acme-budget"}]
+}`, amount)
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			f.start(file(10), func(config *Config) { useLimits(t, config) })
+			for range 2 {
 				f.start(file(20), func(config *Config) {
-					require.Equal(t, map[string][]string{"team ml": {"10 tokens/1h used 4", "b 10/1M used 3"}}, storedOrganizationLimits(t, config))
-					db, rows := config.ConfigStore.DB(), []string{}
-					var budgets []tables.TableBudget
-					require.NoError(t, db.Find(&budgets).Error)
-					for _, b := range budgets {
-						rows = append(rows, fmt.Sprintf("%s used %v", b.ID, b.CurrentUsage))
+					require.Equal(t, map[string][]string{"customer acme": {"acme-budget 20/1M used 3"}}, storedOrganizationLimits(t, config))
+					store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
+					require.NoError(t, err)
+					defer store.Close()
+					limits := store.CustomerLimits("acme")
+					for _, step := range []struct {
+						cost float64
+						want governance.Decision
+					}{{16.5, governance.DecisionAllow}, {0.5, governance.DecisionBudgetExceeded}} {
+						store.ChargeLimits(ctx, limits, governance.CounterUsage{Cost: step.cost})
+						decision, _ := governance.CheckGatheredLimits(ctx, store, governance.GatheredLimits{Limits: limits})
+						require.Equal(t, step.want, decision, "after %v more", step.cost)
 					}
-					var rateLimits []tables.TableRateLimit
-					require.NoError(t, db.Find(&rateLimits).Error)
-					for _, rl := range rateLimits {
-						rows = append(rows, fmt.Sprintf("%s used %d", rl.ID, rl.TokenCurrentUsage))
-					}
-					require.Equal(t, kept, rows, "the rows beside the limit")
-					var unheld int64
-					require.NoError(t, configstore.WithoutKeptRateLimits(db.Model(&tables.TableRateLimit{})).Count(&unheld).Error)
-					require.Zero(t, unheld, "the kept rate limit is still the team's")
 				})
 			}
 		})
 	}
 }
 
-// A budget of governance.budgets leaves a team once the start applies its row and the row no longer names the
+// A budget of governance.budgets leaves a team or customer once the start applies its row and the row no longer names the
 // owner: always where config.json decides, otherwise when the row changed, which its owner alone is not. A budget the owner's
 // entry states stays its own, whoever the row names. The rate limit beside it stays as it is.
 func TestAListedBudgetThatNamesItsOwnerNoMore(t *testing.T) {
 	const rate = "10 tokens/1h used 4"
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		listed := func(cap int, owner string) string {
 			if owner != "" {
 				owner = fmt.Sprintf(`, "%s_id": %q`, kind, owner)
@@ -716,6 +834,9 @@ func TestAListedBudgetThatNamesItsOwnerNoMore(t *testing.T) {
 		} {
 			for mode, want := range map[string][]string{"": tc.split, SourceOfTruthConfigJSON: tc.decides} {
 				t.Run(fmt.Sprintf("%s/%s/source_of_truth=%s", kind, tc.name, mode), func(t *testing.T) {
+					if kind == "customer" && (tc.name == "the name of the entry too" || tc.name == "stated by the entry, which it no longer is") {
+						want = []string{rate} // an edited entry of a customer states all of its budgets
+					}
 					initTestLogger()
 					f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
 					f.start(tc.before, func(config *Config) { useLimits(t, config) })
@@ -732,9 +853,9 @@ func TestAListedBudgetThatNamesItsOwnerNoMore(t *testing.T) {
 	}
 }
 
-// A budget that governance.budgets lists twice for a team has the cap of the last row.
+// A budget that governance.budgets lists twice for a team or customer has the cap of the last row.
 func TestABudgetListedTwiceHasTheLastCap(t *testing.T) {
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		file := func(caps ...int) string {
 			var rows []string
 			for _, cap := range caps {
@@ -757,10 +878,10 @@ func TestABudgetListedTwiceHasTheLastCap(t *testing.T) {
 	}
 }
 
-// TestARateLimitAnEntryStatesWithoutAnIDHoldsNobody checks that a rate limit the entry of a team states without an ID makes no
+// TestARateLimitAnEntryStatesWithoutAnIDHoldsNobody checks that a rate limit the entry of a team or customer states without an ID makes no
 // limit and stops no start, and that the owner keeps the budget stated beside it.
 func TestARateLimitAnEntryStatesWithoutAnIDHoldsNobody(t *testing.T) {
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
 			t.Run(kind+"/source_of_truth="+mode, func(t *testing.T) {
 				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
@@ -777,10 +898,10 @@ func TestARateLimitAnEntryStatesWithoutAnIDHoldsNobody(t *testing.T) {
 	}
 }
 
-// A listed cap that no limit can have does not stop a start when only a team under an access profile would have it. A
+// A listed cap that no limit can have does not stop a start when only a team or customer under an access profile would have it. A
 // warning says that the file limits it for nothing. One that another owner has too stops the start.
 func TestACapOfAnOwnerUnderAProfileStopsNoStart(t *testing.T) {
-	for _, kind := range []string{"team"} {
+	for _, kind := range []string{"team", "customer"} {
 		file := func(period string, tokens int, second string) string {
 			return fmt.Sprintf(`{"budgets": [{"id": "b", "max_limit": 10, "reset_duration": %q, "%[2]s_id": "acme"}], "rate_limits": [{"id": "r", "token_max_limit": %[3]d, "token_reset_duration": "1h"}],
 				"%[2]ss": [{"id": "acme", "name": "acme", "rate_limit_id": "r"}%[4]s]}`, period, kind, tokens, second)
@@ -813,6 +934,142 @@ func TestACapOfAnOwnerUnderAProfileStopsNoStart(t *testing.T) {
 			log := initTestLogger()
 			f.start(file("1d", 0, `, {"id": "beta", "name": "beta", "rate_limit_id": "r"}`), nil)
 			require.NotEmpty(t, log.fatals)
+		})
+	}
+}
+
+// A budget that a customer's entry states and governance.budgets lists too has the cap the entry states, when the entry is
+// applied: always where config.json decides, whether the row is there first, names the customer or is named by it. Otherwise
+// an entry that changed gives it, and later a row that changed.
+func TestACustomersOwnCapOfAListedBudget(t *testing.T) {
+	listed := func(cap int, owner string) string {
+		return fmt.Sprintf(`{"id": "b", "max_limit": %d, "reset_duration": "1M"%s}`, cap, owner)
+	}
+	file := func(budgets, entry string) string {
+		return `{"budgets": [` + budgets + `], "customers": [{"id": "acme", "name": "acme"` + entry + `}]}`
+	}
+	stated := func(cap int) string { return `, "budgets": [` + listed(cap, "") + `]` }
+	const names, named = `, "customer_id": "acme"`, `, "budget_id": "b"`
+	for _, tc := range []struct {
+		name, before, after string
+		split, decides      int // the cap by default, and where config.json decides
+	}{
+		{"both from the start", "", file(listed(20, ""), stated(5)), 5, 5},
+		{"both, and the row names it", "", file(listed(20, names), stated(5)), 5, 5},
+		{"both, and it names the row", "", file(listed(20, ""), named+stated(5)), 5, 5},
+		{"the row first", file(listed(20, names), ""), file(listed(20, names), stated(5)), 5, 5},
+		{"the row first, which it names", file(listed(20, ""), named), file(listed(20, ""), named+stated(5)), 20, 5},
+		{"the entry first", file("", stated(5)), file(listed(20, names), stated(5)), 20, 5},
+		{"the entry changes", file(listed(20, names), stated(5)), file(listed(20, names), stated(6)), 5, 6},
+		{"the row changes", file(listed(20, names), stated(5)), file(listed(21, names), stated(5)), 21, 5},
+	} {
+		for mode, cap := range map[string]int{"": tc.split, SourceOfTruthConfigJSON: tc.decides} {
+			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				f, used := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}, 0
+				if tc.before != "" {
+					f.start(tc.before, func(config *Config) { useLimits(t, config) })
+					used = 3
+				}
+				for start := range 2 {
+					log := initTestLogger()
+					f.start(tc.after, func(config *Config) {
+						require.Equal(t, map[string][]string{"customer acme": {fmt.Sprintf("b %d/1M used %d", cap, used)}}, storedOrganizationLimits(t, config), "start %d on the edited file", start+1)
+					})
+					require.Empty(t, log.fatals)
+				}
+			})
+		}
+	}
+}
+
+// A budget that governance.budgets lists and the entry of its owner states too has the listed cap and period again once the
+// entry states it no more, with what was used, for every kind of owner whose entry's cap counts first and in both modes. The
+// file takes back what its entry gave, so a dashboard's edit of that cap goes with it, and one of a cap the entry never
+// gave stays by default. Starts on the same file change nothing.
+func TestAListedBudgetHasItsOwnCapOnceTheEntryStatesNone(t *testing.T) {
+	const names, other = `, "budget_id": "b"`, `{"id": "other", "max_limit": 9, "reset_duration": "1h"}`
+	key := func(own, provider string) string {
+		return `"virtual_keys": [{"id": "o", "name": "o", "value": "sk-bf-listed", "is_active": true` + own + `, "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1` + provider + `}]}]`
+	}
+	for _, owner := range []struct {
+		name, place string
+		listed      string // what the row says of its owner
+		entry       func(own string) string
+	}{
+		{"customer the row names", "o: *", `, "customer_id": "o"`, func(own string) string { return `"customers": [{"id": "o", "name": "o"` + own + `}]` }},
+		{"customer that names the row", "o: *", "", func(own string) string { return `"customers": [{"id": "o", "name": "o"` + names + own + `}]` }},
+		{"key", "o: *", "", func(own string) string { return key(own, "") }},
+		{"provider of a key", "o: * on openai", "", func(own string) string { return key("", own) }},
+	} {
+		file := func(budgets ...string) string {
+			own := ""
+			if len(budgets) > 0 {
+				own = `, "budgets": [` + strings.Join(budgets, ", ") + `]`
+			}
+			return `{"budgets": [{"id": "b", "max_limit": 20, "reset_duration": "1M"` + owner.listed + `}], ` + owner.entry(own) + `}`
+		}
+		const month, day = `{"id": "b", "max_limit": 5, "reset_duration": "1M"}`, `{"id": "b", "max_limit": 5, "reset_duration": "1d"}`
+		for _, tc := range []struct {
+			name          string
+			before, after string
+			edited        bool
+			stated, want  []string
+		}{
+			{"it was all the entry stated", file(month), file(), false, []string{"b 5/1M"}, []string{"b 20/1M"}},
+			{"the entry states another", file(month, other), file(other), false, []string{"b 5/1M", "other 9/1h"}, []string{"b 20/1M", "other 9/1h"}},
+			{"for another period", file(day), file(), false, []string{"b 5/1d"}, []string{"b 20/1M"}},
+			{"edited in the dashboard", file(month), file(), true, []string{"b 5/1M"}, []string{"b 20/1M"}},
+		} {
+			for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+				t.Run(owner.name+"/"+tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+					caps := func(caps []string, used int) map[string][]string {
+						out := map[string][]string{}
+						for _, c := range caps {
+							out[owner.place] = append(out[owner.place], fmt.Sprintf("%s used %d", c, used))
+						}
+						return out
+					}
+					log := initTestLogger()
+					f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+					require.Equal(t, caps(tc.stated, 0), f.start(tc.before, func(config *Config) { useLimits(t, config) }))
+					require.Equal(t, caps(tc.stated, 3), f.start(tc.before, func(config *Config) {
+						if tc.edited {
+							require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitWindow{}).Where("max_cost IS NOT NULL").UpdateColumn("max_cost", 50).Error)
+						}
+					}), "the same file again")
+					for start := range 3 {
+						require.Equal(t, caps(tc.want, 3), f.start(tc.after, nil), "start %d on the edited file", start+1)
+					}
+					require.Empty(t, log.fatals)
+				})
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after int // the listed cap when the entry begins to state one, and since
+	}{
+		{"a cap the entry never gave", 20, 20}, // it names the same budget as before, so it is not applied
+		{"a cap the row gave after the entry", 20, 21},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t)}
+			file := func(listed int, own string) string {
+				return fmt.Sprintf(`{"budgets": [{"id": "b", "max_limit": %d, "reset_duration": "1M"}], "customers": [{"id": "o", "name": "o"%s%s}]}`, listed, names, own)
+			}
+			const stated = `, "budgets": [{"id": "b", "max_limit": 5, "reset_duration": "1M"}]`
+			own := ""
+			if tc.after != tc.before {
+				own = stated
+			}
+			f.start(file(tc.before, own), nil)
+			f.start(file(tc.after, stated), func(config *Config) {
+				require.Equal(t, map[string][]string{"o: *": {fmt.Sprintf("b %d/1M used 0", tc.after)}}, storedLimits(t, config))
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitWindow{}).Where("max_cost IS NOT NULL").UpdateColumn("max_cost", 50).Error)
+			})
+			require.Equal(t, map[string][]string{"o: *": {"b 50/1M used 0"}}, f.start(file(tc.after, ""), nil))
 		})
 	}
 }

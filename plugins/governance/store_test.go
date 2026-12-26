@@ -671,7 +671,7 @@ func TestGovernanceStore_NestedLimitsLoadWithoutConfigStore(t *testing.T) {
 		require.NotNil(t, budget, "budget %s written under its holder is loaded", id)
 		assert.Equal(t, keyHeld, budget.IsCalendarAligned, "budget %s takes its holder's calendar flag", id)
 	}
-	for id, keyHeld := range map[string]bool{keyRateLimit.ID: true, configRateLimit.ID: true, customerRateLimit.ID: true} {
+	for id, keyHeld := range map[string]bool{keyRateLimit.ID: true, configRateLimit.ID: true} {
 		rateLimit := loadRateLimit(t, store, id)
 		require.NotNil(t, rateLimit, "rate limit %s written under its holder is loaded", id)
 		assert.Equal(t, keyHeld, rateLimit.IsCalendarAligned, "rate limit %s takes its holder's calendar flag", id)
@@ -679,6 +679,10 @@ func TestGovernanceStore_NestedLimitsLoadWithoutConfigStore(t *testing.T) {
 	shown := limitsShown(t, store)
 	assert.Contains(t, shown.Budgets, providerBudget.ID, "a provider's budget is loaded as its limit")
 	assert.Contains(t, shown.RateLimits, providerRateLimit.ID, "and its rate limit")
+	ofCustomer := store.CustomerLimits("customer-nested")
+	require.Len(t, ofCustomer, 1, "a customer's rate limit is loaded as its limit")
+	limit, windows := store.LimitUse(schemas.LimitRef{ID: ofCustomer[0].ID}, nil)
+	assert.Equal(t, []any{true, int64(100)}, []any{limit.CalendarAligned, *windows[0].MaxTokens}, "with the customer's calendar flag")
 }
 
 func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
@@ -1317,11 +1321,11 @@ func TestGovernanceStoreResetPersistsOverrideLifecycle(t *testing.T) {
 	configStore, err := newTestConfigStore(t)
 	require.NoError(t, err)
 
-	// The live store loads only the budgets something holds, so a customer holds this one.
-	customerID := "persisted-override-customer"
-	require.NoError(t, configStore.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: customerID, Name: "Persisted override customer"}))
+	// The live store loads only the budgets something holds, so a model config holds this one.
+	holder := modelConfigHolding("persisted-override-config", nil)
+	require.NoError(t, configStore.DB().Session(&gorm.Session{SkipHooks: true}).Create(&holder).Error)
 	budget := buildBudgetWithUsage("persisted-override", 100, 75, "1d")
-	budget.CustomerID = &customerID
+	budget.ModelConfigID = &holder.ID
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 2))
 	require.NoError(t, configStore.CreateBudget(ctx, budget))
 
@@ -1609,117 +1613,22 @@ func TestGetTeamNameAndGetCustomerName(t *testing.T) {
 	assert.Empty(t, store.GetCustomerName(context.Background(), ""))
 }
 
-// TestGovernanceStore_Customer_CalendarAligned_CreateInMemory verifies that
-// writing a customer and refreshing it stamps IsCalendarAligned on the in-memory budget and
-// rate limit so ResetExpiredBudgetsInMemory uses the calendar-aligned reset path.
-func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory(t *testing.T) {
-	logger := NewMockLogger()
+// TestACustomersLimitTakesItsCalendarSwitch checks the limit of a customer that is written and refreshed runs on the
+// customer's calendar switch, when it is made and after an edit of the switch.
+func TestACustomersLimitTakesItsCalendarSwitch(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
-	store := h.mustGovernanceStore(logger, nil)
-
-	budgetID := "cust-bud-1"
-	rlID := "cust-rl-1"
-	budget := &configstoreTables.TableBudget{
-		ID:            budgetID,
-		MaxLimit:      100.0,
-		ResetDuration: "1M",
-		LastReset:     time.Now(),
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	customer := buildCustomer("cust-1", "ACME", buildBudgetWithUsage("cust-bud", 100, 4, "1M"))
+	customer.RateLimit = buildRateLimit("cust-rl", 1000, 100)
+	customer.RateLimitID = &customer.RateLimit.ID
+	for _, aligned := range []bool{false, true, false} {
+		customer.CalendarAligned = aligned
+		h.putCustomer(customer)
+		held := store.CustomerLimits(customer.ID)
+		require.Len(t, held, 1)
+		limit, windows := store.LimitUse(schemas.LimitRef{ID: held[0].ID}, nil)
+		assert.Equal(t, []any{aligned, 2}, []any{limit.CalendarAligned, len(windows)})
 	}
-	rl := &configstoreTables.TableRateLimit{
-		ID:                 rlID,
-		TokenMaxLimit:      ptrInt64(1000),
-		TokenResetDuration: storeTestDuration("1M"),
-		TokenLastReset:     time.Now(),
-		RequestLastReset:   time.Now(),
-	}
-	customer := buildCustomer("cust-1", "ACME", budget)
-	customer.CalendarAligned = true
-	customer.RateLimit = rl
-	customer.RateLimitID = &rlID
-
-	h.putCustomer(customer)
-
-	storedBudget := loadBudget(t, store, budgetID)
-	require.NotNil(t, storedBudget, "budget should be in memory after create")
-	assert.True(t, storedBudget.IsCalendarAligned, "budget.IsCalendarAligned should be true when customer.CalendarAligned=true")
-
-	storedRL := loadRateLimit(t, store, rlID)
-	require.NotNil(t, storedRL, "rate limit should be in memory after create")
-	assert.True(t, storedRL.IsCalendarAligned, "rate_limit.IsCalendarAligned should be true when customer.CalendarAligned=true")
-}
-
-// TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False verifies that
-// IsCalendarAligned is false when the customer does not have calendar alignment enabled.
-func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False(t *testing.T) {
-	logger := NewMockLogger()
-	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
-	store := h.mustGovernanceStore(logger, nil)
-
-	budgetID := "cust-bud-2"
-	budget := &configstoreTables.TableBudget{
-		ID:            budgetID,
-		MaxLimit:      50.0,
-		ResetDuration: "1d",
-		LastReset:     time.Now(),
-	}
-	customer := buildCustomer("cust-2", "Globex", budget)
-	customer.CalendarAligned = false
-
-	h.putCustomer(customer)
-
-	storedBudget := loadBudget(t, store, budgetID)
-	require.NotNil(t, storedBudget)
-	assert.False(t, storedBudget.IsCalendarAligned, "budget.IsCalendarAligned should be false when customer.CalendarAligned=false")
-}
-
-// TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory verifies that
-// writing a customer and refreshing it re-stamps IsCalendarAligned on the budget and rate limit
-// so an in-flight toggle (false→true) takes effect immediately in memory.
-func TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory(t *testing.T) {
-	logger := NewMockLogger()
-
-	budgetID := "cust-bud-3"
-	rlID := "cust-rl-3"
-	budget := &configstoreTables.TableBudget{
-		ID:            budgetID,
-		MaxLimit:      200.0,
-		ResetDuration: "1M",
-		LastReset:     time.Now(),
-	}
-	rl := &configstoreTables.TableRateLimit{
-		ID:                 rlID,
-		TokenMaxLimit:      ptrInt64(500),
-		TokenResetDuration: storeTestDuration("1M"),
-		TokenLastReset:     time.Now(),
-		RequestLastReset:   time.Now(),
-	}
-	customer := buildCustomer("cust-3", "Initech", budget)
-	customer.CalendarAligned = false
-	customer.RateLimit = rl
-	customer.RateLimitID = &rlID
-
-	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{*customer},
-		Budgets:   []configstoreTables.TableBudget{*budget},
-	}, nil)
-	store := h.mustGovernanceStore(logger, nil)
-
-	// Budget and rate limit should start as non-calendar-aligned
-	rawBudget := loadBudget(t, store, budgetID)
-	require.NotNil(t, rawBudget)
-	assert.False(t, rawBudget.IsCalendarAligned)
-
-	// Toggle calendar_aligned to true and update in memory
-	customer.CalendarAligned = true
-	h.putCustomer(customer)
-
-	rawBudget = loadBudget(t, store, budgetID)
-	require.NotNil(t, rawBudget)
-	assert.True(t, rawBudget.IsCalendarAligned, "budget.IsCalendarAligned should be true after update with CalendarAligned=true")
-
-	rawRL := loadRateLimit(t, store, rlID)
-	require.NotNil(t, rawRL)
-	assert.True(t, rawRL.IsCalendarAligned, "rate_limit.IsCalendarAligned should be true after update with CalendarAligned=true")
 }
 
 // Utility functions for tests
@@ -1799,6 +1708,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 	providerLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: "openai"}.DerivedLimitID()
 	keyLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: "vk1"}.DerivedLimitID()
 	teamLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: "team1"}.DerivedLimitID()
+	customerLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeCustomer, ScopeID: "customer1"}.DerivedLimitID()
 	// Every limit settled, whichever form it is held in.
 	settledIDs := func(limits schemas.Limits) []string {
 		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
@@ -1847,7 +1757,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 		budgetIDs := settledIDs(settle(t, schemas.OpenAI, "gpt-4o"))
 
 		assert.ElementsMatch(t,
-			[]string{providerLimit, "mc1", keyLimit, teamLimit, "b-customer"}, budgetIDs,
+			[]string{providerLimit, "mc1", keyLimit, teamLimit, customerLimit}, budgetIDs,
 			"the owner chain, plus the provider and model config this attempt draws on")
 	})
 
@@ -2929,7 +2839,7 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
-	// chargedAndStamped reports the customer budgets charged and the customer logged.
+	// chargedAndStamped reports the customers whose limit is charged and the customer logged.
 	chargedAndStamped := func() (charged []string, stamped string) {
 		key, ok := store.GetVirtualKey(ctx, "sk-bf-team")
 		require.True(t, ok)
@@ -2937,10 +2847,10 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, key, byID, "both lookups serve the same refreshed key")
 		reqCtx := emptyCtx()
-		budgets, _, _ := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
-		for _, b := range budgets {
-			if b.ID == "budget-a" || b.ID == "budget-b" {
-				charged = append(charged, b.ID)
+		_, _, limits := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
+		for _, l := range limits {
+			if l.OwnerKind == string(grant.LimitOwnerCustomer) {
+				charged = append(charged, l.OwnerID)
 			}
 		}
 		reqCtx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-team"), nil, nil, nil, nil, nil, nil))
@@ -2952,7 +2862,7 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 	}
 
 	charged, stamped := chargedAndStamped()
-	require.Equal(t, []string{"budget-a"}, charged)
+	require.Equal(t, []string{"customer-a"}, charged)
 	require.Equal(t, "customer-a", stamped)
 
 	moved := *team
@@ -2960,7 +2870,7 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 	moved.Customer = customerB
 	h.putTeam(&moved)
 	charged, stamped = chargedAndStamped()
-	require.Equal(t, []string{"budget-b"}, charged, "the new customer is charged, the old one is not")
+	require.Equal(t, []string{"customer-b"}, charged, "the new customer is charged, the old one is not")
 	require.Equal(t, "customer-b", stamped)
 
 	cleared := *team
@@ -3249,47 +3159,37 @@ func TestModelConfigRefreshPreservesRateLimitResetEvidence(t *testing.T) {
 	require.Equal(t, rate.RequestUsageResetEpoch, live.RequestUsageResetEpoch)
 }
 
-// TestConfigRefreshPreservesBudgetAndCustomerAccounting checks that stale
+// TestConfigRefreshPreservesBudgetAndRateLimitAccounting checks that stale
 // persisted settings can change limits without changing the live accounting tuple.
-// A model config's and a provider's budgets and rate limit are re-read with them
-// and handed to the store as limit rows, which take the row's settings and the
-// holder's calendar flag and keep the usage counted in memory.
-func TestConfigRefreshPreservesBudgetAndCustomerAccounting(t *testing.T) {
+// A model config's budgets and rate limit are re-read with it and handed to the store as limit rows, which take the
+// row's settings and the holder's calendar flag and keep the usage counted in memory.
+func TestConfigRefreshPreservesBudgetAndRateLimitAccounting(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	boundary := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 
-	modelBudget := buildBudgetWithUsage("model-budget", 100, 7, "1M")
-	modelBudget.LastReset, modelBudget.UsageResetEpoch = boundary, boundary.UnixNano()
-	putBudget(t, store, modelBudget.ID, modelBudget)
-	staleModelBudget := buildBudgetWithUsage(modelBudget.ID, 200, 42, "1M")
-	h.putModelConfig(&configstoreTables.TableModelConfig{
-		ID: "model", ModelName: "gpt-4o", Scope: userScope, ScopeID: storeTestDuration("user-1"), CalendarAligned: true, Budgets: []configstoreTables.TableBudget{*staleModelBudget},
-	})
-	expectedModelBudget := *modelBudget
-	expectedModelBudget.MaxLimit = staleModelBudget.MaxLimit
-	liveModelBudget := loadBudget(t, store, modelBudget.ID)
-	requireLimitAccounting(t, &expectedModelBudget, nil, liveModelBudget, nil)
-	require.True(t, liveModelBudget.IsCalendarAligned, "the budget follows its model config's calendar flag")
-
-	customerBudget := buildBudgetWithUsage("customer-budget", 100, 9, "1M")
-	customerBudget.LastReset, customerBudget.UsageResetEpoch = boundary, boundary.UnixNano()
-	putBudget(t, store, customerBudget.ID, customerBudget)
-	rate := buildRateLimit("customer-rate", 1000, 1000)
+	budget := buildBudgetWithUsage("model-budget", 100, 7, "1M")
+	budget.LastReset, budget.UsageResetEpoch = boundary, boundary.UnixNano()
+	putBudget(t, store, budget.ID, budget)
+	rate := buildRateLimit("model-rate", 1000, 1000)
 	rate.TokenLastReset = boundary
 	rate.RequestLastReset = boundary.Add(-time.Hour)
 	rate.TokenUsageResetEpoch, rate.RequestUsageResetEpoch = rate.TokenLastReset.UnixNano(), rate.RequestLastReset.UnixNano()
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
 	putRateLimit(t, store, rate.ID, rate)
 
-	staleBudget := buildBudgetWithUsage(customerBudget.ID, 200, 42, "1M")
+	staleBudget := buildBudgetWithUsage(budget.ID, 200, 42, "1M")
 	staleRate := buildRateLimit(rate.ID, 2000, 3000)
-	h.putCustomer(&configstoreTables.TableCustomer{ID: "customer", Name: "customer", Budgets: []configstoreTables.TableBudget{*staleBudget}, RateLimitID: &staleRate.ID, RateLimit: staleRate})
-	expectedCustomerBudget := *customerBudget
-	expectedCustomerBudget.MaxLimit = staleBudget.MaxLimit
-	expectedRate := *rate
+	h.putModelConfig(&configstoreTables.TableModelConfig{
+		ID: "model", ModelName: "gpt-4o", Scope: userScope, ScopeID: storeTestDuration("user-1"), CalendarAligned: true,
+		Budgets: []configstoreTables.TableBudget{*staleBudget}, RateLimitID: &staleRate.ID, RateLimit: staleRate,
+	})
+	expectedBudget, expectedRate := *budget, *rate
+	expectedBudget.MaxLimit = staleBudget.MaxLimit
 	expectedRate.TokenMaxLimit, expectedRate.RequestMaxLimit = staleRate.TokenMaxLimit, staleRate.RequestMaxLimit
-	requireLimitAccounting(t, &expectedCustomerBudget, &expectedRate, loadBudget(t, store, customerBudget.ID), loadRateLimit(t, store, rate.ID))
+	liveBudget := loadBudget(t, store, budget.ID)
+	requireLimitAccounting(t, &expectedBudget, &expectedRate, liveBudget, loadRateLimit(t, store, rate.ID))
+	require.True(t, liveBudget.IsCalendarAligned, "the budget follows its model config's calendar flag")
 }
 
 // TestUsageResetEpochsIgnoreAdoption verifies retained usage never produces reset
@@ -3471,9 +3371,6 @@ type calendarOwner func(h *liveHarness, aligned bool, budget configstoreTables.T
 // with windows takes its owner's switch with the row (TestACalendarSwitchCarriesTheOpenPeriodOver).
 func calendarOwners() map[string]calendarOwner {
 	return map[string]calendarOwner{
-		"customer": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			h.putCustomer(&configstoreTables.TableCustomer{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
-		},
 		"model config": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
 			h.putModelConfig(&configstoreTables.TableModelConfig{ID: "owner", ModelName: "gpt-4o", Scope: userScope, ScopeID: storeTestDuration("user-1"), CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},

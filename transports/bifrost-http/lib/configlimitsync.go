@@ -17,7 +17,7 @@ import (
 )
 
 // limitSync is the part of one governance sync that keeps the limits stored with windows: those of models, providers and
-// the owners limitOwners describes as having them (limitsHaveWindows). config.json states them as model configs, budgets
+// the owners limitOwners describes (limitsHaveWindows). config.json states them as model configs, budgets
 // and rate limits, on their own or on a provider or owner, so the sync compares its entries with the stored limits shown
 // that way (newLimitSync), takes what those limits have out of the rows it writes (split), and saves the limits
 // themselves (save).
@@ -108,9 +108,6 @@ func newLimitSync(ctx context.Context, tx *gorm.DB, snapshot, file *configstore.
 	}
 	for i := range limitOwners {
 		o := &limitOwners[i]
-		if !o.windows {
-			continue
-		}
 		limits, err := configstore.LockScopeLimits(ctx, tx, owners[o.scope], o.scope)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read the limits of %ss: %w", o.noun, err)
@@ -133,9 +130,6 @@ func newLimitSync(ctx context.Context, tx *gorm.DB, snapshot, file *configstore.
 	entries := map[ownerID]*ownerEntry{}
 	for i := range limitOwners {
 		o := &limitOwners[i]
-		if !o.windows {
-			continue
-		}
 		of := o.entries(snapshot)
 		for j := range of {
 			entries[ownerID{o.scope, of[j].id}] = &of[j]
@@ -243,14 +237,12 @@ func lockLimitOwners(ctx context.Context, tx *gorm.DB, snapshot, file *configsto
 				named[e.name] = true // it is the stored owner of that name
 			}
 			for _, l := range e.limits {
-				if o.windows {
-					ids = append(ids, l.rateLimitName())
-				}
+				ids = append(ids, l.rateLimitName())
 			}
 		}
 		ownerOf := map[uint]string{} // by the number of a provider config
 		for _, e := range o.entries(snapshot) {
-			if o.windows && every || named[e.name] {
+			if every || named[e.name] {
 				owners[e.id] = true
 			}
 			for _, l := range e.limits {
@@ -259,9 +251,6 @@ func lockLimitOwners(ctx context.Context, tx *gorm.DB, snapshot, file *configsto
 					owners[e.id] = true
 				}
 			}
-		}
-		if !o.windows {
-			continue
 		}
 		for i := range file.ModelConfigs {
 			if mc := &file.ModelConfigs[i]; mc.Scope == o.scope && mc.ScopeID != nil {
@@ -286,14 +275,12 @@ func lockLimitOwners(ctx context.Context, tx *gorm.DB, snapshot, file *configsto
 	out := map[string][]string{}
 	for _, o := range order {
 		owners := concerned[o.scope]
-		if o.windows {
-			having, err := configstore.LimitScopeIDsOf(ctx, tx, o.scope, ids)
-			if err != nil {
-				return nil, fmt.Errorf("failed to find the %ss that have a limit of config.json: %w", o.noun, err)
-			}
-			for _, id := range having {
-				owners[id] = true
-			}
+		having, err := configstore.LimitScopeIDsOf(ctx, tx, o.scope, ids)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find the %ss that have a limit of config.json: %w", o.noun, err)
+		}
+		for _, id := range having {
+			owners[id] = true
 		}
 		delete(owners, "")
 		out[o.scope] = append([]string{}, slices.Sorted(maps.Keys(owners))...) // not nil, which would be every owner's
@@ -444,8 +431,7 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 	}
 	g.note(changes)
 	outside := func(place configstoreTables.LimitPlace) bool {
-		o := limitOwnerOf(place.Scope)
-		return o != nil && o.windows && governed(place.Scope, place.ScopeID)
+		return limitOwnerOf(place.Scope) != nil && governed(place.Scope, place.ScopeID)
 	}
 	if err := g.checkCaps(ctx, tx, file, changes, outside); err != nil {
 		return err
@@ -498,10 +484,7 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 		if budgetTaken(b.ID) {
 			return false
 		}
-		if o := budgetNames(&b); o != nil {
-			return o.windows
-		}
-		return b.ProviderConfigID != nil || b.ModelConfigID != nil && skipped[*b.ModelConfigID]
+		return budgetNames(&b) != nil || b.ProviderConfigID != nil || b.ModelConfigID != nil && skipped[*b.ModelConfigID]
 	}
 	var budgets []configstoreTables.TableBudget
 	for i := range file.Budgets {
@@ -559,9 +542,6 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 	written := changes.ownerRows()
 	for _, config := range append(written, file) {
 		for i := range limitOwners {
-			if !limitOwners[i].windows {
-				continue
-			}
 			for _, e := range limitOwners[i].entries(config) {
 				for j := range e.limits {
 					e.limits[j].clear()
@@ -861,7 +841,7 @@ func (g *limitSync) checkCaps(ctx context.Context, tx *gorm.DB, file *configstor
 			stored[e.id] = e.limits
 		}
 		for _, e := range o.entries(file) {
-			if !o.windows || !g.owners[ownerID{o.scope, e.id}] || outside(ownerPlace(o.scope, e.id)) {
+			if !g.owners[ownerID{o.scope, e.id}] || outside(ownerPlace(o.scope, e.id)) {
 				continue
 			}
 			for _, l := range e.limits {
@@ -915,7 +895,7 @@ func (g *limitSync) note(changes *governanceChanges) {
 				g.owners[ownerID{limitOwners[i].scope, e.id}] = true
 				for _, l := range e.limits {
 					for _, b := range *l.budgets {
-						if o := &limitOwners[i]; o.windows && !o.keepsBudgets && b.ID != "" {
+						if o := &limitOwners[i]; !o.keepsBudgets && b.ID != "" {
 							g.budgets[b.ID] = true
 						}
 					}
@@ -1024,11 +1004,10 @@ func (g *limitSync) effective(file *configstore.GovernanceConfig) *configstore.G
 		}
 	}
 	for i := range limitOwners {
+		limitOwners[i].detach(&out)
+	}
+	for i := range limitOwners {
 		o := &limitOwners[i]
-		if !o.windows {
-			continue
-		}
-		o.detach(&out)
 		stored := map[string]*ownerEntry{}
 		was := o.entries(g.before)
 		for j := range was {
@@ -1063,7 +1042,7 @@ func (g *limitSync) effective(file *configstore.GovernanceConfig) *configstore.G
 				for j := range *l.budgets {
 					b := &(*l.budgets)[j]
 					if i := slices.IndexFunc(out.Budgets, func(row configstoreTables.TableBudget) bool { return row.ID == b.ID }); i >= 0 {
-						b.MaxLimit, b.ResetDuration, b.ResetConfig = out.Budgets[i].MaxLimit, out.Budgets[i].ResetDuration, out.Budgets[i].ResetConfig
+						b.MaxLimit, b.ResetDuration, b.ResetConfig, b.ConfigHash = out.Budgets[i].MaxLimit, out.Budgets[i].ResetDuration, out.Budgets[i].ResetConfig, out.Budgets[i].ConfigHash
 					}
 					storedBudget(b)
 				}
@@ -1160,9 +1139,6 @@ func (g *limitSync) limitLinkers(configData *ConfigData, changes *governanceChan
 	}
 	ofOwners := map[string]bool{}
 	for i := range limitOwners {
-		if !limitOwners[i].windows {
-			continue
-		}
 		for _, e := range limitOwners[i].entries(file) {
 			for _, l := range e.limits {
 				ofOwners[strings.TrimSpace(l.rateLimitName())] = true
@@ -1380,15 +1356,12 @@ func (g *limitSync) unsaved(file *configstore.GovernanceConfig) []ownerID {
 	}
 	for i := range file.Budgets {
 		b := &file.Budgets[i]
-		if o := budgetNames(b); o != nil && o.windows {
+		if o := budgetNames(b); o != nil {
 			note(ownerID{o.scope, **o.budget(b)}, "", configstoreTables.V2KindBudget, b.ID)
 		}
 	}
 	for i := range limitOwners {
 		o := &limitOwners[i]
-		if !o.windows {
-			continue
-		}
 		for _, e := range o.entries(file) {
 			id := ownerID{o.scope, e.id}
 			for _, l := range e.limits {
@@ -1638,7 +1611,7 @@ func (g *limitSync) applies(row configstoreTables.TableLimitV2Row) bool {
 	return row.Kind == configstoreTables.V2KindBudget && g.budgets[row.V2ID] || row.Kind == configstoreTables.V2KindRateLimit && g.rateLimits[row.V2ID]
 }
 
-// givesAway reports whether the file has a budget of stored on an owner whose limits are rows.
+// givesAway reports whether the file has a budget of stored on a place whose limits are rows.
 func (g *limitSync) givesAway(stored *configstore.StoredLimit) bool {
 	toRow := func(id string) bool {
 		to, given := g.file.budgetPlaces[id]

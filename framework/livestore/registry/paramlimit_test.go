@@ -143,8 +143,7 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		id   string
 		want []string
 	}{
-		{"by ID", lr.BudgetsByID, "b-cust", []string{"b-cust"}},
-		{"by customers", lr.BudgetsByCustomers, "cust-a", []string{"b-cust"}},
+		{"by ID", lr.BudgetsByID, "b-mc", []string{"b-mc"}},
 		{"by model configs", lr.BudgetsByModelConfigs, "mc-a", []string{"b-mc"}},
 	}
 	for _, c := range budgetReads {
@@ -158,8 +157,7 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		id   string
 		want []string
 	}{
-		{"by ID", lr.RateLimitsByID, "rl-cust", []string{"rl-cust"}},
-		{"by customers", lr.RateLimitsByCustomers, "cust-a", []string{"rl-cust"}},
+		{"by ID", lr.RateLimitsByID, "rl-mc", []string{"rl-mc"}},
 		{"by model configs", lr.RateLimitsByModelConfigs, "mc-a", []string{"rl-mc"}},
 	}
 	for _, c := range rateLimitReads {

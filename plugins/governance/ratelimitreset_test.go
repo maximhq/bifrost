@@ -431,8 +431,8 @@ func TestBumpBudgetUsageCalendarAlignedSubDayDurationTerminates(t *testing.T) {
 	}
 }
 
-// TestBackgroundBudgetResetRefreshesReferences verifies a background sweep as an owner of two budgets and an owner of
-// one read it: one sweep must reset the budgets each owner names, only the budgets
+// TestBackgroundBudgetResetRefreshesReferences verifies a background sweep as a model config with two budgets
+// reads it: one sweep must reset the budgets the config names, only the budgets
 // that actually reset, and leave unexpired sibling budgets untouched.
 func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	ctx := context.Background()
@@ -444,22 +444,17 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	expired.LastReset = now.Add(-2 * time.Hour)
 	fresh := buildBudgetWithUsage("bg-budget-fresh", 100, 7, "1h")
 	fresh.LastReset = now.Add(-10 * time.Minute)
-	owner := buildCustomer("bg-two-budgets", "Budget refresh customer with two", nil)
-	owner.Budgets = []configstoreTables.TableBudget{*expired, *fresh}
-	h.putCustomer(owner)
-
-	customerBudget := buildBudgetWithUsage("bg-customer-budget", 300, 21, "1h")
-	customerBudget.LastReset = now.Add(-2 * time.Hour)
-	h.putCustomer(buildCustomer("bg-customer", "Budget refresh customer", customerBudget))
+	h.putModelConfig(&configstoreTables.TableModelConfig{ID: "bg-two-budgets", ModelName: "gpt-4o", Scope: userScope, ScopeID: storeTestDuration("user-1"),
+		Budgets: []configstoreTables.TableBudget{*expired, *fresh}})
 
 	reset := store.ResetExpiredBudgetsInMemory(ctx, true)
-	if len(reset) != 2 {
-		t.Fatalf("expected 2 expired budgets to reset (one per customer), got %d", len(reset))
+	if len(reset) != 1 {
+		t.Fatalf("expected 1 expired budget to reset, got %d", len(reset))
 	}
 
-	gotOwner, ok := store.live.Collections.Customers.Get("bg-two-budgets")
+	gotOwner, ok := store.live.Collections.ModelConfigs.Get("bg-two-budgets")
 	if !ok {
-		t.Fatal("expected the customer with two budgets to remain loaded")
+		t.Fatal("expected the model config with two budgets to remain loaded")
 	}
 	var gotExpired, gotFresh *configstoreTables.TableBudget
 	for _, id := range gotOwner.BudgetIDs {
@@ -474,21 +469,13 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 		t.Fatal("expected both of its budgets to survive the sweep")
 	}
 	if gotExpired.CurrentUsage != 0 {
-		t.Fatalf("expected embedded expired customer budget zeroed after background refresh, got %f", gotExpired.CurrentUsage)
+		t.Fatalf("expected its expired budget zeroed after background refresh, got %f", gotExpired.CurrentUsage)
 	}
 	if !gotExpired.LastReset.After(now.Add(-2 * time.Hour)) {
-		t.Fatalf("expected embedded expired customer budget LastReset to advance, got %v", gotExpired.LastReset)
+		t.Fatalf("expected its expired budget LastReset to advance, got %v", gotExpired.LastReset)
 	}
 	if gotFresh.CurrentUsage != 7 {
 		t.Fatalf("expected unexpired sibling budget untouched at 7, got %f", gotFresh.CurrentUsage)
-	}
-
-	gotCustomer, ok := store.live.Collections.Customers.Get("bg-customer")
-	if !ok || gotCustomer == nil {
-		t.Fatal("expected customer to remain loaded")
-	}
-	if customerBudgets := store.CollectCustomerBudgets(ctx, gotCustomer.ID); len(customerBudgets) != 1 || customerBudgets[0].CurrentUsage != 0 {
-		t.Fatalf("expected customer budget zeroed after background reset, got %+v", customerBudgets)
 	}
 }
 

@@ -3,20 +3,17 @@ package registry
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
 )
 
 // TestTeamsAndCustomersPageAndRecord checks that team and customer pages walk every row in ID
-// order, that a customer's record carries its rate limit ID, budget IDs in creation order and
-// calendar flag, and a team's its customer and tri-state content-logging decision, that an ID with no row is left out, and
+// order, that a team's record carries its customer and tri-state content-logging decision, that an ID with no row is left out, and
 // that TeamsByCustomers finds a customer's teams.
 func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
-	now := time.Now()
 	insert(t, db,
 		rateLimitRow("rl-team", 1), rateLimitRow("rl-cust", 2),
 		&tables.TableCustomer{ID: "cust-c", Name: "Charlie"},
@@ -26,10 +23,6 @@ func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 		&tables.TableTeam{ID: "team-a", Name: "Apps", CustomerID: ptr("cust-a"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
 		&tables.TableTeam{ID: "team-b", Name: "Billing", CustomerID: ptr("cust-a")},
 	)
-	later, earlier := budgetRow("cb-1", 1), budgetRow("cb-2", 2)
-	later.CustomerID, later.CreatedAt = ptr("cust-a"), now
-	earlier.CustomerID, earlier.CreatedAt = ptr("cust-a"), now.Add(-time.Hour)
-	insert(t, db, later, earlier)
 
 	var teams []*Team
 	after := ""
@@ -65,7 +58,7 @@ func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 	}
 	require.Len(t, customers, 3)
 	require.Equal(t, []string{"cust-a", "cust-b", "cust-c"}, []string{CustomerID(customers[0]), CustomerID(customers[1]), CustomerID(customers[2])})
-	require.Equal(t, &Customer{ID: "cust-a", Name: "Alpha", RateLimitID: "rl-cust", BudgetIDs: []string{"cb-2", "cb-1"}, CalendarAligned: true}, customers[0], "budgets in the order they were created")
+	require.Equal(t, &Customer{ID: "cust-a", Name: "Alpha"}, customers[0])
 
 	gotTeams, err := TeamsByID(ctx, db, []string{"team-b", "missing"})
 	require.NoError(t, err)

@@ -81,16 +81,9 @@ type limitForm struct {
 	hasWindows func(at limitPlace) bool
 }
 
-// atPlaces matches the places listed.
-func atPlaces(places ...limitPlace) func(limitPlace) bool {
-	return func(at limitPlace) bool { return slices.Contains(places, at) }
-}
-
-// limitForms are the ways the tests here store their limits. The deployment, a key and a team hold limits with windows
-// only, a customer budgets and a rate limit only.
+// limitForms are the ways the tests here store their limits: every owner holds limits with windows only.
 var limitForms = []limitForm{
-	{"the deployment's, the key's and the teams' with windows", atPlaces(onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel,
-		onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey, onTeam, onOtherTeam)},
+	{"every limit with windows", func(limitPlace) bool { return true }},
 }
 
 // inEveryForm runs test once for each of limitForms.
@@ -259,9 +252,6 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 			}
 			windowed(scope, keyID, model, provider)
 		}
-		if limit.at == onCustomer {
-			require.False(t, form.hasWindows(limit.at), "%s holds no limit with windows", limit.at)
-		}
 		switch limit.at {
 		case onProviderModel:
 			modelLimit("", limitPlacesModel, &openai)
@@ -294,10 +284,7 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 		case onOtherTeam:
 			windowed(configstoreTables.LimitScopeTeam, otherTeam.ID, "*", nil)
 		case onCustomer:
-			customer.Budgets = budgets
-			if rateLimit != nil {
-				customer.RateLimitID, customer.RateLimit = &rateLimit.ID, rateLimit
-			}
+			windowed(configstoreTables.LimitScopeCustomer, customer.ID, "*", nil)
 		default:
 			t.Fatalf("no limit can be placed on %q", limit.at)
 		}

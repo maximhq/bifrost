@@ -10,9 +10,9 @@ import (
 )
 
 // limitOwner describes a kind of owner whose entries in config.json set limits of their own, as limitOwners lists them.
-// Everything the file's reader (declaredLimits) and the sync (limitSync) know of a kind is here, so a new kind, or one whose
-// limits get windows, is a change of its description. Models and providers are not described: their entries are model
-// configs and governance.providers.
+// Everything the file's reader (declaredLimits) and the sync (limitSync) know of a kind is here, so a new kind is
+// one more description. Models and providers are not described: their entries are model configs and
+// governance.providers.
 type limitOwner struct {
 	scope   string // LimitPlace.Scope of its limits
 	noun    string // what a message calls it
@@ -24,9 +24,6 @@ type limitOwner struct {
 	// as the model configs of its scope: a model config's rate limit and calendar setting count first, the entry is read
 	// after governance.model_configs, and its limits are shown to the comparison as model configs.
 	link string
-	// windows is whether its limits are stored with windows, and so are saved by limitSync. The rows of another kind are
-	// written as before, and its entries only decide who has a budget or rate limit.
-	windows bool
 	// allBudgets is whether its entry lists every budget it has, so an entry that is applied removes the others. Otherwise
 	// governance.budgets says which of the others stay.
 	allBudgets bool
@@ -93,7 +90,7 @@ type ownerID struct{ scope, id string }
 var limitOwners = []limitOwner{
 	{
 		scope: configstoreTables.LimitScopeCustomer, noun: "customer", section: "customers", lockedAt: 1,
-		table: configstoreTables.TableCustomer{}.TableName(), link: configstoreTables.V2LinkCustomer, allBudgets: true, keepsListed: true,
+		table: configstoreTables.TableCustomer{}.TableName(), link: configstoreTables.V2LinkCustomer, allBudgets: true, keepsRateLimit: true, keepsListed: true,
 		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
 			return entriesOf(g.Customers, func(c *configstoreTables.TableCustomer) ownerEntry {
 				return ownerEntry{id: c.ID, name: c.Name, aligned: &c.CalendarAligned,
@@ -105,7 +102,7 @@ var limitOwners = []limitOwner{
 	},
 	{
 		scope: configstoreTables.LimitScopeTeam, noun: "team", section: "teams", lockedAt: 2,
-		table: configstoreTables.TableTeam{}.TableName(), link: configstoreTables.V2LinkTeam, windows: true, keepsBudgets: true, keepsRateLimit: true,
+		table: configstoreTables.TableTeam{}.TableName(), link: configstoreTables.V2LinkTeam, keepsBudgets: true, keepsRateLimit: true,
 		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
 			entry := func(t *configstoreTables.TableTeam) ownerEntry {
 				return ownerEntry{id: t.ID, name: t.Name, aligned: &t.CalendarAligned,
@@ -127,7 +124,7 @@ var limitOwners = []limitOwner{
 	},
 	{
 		scope: configstoreTables.ModelConfigScopeVirtualKey, noun: "virtual key", section: "virtual_keys", lockedAt: 3,
-		table: configstoreTables.TableVirtualKey{}.TableName(), link: configstoreTables.V2LinkModelConfig, windows: true,
+		table: configstoreTables.TableVirtualKey{}.TableName(), link: configstoreTables.V2LinkModelConfig,
 		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
 			return entriesOf(g.VirtualKeys, func(vk *configstoreTables.TableVirtualKey) ownerEntry {
 				limits := make([]ownerLimits, 1, 1+len(vk.ProviderConfigs))
@@ -166,11 +163,10 @@ func limitOwnerOf(scope string) *limitOwner {
 	return nil
 }
 
-// limitsHaveWindows reports whether the limits of scope are stored with windows, the global scope's and those of a scope
-// a build registers (configstore.RegisterLimitModelConfigScope) included.
+// limitsHaveWindows reports whether the limits of scope are stored with windows: those of an owner, the global scope's
+// and those of a scope a build registers (configstore.RegisterLimitModelConfigScope).
 func limitsHaveWindows(scope string) bool {
-	o := limitOwnerOf(scope)
-	return o != nil && o.windows || configstore.ModelConfigsAreLimits(scope)
+	return limitOwnerOf(scope) != nil || configstore.ModelConfigsAreLimits(scope)
 }
 
 // fileStatesLimitsOf reports whether config.json can state a limit of scope. It cannot of a scope a build registers, whose
