@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // ChatParameters' reasoning union accepts clients that mirror the same
@@ -407,10 +410,23 @@ func TestChatMessageUnmarshalMessageLevelCacheControl(t *testing.T) {
 // BenchmarkChatMessageUnmarshalAssistant measures decoding an assistant reply message, the
 // common shape without Azure's context and the On Your Data shape with it. Only the latter
 // copies the raw context.
+//
+// The two reasoning_details rows measure the replay fold on the shape a client sends back
+// after reading a Bifrost response. Every row pays for the fold's two pointer checks; the
+// details rows also pay for the scan of the array, and "details_rejected_by_type" is the
+// expensive end of it, since rejecting on Type means reading every entry rather than
+// returning at the first plaintext one.
 func BenchmarkChatMessageUnmarshalAssistant(b *testing.B) {
 	plain := []byte(`{"role":"assistant","content":"Bifrost routes requests across providers.","refusal":null}`)
 	withContext := []byte(`{"role":"assistant","content":"Bifrost routes requests [doc1].","context":{"citations":[{"content":"Bifrost routes requests across providers.","title":"overview.md","url":"https://example.com/overview.md"}],"intent":"[\"what does bifrost do\"]"}}`)
-	for name, data := range map[string][]byte{"plain": plain, "with_context": withContext} {
+	detailsRejected := []byte(`{"role":"assistant","content":"Bifrost routes requests across providers.","reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAAExampleOpaqueBlob"},{"index":1,"type":"reasoning.summary","summary":"a derived digest of the turn"}]}`)
+	detailsText := []byte(`{"role":"assistant","content":"Bifrost routes requests across providers.","reasoning_details":[{"index":0,"type":"reasoning.text","text":"Working through the escape counts night by night."}]}`)
+	for name, data := range map[string][]byte{
+		"plain":                    plain,
+		"with_context":             withContext,
+		"details_rejected_by_type": detailsRejected,
+		"details_text_folded":      detailsText,
+	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -525,6 +541,31 @@ func BenchmarkChatStreamDeltaToolCallMarshal(b *testing.B) {
 	}
 }
 
+// BenchmarkChatStreamDeltaUnmarshal measures decoding one upstream stream chunk, which is
+// the shape that reaches the client as a thinking_delta once the fold has put the text on
+// Reasoning. "content_only" is the common case and pays nothing for the fold beyond the two
+// pointer checks; the reasoning rows pay for the scan of the details array, and
+// "details_opaque" is the expensive end of it, since rejecting on Type means reading every
+// entry rather than returning at the first plaintext one.
+func BenchmarkChatStreamDeltaUnmarshal(b *testing.B) {
+	for name, data := range map[string][]byte{
+		"content_only":   []byte(`{"role":"assistant","content":"Bifrost routes requests across providers."}`),
+		"reasoning_text": []byte(`{"reasoning_content":"Working through the escape counts."}`),
+		"details_text":   []byte(`{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"Working through the escape counts night by night."}]}`),
+		"details_opaque": []byte(`{"reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAAExampleOpaqueBlob"},{"index":1,"type":"reasoning.summary","summary":"a derived digest"}]}`),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var delta ChatStreamResponseChoiceDelta
+				if err := Unmarshal(data, &delta); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestResponsesUsageZeroCostSurvivesRoundTrip(t *testing.T) {
 	var u ResponsesResponseUsage
 	if err := Unmarshal([]byte(`{"input_tokens":3,"output_tokens":1,"total_tokens":4,"cost":0}`), &u); err != nil {
@@ -571,6 +612,370 @@ func TestChatToolChoiceAllowedTools_CustomEntryRoundTrip(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", out, in)
 	}
 }
+
+const replayDetailsPayload = `{"role":"assistant","content":"visible content","reasoning_details":[{"index":0,"type":"reasoning.text","text":"preserved hidden reasoning"}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf 'CASE_002_OK\\\\n'\"}"}}]}`
+
+// TestChatAssistantMessageIngressFoldsReasoningDetails pins the three replay spellings on the
+// native ingress and the precedence between them: reasoning_content over reasoning over a
+// reasoning_details text. The last is the regression this file exists for — a caller
+// replaying only reasoning_details[].text kept Reasoning nil, and reasoning is the only
+// field carried outbound, so the chain of thought never reached the model. The structured
+// array must survive the fold untouched, since signed replay reads it directly.
+func TestChatAssistantMessageIngressFoldsReasoningDetails(t *testing.T) {
+	t.Run("reasoning_details populates Reasoning alongside tool calls", func(t *testing.T) {
+		var msg ChatMessage
+		require.NoError(t, json.Unmarshal([]byte(replayDetailsPayload), &msg))
+
+		assistant := msg.ChatAssistantMessage
+		require.NotNil(t, assistant, "a reasoning-bearing assistant turn must allocate ChatAssistantMessage")
+		require.NotNil(t, assistant.Reasoning, "replayed reasoning_details must fold into Reasoning")
+		assert.Equal(t, "preserved hidden reasoning", *assistant.Reasoning)
+
+		require.Len(t, assistant.ReasoningDetails, 1, "the structured detail must survive the fold")
+		require.NotNil(t, assistant.ReasoningDetails[0].Text)
+		assert.Equal(t, "preserved hidden reasoning", *assistant.ReasoningDetails[0].Text)
+		assert.Equal(t, BifrostReasoningDetailsTypeText, assistant.ReasoningDetails[0].Type)
+
+		require.Len(t, assistant.ToolCalls, 1, "tool_calls must be untouched by the fold")
+		require.NotNil(t, assistant.ToolCalls[0].ID)
+		assert.Equal(t, "call_1", *assistant.ToolCalls[0].ID)
+		assert.Equal(t, "bash", *assistant.ToolCalls[0].Function.Name)
+	})
+
+	t.Run("bare reasoning_content still wins", func(t *testing.T) {
+		var msg ChatMessage
+		require.NoError(t, json.Unmarshal(
+			[]byte(`{"role":"assistant","reasoning_content":"reasoning A"}`), &msg))
+		require.NotNil(t, msg.ChatAssistantMessage)
+		require.NotNil(t, msg.ChatAssistantMessage.Reasoning)
+		assert.Equal(t, "reasoning A", *msg.ChatAssistantMessage.Reasoning)
+	})
+
+	t.Run("bare reasoning alias is accepted", func(t *testing.T) {
+		var msg ChatMessage
+		require.NoError(t, json.Unmarshal(
+			[]byte(`{"role":"assistant","reasoning":"reasoning B"}`), &msg))
+		require.NotNil(t, msg.ChatAssistantMessage)
+		require.NotNil(t, msg.ChatAssistantMessage.Reasoning)
+		assert.Equal(t, "reasoning B", *msg.ChatAssistantMessage.Reasoning)
+	})
+
+	// All three spellings at once, deliberately different. reasoning_content is the
+	// provider-native field and takes precedence; reasoning is the OpenRouter alias; a
+	// details text is the last resort so a reasoning-only replay is still honoured.
+	t.Run("precedence is reasoning_content over reasoning over details", func(t *testing.T) {
+		var msg ChatMessage
+		require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant",
+			"reasoning_content":"A",
+			"reasoning":"B",
+			"reasoning_details":[{"index":0,"type":"reasoning.text","text":"C"}]}`), &msg))
+		require.NotNil(t, msg.ChatAssistantMessage)
+		require.NotNil(t, msg.ChatAssistantMessage.Reasoning)
+		assert.Equal(t, "A", *msg.ChatAssistantMessage.Reasoning,
+			"reasoning_content must take precedence")
+
+		require.Len(t, msg.ChatAssistantMessage.ReasoningDetails, 1,
+			"the caller's details must be preserved verbatim")
+		assert.Equal(t, "C", *msg.ChatAssistantMessage.ReasoningDetails[0].Text)
+	})
+
+	// reasoning_content wins over details even without the middle alias, which is the
+	// shape a DeepSeek/xAI client replays.
+	t.Run("reasoning_content wins over details", func(t *testing.T) {
+		var msg ChatMessage
+		require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant",
+			"reasoning_content":"A",
+			"reasoning_details":[{"index":0,"type":"reasoning.text","text":"C"}]}`), &msg))
+		require.NotNil(t, msg.ChatAssistantMessage.Reasoning)
+		assert.Equal(t, "A", *msg.ChatAssistantMessage.Reasoning)
+	})
+}
+
+// TestChatAssistantMessageIngressReasoningDetailsEdgeCases pins that the fold invents
+// nothing. Only a reasoning.text detail carrying non-empty text yields plaintext: summary,
+// encrypted, signature-only, untyped, null-text and empty-text entries all leave Reasoning
+// nil, and entries the client did send are preserved rather than consumed.
+//
+// wantAssistant states whether ChatMessage allocates an assistant block at all, which is a
+// separate decision from the fold: it keys on whether anything survived pruning, so a
+// detail carrying no text, summary, signature or data leaves the message with no assistant
+// fields and no block. Asserting it per row keeps the table's expectations honest instead
+// of letting a nil block skip them.
+func TestChatAssistantMessageIngressReasoningDetailsEdgeCases(t *testing.T) {
+	tests := []struct {
+		name           string
+		payload        string
+		wantReasoning  *string
+		wantDetailsLen int
+		wantAssistant  bool
+	}{
+		{
+			name:           "empty details array",
+			payload:        `{"role":"assistant","content":"hi","reasoning_details":[]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+			wantAssistant:  false,
+		},
+		{
+			// No payload of any kind, so the entry is pruned and the message is left
+			// with no assistant fields at all.
+			name:           "details with no text field at all",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.summary"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+			wantAssistant:  false,
+		},
+		{
+			name:           "details with explicit null text",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.text","text":null}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+			wantAssistant:  false,
+		},
+		{
+			name:           "details with empty-string text is not fabricated into reasoning",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.text","text":""}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+			wantAssistant:  false,
+		},
+		{
+			// Signature/encrypted-only entries carry no plaintext. They must not be
+			// summarised into a bogus Reasoning string; the provider path that can use
+			// them reads the detail itself. They do carry a payload, so they survive.
+			name:           "signature-only detail yields no plaintext",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.text","signature":"sig-abc"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+			wantAssistant:  true,
+		},
+		{
+			name:           "encrypted-only detail yields no plaintext",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAA..."}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+			wantAssistant:  true,
+		},
+		{
+			// Only detail Text is a plaintext chain of thought; a summary is a
+			// derived digest and must not be passed off as reasoning.
+			name:           "summary-only detail yields no plaintext",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.summary","summary":"a summary"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+			wantAssistant:  true,
+		},
+		{
+			// A type that carries opaque bytes must not lend its text field to Reasoning.
+			// Whatever a provider put in reasoning.encrypted is not a readable chain of
+			// thought, so folding it would ship opaque bytes upstream as reasoning_content.
+			name:           "text stuffed into an encrypted detail is not plaintext",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAA...","text":"opaque bytes"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+			wantAssistant:  true,
+		},
+		{
+			name:           "text stuffed into a summary detail is not plaintext",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.summary","summary":"a digest","text":"digest text"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+			wantAssistant:  true,
+		},
+		{
+			// Only a reasoning.text detail is a plaintext carrier. Bifrost always stamps
+			// type when it synthesizes one, so a client replaying our own response is
+			// unaffected by the type requirement.
+			name:           "detail with no type is not accepted as plaintext",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"text":"untyped text"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+			wantAssistant:  true,
+		},
+		{
+			// Multiple details: the first text-bearing entry wins, and the whole
+			// array is preserved in order for signed replay.
+			name:           "multiple details take the first text-bearing entry",
+			payload:        `{"role":"assistant","reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"blob"},{"index":1,"type":"reasoning.text","text":"first text"},{"index":2,"type":"reasoning.text","text":"second text"}]}`,
+			wantReasoning:  strPtr("first text"),
+			wantDetailsLen: 3,
+			wantAssistant:  true,
+		},
+		{
+			name:           "plain assistant message gains no reasoning fields",
+			payload:        `{"role":"assistant","content":"plain answer"}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+			wantAssistant:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var msg ChatMessage
+			require.NoError(t, json.Unmarshal([]byte(tt.payload), &msg), "must not panic on malformed reasoning replay")
+
+			if !tt.wantAssistant {
+				require.Nil(t, msg.ChatAssistantMessage,
+					"nothing survived pruning, so no assistant block must be allocated")
+				return
+			}
+			require.NotNil(t, msg.ChatAssistantMessage)
+
+			if tt.wantReasoning == nil {
+				assert.Nil(t, msg.ChatAssistantMessage.Reasoning,
+					"must not synthesize reasoning text from a detail that carries none")
+			} else {
+				require.NotNil(t, msg.ChatAssistantMessage.Reasoning)
+				assert.Equal(t, *tt.wantReasoning, *msg.ChatAssistantMessage.Reasoning)
+			}
+			assert.Len(t, msg.ChatAssistantMessage.ReasoningDetails, tt.wantDetailsLen)
+		})
+	}
+}
+
+// TestChatStreamResponseChoiceDeltaIngressFoldsReasoningDetails pins the same fold on the
+// streaming decoder. Upstream stream chunks are parsed here rather than at client ingress,
+// so a delta carrying only reasoning_details[].text must still expose Reasoning: every
+// downstream consumer that gates on reasoning reads that field, and the /anthropic stream
+// path turns it into a thinking_delta.
+//
+// Each case is also marshalled and decoded again, because the delta the accumulator holds
+// is re-serialized toward the client and a fold that did not survive that would show up
+// there rather than here.
+func TestChatStreamResponseChoiceDeltaIngressFoldsReasoningDetails(t *testing.T) {
+	tests := []struct {
+		name           string
+		payload        string
+		wantReasoning  *string
+		wantDetailsLen int
+	}{
+		{
+			name:           "details-only text folds into Reasoning",
+			payload:        `{"content":"Case 001 done.","reasoning_details":[{"index":0,"type":"reasoning.text","text":"working it out"}]}`,
+			wantReasoning:  strPtr("working it out"),
+			wantDetailsLen: 1,
+		},
+		{
+			name:           "reasoning_content wins over details",
+			payload:        `{"reasoning_content":"A","reasoning_details":[{"index":0,"type":"reasoning.text","text":"C"}]}`,
+			wantReasoning:  strPtr("A"),
+			wantDetailsLen: 1,
+		},
+		{
+			name:           "reasoning alias wins over details",
+			payload:        `{"reasoning":"B","reasoning_details":[{"index":0,"type":"reasoning.text","text":"C"}]}`,
+			wantReasoning:  strPtr("B"),
+			wantDetailsLen: 1,
+		},
+		{
+			// An empty reasoning_content is absent, not a value, so it must not outrank
+			// a real reasoning on the next tier. The detail count is 1 because Reasoning
+			// now carries text and no details survived, so one is synthesized.
+			name:           "empty reasoning_content does not outrank a real reasoning",
+			payload:        `{"reasoning_content":"","reasoning":"B"}`,
+			wantReasoning:  strPtr("B"),
+			wantDetailsLen: 1,
+		},
+		{
+			name:           "empty detail text is not fabricated into Reasoning",
+			payload:        `{"reasoning_details":[{"index":0,"type":"reasoning.text","text":""}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+		},
+		{
+			name:           "text in an encrypted detail is not plaintext",
+			payload:        `{"reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAA","text":"opaque"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+		},
+		{
+			name:           "text in a summary detail is not plaintext",
+			payload:        `{"reasoning_details":[{"index":0,"type":"reasoning.summary","summary":"digest","text":"digest text"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+		},
+		{
+			name:           "untyped detail text is not plaintext",
+			payload:        `{"reasoning_details":[{"index":0,"text":"untyped"}]}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 1,
+		},
+		{
+			name:           "an ordinary content delta gains no reasoning",
+			payload:        `{"content":"hello"}`,
+			wantReasoning:  nil,
+			wantDetailsLen: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var delta ChatStreamResponseChoiceDelta
+			require.NoError(t, json.Unmarshal([]byte(tt.payload), &delta))
+
+			assertReasoning := func(label string, d ChatStreamResponseChoiceDelta) {
+				t.Helper()
+				if tt.wantReasoning == nil {
+					assert.Nil(t, d.Reasoning, "%s: must not synthesize reasoning text", label)
+				} else {
+					require.NotNil(t, d.Reasoning, "%s: reasoning_details[].text must fold into Reasoning", label)
+					assert.Equal(t, *tt.wantReasoning, *d.Reasoning, label)
+				}
+				assert.Len(t, d.ReasoningDetails, tt.wantDetailsLen, label)
+			}
+			assertReasoning("after decode", delta)
+
+			encoded, err := json.Marshal(delta)
+			require.NoError(t, err)
+			var back ChatStreamResponseChoiceDelta
+			require.NoError(t, json.Unmarshal(encoded, &back))
+			assertReasoning("after re-marshal", back)
+		})
+	}
+}
+
+// A plain assistant message must serialize exactly as before the fold - no empty
+// reasoning, reasoning_content or reasoning_details keys.
+func TestChatAssistantMessagePlainRoundTripIsUnchanged(t *testing.T) {
+	content := "plain answer"
+	encoded, err := json.Marshal(ChatMessage{
+		Role:    ChatMessageRoleAssistant,
+		Content: &ChatMessageContent{ContentStr: &content},
+	})
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.Equal(t, "assistant", decoded["role"])
+	assert.Equal(t, content, decoded["content"])
+	for _, key := range []string{"reasoning", "reasoning_content", "reasoning_details"} {
+		_, present := decoded[key]
+		assert.False(t, present, "a message with no reasoning must not gain a %q key", key)
+	}
+}
+
+// The fold must not mutate the caller's own message: the transport shares the parsed
+// slice with plugins, so a second marshal of the same value must be byte-identical.
+func TestChatAssistantMessageFoldDoesNotMutateCaller(t *testing.T) {
+	var msg ChatMessage
+	require.NoError(t, json.Unmarshal([]byte(replayDetailsPayload), &msg))
+
+	first, err := json.Marshal(msg)
+	require.NoError(t, err)
+	second, err := json.Marshal(msg)
+	require.NoError(t, err)
+	assert.Equal(t, string(first), string(second), "repeated marshal must be stable")
+
+	// The fold sets Reasoning from the detail text without rewriting the detail.
+	require.Len(t, msg.ChatAssistantMessage.ReasoningDetails, 1)
+	assert.Equal(t, "preserved hidden reasoning", *msg.ChatAssistantMessage.ReasoningDetails[0].Text)
+}
+
+// strPtr builds an expected value for table cases that must tell "absent" (nil) apart from
+// "present but empty" (pointer to "") — a plain string field cannot express the difference,
+// and the whole point of several cases below is that the two are not the same thing.
+func strPtr(s string) *string { return &s }
 
 // TestChatToolRoundTripPreservesExplicitEmptyRequired checks that an explicit
 // required: [] survives decode and re-encode on the /v1/chat/completions ingress.
