@@ -62,7 +62,7 @@ import {
 	Webhook,
 } from "lucide-react";
 
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";

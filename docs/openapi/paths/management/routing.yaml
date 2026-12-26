@@ -323,7 +323,7 @@ complexity-suggestion-test:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Test phrases against routed requests
     description: |
-      Routes example requests the way the semantic router does, by nearest phrase, against the serving phrase bank and against the bank with the given phrases added, without saving anything. Use it to try an edited phrase before staging it. Each tested phrase also reports its nearest existing phrase, which shows a near-duplicate. The phrases and examples are embedded with the router's embedding model.
+      Routes example requests the way the semantic router does, by nearest phrase, against the serving phrase bank and against the bank with the given phrases added, without saving anything. Use it to try an edited phrase before staging it. Each tested phrase also reports its nearest existing phrase, which shows a near-duplicate. The phrases and examples are embedded with the router's embedding model. A decision-model router's suggestions are examples, checked with POST /api/routing/model-routers/{router_id}/suggestions/impact-examples; this endpoint answers 409 for one.
     tags:
       - Routing
     security:
@@ -357,6 +357,12 @@ complexity-suggestion-test:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '404':
         description: The model router is not saved, or the suggestion_id sent is not one of its suggestions
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '409':
+        description: The router is a decision-model router, whose draft is checked with an impact check, or an llm router, which takes no suggestions. Either is refused before any request is read
         content:
           application/json:
             schema:
@@ -467,7 +473,9 @@ complexity-suggestion-runs:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Start a phrase suggestion run now
     description: |
-      Starts a run outside the schedule. It is queued in the background and answers at once with the run's ID; the run appears in the runs listing when it starts. It needs the router's suggestions settings and a suggestion model, not suggestions turned on: with enabled false the run is a one-off, never scheduled, and first embeds the router's logged requests in its window that are not yet captured (the sample_rate share of those whose content was logged, newest first, up to max_clustered_requests). A run started without a suggestion model is accepted and then fails. Refused while the router has no suggestions settings, another run is queued or running, or no phrase bank is serving yet (a previous one still serving while a new one warms is enough).
+      Starts a run outside the schedule. It is queued in the background and answers at once with the run's ID; the run appears in the runs listing when it starts. It needs the router's suggestions settings and a suggestion model, not suggestions turned on: with enabled false the run is a one-off, never scheduled, and first embeds the router's logged requests in its window that are not yet captured (the sample_rate share of those whose content was logged, newest first, up to max_clustered_requests). A run started without a suggestion model is accepted and then fails. Refused while the router has no suggestions settings or another run is queued or running; for a semantic router, also while no phrase bank is serving yet (a previous one still serving while a new one warms is enough). A decision-model router needs no phrase bank; its own refusals are below.
+
+      A decision-model router's run suggests tier examples rather than phrases. It captures nothing as requests are routed, so every request it reads is first embedded from its logs with suggestions.embedding, only those its decision model logged a tier for; a request held to a session's tier, or routed while the router classified another way, is left out. A cluster the router already sends where the suggestion model's tier step puts it is covered, at one call; one it sends elsewhere is written examples for that tier, up to 60 examples per tier counting those the tier has. Refused while it has no suggestions.embedding, while suggestions.tier names the router's own decision model as its judge (a router saved by an earlier release may), or while the embedding path is not up yet. An llm-classifier router has no suggestions: 409.
     tags:
       - Routing
     security:
@@ -477,7 +485,7 @@ complexity-suggestion-runs:
       - name: window
         in: query
         required: false
-        description: How much of the lookback the run reads, as hours or days (24h, 7d). Omitted reads the whole lookback; shorter than one second or longer than the lookback is 400.
+        description: How much of the lookback the run reads, as hours or days (24h, 7d). Omitted reads the whole lookback; a window that is not whole seconds or is longer than the lookback is 400.
         schema:
           type: string
           example: 7d
@@ -504,13 +512,13 @@ complexity-suggestion-runs:
                 run_id:
                   type: string
       '400':
-        description: The window is not a duration, is shorter than one second, or is longer than the lookback
+        description: The window is not a duration, is not whole seconds, or is longer than the lookback
         content:
           application/json:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '409':
-        description: The router has no suggestions settings, or a run is already queued or running
+        description: The router has no suggestions settings, a run is already queued or running, the router uses the llm classifier, or a decision-model router has no suggestions.embedding or judges its tiers with its own decision model
         content:
           application/json:
             schema:
@@ -522,7 +530,7 @@ complexity-suggestion-runs:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '503':
-        description: Phrase suggestions are not available (no log store, or the routing plugin is not loaded), the model router is saved but not loaded, or it has no warmed phrase bank to suggest against yet
+        description: Phrase suggestions are not available (no log store, or the routing plugin is not loaded), the model router is saved but not loaded, it has no warmed phrase bank to suggest against yet, or (a decision-model router) there is no shared vector store or the embedding path is not up yet
         content:
           application/json:
             schema:
@@ -542,7 +550,7 @@ complexity-suggestion-run-estimate:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Estimate a phrase suggestion run
     description: |
-      Sizes a run of the router's current settings over a window without starting it: how many captured requests the window holds, the size of the sample the run would cluster, how many more requests it would try to assign to the clusters it finds, how many fall past its assignment bound, and at most how many suggestion-model calls it would make. These describe the work planned, not its outcome. The count reads only captured timestamps where the vector store can page that read; on one that cannot (Pinecone), the window is counted again through the vector read, a page at a time, so the estimate reads vectors there.
+      Sizes a run of the router's current settings over a window without starting it: how many captured requests the window holds, the size of the sample the run would cluster, how many more requests it would try to assign to the clusters it finds, how many fall past its assignment bound, and at most how many suggestion-model calls it would make. These describe the work planned, not its outcome. The count reads only captured timestamps where the vector store can page that read; on one that cannot (Pinecone), the window is counted again through the vector read, a page at a time, so the estimate reads vectors there. For a decision-model router the estimate first embeds the router's tier examples with suggestions.embedding; later estimates and runs on the same gateway reuse those vectors until the examples or the model change, but they are kept only in that gateway's memory, so a restart or another replica embeds them again. It counts as backfill only requests its decision model logged a tier for.
     tags:
       - Routing
     security:
@@ -558,7 +566,7 @@ complexity-suggestion-run-estimate:
       - name: window
         in: query
         required: false
-        description: Hours or days (24h, 7d); omitted is the whole lookback. Shorter than one second or longer than the lookback is 400.
+        description: Hours or days (24h, 7d); omitted is the whole lookback. A window that is not whole seconds or is longer than the lookback is 400.
         schema:
           type: string
           example: 7d
@@ -570,7 +578,7 @@ complexity-suggestion-run-estimate:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ComplexitySuggestionRunEstimate'
       '400':
-        description: The window is not a duration, is shorter than one second, or is longer than the lookback
+        description: The window is not a duration, is not whole seconds, or is longer than the lookback
         content:
           application/json:
             schema:
@@ -582,7 +590,7 @@ complexity-suggestion-run-estimate:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '409':
-        description: The router has no suggestions settings
+        description: The router has no suggestions settings, uses the llm classifier, or is a decision-model router without suggestions.embedding
         content:
           application/json:
             schema:
@@ -594,7 +602,7 @@ complexity-suggestion-run-estimate:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '503':
-        description: The router has no warmed phrase bank, phrase suggestions are not available (no log store, or the routing plugin is not loaded), or the model router is saved but not loaded
+        description: The router has no warmed phrase bank, phrase suggestions are not available (no log store, or the routing plugin is not loaded), the model router is saved but not loaded, there is no shared vector store to read captured requests from, or (a decision-model router) the embedding path is not up yet
         content:
           application/json:
             schema:
@@ -1273,6 +1281,216 @@ complexity-suggestion-run-cancel:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
 
+complexity-impact-checks:
+  post:
+    operationId: startComplexityImpactCheck
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Check what a decision-model router's draft would do to recent traffic
+    description: |
+      The decision-model router's counterpart of the impact replay. Starts a check that asks the router's decision model about the window's requests, each twice (with the router's guidance as it is and with the draft's examples added), and reports what the replay reports: each tier's request count on both sides, the requests that change tier, and what the change would save, priced as a replay prices it. It compares the tiers the decision model picks for each request's turns joined as one message, without min_confidence, not the decisions routing would make, so its savings are an estimate. The router is not changed: the draft is kept only with the check's record. A window that reaches back before the router captured requests is first filled from its logs, up to the router's backfill limit (its max clustered requests), newest first; older logs are not counted until a later run or check fills them. The check counts and samples the router's captured requests.
+
+      `max_requests` asks about a uniform sample of the window, scaled to the whole window as a sampled replay is; 0 asks about every request, up to 10,000. Every request is two decision-model calls when both are answered the first time; a call that fails is made once more, so a request takes up to four, and a request the decision model still does not answer is left out of the check and counted in the report's `unanswered`. So the check runs as a job: this call answers 202 with its id, and the check is read with the get endpoint, which reports its progress and, once it succeeded, its report. Checks of one router run one at a time, in the order started. Its record is kept for a day after it ends.
+
+      The draft is checked as saving it would check it: an example another tier has, one past 300 characters, or a tier past 60 examples is 400. A semantic router answers 409; its draft is checked with the free impact replay.
+    tags:
+      - Routing
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: The model router; an unknown router is 404.
+        schema:
+          type: string
+      - name: window
+        in: query
+        required: false
+        description: Hours or days (24h, 7d); omitted is the whole lookback. A window that is not whole seconds or is longer than the lookback is 400.
+        schema:
+          type: string
+          example: 7d
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/governance.yaml#/ComplexityImpactCheckRequest'
+    responses:
+      '202':
+        description: Check started
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/governance.yaml#/ComplexityImpactCheckStarted'
+      '400':
+        description: An empty draft, an example another tier has or past 300 characters, a tier past 60 examples, more than 200 suggestions, a max_requests outside 0 to 10,000, a draft_key past 128 characters, a window that is not a duration, is not whole seconds or is longer than the lookback, or a conditional router, which has no classifier
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '404':
+        description: The model router is not saved, or a suggestion named is not one of its suggestions
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '409':
+        description: The router has no suggestions settings, its suggestions have no embedding model to read the window with, or it is not a decision-model router
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '500':
+        description: The check could not be queued, or a suggestion could not be read
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '503':
+        description: Checks are not available (no config store to run jobs, no log store, no vector store to capture requests in, or the routing plugin is not loaded), the decision-model or embedding request path is not wired yet, or the model router is saved but not loaded
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+
+complexity-impact-check:
+  get:
+    operationId: getComplexityImpactCheck
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Read a decision-model router's impact check
+    description: |
+      Returns the check: where it stands while it runs (the requests asked about so far and what they cost) and, once it succeeded, its report, with the text of the requests it lists read now, within the caller's access to the logs.
+    tags:
+      - Routing
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: The model router; an unknown router is 404.
+        schema:
+          type: string
+      - name: check_id
+        in: path
+        required: true
+        schema:
+          type: string
+    responses:
+      '200':
+        description: The check
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/governance.yaml#/ComplexityImpactCheck'
+      '400':
+        description: The model router is a conditional router, which has no classifier
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '404':
+        description: The model router is not saved, or it has no check with this id
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '500':
+        description: The check or its requests could not be read
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '503':
+        description: Checks are not available (no config store to run jobs, or the routing plugin is not loaded), or the model router is saved but not loaded
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+
+complexity-impact-check-cancel:
+  post:
+    operationId: cancelComplexityImpactCheck
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Cancel a decision-model router's impact check
+    description: |
+      Stops a queued or running check, on whichever gateway node runs it, and returns the check as it then stands. A check that already ended is returned as it is.
+    tags:
+      - Routing
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: The model router; an unknown router is 404.
+        schema:
+          type: string
+      - name: check_id
+        in: path
+        required: true
+        schema:
+          type: string
+    responses:
+      '200':
+        description: The check, cancelled or asked to stop
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/governance.yaml#/ComplexityImpactCheck'
+      '400':
+        description: The model router is a conditional router, which has no classifier
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '404':
+        description: The model router is not saved, or it has no check with this id
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '500':
+        description: The check could not be cancelled
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '503':
+        description: Checks are not available (no config store to run jobs, or the routing plugin is not loaded), or the model router is saved but not loaded
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+
 complexity-suggestion-impact:
   post:
     operationId: replayComplexitySuggestionImpact
@@ -1290,6 +1508,8 @@ complexity-suggestion-impact:
       Adds the phrases given, by tier, to the router's saved phrases for this replay only, routes the router's captured requests from the window, by nearest phrase, against the saved bank and against the bank with the phrases added, and reports what would change. Nothing is saved: the phrases are dropped after the replay, and only the add phrases endpoint saves phrases. A phrase its tier already holds is skipped and reported; one another tier holds is refused. A window that reaches back before the router captured requests is first filled from its logs. Reported: each tier's request counts under both, the requests that change tier (the first 25 listed with their text when the caller may read their logs), and new phrases that take requests the live bank placed confidently in another tier. Past 10,000 requests a uniform sample of the window is replayed.
 
       Only requests that change tier are priced, both sides at the router's current models: their logged tokens at the highest-weighted target model of their live tier (or, when the live tier has no target, the model that served them), and at the router's highest-weighted target model for their new tier, at list price before caching. A change into no match, to a tier without a target model or known price, or of a log that is gone is counted as unpriced. A sampled replay's costs are scaled up to the whole window. Draft phrases the live bank lacks are embedded with the router's embedding model.
+
+      A decision-model router routes by asking its decision model, so a replay would be a decision call per request in the window: it answers 409, and its draft is checked with an impact check instead.
     tags:
       - Routing
     security:
@@ -1305,7 +1525,7 @@ complexity-suggestion-impact:
       - name: window
         in: query
         required: false
-        description: Hours or days (24h, 7d); omitted is the whole lookback.
+        description: Hours or days (24h, 7d); omitted is the whole lookback. A window that is not whole seconds or is longer than the lookback is 400.
         schema:
           type: string
           example: 7d
@@ -1323,7 +1543,7 @@ complexity-suggestion-impact:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ComplexitySuggestionImpact'
       '400':
-        description: No phrases, an empty or too-long phrase, an unknown tier, a phrase another tier already holds, a bank past its phrase limit, or a window that is not a duration or is longer than the lookback
+        description: No phrases, an empty or too-long phrase, an unknown tier, a phrase another tier already holds, a bank past its phrase limit, or a window that is not a duration, is not whole seconds or is longer than the lookback
         content:
           application/json:
             schema:
@@ -1335,7 +1555,7 @@ complexity-suggestion-impact:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '409':
-        description: The router has no suggestions settings, or the stored router is in a form this version cannot read; save or reset it
+        description: The router has no suggestions settings, is a decision-model router, or the stored router is in a form this version cannot read; save or reset it
         content:
           application/json:
             schema:
@@ -1374,6 +1594,8 @@ model-router-phrases:
     summary: Add phrases to a model router
     description: |
       Appends phrases, by tier, to the router's saved phrase bank and serves it; the one phrase suggestion endpoint that changes routing. A phrase its tier already holds is skipped and reported. A phrase another tier holds, a bank past its phrase limit, or a suggestion named that is not the router's or not open refuses the request, and nothing is saved. Once the phrases are saved, the suggestions named are marked accepted: the phrases stay saved even when one cannot be (a run superseded it meanwhile, or its status could not be written), and `accepted` lists only those that were. The router is served again even when every phrase was already there, so a retry after a failed reload reaches it. Unknown fields are refused with 400. Changed phrases are re-embedded in the background, as any phrase save is.
+
+      For a decision-model router the phrases are tier examples, added to decision.criteria under the same rules: compared case- and whitespace-insensitively, at most 300 characters each and 60 per tier. A tier whose examples were never edited starts from its shipped examples, which an override would otherwise replace, and only tiers given an example are written. The phrase bank is left as it is.
     tags:
       - Routing
     security:
@@ -1400,7 +1622,7 @@ model-router-phrases:
             schema:
               $ref: '../../schemas/management/governance.yaml#/AddModelRouterPhrasesResponse'
       '400':
-        description: No phrases, an empty or too-long phrase, an unknown tier, a tier given twice, a phrase another tier already holds, or a bank past its phrase limit
+        description: No phrases, an empty or too-long phrase, an unknown tier, a tier given twice, a phrase another tier already holds, or a bank past its phrase limit (for a decision-model router, a tier past 60 examples)
         content:
           application/json:
             schema:
