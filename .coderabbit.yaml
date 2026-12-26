@@ -248,7 +248,7 @@ reviews:
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
-          removals stand; do not flag them.
+          removals stand, with their links followed as a Refresh follows them; do not flag them.
         - Every re-read and pre-read uses the one lib.RefreshRetry(), on the node that took the write and on a peer:
           a failed read is retried, and a missing row memory holds no record for is read again then removed. Flag a
           per-path variant of it; only the client and framework settings keep a missing row (livestore.KeepMissing, added to the preset). A
