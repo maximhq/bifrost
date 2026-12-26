@@ -227,9 +227,79 @@ func requestNarrowed(ctx *schemas.BifrostContext) bool {
 
 // codeModeClientReachable reports whether the request can see a code-mode client, the rule
 // GetAvailableTools uses to list the code-mode tools.
+//
+// The live tool snapshot is authoritative while it names any client: a request whose filters
+// hide every tool is refused even though a code-mode client is configured. Discovery is
+// replaced as a whole on a refresh (see writeBackDiscovery), so a re-list whose result is
+// momentarily empty drops every client from the snapshot and would close the code-mode
+// meta-tools for a request whose client, grant and filters did not change. Only in that
+// empty-snapshot window fall back to the client configuration and the request filters.
 func (m *MCPManager) codeModeClientReachable(ctx *schemas.BifrostContext) bool {
-	for clientName := range m.GetToolPerClient(ctx) {
+	perClient := m.GetToolPerClient(ctx)
+	for clientName := range perClient {
 		if client := m.GetClientByName(clientName); client != nil && client.ExecutionConfig.CodeModeFor(ctx) {
+			return true
+		}
+	}
+	if len(perClient) > 0 {
+		return false
+	}
+	return m.configuredCodeModeClientReachable(ctx)
+}
+
+// configuredCodeModeClientReachable is the empty-discovery fallback of
+// codeModeClientReachable. It applies the lifecycle, client allow-list, client tool
+// allow-list and request tool narrowing rules resolveCallerDiscovery applies, reading the
+// client's configured allow-list in place of discovered tool names. An empty include list
+// and a list naming only other clients still refuse the request.
+func (m *MCPManager) configuredCodeModeClientReachable(ctx *schemas.BifrostContext) bool {
+	var includeClients []string
+	if existing, ok := ctx.Value(schemas.MCPContextKeyIncludeClients).([]string); ok && existing != nil {
+		includeClients = existing
+	}
+	includeTools := ctx.Value(schemas.MCPContextKeyIncludeTools)
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, client := range m.clientMap {
+		config := client.ExecutionConfig
+		if config == nil || !config.CodeModeFor(ctx) {
+			continue
+		}
+		if withheldFromCallers(client.State, config) {
+			continue
+		}
+		if !shouldIncludeClient(config.Name, includeClients, m.logger) {
+			continue
+		}
+		// nil or empty ToolsToExecute lets the client serve no tool, so no tool of it
+		// can be called through code mode.
+		if config.ToolsToExecute == nil || config.ToolsToExecute.IsEmpty() {
+			continue
+		}
+		if !requestAdmitsClientTools(includeTools, config.Name) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// requestAdmitsClientTools mirrors shouldSkipToolForRequest without a discovered tool name.
+// A missing include list admits every client, an empty one refuses every client, and a
+// list admits a client when it holds the "<client>-*" wildcard or any tool prefixed with
+// "<client>-". A value of another type is ignored, as it is in shouldSkipToolForRequest.
+func requestAdmitsClientTools(includeTools any, clientName string) bool {
+	list, ok := includeTools.([]string)
+	if !ok {
+		return true
+	}
+	if len(list) == 0 {
+		return false
+	}
+	prefix := clientName + "-"
+	for _, toolName := range list {
+		if strings.HasPrefix(toolName, prefix) {
 			return true
 		}
 	}
