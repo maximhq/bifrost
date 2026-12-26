@@ -6702,6 +6702,155 @@ const INF65 = folder("INF-65 Injected tool and client allow-lists", `Setup: ${LL
   ...injectedTeardown("INF-65"),
 ]);
 
+const INF90_SSE = (chunks) => chunks.map((c) => `data: ${typeof c === "string" ? c : JSON.stringify(c)}\n\n`).join("");
+const INF90_RESP_SSE = (events) => events.map((e, i) => `event: ${e.type}\ndata: ${JSON.stringify({ ...e, sequence_number: i })}\n\n`).join("");
+
+const INF90 = folder("INF-90 Injected tool loop with non-function client calls", `Setup: ${INJ_TEXT}. Covers: (1) streamed chat returning a fragmented custom tool call, (2) streamed Responses turn mixing a custom_tool_call and web_search followed by turn 2 returning a custom_tool_call, and (3) unary Responses turn mixing apply_patch_call and web_search followed by turn 2 returning text.`, [
+  ...injectedSetup("INF-90"),
+  // 1. Streamed chat custom tool call: fragmented input must survive intact.
+  llmScript("INF-90", "inf90-chat-custom", {
+    turns: [{
+      raw: {
+        status: 200,
+        content_type: "text/event-stream",
+        body: INF90_SSE([
+          { id: "chatcmpl-inf90-1", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_c1", type: "custom", custom: { name: "code_exec", input: "print(" } }] }, finish_reason: null }] },
+          { id: "chatcmpl-inf90-1", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, custom: { input: "1)" } }] }, finish_reason: null }] },
+          { id: "chatcmpl-inf90-1", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+          "[DONE]",
+        ]),
+      },
+    }],
+  }),
+  infPost("INF-90", "streamed chat: fragmented custom tool call survives", "/v1/chat/completions", chatBody("inf90-chat-custom", {
+    stream: true,
+    tools: [{ type: "custom", custom: { name: "code_exec", description: "Run code" } }],
+  }), [A.status(200), A.custom("stream carries custom.name code_exec and concatenated custom.input print(1)", [
+    "var text = pm.response.text();",
+    "var found = null;",
+    "text.split('\\n').forEach(function (l) {",
+    "  if (l.indexOf('data: {') !== 0) { return; }",
+    "  var d = JSON.parse(l.slice(6));",
+    "  var tc = d.choices && d.choices[0] && d.choices[0].delta && d.choices[0].delta.tool_calls;",
+    "  if (tc && tc.length) { found = tc[0]; }",
+    "});",
+    "pm.expect(found, text).to.be.an('object');",
+    "pm.expect(found.custom, JSON.stringify(found)).to.be.an('object');",
+    "pm.expect(found.custom.name, JSON.stringify(found)).to.equal('code_exec');",
+    "pm.expect(found.custom.input, JSON.stringify(found)).to.equal('print(1)');",
+  ])]),
+  // 2. Streamed Responses: turn 1 custom_tool_call + web_search must hold/drop turn 1 custom_tool_call and not replay it on turn 2.
+  llmScript("INF-90", "inf90-resp-stream", {
+    turns: [
+      {
+        raw: {
+          status: 200,
+          content_type: "text/event-stream",
+          body: INF90_RESP_SSE([
+            { type: "response.created", response: { id: "resp_inf90_1", object: "response", created_at: 1, status: "in_progress", model: "mock-model", output: [] } },
+            { type: "response.output_item.added", output_index: 0, item: { id: "ctc_1", type: "custom_tool_call", status: "in_progress", call_id: "call_c1", name: "code_exec", input: "" } },
+            { type: "response.custom_tool_call_input.delta", output_index: 0, item_id: "ctc_1", delta: "print(1)" },
+            { type: "response.output_item.done", output_index: 0, item: { id: "ctc_1", type: "custom_tool_call", status: "completed", call_id: "call_c1", name: "code_exec", input: "print(1)" } },
+            { type: "response.output_item.added", output_index: 1, item: { id: "fc_w1", type: "function_call", status: "in_progress", call_id: "w1", name: "web_search", arguments: "" } },
+            { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_w1", delta: "{\"text\":\"q\"}" },
+            { type: "response.output_item.done", output_index: 1, item: { id: "fc_w1", type: "function_call", status: "completed", call_id: "w1", name: "web_search", arguments: "{\"text\":\"q\"}" } },
+            { type: "response.completed", response: { id: "resp_inf90_1", object: "response", created_at: 1, status: "completed", model: "mock-model", output: [
+              { id: "ctc_1", type: "custom_tool_call", status: "completed", call_id: "call_c1", name: "code_exec", input: "print(1)" },
+              { id: "fc_w1", type: "function_call", status: "completed", call_id: "w1", name: "web_search", arguments: "{\"text\":\"q\"}" },
+            ], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+          ]),
+        },
+      },
+      {
+        raw: {
+          status: 200,
+          content_type: "text/event-stream",
+          body: INF90_RESP_SSE([
+            { type: "response.created", response: { id: "resp_inf90_2", object: "response", created_at: 2, status: "in_progress", model: "mock-model", output: [] } },
+            { type: "response.output_item.added", output_index: 0, item: { id: "ctc_2", type: "custom_tool_call", status: "in_progress", call_id: "call_c2", name: "code_exec", input: "" } },
+            { type: "response.custom_tool_call_input.delta", output_index: 0, item_id: "ctc_2", delta: "print(2)" },
+            { type: "response.output_item.done", output_index: 0, item: { id: "ctc_2", type: "custom_tool_call", status: "completed", call_id: "call_c2", name: "code_exec", input: "print(2)" } },
+            { type: "response.completed", response: { id: "resp_inf90_2", object: "response", created_at: 2, status: "completed", model: "mock-model", output: [
+              { id: "ctc_2", type: "custom_tool_call", status: "completed", call_id: "call_c2", name: "code_exec", input: "print(2)" },
+            ], usage: { input_tokens: 20, output_tokens: 7, total_tokens: 27 } } },
+          ]),
+        },
+      },
+    ],
+  }),
+  infResponses("INF-90", "streamed Responses: turn 1 custom_tool_call dropped when web_search runs, turn 2 custom_tool_call returned", "inf90-resp-stream", [
+    A.status(200),
+    A.custom("stream omits call_c1 and web_search and delivers call_c2 in one response", [
+      "var text = pm.response.text();",
+      "pm.expect(text, 'stream').to.not.include('call_c1');",
+      "pm.expect(text, 'stream').to.not.include('web_search');",
+      "pm.expect(text, 'stream').to.include('call_c2');",
+      "pm.expect(text, 'stream').to.include('print(2)');",
+      "var created = 0, completed = 0;",
+      "text.split('\\n').forEach(function (l) {",
+      "  if (l.indexOf('data: {') !== 0) { return; }",
+      "  var d = JSON.parse(l.slice(6));",
+      "  if (d.type === 'response.created') { created++; }",
+      "  if (d.type === 'response.completed') { completed++; }",
+      "});",
+      "pm.expect(created, text).to.equal(1);",
+      "pm.expect(completed, text).to.equal(1);",
+    ]),
+  ], { body: { stream: true, tools: [{ type: "custom", name: "code_exec" }] } }),
+  llmCaptured("INF-90", "streamed Responses turn 2 does not replay turn 1 custom_tool_call", "inf90-resp-stream", [
+    reqCount(2),
+    A.custom("turn 2 input has function_call_output for w1 and no turn 1 custom call", [REQS,
+      "var input = reqs[1].json.input || [];",
+      "var hasCustom = input.some(function (i) { return i.type === 'custom_tool_call' || i.call_id === 'call_c1'; });",
+      "var hasOut = input.some(function (i) { return i.type === 'function_call_output' && i.call_id === 'w1'; });",
+      "pm.expect(hasCustom, JSON.stringify(input)).to.equal(false);",
+      "pm.expect(hasOut, JSON.stringify(input)).to.equal(true);",
+    ]),
+  ]),
+  // 3. Unary Responses: turn 1 apply_patch_call + web_search must not replay apply_patch_call on turn 2.
+  llmScript("INF-90", "inf90-resp-unary-patch", {
+    turns: [
+      {
+        raw: {
+          status: 200,
+          content_type: "application/json",
+          body: JSON.stringify({
+            id: "resp_inf90_p1", object: "response", created_at: 1, status: "completed", model: "mock-model",
+            output: [
+              { id: "ap_1", type: "apply_patch_call", status: "completed", call_id: "call_ap1", operation: { type: "delete_file", path: "old.txt" } },
+              { id: "fc_w2", type: "function_call", status: "completed", call_id: "w2", name: "web_search", arguments: "{\"text\":\"q\"}" },
+            ],
+            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          }),
+        },
+      },
+      { text: "patched" },
+    ],
+  }),
+  infResponses("INF-90", "unary Responses: turn 1 apply_patch_call dropped when web_search runs", "inf90-resp-unary-patch", [
+    A.status(200),
+    A.custom("final output has only the text answer and no apply_patch_call", [
+      "var b = pm.response.json();",
+      "var types = (b.output || []).map(function (i) { return i.type; });",
+      "pm.expect(types, JSON.stringify(b.output)).to.not.include('apply_patch_call');",
+      "pm.expect(types, JSON.stringify(b.output)).to.not.include('function_call');",
+      "pm.expect(pm.response.text()).to.include('patched');",
+    ]),
+  ], { body: { tools: [{ type: "apply_patch" }] } }),
+  llmCaptured("INF-90", "unary Responses turn 2 does not replay apply_patch_call", "inf90-resp-unary-patch", [
+    reqCount(2),
+    A.custom("turn 2 input has function_call_output for w2 and no apply_patch_call", [REQS,
+      "var input = reqs[1].json.input || [];",
+      "var hasPatch = input.some(function (i) { return i.type === 'apply_patch_call'; });",
+      "var hasOut = input.some(function (i) { return i.type === 'function_call_output' && i.call_id === 'w2'; });",
+      "pm.expect(hasPatch, JSON.stringify(input)).to.equal(false);",
+      "pm.expect(hasOut, JSON.stringify(input)).to.equal(true);",
+    ]),
+  ]),
+  mockGet("INF-90", "alpha", "alpha ran search twice (streamed and unary Responses)", [callsIs("search", 2)]),
+  ...injectedTeardown("INF-90"),
+]);
+
 const ONLY = process.env.TESTS ? new Set(process.env.TESTS.split(",").map((r) => r.trim())) : null;
 const pick = (tests) => (ONLY ? tests.filter((t) => ONLY.has(t.name.split(" ")[0])) : tests);
 
@@ -15885,7 +16034,7 @@ const collection = {
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89, INF90]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
