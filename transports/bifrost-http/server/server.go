@@ -3351,6 +3351,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		s.WebSocketHandler, _ = CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientSettings().AllowedOrigins))
 	}
 	if s.WebSocketHandler != nil {
+		s.WebSocketHandler.CheckSessionsWith(s.Config.ConfigStore)
 		s.WebSocketHandler.RegisterRoutes(s.Router, middlewares...)
 		s.WebSocketHandler.StartHeartbeat()
 	}
@@ -3902,6 +3903,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Its routes are registered in RegisterAPIRoutes.
 	if h, ok := CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientSettings().AllowedOrigins)); ok {
 		s.WebSocketHandler = h
+		h.CheckSessionsWith(s.Config.ConfigStore)
 		s.Config.EventBroadcaster = h.BroadcastEvent
 	}
 	s.NotificationService = handlers.NewNotificationService(s.Config.ConfigStore, s.WebSocketHandler)
