@@ -4226,6 +4226,32 @@ func TestConflictingToolIDsAcrossMessages(t *testing.T) {
 	}
 }
 
+// TestConflictingToolIDsCompareConverseStatus covers a repeat whose status is spelled differently:
+// it is a conflict only when Converse would get another status.
+func TestConflictingToolIDsCompareConverseStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status  string
+		refused bool
+	}{{"completed", false}, {"success", false}, {"incomplete", true}, {"error", true}} {
+		t.Run(tc.status, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{}
+			require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"us.anthropic.claude-sonnet-4-6","input":[
+				{"type":"message","role":"user","content":"What time is it?"},
+				{"type":"function_call","call_id":"dup1","name":"get_time","arguments":"{}"},
+				{"type":"function_call_output","call_id":"dup1","output":"12:00"},
+				{"type":"function_call_output","call_id":"dup1","output":"12:00","status":"`+tc.status+`"}
+			]}`), req))
+			_, err := bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
+			if tc.refused {
+				require.Error(t, err)
+				assert.True(t, providerUtils.IsInvalidRequestError(err), "must be a caller-fault 400, got %v", err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestConflictingToolIDsIgnoreCacheControl covers a repeat that differs only in where the client
 // put its cache breakpoint: the result is the same, so it is not a conflict.
 func TestConflictingToolIDsIgnoreCacheControl(t *testing.T) {

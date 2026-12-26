@@ -3908,10 +3908,26 @@ func sameToolCall(a, b *schemas.ResponsesToolMessage) bool {
 	return reflect.DeepEqual(valueA, valueB)
 }
 
-// sameToolResult reports whether two results have the same status and output. Cache breakpoints
+// bedrockToolResultStatus maps a tool result's status to the one Converse gets. Converse accepts
+// only success|error on toolResult.status
+// (docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultBlock.html).
+//
+// "incomplete" is the canonical Responses status for a failed tool result -- it is what the
+// Anthropic ingress writes for is_error and what this provider's own Converse ingress writes for
+// status "error" (see convertSingleBedrockMessageToBifrostMessages). Letting it fall through to
+// the default reported a failed tool call to the model as a success, so Bedrock could not read
+// back what Bedrock had written. A missing or unknown status is a success.
+func bedrockToolResultStatus(status *string) string {
+	if status != nil && (*status == "error" || *status == "incomplete") {
+		return "error"
+	}
+	return "success"
+}
+
+// sameToolResult reports whether two results have the same Converse status and output. Cache breakpoints
 // are ignored: they say where to cache, not what the tool returned.
 func sameToolResult(a, b *schemas.ResponsesMessage) bool {
-	if !reflect.DeepEqual(a.Status, b.Status) {
+	if bedrockToolResultStatus(a.Status) != bedrockToolResultStatus(b.Status) {
 		return false
 	}
 	return reflect.DeepEqual(comparableToolOutput(a.ResponsesToolMessage.Output), comparableToolOutput(b.ResponsesToolMessage.Output))
@@ -4169,26 +4185,7 @@ func ConvertBifrostMessagesToBedrockMessages(ctx context.Context, model string, 
 			// Register tool result in state manager
 			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
 				resultContent := []BedrockContentBlock{}
-				status := "success"
-				if msg.Status != nil && *msg.Status != "" {
-					// Converse accepts only success|error on toolResult.status
-					// (docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultBlock.html).
-					// "incomplete" is the canonical Responses status for a failed tool
-					// result -- it is what the Anthropic ingress writes for is_error and
-					// what this provider's own Converse ingress writes for status "error"
-					// (see convertSingleBedrockMessageToBifrostMessages). Letting it fall
-					// through to the default reported a failed tool call to the model as a
-					// success, so Bedrock could not read back what Bedrock had written.
-					switch *msg.Status {
-					case "success", "error":
-						status = *msg.Status
-					case "incomplete":
-						status = "error"
-					default:
-						// Default to success for unknown status values
-						status = "success"
-					}
-				}
+				status := bedrockToolResultStatus(msg.Status)
 
 				// Convert result content to Bedrock format
 				if msg.ResponsesToolMessage.Output != nil {
