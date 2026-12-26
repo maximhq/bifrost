@@ -14458,29 +14458,62 @@ func deleteTeamLimit(t *testing.T, config *Config) {
 	}))
 }
 
-// TestConfigStoreReadyHook_RunsBeforeGovernanceIsWritten: the hook gets the store LoadConfig opened,
-// before any governance row from the file exists, which is what lets a guard it installs govern the
-// reconcile that follows.
-func TestConfigStoreReadyHook_RunsBeforeGovernanceIsWritten(t *testing.T) {
+// TestConfigStoreReadyHookRunsBeforeTheFileIsWritten checks that the hook sees the stores open and their settings known,
+// those only the database has included, and nothing of config.json written yet, which is what lets a build migrate its own
+// tables and register a guard before the sync of the file. An error of the hook is LoadConfig's own, and leaves the
+// database as the hook found it.
+func TestConfigStoreReadyHookRunsBeforeTheFileIsWritten(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
-	createConfigFile(t, tempDir, teamBudgetConfig(tempDir, 100))
+	file := teamBudgetConfig(tempDir, 100)
+	file.ProviderKeys = map[string][]schemas.Key{"openai": {{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}}
+	file.Providers = map[string]configstore.ProviderConfig{"openai": {}}
+	createConfigFile(t, tempDir, file)
 
-	calls := 0
-	teamsAtHook := int64(-1)
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-		calls++
-		require.NoError(t, store.DB().Model(&tables.TableTeam{}).Count(&teamsAtHook).Error)
+	rows := func(config *Config) (written int64) {
+		for _, table := range []any{&tables.TableTeam{}, &tables.TableLimit{}, &tables.TableProvider{}, &tables.TableKey{}} {
+			var n int64
+			require.NoError(t, config.ConfigStore.DB().Model(table).Count(&n).Error)
+			written += n
+		}
+		return written
+	}
+	refused := errors.New("own tables are not ready")
+	var answer error
+	var writtenAtHook []int64
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		writtenAtHook = append(writtenAtHook, rows(config))
+		require.NotNil(t, config.LogsStore)
+		require.NotNil(t, config.LogsStoreConfig, "the settings of the log store, which the file does not name")
+		return answer
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 
 	ctx := context.Background()
+	answer = refused
+	_, err := LoadConfig(ctx, tempDir)
+	require.Equal(t, refused, err)
+
+	answer = nil
 	config, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config.Close(ctx)
+	require.Equal(t, []int64{0, 0}, writtenAtHook)
+	require.Positive(t, rows(config))
+}
 
-	assert.Equal(t, 1, calls)
-	assert.Zero(t, teamsAtHook, "the hook ran after the file's teams were written")
+// TestConfigStoreReadyHookNeedsAConfigStore checks that the hook does not run on a gateway whose config store is off.
+func TestConfigStoreReadyHookNeedsAConfigStore(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	file := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	file.ConfigStoreConfig = &configstore.Config{Enabled: false}
+	createConfigFile(t, tempDir, file)
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error { return errors.New("called without a config store") })
+	defer RegisterConfigStoreReadyHook(nil)
+	config, err := LoadConfig(context.Background(), tempDir)
+	require.NoError(t, err)
+	config.Close(context.Background())
 }
 
 // TestSQLite_Team_MigratedToProfile_SplitDoesNotRecreateItsBudget: a migration deletes the team's
@@ -14498,8 +14531,9 @@ func TestSQLite_Team_MigratedToProfile_SplitDoesNotRecreateItsBudget(t *testing.
 	deleteTeamLimit(t, config1)
 	config1.Close(ctx)
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14697,8 +14731,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_SplitCreatesItBare(t *testing.
 	tempDir := createTempDir(t)
 	createConfigFile(t, tempDir, governedKeyConfig(tempDir))
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14727,8 +14762,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_ConfigJSONAppliesItsLimits(t *
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
 	createConfigFile(t, tempDir, configData)
 
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -14867,8 +14903,9 @@ func TestSQLite_VirtualKey_RateLimitSharedWithAnotherKey(t *testing.T) {
 			})
 			createConfigFile(t, tempDir, configData)
 			if governed {
-				RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+				RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 					governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 				defer governance.RegisterLegacyLimitGuard(nil)
@@ -14915,8 +14952,9 @@ func TestSQLite_VirtualKey_ProviderConfigBudgetByID(t *testing.T) {
 				tables.TableBudget{ID: "pc-budget", MaxLimit: 2, ResetDuration: "1d", ProviderConfigID: schemas.Ptr(uint(4242))})
 			createConfigFile(t, tempDir, configData)
 			if governed {
-				RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+				RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 					governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 				defer governance.RegisterLegacyLimitGuard(nil)
@@ -15153,8 +15191,9 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_UnresolvedNewKeySkipsItsBudget
 	patched := strings.Replace(string(raw), `"sk-bf-governed-key-1"`, `"env.BIFROST_TEST_UNSET_GOVERNED_KEY_VALUE"`, 1)
 	require.NotEqual(t, string(raw), patched)
 	require.NoError(t, os.WriteFile(configPath, []byte(patched), 0644))
-	RegisterConfigStoreReadyHook(func(context.Context, configstore.ConfigStore) {
+	RegisterConfigStoreReadyHook(func(context.Context, *Config) error {
 		governance.RegisterLegacyLimitGuard(migratedTeamGuard)
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -17216,8 +17255,8 @@ func TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites(t *testing.T
 	// error. Only that delete fails, so vk-old's own cleanup goes through and its delete is really made.
 	var injected bool
 	oldKeyRows := int64(-1)
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-		require.NoError(t, store.DB().Callback().Delete().After("gorm:delete").Register("test:fail_prune", func(tx *gorm.DB) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		require.NoError(t, config.ConfigStore.DB().Callback().Delete().After("gorm:delete").Register("test:fail_prune", func(tx *gorm.DB) {
 			if tx.Statement.Table != "governance_budgets" || !slices.Contains(tx.Statement.Vars, any("old-budget")) {
 				return
 			}
@@ -17230,6 +17269,7 @@ func TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites(t *testing.T
 			}
 			_ = tx.AddError(errors.New("injected prune failure"))
 		}))
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
@@ -17487,8 +17527,8 @@ func TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync(t *te
 	// A budget delete fails only once vk-new is written in the transaction: the prune's delete of the
 	// undeclared budget, not the early delete of vk-old, which runs before any key is written.
 	firedAfterReplacement := false
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-		require.NoError(t, store.DB().Callback().Delete().Before("gorm:delete").Register("test:fail_late", func(tx *gorm.DB) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		require.NoError(t, config.ConfigStore.DB().Callback().Delete().Before("gorm:delete").Register("test:fail_late", func(tx *gorm.DB) {
 			if tx.Statement.Table != "governance_budgets" {
 				return
 			}
@@ -17499,6 +17539,7 @@ func TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync(t *te
 				_ = tx.AddError(errors.New("injected late failure"))
 			}
 		}))
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
@@ -17862,8 +17903,8 @@ func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
 				// Fails the insert of a key's limit window in each attempt, after the attempt has edited its copy of the file;
 				// creates counts every attempt at it, failed or not.
 				creates, failures := 0, 0
-				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-					require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:fail_sync", func(tx *gorm.DB) {
+				RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+					require.NoError(t, config.ConfigStore.DB().Callback().Create().Before("gorm:create").Register("test:fail_sync", func(tx *gorm.DB) {
 						if tx.Statement.Table != "governance_limit_windows" || tx.Statement.Schema == nil {
 							return
 						}
@@ -17875,6 +17916,7 @@ func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
 							}
 						}
 					}))
+					return nil
 				})
 				defer RegisterConfigStoreReadyHook(nil)
 
@@ -17958,8 +18000,8 @@ func TestSQLite_GovernanceKeyReferenceConflictsAreRetried(t *testing.T) {
 
 			// Only the name lookup selects key_id alone; its first run fails as Postgres would under contention.
 			lookups := 0
-			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.DB().Callback().Query().Before("gorm:query").Register("test:fail_key_lookup", func(tx *gorm.DB) {
+			RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+				require.NoError(t, config.ConfigStore.DB().Callback().Query().Before("gorm:query").Register("test:fail_key_lookup", func(tx *gorm.DB) {
 					if _, ok := tx.Statement.Dest.(*tables.TableKey); !ok || !slices.Equal(tx.Statement.Selects, []string{"key_id"}) {
 						return
 					}
@@ -17968,6 +18010,7 @@ func TestSQLite_GovernanceKeyReferenceConflictsAreRetried(t *testing.T) {
 						_ = tx.AddError(errors.New("ERROR: could not serialize access (SQLSTATE 40001)"))
 					}
 				}))
+				return nil
 			})
 			defer RegisterConfigStoreReadyHook(nil)
 
@@ -18119,12 +18162,13 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 			}
 			// The transaction each guard and the sync's first key write ran in.
 			var keyGuardTx, limitGuardTx, syncTx gorm.ConnPool
-			RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:sync_txid", func(tx *gorm.DB) {
+			RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+				require.NoError(t, config.ConfigStore.DB().Callback().Create().Before("gorm:create").Register("test:sync_txid", func(tx *gorm.DB) {
 					if tx.Statement.Table == "governance_virtual_keys" && syncTx == nil {
 						syncTx = tx.Statement.ConnPool
 					}
 				}))
+				return nil
 			})
 			defer RegisterConfigStoreReadyHook(nil)
 			var keyGuardSawNew bool
@@ -18199,8 +18243,8 @@ func TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce(t *testing.T) {
 			// The edited budget makes both modes write, and so lock.
 			var mu sync.Mutex
 			locks := map[string]int{}
-			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.DB().Callback().Row().Before("gorm:row").Register("test:count_locks", func(tx *gorm.DB) {
+			RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+				require.NoError(t, config.ConfigStore.DB().Callback().Row().Before("gorm:row").Register("test:count_locks", func(tx *gorm.DB) {
 					sql := tx.Statement.SQL.String()
 					if !strings.Contains(sql, "FOR UPDATE OF t") {
 						return
@@ -18215,6 +18259,7 @@ func TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce(t *testing.T) {
 					}
 					mu.Unlock()
 				}))
+				return nil
 			})
 			defer RegisterConfigStoreReadyHook(nil)
 			config, log = bootGovernance(t, tempDir, sourceOfTruth, governanceFile(11), usePostgres)
@@ -18843,8 +18888,8 @@ func TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites(t *testing.T) {
 				locked := map[string]map[string]bool{"governance_budgets": {}, "governance_rate_limits": {}, "governance_limits": {}}
 				everLocked := map[string]map[string]bool{"governance_budgets": {}, "governance_rate_limits": {}, "governance_limits": {}}
 				writing := false
-				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-					db := store.DB()
+				RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+					db := config.ConfigStore.DB()
 					record := func(tx *gorm.DB) {
 						sql := tx.Statement.SQL.String()
 						mu.Lock()
@@ -18891,6 +18936,7 @@ func TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites(t *testing.T) {
 					require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:lock_scope", markWrite))
 					require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("test:lock_scope", markWrite))
 					require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:lock_scope", markWrite))
+					return nil
 				})
 				t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
 				if name == "governed team relinked" {
@@ -18973,15 +19019,16 @@ func TestPostgres_GovernedOwnerLimitEditedAfterTheSnapshotIsReAnchored(t *testin
 	// The edit commits right after the sync's snapshot (its first read of teams inside the transaction), before anything
 	// locks t1.
 	var once sync.Once
-	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
-		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:edit_after_snapshot", func(tx *gorm.DB) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		require.NoError(t, config.ConfigStore.DB().Callback().Query().After("gorm:query").Register("test:edit_after_snapshot", func(tx *gorm.DB) {
 			if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx || tx.Statement.Table != "governance_teams" {
 				return
 			}
 			once.Do(func() {
-				require.NoError(t, store.DB().Model(&tables.TableLimitWindow{}).Where("reset_period = ?", "1Y").UpdateColumn("max_tokens", 2000).Error)
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitWindow{}).Where("reset_period = ?", "1Y").UpdateColumn("max_tokens", 2000).Error)
 			})
 		}))
+		return nil
 	})
 	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
 
@@ -31361,8 +31408,8 @@ func TestSQLite_CalendarAlignedSwitchedOnAfterAnAPIWriteBeforeTheLockIsReAnchore
 	boundary := calendarWeekStart(time.Now())
 	opened := openedBefore(t, boundary)
 	injected, limitReadAfterInjection := false, false
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:api_turns_alignment_off", func(tx *gorm.DB) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		require.NoError(t, config.ConfigStore.DB().Callback().Query().After("gorm:query").Register("test:api_turns_alignment_off", func(tx *gorm.DB) {
 			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); !inTx {
 				return
 			}
@@ -31381,6 +31428,7 @@ func TestSQLite_CalendarAlignedSwitchedOnAfterAnAPIWriteBeforeTheLockIsReAnchore
 			require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("id = ?", "b").UpdateColumn("created_at", opened).Error)
 			require.NoError(t, db.Create(&tables.TableLimitCounter{WindowID: "b", Cost: 7, WindowStart: &opened}).Error)
 		}))
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 	config = bootCalendarGovernance(t, dir, SourceOfTruthConfigJSON, team(true))
@@ -31549,12 +31597,13 @@ func TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges(t *testing.T) {
 	config.Close(ctx)
 
 	queries := 0
-	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
-		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:count_calendar_reads", func(tx *gorm.DB) {
+	RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
+		require.NoError(t, config.ConfigStore.DB().Callback().Query().After("gorm:query").Register("test:count_calendar_reads", func(tx *gorm.DB) {
 			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); inTx && strings.Contains(tx.Statement.SQL.String(), "calendar_aligned = ") {
 				queries++
 			}
 		}))
+		return nil
 	})
 	defer RegisterConfigStoreReadyHook(nil)
 

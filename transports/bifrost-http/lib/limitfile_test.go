@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // These tests state what the limits written in config.json become when a gateway starts on it. The text of
@@ -1202,13 +1203,55 @@ func TestAModelConfigAFilePutsBackCountsAgain(t *testing.T) {
 	}
 }
 
+// peopleScope is a model config scope a build registers, whose model configs are limits with windows in every database.
+const peopleScope = "person"
+
+func init() {
+	tables.RegisterModelConfigScope(peopleScope)
+	configstore.RegisterLimitModelConfigScope(peopleScope)
+}
+
+// convertPeople stores the budgets, rate limits and model configs of this governance section as version 2 stored those of
+// peopleScope, with the hashes of their entries and usage, and converts them to limits with windows.
+func convertPeople(t *testing.T, config *Config, governance string) {
+	t.Helper()
+	ctx, db := context.Background(), config.ConfigStore.DB()
+	var file configstore.GovernanceConfig
+	require.NoError(t, json.Unmarshal([]byte(governance), &file))
+	ownerOf := map[string]*string{}
+	for i := range file.ModelConfigs {
+		for _, id := range file.ModelConfigs[i].BudgetIDs {
+			ownerOf[id] = &file.ModelConfigs[i].ID
+		}
+	}
+	var err error
+	for i := range file.RateLimits {
+		file.RateLimits[i].ConfigHash, err = configstore.GenerateRateLimitHash(file.RateLimits[i])
+		require.NoError(t, err)
+		require.NoError(t, db.Create(&file.RateLimits[i]).Error)
+	}
+	for i := range file.ModelConfigs {
+		file.ModelConfigs[i].ConfigHash, err = configstore.GenerateModelConfigHash(file.ModelConfigs[i])
+		require.NoError(t, err)
+		require.NoError(t, db.Omit(clause.Associations).Create(&file.ModelConfigs[i]).Error)
+	}
+	for i := range file.Budgets {
+		file.Budgets[i].ConfigHash, err = configstore.GenerateBudgetHash(file.Budgets[i])
+		require.NoError(t, err)
+		if owner := ownerOf[file.Budgets[i].ID]; owner != nil {
+			file.Budgets[i].ModelConfigID = owner
+		}
+		require.NoError(t, db.Create(&file.Budgets[i]).Error)
+	}
+	useLimits(t, config)
+	require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "test_convert_people", peopleScope, "governance_customers"))
+}
+
 // The limits of a scope a build registers came from a file while that scope was still one a file could declare. A file that
 // has their entries as they were starts, and what it changes of their budgets and rate limits is applied to them. It takes
 // none of them away, by leaving entries out or by a section without them, and an entry of such a model config that is
 // changed or new is refused, as the check of its row refuses it.
 func TestAFileKeepsTheLimitsOfARegisteredScope(t *testing.T) {
-	const scope = "person"
-	tables.RegisterModelConfigScope(scope)
 	budget := func(cost int, period string) string {
 		return fmt.Sprintf(`"budgets":[{"id":"b","max_limit":%d,"reset_duration":%q}]`, cost, period)
 	}
@@ -1258,16 +1301,12 @@ func TestAFileKeepsTheLimitsOfARegisteredScope(t *testing.T) {
 	} {
 		for _, mode := range tc.modes {
 			t.Run(fmt.Sprintf("%s/source_of_truth=%s", tc.name, mode), func(t *testing.T) {
-				log := initTestLogger()
+				initTestLogger()
 				f := &limitFile{t: t, dir: createTempDir(t)}
-				f.start("{"+strings.Join(first, ",")+"}", func(config *Config) {
-					useLimits(t, config)
-					require.NoError(t, configstore.ConvertV2Limits(context.Background(), config.ConfigStore.DB(), log, "test_convert_people", scope, "governance_customers"))
-				})
-				configstore.RegisterLimitModelConfigScope(scope)
-				t.Cleanup(func() { configstore.UnregisterLimitModelConfigScope(scope) })
+				f.start("{"+customer+"}", func(config *Config) { convertPeople(t, config, "{"+strings.Join(first[1:], ",")+"}") })
 				f.sourceOfTruth = mode
 				for range 2 {
+					log := initTestLogger()
 					require.Equal(t, tc.want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
 					if tc.refused == "" {
 						require.Empty(t, log.fatals)
@@ -1283,20 +1322,18 @@ func TestAFileKeepsTheLimitsOfARegisteredScope(t *testing.T) {
 // An entry of a registered scope's model config whose limit is gone, or that never had a cap, stays in the file as an
 // earlier version applied it. The gateway starts on it and does not make the limit again; a file that decides is refused.
 func TestAnEntryOfARegisteredScopeWithoutALimitStarts(t *testing.T) {
-	const scope = "person"
-	tables.RegisterModelConfigScope(scope)
-	file := `{"customers":[{"id":"ann","name":"ann"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d","model_config_id":"n"}],
-		"model_configs":[{"id":"m","model_name":"gpt-4o","scope":"person","scope_id":"ann"},{"id":"n","model_name":"gpt-5","scope":"person","scope_id":"ann"}]}`
+	const customers = `"customers":[{"id":"ann","name":"ann"}]`
+	limits := `"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d","model_config_id":"n"}],
+		"model_configs":[{"id":"m","model_name":"gpt-4o","scope":"person","scope_id":"ann"},{"id":"n","model_name":"gpt-5","scope":"person","scope_id":"ann"}]`
+	file := "{" + customers + "," + limits + "}"
 	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
 		t.Run("source_of_truth="+mode, func(t *testing.T) {
 			log := initTestLogger()
 			f := &limitFile{t: t, dir: createTempDir(t)}
-			f.start(file, func(config *Config) {
-				require.NoError(t, configstore.ConvertV2Limits(context.Background(), config.ConfigStore.DB(), log, "test_convert_people", scope, "governance_customers"))
-				configstore.RegisterLimitModelConfigScope(scope)
+			f.start("{"+customers+"}", func(config *Config) {
+				convertPeople(t, config, "{"+limits+"}")
 				require.NoError(t, config.ConfigStore.DeleteModelConfig(context.Background(), "n"))
 			})
-			t.Cleanup(func() { configstore.UnregisterLimitModelConfigScope(scope) })
 			require.Empty(t, log.fatals)
 			f.sourceOfTruth = mode
 			for range 2 {

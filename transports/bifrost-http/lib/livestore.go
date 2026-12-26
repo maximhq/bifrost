@@ -39,9 +39,9 @@ func RoleLabel(roleID uint) string {
 }
 
 // LiveStoreLoadHook runs once LoadConfig has written everything it writes to the config store,
-// right before the live store loads from it. Use it to prepare the tables that registered
-// collections read, so the load finds them; its error fails LoadConfig. It does not run without a
-// config store.
+// right before the live store loads from it. Use it to write the content of its own that a build's
+// registered collections read, so the load finds it; its error fails LoadConfig. It does not run
+// without a config store. The tables are ready before it (ConfigStoreReadyHook).
 type LiveStoreLoadHook func(ctx context.Context, config *Config) error
 
 var (
