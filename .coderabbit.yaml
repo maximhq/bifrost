@@ -568,6 +568,7 @@ reviews:
         Apply standard Go and security review practices: context propagation, race-safe shared state, bounded goroutines, least-privilege defaults, fail-closed auth/rate-limit behavior, secret redaction, and dependency vulnerability awareness.
         Preserve plugin patterns: pre-hooks may short-circuit, plugin errors are warnings rather than caller failures, post-hooks run only for executed pre-hooks in reverse order, and fallbacks can re-run the full pipeline.
         Each plugin has its own go.mod; do not assume root-level Go module commands apply.
+        A background response is charged once (AGENTS.md "A Background Response Is Charged Once"): flag a logging or governance change that charges a background create, the stream that created it, or a read from its own usage as well as settling the response job, or that leaves a background response a broken stream reported unrecorded.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
     - path: "ui/**"

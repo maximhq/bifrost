@@ -721,6 +721,9 @@ func TestStreamTerminalErrorsHandOverTheStoredRun(t *testing.T) {
 		"client cancellation": func(ctx *schemas.BifrostContext, hook schemas.PostHookRunner, out chan *schemas.BifrostStreamChunk) {
 			HandleStreamCancellation(ctx, hook, out, nil, nil, nil)
 		},
+		"provider error event": func(ctx *schemas.BifrostContext, hook schemas.PostHookRunner, out chan *schemas.BifrostStreamChunk) {
+			ProcessAndSendBifrostError(ctx, hook, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "stream failed"}}, out, nil, nil)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
