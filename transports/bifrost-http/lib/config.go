@@ -5545,26 +5545,6 @@ func RegisterVirtualKeyPruneGuard(fn VirtualKeyPruneGuard) {
 	virtualKeyPruneGuardMu.Unlock()
 }
 
-// GovernanceLimitPruneGuard reports which of the candidate budgets and rate limits must survive the
-// source_of_truth config.json prune although governance.budgets and governance.rate_limits do not
-// declare them: rows another owner holds, such as an access profile, which their own section of
-// config.json governs. It must read through tx, the sync's transaction. Any error keeps every candidate
-// for this boot.
-type GovernanceLimitPruneGuard func(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (budgets, rateLimits map[string]bool, err error)
-
-var (
-	governanceLimitPruneGuardMu sync.RWMutex
-	governanceLimitPruneGuard   GovernanceLimitPruneGuard
-)
-
-// RegisterGovernanceLimitPruneGuard installs the guard consulted by pruneGovernanceConfigToFile
-// before deleting budgets and rate limits. Must be called before LoadConfig. Passing nil clears it.
-func RegisterGovernanceLimitPruneGuard(fn GovernanceLimitPruneGuard) {
-	governanceLimitPruneGuardMu.Lock()
-	governanceLimitPruneGuard = fn
-	governanceLimitPruneGuardMu.Unlock()
-}
-
 // ConfigStoreReadyHook runs once LoadConfig has opened the stores, before what config.json declares is written to the
 // config store, but for the stores' own settings. config holds the stores and those settings and nothing else yet.
 // A build that adds tables of its own migrates them here, so config.json always meets a database that has every
@@ -5829,25 +5809,17 @@ func virtualKeyTierIndex(stored []configstoreTables.TableModelConfig, declared c
 	return 0, false
 }
 
-// governanceLimitsToKeep names the budgets and rate limits config.json no longer declares that the
-// prune must still keep, because something the file does not govern through governance.budgets or
-// governance.rate_limits owns them:
-//
-//   - a model config of a scope the file does not manage (fileManagedModelConfigScope), which is kept
-//     itself, so the budgets and rate limit it owns stay with it
-//   - whatever the registered GovernanceLimitPruneGuard claims, such as an access profile's rows
-//
-// The guard reads through the sync's transaction tx, in a savepoint so a failed query does not abort
-// it. A guard error keeps every candidate this boot: the rows are left for the next boot to prune
-// rather than deleted while something may still use them.
-func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, existing *configstore.GovernanceConfig, configData *ConfigData) (budgets, rateLimits map[string]bool) {
+// governanceLimitsToKeep names the budgets and rate limits the prune leaves although governance.budgets and
+// governance.rate_limits do not have them: those of a model config of a scope the file does not manage
+// (fileManagedModelConfigScope), which stays itself. What a limit with windows was made from is in no list it is given.
+func governanceLimitsToKeep(existing *configstore.GovernanceConfig) (budgets, rateLimits map[string]bool) {
 	budgets, rateLimits = map[string]bool{}, map[string]bool{}
-	ownedByKeptModelConfig := map[string]bool{}
+	kept := map[string]bool{}
 	for _, mc := range existing.ModelConfigs {
 		if fileManagedModelConfigScope(mc.Scope) {
 			continue
 		}
-		ownedByKeptModelConfig[mc.ID] = true
+		kept[mc.ID] = true
 		if mc.BudgetID != nil {
 			budgets[*mc.BudgetID] = true
 		}
@@ -5855,58 +5827,11 @@ func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, 
 			rateLimits[*mc.RateLimitID] = true
 		}
 	}
-
-	var budgetCandidates, rateLimitCandidates []string
-	if configData.governanceSectionPresent("budgets") {
-		declared := make(map[string]bool, len(configData.Governance.Budgets))
-		for _, budget := range configData.Governance.Budgets {
-			declared[budget.ID] = true
-		}
-		for _, budget := range existing.Budgets {
-			if budget.ModelConfigID != nil && ownedByKeptModelConfig[*budget.ModelConfigID] {
-				budgets[budget.ID] = true
-			}
-			if budget.ID != "" && !declared[budget.ID] && !budgets[budget.ID] {
-				budgetCandidates = append(budgetCandidates, budget.ID)
-			}
+	for _, budget := range existing.Budgets {
+		if budget.ModelConfigID != nil && kept[*budget.ModelConfigID] {
+			budgets[budget.ID] = true
 		}
 	}
-	if configData.governanceSectionPresent("rate_limits") {
-		declared := make(map[string]bool, len(configData.Governance.RateLimits))
-		for _, rateLimit := range configData.Governance.RateLimits {
-			declared[rateLimit.ID] = true
-		}
-		for _, rateLimit := range existing.RateLimits {
-			if rateLimit.ID != "" && !declared[rateLimit.ID] && !rateLimits[rateLimit.ID] {
-				rateLimitCandidates = append(rateLimitCandidates, rateLimit.ID)
-			}
-		}
-	}
-
-	governanceLimitPruneGuardMu.RLock()
-	guard := governanceLimitPruneGuard
-	governanceLimitPruneGuardMu.RUnlock()
-	if guard == nil || (len(budgetCandidates) == 0 && len(rateLimitCandidates) == 0) {
-		return budgets, rateLimits
-	}
-	var guardedBudgets, guardedRateLimits map[string]bool
-	err := configstore.RunInSavepoint(ctx, tx, "bifrost_limit_prune_guard", func() error {
-		var err error
-		guardedBudgets, guardedRateLimits, err = guard(ctx, store, tx, budgetCandidates, rateLimitCandidates)
-		return err
-	})
-	if err != nil {
-		logger.Error("failed to resolve which budgets and rate limits are owned outside config.json, skipping their pruning this boot: %v", err)
-		guardedBudgets, guardedRateLimits = map[string]bool{}, map[string]bool{}
-		for _, id := range budgetCandidates {
-			guardedBudgets[id] = true
-		}
-		for _, id := range rateLimitCandidates {
-			guardedRateLimits[id] = true
-		}
-	}
-	maps.Copy(budgets, guardedBudgets)
-	maps.Copy(rateLimits, guardedRateLimits)
 	return budgets, rateLimits
 }
 
@@ -5923,7 +5848,7 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 	pruneCandidates := virtualKeyPruneCandidates(config.boot.governance.VirtualKeys, configData)
 	guard.resolve(ctx, config.ConfigStore, tx, pruneCandidates)
 	protected := guard.protected
-	keepBudgets, keepRateLimits := governanceLimitsToKeep(ctx, config.ConfigStore, tx, config.boot.governance, configData)
+	keepBudgets, keepRateLimits := governanceLimitsToKeep(config.boot.governance)
 	budgetIDs, rateLimitIDs := governanceLimitIDs(config.boot.governance, configData.Governance)
 	if err := lockGovernanceLimits(ctx, tx, locks, budgetIDs, rateLimitIDs); err != nil {
 		return err

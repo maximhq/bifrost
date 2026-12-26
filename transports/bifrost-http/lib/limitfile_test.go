@@ -1203,12 +1203,17 @@ func TestAModelConfigAFilePutsBackCountsAgain(t *testing.T) {
 	}
 }
 
-// peopleScope is a model config scope a build registers, whose model configs are limits with windows in every database.
-const peopleScope = "person"
+// Two model config scopes a build registers, whose model configs are limits with windows in every database. Callers can
+// declare those of an account, whose owner has limits of its own as well, and none of a person.
+const (
+	peopleScope  = "person"
+	accountScope = "account"
+)
 
 func init() {
-	tables.RegisterModelConfigScope(peopleScope)
 	configstore.RegisterLimitModelConfigScope(peopleScope)
+	tables.RegisterModelConfigScope(accountScope)
+	configstore.RegisterModelConfigOwner(accountScope, "governance_customers")
 }
 
 // convertPeople stores the budgets, rate limits and model configs of this governance section as version 2 stored those of
@@ -1233,7 +1238,9 @@ func convertPeople(t *testing.T, config *Config, governance string) {
 	for i := range file.ModelConfigs {
 		file.ModelConfigs[i].ConfigHash, err = configstore.GenerateModelConfigHash(file.ModelConfigs[i])
 		require.NoError(t, err)
+		file.ModelConfigs[i].Scope = accountScope // no write takes a person's any more
 		require.NoError(t, db.Omit(clause.Associations).Create(&file.ModelConfigs[i]).Error)
+		require.NoError(t, db.Model(&file.ModelConfigs[i]).UpdateColumn("scope", peopleScope).Error)
 	}
 	for i := range file.Budgets {
 		file.Budgets[i].ConfigHash, err = configstore.GenerateBudgetHash(file.Budgets[i])
@@ -1245,6 +1252,97 @@ func convertPeople(t *testing.T, config *Config, governance string) {
 	}
 	useLimits(t, config)
 	require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "test_convert_people", peopleScope, "governance_customers"))
+}
+
+// The model configs a file has for the owners of a kind a build registers become limits of those owners and follow the
+// file by their hash like everyone's: one that did not change keeps what an admin set since, and one that did replaces it.
+// None goes because the file leaves it, or a section, out.
+func TestAFileLimitsAModelForARegisteredOwner(t *testing.T) {
+	budget := func(cost int, period string) string {
+		return fmt.Sprintf(`"budgets":[{"id":"b","max_limit":%d,"reset_duration":%q}]`, cost, period)
+	}
+	tokens := func(limit int) string {
+		return fmt.Sprintf(`"rate_limits":[{"id":"r","token_max_limit":%d,"token_reset_duration":"1h"}]`, limit)
+	}
+	config := func(id, owner, model, links string) string {
+		return fmt.Sprintf(`{"id":%q,"model_name":%q,"scope":"account","scope_id":%q%s}`, id, model, owner, links)
+	}
+	configs := func(entries ...string) string { return `"model_configs":[` + strings.Join(entries, ",") + `]` }
+	const customers, links = `"customers":[{"id":"ann","name":"ann"},{"id":"bob","name":"bob"}]`, `,"budget_ids":["b"],"rate_limit_id":"r"`
+	first := []string{customers, budget(10, "1d"), tokens(100), configs(config("m", "ann", "gpt-4o", links))}
+	caps := func(place string, lines ...string) map[string][]string { return map[string][]string{place: lines} }
+	edited := caps("ann: gpt-4o", "b 50/1d used 3", "r 50 tokens/1h used 4")
+	asDeclared := caps("ann: gpt-4o", "b 10/1d used 3", "r 100 tokens/1h used 4")
+	for _, tc := range []struct {
+		name        string
+		second      []string
+		split, file map[string][]string // what is stored once an admin set every cap to 50 and the second file was started on
+	}{
+		{"the file as it was", first, edited, asDeclared},
+		{"other caps", []string{customers, budget(20, "1d"), tokens(200), first[3]},
+			caps("ann: gpt-4o", "b 20/1d used 3", "r 200 tokens/1h used 4"), caps("ann: gpt-4o", "b 20/1d used 3", "r 200 tokens/1h used 4")},
+		{"no entry for it", []string{customers}, edited, edited},
+		{"sections without it", []string{customers, `"budgets":[],"rate_limits":[],"model_configs":[]`}, edited, edited},
+		{"its entry without limits", []string{customers, `"budgets":[],"rate_limits":[]`, configs(config("m", "ann", "gpt-4o", ""))},
+			caps("ann: gpt-4o", "b 50/1d used 3"), caps("ann: gpt-4o", "b 50/1d used 3")},
+		{"its entry for another model", []string{customers, budget(10, "1d"), tokens(100), configs(config("m", "ann", "gpt-5", links))},
+			caps("ann: gpt-5", "b 50/1d used 3", "r 50 tokens/1h used 4"), caps("ann: gpt-5", "b 10/1d used 3", "r 100 tokens/1h used 4")},
+		{"its entry for another owner", []string{customers, budget(10, "1d"), tokens(100), configs(config("m", "bob", "gpt-4o", links))},
+			caps("bob: gpt-4o", "b 50/1d used 3", "r 50 tokens/1h used 4"), caps("bob: gpt-4o", "b 10/1d used 3", "r 100 tokens/1h used 4")},
+		{"another without a limit beside it", []string{customers, budget(10, "1d"), tokens(100), configs(config("m", "ann", "gpt-4o", links), config("n", "bob", "gpt-5", ""))}, edited, asDeclared},
+	} {
+		for mode, want := range map[string]map[string][]string{"": tc.split, SourceOfTruthConfigJSON: tc.file} {
+			t.Run(fmt.Sprintf("%s/source_of_truth=%s", tc.name, mode), func(t *testing.T) {
+				log := initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+				require.Equal(t, caps("ann: gpt-4o", "b 10/1d used 0", "r 100 tokens/1h used 0"), f.start("{"+strings.Join(first, ",")+"}", func(config *Config) {
+					useLimits(t, config)
+					for _, column := range []string{"max_cost", "max_tokens"} {
+						require.NoError(t, config.ConfigStore.DB().Model(&tables.TableLimitWindow{}).Where(column+" IS NOT NULL").UpdateColumn(column, 50).Error)
+					}
+				}))
+				for range 2 {
+					require.Equal(t, want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
+					require.Empty(t, log.fatals)
+				}
+			})
+		}
+	}
+}
+
+// A model config on every model of an owner that has a limit of its own there is not applied: it would replace that limit,
+// which is set with the owner. Every start says so and applies the rest of the file, and the owner's own limit stays as it is.
+func TestAFileLeavesAnOwnersOwnLimitToTheOwner(t *testing.T) {
+	const governance = `{"customers":[{"id":"ann","name":"ann"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d"},{"id":"c","max_limit":20,"reset_duration":"1d"}],
+		"rate_limits":[{"id":"r","token_max_limit":100,"token_reset_duration":"1h"}],"model_configs":[
+		{"id":"all","model_name":"*","scope":"account","scope_id":"ann","budget_ids":["b"],"rate_limit_id":"r"},
+		{"id":"m","model_name":"gpt-4o","scope":"account","scope_id":"ann","budget_ids":["c"]}]}`
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			log := initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			want := map[string][]string{"ann: gpt-4o": {"c 20/1d used 0"}}
+			require.Equal(t, want, f.start(governance, func(config *Config) {
+				store := config.ConfigStore
+				require.NoError(t, store.ExecuteTransaction(t.Context(), func(tx *gorm.DB) error {
+					placed, err := store.GetPlacedLimits(t.Context(), accountScope, []string{"ann"}, tx)
+					if err != nil {
+						return err
+					}
+					own := configstore.PlacedLimit{Model: tables.ModelConfigAllModels, NewWindowsTakeTheirIDs: true,
+						Config: tables.LimitConfig{Windows: []tables.LimitWindowConfig{{ID: "own", Cost: new(5.0), Reset: "1d"}}}}
+					return store.SaveOwnerLimits(t.Context(), tx, accountScope, "ann", append(placed["ann"], own))
+				}))
+			}))
+			want["ann: *"] = []string{"own 5/1d used 0"}
+			for start := 2; start < 4; start++ {
+				require.Equal(t, want, f.start(governance, nil))
+			}
+			require.Empty(t, log.Fatals())
+			line := `config.json: model config "all" on model "*" of account "ann" is not applied: a limit on every model is the account's own and is set with the account`
+			require.Equal(t, []string{line, line, line}, log.Errors())
+		})
+	}
 }
 
 // The limits of a scope a build registers came from a file while that scope was still one a file could declare. A file that

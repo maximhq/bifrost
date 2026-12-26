@@ -239,9 +239,15 @@ func limitsHaveWindows(scope string) bool {
 	return limitOwnerOf(scope) != nil || configstore.ModelConfigsAreLimits(scope)
 }
 
-// fileStatesLimitsOf reports whether config.json can state a limit of scope. It cannot of a scope a build registers, whose
-// limits a sync keeps.
+// fileStatesLimitsOf reports whether config.json can state a limit of scope: one of an owner, or a model config of a scope
+// the build takes from callers (configstoreTables.RegisterModelConfigScope). It cannot of any other scope a build registers.
 func fileStatesLimitsOf(scope string) bool {
+	return limitOwnerOf(scope) != nil || fileManagedModelConfigScope(scope) || configstoreTables.IsValidModelConfigScope(scope)
+}
+
+// fileRemovesLimitsOf reports whether a file that decides takes away the limits of scope that it does not state. Those of
+// a scope a build registers stay: whoever has the scope removes them.
+func fileRemovesLimitsOf(scope string) bool {
 	return limitOwnerOf(scope) != nil || fileManagedModelConfigScope(scope)
 }
 

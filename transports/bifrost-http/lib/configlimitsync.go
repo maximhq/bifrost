@@ -26,11 +26,12 @@ import (
 // it, and fileLimitSet.keeps decides about the caps no entry states. A window has one cap for all the entries that feed
 // it, the lowest, so an entry whose window loses or changes another one goes by the file again (findUnsettled).
 //
-// The limits of a scope a build registers (configstore.RegisterLimitModelConfigScope) are kept beside them. config.json
-// cannot declare a model config of such a scope (fileManagedModelConfigScope), so one that is new or changed is refused.
-// One an earlier version took from the file may still be there as it was, and the budgets and rate limits the file has of
-// such a limit are applied to it. Whatever else the limit has stays: the file does not remove it, but for a budget that a
-// file which decides gives to another owner.
+// The limits of a scope a build registers (configstore.RegisterLimitModelConfigScope) are kept beside them. A model config
+// that the file has of such a scope is applied like any other, one that would be its owner's own limit left out
+// (leaveOutOwnersOwn), and nothing is taken away because the file leaves it out, but for a budget that a file which
+// decides gives to another owner. A scope the build takes from no caller is one config.json cannot declare
+// (fileStatesLimitsOf), so a model config of it that is new or changed is refused. One an earlier version took from the
+// file may still be there as it was, and the budgets and rate limits the file has of such a limit are applied to it.
 type limitSync struct {
 	stored []configstore.StoredLimit
 	before *configstore.GovernanceConfig // the store as config.json would state it, before the comparison replaces entries
@@ -603,6 +604,7 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 	if err := refuseUndeclarable(ctx, tx, configData, changes); err != nil {
 		return err
 	}
+	leaveOutOwnersOwn(configData, changes)
 	g.note(changes)
 	outside := func(place configstoreTables.LimitPlace) bool {
 		return limitOwnerOf(place.Scope) != nil && governed(place.Scope, place.ScopeID)
@@ -763,7 +765,7 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 // gone, or it never had a cap. Unless the file decides, it is taken out of the file and changes, since it states nothing.
 func refuseUndeclarable(ctx context.Context, tx *gorm.DB, configData *ConfigData, changes *governanceChanges) error {
 	undeclarable := func(mc configstoreTables.TableModelConfig) bool {
-		return configstore.ModelConfigsAreLimits(mc.Scope) && !fileManagedModelConfigScope(mc.Scope)
+		return configstore.ModelConfigsAreLimits(mc.Scope) && !fileStatesLimitsOf(mc.Scope)
 	}
 	refuse := func(verb string, mc *configstoreTables.TableModelConfig) error {
 		return fmt.Errorf("failed to %s model config %s: invalid scope %q for model config", verb, mc.ID, mc.Scope)
@@ -795,18 +797,41 @@ func refuseUndeclarable(ctx context.Context, tx *gorm.DB, configData *ConfigData
 			asApplied[mc.ID] = true
 		}
 	}
-	file := configData.Governance
-	for _, configs := range []*[]configstoreTables.TableModelConfig{&file.ModelConfigs, &changes.modelConfigsToAdd} {
-		*configs = slices.DeleteFunc(*configs, func(mc configstoreTables.TableModelConfig) bool { return asApplied[mc.ID] })
+	leaveOutModelConfigs(configData.Governance, changes, asApplied)
+	return nil
+}
+
+// leaveOutOwnersOwn takes out of the file and changes the model configs that are no model config to callers but the own
+// limit of the owner they name (configstore.LimitIsModelConfig), as one on every model of a project: that limit is set
+// with the owner, and a second one would replace it. Each is an ERROR on every start that finds it, and the rest of the
+// file is applied.
+func leaveOutOwnersOwn(configData *ConfigData, changes *governanceChanges) {
+	left := map[string]bool{}
+	for i := range configData.Governance.ModelConfigs {
+		mc := &configData.Governance.ModelConfigs[i]
+		if mc.ScopeID == nil || !configstore.ModelConfigsAreLimits(mc.Scope) || configstore.LimitIsModelConfig(mc.Scope, mc.ModelName) {
+			continue
+		}
+		left[mc.ID] = true
+		logger.Error("config.json: model config %q on model %q of %s %q is not applied: a limit on every model is the %s's own and is set with the %s",
+			mc.ID, mc.ModelName, mc.Scope, *mc.ScopeID, mc.Scope, mc.Scope)
+	}
+	leaveOutModelConfigs(configData.Governance, changes, left)
+}
+
+// leaveOutModelConfigs takes the model configs with these IDs out of the file and changes. Their budgets stay, without an
+// owner.
+func leaveOutModelConfigs(file *configstore.GovernanceConfig, changes *governanceChanges, ids map[string]bool) {
+	for _, configs := range []*[]configstoreTables.TableModelConfig{&file.ModelConfigs, &changes.modelConfigsToAdd, &changes.modelConfigsToUpdate} {
+		*configs = slices.DeleteFunc(*configs, func(mc configstoreTables.TableModelConfig) bool { return ids[mc.ID] })
 	}
 	for _, budgets := range [][]configstoreTables.TableBudget{file.Budgets, changes.budgetsToAdd, changes.budgetsToUpdate} {
 		for i := range budgets {
-			if b := &budgets[i]; b.ModelConfigID != nil && asApplied[*b.ModelConfigID] {
+			if b := &budgets[i]; b.ModelConfigID != nil && ids[*b.ModelConfigID] {
 				b.ModelConfigID = nil
 			}
 		}
 	}
-	return nil
 }
 
 // writeAsRows adds to changes the budgets and rate limits the file took from a limit for another owner, and makes
@@ -1906,7 +1931,7 @@ func (g *limitSync) save(ctx context.Context, store configstore.ConfigStore, tx 
 	}
 	for i := range g.steps {
 		s := &g.steps[i]
-		applied := g.file.fileDecides && (fileStatesLimitsOf(s.place.Scope) || s.stored != nil && g.givesAway(s.stored)) || touched[s.place] || g.modelConfigs[s.place] || g.ownerApplied(s.place) || s.stored == nil || s.whole != nil || slices.ContainsFunc(s.rows(), g.applies)
+		applied := g.file.fileDecides && (fileRemovesLimitsOf(s.place.Scope) || s.stored != nil && g.givesAway(s.stored)) || touched[s.place] || g.modelConfigs[s.place] || g.ownerApplied(s.place) || s.stored == nil || s.whole != nil || slices.ContainsFunc(s.rows(), g.applies)
 		if s.stored != nil {
 			from := storedPlace(&s.stored.TableLimit)
 			applied = applied || from != s.place || touched[from] || g.left[s.stored.ID] || slices.ContainsFunc(s.stored.V2Rows, func(row configstoreTables.TableLimitV2Row) bool {
