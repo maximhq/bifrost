@@ -3836,7 +3836,8 @@ func (m *ToolCallStateManager) HasPendingResults() bool {
 // answers 400. An exact repeat loses nothing and is still sent once.
 //
 // Only repeats inside one run of calls or one run of results are compared: some models number their
-// calls per turn, so the same ID in a later turn is not treated as a conflict.
+// calls per turn, so the same ID in a later turn is not treated as a conflict. A run of calls lasts
+// until a result or a user message, a run of results until a call or an assistant message.
 func rejectConflictingToolIDs(input []schemas.ResponsesMessage) error {
 	var seen map[string]int // call ID to its index in input, for the current run
 	var runType schemas.ResponsesMessageType
@@ -3844,7 +3845,8 @@ func rejectConflictingToolIDs(input []schemas.ResponsesMessage) error {
 	for i := range input {
 		msg := &input[i]
 		if msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage {
-			if msg.Role != nil && *msg.Role == schemas.ResponsesInputMessageRoleUser {
+			if msg.Role != nil && ((*msg.Role == schemas.ResponsesInputMessageRoleUser && runType == schemas.ResponsesMessageTypeFunctionCall) ||
+				(*msg.Role == schemas.ResponsesInputMessageRoleAssistant && runType == schemas.ResponsesMessageTypeFunctionCallOutput)) {
 				runType = ""
 			}
 			continue
@@ -3883,6 +3885,10 @@ func rejectConflictingToolIDs(input []schemas.ResponsesMessage) error {
 	return nil
 }
 
+// toolArgumentsJSON decodes numbers as text, so two large integers that round to the same float64
+// stay different.
+var toolArgumentsJSON = sonic.Config{UseNumber: true}.Froze()
+
 // sameToolCall reports whether two calls have the same tool and the same arguments, ignoring JSON
 // whitespace and key order.
 func sameToolCall(a, b *schemas.ResponsesToolMessage) bool {
@@ -3896,7 +3902,7 @@ func sameToolCall(a, b *schemas.ResponsesToolMessage) bool {
 		return false
 	}
 	var valueA, valueB any
-	if sonic.UnmarshalString(*a.Arguments, &valueA) != nil || sonic.UnmarshalString(*b.Arguments, &valueB) != nil {
+	if toolArgumentsJSON.UnmarshalFromString(*a.Arguments, &valueA) != nil || toolArgumentsJSON.UnmarshalFromString(*b.Arguments, &valueB) != nil {
 		return false
 	}
 	return reflect.DeepEqual(valueA, valueB)

@@ -4094,6 +4094,15 @@ func TestConflictingToolIDs(t *testing.T) {
 			wantErr: `tool call ID "dup1"`,
 		},
 		{
+			// These two integers are the same float64.
+			name: "arguments that differ only in a large integer are refused",
+			turns: []toolIDTurn{{
+				calls:   [][3]string{{"dup1", "get_order", `{"id":9007199254740992}`}, {"dup1", "get_order", `{"id":9007199254740993}`}},
+				results: [][2]string{{"dup1", "12:00"}},
+			}},
+			wantErr: `tool call ID "dup1"`,
+		},
+		{
 			name: "a conflict in a later turn is refused",
 			turns: []toolIDTurn{
 				{calls: [][3]string{{"ok", "get_time", `{}`}}, results: [][2]string{{"ok", "12:00"}}},
@@ -4176,6 +4185,43 @@ func BenchmarkToolIDConflictCheck(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// TestConflictingToolIDsAcrossMessages covers the messages that can sit between two entries with one
+// ID. User text does not end a turn's results and assistant text does not end its calls, while a
+// call left without a result does not reach into the next turn.
+func TestConflictingToolIDsAcrossMessages(t *testing.T) {
+	const (
+		userText      = `{"type":"message","role":"user","content":"and?"}`
+		assistantText = `{"type":"message","role":"assistant","content":"Let me check."}`
+		callUTC       = `{"type":"function_call","call_id":"dup1","name":"get_time","arguments":"{\"tz\":\"UTC\"}"}`
+		callIST       = `{"type":"function_call","call_id":"dup1","name":"get_time","arguments":"{\"tz\":\"IST\"}"}`
+		noon          = `{"type":"function_call_output","call_id":"dup1","output":"12:00"}`
+		afterNoon     = `{"type":"function_call_output","call_id":"dup1","output":"12:01"}`
+	)
+	for _, tc := range []struct {
+		name    string
+		input   []string
+		refused bool
+	}{
+		{"user text between two results", []string{callUTC, noon, userText, afterNoon}, true},
+		{"assistant text between two calls", []string{callUTC, assistantText, callIST, noon}, true},
+		{"user text between two equal results", []string{callUTC, noon, userText, noon}, false},
+		{"unanswered call before the next turn", []string{callUTC, userText, callIST, noon}, false},
+		{"assistant reply between two turns' results", []string{callUTC, noon, assistantText, afterNoon}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{}
+			require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"us.anthropic.claude-sonnet-4-6","input":[`+userText+","+strings.Join(tc.input, ",")+`]}`), req))
+			_, err := bedrock.ToBedrockResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req)
+			if tc.refused {
+				require.Error(t, err)
+				assert.True(t, providerUtils.IsInvalidRequestError(err), "must be a caller-fault 400, got %v", err)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }
