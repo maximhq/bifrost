@@ -309,33 +309,34 @@ var imageGenerationParamsKnownFields = map[string]bool{
 // imageEditParamsKnownFields contains known fields for image edit requests
 // Based on ImageEditInput and ImageEditParameters structs
 var imageEditParamsKnownFields = map[string]bool{
-	"model":               true,
-	"prompt":              true,
-	"fallbacks":           true,
-	"image":               true,
-	"image[]":             true,
-	"image_url":           true,
-	"image_url[]":         true,
-	"images":              true, // JSON body form of the above
-	"mask":                true,
-	"type":                true,
-	"background":          true,
-	"input_fidelity":      true,
-	"n":                   true,
-	"output_compression":  true,
-	"output_format":       true,
-	"partial_images":      true,
-	"quality":             true,
-	"response_format":     true,
-	"size":                true,
-	"user":                true,
-	"negative_prompt":     true,
-	"seed":                true,
-	"num_inference_steps": true,
-	"upscale_factor":      true,
-	"target_megapixels":   true,
-	"aspect_ratio":        true,
-	"stream":              true,
+	"model":                true,
+	"prompt":               true,
+	"fallbacks":            true,
+	"image":                true,
+	"image[]":              true,
+	"image_url":            true,
+	"image_url[]":          true,
+	"images":               true, // JSON body form of the above
+	"mask":                 true,
+	"type":                 true,
+	"background":           true,
+	"input_fidelity":       true,
+	"n":                    true,
+	"output_compression":   true,
+	"output_format":        true,
+	"partial_images":       true,
+	"quality":              true,
+	"response_format":      true,
+	"size":                 true,
+	"user":                 true,
+	"negative_prompt":      true,
+	"seed":                 true,
+	"num_inference_steps":  true,
+	"upscale_factor":       true,
+	"target_megapixels":    true,
+	"aspect_ratio":         true,
+	"encrypted_edit_state": true,
+	"stream":               true,
 }
 
 // imageVariationParamsKnownFields contains known fields for image variation requests
@@ -2934,6 +2935,9 @@ func parseImageEditMultipartForm(form *multipart.Form, req *ImageEditHTTPRequest
 	}
 	if userValues := form.Value["user"]; len(userValues) > 0 && userValues[0] != "" {
 		req.ImageEditParameters.User = &userValues[0]
+	}
+	if encryptedEditStateValues := form.Value["encrypted_edit_state"]; len(encryptedEditStateValues) > 0 && encryptedEditStateValues[0] != "" {
+		req.ImageEditParameters.EncryptedEditState = &encryptedEditStateValues[0]
 	}
 	if maskFiles := form.File["mask"]; len(maskFiles) > 0 {
 		maskFile := maskFiles[0]
