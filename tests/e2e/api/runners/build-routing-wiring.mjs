@@ -62,6 +62,11 @@ const BEDROCK_S3_MEDIA_MODEL = "us.amazon.nova-lite-v1:0";
 // PNG. The refused chat names private/img.png in the same bucket, outside every key's list
 // whatever bucket the run sets.
 const BEDROCK_S3_MEDIA_BUCKET = "{{bedrock_s3_media_bucket}}";
+// Bedrock control-plane ids: system-defined US cross-region inference profiles. The scenario that uses
+// them reads profiles (GetInferenceProfile, ListInferenceProfiles) and never invokes a model.
+const BEDROCK_CONTROL_PLANE_PROFILE = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+const BEDROCK_CONTROL_PLANE_BLOCKED = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+const BEDROCK_CONTROL_PLANE_UNLISTED = "us.amazon.nova-lite-v1:0";
 // A bucket no key lists: derived from the listed one, so it never equals it whatever the run sets
 // (bucket names compare exactly).
 const BEDROCK_S3_UNLISTED_BUCKET = `${BEDROCK_S3_MEDIA_BUCKET}-unlisted`;
@@ -198,6 +203,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       `var expectedKey = ${jsKeyName(sid, step.expectServedBy)};`,
       "var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
       "if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+      ...routeHeaderLines(step, jsNameOf),
     ];
   }
   if (step.expectStatus === 200 && step.endpoint === "anthropic") {
@@ -259,6 +265,10 @@ function routeAssertLines(sid, step, jsNameOf) {
     // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
+  }
+  if (step.expectErrorMessage) {
+    lines.push(`var expectedMessage = pm.variables.replaceIn(${JSON.stringify(step.expectErrorMessage)});`);
+    lines.push("if (String(msg) !== expectedMessage) { throw new Error('error message=' + msg + ' expected exactly ' + expectedMessage); }");
   }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
@@ -476,7 +486,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "controlPlaneRoute", "keyDistribution", "providerDistribution"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -576,6 +586,40 @@ function expandScenario(sc) {
         items.push(item(nextId("storage-route"), name,
           request("GET", url(["v1", "files", fileId, "content"], query), null, headers),
           events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      case "controlPlaneRoute": {
+        // A Bedrock control-plane GET (ListInferenceProfiles, GetInferenceProfile and the
+        // foundation-model pair) under /bedrock or /bedrock_passthrough. A get names its id as the
+        // request's model, so the virtual key's allowlist and key restriction apply to it as written;
+        // a listing names no model. expectJson pins top-level fields of the AWS answer, such as the
+        // id coming back as sent rather than as a key alias's target.
+        const name = uniq(step.label);
+        const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
+        if (step.pinKey) {
+          headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
+        }
+        if (step.expectServedBy == null && step.expectStatus === 200) throw new Error(`controlPlaneRoute: a 200 is judged by expectServedBy (${step.label})`);
+        const prefix = step.prefix || "bedrock";
+        if (prefix !== "bedrock" && prefix !== "bedrock_passthrough") throw new Error(`controlPlaneRoute: unknown prefix ${prefix}`);
+        const lines = routeAssertLines(sid, step, jsNameOf);
+        for (const [field, value] of Object.entries(step.expectJson || {})) {
+          lines.push(`if (pm.response.json()[${JSON.stringify(field)}] !== ${JSON.stringify(value)}) { throw new Error(${JSON.stringify(field + "=")} + JSON.stringify(pm.response.json()[${JSON.stringify(field)}]) + ${JSON.stringify(" expected " + value)}); }`);
+        }
+        if (step.expectListIds) {
+          // A listing's ids, read from one array of the AWS answer: include must all be there, exclude none.
+          const { array, id, include = [], exclude = [] } = step.expectListIds;
+          lines.push(`var listed = (pm.response.json()[${JSON.stringify(array)}] || []).map(function (e) { return e[${JSON.stringify(id)}]; });`);
+          for (const want of include) {
+            lines.push(`if (listed.indexOf(${JSON.stringify(want)}) < 0) { throw new Error(${JSON.stringify(want + " missing from ")} + JSON.stringify(listed)); }`);
+          }
+          for (const unwanted of exclude) {
+            lines.push(`if (listed.indexOf(${JSON.stringify(unwanted)}) >= 0) { throw new Error(${JSON.stringify(unwanted + " listed in ")} + JSON.stringify(listed)); }`);
+          }
+        }
+        items.push(item(nextId("control-plane-route"), name,
+          request("GET", url([prefix, ...step.path], step.query || []), null, headers),
+          events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "updateKey": {
@@ -982,6 +1026,42 @@ const SCENARIOS = [
       // Nova reads s3:// media (schemas.BedrockModelSupportsS3Location), so these chats reach key selection.
       { type: "route", model: BEDROCK_S3_MEDIA_MODEL, content: s3Image(`s3://${BEDROCK_S3_MEDIA_BUCKET}/private/img.png`), expectStatus: 403, expectErrorSubstr: "allow_any_bucket", label: "virtual key, no pin: chat naming the listed bucket outside its prefix, no key allows it (403 before AWS)" },
       { type: "route", model: BEDROCK_S3_MEDIA_MODEL, content: s3Image(`s3://${BEDROCK_S3_MEDIA_BUCKET}/jobs/img.png`), expectServedBy: "klisted", label: "virtual key, no pin: chat naming the listed bucket is served by the listing key, never the heavier key with no bucket list (200)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "bedrock-control-plane-listing-key-models",
+    title: "Bedrock control plane: a listing keeps only the profiles a usable key serves",
+    description: "ListInferenceProfiles under /bedrock and /bedrock_passthrough keeps a profile only when a Get for the same id could be served: the virtual key allows it as written and a key it may use lists it in its models. The virtual key allows the Sonnet and Nova Lite profiles, but its only key, kprof, lists Sonnet alone, so Nova Lite is left out of the listing while Sonnet stays. Needs bedrock:ListInferenceProfiles on the AWS credentials, and AWS_REGION set to a US region that serves the US cross-region profiles. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerType: "bedrock", keys: [
+        key({ id: "kprof", models: [BEDROCK_CONTROL_PLANE_PROFILE], weight: 1 }),
+      ] },
+      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["kprof"], allowedModels: [BEDROCK_CONTROL_PLANE_PROFILE, BEDROCK_CONTROL_PLANE_UNLISTED] })] },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles"], query: [{ key: "type", value: "SYSTEM_DEFINED" }, { key: "maxResults", value: "1000" }], expectServedBy: "kprof", expectListIds: { array: "inferenceProfileSummaries", id: "inferenceProfileId", include: [BEDROCK_CONTROL_PLANE_PROFILE], exclude: [BEDROCK_CONTROL_PLANE_UNLISTED] }, label: "/bedrock ListInferenceProfiles: a profile the virtual key allows but no usable key lists is left out (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles"], query: [{ key: "type", value: "SYSTEM_DEFINED" }, { key: "maxResults", value: "1000" }], expectServedBy: "kprof", expectListIds: { array: "inferenceProfileSummaries", id: "inferenceProfileId", include: [BEDROCK_CONTROL_PLANE_PROFILE], exclude: [BEDROCK_CONTROL_PLANE_UNLISTED] }, label: "/bedrock_passthrough ListInferenceProfiles: a profile the virtual key allows but no usable key lists is left out (200)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "bedrock-control-plane-key-restriction",
+    title: "Bedrock control plane: a virtual key's key restriction holds for an id a key aliases",
+    description: "GetInferenceProfile, ListInferenceProfiles and ListFoundationModels under /bedrock and /bedrock_passthrough check the profile id as written, and so does the key restriction. The virtual key may use only knarrow and may describe the Sonnet profile; knarrow aliases that id to the Haiku profile, which the virtual key blacklists. Read through the alias, knarrow would not serve the id and the pick would fall to kwide, which carries all the weight (1 against 0); read literally, knarrow serves it, and AWS receives the id unchanged, so the profile comes back as asked with no alias routing headers. The listings name no model and stay within the restriction too, under both prefixes. The blacklisted profile is also in the allowlist, so only the blacklist refuses it; the unlisted profile is refused by the allowlist. Both refusals carry the full governance message and reach no AWS endpoint. Needs bedrock:GetInferenceProfile, bedrock:ListInferenceProfiles and bedrock:ListFoundationModels on the AWS credentials, and AWS_REGION set to a US region that serves the US cross-region profiles. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerType: "bedrock", keys: [
+        key({ id: "kwide", models: ["*"], weight: 1 }),
+        key({ id: "knarrow", models: ["*"], weight: 0, aliases: { [BEDROCK_CONTROL_PLANE_PROFILE]: BEDROCK_CONTROL_PLANE_BLOCKED } }),
+      ] },
+      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["knarrow"], allowedModels: [BEDROCK_CONTROL_PLANE_PROFILE, BEDROCK_CONTROL_PLANE_BLOCKED], blacklistedModels: [BEDROCK_CONTROL_PLANE_BLOCKED] })] },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_PROFILE], expectServedBy: "knarrow", expectNoHeaderPrefix: "x-bifrost-routing-info-alias-", expectJson: { inferenceProfileId: BEDROCK_CONTROL_PLANE_PROFILE }, label: "/bedrock GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_PROFILE], expectServedBy: "knarrow", expectNoHeaderPrefix: "x-bifrost-routing-info-alias-", expectJson: { inferenceProfileId: BEDROCK_CONTROL_PLANE_PROFILE }, label: "/bedrock_passthrough GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles"], query: [{ key: "type", value: "SYSTEM_DEFINED" }], expectServedBy: "knarrow", label: "/bedrock ListInferenceProfiles: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles"], query: [{ key: "type", value: "SYSTEM_DEFINED" }], expectServedBy: "knarrow", label: "/bedrock_passthrough ListInferenceProfiles: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["foundation-models"], query: [{ key: "byProvider", value: "anthropic" }], expectServedBy: "knarrow", label: "/bedrock ListFoundationModels: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["foundation-models"], query: [{ key: "byProvider", value: "anthropic" }], expectServedBy: "knarrow", label: "/bedrock_passthrough ListFoundationModels: served by the only key the virtual key may use (200)" },
+      { type: "controlPlaneRoute", prefix: "bedrock_passthrough", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_BLOCKED], expectStatus: 403, expectErrorType: "model_blocked", expectErrorMessage: `Model '${BEDROCK_CONTROL_PLANE_BLOCKED}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'`, label: "/bedrock_passthrough GetInferenceProfile: the blacklisted alias target is refused before AWS (403)" },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_BLOCKED], expectStatus: 403, expectErrorType: "model_blocked", expectErrorMessage: `Model '${BEDROCK_CONTROL_PLANE_BLOCKED}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'`, label: "/bedrock GetInferenceProfile: the blacklisted alias target is refused before AWS (403)" },
+      { type: "controlPlaneRoute", prefix: "bedrock", path: ["inference-profiles", BEDROCK_CONTROL_PLANE_UNLISTED], expectStatus: 403, expectErrorType: "model_blocked", expectErrorMessage: `Model '${BEDROCK_CONTROL_PLANE_UNLISTED}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'`, label: "/bedrock GetInferenceProfile: a profile outside the allowlist is refused before AWS (403)" },
       { type: "cleanup" },
     ],
   },

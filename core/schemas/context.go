@@ -72,6 +72,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyClientIP:                {},
 
 	BifrostContextKeyPassthroughModelListFilter: {},
+	BifrostContextKeyPassthroughLiteralModel:    {},
 
 	BifrostContextKeyRestrictCallerStorageLocations: {},
 }

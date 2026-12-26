@@ -188,7 +188,16 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 
 	// Publish the provider keys the request may use, when its access restricts them at all.
 	// Downstream key selection consumes plain key ids, so it never has to know what a permit is.
-	if keyIDs, restricted := access.KeysForModel(string(provider), model); restricted {
+	//
+	// A Bedrock control-plane id is admitted on the literal access (the transport marks it: it is forwarded
+	// as written), so its key restriction comes from that access too. Read through the alias-aware access, a
+	// blacklist on what the id would become through a key alias makes KeysForModel answer "no restriction",
+	// and a key outside the access's restriction could then serve the request.
+	keysAccess := access
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyPassthroughLiteralModel) {
+		keysAccess = r.literalAccess(access)
+	}
+	if keyIDs, restricted := keysAccess.KeysForModel(string(provider), model); restricted {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, keyIDs)
 	}
 
