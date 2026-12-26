@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 
@@ -11,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/tracing"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
@@ -864,5 +869,375 @@ func TestExcludedAttributesDropConverterAddedKeys(t *testing.T) {
 	}
 	if _, ok := got[schemas.AttrProviderName]; !ok {
 		t.Error("an undenied span attribute was dropped")
+	}
+}
+
+// streamThroughPlugins sends one stream attempt through the plugins' hooks and the core
+// code that completes its LLM span, the way a provider goroutine does.
+func streamThroughPlugins(t testing.TB, tracer *tracing.Tracer, traceID string, requestType schemas.RequestType, plugins []schemas.LLMPlugin, chunks []*schemas.BifrostResponse, streamErr *schemas.BifrostError) *schemas.Span {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+
+	for _, plugin := range plugins {
+		if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: requestType}); err != nil {
+			t.Fatalf("PreLLMHook: %v", err)
+		}
+	}
+	_, handle := tracer.StartSpanID(ctx, "llm", schemas.SpanKindLLMCall)
+	span := tracer.SpanFromHandle(handle)
+	if span == nil {
+		t.Fatal("no llm span")
+	}
+	tracer.StoreDeferredSpan(traceID, handle)
+
+	postHooks := func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		for i := len(plugins) - 1; i >= 0; i-- {
+			resp, bifrostErr, _ = plugins[i].PostLLMHook(ctx, resp, bifrostErr)
+		}
+		return resp, bifrostErr
+	}
+	out := make(chan *schemas.BifrostStreamChunk, len(chunks)+1)
+	for i, chunk := range chunks {
+		if streamErr == nil && i == len(chunks)-1 {
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		}
+		providerUtils.ProcessAndSendResponse(ctx, postHooks, chunk, out, nil)
+	}
+	if streamErr != nil {
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		providerUtils.ProcessAndSendBifrostError(ctx, postHooks, streamErr, out, bifrost.NewNoOpLogger(), nil)
+	}
+	return span
+}
+
+func chatStreamChunks(texts ...string) []*schemas.BifrostResponse {
+	chunks := make([]*schemas.BifrostResponse, len(texts))
+	for i, text := range texts {
+		chunk := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{{ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: schemas.Ptr(text)},
+			}}},
+		}}
+		chunk.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+		chunk.ChatResponse.ExtraFields.ChunkIndex = i
+		chunks[i] = chunk
+	}
+	return chunks
+}
+
+func textStreamChunks(texts ...string) []*schemas.BifrostResponse {
+	chunks := make([]*schemas.BifrostResponse, len(texts))
+	for i, text := range texts {
+		chunk := &schemas.BifrostResponse{TextCompletionResponse: &schemas.BifrostTextCompletionResponse{
+			Choices: []schemas.BifrostResponseChoice{{TextCompletionResponseChoice: &schemas.TextCompletionResponseChoice{Text: schemas.Ptr(text)}}},
+		}}
+		chunk.PopulateExtraFields(schemas.TextCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+		chunk.TextCompletionResponse.ExtraFields.ChunkIndex = i
+		chunks[i] = chunk
+	}
+	return chunks
+}
+
+func responsesStreamChunks(texts ...string) []*schemas.BifrostResponse {
+	message := schemas.ResponsesMessageTypeMessage
+	role := schemas.ResponsesInputMessageRoleAssistant
+	events := []*schemas.BifrostResponsesStreamResponse{{
+		Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), ItemID: schemas.Ptr("msg_1"),
+		Item: &schemas.ResponsesMessage{ID: schemas.Ptr("msg_1"), Type: &message, Role: &role},
+	}}
+	for _, text := range texts {
+		events = append(events, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0),
+			ItemID: schemas.Ptr("msg_1"), Delta: schemas.Ptr(text),
+		})
+	}
+	events = append(events, &schemas.BifrostResponsesStreamResponse{
+		Type:     schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{Usage: &schemas.ResponsesResponseUsage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5}},
+	})
+	chunks := make([]*schemas.BifrostResponse, len(events))
+	for i, event := range events {
+		event.SequenceNumber = i
+		chunk := &schemas.BifrostResponse{ResponsesStreamResponse: event}
+		chunk.PopulateExtraFields(schemas.ResponsesStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+		event.ExtraFields.ChunkIndex = i
+		chunks[i] = chunk
+	}
+	return chunks
+}
+
+func newStreamTracer(t testing.TB) (*tracing.Tracer, string) {
+	t.Helper()
+	log := bifrost.NewNoOpLogger()
+	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, log), nil, log)
+	t.Cleanup(tracer.Stop)
+	traceID := tracer.CreateTrace("")
+	t.Cleanup(func() { tracer.ForceCleanupStreamAccumulator(traceID) })
+	return tracer, traceID
+}
+
+// spanOutput is the exported output of a span, empty when it carries none.
+func spanOutput(span *schemas.Span) string {
+	value, _ := span.GetAttribute(schemas.AttrOutputMessages)
+	if value == nil {
+		return ""
+	}
+	return fmt.Sprint(value)
+}
+
+// A streamed reply reaches the exported span when the plugin is the only one installed,
+// as a unary reply does.
+func TestStreamedOutputReachesSpan(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		requestType schemas.RequestType
+		chunks      []*schemas.BifrostResponse
+	}{
+		{"chat", schemas.ChatCompletionStreamRequest, chatStreamChunks("hello ", "streamed ", "world")},
+		{"text", schemas.TextCompletionStreamRequest, textStreamChunks("hello ", "streamed ", "world")},
+		{"responses", schemas.ResponsesStreamRequest, responsesStreamChunks("hello ", "streamed ", "world")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer, traceID := newStreamTracer(t)
+			p := &OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}
+			span := streamThroughPlugins(t, tracer, traceID, tc.requestType, []schemas.LLMPlugin{p}, tc.chunks, nil)
+			if got := spanOutput(span); !strings.Contains(got, "hello streamed world") {
+				t.Fatalf("%s = %q, want the whole streamed reply", schemas.AttrOutputMessages, got)
+			}
+		})
+	}
+}
+
+// The text received before a stream failed is exported with the failed span.
+func TestStreamedOutputReachesSpanOnError(t *testing.T) {
+	tracer, traceID := newStreamTracer(t)
+	p := &OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}
+	span := streamThroughPlugins(t, tracer, traceID, schemas.ChatCompletionStreamRequest, []schemas.LLMPlugin{p}, chatStreamChunks("partial ", "reply"), chatStreamError())
+	if got := spanOutput(span); !strings.Contains(got, "partial reply") {
+		t.Fatalf("%s = %q, want the partial reply", schemas.AttrOutputMessages, got)
+	}
+}
+
+func chatStreamError() *schemas.BifrostError {
+	streamErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "upstream reset"}}
+	streamErr.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+	return streamErr
+}
+
+// A fallback shares the failed attempt's trace, and its chunk indexes start over. Its
+// span must carry its own reply, whole.
+func TestStreamedOutputAfterFallback(t *testing.T) {
+	tracer, traceID := newStreamTracer(t)
+	plugins := []schemas.LLMPlugin{&OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}}
+	streamThroughPlugins(t, tracer, traceID, schemas.ChatCompletionStreamRequest, plugins, chatStreamChunks("failed ", "attempt"), chatStreamError())
+	span := streamThroughPlugins(t, tracer, traceID, schemas.ChatCompletionStreamRequest, plugins, chatStreamChunks("hello ", "from ", "fallback"), nil)
+	got := spanOutput(span)
+	if !strings.Contains(got, "hello from fallback") || strings.Contains(got, "failed") {
+		t.Fatalf("%s = %q, want only the fallback's reply", schemas.AttrOutputMessages, got)
+	}
+}
+
+// sdkAccount serves one OpenAI key pointed at a local upstream.
+type sdkAccount struct {
+	schemas.Account
+	baseURL string
+}
+
+func (a sdkAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.OpenAI}, nil
+}
+
+func (a sdkAccount) GetKeysForProvider(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{ID: "key", Name: "key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}}, nil
+}
+
+func (a sdkAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{
+		NetworkConfig:            schemas.NetworkConfig{BaseURL: a.baseURL, AllowPrivateNetwork: true, DefaultRequestTimeoutInSeconds: 5},
+		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
+	}, nil
+}
+
+// A Go SDK stream has no HTTP transport to reap its accumulator, so completing the
+// stream's span must release it.
+func TestStreamedOutputReleasedWithoutTransport(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, text := range []string{"hello ", "sdk ", "world"} {
+			fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", text)
+		}
+		fmt.Fprint(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+
+	tracer, traceID := newStreamTracer(t)
+	p := &OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: sdkAccount{baseURL: upstream.URL}, LLMPlugins: []schemas.LLMPlugin{p}, Tracer: tracer, Logger: bifrost.NewNoOpLogger(),
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI, Model: "gpt-4o",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	})
+	if bifrostErr != nil {
+		t.Fatalf("stream: %s", bifrostErr.GetErrorString())
+	}
+	for range stream {
+	}
+
+	if left := tracer.GetAccumulatedResponse(traceID); left != nil {
+		t.Errorf("the accumulator outlived its stream: %+v", left)
+	}
+	trace := tracer.EndTrace(traceID)
+	if trace == nil {
+		t.Fatal("no trace")
+	}
+	t.Cleanup(func() { tracer.ReleaseTrace(trace) })
+	for _, span := range trace.Spans {
+		if span.Kind == schemas.SpanKindLLMCall && strings.Contains(spanOutput(span), "hello sdk world") {
+			return
+		}
+	}
+	t.Error("no LLM span carries the streamed reply")
+}
+
+// accumulatingPlugin reads the shared accumulator and releases it on the final chunk,
+// as the logging plugin does.
+type accumulatingPlugin struct {
+	schemas.LLMPlugin
+	output string
+}
+
+func (a *accumulatingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+
+func (a *accumulatingPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	tracer, traceID, err := bifrost.GetTracerFromContext(ctx)
+	if err != nil {
+		return resp, bifrostErr, err
+	}
+	final := bifrost.IsFinalChunk(ctx)
+	result := tracer.ProcessStreamingChunk(ctx, traceID, final, resp, bifrostErr)
+	if final {
+		if result != nil && result.OutputMessage != nil && result.OutputMessage.Content != nil && result.OutputMessage.Content.ContentStr != nil {
+			a.output = *result.OutputMessage.Content.ContentStr
+		}
+		tracer.CleanupStreamAccumulator(traceID)
+	}
+	return resp, bifrostErr, nil
+}
+
+// The accumulator is shared: another plugin reading it still gets the whole reply once.
+func TestStreamedOutputSharedWithAnotherPlugin(t *testing.T) {
+	tracer, traceID := newStreamTracer(t)
+	other := &accumulatingPlugin{}
+	p := &OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}
+	span := streamThroughPlugins(t, tracer, traceID, schemas.ChatCompletionStreamRequest, []schemas.LLMPlugin{other, p}, chatStreamChunks("hello ", "shared ", "world"), nil)
+	if other.output != "hello shared world" {
+		t.Errorf("the other plugin read %q, want the whole reply once", other.output)
+	}
+	if got := spanOutput(span); !strings.Contains(got, "hello shared world") {
+		t.Errorf("%s = %q, want the whole reply", schemas.AttrOutputMessages, got)
+	}
+}
+
+// Nothing is accumulated for a profile that exports no content, for a stream whose span
+// carries no output text, or for one answered without an LLM span (a cache hit).
+func TestStreamedOutputNotAccumulatedWhenUnused(t *testing.T) {
+	content := &otelTarget{client: stubOtelClient{}}
+	speech := &schemas.BifrostResponse{SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{Audio: []byte("audio")}}
+	speech.PopulateExtraFields(schemas.SpeechStreamRequest, schemas.OpenAI, "tts-1", "tts-1")
+	for _, tc := range []struct {
+		name        string
+		target      *otelTarget
+		requestType schemas.RequestType
+		chunk       *schemas.BifrostResponse
+		spanID      string
+	}{
+		{"content disabled", &otelTarget{client: stubOtelClient{}, disableContentLogging: true}, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0], "span-1"},
+		{"metrics only", &otelTarget{}, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0], "span-1"},
+		{"speech", content, schemas.SpeechStreamRequest, speech, "span-1"},
+		{"no llm span", content, schemas.ChatCompletionStreamRequest, chatStreamChunks("hi")[0], ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer := &accumulationCountingTracer{spanID: tc.spanID}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			t.Cleanup(ctx.Cancel)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+			ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
+			p := &OtelPlugin{targets: []*otelTarget{tc.target}}
+			_, _, _ = p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: tc.requestType})
+			_, _, _ = p.PostLLMHook(ctx, tc.chunk, nil)
+			if tracer.calls != 0 {
+				t.Fatalf("the accumulator was used %d times, want 0", tracer.calls)
+			}
+		})
+	}
+}
+
+type accumulationCountingTracer struct {
+	schemas.NoOpTracer
+	spanID string
+	calls  int
+}
+
+func (c *accumulationCountingTracer) GetDeferredSpanID(string) string { return c.spanID }
+
+func (c *accumulationCountingTracer) ProcessStreamingChunk(*schemas.BifrostContext, string, bool, *schemas.BifrostResponse, *schemas.BifrostError) *schemas.StreamAccumulatorResult {
+	c.calls++
+	return nil
+}
+
+// BenchmarkPostLLMHookStream is the plugin's cost for a 200-chunk chat stream.
+func BenchmarkPostLLMHookStream(b *testing.B) {
+	texts := make([]string, 200)
+	for i := range texts {
+		texts[i] = "token "
+	}
+	chunks := chatStreamChunks(texts...)
+	content := &OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}}}}
+	for _, bc := range []struct {
+		name    string
+		plugins []schemas.LLMPlugin
+	}{
+		{"content_disabled", []schemas.LLMPlugin{&OtelPlugin{targets: []*otelTarget{{client: stubOtelClient{}, disableContentLogging: true}}}}},
+		{"content", []schemas.LLMPlugin{content}},
+		{"other_accumulator_only", []schemas.LLMPlugin{&accumulatingPlugin{}}},
+		{"content_with_other_accumulator", []schemas.LLMPlugin{&accumulatingPlugin{}, content}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			tracer, traceID := newStreamTracer(b)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+			ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+			_, handle := tracer.StartSpanID(ctx, "llm", schemas.SpanKindLLMCall)
+			tracer.StoreDeferredSpan(traceID, handle)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+				for i, chunk := range chunks {
+					if i == len(chunks)-1 {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					}
+					for j := len(bc.plugins) - 1; j >= 0; j-- {
+						_, _, _ = bc.plugins[j].PostLLMHook(ctx, chunk, nil)
+					}
+				}
+				tracer.ForceCleanupStreamAccumulator(traceID)
+			}
+		})
 	}
 }

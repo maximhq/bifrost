@@ -1731,3 +1731,46 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
+// Completing a stream's span releases what the stream accumulated, unless a plugin holds
+// a reference, or the accumulator holds only the state of the pause/resume gate.
+func TestClearDeferredSpanReleasesAccumulatedChunks(t *testing.T) {
+	const traceID = "trace-release"
+	feed := func(tracer *Tracer) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		chunk := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+			Choices: []schemas.BifrostResponseChoice{{ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: schemas.Ptr("hi")}}}},
+		}}
+		chunk.PopulateExtraFields(schemas.ChatCompletionStreamRequest, schemas.OpenAI, "gpt-4o", "gpt-4o")
+		tracer.ProcessStreamingChunk(ctx, traceID, false, chunk, nil)
+	}
+	newTracer := func(t *testing.T) *Tracer {
+		tracer := NewTracer(NewTraceStore(time.Hour, nil), nil, bifrost.NewNoOpLogger())
+		t.Cleanup(tracer.Stop)
+		return tracer
+	}
+
+	t.Run("unreferenced", func(t *testing.T) {
+		tracer := newTracer(t)
+		feed(tracer)
+		require.NotNil(t, tracer.GetAccumulatedResponse(traceID))
+		tracer.ClearDeferredSpan(traceID)
+		require.Nil(t, tracer.GetAccumulatedResponse(traceID))
+	})
+	t.Run("referenced by a plugin", func(t *testing.T) {
+		tracer := newTracer(t)
+		tracer.CreateStreamAccumulator(traceID, time.Now())
+		feed(tracer)
+		tracer.ClearDeferredSpan(traceID)
+		require.NotNil(t, tracer.GetAccumulatedResponse(traceID), "released under the plugin that holds it")
+		tracer.CleanupStreamAccumulator(traceID)
+		require.Nil(t, tracer.GetAccumulatedResponse(traceID))
+	})
+	t.Run("gate state only", func(t *testing.T) {
+		tracer := newTracer(t)
+		tracer.PauseStream(traceID)
+		tracer.ClearDeferredSpan(traceID)
+		require.True(t, tracer.IsStreamPaused(traceID))
+	})
+}
