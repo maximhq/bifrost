@@ -142,7 +142,8 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	}
 	// The key never changes once created, so a load that started before a caller's miss returns the
 	// same key: callers arriving during the first load share it rather than load again after it.
-	signingKey, err := live.NewCache[*configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+	signingKey, err := live.NewCache[string, *configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+		func(key string) string { return key }, c.loadOAuth2SigningKey,
 		livestore.WithSharedFills[*configstoreTables.OAuth2SigningKey]())
 	if err != nil {
 		return err
