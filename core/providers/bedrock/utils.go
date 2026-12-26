@@ -180,6 +180,20 @@ func resolveBedrockARN(ctx *schemas.BifrostContext, key schemas.Key) string {
 	return ""
 }
 
+// resolveBedrockBatchModelID returns the modelId for CreateModelInvocationJob.
+// It joins the configured ARN prefix as getModelPathAndRegion does, because the
+// batch API rejects a bare inference profile ID as an invalid model identifier,
+// but sends a model that is already an ARN as is.
+func resolveBedrockBatchModelID(ctx *schemas.BifrostContext, key schemas.Key, model *string) *string {
+	arn := resolveBedrockARN(ctx, key)
+	if arn == "" || strings.HasPrefix(*model, "arn:") {
+		return model
+	}
+	_, bareModel := parseBedrockRegionAndModel(*model)
+	modelID := arn + "/" + bareModel
+	return &modelID
+}
+
 var (
 	invalidCharRegex = regexp.MustCompile(`[^a-zA-Z0-9\s\-\(\)\[\]]`)
 	multiSpaceRegex  = regexp.MustCompile(`\s{2,}`)
