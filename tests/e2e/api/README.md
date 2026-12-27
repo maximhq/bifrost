@@ -160,6 +160,42 @@ newman run tests/e2e/api/collections/provider-harness.json \
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Custom-provider reasoning effort on the Responses path
+
+Folder `600. Custom provider keeps reasoning_effort on the Responses wire (#11590 / PR #11698)`
+pins that a custom OpenAI-based provider receives the client's `reasoning.effort` unchanged,
+while a built-in provider and a datasheet-backed model keep their normalization. It uses a
+local fixture and an isolated gateway, and makes no live provider calls.
+
+Start the fixture in one terminal:
+
+```bash
+node tests/e2e/api/runners/responses-effort-fixture.mjs
+```
+
+Start a separate gateway in another terminal:
+
+```bash
+effort_fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/responses-effort.config.json "$effort_fixture_dir/config.json"
+go run ./transports/bifrost-http -app-dir "$effort_fixture_dir" -host 127.0.0.1 -port 8790
+```
+
+Run the cases in a third terminal:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "600. Custom provider keeps reasoning_effort on the Responses wire (#11590 / PR #11698)" \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var responsesEffortFixture=1
+```
+
+The fixture answers `effort=<value>` with the effort its own request body carried, on
+`/v1/responses` only, so the reply text is the outgoing value each case asserts on. The
+cases are skipped unless `responsesEffortFixture=1`, which only a direct newman run (or an
+`ENV_FILE`) passes; `make run-provider-harness-test` does not forward it. The fixture
+listens on 8795, so the gateway above uses 8790.
+
 ## Fixed-length response truncation
 
 Folder 196 pins Content-Length validation through both native and OpenAI SDK chat streaming

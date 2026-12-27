@@ -203,6 +203,29 @@ func normalizeReasoningEffort(provider schemas.ModelProvider, caps schemas.Model
 	return caps.NormalizeReasoningEffort(effort, defaultEffortControl(provider, caps.Model()))
 }
 
+// isCustomUpstream reports whether this request targets a custom provider with no
+// datasheet row for the model. Such an upstream is not OpenAI whatever base type it
+// imitates, so the OpenAI defaults below must not be applied to it: they rewrite
+// values the client sent on the strength of name rules that do not describe the
+// server on the other end. An explicit datasheet row still wins, because that is the
+// operator stating what the model accepts.
+func isCustomUpstream(ctx *schemas.BifrostContext, caps schemas.ModelCaps) bool {
+	if ctx == nil || caps.Record() != nil {
+		return false
+	}
+	key, ok := ctx.Value(schemas.BifrostContextKeyCustomProviderKey).(string)
+	return ok && key != ""
+}
+
+// normalizeReasoningEffortForRequest is normalizeReasoningEffort, except that a
+// custom upstream keeps the effort the client sent.
+func normalizeReasoningEffortForRequest(ctx *schemas.BifrostContext, provider schemas.ModelProvider, caps schemas.ModelCaps, effort string) string {
+	if isCustomUpstream(ctx, caps) {
+		return effort
+	}
+	return normalizeReasoningEffort(provider, caps, effort)
+}
+
 // acceptsXHighEffort reports models that natively accept "xhigh" effort. The
 // ladder is shared by every OpenAI-dialect provider, so non-OpenAI families
 // supporting the tier are recognised here too — otherwise their "xhigh" is
