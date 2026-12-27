@@ -270,3 +270,47 @@ func TestToBifrostChatResponse_EmptyContentAndStopReason(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkToBifrostChatResponseEmptyContent measures the Converse -> chat
+// conversion for an ordinary text turn against the empty-content turns whose
+// content and finish_reason are defaulted, so the cost of the defaulting on
+// the common path is visible next to the path it exists for.
+func BenchmarkToBifrostChatResponseEmptyContent(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "ordinary",
+			raw:  `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":1,"totalTokens":4}}`,
+		},
+		{
+			name: "empty_content_empty_stop_reason",
+			raw:  `{"output":{"message":{"role":"assistant","content":[]}},"stopReason":"","usage":{"inputTokens":3,"outputTokens":0,"totalTokens":3}}`,
+		},
+		{
+			name: "tool_use_empty_stop_reason",
+			raw:  `{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"tool-1","name":"get_weather","input":{"city":"Paris"}}}]}},"stopReason":"","usage":{"inputTokens":3,"outputTokens":4,"totalTokens":7}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		var resp BedrockConverseResponse
+		if err := sonic.Unmarshal([]byte(tc.raw), &resp); err != nil {
+			b.Fatalf("unmarshal fixture: %v", err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				bifrostResp, err := resp.ToBifrostChatResponse(context.Background(), "global.anthropic.claude-opus-4-7")
+				if err != nil {
+					b.Fatal(err)
+				}
+				if bifrostResp == nil || len(bifrostResp.Choices) != 1 {
+					b.Fatalf("expected one choice, got %+v", bifrostResp)
+				}
+			}
+		})
+	}
+}
