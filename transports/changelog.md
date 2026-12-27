@@ -156,6 +156,7 @@
   <Warning>
   A bare decision model that two or more configured providers still serve after those filters, and that no router, virtual key or route's own provider settles, now returns a 400 instead of going to the alphabetically first provider. Before upgrading, send such models as `provider/model` (for example `typesafe/jev-1.13.0`) or add a router that sets the provider.
   </Warning>
+- **Chat Completions** - Parsed native and OpenAI-compatible chat requests now return HTTP 400 `invalid_request_error` for a missing, null or empty message `role`. Clients that previously received 200 from a permissive backend such as Ollama must supply a role for every message
 
 ## 🔧 Maintenance
 
@@ -215,6 +216,7 @@ All new migrations add tables, nullable columns or indexes and never rewrite exi
 - [#8467](https://github.com/maximhq/bifrost/issues/8467) - [Bug]: ElevenLabs Scribe is blocked by wildcard virtual-key permissions despite appearing in Models
 - [#8976](https://github.com/maximhq/bifrost/issues/8976) - [Bug]: /bedrock/model/{id}/invoke drops tool_reference blocks inside tool_result, so deferred tools are never expanded
 - [#9276](https://github.com/maximhq/bifrost/issues/9276) - [Feature]: Add Kimchi as a first-class provider
+- [#9298](https://github.com/maximhq/bifrost/issues/9298) - [Bug]: /v1/chat/completions accepts messages missing the required "role" attribute
 - [#9579](https://github.com/maximhq/bifrost/issues/9579) - [Bug]: bifrost_upstream_latency_seconds includes provider queue wait
 - [#9591](https://github.com/maximhq/bifrost/issues/9591) - [Bug]: /anthropic/v1/messages injects web_search_tool_result after a deferred server_tool_use, so the mixed-tool continuation 400s (tool_use without tool_result)
 - [#9721](https://github.com/maximhq/bifrost/issues/9721) - [Bug]: Anthropic→OpenAI conversion drops role on messages containing mcp_tool_use/mcp_tool_result blocks, causing 400 from all OpenAI-compatible providers

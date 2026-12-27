@@ -51,8 +51,25 @@ func vkMCPConfig(clientID, clientName string, tools ...string) configstoreTables
 // belongs to the store that owns the key data, so tests reach it through one.
 func vkPermit(t testing.TB, vk *configstoreTables.TableVirtualKey, openClients map[string]string) *grant.Permit {
 	t.Helper()
-	store := fixtureStore(t, &liveFixture{allowedByDefaultClients: openClients})
+	store := fixtureStore(t, &liveFixture{allowedByDefaultClients: openClients, clientNames: keyClientNames(vk, openClients)})
 	return store.permitForVirtualKey(emptyCtx(), virtualKeyRecord(store.live, vk))
+}
+
+// keyClientNames names the MCP clients vk's configs grant, as the MCP clients collection holds
+// them, leaving out the clients openClients holds already and any config with no client name: a
+// key grants only configured clients, and a permit takes a client's name from that collection.
+func keyClientNames(vk *configstoreTables.TableVirtualKey, openClients map[string]string) map[string]string {
+	names := make(map[string]string)
+	if vk == nil {
+		return names
+	}
+	for _, c := range vk.MCPConfigs {
+		if _, open := openClients[c.MCPClient.ClientID]; open || c.MCPClient.ClientID == "" || c.MCPClient.Name == "" {
+			continue
+		}
+		names[c.MCPClient.ClientID] = c.MCPClient.Name
+	}
+	return names
 }
 
 // storedKeyPermit writes vk to a store of its own and returns the store and the permit it builds
@@ -376,6 +393,16 @@ func TestPermitForVirtualKey_MCPPermits(t *testing.T) {
 		require.Len(t, permit.MCPPermits(), 2)
 		assert.Equal(t, schemas.MCPPermit{Client: "github-id", ClientName: "github", Tools: []string{"read_file"}}, permit.MCPPermits()[0])
 		assert.Equal(t, schemas.MCPPermit{Client: "slack-id", ClientName: "slack", Tools: []string{"*"}}, permit.MCPPermits()[1])
+	})
+
+	t.Run("a client is named by its current name, not the one the key's grant was read with", func(t *testing.T) {
+		vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
+		vk.MCPConfigs = []configstoreTables.TableVirtualKeyMCPConfig{vkMCPConfig("github-id", "github", "read_file")}
+
+		permit := permitFor(t, vk, nil, map[string]string{"github-id": "github-renamed"}, nil)
+
+		require.Len(t, permit.MCPPermits(), 1)
+		assert.Equal(t, schemas.MCPPermit{Client: "github-id", ClientName: "github-renamed", Tools: []string{"read_file"}}, permit.MCPPermits()[0])
 	})
 
 	t.Run("clients open to every key grant all their tools", func(t *testing.T) {
