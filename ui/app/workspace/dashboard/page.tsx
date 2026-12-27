@@ -376,7 +376,6 @@ export default function DashboardPage() {
 	const [exportScope, setExportScope] = useState<ExportTab | null>(null);
 	// Set when the export menu starts, before exportScope: the PDF flow awaits a frame and a module import first.
 	const [exportBusy, setExportBusy] = useState(false);
-	const handleExportStart = useCallback(() => setExportBusy(true), []);
 	const exportingAll = exportScope === "all";
 	/** True while this tab is part of the running export, so rankings render their uncapped snapshot. */
 	const isExportingTab = (tab: DashboardTab) => exportingAll || exportScope === tab;
@@ -447,8 +446,15 @@ export default function DashboardPage() {
 	const handleCostModelChange = useCallback((model: string) => setUrlState({ cost_model: model }), [setUrlState]);
 	const handleModelGroupByChange = useCallback((groupBy: ModelGroupBy) => setUrlState({ model_group_by: groupBy }), [setUrlState]);
 	// Kept in the URL so the choice survives tab switches, which unmount the User Rankings view, and all-tab exports.
-	const userSource: UserRankingSource | undefined =
+	const urlUserSource: UserRankingSource | undefined =
 		urlState.user_source === "user" || urlState.user_source === "metadata_user" ? urlState.user_source : undefined;
+	// Browser Back and Forward can change the URL while an export runs, so the export keeps the source it started with.
+	const [exportUserSource, setExportUserSource] = useState<UserRankingSource | undefined>(undefined);
+	const userSource = exportBusy ? exportUserSource : urlUserSource;
+	const handleExportStart = useCallback(() => {
+		setExportUserSource(urlUserSource);
+		setExportBusy(true);
+	}, [urlUserSource]);
 	const handleUserSourceChange = useCallback((source: UserRankingSource) => setUrlState({ user_source: source }), [setUrlState]);
 	const handleUsageModelChange = useCallback((model: string) => setUrlState({ usage_model: model }), [setUrlState]);
 	const handleProviderCostProviderChange = useCallback(

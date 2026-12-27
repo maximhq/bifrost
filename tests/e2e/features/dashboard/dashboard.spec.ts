@@ -800,5 +800,27 @@ test.describe('Dashboard user ranking sources', () => {
       expect(text).toContain('extra')
       await expect(metadataButton).toBeEnabled()
     })
+
+    test('keeps the exported source when Back changes the URL', async ({ page }) => {
+      const metadataButton = page.getByTestId('dashboard-user-rankings-metadata_user')
+      await expect(table(page)).toContainText('governance-alice')
+      await metadataButton.click()
+      await expect(page).toHaveURL(/user_source=metadata_user/)
+      await expect(table(page)).toContainText('metadata-bob')
+
+      const csv = exportCSV(page, 'export-csv-current-tab')
+      await started
+      await page.goBack()
+      await expect(page).not.toHaveURL(/user_source=metadata_user/)
+      await expect(metadataButton).toHaveAttribute('aria-pressed', 'true')
+      release()
+
+      const text = await csv
+      expect(text).toContain('metadata-bob')
+      expect(text).toContain('extra')
+      expect(text).not.toContain('governance-alice')
+      // The view follows the URL again once the export is done.
+      await expect(table(page)).toContainText('governance-alice')
+    })
   })
 })
