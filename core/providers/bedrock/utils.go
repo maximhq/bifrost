@@ -220,6 +220,20 @@ func convertBedrockStopReason(stopReason string) string {
 	return stopReason
 }
 
+// bedrockFinishReasonOrDefault returns a mapped finish reason, defaulting an
+// empty one from what the turn produced: tool_calls when it made tool calls,
+// stop otherwise. An empty stopReason carries no information of its own, and
+// an empty finish_reason is not a value OpenAI-shaped clients accept.
+func bedrockFinishReasonOrDefault(mapped string, hasToolCalls bool) string {
+	if mapped != "" {
+		return mapped
+	}
+	if hasToolCalls {
+		return string(schemas.BifrostFinishReasonToolCalls)
+	}
+	return string(schemas.BifrostFinishReasonStop)
+}
+
 // bedrockStopReasonFromIncompleteDetails maps a Responses incomplete reason to the
 // Converse stop reason, for terminal events that carry no explicit stop reason. ok is
 // false for a reason with no Converse equivalent, which must not reach messageStop.

@@ -132,7 +132,7 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 	var reasoningText string
 	var usedStructuredOutputTool bool
 
-	if response.Output.Message != nil {
+	if response.Output != nil && response.Output.Message != nil {
 		for _, contentBlock := range response.Output.Message.Content {
 			// Handle text content
 			if contentBlock.Text != nil && *contentBlock.Text != "" {
@@ -307,6 +307,15 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 		}
 	}
 
+	// A turn with no text and no tool calls (empty content, empty text blocks,
+	// reasoning only, blocks this converter does not surface, or no output at
+	// all) still needs a string content: "" rather than null. A tool-call-only
+	// turn keeps null, which is what OpenAI-shaped clients expect beside
+	// tool_calls.
+	if contentStr == nil && len(contentBlocks) == 0 && len(toolCalls) == 0 {
+		contentStr = schemas.Ptr("")
+	}
+
 	// Create the message content
 	messageContent := schemas.ChatMessageContent{
 		ContentStr:    contentStr,
@@ -350,7 +359,7 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 				StopString: stopSequence,
 			},
 			FinishReason: func() *string {
-				mapped := convertBedrockStopReason(response.StopReason)
+				mapped := bedrockFinishReasonOrDefault(convertBedrockStopReason(response.StopReason), len(toolCalls) > 0)
 				if usedStructuredOutputTool && len(toolCalls) == 0 &&
 					mapped == string(schemas.BifrostFinishReasonToolCalls) {
 					mapped = string(schemas.BifrostFinishReasonStop)

@@ -1177,9 +1177,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 		// Reasoning and tool blocks retain their existing close paths.
 
 	case chunk.StopReason != nil:
-		// Stop reason - track it for the final response
-		stopReason := convertBedrockStopReason(*chunk.StopReason)
-		state.StopReason = &stopReason
+		// Stop reason - track it for the final response. An empty value carries
+		// no information, so it stays unset and the terminal event infers the
+		// reason from the output items instead of reporting "".
+		if *chunk.StopReason != "" {
+			stopReason := convertBedrockStopReason(*chunk.StopReason)
+			state.StopReason = &stopReason
+		}
 		if bedrockStopReasonIsLossy(*chunk.StopReason) {
 			state.NativeStopReason = *chunk.StopReason
 		}

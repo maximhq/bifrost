@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 )
 
@@ -139,5 +140,133 @@ func TestMultiTextBlock_SingleBlockUnchanged(t *testing.T) {
 	}
 	if *content.ContentStr != "just one block" {
 		t.Errorf("content = %q, want %q", *content.ContentStr, "just one block")
+	}
+}
+
+// A Converse response can carry no usable content at all: an empty content
+// array, empty text blocks, reasoning only, blocks this converter does not
+// surface, or no output member. Without tool calls the chat surface still
+// needs a string content ("" rather than null) and a finish_reason, so an
+// empty stopReason defaults from what the turn produced. A tool-call-only
+// turn keeps content null, as OpenAI-shaped clients expect.
+func TestToBifrostChatResponse_EmptyContentAndStopReason(t *testing.T) {
+	tests := []struct {
+		name          string
+		raw           string
+		wantContent   *string // nil means JSON null
+		wantFinish    string
+		wantToolCalls int
+		wantReasoning bool
+	}{
+		{
+			name:        "empty content array and empty stop reason",
+			raw:         `{"output":{"message":{"role":"assistant","content":[]}},"stopReason":"","usage":{"inputTokens":3,"outputTokens":0,"totalTokens":3}}`,
+			wantContent: schemas.Ptr(""),
+			wantFinish:  "stop",
+		},
+		{
+			name:        "only empty text block",
+			raw:         `{"output":{"message":{"role":"assistant","content":[{"text":""}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":0,"totalTokens":3}}`,
+			wantContent: schemas.Ptr(""),
+			wantFinish:  "stop",
+		},
+		{
+			name:          "only reasoning and empty stop reason",
+			raw:           `{"output":{"message":{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"thinking","signature":"sig"}}}]}},"stopReason":"","usage":{"inputTokens":3,"outputTokens":2,"totalTokens":5}}`,
+			wantContent:   schemas.Ptr(""),
+			wantFinish:    "stop",
+			wantReasoning: true,
+		},
+		{
+			name:        "only unhandled block and empty stop reason",
+			raw:         `{"output":{"message":{"role":"assistant","content":[{}]}},"stopReason":"","usage":{"inputTokens":3,"outputTokens":0,"totalTokens":3}}`,
+			wantContent: schemas.Ptr(""),
+			wantFinish:  "stop",
+		},
+		{
+			name:          "only tool use and empty stop reason",
+			raw:           `{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"tool-1","name":"get_weather","input":{"city":"Paris"}}}]}},"stopReason":"","usage":{"inputTokens":3,"outputTokens":4,"totalTokens":7}}`,
+			wantContent:   nil,
+			wantFinish:    "tool_calls",
+			wantToolCalls: 1,
+		},
+		{
+			name:        "missing output and empty stop reason",
+			raw:         `{"stopReason":"","usage":{"inputTokens":3,"outputTokens":0,"totalTokens":3}}`,
+			wantContent: schemas.Ptr(""),
+			wantFinish:  "stop",
+		},
+		{
+			name:        "missing output with end turn",
+			raw:         `{"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":0,"totalTokens":3}}`,
+			wantContent: schemas.Ptr(""),
+			wantFinish:  "stop",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var resp BedrockConverseResponse
+			if err := sonic.Unmarshal([]byte(tt.raw), &resp); err != nil {
+				t.Fatalf("unmarshal fixture: %v", err)
+			}
+
+			bifrostResp, err := resp.ToBifrostChatResponse(context.Background(), "global.anthropic.claude-opus-4-7")
+			if err != nil {
+				t.Fatalf("ToBifrostChatResponse: %v", err)
+			}
+			if bifrostResp == nil || len(bifrostResp.Choices) != 1 {
+				t.Fatalf("expected one choice, got %+v", bifrostResp)
+			}
+			choice := bifrostResp.Choices[0]
+			if choice.FinishReason == nil || *choice.FinishReason != tt.wantFinish {
+				t.Errorf("finish_reason = %v, want %q", choice.FinishReason, tt.wantFinish)
+			}
+			if choice.Message == nil || choice.Message.Content == nil {
+				t.Fatal("assistant message has no content")
+			}
+			content := choice.Message.Content
+			if tt.wantContent == nil {
+				if content.ContentStr != nil || len(content.ContentBlocks) != 0 {
+					t.Errorf("content = %v / %+v, want null for a tool-call-only turn", content.ContentStr, content.ContentBlocks)
+				}
+			} else {
+				if content.ContentStr == nil || *content.ContentStr != *tt.wantContent {
+					t.Errorf("content = %v, want %q", content.ContentStr, *tt.wantContent)
+				}
+				if len(content.ContentBlocks) != 0 {
+					t.Errorf("content blocks = %+v, want none", content.ContentBlocks)
+				}
+			}
+
+			var toolCalls int
+			var reasoning bool
+			if choice.Message.ChatAssistantMessage != nil {
+				toolCalls = len(choice.Message.ChatAssistantMessage.ToolCalls)
+				reasoning = len(choice.Message.ChatAssistantMessage.ReasoningDetails) > 0
+			}
+			if toolCalls != tt.wantToolCalls {
+				t.Errorf("tool calls = %d, want %d", toolCalls, tt.wantToolCalls)
+			}
+			if reasoning != tt.wantReasoning {
+				t.Errorf("reasoning details present = %v, want %v", reasoning, tt.wantReasoning)
+			}
+
+			out, err := sonic.Marshal(bifrostResp)
+			if err != nil {
+				t.Fatalf("marshal response: %v", err)
+			}
+			wireContent := gjson.GetBytes(out, "choices.0.message.content")
+			if tt.wantContent == nil {
+				if wireContent.Type != gjson.Null {
+					t.Errorf("wire content is %s, want JSON null: %s", wireContent.Type, out)
+				}
+			} else if wireContent.Type != gjson.String || wireContent.String() != *tt.wantContent {
+				t.Errorf("wire content is %s %q, want JSON string %q: %s", wireContent.Type, wireContent.String(), *tt.wantContent, out)
+			}
+			if got := gjson.GetBytes(out, "choices.0.finish_reason").String(); got != tt.wantFinish {
+				t.Errorf("wire finish_reason = %q, want %q: %s", got, tt.wantFinish, out)
+			}
+		})
 	}
 }
