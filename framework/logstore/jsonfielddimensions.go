@@ -467,7 +467,7 @@ func (s *RDBLogStore) GetJSONFieldDimensionRankings(ctx context.Context, filters
 		COALESCE(SUM(cost), 0) as total_cost
 	`, groupExpr, src.NameCol)
 
-	currentQuery := src.base(s.ScopedDB(ctx))
+	currentQuery := src.base(s.scopedLogsDB(ctx))
 	currentQuery = s.applyFilters(currentQuery, filters)
 	currentQuery = currentQuery.Where("status IN ?", valueStatuses)
 	currentQuery = currentQuery.Where(notEmpty)
@@ -495,7 +495,7 @@ func (s *RDBLogStore) GetJSONFieldDimensionRankings(ctx context.Context, filters
 		ActualRequests     int64
 		AttributedRequests int64
 	}
-	actualQuery := s.ScopedDB(ctx).Model(&Log{})
+	actualQuery := s.scopedLogsDB(ctx).Model(&Log{})
 	actualQuery = s.applyFilters(actualQuery, filters)
 	actualQuery = actualQuery.Where("status IN ?", terminalLogStatuses)
 	if err := actualQuery.Count(&requestCounts.ActualRequests).Error; err != nil {
@@ -514,7 +514,7 @@ func (s *RDBLogStore) GetJSONFieldDimensionRankings(ctx context.Context, filters
 	}
 
 	{
-		attributedQuery := src.base(s.ScopedDB(ctx))
+		attributedQuery := src.base(s.scopedLogsDB(ctx))
 		attributedQuery = s.applyFilters(attributedQuery, filters)
 		attributedQuery = attributedQuery.Where("status IN ?", valueStatuses)
 		attributedQuery = attributedQuery.Where(notEmpty)
@@ -535,7 +535,7 @@ func (s *RDBLogStore) GetJSONFieldDimensionRankings(ctx context.Context, filters
 		prevFilters.StartTime = &prevStart
 		prevFilters.EndTime = &prevEnd
 
-		prevQuery := src.base(s.ScopedDB(ctx))
+		prevQuery := src.base(s.scopedLogsDB(ctx))
 		prevQuery = s.applyFilters(prevQuery, prevFilters)
 		prevQuery = prevQuery.Where("status IN ?", valueStatuses)
 		prevQuery = prevQuery.Where(notEmpty)

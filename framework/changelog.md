@@ -1,4 +1,5 @@
 - feat: logstore - rank requests by the user label in log metadata
+- fix: logstore - rankings read from log JSON (metadata user, error type, error code, status code, fail reason, guardrail rule and action) leave out hidden request types, as the other rankings do [@kasyap1234](https://github.com/kasyap1234)
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
