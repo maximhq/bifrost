@@ -217,7 +217,7 @@ func TestCatalogMemosKeepUnlistedSpellingsBriefly(t *testing.T) {
 		}
 		_, inProviders := mc.providersForModel.Get(name)
 		_, inTokens := mc.maxOutputTokens.Get(key)
-		_, inCapabilities := mc.capabilities.Get(key)
+		_, inCapabilities := mc.capabilities.Peek(key)
 		if !inProviders || !inTokens || !inCapabilities {
 			t.Fatalf("an answer for %s was not kept at all: providers %v, tokens %v, capabilities %v", name, inProviders, inTokens, inCapabilities)
 		}
