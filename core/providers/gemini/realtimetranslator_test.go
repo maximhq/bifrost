@@ -79,6 +79,29 @@ func liveFind(t *testing.T, frames []json.RawMessage, eventType string) gjson.Re
 	return gjson.Result{}
 }
 
+func liveRequireInProgressItem(t *testing.T, frames []json.RawMessage, eventType, itemType string) gjson.Result {
+	t.Helper()
+	for _, frame := range frames {
+		if gjson.GetBytes(frame, "type").String() != eventType {
+			continue
+		}
+		parsed := gjson.ParseBytes(frame)
+		item := parsed.Get("item")
+		if item.Get("status").String() == "in_progress" && item.Get("type").String() == itemType {
+			return item
+		}
+	}
+	t.Fatalf("no in_progress %s on %s among %v", itemType, eventType, liveEventTypes(frames))
+	return gjson.Result{}
+}
+
+func liveAssertOpenAIEmptyArguments(t *testing.T, item gjson.Result, eventType string) {
+	t.Helper()
+	args := item.Get("arguments")
+	require.Equal(t, gjson.String, args.Type, "%s: arguments must be a JSON string, got %s", eventType, args.Raw)
+	require.Equal(t, "", args.String())
+}
+
 func newLiveTestTranslator(t *testing.T) *liveTranslator {
 	t.Helper()
 	tr, err := newLiveTranslator("gemini-3.8-live")
@@ -413,7 +436,8 @@ func TestLiveTranslatorTextTurn(t *testing.T) {
 	}, liveEventTypes(events))
 
 	for _, eventType := range []string{"response.output_item.added", "conversation.item.added"} {
-		content := liveFind(t, events, eventType).Get("item.content")
+		item := liveRequireInProgressItem(t, events, eventType, "message")
+		content := item.Get("content")
 		require.True(t, content.IsArray() && len(content.Array()) == 0, "%s carries content: [] while in_progress, as OpenAI does; got %s", eventType, content.Raw)
 	}
 	require.Equal(t, "AQADAAQAEgA=", liveFind(t, events, "response.output_audio.delta").Get("delta").String(), "audio passes through untouched")
@@ -910,17 +934,9 @@ func TestLiveTranslatorToolCalls(t *testing.T) {
 		"response.output_item.added", "conversation.item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.output_item.done", "conversation.item.done",
 		"response.done",
 	}, liveEventTypes(events))
-	for _, event := range events {
-		if gjson.GetBytes(event, "type").String() != "conversation.item.added" {
-			continue
-		}
-		item := gjson.GetBytes(event, "item")
-		if item.Get("status").String() != "in_progress" || item.Get("type").String() != "function_call" {
-			continue
-		}
-		arguments := item.Get("arguments")
-		require.True(t, arguments.Exists() && arguments.String() == "", "function_call in_progress carries arguments: \"\", as OpenAI does; got %s", arguments.Raw)
-		break
+	for _, eventType := range []string{"response.output_item.added", "conversation.item.added"} {
+		item := liveRequireInProgressItem(t, events, eventType, "function_call")
+		liveAssertOpenAIEmptyArguments(t, item, eventType)
 	}
 	done := liveFind(t, events, "response.done").Get("response")
 	require.Equal(t, "function_call", done.Get("output.0.type").String())
@@ -1177,6 +1193,32 @@ func BenchmarkLiveTranslatorAudioAppend(b *testing.B) {
 	b.SetBytes(int64(len(event.RawData)))
 	for b.Loop() {
 		if _, err := tr.ToProvider(event); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkLiveTranslatorToolCallFrame measures a Live toolCall frame becoming OpenAI events.
+func BenchmarkLiveTranslatorToolCallFrame(b *testing.B) {
+	frame := json.RawMessage(liveToolCallFrame)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(frame)))
+	for b.Loop() {
+		tr, err := newLiveTranslator("gemini-3.8-live")
+		if err != nil {
+			b.Fatal(err)
+		}
+		session, err := schemas.ParseRealtimeEvent([]byte(`{"type":"session.update","session":{"type":"realtime"}}`))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := tr.ToProvider(session); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := tr.ToClient(json.RawMessage(liveSetupComplete)); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := tr.ToClient(frame); err != nil {
 			b.Fatal(err)
 		}
 	}

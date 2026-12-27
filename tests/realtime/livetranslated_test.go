@@ -136,6 +136,37 @@ func TestLiveTranslated_TextOnlySessionGetsTheTranscriptAsText(t *testing.T) {
 	})
 }
 
+// OpenAI Realtime clients expect content: [] on in_progress assistant messages and arguments: ""
+// on in_progress function_call items in both added-event shapes.
+func TestLiveTranslated_InProgressItemsMatchOpenAIWireFormat(t *testing.T) {
+	eachTranslated(t, func(t *testing.T, target translatedTarget) {
+		vk := createVirtualKey(t, keySpec{})
+		s := openSession(t, dial{vk: vk, query: "model=" + target.model})
+		s.configure(liveSession(liveMarker(), map[string]any{"output_modalities": []string{"text"}}))
+
+		s.client.send(userMessage("Say hello."), responseCreate())
+		textTurn := s.client.until("response.done")
+		for _, eventType := range []string{"response.output_item.added", "conversation.item.added"} {
+			item := requireInProgressItem(t, textTurn, eventType, "message")
+			content := item.Get("content")
+			assert.True(t, content.IsArray(), "%s content", eventType)
+			assert.Empty(t, content.Array(), "%s content", eventType)
+		}
+
+		s.configure(map[string]any{
+			"type": "realtime", "output_modalities": []string{"text"}, "tools": []any{weatherTool},
+		})
+		s.client.send(userMessage("What is the weather in Paris? Use the get_weather function."), responseCreate())
+		toolTurn := s.client.until("response.done")
+		for _, eventType := range []string{"response.output_item.added", "conversation.item.added"} {
+			item := requireInProgressItem(t, toolTurn, eventType, "function_call")
+			args := item.Get("arguments")
+			assert.Equal(t, gjson.String, args.Type, "%s arguments type", eventType)
+			assert.Equal(t, "", args.Str, "%s arguments", eventType)
+		}
+	})
+}
+
 // The settings of a session.update become Live's setup, which Live fixes when the connection opens.
 func TestLiveTranslated_SessionUpdateBecomesTheSetup(t *testing.T) {
 	requireFake(t)
