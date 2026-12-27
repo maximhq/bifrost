@@ -214,3 +214,23 @@ func TestSSEInjectedStatusReachesTheClient(t *testing.T) {
 		t.Errorf("a refused stream must not create a session, got %d", got)
 	}
 }
+
+// TestSSEHangHoldsTheStreamOpen checks that an unscoped hang leaves a client that opened the stream
+// without an answer until its own deadline, and that a hang scoped to a method spares the stream.
+func TestSSEHangHoldsTheStreamOpen(t *testing.T) {
+	fleet, srv := sseFleet(t, chaosmock.Tool{Name: "alpha_one"})
+	srv.SetFaults(chaosmock.Faults{Hang: chaosmock.Duration(time.Minute)})
+	c, err := client.NewSSEMCPClient(fleet.SSEURL("alpha"))
+	if err != nil {
+		t.Fatalf("failed to create SSE client: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.Start(ctx); err == nil {
+		t.Fatal("the stream was answered while the server hangs")
+	}
+
+	srv.SetFaults(chaosmock.Faults{Hang: chaosmock.Duration(time.Minute), Methods: []string{chaosmock.MethodToolsCall}})
+	connectSSE(t, fleet.SSEURL("alpha"))
+}

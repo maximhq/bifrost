@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { renderBuiltUrl } from "./lib/utils/builtUrl";
+import { hoistBuiltUrlBasePath, renderBuiltUrl } from "./lib/utils/builtUrl";
 import { devServerProxy } from "./viteDevProxy";
 import { precompress } from "./vitePrecompress";
 
@@ -37,6 +37,20 @@ export default defineConfig({
 		}),
 		react(),
 		tailwindcss(),
+		{
+			name: "hoist-built-url-base-path",
+			enforce: "post",
+			generateBundle: {
+				order: "post",
+				handler(_options, bundle) {
+					for (const item of Object.values(bundle)) {
+						if (item.type === "chunk") {
+							item.code = hoistBuiltUrlBasePath(item.code);
+						}
+					}
+				},
+			},
+		},
 		// Brotli and gzip copies of each text asset; the Go server sends one when the browser accepts it.
 		precompress(),
 	],
@@ -71,6 +85,20 @@ export default defineConfig({
 	build: {
 		outDir: "out",
 		emptyOutDir: true,
+		rolldownOptions: {
+			output: {
+				codeSplitting: {
+					minSize: 20_000,
+					groups: [
+						{
+							name: "react-vendor",
+							test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+							priority: 30,
+						},
+					],
+				},
+			},
+		},
 	},
 	experimental: {
 		// Resolve chunk and asset URLs against the runtime base path; see lib/utils/builtUrl.ts.
