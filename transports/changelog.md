@@ -85,11 +85,19 @@
 
 ## ⚠️ Breaking Changes
 
-- **Pricing and model parameter sync** - Zero disables automatic downloads. Manual sync reports failure if either feed fails or is skipped.
+- **Automatic datasheet sync** - A zero `pricing_sync_interval` disables automatic pricing and model parameter downloads.
   <Warning>
-  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Update callers of `POST /api/pricing/force-sync` to handle HTTP 500 when either feed fails or is skipped. Earlier versions could return success after a failed pricing download if stored prices were available. One feed can still be saved before the other fails.
+  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Clients that set an automatic interval through `PUT /api/config` must use a value from `3600` to `9223372036` seconds.
+  </Warning>
 
-  Go implementations of `handlers.ConfigManager` must update `ForceReloadPricing` to accept `(context.Context, ...modelcatalog.PricingCommitFunc)` and forward the optional callback so the request records each committed feed. Direct callers can still pass only the context.
+- **Manual sync HTTP response** - `POST /api/pricing/force-sync` returns HTTP 500 if either feed fails or is skipped.
+  <Warning>
+  Update API clients to handle HTTP 500 even when stored prices are available. Earlier versions could report success after a failed download. One feed can still be saved before the other fails.
+  </Warning>
+
+- **Go pricing manager interface** - `handlers.ConfigManager.ForceReloadPricing` now accepts an optional commit callback.
+  <Warning>
+  Custom managers must implement `ForceReloadPricing(context.Context, ...modelcatalog.PricingCommitFunc) error` and forward the callback so the request records each committed feed. Direct callers can still pass only the context.
   </Warning>
 
 ## 🐞 Fixed
