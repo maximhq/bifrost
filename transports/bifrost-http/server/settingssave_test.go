@@ -520,6 +520,25 @@ func withSettingsSaveCatalog(t *testing.T, s *BifrostHTTPServer, store configsto
 	return failing
 }
 
+func TestFrameworkSettingsManualPricingSyncCallback(t *testing.T) {
+	silenceSettingsSaveLoggers(t)
+	s, _, store := settingsSaveServer(t, "", "framework_configs")
+	withSettingsSaveCatalog(t, s, store)
+	var manager handlers.ConfigManager = s
+	require.NoError(t, manager.ForceReloadPricing(t.Context()))
+
+	var commits [][2]bool
+	record := func(pricing, params bool) {
+		commits = append(commits, [2]bool{pricing, params})
+	}
+	require.Error(t, manager.ForceReloadPricing(t.Context(), record, record))
+	require.Empty(t, commits)
+	require.NoError(t, manager.ForceReloadPricing(t.Context(), record))
+	require.Len(t, commits, 2)
+	require.NotEqual(t, commits[0][0], commits[0][1])
+	require.Equal(t, [2]bool{true, true}, commits[1])
+}
+
 func TestFrameworkSettingsManualPricingSyncWhenDisabled(t *testing.T) {
 	silenceSettingsSaveLoggers(t)
 	s, r, store := settingsSaveServer(t, "", "framework_configs")

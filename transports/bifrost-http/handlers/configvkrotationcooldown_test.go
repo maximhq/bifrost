@@ -50,8 +50,8 @@ func (m stubConfigManager) ReloadFrameworkConfig(ctx context.Context, opts ...li
 	return m.config.RefreshFrameworkSettings(ctx, opts...)
 }
 
-// ForceReloadPricingWithCommit does nothing.
-func (stubConfigManager) ForceReloadPricingWithCommit(context.Context, modelcatalog.PricingCommitFunc) error {
+// ForceReloadPricing does nothing.
+func (stubConfigManager) ForceReloadPricing(context.Context, ...modelcatalog.PricingCommitFunc) error {
 	return nil
 }
 

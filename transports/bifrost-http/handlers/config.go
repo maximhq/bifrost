@@ -105,7 +105,8 @@ type ConfigManager interface {
 	ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ReloadFrameworkConfig re-reads the framework settings record and restarts the refreshers from it.
 	ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error
-	ForceReloadPricingWithCommit(ctx context.Context, onCommit modelcatalog.PricingCommitFunc) error
+	// ForceReloadPricing refreshes both datasheets and reports each write to the optional commit callback.
+	ForceReloadPricing(ctx context.Context, onCommit ...modelcatalog.PricingCommitFunc) error
 	// ReloadProxyConfig re-reads the global proxy settings record and rebuilds the outbound
 	// clients, providers and relays from it.
 	ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error
@@ -1528,7 +1529,7 @@ func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
 			audit.SetAfter(after)
 		}
 	}
-	if err := h.manager.ForceReloadPricingWithCommit(syncCtx, onCommit); err != nil {
+	if err := h.manager.ForceReloadPricing(syncCtx, onCommit); err != nil {
 		if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
 			after["pricing_reload_failed"] = true
 			audit.SetAfter(after)

@@ -26,10 +26,7 @@
 
 ## ✨ Features
 
-- **Manual datasheet sync** - Set `pricing_sync_interval` to `0` for manual sync only or to a value from `3600` to `9223372036` seconds for automatic sync. [@Constantine3](https://github.com/Constantine3)
-  <Warning>
-  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Update callers of `POST /api/pricing/force-sync` to handle HTTP 500 when either feed fails or is skipped. Earlier versions could return success after a failed pricing download if stored prices were available. One feed can still be saved before the other fails.
-  </Warning>
+- **Manual datasheet sync** - Set `pricing_sync_interval` to `0` for manual sync only or to a value from `3600` to `9223372036` seconds for automatic sync. See Breaking Changes. (thanks [@Constantine3](https://github.com/Constantine3)!)
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
@@ -85,6 +82,15 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+
+## ⚠️ Breaking Changes
+
+- **Pricing and model parameter sync** - Zero disables automatic downloads. Manual sync reports failure if either feed fails or is skipped.
+  <Warning>
+  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Update callers of `POST /api/pricing/force-sync` to handle HTTP 500 when either feed fails or is skipped. Earlier versions could return success after a failed pricing download if stored prices were available. One feed can still be saved before the other fails.
+
+  Go implementations of `handlers.ConfigManager` must update `ForceReloadPricing` to accept `(context.Context, ...modelcatalog.PricingCommitFunc)` and forward the optional callback so the request records each committed feed. Direct callers can still pass only the context.
+  </Warning>
 
 ## 🐞 Fixed
 

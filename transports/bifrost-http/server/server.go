@@ -2238,18 +2238,21 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 	wg.Wait()
 }
 
-// ForceReloadPricing preserves the committed feed results when a local reload fails.
-func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context) error {
-	return s.ForceReloadPricingWithCommit(ctx, nil)
-}
-
-// ForceReloadPricingWithCommit reports each saved feed to the request's audit record.
-func (s *BifrostHTTPServer) ForceReloadPricingWithCommit(ctx context.Context, onCommit modelcatalog.PricingCommitFunc) error {
+// ForceReloadPricing refreshes both datasheets. An optional callback reports
+// each committed feed before the local reload, even if that reload fails.
+func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context, callbacks ...modelcatalog.PricingCommitFunc) error {
 	if s.Config == nil {
 		return fmt.Errorf("server config not initialized")
 	}
 	if s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
+	}
+	if len(callbacks) > 1 {
+		return fmt.Errorf("pricing sync accepts at most one commit callback")
+	}
+	var onCommit modelcatalog.PricingCommitFunc
+	if len(callbacks) == 1 {
+		onCommit = callbacks[0]
 	}
 	err := s.Config.ModelCatalog.ForceReloadPricingWithCommit(ctx, onCommit)
 	if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
