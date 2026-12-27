@@ -2198,6 +2198,14 @@ const CONN21 = folder("CONN-21 STDIO create guards", "Setup: a STDIO client brid
   notKept("CONN-21", "conn21-bin"),
 ]);
 
+const CONN32_CLIENT = stdioClient("conn32-c", "conn32", "alpha");
+const CONN32 = folder("CONN-32 STDIO host environment references", "Setup: alpha (echo_tool, add_tool) and a STDIO client with a host PATH reference, an inline value containing an equals sign and an empty inline value.", [
+  ...freshServer("CONN-32", "alpha", ["echo_tool", "add_tool"]),
+  createClient("CONN-32", { ...CONN32_CLIENT, stdio_config: { ...CONN32_CLIENT.stdio_config, envs: ["PATH", "X=inline=value", "Y="] } }, "create the STDIO client with mixed environment entries"),
+  getClient("CONN-32", "conn32-c", "the STDIO client is healthy and lists alpha's tools", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])]),
+  deleteClient("CONN-32", "conn32-c"),
+]);
+
 // ================================================================ EP slugs, credentials and auth modes
 
 const wwwPresent = () => A.custom("WWW-Authenticate is present", ["pm.expect(pm.response.headers.get('WWW-Authenticate'), 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;"]);
@@ -10275,6 +10283,45 @@ const FAIL28 = folder("FAIL-28 Upstream needs a client capability", "Setup: flee
   deleteClient("FAIL-28", "fail28-c"),
 ]);
 
+// FAIL29_MARKER stands for a credential in a server's URL: it names the fleet server, so it is in the URL's path, and
+// is a query value too. The client is named without it.
+const FAIL29_MARKER = "fail29-url-secret";
+const FAIL29_KINDS = [
+  ["call", "HTTP per call", httpClient, "mcp", { needs_session_stickiness: false, tool_sync_interval: "2s" }],
+  ["kept", "HTTP sticky", httpClient, "mcp", { needs_session_stickiness: true }],
+  ["sse", "SSE", sseClient, "sse", {}],
+];
+const fail29NoMarker = A.custom("the answer does not hold the URL's marker", [`pm.expect(pm.response.text()).to.not.include(${lit(FAIL29_MARKER)});`]);
+// fail29LastFailure checks the client is unstable, with a last failure at stage that says something and not the marker.
+const fail29LastFailure = (id, title, stage) => getClient("FAIL-29", id, title, [clientState("unstable"), clientField("last_failure.stage", stage), A.custom("last_failure has a message without the URL's marker", [
+  "var failure = pm.response.json().clients[0].last_failure || {};",
+  "pm.expect(failure.message, 'last_failure: ' + JSON.stringify(failure)).to.be.a('string').and.not.equal('');",
+  `pm.expect(JSON.stringify(failure)).to.not.include(${lit(FAIL29_MARKER)});`,
+])], { pre: waitForClient(id, "c.state === 'unstable'", 80) });
+const FAIL29 = folder("FAIL-29 A failed connection never shows the server's URL", `Setup: fleet server ${FAIL29_MARKER} (echo_tool), whose name is in the path of every client's URL and in its query (?key=${FAIL29_MARKER}); an HTTP per-call (tool_sync_interval 2s), an HTTP sticky and an SSE client on it, one at a time, tools_to_execute ["*"]; the server refuses connections at the create, and again once the client is healthy.`, FAIL29_KINDS.flatMap(([kind, label, client, endpoint, over]) => {
+  const id = `fail29-${kind}`;
+  const cfg = client(id, `fail29_${kind}`, FAIL29_MARKER, { connection_string: `${CHAOS}/s/${FAIL29_MARKER}/${endpoint}?key=${FAIL29_MARKER}`, tools_to_execute: ["*"], ...over });
+  const refuse = (title) => mockPost("FAIL-29", FAIL29_MARKER, "faults", title, { faults: { refuse: true } });
+  return [
+    ...freshServer("FAIL-29", FAIL29_MARKER, ["echo_tool"]),
+    refuse(`setup: the server refuses connections (${label})`),
+    refusedCreate("FAIL-29", `${label}: create a client the server refuses`, cfg, "", [fail29NoMarker]),
+    mockPost("FAIL-29", FAIL29_MARKER, "faults/clear", "setup: the server accepts connections again"),
+    createClient("FAIL-29", cfg, `setup: create the ${label} client`),
+    getClient("FAIL-29", id, `setup: the ${label} client is healthy`, [clientState("healthy")]),
+    refuse("setup: the server refuses connections to the healthy client"),
+    // A per-call client holds no connection to reconnect: its next check fails instead.
+    ...(kind === "call" ? [fail29LastFailure(id, `${label}: the failed check is the last failure`, "tool_discovery")] : [
+      request("FAIL-29", `${label}: reconnect`, "POST", `/api/mcp/client/${id}/reconnect`, { asserts: [A.skip(A.status(422)), A.msgContains("Failed to reconnect MCP client: "), fail29NoMarker] }),
+      fail29LastFailure(id, `${label}: the failed reconnect is the last failure`, "connect"),
+    ]),
+    execTool("FAIL-29", `${label}: execute echo_tool`, `fail29_${kind}-echo_tool`, [A.status(400), fail29NoMarker], { headers: [reqId(`${id}-r`)] }),
+    logRow("FAIL-29", `${label}: the failed call's log entry`, `${id}-r`, [rowIs("status", "error"), rowIs("tool_name", "echo_tool"), fail29NoMarker]),
+    mockPost("FAIL-29", FAIL29_MARKER, "faults/clear", "teardown: clear the server's faults"),
+    deleteClient("FAIL-29", id),
+  ];
+}));
+
 // ================================================================ GOV-36 every surface agrees for every grant
 
 // Four fleet servers serve echo and add each. g36a is not allowed by default; g36b and g36g are, and
@@ -12130,6 +12177,28 @@ const ADM95 = folder("ADM-95 A refresh that loses to a header edit keeps the edi
   }),
   gatesClear("ADM-95", "adm95"),
   deleteClient("ADM-95", "adm95-k"),
+]);
+
+const ADM96 = folder("ADM-96 Reconnect to an SSE server that stops answering", "Setup: admin credentials; SSE clients on adm96a and adm96b (echo_tool each); adm96a then accepts every connection and holds it for 45s without an answer. A connection attempt waits 30s for the stream to open.", [
+  ...["adm96a", "adm96b"].flatMap((name) => [
+    ...freshServer("ADM-96", name, ["echo_tool"]),
+    createClient("ADM-96", { client_id: `${name}-c`, name: `${name}_c`, connection_type: "sse", connection_string: `${CHAOS}/s/${name}/sse`, auth_type: "none", tools_to_execute: ["*"] }),
+    getClient("ADM-96", `${name}-c`, `control: ${name}'s client is healthy`, [clientState("healthy")]),
+  ]),
+  mockPost("ADM-96", "adm96a", "faults", "setup: adm96a holds every request for 45s", { faults: { hang: "45s" } }),
+  request("ADM-96", "reconnect adm96a's client", "POST", "/api/mcp/client/adm96a-c/reconnect", { asserts: [
+    A.skip(A.status(422)),
+    A.custom("the reconnect fails, saying the server gave no answer within 30s", ["pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.be.at.least(400);", "pm.expect(pm.response.json().error.message).to.include('no answer within 30s');"]),
+    responseTime(30000, 42000),
+  ] }),
+  rpc("ADM-96", "adm96b's client, connected more than 30s ago, still answers a tool call", call("adm96b_c-echo_tool", { text: "hi" }), { asserts: [A.status(200), A.custom("the call returned a result", ["pm.expect(pm.response.json().result && !pm.response.json().result.isError, 'body: ' + pm.response.text()).to.equal(true);"])] }),
+  getClient("ADM-96", "adm96a-c", "adm96a's client is unstable, its last failure the reconnect that got no answer", [clientState("unstable"), clientField("last_failure.stage", "connect"),
+    A.custom("last_failure.message says the server gave no answer within 30s", ["pm.expect((pm.response.json().clients[0].last_failure || {}).message, 'body: ' + pm.response.text()).to.include('no answer within 30s');"])]),
+  mockPost("ADM-96", "adm96a", "faults/clear", "adm96a answers again", {}),
+  request("ADM-96", "reconnect adm96a's client again", "POST", "/api/mcp/client/adm96a-c/reconnect", { asserts: [A.status(200), A.jsonMessage("MCP client reconnected successfully")] }),
+  getClient("ADM-96", "adm96a-c", "adm96a's client is healthy", [clientState("healthy"), toolNamesAre(["echo_tool"])]),
+  deleteClient("ADM-96", "adm96a-c"),
+  deleteClient("ADM-96", "adm96b-c"),
 ]);
 
 // FETCH_SITE_OTHER_SITE is the Sec-Fetch-Site value a browser sends for a request a page on another site made.
@@ -15878,9 +15947,9 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95, ADM96]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, GO34, GO36]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, CONN32, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
@@ -15888,7 +15957,7 @@ const collection = {
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
-    section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
+    section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28, FAIL29]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),

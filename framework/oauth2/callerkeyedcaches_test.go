@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/require"
@@ -17,12 +16,12 @@ import (
 func TestCrossAppAccessGrantsLeaveWithTheirUser(t *testing.T) {
 	t.Run("Cross App Access grants", func(t *testing.T) {
 		live := testLiveStore(t)
-		provider, err := NewOAuth2Provider(newCountingConfigStore(), live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		grants, err := newIDJAGGrantCache(live, func(context.Context, idjagGrantRequest) (*idjagGrant, error) {
+			return &idjagGrant{assertion: "assertion", expiresAt: time.Now().Add(time.Hour)}, nil
+		})
 		require.NoError(t, err)
 		hold := func(key idjagGrantKey) {
-			_, err := provider.idjagGrants.issue(context.Background(), key, func() (*idjagGrant, error) {
-				return &idjagGrant{assertion: "assertion", expiresAt: time.Now().Add(time.Hour)}, nil
-			})
+			_, err := grants.issue(context.Background(), idjagGrantRequest{key: key})
 			require.NoError(t, err)
 		}
 		hold(idjagGrantKey{userID: "alice", clientID: "mcp-1"})
@@ -32,10 +31,10 @@ func TestCrossAppAccessGrantsLeaveWithTheirUser(t *testing.T) {
 		live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "alice"))
 
 		for _, client := range []string{"mcp-1", "mcp-2"} {
-			_, held := provider.idjagGrants.load(idjagGrantKey{userID: "alice", clientID: client})
+			_, held := grants.held(idjagGrantKey{userID: "alice", clientID: client})
 			require.False(t, held, "the removed user's grant on %s is exchanged again", client)
 		}
-		_, held := provider.idjagGrants.load(idjagGrantKey{userID: "bob", clientID: "mcp-1"})
+		_, held := grants.held(idjagGrantKey{userID: "bob", clientID: "mcp-1"})
 		require.True(t, held, "another user's grant stays")
 	})
 }

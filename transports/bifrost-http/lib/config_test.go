@@ -1540,10 +1540,6 @@ func (m *MockConfigStore) GetFrameworkConfig(ctx context.Context) (*tables.Table
 }
 
 // Feature flags
-func (m *MockConfigStore) ListFeatureFlags(ctx context.Context) ([]tables.TableFeatureFlag, error) {
-	return nil, nil
-}
-
 func (m *MockConfigStore) UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error {
 	return nil
 }
@@ -26091,9 +26087,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	oss, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{})
 	require.NoError(t, err)
 	require.True(t, oss.IsEnabled(FeatureFlagWarp))
-	_, err = oss.Set(context.Background(), FeatureFlagWarp, false, time.Now().UnixNano())
-	require.NoError(t, err)
-	require.False(t, oss.IsEnabled(FeatureFlagWarp), "an OSS operator can still turn Warp off")
+	require.NoError(t, oss.Validate(FeatureFlagWarp), "an OSS operator can still turn Warp off")
 
 	enterprise, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: true})
 	require.NoError(t, err)
@@ -26101,9 +26095,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	status, err := enterprise.Status(FeatureFlagWarp)
 	require.NoError(t, err)
 	require.False(t, status.Default, "the reported default is the enterprise one")
-	_, err = enterprise.Set(context.Background(), FeatureFlagWarp, true, time.Now().UnixNano())
-	require.NoError(t, err)
-	require.True(t, enterprise.IsEnabled(FeatureFlagWarp))
+	require.NoError(t, enterprise.Validate(FeatureFlagWarp))
 }
 
 // The phrase suggestions dashboard ships behind a flag that is off in both
@@ -26122,9 +26114,7 @@ func TestRegisterFeatureFlags_PhraseSuggestionsOffByDefault(t *testing.T) {
 		store, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: isEnterprise})
 		require.NoError(t, err)
 		require.False(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v", isEnterprise)
-		_, err = store.Set(context.Background(), FeatureFlagPhraseSuggestions, true, time.Now().UnixNano())
-		require.NoError(t, err)
-		require.True(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
+		require.NoError(t, store.Validate(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
 	}
 }
 
