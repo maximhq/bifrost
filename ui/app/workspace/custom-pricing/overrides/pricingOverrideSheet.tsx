@@ -214,6 +214,8 @@ interface PricingOverrideDrawerProps {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	editingOverride?: PricingOverride | null;
+	// Prefills the create form from an existing override. Saving always creates a new one.
+	duplicateSource?: PricingOverride | null;
 	scopeLock?: {
 		scopeKind: PricingOverrideScopeKind;
 		userID?: string;
@@ -251,7 +253,14 @@ function isCompleteScopeLock(scopeLock?: PricingOverrideDrawerProps["scopeLock"]
 	}
 }
 
-export default function PricingOverrideSheet({ open, onOpenChange, editingOverride, scopeLock, onSaved }: PricingOverrideDrawerProps) {
+export default function PricingOverrideSheet({
+	open,
+	onOpenChange,
+	editingOverride,
+	duplicateSource,
+	scopeLock,
+	onSaved,
+}: PricingOverrideDrawerProps) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const { t: tObs } = useTranslation("observability");
@@ -285,7 +294,12 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 	const pricingValues = watch("pricingValues");
 	const preservedPatch = watch("preservedPatch");
 
-	const shouldLockScope = useMemo(() => !editingOverride && isCompleteScopeLock(scopeLock), [editingOverride, scopeLock]);
+	// The override the form is filled from. Only editingOverride decides whether a
+	// save updates or creates.
+	const sourceOverride = editingOverride ?? duplicateSource;
+
+	// A duplicate keeps the scope of its source, so the list's filter must not lock it.
+	const shouldLockScope = useMemo(() => !sourceOverride && isCompleteScopeLock(scopeLock), [sourceOverride, scopeLock]);
 
 	// Registered by the downstream build at module load; undefined in builds
 	// without a user directory, which hides the "User" scope root.
@@ -314,8 +328,10 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 
 		jsonEditingRef.current = false;
 		setJSONError(undefined);
-		if (editingOverride) {
-			const state = toFormState(editingOverride);
+		if (sourceOverride) {
+			const state = toFormState(sourceOverride);
+			// An unnamed source stays unnamed, so the required check asks for a name.
+			if (!editingOverride && state.name) state.name = tc("copyOfName", { name: state.name });
 			// For provider_key scopes, provider_id is not stored in the DB (it's implicit from
 			// the key). Derive it from providerKeyOptions so the provider selector renders and
 			// the filtered key list shows the pre-selected key correctly.
@@ -345,19 +361,19 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 			return;
 		}
 		reset(defaultFormState);
-	}, [open, editingOverride, scopeLock, shouldLockScope, providerKeyOptions, reset]);
+	}, [open, editingOverride, sourceOverride, scopeLock, shouldLockScope, providerKeyOptions, reset, tc]);
 
-	// When providerKeyOptions loads after the sheet is already open in edit mode,
+	// When providerKeyOptions loads after the sheet is already open on an existing override,
 	// backfill the derived providerID without resetting the rest of the form.
 	useEffect(() => {
-		if (!open || !editingOverride) return;
+		if (!open || !sourceOverride) return;
 		const currentProviderID = getValues("providerID");
 		const currentProviderKeyID = getValues("providerKeyID");
 		if (currentProviderID || !currentProviderKeyID) return;
 		const match = providerKeyOptions.find((k) => k.id === currentProviderKeyID);
 		if (!match) return;
 		setValue("providerID", match.providerName);
-	}, [providerKeyOptions, open, editingOverride, getValues, setValue]);
+	}, [providerKeyOptions, open, sourceOverride, getValues, setValue]);
 
 	const resolvedScopeKind = useMemo(() => {
 		if (shouldLockScope && scopeLock?.scopeKind) return scopeLock.scopeKind;
@@ -679,7 +695,7 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 																		clearErrors("userID");
 																	}}
 																	fallbackOption={
-																		editingOverride?.user_id ? { value: editingOverride.user_id, label: editingOverride.user_id } : null
+																		sourceOverride?.user_id ? { value: sourceOverride.user_id, label: sourceOverride.user_id } : null
 																	}
 																/>
 															) : (
@@ -721,8 +737,8 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 																	clearErrors("virtualKeyID");
 																}}
 																fallbackOption={
-																	editingOverride?.virtual_key_id
-																		? { value: editingOverride.virtual_key_id, label: editingOverride.virtual_key_id }
+																	sourceOverride?.virtual_key_id
+																		? { value: sourceOverride.virtual_key_id, label: sourceOverride.virtual_key_id }
 																		: null
 																}
 																placeholder={t("customPricing.selectVirtualKey")}
@@ -936,7 +952,7 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 											<span className="text-muted-foreground text-xs font-normal">{t("customPricing.usdPerUnit")}</span>
 										</FormLabel>
 										<PricingFieldSelector
-											key={open ? (editingOverride?.id ?? "new") : "closed"}
+											key={open ? (sourceOverride?.id ?? "new") : "closed"}
 											values={field.value}
 											errors={pricingFieldErrors}
 											selectedRequestTypes={requestTypes}

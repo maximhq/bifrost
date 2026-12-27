@@ -8,6 +8,8 @@
 	"confirm": "확인",
 	"delete": "삭제",
 	"edit": "편집",
+	"duplicate": "복제",
+	"copyOfName": "{{name}} (복사본)",
 	"create": "만들기",
 	"close": "닫기",
 	"retry": "다시 시도",
