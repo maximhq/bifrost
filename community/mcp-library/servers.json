@@ -2537,6 +2537,25 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Equibles",
+      "description": "Connect AI tools to Equibles for stock market research: SEC filings and full-text search, financial statements, earnings call transcripts, analyst estimates, 13F holdings, insider and congressional trades, short interest, options, and prices. Some tools write to the signed-in user's own portfolios and watchlists. An Equibles account is required; the free plan includes 100 requests per day. Hosted remotely by Equibles.",
+      "category": "Finance",
+      "connection_type": "http",
+      "connection_url": "https://mcp.equibles.com/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://equibles.com/docs/mcp",
+      "publisher": "Equibles",
+      "tags": [
+        "equibles",
+        "stocks",
+        "financial-data",
+        "sec-filings",
+        "earnings",
+        "finance"
+      ],
+      "icon_url": "https://equibles.com/favicon/favicon/android-chrome-192x192.png"
     }
   ]
 }
