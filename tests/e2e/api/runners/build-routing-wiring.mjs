@@ -812,7 +812,9 @@ function expandScenario(sc) {
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
 
-function subscriptionRefusals(blocked) {
+// subscriptionRoutes sends a Claude Code subscription request for Haiku, unstreamed and streamed,
+// each expecting the answer given.
+function subscriptionRoutes(expected, label) {
   return [false, true].map((stream) => ({
     type: "route",
     endpoint: "anthropic",
@@ -823,11 +825,28 @@ function subscriptionRefusals(blocked) {
       { key: "user-agent", value: "claude-cli/2.9.0 (external, cli)" },
       { key: "authorization", value: "Bearer sk-ant-oat01-routing-harness-not-a-real-token" },
     ],
+    ...expected,
+    label: `${stream ? "streaming" : "non-streaming"} subscription request ${label}`,
+  }));
+}
+
+function subscriptionRefusals(blocked) {
+  return subscriptionRoutes({
     expectStatus: 403,
     expectErrorType: "permission_error",
     expectErrorSubstr: `${blocked} is not allowed for virtual key 'catwiring-rtvk-anthropic-subscription-vk-refusal-{{run_id}}'`,
-    label: `${stream ? "streaming" : "non-streaming"} subscription request blocked by VK (403): ${blocked}`,
-  }));
+  }, `blocked by VK (403): ${blocked}`);
+}
+
+// The harness's subscription token is not a real one, so a request the VK permits gets as far as
+// Anthropic and comes back with Anthropic's own 401.
+function subscriptionReachesAnthropic() {
+  return subscriptionRoutes({
+    expectStatus: 401,
+    expectErrorType: "authentication_error",
+    expectErrorSubstr: "OAuth access token is invalid",
+    expectHeaderProviderRef: "self",
+  }, "permitted by VK reaches Anthropic, which refuses the token (401)");
 }
 
 const SCENARIOS = [
@@ -1221,13 +1240,15 @@ const SCENARIOS = [
   {
     id: "anthropic-subscription-vk-refusal",
     title: "A Claude Code subscription request for a model its VK does not permit is refused by the VK",
-    description: "Anthropic is configured without keys. A subscription request on /anthropic with a fresh VK is refused for the provider. After the VK allows only Sonnet, the same Haiku request is refused for the model. Both refusals name the VK and return a 403 permission_error before streaming starts.",
+    description: "Anthropic is configured without keys. A subscription request on /anthropic with a fresh VK is refused for the provider. After the VK allows only Sonnet, the same Haiku request is refused for the model. Both refusals name the VK and return a 403 permission_error before streaming starts. Once the VK allows Haiku again, the next request reaches Anthropic, which refuses the made-up token with its own 401.",
     steps: [
       { type: "addProvider", providerKind: "standard", providerType: "anthropic", keys: [] },
       { type: "createVK", providerConfigs: [] },
       ...subscriptionRefusals("Provider 'anthropic'"),
       { type: "updateVK", providerConfigs: [{ providerRef: "self", allowedModels: [PROVIDERS.anthropic.altModel] }], expectStatus: 200, label: "allow only Sonnet on anthropic" },
       ...subscriptionRefusals(`Model '${PROVIDERS.anthropic.model}'`),
+      { type: "updateVK", providerConfigs: [{ providerRef: "self", allowedModels: [PROVIDERS.anthropic.altModel, PROVIDERS.anthropic.model] }], expectStatus: 200, label: "allow Haiku again on anthropic" },
+      ...subscriptionReachesAnthropic(),
       { type: "cleanup" },
     ],
   },
