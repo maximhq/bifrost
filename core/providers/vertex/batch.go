@@ -149,6 +149,7 @@ func parseVertexJobAPIError(resp *fasthttp.Response, op string) *schemas.Bifrost
 	}
 	bifrostErr := providerUtils.NewProviderAPIError(msg, nil, statusCode, nil, nil)
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 

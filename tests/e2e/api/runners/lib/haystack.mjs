@@ -48,6 +48,18 @@ export function buildHaystack(item, ancestorNames) {
   ).toLowerCase();
 }
 
+// taggedProviderOf returns the provider named by a [PROVIDER:<name>] tag on the item or its nearest
+// tagged folder, lowercased, or undefined. A tag pins a row whose names, URLs and models mention other
+// providers (an openai_config setup row for fireworks) to the one provider it calls.
+export function taggedProviderOf(item, ancestorNames) {
+  const names = [item?.name, ...[...(ancestorNames || [])].reverse()];
+  for (const name of names) {
+    const m = String(name || "").match(/\[PROVIDER:([a-z0-9_-]+)\]/i);
+    if (m) return m[1].toLowerCase();
+  }
+  return undefined;
+}
+
 // declaredProviderOf returns the provider a request names in a "provider" form field (multipart or
 // urlencoded) or "provider" query parameter, lowercased, or undefined. Files API calls on
 // /openai/v1/files carry their real provider there ("azure", "gemini"), while their URL matches the

@@ -291,9 +291,12 @@ func (p *JsonParserPlugin) deepCopyBifrostChatResponse(original *schemas.Bifrost
 // deepCopyBifrostResponseChoice creates a deep copy of BifrostResponseChoice
 func (p *JsonParserPlugin) deepCopyBifrostResponseChoice(original schemas.BifrostResponseChoice) schemas.BifrostResponseChoice {
 	result := schemas.BifrostResponseChoice{
-		Index:        original.Index,
-		FinishReason: original.FinishReason,
-		LogProbs:     original.LogProbs,
+		Index:                original.Index,
+		FinishReason:         original.FinishReason,
+		LogProbs:             original.LogProbs,
+		ContentFilterResults: original.ContentFilterResults,
+		StopSequence:         original.StopSequence,
+		StopDetails:          original.StopDetails,
 	}
 
 	// Deep copy ChatStreamResponseChoice if it exists (this is what we modify)

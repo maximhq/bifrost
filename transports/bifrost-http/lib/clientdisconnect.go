@@ -6,12 +6,14 @@ import (
 	"net"
 	"syscall"
 	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // DefaultClientDisconnectPollInterval is how often an in-flight request's
 // client socket is peeked for a close while the handler is still waiting on
-// core (header wait on the upstream, retry backoff). Requests that finish
-// sooner than this never pay for a peek.
+// core (header wait on the upstream, retry backoff). Retries, fallbacks and kept-alive
+// unary completions can also check the socket between ticks.
 const DefaultClientDisconnectPollInterval = 500 * time.Millisecond
 
 // peekResult is what one non-consuming look at the client socket found.
@@ -38,24 +40,44 @@ const (
 //
 // It is a no-op for sockets that cannot be peeked (fasthttputil.PipeConns,
 // net.Pipe, non-unix platforms) and stops as soon as the context ends.
-func startClientDisconnectWatcher(conn net.Conn, ctx context.Context, cancel context.CancelFunc) {
-	raw := rawConnOf(conn)
-	if raw == nil {
+func startClientDisconnectWatcher(conn net.Conn, ctx *schemas.BifrostContext) {
+	if !clientDisconnectPeekSupported {
 		return
 	}
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		conn = tlsConn.NetConn()
+	}
+	socket, ok := conn.(syscall.Conn)
+	if !ok {
+		return
+	}
+	// Capture only the socket, never the pooled fasthttp.RequestCtx. Acquire
+	// its raw handle lazily so short requests that never peek don't pay for it.
+	ctx.SetClientDisconnectProbe(func() bool {
+		raw, err := socket.SyscallConn()
+		return err == nil && peekClientSocket(raw) == peekClosed
+	})
 	go func() {
 		ticker := time.NewTicker(DefaultClientDisconnectPollInterval)
 		defer ticker.Stop()
+		var raw syscall.RawConn
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
+			if raw == nil {
+				var err error
+				raw, err = socket.SyscallConn()
+				if err != nil {
+					return
+				}
+			}
 			switch peekClientSocket(raw) {
 			case peekAlive:
 			case peekClosed:
-				cancel()
+				CancelOnClientDisconnect(ctx, ctx.Cancel)
 				return
 			default:
 				return
@@ -64,22 +86,15 @@ func startClientDisconnectWatcher(conn net.Conn, ctx context.Context, cancel con
 	}()
 }
 
-// rawConnOf unwraps TLS and returns the socket's raw handle, or nil when the
-// connection cannot be peeked.
-func rawConnOf(conn net.Conn) syscall.RawConn {
-	if conn == nil {
-		return nil
+// CancelOnClientDisconnect is the cancel to call when the client is found gone. When core kept this
+// call running (on_client_disconnect), it marks the client gone instead, so the upstream call
+// finishes, its real usage is logged, and core starts no retry or fallback for it.
+func CancelOnClientDisconnect(ctx context.Context, cancel context.CancelFunc) {
+	if bctx, ok := ctx.(*schemas.BifrostContext); ok {
+		if keep, _ := bctx.Value(schemas.BifrostContextKeyCompleteOnClientDisconnect).(bool); keep {
+			bctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+			return
+		}
 	}
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		conn = tlsConn.NetConn()
-	}
-	sc, ok := conn.(syscall.Conn)
-	if !ok {
-		return nil
-	}
-	raw, err := sc.SyscallConn()
-	if err != nil {
-		return nil
-	}
-	return raw
+	cancel()
 }

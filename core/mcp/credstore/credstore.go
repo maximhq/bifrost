@@ -28,6 +28,8 @@ type resolver interface {
 	// credential's connection headers. See schemas.MCPCredentialStore.AdminConnectionHeaders
 	// for the full contract.
 	AdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig) (http.Header, error)
+	// TryAdminConnectionHeaders: see schemas.MCPCredentialStore.TryAdminConnectionHeaders.
+	TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error
 }
 
 // CredStore routes credential resolution by MCPAuthType. Implements
@@ -146,6 +148,25 @@ func (s *CredStore) AdminConnectionHeaders(ctx context.Context, config *schemas.
 		return nil, err
 	}
 	return r.AdminConnectionHeaders(ctx, config)
+}
+
+// TryAdminConnectionHeaders implements schemas.MCPCredentialStore.
+func (s *CredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	r, err := s.resolverFor(config)
+	if err != nil {
+		return err
+	}
+	return r.TryAdminConnectionHeaders(ctx, config, try)
+}
+
+// tryAdminHeadersOnce is TryAdminConnectionHeaders for an auth type with one admin credential to offer.
+func tryAdminHeadersOnce(ctx context.Context, config *schemas.MCPClientConfig, resolve func(context.Context, *schemas.MCPClientConfig) (http.Header, error), try func(http.Header) (rejected bool, err error)) error {
+	headers, err := resolve(ctx, config)
+	if err != nil {
+		return err
+	}
+	_, err = try(headers)
+	return err
 }
 
 // resolverFor returns the resolver matching config.AuthType, or an error if

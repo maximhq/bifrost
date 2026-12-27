@@ -352,6 +352,12 @@ resource "random_id" "database_suffix" {
   byte_length = 2
 }
 
+# Cloud Run mode only (an instance with a public address): it is reached
+# through the Cloud SQL connector, which encrypts and authorizes with IAM, and
+# has no authorized networks. GKE mode uses a private IP that refuses plaintext
+# and stays checked.
+#trivy:ignore:GCP-0015[settings.ip_configuration.ipv4_enabled=true]
+#trivy:ignore:GCP-0017[settings.ip_configuration.ipv4_enabled=true]
 resource "google_sql_database_instance" "bifrost" {
   count = local.manage_database ? 1 : 0
 

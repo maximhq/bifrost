@@ -1,20 +1,17 @@
 package configstore
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func testSemanticConfig() *ComplexitySemanticConfig {
@@ -232,18 +229,6 @@ func TestComplexityAnalyzerConfigNormalizedPreservesLexicalCrossTierDuplicates(t
 	require.NoError(t, normalized.Validate())
 }
 
-// TestComplexityAnalyzerConfigNormalizedDefaultsOmittedLegacyBoundaries keeps
-// the deprecated boundary block optional without leaving the dormant analyzer
-// in an invalid zero-value state.
-func TestComplexityAnalyzerConfigNormalizedDefaultsOmittedLegacyBoundaries(t *testing.T) {
-	cfg := testComplexityAnalyzerConfig()
-	cfg.TierBoundaries = ComplexityTierBoundaries{}
-
-	normalized := cfg.Normalized()
-	assert.Equal(t, DefaultComplexityTierBoundaries(), normalized.TierBoundaries)
-	require.NoError(t, normalized.Validate())
-}
-
 // roundTripComplexityAnalyzerConfig persists a config through both
 // governance_config rows and reads it back the way the store does, so tests
 // exercise the split rather than one row in isolation.
@@ -352,7 +337,6 @@ func TestDecodeComplexityAnalyzerConfigSemanticRoundTrip(t *testing.T) {
 	cfg := testSemanticAnalyzerConfig()
 	cfg.Session = &ComplexitySessionConfig{Enabled: true}
 	cfg.ConfigHashes = ComplexityAnalyzerConfigHashes{
-		TierBoundaries:   "tier-hash",
 		SimpleKeywords:   "simple-hash",
 		MediumKeywords:   "medium-hash",
 		ComplexKeywords:  "complex-hash",
@@ -538,260 +522,38 @@ func TestMergeComplexityAnalyzerConfigByHashesSemantic(t *testing.T) {
 	})
 }
 
+// TestRDBConfigStore_ComplexityAnalyzerConfigSemanticPersistence pins that stored settings read
+// back with their semantic block and embedding fingerprint.
 func TestRDBConfigStore_ComplexityAnalyzerConfigSemanticPersistence(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
 
 	cfg := testSemanticAnalyzerConfig()
 	cfg.EmbeddingFingerprint = "fingerprint-1"
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
+	storeComplexityAnalyzerConfig(t, store.DB(), cfg)
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
+	got := readStoredComplexityRouterSettings(t, store.DB())
+	require.NotNil(t, got)
 	require.NotNil(t, got.Semantic)
 	assert.Equal(t, cfg.Normalized().Semantic, got.Semantic)
 	assert.Equal(t, "fingerprint-1", got.EmbeddingFingerprint)
-
-	// A UI-style write without a fingerprint must not wipe the stored one.
-	update := testSemanticAnalyzerConfig()
-	update.Semantic.EmbeddingModel = "text-embedding-3-large"
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, update))
-
-	got, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, "text-embedding-3-large", got.Semantic.EmbeddingModel)
-	assert.Equal(t, "fingerprint-1", got.EmbeddingFingerprint)
 }
 
-func TestRDBConfigStore_ComplexitySessionPersistenceAndReset(t *testing.T) {
+// TestRDBConfigStore_ComplexitySessionPersistence pins that stored settings read back with their
+// session block and the session hash kept beside it in the semantic row.
+func TestRDBConfigStore_ComplexitySessionPersistence(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
 
 	cfg := testSessionAnalyzerConfig()
 	hashes, err := GenerateComplexityAnalyzerConfigHashes(cfg)
 	require.NoError(t, err)
 	cfg.ConfigHashes = hashes
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
+	storeComplexityAnalyzerConfig(t, store.DB(), cfg)
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
+	got := readStoredComplexityRouterSettings(t, store.DB())
+	require.NotNil(t, got)
 	require.NotNil(t, got.Session)
 	assert.True(t, got.Session.Enabled)
 	assert.Equal(t, hashes.SessionSettings, got.ConfigHashes.SessionSettings)
-
-	// UI payloads omit internal hashes. The split-row carry-over path must keep
-	// the session hash beside the session setting in the semantic row.
-	update := testSessionAnalyzerConfig()
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, update))
-	got, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, hashes.SessionSettings, got.ConfigHashes.SessionSettings)
-
-	restored, err := store.ResetComplexityAnalyzerConfig(ctx, testComplexityAnalyzerConfig())
-	require.NoError(t, err)
-	require.NotNil(t, restored.Session)
-	assert.True(t, restored.Session.Enabled)
-}
-
-// A writer that carries ConfigHashes/EmbeddingFingerprint over from the stored row must not
-// clobber a concurrent writer that is setting fresh ones. The carry-over read and the save
-// have to be one atomic unit; if they are not, the carrying writer can read the pre-update
-// values, sleep through the other writer's save, and then persist the stale copy.
-func TestRDBConfigStore_UpdateComplexityAnalyzerConfigConcurrentCarryOver(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	// :memory: SQLite gives every pooled connection its own database, so pin the pool to one
-	// connection. Transactions still hold it for their whole span, which is what serializes
-	// the two writers below.
-	sqlDB, err := store.DB().DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-
-	seed := testSemanticAnalyzerConfig()
-	seed.EmbeddingFingerprint = "fingerprint-old"
-	seedHashes, err := GenerateComplexityAnalyzerConfigHashes(seed)
-	require.NoError(t, err)
-	seed.ConfigHashes = seedHashes
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, seed))
-
-	// Widen the window between the carry-over read and the save so an unserialized update
-	// would reliably lose the race. Only armed for the concurrent phase below.
-	var armed atomic.Bool
-	require.NoError(t, store.DB().Callback().Query().After("gorm:query").
-		Register("test:delay_governance_config_read", func(db *gorm.DB) {
-			if armed.Load() && db.Statement.Table == "governance_config" {
-				time.Sleep(50 * time.Millisecond)
-			}
-		}))
-	t.Cleanup(func() {
-		_ = store.DB().Callback().Query().Remove("test:delay_governance_config_read")
-	})
-
-	// Writer A supplies both fields, so it never reads.
-	writerA := testSemanticAnalyzerConfig()
-	writerA.Semantic.EmbeddingModel = "text-embedding-3-large"
-	writerA.EmbeddingFingerprint = "fingerprint-new"
-	hashesA, err := GenerateComplexityAnalyzerConfigHashes(writerA)
-	require.NoError(t, err)
-	writerA.ConfigHashes = hashesA
-
-	// Writer B is a UI-style update: it omits both fields and carries them over.
-	writerB := testSemanticAnalyzerConfig()
-	writerB.Keywords.SimpleKeywords = []string{"hi"}
-
-	armed.Store(true)
-	var wg sync.WaitGroup
-	errs := make([]error, 2)
-	for i, cfg := range []*ComplexityAnalyzerConfig{writerA, writerB} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = store.UpdateComplexityAnalyzerConfig(ctx, cfg)
-		}()
-	}
-	wg.Wait()
-	armed.Store(false)
-	require.NoError(t, errs[0])
-	require.NoError(t, errs[1])
-
-	// Whichever order the two writers land in, writer A's values must survive: it either
-	// wrote last, or writer B read them under the same lock and carried them forward.
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, "fingerprint-new", got.EmbeddingFingerprint)
-	assert.Equal(t, hashesA, got.ConfigHashes)
-}
-
-// TestRDBConfigStore_ResetComplexityAnalyzerConfigConcurrentSemanticEdit pins the reason the
-// reset performs its read inside the write transaction. A reset that read the record first and
-// wrote it back afterwards would carry a stale copy of the semantic block — the section it
-// exists to preserve — over an edit committed in the window between the two.
-func TestRDBConfigStore_ResetComplexityAnalyzerConfigConcurrentSemanticEdit(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	// :memory: SQLite gives every pooled connection its own database, so pin the pool to one
-	// connection, matching the carry-over race test above.
-	sqlDB, err := store.DB().DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-
-	seed := testSemanticAnalyzerConfig()
-	seed.Keywords.SimpleKeywords = []string{"operator phrase"}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, seed))
-
-	// Widen the window between the reset's read and its save so an unserialized reset would
-	// reliably lose the concurrent edit.
-	var armed atomic.Bool
-	require.NoError(t, store.DB().Callback().Query().After("gorm:query").
-		Register("test:delay_reset_config_read", func(db *gorm.DB) {
-			if armed.Load() && db.Statement.Table == "governance_config" {
-				time.Sleep(50 * time.Millisecond)
-			}
-		}))
-	t.Cleanup(func() {
-		_ = store.DB().Callback().Query().Remove("test:delay_reset_config_read")
-	})
-
-	// The competing writer repoints the classifier at a different embedding model.
-	editor := testSemanticAnalyzerConfig()
-	editor.Semantic.EmbeddingModel = "text-embedding-3-large"
-
-	defaults := testComplexityAnalyzerConfig()
-	armed.Store(true)
-	var wg sync.WaitGroup
-	var resetErr, editErr error
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, resetErr = store.ResetComplexityAnalyzerConfig(ctx, defaults)
-	}()
-	go func() {
-		defer wg.Done()
-		editErr = store.UpdateComplexityAnalyzerConfig(ctx, editor)
-	}()
-	wg.Wait()
-	armed.Store(false)
-	require.NoError(t, resetErr)
-	require.NoError(t, editErr)
-
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, got.Semantic)
-	// Whichever order the two land in, the newer embedding model survives: either the edit
-	// wrote last, or the reset read it under the same lock and preserved it. The one outcome
-	// ruled out is the reset resurrecting the seeded model it read before the edit committed.
-	assert.Equal(t, "text-embedding-3-large", got.Semantic.EmbeddingModel)
-	// And the reset still did its own job.
-	assert.Equal(t, defaults.Keywords.SimpleKeywords, got.Keywords.SimpleKeywords)
-	assert.Equal(t, defaults.TierBoundaries, got.TierBoundaries)
-}
-
-// TestRDBConfigStore_ResetComplexityAnalyzerConfigConcurrentFirstWrite covers the same race
-// on a fresh install, where no row exists yet. This is the case a FOR UPDATE read cannot
-// serialize on its own: there is no row to lock, so without the placeholder insert both
-// transactions read "absent" and the reset writes its defaults over the semantic block the
-// first-time save just committed.
-//
-// This pins the contract; it does not by itself reproduce the failure. The race is specific
-// to Postgres, where dbForUpdate actually emits FOR UPDATE, and these tests run against
-// in-memory SQLite pinned to one connection, which serializes the two transactions outright.
-// Removing lockComplexityAnalyzerConfigRow leaves this test green — verifying the fix needs
-// a Postgres-backed run.
-func TestRDBConfigStore_ResetComplexityAnalyzerConfigConcurrentFirstWrite(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	sqlDB, err := store.DB().DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-
-	// Deliberately no seed: the row must not exist when the two transactions start.
-	existing, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	require.Nil(t, existing)
-
-	var armed atomic.Bool
-	require.NoError(t, store.DB().Callback().Query().After("gorm:query").
-		Register("test:delay_first_write_config_read", func(db *gorm.DB) {
-			if armed.Load() && db.Statement.Table == "governance_config" {
-				time.Sleep(50 * time.Millisecond)
-			}
-		}))
-	t.Cleanup(func() {
-		_ = store.DB().Callback().Query().Remove("test:delay_first_write_config_read")
-	})
-
-	// The competing writer is the very first configuration ever saved.
-	editor := testSemanticAnalyzerConfig()
-	editor.Semantic.EmbeddingModel = "text-embedding-3-large"
-
-	defaults := testComplexityAnalyzerConfig()
-	armed.Store(true)
-	var wg sync.WaitGroup
-	var resetErr, editErr error
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, resetErr = store.ResetComplexityAnalyzerConfig(ctx, defaults)
-	}()
-	go func() {
-		defer wg.Done()
-		editErr = store.UpdateComplexityAnalyzerConfig(ctx, editor)
-	}()
-	wg.Wait()
-	armed.Store(false)
-	require.NoError(t, resetErr)
-	require.NoError(t, editErr)
-
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	// If the save landed first, the reset must have read it under the same lock and kept
-	// the semantic block. If the reset landed first, the save is simply the later writer.
-	// Either way the committed semantic configuration survives.
-	require.NotNil(t, got.Semantic)
-	assert.Equal(t, "text-embedding-3-large", got.Semantic.EmbeddingModel)
 }
 
 // preSemanticAnalyzerRow mirrors how a Bifrost that predates the semantic router
@@ -867,20 +629,6 @@ func TestPersistedAnalyzerRowStaysReadableByPreSemanticBifrost(t *testing.T) {
 		assert.NotContains(t, string(raw), "medium_keywords")
 		assert.NotContains(t, string(raw), "complex_keywords")
 	})
-
-	t.Run("operator raised medium_complex above the released default", func(t *testing.T) {
-		cfg := testSemanticAnalyzerConfig()
-		cfg.TierBoundaries = ComplexityTierBoundaries{SimpleMedium: 0.7, MediumComplex: 0.8}
-
-		raw, err := encodeComplexityAnalyzerConfig(cfg.Normalized())
-		require.NoError(t, err)
-
-		var row preSemanticAnalyzerRow
-		require.NoError(t, json.Unmarshal(raw, &row))
-		require.NoError(t, row.validate(),
-			"a synthesized third boundary must satisfy the old validator at any medium_complex")
-		assert.Greater(t, row.TierBoundaries.ComplexReasoning, 0.8)
-	})
 }
 
 func TestLegacyComplexReasoningBoundary(t *testing.T) {
@@ -944,10 +692,6 @@ func TestPreSemanticRewriteOfAnalyzerRowLeavesSemanticRowIntact(t *testing.T) {
 	assert.Equal(t, cfg.Normalized().Semantic, combined.Semantic)
 	assert.Equal(t, "settings-hash", combined.ConfigHashes.SemanticSettings)
 	assert.Equal(t, "fingerprint-1", combined.EmbeddingFingerprint)
-
-	// Its own edits are respected for the one thing it does own.
-	assert.Equal(t, 0.15, combined.TierBoundaries.SimpleMedium)
-	assert.Equal(t, 0.35, combined.TierBoundaries.MediumComplex)
 }
 
 // TestGetComplexityConfigNeedsSemanticRow pins that an analyzer row on its own
@@ -1142,12 +886,10 @@ func TestComplexityAnalyzerConfigNormalizedDecision(t *testing.T) {
 	})
 }
 
-// TestRDBConfigStore_ComplexityDecisionPersistence checks that the classifier
-// choice and decision-model block survive a save and reload, including a UI-style save
-// that carries no hashes, and that switching back to semantic sticks.
+// TestRDBConfigStore_ComplexityDecisionPersistence checks that stored settings read back with
+// the classifier choice, the decision-model block, the dormant semantic block and their hashes.
 func TestRDBConfigStore_ComplexityDecisionPersistence(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
 
 	count := 3
 	cfg := testDecisionAnalyzerConfig()
@@ -1156,10 +898,10 @@ func TestRDBConfigStore_ComplexityDecisionPersistence(t *testing.T) {
 	hashes, err := GenerateComplexityAnalyzerConfigHashes(cfg)
 	require.NoError(t, err)
 	cfg.ConfigHashes = hashes
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
+	storeComplexityAnalyzerConfig(t, store.DB(), cfg)
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
+	got := readStoredComplexityRouterSettings(t, store.DB())
+	require.NotNil(t, got)
 	assert.Equal(t, ComplexityClassifierDecision, got.Classifier)
 	require.NotNil(t, got.Decision)
 	assert.Equal(t, 3, *got.Decision.PreviousMessageCount)
@@ -1167,29 +909,6 @@ func TestRDBConfigStore_ComplexityDecisionPersistence(t *testing.T) {
 	require.NotNil(t, got.Semantic, "the dormant semantic block must be kept for switching back")
 	assert.Equal(t, hashes.ClassifierSettings, got.ConfigHashes.ClassifierSettings)
 	assert.Equal(t, hashes.DecisionSettings, got.ConfigHashes.DecisionSettings)
-
-	// A UI save omits hashes; the file-sync hashes must be carried over.
-	uiUpdate := testDecisionAnalyzerConfig()
-	uiUpdate.Semantic = testSemanticConfig()
-	uiUpdate.Decision = &ComplexityDecisionConfig{PreviousMessageCount: &count, Timeout: 900 * time.Millisecond}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, uiUpdate))
-	got, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, hashes.ClassifierSettings, got.ConfigHashes.ClassifierSettings)
-	assert.Equal(t, hashes.DecisionSettings, got.ConfigHashes.DecisionSettings)
-
-	switched := testSemanticAnalyzerConfig()
-	switched.Classifier = ComplexityClassifierSemantic
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, switched))
-	got, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, ComplexityClassifierSemantic, got.Classifier)
-
-	// Restart with the unchanged config.json: the UI switch must survive the
-	// file sync rather than being reverted to the file's classifier.
-	merged, err := MergeComplexityAnalyzerConfigByHashes(got, cfg)
-	require.NoError(t, err)
-	assert.Equal(t, ComplexityClassifierSemantic, merged.Classifier)
 }
 
 // TestMergeComplexityAnalyzerConfigByHashesDecision pins config.json sync for the
@@ -1309,16 +1028,14 @@ func TestComplexitySemanticRowDecisionMinConfidenceRollback(t *testing.T) {
 }
 
 // TestRDBConfigStore_ComplexityDecisionMinConfidencePersistence pins the
-// threshold through a real save and load.
+// threshold through the stored rows and a load.
 func TestRDBConfigStore_ComplexityDecisionMinConfidencePersistence(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
 	cfg := testDecisionAnalyzerConfig()
 	cfg.Decision = &ComplexityDecisionConfig{MinConfidence: 0.8}
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
+	storeComplexityAnalyzerConfig(t, store.DB(), cfg)
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
+	got := readStoredComplexityRouterSettings(t, store.DB())
 	require.NotNil(t, got)
 	require.NotNil(t, got.Decision)
 	assert.Equal(t, 0.8, got.Decision.MinConfidence)
@@ -1337,6 +1054,9 @@ func TestComplexitySuggestionsConfigDecoding(t *testing.T) {
 
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"enabled":true,"samplerate":0.5}`), &cfg), `unknown complexity suggestions field "samplerate"`)
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"sample_rate":0.5}`), &cfg), "requires enabled")
+	require.NoError(t, json.Unmarshal([]byte(`{"enabled":true,"embedding":{"provider":"openai","model":"text-embedding-3-small"}}`), &cfg))
+	assert.Equal(t, &ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}, cfg.Embedding)
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"enabled":true,"embedding":{"provider":"openai","embedding_model":"x"}}`), &cfg), "embedding_model")
 
 	// An explicit zero is out of range, not a request for the default: the
 	// schema rejects it, and quietly defaulting it would capture at a rate
@@ -1435,10 +1155,11 @@ func TestComplexitySuggestionsRunSettings(t *testing.T) {
 	}
 }
 
-// Enabled suggestions capture the semantic classifier's vectors and ask a
-// model, so they need the semantic classifier as primary and a model: their
-// own provider and model, or the llm block's. Disabled, they need neither.
-func TestComplexitySuggestionsRequireSemanticClassifierAndModel(t *testing.T) {
+// Enabled suggestions ask a model and need traffic in an embedding space: a
+// semantic router's own (its semantic block), or for a decision-model router
+// its suggestions embedding model. The llm classifier has neither. Disabled,
+// they need none of it.
+func TestComplexitySuggestionsRequireClassifierSpaceAndModel(t *testing.T) {
 	validate := func(mutate func(*ComplexityAnalyzerConfig)) error {
 		cfg := testSemanticAnalyzerConfig()
 		mutate(cfg)
@@ -1447,6 +1168,12 @@ func TestComplexitySuggestionsRequireSemanticClassifierAndModel(t *testing.T) {
 	}
 	own := func() *ComplexitySuggestionsConfig {
 		return &ComplexitySuggestionsConfig{Enabled: true, Provider: "openai", Model: "gpt-5"}
+	}
+	embedding := func() *ComplexitySuggestionsEmbedding {
+		return &ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}
+	}
+	decisionRouter := func(c *ComplexityAnalyzerConfig, s *ComplexitySuggestionsConfig) {
+		c.Classifier, c.Semantic, c.Decision, c.Suggestions = ComplexityClassifierDecision, nil, &ComplexityDecisionConfig{}, s
 	}
 
 	require.NoError(t, validate(func(c *ComplexityAnalyzerConfig) { c.Suggestions = own() }), "their own model")
@@ -1466,21 +1193,81 @@ func TestComplexitySuggestionsRequireSemanticClassifierAndModel(t *testing.T) {
 
 	assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) {
 		c.Semantic, c.Suggestions = nil, own()
-	}), "require the semantic classifier", "no semantic block")
-	assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) {
-		c.Classifier, c.Decision, c.Suggestions = ComplexityClassifierDecision, &ComplexityDecisionConfig{}, own()
-	}), "require the semantic classifier", "decision primary")
+	}), "require a semantic config block", "semantic router without a semantic block")
 	assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) {
 		c.Classifier, c.LLM, c.Suggestions = ComplexityClassifierLLM, testLLMConfig(), own()
-	}), "require the semantic classifier", "llm primary")
+	}), `require the "semantic" or "decision" classifier`, "llm primary")
 
-	// Disabled suggestions keep their settings without either.
+	// A decision-model router embeds its logged requests with its own model.
+	withEmbedding := own()
+	withEmbedding.Embedding = embedding()
+	require.NoError(t, validate(func(c *ComplexityAnalyzerConfig) { decisionRouter(c, withEmbedding) }), "decision router with an embedding model")
+	assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) { decisionRouter(c, own()) }), "need an embedding model", "decision router without one")
+	for name, partial := range map[string]*ComplexitySuggestionsEmbedding{
+		"provider only": {Provider: "openai"},
+		"model only":    {Model: "text-embedding-3-small"},
+	} {
+		s := own()
+		s.Embedding = partial
+		assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) { decisionRouter(c, s) }), "embedding provider and model must be set together", name)
+	}
+	blank := own()
+	blank.Embedding = &ComplexitySuggestionsEmbedding{Provider: " ", Model: " "}
+	assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) { decisionRouter(c, blank) }), "need an embedding model", "a blank embedding block is no block")
+
+	// A semantic router clusters in its own space, so an embedding model
+	// would do nothing; refused whether suggestions are on or not.
+	for _, enabled := range []bool{true, false} {
+		s := own()
+		s.Enabled, s.Embedding = enabled, embedding()
+		assert.ErrorContains(t, validate(func(c *ComplexityAnalyzerConfig) { c.Suggestions = s }), "embedding is for the \"decision\" classifier only", "enabled=%v", enabled)
+	}
+
+	// A decision router's tiers cannot be judged by its own decision model,
+	// named or defaulted; another decision model, or the llm judge, can. A
+	// save is refused; a stored config with that judge still validates, since
+	// earlier releases saved it.
+	judgedConfig := func(tier *ComplexitySuggestionsTierConfig, decision *ComplexityDecisionConfig) ComplexityAnalyzerConfig {
+		cfg := testSemanticAnalyzerConfig()
+		s := own()
+		s.Embedding, s.Tier = embedding(), tier
+		decisionRouter(cfg, s)
+		cfg.Decision = decision
+		return cfg.Normalized()
+	}
+	judged := func(tier *ComplexitySuggestionsTierConfig, decision *ComplexityDecisionConfig) error {
+		n := judgedConfig(tier, decision)
+		return n.ValidateForSave()
+	}
+	for _, enabled := range []bool{true, false} {
+		stored := judgedConfig(&ComplexitySuggestionsTierConfig{Classifier: "decision"}, &ComplexityDecisionConfig{})
+		stored.Suggestions.Enabled = enabled
+		require.NoError(t, stored.Validate(), "a stored config judged by its own model is read, enabled=%v", enabled)
+		assert.ErrorContains(t, stored.ValidateForSave(), "cannot use the router's own decision model", "enabled=%v", enabled)
+	}
+	own4 := &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	assert.ErrorContains(t, judged(&ComplexitySuggestionsTierConfig{Classifier: "decision"}, &ComplexityDecisionConfig{}), "cannot use the router's own decision model", "the defaulted judge is the router's default model")
+	assert.ErrorContains(t, judged(&ComplexitySuggestionsTierConfig{Classifier: "decision"}, own4), "cannot use the router's own decision model", "the defaulted judge is the router's named model")
+	assert.ErrorContains(t, judged(&ComplexitySuggestionsTierConfig{Classifier: "decision", Provider: "openai", Model: "gpt-6-luna"}, own4), "cannot use the router's own decision model", "named the same")
+	require.NoError(t, judged(&ComplexitySuggestionsTierConfig{Classifier: "decision", Provider: DefaultComplexityDecisionProvider, Model: DefaultComplexityDecisionModel}, own4), "another decision model")
+	require.NoError(t, judged(&ComplexitySuggestionsTierConfig{Classifier: "llm"}, own4), "the llm judge")
+	// A semantic router may judge with any decision model.
+	require.NoError(t, validate(func(c *ComplexityAnalyzerConfig) {
+		s := own()
+		s.Tier = &ComplexitySuggestionsTierConfig{Classifier: "decision"}
+		c.Suggestions = s
+	}))
+
+	// Disabled suggestions keep their settings without a space or a model.
 	require.NoError(t, validate(func(c *ComplexityAnalyzerConfig) {
 		c.Semantic, c.Suggestions = nil, &ComplexitySuggestionsConfig{Enabled: false}
 	}))
 	require.NoError(t, validate(func(c *ComplexityAnalyzerConfig) {
 		c.Suggestions = &ComplexitySuggestionsConfig{Enabled: false}
 	}))
+	require.NoError(t, validate(func(c *ComplexityAnalyzerConfig) {
+		decisionRouter(c, &ComplexitySuggestionsConfig{Enabled: false})
+	}), "a decision router may keep disabled settings without an embedding model")
 }
 
 // The tier block decodes strictly, defaults to the llm classifier, and every
@@ -1534,7 +1321,7 @@ func TestComplexitySuggestionsTierSettings(t *testing.T) {
 	assert.Empty(t, n.Suggestions.Tier.Prompt, "a blank prompt is generated, not sent blank")
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"enabled":true,"tier":{"classifier":"decision","criteria":{"SIMPLE":{"definiton":"x"}}}}`), &cfg), "definiton")
 
-	tooMany := make([]string, MaxComplexityDecisionCriteriaItems+1)
+	tooMany := make([]string, MaxComplexityDecisionExamples+1)
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("example %d", i)
 	}
@@ -1597,7 +1384,7 @@ func TestComplexitySuggestionsPersistOutsideTheStrictSemanticBlock(t *testing.T)
 
 	row, err := decodeComplexitySemanticConfigRow(data)
 	require.NoError(t, err)
-	combined := applyComplexitySemanticConfigRow(&ComplexityAnalyzerConfig{TierBoundaries: cfg.TierBoundaries}, row)
+	combined := applyComplexitySemanticConfigRow(&ComplexityAnalyzerConfig{}, row)
 	assert.Equal(t, cfg.Normalized().Suggestions, combined.Suggestions)
 }
 
@@ -1616,6 +1403,30 @@ func TestGenerateComplexityAnalyzerConfigHashesSuggestions(t *testing.T) {
 	none, err := GenerateComplexityAnalyzerConfigHashes(testSemanticAnalyzerConfig())
 	require.NoError(t, err)
 	assert.Empty(t, none.SuggestionsSettings)
+
+	// Each field of the embedding block changes the hash on its own; a field
+	// added to the block without a case here fails by name.
+	withEmbedding := func(e ComplexitySuggestionsEmbedding) string {
+		cfg := testSuggestionsAnalyzerConfig()
+		cfg.Classifier = ComplexityClassifierDecision
+		cfg.Suggestions.Embedding = &e
+		hashes, err := GenerateComplexityAnalyzerConfigHashes(cfg)
+		require.NoError(t, err)
+		return hashes.SuggestionsSettings
+	}
+	base := ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}
+	changes := map[string]ComplexitySuggestionsEmbedding{
+		"Provider": {Provider: "gemini", Model: base.Model},
+		"Model":    {Provider: base.Provider, Model: "text-embedding-3-large"},
+	}
+	fields := reflect.TypeOf(base)
+	require.Len(t, changes, fields.NumField(), "every embedding field needs a case")
+	for i := 0; i < fields.NumField(); i++ {
+		name := fields.Field(i).Name
+		changed, ok := changes[name]
+		require.True(t, ok, "embedding field %s has no case", name)
+		assert.NotEqual(t, withEmbedding(base), withEmbedding(changed), "a change to the embedding %s alone changes the suggestions hash", name)
+	}
 }
 
 func TestMergeComplexityAnalyzerConfigByHashesSuggestions(t *testing.T) {
@@ -1656,32 +1467,21 @@ func TestMergeComplexityAnalyzerConfigByHashesSuggestions(t *testing.T) {
 	})
 }
 
-func TestRDBConfigStore_ComplexitySuggestionsPersistenceAndReset(t *testing.T) {
+// TestRDBConfigStore_ComplexitySuggestionsPersistence pins that stored settings read back with
+// the suggestions block, its defaults filled in, and its hash.
+func TestRDBConfigStore_ComplexitySuggestionsPersistence(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
 
 	cfg := testSuggestionsAnalyzerConfig()
 	hashes, err := GenerateComplexityAnalyzerConfigHashes(cfg)
 	require.NoError(t, err)
 	cfg.ConfigHashes = hashes
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
+	storeComplexityAnalyzerConfig(t, store.DB(), cfg)
 
-	got, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
+	got := readStoredComplexityRouterSettings(t, store.DB())
+	require.NotNil(t, got)
 	require.NotNil(t, got.Suggestions)
 	assert.Equal(t, *testSuggestionsAnalyzerConfig().Normalized().Suggestions, *got.Suggestions, "stored with defaults filled in")
 	assert.Equal(t, DefaultComplexitySuggestionsMaxClusteredRequests, got.Suggestions.MaxClusteredRequests)
 	assert.Equal(t, hashes.SuggestionsSettings, got.ConfigHashes.SuggestionsSettings)
-
-	// A UI-style update omits hashes; the carry-over keeps them with the block.
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, testSuggestionsAnalyzerConfig()))
-	got, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, hashes.SuggestionsSettings, got.ConfigHashes.SuggestionsSettings)
-
-	// Resetting phrases and boundaries leaves suggestions as they were.
-	restored, err := store.ResetComplexityAnalyzerConfig(ctx, testComplexityAnalyzerConfig())
-	require.NoError(t, err)
-	require.NotNil(t, restored.Suggestions)
-	assert.True(t, restored.Suggestions.Enabled)
 }

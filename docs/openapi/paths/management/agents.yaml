@@ -3,7 +3,7 @@ agents:
     operationId: agents_post
     summary: Register agent
     description: Fetch and validate an upstream A2A v1 Agent Card, then persist the registration. Enabled
-      defaults to true. Uses management authentication.
+      defaults to true. A name another registration already has answers 409. Uses management authentication.
     tags:
     - Agent Gateway
     security:
@@ -22,8 +22,10 @@ agents:
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
         $ref: ../../openapi.yaml#/components/responses/Forbidden
+      '409':
+        $ref: ../../openapi.yaml#/components/responses/Conflict
       '500':
-        $ref: ../../openapi.yaml#/components/responses/InternalError
+        $ref: ../../openapi.yaml#/components/responses/SavedNotApplied
     requestBody:
       required: true
       content:
@@ -158,7 +160,7 @@ agent:
       '404':
         $ref: ../../openapi.yaml#/components/responses/NotFound
       '500':
-        $ref: ../../openapi.yaml#/components/responses/InternalError
+        $ref: ../../openapi.yaml#/components/responses/SavedNotApplied
     parameters:
     - name: name
       in: path
@@ -204,7 +206,7 @@ agent:
       '404':
         $ref: ../../openapi.yaml#/components/responses/NotFound
       '500':
-        $ref: ../../openapi.yaml#/components/responses/InternalError
+        $ref: ../../openapi.yaml#/components/responses/SavedNotApplied
     parameters:
     - name: name
       in: path

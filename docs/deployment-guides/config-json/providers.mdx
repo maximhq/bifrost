@@ -472,6 +472,33 @@ When only `region` is set, Bifrost inherits credentials from the AWS SDK default
 }
 ```
 
+**Which S3 locations virtual-key requests may name.** Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may name only the locations a key allows. This covers file upload, list, retrieve, delete and content, a batch job's input and output, and `s3://` images, documents and video sent to Converse or Nova embeddings (typed or as a raw body).
+
+- A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets, inside the prefix when one is set.
+- A key that lists no buckets refuses every S3 location a virtual-key request names, with a 403 that names the bucket. Bifrost logs one warning per provider at startup, naming such keys.
+- To keep accepting any bucket on a key that lists none, set `allow_any_bucket`. It has no effect on a key that lists buckets.
+- A batch job's input and output must both pass on the key that signs the job, and so must every location the inline records name. `output_s3_uri` is still required: Bifrost does not fill it from a default bucket.
+- Records inside an input file (`input_file_id`) are not read by Bifrost: AWS reads their media from the input's location.
+- The role a batch job runs as comes from the key: a virtual-key request may set `role_arn` in `extra_params` only to the key's `batch_role_arn`, and a key without one refuses a caller role with a 403 naming `batch_role_arn`.
+- Batch results and job counts are read from the output of the job the caller names, so that output must pass on the key that reads it.
+- A raw request body whose S3 locations cannot be read (empty, not JSON, or nested deeper than 128 levels) is refused with a 403, unless the key lists no buckets and sets `allow_any_bucket`.
+- When several keys could serve a request, Bifrost picks only among the keys that allow every location it names, read the same way as when the request is sent. A request pinned to one key is checked on that key.
+- Tool schemas and arguments, tool-result JSON, inline rerank documents and maps keyed by names the caller picks (`requestMetadata`, `promptVariables`, agent session attributes) are data, so an entry in them named like `s3Uri` is not checked. Image and document sources inside a tool result are still checked.
+- Requests without a virtual key (direct keys, no governance) keep the old behavior.
+
+```json
+{
+  "bedrock_key_config": {
+    "region": "us-east-1",
+    "access_key": "env.AWS_ACCESS_KEY_ID",
+    "secret_key": "env.AWS_SECRET_ACCESS_KEY",
+    "batch_s3_config": {
+      "allow_any_bucket": true
+    }
+  }
+}
+```
+
 </Tab>
 
 <Tab title="AWS Bedrock Mantle">

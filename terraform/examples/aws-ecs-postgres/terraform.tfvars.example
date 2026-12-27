@@ -7,7 +7,7 @@ region      = "us-east-1"
 name_prefix = "bifrost"
 
 # Pin a released version for production.
-image_tag = "latest"
+# image_tag = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
 
 # Enterprise: use the registry path issued for your organization.
 # image_repository = "123456789.dkr.ecr.us-east-1.amazonaws.com/bifrost-enterprise"

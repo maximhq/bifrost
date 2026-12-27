@@ -115,6 +115,13 @@ func TestAzure(t *testing.T) {
 
 	t.Run("AzureTests", func(t *testing.T) {
 		llmtests.RunAllComprehensiveTests(t, client, ctx, testConfig)
+
+		// The default chat model and its fallback are both GPT deployments.
+		countConfig := testConfig
+		countConfig.ChatModel = "claude-opus-4-5"
+		countConfig.Fallbacks = nil
+		countConfig.Scenarios.CountTokens = true
+		llmtests.RunCountTokenTest(t, client, ctx, countConfig)
 	})
 }
 
@@ -1004,4 +1011,121 @@ func TestAzureOnYourDataKeepsCitationContext(t *testing.T) {
 			t.Errorf("delta.context seen %d times, want Azure's citation context once; chunks:\n%s", len(contexts), strings.Join(chunks, "\n"))
 		}
 	})
+}
+
+func TestAzureCountTokensRejectsNonClaude(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected upstream request to %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	provider := newAzureDecisionProvider(t)
+	for _, model := range []string{"gpt-5.4", "gpt-4o", "FW-DeepSeek-V3.2"} {
+		t.Run(model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: model}
+			resp, err := provider.CountTokens(ctx, newAzureDecisionKey(server.URL), req)
+			if resp != nil || err == nil || err.Error == nil || err.Error.Code == nil || *err.Error.Code != "unsupported_operation" {
+				t.Fatalf("expected unsupported_operation, got response %v, error %v", resp, err)
+			}
+			if err.ExtraFields.Provider != schemas.Azure || err.ExtraFields.RequestType != schemas.CountTokensRequest {
+				t.Errorf("unexpected error metadata: %+v", err.ExtraFields)
+			}
+		})
+	}
+}
+
+func TestAzureCountTokensClaude(t *testing.T) {
+	const wantPath = "/anthropic/v1/messages/count_tokens"
+	const keyHeader = "x-api-key"
+	for authName, token := range map[string]string{"api-key": "", "bearer": "entra-token"} {
+		t.Run(authName, func(t *testing.T) {
+			type capturedRequest struct {
+				path, apiKey, auth, version string
+				body                        []byte
+			}
+			captured := make(chan capturedRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				captured <- capturedRequest{path: r.URL.Path, apiKey: r.Header.Get(keyHeader), auth: r.Header.Get("Authorization"), version: r.Header.Get("anthropic-version"), body: body}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"input_tokens":13}`)
+			}))
+			defer server.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if token != "" {
+				ctx.SetValue(azure.AzureAuthorizationTokenKey, token)
+			}
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    "claude-sonnet-4-5",
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+				}},
+			}
+			resp, bifrostErr := newAzureDecisionProvider(t).CountTokens(ctx, newAzureDecisionKey(server.URL), req)
+			if bifrostErr != nil {
+				t.Fatalf("CountTokens: %+v", bifrostErr.Error)
+			}
+			sent := <-captured
+			if sent.path != wantPath {
+				t.Errorf("path = %s, want %s", sent.path, wantPath)
+			}
+			if token == "" && (sent.apiKey != "test-key" || sent.auth != "") {
+				t.Errorf("auth = %s %q, Authorization %q, want %s test-key only", keyHeader, sent.apiKey, sent.auth, keyHeader)
+			}
+			if token != "" && (sent.auth != "Bearer "+token || sent.apiKey != "") {
+				t.Errorf("auth = %s %q, Authorization %q, want Bearer %s only", keyHeader, sent.apiKey, sent.auth, token)
+			}
+			if sent.version == "" {
+				t.Errorf("anthropic-version header missing")
+			}
+			var body map[string]any
+			if err := json.Unmarshal(sent.body, &body); err != nil {
+				t.Fatalf("body is not JSON: %s", sent.body)
+			}
+			if _, ok := body["max_tokens"]; ok {
+				t.Errorf("body carries max_tokens: %s", sent.body)
+			}
+			if resp.InputTokens != 13 {
+				t.Errorf("input_tokens = %d, want %d", resp.InputTokens, 13)
+			}
+		})
+	}
+}
+
+func BenchmarkAzureCountTokens(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/openai/v1/responses/input_tokens" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"This model is not supported by Responses API.","type":"invalid_request_error"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"input_tokens":8}`)
+	}))
+	defer server.Close()
+	provider := newAzureDecisionProvider(b)
+	key := newAzureDecisionKey(server.URL)
+	for _, model := range []string{"gpt-5.4", "claude-opus-4-5"} {
+		b.Run(model, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Azure,
+				Model:    model,
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+				}},
+			}
+			for b.Loop() {
+				_, err := provider.CountTokens(ctx, key, req)
+				if (err != nil) != (model == "gpt-5.4") {
+					b.Fatalf("unexpected CountTokens error: %v", err)
+				}
+			}
+		})
+	}
 }

@@ -156,8 +156,18 @@ On the **Connectivity** page, keep **Bearer authentication** as the authenticati
 
 | Field | Value |
 | --- | --- |
-| **Tenant URL** | The SCIM Endpoint URL from [Step 1](#step-1-enable-scim-in-bifrost) |
+| **Tenant URL** | The SCIM Endpoint URL from [Step 1](#step-1-enable-scim-in-bifrost), followed by `?aadOptscim062020` |
 | **Secret Token** | The Provisioning Token from [Step 1](#step-1-enable-scim-in-bifrost) |
+
+For example, if your SCIM Endpoint URL is `https://bifrost.example.com/scim/v2`, set the Tenant URL to:
+
+```text
+https://bifrost.example.com/scim/v2?aadOptscim062020
+```
+
+<Warning>
+  Add `?aadOptscim062020` to the Tenant URL. This flag switches Entra to [SCIM-compliant PATCH requests](https://learn.microsoft.com/en-us/entra/identity/app-provisioning/application-provisioning-config-problem-scim-compatibility).
+</Warning>
 
 Click **Test connection** to verify, then **Save**. Entra only enables **Save** after a successful test.
 
@@ -235,6 +245,10 @@ To provision a specific user immediately without waiting for the next cycle, go 
 
 Search for the user, select them, and click **Provision**.
 
+<Note>
+  Entra ignores the `aadOptscim062020` flag for on-demand provisioning, so an on-demand run only adds roles and does not remove them. Role removals are applied on the next scheduled cycle. To start one immediately, click **Restart provisioning** on the provisioning **Overview** page.
+</Note>
+
 <Frame caption="Provision on demand - push a specific user to Bifrost immediately for testing or urgent onboarding.">
   <img src="/media/user-provisioning/entra/entra-scim-provision-on-demand.png" alt="Entra Provision on demand screen with a user selected and Provision button" />
 </Frame>
@@ -269,7 +283,9 @@ Changes in Entra - new assignments, group membership updates, deactivations - wi
 
 ## Troubleshooting
 
-**Test Connection fails** - verify the Tenant URL has no trailing slash and the Secret Token matches exactly what Bifrost generated. Rotate the token in Bifrost and update Entra if needed.
+**Test Connection fails** - verify the Tenant URL has no trailing slash before `?aadOptscim062020` and the Secret Token matches exactly what Bifrost generated. Rotate the token in Bifrost and update Entra if needed.
+
+**Removed app roles are still on the user in Bifrost** - check that the Tenant URL ends with `?aadOptscim062020`. After adding it, click **Restart provisioning**. The next scheduled cycle replaces each user's roles with their current assignments. On-demand provisioning ignores the flag.
 
 **Users are provisioned but have no role** - SCIM provisions the user record; role assignment comes from attribute mappings in the OIDC provider. Confirm your Attribute-to-Role mappings are configured and the relevant claims are present in the JWT at login time.
 

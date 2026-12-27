@@ -120,20 +120,6 @@ func (c *Config) AuthSettings() *configstore.AuthConfig {
 	return c.LiveStore.Singletons.AuthSettings.Get()
 }
 
-// ComplexitySettings returns the complexity analyzer settings, nil when none are stored, so the
-// analyzer runs on its built-in defaults: the live store's complexity settings record, or while
-// LoadConfig runs before the store loads the settings it is assembling. The routing plugin starts
-// from it and is handed it again after every save. The value is shared and must not be changed.
-func (c *Config) ComplexitySettings() *configstore.ComplexityAnalyzerConfig {
-	if c.boot != nil {
-		if c.boot.governance == nil {
-			return nil
-		}
-		return c.boot.governance.ComplexityAnalyzerConfig
-	}
-	return c.LiveStore.Singletons.ComplexitySettings.Get()
-}
-
 // settingsRef names the one record of a settings kind.
 func settingsRef(kind livestore.Kind) livestore.Ref {
 	return livestore.Ref{Kind: kind, ID: livestore.SettingsID}
@@ -168,12 +154,6 @@ func (c *Config) RefreshAuthSettings(ctx context.Context, opts ...livestore.Refr
 	return c.refreshSettings(ctx, livestore.KindAuthSettings, opts)
 }
 
-// RefreshComplexitySettings re-reads the complexity analyzer settings record after its rows were
-// written, as RefreshClientSettings does; with nothing stored the record is removed.
-func (c *Config) RefreshComplexitySettings(ctx context.Context, opts ...livestore.RefreshOption) error {
-	return c.refreshSettings(ctx, livestore.KindComplexitySettings, opts)
-}
-
 // keepMissingRow returns opts, RefreshRetry when there are none, with livestore.KeepMissing, for a
 // refresh that keeps the record of a row it does not find. The retries the options give still run
 // before the row is reported missing.
@@ -206,9 +186,6 @@ func (b *bootConfig) settingsRecords(live *livestore.Store) []livestore.Record {
 	}
 	if b.governance != nil && b.governance.AuthConfig != nil {
 		recs = append(recs, livestore.Rec(settings.AuthSettings.Collection, b.governance.AuthConfig))
-	}
-	if b.governance != nil && b.governance.ComplexityAnalyzerConfig != nil {
-		recs = append(recs, livestore.Rec(settings.ComplexitySettings.Collection, b.governance.ComplexityAnalyzerConfig))
 	}
 	return recs
 }

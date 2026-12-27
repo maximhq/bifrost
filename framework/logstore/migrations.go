@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -207,7 +208,7 @@ func runMigrationStepsWithRetry(ctx context.Context, db *gorm.DB, logger schemas
 	// blocker is almost always an old replica's long read, which an operator can
 	// cancel to let the migration through.
 	retry.Describe = func(ctx context.Context) string {
-		return postgresconn.DescribeTableLockHolders(ctx, db, "logs", "mcp_tool_logs")
+		return postgresconn.DescribeTableLockHolders(ctx, db, "logs", "mcp_tool_logs", "agent_logs", "relay_logs")
 	}
 	for _, step := range steps {
 		if pendingSet != nil && !stepHasPendingID(step, pendingSet) {
@@ -361,6 +362,12 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
+	{IDs: []string{"logs_add_safeguards_column"}, run: migrationAddSafeguardsColumn},
+	{IDs: []string{"logs_widen_model_router_id_columns"}, run: migrationWidenModelRouterIDColumns},
+	{IDs: []string{"logs_add_model_router_timestamp_index"}, run: migrationAddModelRouterTimestampIndex},
+	incNumberStep("mcp_tool_logs", &MCPToolLog{}),
+	incNumberStep("agent_logs", &AgentLog{}),
+	incNumberStep("relay_logs", &RelayLog{}),
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -2815,6 +2822,12 @@ type performanceIndexDef struct {
 	table string
 	name  string
 	sql   string
+	// columns, when set, is the index's column list as pgIndexColumnsSQL spells it. A valid index of that name
+	// on other columns is dropped and built again.
+	columns string
+	// gentle builds the index with no parallel workers and a modest maintenance_work_mem, slower but lighter
+	// on a database that is serving traffic.
+	gentle bool
 }
 
 // ftsInputCharLimit is the maximum number of characters fed to to_tsvector via left().
@@ -3015,11 +3028,6 @@ var performanceIndexes = []performanceIndexDef{
 	},
 	{
 		table: "logs",
-		name:  "idx_logs_model_router_id",
-		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL",
-	},
-	{
-		table: "logs",
 		name:  "idx_logs_session_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_session_id ON logs(session_id) WHERE session_id IS NOT NULL",
 	},
@@ -3166,6 +3174,42 @@ var performanceIndexes = []performanceIndexDef{
 		name:  "idx_relay_logs_agent_correlation_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_relay_logs_agent_correlation_id ON relay_logs(agent_correlation_id) WHERE agent_correlation_id IS NOT NULL",
 	},
+	// Every logs table has a btree on inc_number. The usage sync reads logs, mcp_tool_logs and relay_logs by
+	// ranges of it, and without the index a read above a cut is a scan of the whole table. agent_logs has
+	// the column and index by the same rule, though A2A calls are not billed and the sync does not read
+	// it. A whole-table index, not a partial one: the first round also reads the rows with no number.
+	//
+	// The three the sync reads are on (inc_number, timestamp, id). A range read by number uses the leading
+	// column. The rows with no number, which predate the column, sort together under NULL, so the first round
+	// reads them in (timestamp, id) order by walking that part of the same index, page by page. They are built
+	// gently, since a large table takes a while either way. The sync refuses to run until they are valid and
+	// on these columns (see CheckUsageIndexes).
+	{
+		table:   "logs",
+		name:    "idx_logs_inc_number",
+		sql:     "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_inc_number ON logs(inc_number, timestamp, id)",
+		columns: usageIndexColumns,
+		gentle:  true,
+	},
+	{
+		table:   "mcp_tool_logs",
+		name:    "idx_mcp_logs_inc_number",
+		sql:     "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mcp_logs_inc_number ON mcp_tool_logs(inc_number, timestamp, id)",
+		columns: usageIndexColumns,
+		gentle:  true,
+	},
+	{
+		table: "agent_logs",
+		name:  "idx_agent_logs_inc_number",
+		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_agent_logs_inc_number ON agent_logs(inc_number)",
+	},
+	{
+		table:   "relay_logs",
+		name:    "idx_relay_logs_inc_number",
+		sql:     "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_relay_logs_inc_number ON relay_logs(inc_number, timestamp, id)",
+		columns: usageIndexColumns,
+		gentle:  true,
+	},
 }
 
 // ensurePerformanceIndexes checks whether each performance GIN index exists and is
@@ -3186,6 +3230,18 @@ func ensurePerformanceIndexes(ctx context.Context, conn *sql.Conn, logger schema
 		if err != nil {
 			return err
 		}
+		if indexValid && idx.columns != "" {
+			if indexValid, err = pgIndexOnColumns(ctx, conn, idx.table, idx.name, idx.columns); err != nil {
+				return err
+			}
+			if !indexValid {
+				// An earlier build of this index on other columns. The drop below waits for no build and
+				// drops it, since it is valid.
+				if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+idx.name); err != nil {
+					return fmt.Errorf("failed to drop index %s to rebuild it: %w", idx.name, err)
+				}
+			}
+		}
 		if indexValid {
 			continue
 		}
@@ -3197,8 +3253,17 @@ func ensurePerformanceIndexes(ctx context.Context, conn *sql.Conn, logger schema
 			return err
 		}
 
+		if idx.gentle {
+			_, _ = conn.ExecContext(ctx, "SET max_parallel_maintenance_workers = 0")
+			_, _ = conn.ExecContext(ctx, "SET maintenance_work_mem = '64MB'")
+		}
 		// Create the index concurrently (does not block writes).
-		if _, err := conn.ExecContext(ctx, idx.sql); err != nil {
+		_, err = conn.ExecContext(ctx, idx.sql)
+		if idx.gentle {
+			_, _ = conn.ExecContext(ctx, "SET maintenance_work_mem = '512MB'")
+			_, _ = conn.ExecContext(ctx, "SET max_parallel_maintenance_workers = 4")
+		}
+		if err != nil {
 			return fmt.Errorf("failed to create index %s: %w", idx.name, err)
 		}
 		logger.Info("[logstore] built performance index %s on %s", idx.name, idx.table)
@@ -3214,11 +3279,17 @@ type ownerTimestampIndexDef struct {
 	name     string
 	column   string
 	replaces string
+	// where, when set, makes the composite partial, as its struct tag does.
+	where string
 }
 
 // createSQL returns the CONCURRENTLY build statement for the composite.
 func (d ownerTimestampIndexDef) createSQL() string {
-	return fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s(%s, timestamp)", d.name, d.table, d.column)
+	stmt := fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s(%s, timestamp)", d.name, d.table, d.column)
+	if d.where != "" {
+		stmt += " WHERE " + d.where
+	}
+	return stmt
 }
 
 // ownerTimestampIndexes back the logs and MCP lists filtered by virtual key,
@@ -3248,6 +3319,15 @@ var rankingNameTimestampIndexes = []ownerTimestampIndexDef{
 	{table: "logs", name: "idx_logs_project_ts", column: "project_id", replaces: "idx_logs_project_id"},
 }
 
+// modelRouterTimestampIndexes back the logs filtered and ranked by model router: a
+// (model_router_id, timestamp) composite over the rows a router took, partial like the
+// single-column index it replaces, since most requests are taken by no router. It came
+// after logs_add_ranking_name_timestamp_indexes, which a database from before that step
+// runs before model_router_id exists, so it is built by a step of its own.
+var modelRouterTimestampIndexes = []ownerTimestampIndexDef{
+	{table: "logs", name: "idx_logs_model_router_ts", column: "model_router_id", replaces: "idx_logs_model_router_id", where: "model_router_id IS NOT NULL"},
+}
+
 // pgIndexValid reports whether the named index on table exists and is valid in
 // the connection's current schema. An interrupted CREATE INDEX CONCURRENTLY
 // leaves the index present but invalid. A same-named table and index in another
@@ -3268,6 +3348,42 @@ func pgIndexValid(ctx context.Context, conn *sql.Conn, table, name string) (bool
 		return false, fmt.Errorf("failed to check index %s validity: %w", name, err)
 	}
 	return valid, nil
+}
+
+// usageIndexColumns is the column list of the btrees the usage sync reads through, as pgIndexColumnsSQL spells it.
+const usageIndexColumns = "inc_number,timestamp,id"
+
+// pgIndexColumnsSQL is the key column list of the index of pg_index row pi, comma-separated in index order.
+// Columns an INCLUDE clause adds come after the keys in indkey and are left out, since the index is not ordered
+// by them. An expression column reads as *, so it never matches a column name.
+const pgIndexColumnsSQL = `array_to_string(ARRAY(SELECT a.attname::text FROM unnest(pi.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+	LEFT JOIN pg_attribute a ON a.attrelid = pi.indrelid AND a.attnum = k.attnum WHERE k.ord <= pi.indnkeyatts ORDER BY k.ord), ',', '*')`
+
+// pgUsageIndexShapeSQL holds for the pg_index row pi, with its access method row am, of a whole-table btree whose
+// keys all sort ascending, which can return rows in the order of its key columns. The builder and
+// CheckUsageIndexes both require it, so an index one of them accepts the other does too.
+const pgUsageIndexShapeSQL = `am.amname = 'btree' AND pi.indpred IS NULL
+	AND NOT EXISTS (SELECT 1 FROM unnest(pi.indoption::int2[]) WITH ORDINALITY AS o(opt, ord) WHERE o.ord <= pi.indnkeyatts AND o.opt & 1 = 1)`
+
+// pgIndexOnColumns reports whether the named index on table, in the connection's current schema, is a whole-table
+// ascending btree on exactly columns (see pgIndexColumnsSQL and pgUsageIndexShapeSQL), the shape
+// CheckUsageIndexes requires.
+func pgIndexOnColumns(ctx context.Context, conn *sql.Conn, table, name, columns string) (bool, error) {
+	var on bool
+	err := conn.QueryRowContext(ctx, `
+		SELECT COALESCE(bool_and(`+pgIndexColumnsSQL+` = $3 AND `+pgUsageIndexShapeSQL+`), false)
+		FROM pg_class pc
+		JOIN pg_index pi ON pi.indrelid = pc.oid
+		JOIN pg_class ic ON ic.oid = pi.indexrelid
+		JOIN pg_am am ON am.oid = ic.relam
+		WHERE pc.relnamespace = to_regnamespace(current_schema())
+		  AND pc.relname = $1
+		  AND ic.relname = $2
+	`, table, name, columns).Scan(&on)
+	if err != nil {
+		return false, fmt.Errorf("failed to check the columns of index %s: %w", name, err)
+	}
+	return on, nil
 }
 
 // pgDropIndexConcurrently drops an INVALID remnant left by an interrupted
@@ -3366,7 +3482,7 @@ func ensureOwnerTimestampIndexes(ctx context.Context, conn *sql.Conn, logger sch
 	_, _ = conn.ExecContext(ctx, "SET maintenance_work_mem = '512MB'")
 	_, _ = conn.ExecContext(ctx, "SET max_parallel_maintenance_workers = 4")
 
-	for _, idx := range append(append([]ownerTimestampIndexDef{}, ownerTimestampIndexes...), rankingNameTimestampIndexes...) {
+	for _, idx := range slices.Concat(ownerTimestampIndexes, rankingNameTimestampIndexes, modelRouterTimestampIndexes) {
 		valid, err := pgIndexValid(ctx, conn, idx.table, idx.name)
 		if err != nil {
 			return err
@@ -4589,6 +4705,101 @@ func modelRoutingColumnsMigration(ctx context.Context, logger schemas.Logger) *m
 	}
 }
 
+// modelRouterIDColumns hold a model router's id in the log store, with what has
+// to go before the column can be widened: a partial index on it, which the
+// widening would rebuild under the lock, and the materialized views that read
+// it, which Postgres refuses to widen it under. The team, customer and business
+// unit filter views select every column of logs (teamOrBUFanoutFrom), so they
+// read this one when they were made after it was added.
+var modelRouterIDColumns = []struct {
+	model        any
+	table        string
+	column       string
+	partialIndex string
+	views        []string
+}{
+	{&Log{}, "logs", "model_router_id", "idx_logs_model_router_id", []string{"mv_filter_teams", "mv_filter_customers", "mv_filter_business_units"}},
+	{&ComplexitySuggestion{}, "model_routing_suggestions", "router_id", "", nil},
+	{&ComplexitySuggestionRun{}, "model_routing_suggestion_runs", "router_id", "", nil},
+}
+
+// migrationWidenModelRouterIDColumns widens the columns that hold a model
+// router's id to 255 characters, the width of the id itself since a router can
+// keep the id of the routing rule it is made from. A column already that wide
+// is left as it is. Before widening a column the step drops its partial index,
+// which the background index build replaces without blocking writes (until
+// then a router-filtered log read scans logs), and the views that read it,
+// which the view upkeep after the migrations makes again (until then their
+// readers read logs). Raising a varchar's length then rewrites neither the
+// table nor its other indexes, so the lock is held briefly, and its wait is
+// bounded as for any other change to that table. SQLite does not enforce
+// varchar(n), so nothing runs there. There is no rollback: narrowing would
+// fail on an id written since.
+func migrationWidenModelRouterIDColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_widen_model_router_id_columns"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			mg := tx.Migrator()
+			for _, c := range modelRouterIDColumns {
+				if !mg.HasTable(c.model) || !mg.HasColumn(c.model, c.column) {
+					continue
+				}
+				var width *int64
+				if err := tx.Raw(`SELECT character_maximum_length FROM information_schema.columns
+					WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, c.table, c.column).Scan(&width).Error; err != nil {
+					return fmt.Errorf("read the width of %s.%s: %w", c.table, c.column, err)
+				}
+				if width == nil || *width >= 255 {
+					continue
+				}
+				for _, view := range c.views {
+					if err := tx.Exec("DROP MATERIALIZED VIEW IF EXISTS " + view + " CASCADE").Error; err != nil {
+						return fmt.Errorf("drop %s: %w", view, err)
+					}
+				}
+				if c.partialIndex != "" {
+					if err := tx.Exec("DROP INDEX IF EXISTS " + c.partialIndex).Error; err != nil {
+						return fmt.Errorf("drop %s: %w", c.partialIndex, err)
+					}
+				}
+				if err := tx.Exec("ALTER TABLE " + c.table + " ALTER COLUMN " + c.column + " TYPE varchar(255)").Error; err != nil {
+					return fmt.Errorf("widen %s.%s: %w", c.table, c.column, err)
+				}
+			}
+			return nil
+		},
+		// Non-rollbackable: narrowing the columns back fails once an id longer than the old
+		// width is stored, and it reads the whole logs table under a lock that blocks log writes.
+		Rollback: func(tx *gorm.DB) error {
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while widening model router id columns: %w", err)
+	}
+	return nil
+}
+
+// migrationAddModelRouterTimestampIndex builds modelRouterTimestampIndexes on SQLite and
+// other non-Postgres databases, after logs_add_model_routing_columns has added
+// model_router_id; Postgres builds them in the background with the other composites
+// (ensureOwnerTimestampIndexes), once every migration has run.
+func migrationAddModelRouterTimestampIndex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return runTimestampIndexMigration(ctx, db, logger, "logs_add_model_router_timestamp_index", modelRouterTimestampIndexes)
+}
+
 // migrationAddSessionIDColumn adds the generic session identity resolved at
 // ingress so callers can correlate all requests in a Bifrost session.
 func migrationAddSessionIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
@@ -4937,6 +5148,78 @@ func migrationAddLogIncNumberColumn(ctx context.Context, db *gorm.DB, logger sch
 		return fmt.Errorf("error while adding log inc_number column: %s", err.Error())
 	}
 	return nil
+}
+
+// incNumberStep gives one log table besides logs the insert-order number logs got in
+// migrationAddLogIncNumberColumn, the same way: a nullable column, a sequence of its own owned by the column,
+// and the sequence as the column default. Every logs table has one. The usage sync reads mcp_tool_logs and
+// relay_logs by ranges of it, and does not read agent_logs, whose A2A calls are not billed. Existing rows stay
+// NULL, so no table is rewritten and no row is backfilled. The btree index on the column is built concurrently
+// in the background (see performanceIndexes), so this migration never waits on a large table.
+//
+// Each table is its own step and transaction, so the ACCESS EXCLUSIVE lock of one table is released before
+// the next table is touched, and a busy table fails only its own step.
+func incNumberStep(table string, model any) migrationStep {
+	id := table + "_add_inc_number_column"
+	return migrationStep{
+		IDs: []string{id},
+		run: func(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+			logger.Info("[logstore] starting migration %s", id)
+			defer logger.Info("[logstore] finished migration %s", id)
+			opts := *migrator.DefaultOptions
+			opts.UseTransaction = true
+			if err := migrator.New(db, &opts, []*migrator.Migration{incNumberMigration(ctx, logger, table, model)}).Migrate(); err != nil {
+				return fmt.Errorf("error while adding inc_number to %s: %w", table, err)
+			}
+			return nil
+		},
+	}
+}
+
+// incNumberMigration is the migration of incNumberStep, apart from the runner so a test can run its rollback.
+// The statements need the lock only for a moment, and boundDDLLockWait fails the step instead of queueing
+// behind a long query on a busy table.
+func incNumberMigration(ctx context.Context, logger schemas.Logger, table string, model any) *migrator.Migration {
+	return &migrator.Migration{
+		ID: table + "_add_inc_number_column",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, model, "IncNumber"); err != nil {
+				return err
+			}
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := tx.Exec(fmt.Sprintf("CREATE SEQUENCE IF NOT EXISTS %s_inc_number_seq", table)).Error; err != nil {
+				return fmt.Errorf("failed to create %s_inc_number_seq: %w", table, err)
+			}
+			if err := tx.Exec(fmt.Sprintf("ALTER SEQUENCE %[1]s_inc_number_seq OWNED BY %[1]s.inc_number", table)).Error; err != nil {
+				return fmt.Errorf("failed to set %s_inc_number_seq ownership: %w", table, err)
+			}
+			if err := tx.Exec(fmt.Sprintf("ALTER TABLE %[1]s ALTER COLUMN inc_number SET DEFAULT nextval('%[1]s_inc_number_seq')", table)).Error; err != nil {
+				return fmt.Errorf("failed to set the %s inc_number default: %w", table, err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec(fmt.Sprintf("ALTER TABLE %s ALTER COLUMN inc_number DROP DEFAULT", table)).Error; err != nil {
+					return fmt.Errorf("failed to drop the %s inc_number default: %w", table, err)
+				}
+				if err := tx.Exec(fmt.Sprintf("DROP SEQUENCE IF EXISTS %s_inc_number_seq", table)).Error; err != nil {
+					return fmt.Errorf("failed to drop %s_inc_number_seq: %w", table, err)
+				}
+			}
+			return dropColumnIfExists(tx, logger, model, "IncNumber")
+		},
+	}
 }
 
 // migrationRecreateFilterUsersMatView drops mv_filter_users so ensureMatViews
@@ -6676,6 +6959,37 @@ func objectStoreIDColumnMigration(ctx context.Context, logger schemas.Logger) *m
 				return err
 			}
 			return eachTable(tx, dropColumnIfExists)
+		},
+	}
+}
+
+// migrationAddSafeguardsColumn adds the safeguards column to logs.
+func migrationAddSafeguardsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	return migrator.New(db, &opts, []*migrator.Migration{safeguardsColumnMigration(ctx, logger)}).Migrate()
+}
+
+func safeguardsColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "logs_add_safeguards_column",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &Log{}, "safeguards")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// Recorded verdicts cannot be regenerated, so the column is only dropped while empty.
+			if err := refuseRollbackWhileRecorded(tx, "logs_add_safeguards_column", []any{&Log{}}, "safeguards"); err != nil {
+				return err
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &Log{}, "safeguards")
 		},
 	}
 }

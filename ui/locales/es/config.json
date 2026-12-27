@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Si está habilitado, el punto final /salud evitará las comprobaciones de conectividad de la base de datos y devolverá OK inmediatamente.",
 		"dumpErrors": "Errores de bomba en los registros de consola",
 		"dumpErrorsHelp": "Si está habilitado, los detalles completos de error se escriben en los registros de consolas del servidor. Útil para depurar, pero puede ser ruidoso en la producción.",
+		"bifrostUserAgent": "Enviar el User-Agent de Bifrost a los proveedores",
+		"bifrostUserAgentHelp": "Si está habilitado, las solicitudes a la API de los proveedores llevan el User-Agent <code>bifrost/&lt;version&gt;</code> para que un proveedor sepa que el tráfico viene de Bifrost. Si está deshabilitado, se envía el valor predeterminado de la biblioteca HTTP. Un proveedor que define su propio User-Agent lo conserva. Requiere un reinicio.",
 		"asyncJobTtl": "Resultado del trabajo de Async TTL (segundos)",
 		"asyncJobTtlHelp": "Tiempo a vida predeterminado para resultados de trabajo asinc en segundos. Los resultados se limpian automáticamente después de la expiración.",
 		"bifrostUrl": "URL de Bifrost",
@@ -79,7 +81,7 @@
 		"toastMaxVsResponse": "El tamaño máximo de la carga útil debe ser mayor o igual al umbral de respuesta.",
 		"toastSaveClientFailed": "Failed to save client config:{{error}}",
 		"toastSaveLargePayloadFailed": "Failed to save large payload config:{{error}}",
-		"toastSavedWithRestart": "Ajustes actualizados. Grandes cambios de carga útil requieren un reinicio para aplicar.",
+		"toastSavedWithRestart": "Ajustes actualizados. Activar o desactivar la optimización de cargas útiles grandes se aplica tras un reinicio.",
 		"toastSaved": "Configuración del cliente actualizada con éxito.",
 		"droppedRequests_one": "Se ha retirado la solicitud{{count}}desde el último reinicio.",
 		"droppedRequests_other": "Han dejado las solicitudes{{count}}desde el último reinicio.",
@@ -89,6 +91,11 @@
 		"wildcardRules": "<span0>Wildcards:</span0>Use<code1>*</code1>al final de un patrón para combinar prefijos (por ejemplo,<code2>anthropic-*</code2>coincide con todos los encabezados empezando por<code3>anthropic-</code3>). Use<code4>*</code4>solo para combinar todos los encabezados.",
 		"headerNames": "Las entradas de Allowlist/denylist deben ser el nombre del encabezado<span0>sin</span0>el prefijo<code1>x-bf-eh-</code1>",
 		"allowlistExample": "Ejemplo: Para permitir<code0>x-bf-eh-custom-id</code0>o<code1>custom-id</code1>directo, agregue<code2>custom-id</code2>a la lista permitida",
+		"safeguardsClassifier": "Clasificador del modo automático",
+		"incompleteClassifier": "Selecciona un proveedor y un modelo tanto para el clasificador como para el revisor, o borra ambos ajustes.",
+		"clearClassifier": "Borrar ajustes del clasificador",
+		"classifierModel": "Modelo de clasificación",
+		"reviewerModel": "Modelo de revisión",
 		"extraFieldsPlacement": "Ubicación de los campos extra",
 		"extraFieldsPlacementHelp": "Dónde llevan las respuestas de inferencia los metadatos <b>extra_fields</b> de Bifrost. <b>Cuerpo</b> mantiene el objeto extra_fields en la respuesta JSON. <b>Headers</b> lo elimina del cuerpo y de cada chunk de streaming, y envía sus campos escalares como headers de respuesta <b>x-bifrost-*</b>.",
 		"extraFieldsPlacementDroppedNote": "En el modo Headers estos campos se descartan y no se envían a ninguna parte: solicitud sin procesar, respuesta sin procesar, metadatos de enrutamiento, depuración de barreras de protección, errores de análisis y, en caso de error, estados de claves, uso facturado y detalles de autenticación MCP. Las respuestas en streaming solo incluyen lo que se conoce antes del primer chunk (enrutamiento, fallback, consulta de caché), por lo que también se descartan la latencia por chunk, el índice del chunk y los totales finales.",
@@ -279,7 +286,7 @@
 		"enableLogsHelp": "Permite el registro de solicitudes y respuestas, incluidas las llamadas de relay, en una base de datos SQL. Esto puede añadir 40-60mb de sobrecarga a la memoria del sistema.",
 		"requiresStore": "Requiere la tienda de registros para ser configurada y habilitada en config.json.",
 		"disableContentLogging": "Contenido deshabilitado",
-		"disableContentLoggingHelp": "Se aplica a los logs de LLM, MCP, agentes y relays. Si está habilitado, solo se registran los metadatos de uso (latencia, costo, cantidad de tokens, estado, IDs de enrutamiento, etc.). El contenido de solicitudes y respuestas (mensajes, parámetros, llamadas a herramientas y cualquier byte sin procesar del proveedor) se elimina de los registros de log, incluso con <code0>store_raw_request_response</code0> activado. El reenvío de bytes sin procesar a quienes llaman mediante <code1>send_back_raw_*</code1> no se ve afectado. Los cuerpos del protocolo de agentes siguen esta configuración; las capturas sin procesar del upstream también requieren Capturar solicitud y respuesta sin procesar en la configuración del Agent Gateway.",
+		"disableContentLoggingHelp": "Se aplica a los logs de LLM, MCP, agentes y relays. Si está habilitado, solo se registran los metadatos de uso (latencia, costo, cantidad de tokens, estado, IDs de enrutamiento, etc.). El contenido de solicitudes y respuestas (mensajes, parámetros, llamadas a herramientas y cualquier byte sin procesar del proveedor) se elimina de los registros de log, incluso con <code0>store_raw_request_response</code0> activado. Los mensajes de error siguen visibles y pueden contener contenido de la solicitud o del proveedor. Una solicitud fallida conserva su mensaje de error (hasta 2 KB), tipo, código y estado HTTP. El reenvío de bytes sin procesar a quienes llaman mediante <code1>send_back_raw_*</code1> no se ve afectado. Los cuerpos del protocolo de agentes siguen esta configuración; las capturas sin procesar del upstream también requieren Capturar solicitud y respuesta sin procesar en la configuración del Agent Gateway.",
 		"retainContent": "Retener contenido en almacenamiento de objetos",
 		"retainContentHelp": "Cuando está habilitado, las solicitudes con desactivación de la tala de contenido (a través de la configuración global anterior o de la cabecera x-bf-disable-contento-logging) todavía tienen su contenido completo descargado para el almacenamiento de objetos, pero el contenido nunca se muestra en registros: la fila de la base de datos se mantiene solo metadata y la UI/API nunca recuperar la carga útil. El contenido sólo se puede leer con acceso directo al cubo de almacenamiento. Cuando está deshabilitado, el contenido de tales solicitudes se deja caer por completo (comportamiento actual).",
 		"requiresObjectStorage": "Requiere almacenamiento de objetos para ser configurado en la tienda de registros en config.json.",
@@ -436,6 +443,8 @@
 		"refreshIntervalHelp": "Cuán a menudo para actualizar las listas de herramientas de los servidores MCP. Se establece a 0 para utilizar el predeterminado de 10 minutos.",
 		"disableAutoToolInjectionHelp": "Cuando está habilitado, las herramientas MCP no se incluyen automáticamente en cada solicitud. Las herramientas sólo se inyectan cuando se especifican explícitamente mediante encabezados de solicitud (<code0>x-bf-mcp-include-tools</code0>) y todavía deben ser permitidas por la configuración virtual clave MCP.",
 		"tempTokenHelp": "Cuando está habilitado, los enlaces de MCP OAuth por usuario y los enlaces de inicio de sesión de Claude Code pueden incluir un token de corta duración y alcance limitado, para que alguien sin una sesión activa en el panel de Bifrost pueda completar el flujo. Manténgalo desactivado para exigir la autenticación normal del panel.",
+		"lastUserCredential": "Usar de forma predeterminada la credencial del último usuario que inició sesión",
+		"lastUserCredentialHelp": "Cuando caduque el inicio de sesión del administrador de un servidor OAuth por usuario, su lista de herramientas se seguirá actualizando con el inicio de sesión del usuario más reciente. Cada servidor puede anular este ajuste.",
 		"bindingHelp": "Cómo se exponen las herramientas en el VFS: nivel de servidor (todas las herramientas por servidor) o nivel de herramientas (herramientas individuales).",
 		"externalClientUrlHelp": "Superar la URL de base pública de Bifrost cuando se ejecuta detrás de un proxy inverso.<b0>Deja en blanco para derivar la URL</b0>del encabezado<code1>Host</code1>entrante. Utilizado como el<code2>redirect_uri</code2>Bifrost se registra con los proveedores OAuth de corriente superior cuando actúa como cliente a un servidor MCP (por ejemplo,. Noción o Jira redirigir el navegador a<code3><URL>/api/oauth/callback</code3>después de iniciar sesión). Admite sintaxis env var (por ejemplo.<code4>env.BIFROST_EXTERNAL_ URL</code4>). Detrás de un prefijo de URL (server.base_path), incluye el prefijo, por ejemplo https://host/bifrost.",
 		"externalClientUrlWarningHelp": "Los proveedores de OAuth de Upstream bloquean el<code0>redirect_uri</code0>a lo que se registró inicialmente, por lo que los clientes de MCP que ya han completado OAuth fallarán con<em1>\"Invalid redirect URI\"</em1>. Para recuperar, despejar las credenciales de clientes OAuth almacenadas para los servidores MCP afectados y volver a autorizar para que Bifrost vuelva a ejecutar Registro de cliente dinámico con la nueva URL.",
@@ -478,6 +487,9 @@
 		"oauthPrivateAllowlist": "Lista de permitidos de red privada para OAuth",
 		"oauthPrivateAllowlistHelp": "Hosts, direcciones IP o rangos CIDR (sin esquema ni puerto) a los que pueden acceder el descubrimiento de OAuth, el registro de clientes y las solicitudes de token de los servidores MCP cuando se resuelven a una dirección de loopback o privada, p. ej., <code0>localhost</code0>, <code1>127.0.0.1</code1> o <code2>10.20.0.0/16</code2>. Se aplica a los servidores MCP añadidos con la autenticación del panel habilitada; cambiarlo requiere autenticación del panel. Las direcciones link-local y de metadatos de la nube siempre se bloquean.",
 		"oauthPrivateAllowlistPlaceholder": "Añade host, IP o CIDR (Enter o coma)",
+		"oauthReturnUrlAllowlist": "Lista de permitidos de URL de retorno para OAuth",
+		"oauthReturnUrlAllowlistHelp": "Orígenes en los que pueden estar tus propias páginas para que un inicio de sesión de MCP vuelva a ellas, p. ej. <code0>https://app.example.com</code0>. Una solicitud que inicia un inicio de sesión OAuth de MCP puede enviar una <code1>return_url</code1>; si su origen figura aquí, el navegador se envía allí cuando el proveedor responde, con el resultado en la cadena de consulta, en lugar de a una página de Bifrost. Debe ser HTTPS salvo que el host sea localhost. Déjalo vacío para rechazar cualquier URL de retorno.",
+		"oauthReturnUrlAllowlistPlaceholder": "Añade un origen, p. ej. https://app.example.com (Enter o coma)",
 		"maxInstructionsPerServer": "Longitud máxima de instrucciones por servidor (bytes)",
 		"maxInstructionsPerServerHelp": "El texto más largo se trunca con un aviso. Establece 0 para usar el valor predeterminado de 4096.",
 		"maxProtocolVersion": "Versión máxima del protocolo",
@@ -526,7 +538,7 @@
 		"modelDiscoveryIntervalHelp": "Cuán a menudo la lista de modelos de cada proveedor es re-fetched en el fondo, por lo que los modelos que un proveedor comienza a servir se ponen a disposición sin reiniciar. Se establece a 0 para apagarlo y refrescarlo sólo desde la página de Proveedores.",
 		"modelDiscoveryOffHelp": "El descubrimiento de fondo está apagado. Las listas de modelos actualizan sólo al inicio, sobre cambios clave, y cuando se actualizan manualmente.",
 		"routingChainMaxDepth": "Cadena de rutina Max Depth",
-		"routingChainMaxDepthHelp": "Número máximo de evaluaciones de reglas de encadenamiento por solicitud. Evita bucles infinitos de definiciones de reglas circulares.",
+		"routingChainMaxDepthHelp": "Número máximo de veces que la elección de un enrutador de modelos encadenado se vuelve a enrutar por solicitud. Evita bucles entre enrutadores que se encadenan entre sí.",
 		"urlScheme": "URL debe comenzar conhttp://,https://,o archivo://",
 		"pricingSyncRequired": "El intervalo de sincronización de precios es necesario",
 		"pricingSyncMin": "El intervalo de sincronización debe ser de al menos 1 hora",
@@ -1107,11 +1119,35 @@
 		"quickStartGuide": "Guía de inicio rápido",
 		"readMore": "Leer más",
 		"items": {
-			"quickStart": ["Configuración del transporte HTTP", "Uso del paquete de Go", "Guía de Docker"],
-			"architecture": ["Visión general del sistema", "Flujo de solicitudes", "Modelo de concurrencia", "Decisiones de diseño"],
-			"usageGuides": ["Configuración de proveedores", "Administración de claves", "Manejo de errores", "Memoria y red"],
-			"contributing": ["Guía de contribución", "Cómo agregar proveedores", "Desarrollo de plugins", "Convenciones de código"],
-			"integrationExamples": ["Integración con OpenAI", "Integración con Anthropic", "Integración con GenAI", "Guías de migración"],
+			"quickStart": [
+				"Configuración del transporte HTTP",
+				"Uso del paquete de Go",
+				"Guía de Docker"
+			],
+			"architecture": [
+				"Visión general del sistema",
+				"Flujo de solicitudes",
+				"Modelo de concurrencia",
+				"Decisiones de diseño"
+			],
+			"usageGuides": [
+				"Configuración de proveedores",
+				"Administración de claves",
+				"Manejo de errores",
+				"Memoria y red"
+			],
+			"contributing": [
+				"Guía de contribución",
+				"Cómo agregar proveedores",
+				"Desarrollo de plugins",
+				"Convenciones de código"
+			],
+			"integrationExamples": [
+				"Integración con OpenAI",
+				"Integración con Anthropic",
+				"Integración con GenAI",
+				"Guías de migración"
+			],
 			"benchmarks": [
 				"Resultados de la prueba de 5K RPS",
 				"Métricas de rendimiento",
@@ -1125,14 +1161,14 @@
 			"title": "Herramientas de configuración",
 			"description": "Warp puede leer cómo está configurado Bifrost. Elige qué tipos de cambio puede hacer además; cada uno sigue esperando a que el usuario lo confirme.",
 			"reads": "Leer la configuración",
-			"readsHelp": "Proveedores, claves virtuales, equipos, presupuestos, reglas de enrutamiento y el resto.",
+			"readsHelp": "Proveedores, claves virtuales, equipos, presupuestos, enrutadores de modelos y el resto.",
 			"alwaysOn": "Siempre activo",
 			"size_one": "{{count}} herramienta · ~{{tokens}} tokens",
 			"size_other": "{{count}} herramientas · ~{{tokens}} tokens",
 			"kinds": {
 				"create": {
 					"label": "Crear",
-					"help": "Añadir claves virtuales, equipos, reglas de enrutamiento y más."
+					"help": "Añadir claves virtuales, equipos, enrutadores de modelos y más."
 				},
 				"update": {
 					"label": "Actualizar",
@@ -1155,7 +1191,7 @@
 		"mcpNotice": {
 			"title": "Warp ahora funciona a través del Bifrost MCP",
 			"intro": "Esto es lo que cambia y los ajustes que lo controlan.",
-			"changeReads": "Lee tu configuración: proveedores, claves virtuales, equipos, presupuestos, reglas de enrutamiento y más.",
+			"changeReads": "Lee tu configuración: proveedores, claves virtuales, equipos, presupuestos, enrutadores de modelos y más.",
 			"changeWrites": "Solo hace los cambios que un administrador permite en los ajustes de Warp, cada uno después de que el usuario lo confirme. De forma predeterminada solo lee.",
 			"changeAccess": "Usa los permisos de cada usuario y envía lo que lee al proveedor de modelos de Warp, sin los valores de las claves virtuales.",
 			"settingsHeading": "Tus ajustes",

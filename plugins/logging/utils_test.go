@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -72,4 +73,85 @@ func TestExtractInputHistoryDecisionInput(t *testing.T) {
 	assert.Equal(t, schemas.ChatInputFile{FileData: schemas.Ptr("TVA0LUJZVEVT"), Filename: schemas.Ptr("clip"), FileType: schemas.Ptr("video/mp4")}, *fileBlocks[0].File, "a multipart file keeps its bytes and part name")
 	assert.Equal(t, schemas.ChatInputFile{FileURL: schemas.Ptr("https://example.com/call.mp3"), FileType: schemas.Ptr("audio/mpeg")}, *fileBlocks[1].File, "a file by URL is logged as its URL")
 	assert.Equal(t, schemas.ChatInputFile{FileData: schemas.Ptr("JVBERg=="), FileType: schemas.Ptr("application/pdf")}, *fileBlocks[2].File)
+}
+
+// TestResponsesInputWithoutVideoReadMedia pins that a client-run video_read_call_output is logged
+// with its frames and audio replaced by size placeholders, that the request itself is not touched,
+// and that input without one is returned as is.
+func TestResponsesInputWithoutVideoReadMedia(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, schemas.Unmarshal([]byte(`[
+		{"role":"user","content":"What happens here?"},
+		{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}]}}
+	]`), &input))
+
+	logged := responsesInputWithoutVideoReadMedia(input)
+	require.Len(t, logged, 2)
+	out, err := schemas.MarshalSorted(logged[1])
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "image omitted: 27 bytes")
+	assert.NotContains(t, string(out), "base64,AAAA")
+
+	sent, err := schemas.MarshalSorted(input[1])
+	require.NoError(t, err)
+	assert.Contains(t, string(sent), "base64,AAAA", "the request sent upstream keeps its frames")
+
+	plain := input[:1]
+	assert.Same(t, &plain[0], &responsesInputWithoutVideoReadMedia(plain)[0], "input without video_read output is not copied")
+}
+
+// TestExtractInputHistoryStripsVideoReadMediaForEveryResponsesInput pins that every request kind
+// whose input is Responses items (found by walking BifrostRequest, so a new kind fails here by
+// name) is logged without the frames of a video_read_call_output.
+func TestExtractInputHistoryStripsVideoReadMediaForEveryResponsesInput(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, schemas.Unmarshal([]byte(`[
+		{"role":"user","content":"What happens here?"},
+		{"type":"video_read_call_output","call_id":"call_1","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}]}}
+	]`), &input))
+
+	inputType := reflect.TypeOf(input)
+	requestType := reflect.TypeOf(schemas.BifrostRequest{})
+	checked := 0
+	for i := 0; i < requestType.NumField(); i++ {
+		field := requestType.Field(i)
+		if field.Type.Kind() != reflect.Pointer || field.Type.Elem().Kind() != reflect.Struct {
+			continue
+		}
+		inner, ok := field.Type.Elem().FieldByName("Input")
+		if !ok || inner.Type != inputType {
+			continue
+		}
+		checked++
+		t.Run(field.Name, func(t *testing.T) {
+			request := &schemas.BifrostRequest{}
+			value := reflect.New(field.Type.Elem())
+			value.Elem().FieldByIndex(inner.Index).Set(reflect.ValueOf(input))
+			reflect.ValueOf(request).Elem().Field(i).Set(value)
+
+			_, logged := (&LoggerPlugin{}).extractInputHistory(request)
+			require.Len(t, logged, 2, "%s input is not logged", field.Name)
+			out, err := schemas.MarshalSorted(logged[1])
+			require.NoError(t, err)
+			assert.NotContains(t, string(out), "base64,AAAA", "%s logs video_read frames", field.Name)
+		})
+	}
+	require.GreaterOrEqual(t, checked, 3, "expected the responses, count-tokens and compaction requests")
+}
+
+func TestMergeClientDisconnectMetadata(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	require.Nil(t, mergeClientDisconnectMetadata(nil, ctx))
+	m := map[string]any{"client_disconnected": "true", "other": "value"}
+	require.Equal(t, map[string]any{"other": "value"}, mergeClientDisconnectMetadata(m, ctx))
+	ctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+	require.Equal(t, map[string]any{"client_disconnected": true}, mergeClientDisconnectMetadata(nil, ctx))
+	require.Equal(t, map[string]any{"other": "value", "client_disconnected": true}, mergeClientDisconnectMetadata(m, ctx))
+}
+
+func BenchmarkMergeClientDisconnectMetadata(b *testing.B) {
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	for b.Loop() {
+		mergeClientDisconnectMetadata(nil, ctx)
+	}
 }

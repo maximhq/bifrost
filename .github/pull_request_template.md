@@ -63,7 +63,7 @@ Note any security implications (auth, secrets, PII, sandboxing, etc.).
 
 ## Checklist
 
-- [ ] I read `docs/contributing/README.md` and followed the guidelines
+- [ ] I read and followed the [pull request guidelines](https://docs.getbifrost.ai/contributing/raising-a-pr)
 - [ ] I added/updated tests where appropriate
 - [ ] I updated documentation where needed
 - [ ] I verified builds succeed (Go and UI)

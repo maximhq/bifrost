@@ -126,6 +126,18 @@ resource "aws_iam_role_policy_attachment" "eks_ecr_read_only" {
 # EKS Cluster (optional — created only when create_cluster = true)
 # =============================================================================
 
+locals {
+  # CIDRs sent to EKS: none when the public endpoint is off, and null when the
+  # caller did not restrict them, so EKS applies its own default.
+  public_access_cidrs = var.endpoint_public_access ? var.public_access_cidrs : null
+}
+
+# The API endpoint is public by default, with private access always on;
+# endpoint_public_access and public_access_cidrs narrow it. EKS
+# encrypts Kubernetes secrets with an AWS owned key from Kubernetes 1.28 on.
+#trivy:ignore:AWS-0039
+#trivy:ignore:AWS-0040
+#trivy:ignore:AWS-0041
 resource "aws_eks_cluster" "this" {
   count = var.create_cluster ? 1 : 0
 
@@ -135,8 +147,9 @@ resource "aws_eks_cluster" "this" {
   vpc_config {
     subnet_ids              = var.subnet_ids
     security_group_ids      = var.security_group_ids
-    endpoint_public_access  = true
+    endpoint_public_access  = var.endpoint_public_access
     endpoint_private_access = true
+    public_access_cidrs     = local.public_access_cidrs
   }
 
   tags = merge(var.tags, {

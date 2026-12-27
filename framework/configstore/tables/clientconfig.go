@@ -61,16 +61,18 @@ type TableClientConfig struct {
 	RetainContentInObjectStorage            bool                           `gorm:"default:false" json:"retain_content_in_object_storage"` // When content logging is disabled, still offload content to object storage as hidden instead of dropping it
 	DisableDBPingsInHealth                  bool                           `gorm:"default:false" json:"disable_db_pings_in_health"`
 	DumpErrorsInConsoleLogs                 bool                           `gorm:"default:false" json:"dump_errors_in_console_logs"`       // Dump full error details to the server console logs
+	DisableBifrostUserAgent                 bool                           `gorm:"default:false" json:"disable_bifrost_user_agent"`        // Send the HTTP library's default User-Agent to providers instead of bifrost/<version>
 	LogRetentionDays                        int                            `gorm:"default:365" json:"log_retention_days" validate:"min=1"` // Number of days to retain logs (minimum 1 day)
 	EnforceAuthOnInference                  bool                           `gorm:"default:false" json:"enforce_auth_on_inference"`
 	EnforceGovernanceHeader                 bool                           `gorm:"" json:"enforce_governance_header"`
 	EnforceSCIMAuth                         bool                           `gorm:"default:false" json:"enforce_scim_auth"`
 	DualCredentialConflictBehavior          DualCredentialConflictBehavior `gorm:"column:dual_credential_conflict_behavior;type:varchar(20);not null;default:'prefer_idp'" json:"dual_credential_conflict_behavior"`
+	SafeguardsClassifier                    *schemas.SafeguardsClassifier  `gorm:"column:safeguards_classifier;type:text;serializer:json" json:"safeguards_classifier"`
 	ExtraFieldsPlacement                    ExtraFieldsPlacement           `gorm:"column:extra_fields_placement;type:varchar(20);not null;default:'body'" json:"extra_fields_placement"`
 	EntityAccessProfileMode                 EntityAccessProfileMode        `gorm:"column:entity_access_profile_mode;type:varchar(20);not null;default:'union'" json:"entity_access_profile_mode"`
 	MaxRequestBodySizeMB                    int                            `gorm:"default:100" json:"max_request_body_size_mb"`
 	MCPAgentDepth                           int                            `gorm:"default:10" json:"mcp_agent_depth"`
-	MCPToolExecutionTimeout                 int                            `gorm:"default:30" json:"mcp_tool_execution_timeout"`                       // Timeout for individual tool execution in seconds (default: 30)
+	MCPToolExecutionTimeout                 int                            `gorm:"default:180" json:"mcp_tool_execution_timeout"`                      // Timeout for individual tool execution in seconds (default: 180)
 	MCPCodeModeBindingLevel                 string                         `gorm:"default:server" json:"mcp_code_mode_binding_level"`                  // How tools are exposed in VFS: "server" or "tool"
 	MCPToolSyncInterval                     int                            `gorm:"default:10" json:"mcp_tool_sync_interval"`                           // Global tool sync interval in minutes (default: 10, 0 = built-in default)
 	MCPMaxProtocolVersion                   string                         `gorm:"type:varchar(20);default:''" json:"mcp_max_protocol_version"`        // Global cap on the MCP protocol version ("" or "auto" = newest)
@@ -79,6 +81,7 @@ type TableClientConfig struct {
 	MCPMaxInstructionsPerClient             int                            `gorm:"default:0" json:"mcp_max_instructions_per_client"`                   // Byte bound on one server's forwarded instructions; 0 is the default
 	MCPMaxInstructionsTotal                 int                            `gorm:"default:0" json:"mcp_max_instructions_total"`                        // Byte bound on the whole aggregate; 0 is the default
 	MCPEnableTempTokenAuth                  bool                           `gorm:"default:false" json:"mcp_enable_temp_token_auth"`                    // When true, scoped temp tokens can authorize MCP per-user OAuth and per-user-headers auth pages. User-mode flows never mint regardless.
+	MCPLastUserCredential                   bool                           `gorm:"default:false" json:"mcp_last_user_credential"`                      // Default for per_user_oauth MCP clients' last_user_credential: a caller's sign-in stands in for a dead admin discovery credential
 	AsyncJobResultTTL                       int                            `gorm:"default:3600" json:"async_job_result_ttl"`                           // Default TTL for async job results in seconds (default: 3600 = 1 hour)
 	RequiredHeadersJSON                     string                         `gorm:"type:text" json:"-"`                                                 // JSON serialized []string
 	LoggingHeadersJSON                      string                         `gorm:"type:text" json:"-"`                                                 // JSON serialized []string
@@ -137,9 +140,10 @@ type TableClientConfig struct {
 	WebhookConfigJSON string `gorm:"column:webhook_config_json;type:text" json:"-"`
 	// MCPCodeModeLimitsJSON holds the per-execution code mode limits as a JSON blob,
 	// deserialized into MCPCodeModeLimits by AfterFind.
-	MCPCodeModeLimitsJSON        string `gorm:"column:mcp_code_mode_limits_json;type:text" json:"-"`
-	MCPOAuthPrivateAllowlistJSON string `gorm:"column:mcp_oauth_private_allowlist_json;type:text" json:"-"` // JSON serialized []string
-	A2APrivateAllowlistJSON      string `gorm:"column:a2a_private_allowlist_json;type:text" json:"-"`       // JSON serialized []string
+	MCPCodeModeLimitsJSON          string `gorm:"column:mcp_code_mode_limits_json;type:text" json:"-"`
+	MCPOAuthPrivateAllowlistJSON   string `gorm:"column:mcp_oauth_private_allowlist_json;type:text" json:"-"`    // JSON serialized []string
+	A2APrivateAllowlistJSON        string `gorm:"column:a2a_private_allowlist_json;type:text" json:"-"`          // JSON serialized []string
+	MCPOAuthReturnURLAllowlistJSON string `gorm:"column:mcp_oauth_return_url_allowlist_json;type:text" json:"-"` // JSON serialized []string
 
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash
@@ -167,8 +171,9 @@ type TableClientConfig struct {
 
 	MCPCodeModeLimits *schemas.MCPCodeModeLimits `gorm:"-" json:"mcp_code_mode_limits,omitempty"` // Virtual: per-execution code mode limits
 
-	MCPOAuthPrivateAllowlist []string `gorm:"-" json:"mcp_oauth_private_allowlist,omitempty"` // Virtual: private targets the MCP OAuth chain may reach
-	A2APrivateAllowlist      []string `gorm:"-" json:"a2a_private_allowlist,omitempty"`       // Virtual: private targets the Agent Gateway may reach
+	MCPOAuthPrivateAllowlist   []string `gorm:"-" json:"mcp_oauth_private_allowlist,omitempty"`    // Virtual: private targets the MCP OAuth chain may reach
+	A2APrivateAllowlist        []string `gorm:"-" json:"a2a_private_allowlist,omitempty"`          // Virtual: private targets the Agent Gateway may reach
+	MCPOAuthReturnURLAllowlist []string `gorm:"-" json:"mcp_oauth_return_url_allowlist,omitempty"` // Virtual: origins an MCP OAuth callback may return to
 }
 
 // WebhookConfig holds global webhook delivery settings. Delivery
@@ -344,6 +349,15 @@ func (cc *TableClientConfig) BeforeSave(tx *gorm.DB) error {
 	} else {
 		cc.MCPOAuthPrivateAllowlistJSON = ""
 	}
+	if len(cc.MCPOAuthReturnURLAllowlist) > 0 {
+		data, err := json.Marshal(cc.MCPOAuthReturnURLAllowlist)
+		if err != nil {
+			return err
+		}
+		cc.MCPOAuthReturnURLAllowlistJSON = string(data)
+	} else {
+		cc.MCPOAuthReturnURLAllowlistJSON = ""
+	}
 	if len(cc.A2APrivateAllowlist) > 0 {
 		data, err := json.Marshal(cc.A2APrivateAllowlist)
 		if err != nil {
@@ -469,6 +483,13 @@ func (cc *TableClientConfig) AfterFind(tx *gorm.DB) error {
 		}
 	} else {
 		cc.MCPOAuthPrivateAllowlist = nil
+	}
+	if cc.MCPOAuthReturnURLAllowlistJSON != "" {
+		if err := json.Unmarshal([]byte(cc.MCPOAuthReturnURLAllowlistJSON), &cc.MCPOAuthReturnURLAllowlist); err != nil {
+			return err
+		}
+	} else {
+		cc.MCPOAuthReturnURLAllowlist = nil
 	}
 	if cc.A2APrivateAllowlistJSON != "" {
 		if err := json.Unmarshal([]byte(cc.A2APrivateAllowlistJSON), &cc.A2APrivateAllowlist); err != nil {

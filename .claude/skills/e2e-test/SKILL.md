@@ -66,7 +66,7 @@ ui/app/workspace/dashboard/**             → tests/e2e/features/dashboard/
 ui/app/workspace/logs/**                  → tests/e2e/features/logs/
 ui/app/workspace/mcp-logs/**              → tests/e2e/features/mcp-logs/
 ui/app/workspace/mcp-registry/**          → tests/e2e/features/mcp-registry/
-ui/app/workspace/routing-rules/**         → tests/e2e/features/routing-rules/
+ui/app/workspace/model-routers/**         → tests/e2e/features/model-routers/
 ui/app/workspace/observability/**         → tests/e2e/features/observability/
 ui/app/workspace/config/**                → tests/e2e/features/config/
 ui/app/workspace/plugins/**              → tests/e2e/features/plugins/

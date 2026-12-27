@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -902,7 +901,7 @@ func (a *Agent) Run(ctx context.Context, messages []schemas.ResponsesMessage, ou
 			// to suggest tool limits had anything to do with it.
 			if index >= MaxToolCallsPerTurn {
 				msg := toolResultMessage(id,
-					fmt.Sprintf(`{"error":"not run: no more than %d tools may be called in one step. Ask for the ones you need most, then continue."}`, MaxToolCallsPerTurn))
+					toolErrorResult(fmt.Sprintf("not run: no more than %d tools may be called in one step. Ask for the ones you need most, then continue.", MaxToolCallsPerTurn)))
 				results[index] = &msg
 				continue
 			}
@@ -912,7 +911,7 @@ func (a *Agent) Run(ctx context.Context, messages []schemas.ResponsesMessage, ou
 			if tool, ok := a.managementCatalog.Tool(name); ok && tool.Write {
 				question, refusal := a.confirmationFor(tool, arguments)
 				if refusal != "" {
-					msg := toolResultMessage(id, `{"error":`+strconv.Quote(refusal)+`}`)
+					msg := toolResultMessage(id, toolErrorResult(refusal))
 					results[index] = &msg
 					continue
 				}
@@ -934,7 +933,7 @@ func (a *Agent) Run(ctx context.Context, messages []schemas.ResponsesMessage, ou
 				// still runs, the same way every other refusal in this loop works.
 				if a.questionsAsked >= MaxConsecutiveQuestions {
 					msg := toolResultMessage(id,
-						fmt.Sprintf(`{"error":"not run: you have already asked %d questions in a row. Answer with the data you have, stating what you assumed."}`, a.questionsAsked))
+						toolErrorResult(fmt.Sprintf("not run: you have already asked %d questions in a row. Answer with the data you have, stating what you assumed.", a.questionsAsked)))
 					results[index] = &msg
 					continue
 				}
@@ -963,7 +962,7 @@ func (a *Agent) Run(ctx context.Context, messages []schemas.ResponsesMessage, ou
 				if !emit(Event{Type: EventToolCallEnd, ToolID: id, ToolName: name, Failed: true, ToolError: refusal}) {
 					return
 				}
-				msg := toolResultMessage(id, `{"error":`+strconv.Quote(refusal)+`}`)
+				msg := toolResultMessage(id, toolErrorResult(refusal))
 				results[index] = &msg
 				continue
 			}
@@ -1116,13 +1115,13 @@ func (a *Agent) executeTool(ctx context.Context, name, arguments string) (string
 		if management, found := a.managementCatalog.Tool(name); found && !management.Write {
 			return a.callManagement(ctx, name, arguments)
 		}
-		return fmt.Sprintf(`{"error":"no tool named %q is available"}`, name), true
+		return toolErrorResult(fmt.Sprintf("no tool named %q is available", name)), true
 	}
 
 	args := map[string]any{}
 	if strings.TrimSpace(arguments) != "" {
 		if err := sonic.UnmarshalString(arguments, &args); err != nil {
-			return `{"error":` + strconv.Quote("arguments were not valid JSON: "+err.Error()) + `}`, true
+			return toolErrorResult("arguments were not valid JSON: " + err.Error()), true
 		}
 	}
 
@@ -1139,14 +1138,14 @@ func (a *Agent) executeTool(ctx context.Context, name, arguments string) (string
 		}
 		if len(unknown) > 0 {
 			slices.Sort(unknown)
-			return fmt.Sprintf(`{"error":%q}`, fmt.Sprintf("%s does not take %s. Its arguments are: %s. Filters such as time range, provider, model and status go inside filters.",
+			return toolErrorResult(fmt.Sprintf("%s does not take %s. Its arguments are: %s. Filters such as time range, provider, model and status go inside filters.",
 				name, strings.Join(unknown, ", "), strings.Join(accepted, ", "))), true
 		}
 	}
 
 	result, err := tool.execute(ctx, a.deps, args)
 	if err != nil {
-		return fmt.Sprintf(`{"error":%q}`, misplacedArgumentHint(err, name, accepted)), true
+		return toolErrorResult(misplacedArgumentHint(err, name, accepted)), true
 	}
 	return boundToolResult(noteCallerVisibility(result, a.deps.scope)), false
 }
@@ -1157,15 +1156,15 @@ func (a *Agent) callManagement(ctx context.Context, name, arguments string) (str
 	args := map[string]any{}
 	if strings.TrimSpace(arguments) != "" {
 		if err := sonic.UnmarshalString(arguments, &args); err != nil {
-			return `{"error":` + strconv.Quote("arguments were not valid JSON: "+err.Error()) + `}`, true
+			return toolErrorResult("arguments were not valid JSON: " + err.Error()), true
 		}
 	}
 	result, failed, err := a.management.Call(ctx, a.managementCatalog, name, args)
 	if err != nil {
-		return fmt.Sprintf(`{"error":%q}`, "the call could not be made: "+err.Error()), true
+		return toolErrorResult("the call could not be made: " + err.Error()), true
 	}
 	if failed {
-		return fmt.Sprintf(`{"error":%q}`, truncateText(result, MaxToolResultBytes/2)), true
+		return toolErrorResult(truncateText(result, MaxToolResultBytes/2)), true
 	}
 	tool, _ := a.managementCatalog.Tool(name)
 	return boundManagementResult(result, tool.InputSchema), false

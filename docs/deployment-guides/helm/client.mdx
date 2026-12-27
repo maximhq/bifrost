@@ -114,6 +114,8 @@ Controls which `x-bf-eh-*` headers are forwarded to upstream LLM providers.
 
 When both lists are empty, all `x-bf-eh-*` headers pass through. Specifying an `allowlist` enables strict whitelist mode - only listed headers are forwarded.
 
+The same lists apply to a caller's own headers on [relays](/relays/configuration#authentication) (`/relay/*`). Baseline headers such as `Content-Type`, `Accept` and `User-Agent` are always forwarded there.
+
 ```yaml
 bifrost:
   client:
@@ -124,6 +126,24 @@ bifrost:
       denylist: []
     requiredHeaders:
       - "x-request-id"
+```
+
+---
+
+## Bifrost User-Agent
+
+HTTP requests to provider APIs and [relay](/relays/configuration) requests (`/relay/*`) carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A User-Agent the request already has is kept, for example one a provider sets itself, one from `extra_headers`, or one the caller sends. The exception is Go's default `Go-http-client/1.1` on relay requests and most Bedrock requests, which Bifrost sends with Go's own HTTP client: there it counts as no User-Agent and is replaced. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change. Provider sign-in token requests (OAuth and workload identity exchanges) and WebSocket connections to providers (realtime over WebSocket, Gemini Live and speech sessions) do not carry `bifrost/<version>`.
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `bifrost.client.disableBifrostUserAgent` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>` | `false` |
+
+Bifrost reads this setting at startup, so a change takes effect after a restart.
+
+```yaml
+bifrost:
+  client:
+    disableBifrostUserAgent: true
 ```
 
 ---

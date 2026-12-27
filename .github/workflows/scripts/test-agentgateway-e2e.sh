@@ -14,6 +14,10 @@ SERVER_LOG="${WORK_DIR}/server.log"
 APP_DIR="${WORK_DIR}/app"
 SERVER_PID=""
 ADMIN_PASSWORD="e2e-$(head -c 12 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
+# Exported only to the gateway process: push callback secrets spelled
+# "env.<name>" must reach the callback literally, never as this value.
+PUSH_ENV_PROBE_NAME="AGENTGATEWAY_PUSH_ENV_PROBE"
+PUSH_ENV_PROBE_VALUE="probe-$(head -c 12 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
 
 cleanup() {
   if [ -n "${SERVER_PID}" ]; then
@@ -60,7 +64,7 @@ cat > "${APP_DIR}/config.json" <<JSON
 JSON
 
 echo "Starting bifrost-http on :${PORT}..."
-"${WORK_DIR}/bifrost-http" -app-dir "${APP_DIR}" -port "${PORT}" -host 127.0.0.1 >"${SERVER_LOG}" 2>&1 &
+env "${PUSH_ENV_PROBE_NAME}=${PUSH_ENV_PROBE_VALUE}" "${WORK_DIR}/bifrost-http" -app-dir "${APP_DIR}" -port "${PORT}" -host 127.0.0.1 >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
 for _ in $(seq 1 60); do
@@ -80,7 +84,7 @@ if [ "${READY:-0}" != "1" ]; then
 fi
 
 echo "Running Agent Gateway E2E..."
-if ! (cd tests/agentgateway && AGENTGATEWAY_URL="http://127.0.0.1:${PORT}" AGENTGATEWAY_ADMIN_USER=e2e-admin AGENTGATEWAY_ADMIN_PASS="${ADMIN_PASSWORD}" GOWORK=off go test ./... -count=1 -v -timeout 5m); then
+if ! (cd tests/agentgateway && AGENTGATEWAY_URL="http://127.0.0.1:${PORT}" AGENTGATEWAY_ADMIN_USER=e2e-admin AGENTGATEWAY_ADMIN_PASS="${ADMIN_PASSWORD}" AGENTGATEWAY_PUSH_ENV_PROBE_NAME="${PUSH_ENV_PROBE_NAME}" AGENTGATEWAY_PUSH_ENV_PROBE_VALUE="${PUSH_ENV_PROBE_VALUE}" GOWORK=off go test ./... -count=1 -v -timeout 5m); then
   TEST_FAILED=1
   exit 1
 fi

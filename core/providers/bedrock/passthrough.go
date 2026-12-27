@@ -151,6 +151,11 @@ func (provider *BedrockProvider) buildPassthroughRequest(ctx *schemas.BifrostCon
 	if !ok {
 		return nil, route, providerUtils.NewBifrostBadRequestError("bedrock passthrough only forwards POST InvokeAgent, Retrieve and ApplyGuardrail requests")
 	}
+	// InvokeAgent files name s3Location sources AWS reads on the caller's behalf, and the body
+	// is forwarded as the caller wrote it.
+	if bifrostErr := checkCallerBodyS3Locations(ctx, key, req.Body); bifrostErr != nil {
+		return nil, route, bifrostErr
+	}
 
 	config := key.BedrockKeyConfig
 	region := resolveBedrockRegion(ctx, key, "")

@@ -102,15 +102,14 @@ func TestAgentGatewaySSEStreamsIncrementallyOverFastHTTPRoute(t *testing.T) {
 	mux.Handle("/rpc", a2asrv.NewJSONRPCHandler(upstreamHandler))
 
 	store := &agentAuthStore{}
-	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}})
-	manager, err := agent.NewManager(context.Background(), store, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
-	require.NoError(t, err)
-	closeManager := sync.OnceFunc(manager.Close)
+	config := agentTestConfig(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}))
+	manager := newAgentTestClient(t, config, schemas.AgentsConfig{PrivateAllowlist: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config), ExternalURL: func() string { return "http://gateway" }})
+	closeManager := sync.OnceFunc(manager.Shutdown)
 	defer closeManager()
-	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "stream-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
+	_, err := registerTestAgent(config, manager, "stream-fixture", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{})
 	require.NoError(t, err)
 
-	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	h, err := NewAgentGatewayHandler(&liveAgentManager{config: config, runtime: manager}, config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))

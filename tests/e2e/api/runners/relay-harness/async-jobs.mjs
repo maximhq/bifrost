@@ -5,6 +5,24 @@ import { folder, item, mint } from "../lib/relay-harness.mjs";
 export const textractJobs = folder("Async jobs: a Textract-shaped job is charged once when it finishes, never per status check",
   "harness-relay-jobs mirrors AWS Textract on the local fixture: POST /v1/textract with X-Amz-Target Textract.StartDocumentAnalysis charges a $0.01 fee and starts a job (job.id_path JobId); no route takes Textract.Get*: the gateway recognizes the caller's own status check from the job's poll template and relays it free. The sweeper polls GetDocumentAnalysis every 2s (it ticks every 10s) until JobStatus is terminal, then writes one job row to Relay Logs priced at DocumentMetadata.Pages x $0.05 and charges it to the start call's budgets. The fixture's Scenario field picks the outcome: ok (3 pages), failed (no charge), throttle (one 400 ThrottlingException, then 2 pages). A run-scoped key with a $10 daily budget proves the charge reaches governance. /v1/rest/jobs returns a job id that climbs out of the poll path, which must not be polled.", [
   item({
+    name: "setup: turn virtual_key_labels_enabled on, so the relay series below name the job's key",
+    method: "PUT",
+    url: "{{baseUrl}}/api/plugins/telemetry",
+    headers: { "Content-Type": "application/json" },
+    body: {
+      "enabled": true,
+      "config": {
+        "virtual_key_labels_enabled": true
+      }
+    },
+    test: [
+      "pm.test('virtual_key_labels_enabled is stored as true: HTTP 200', function () {",
+      "  pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200);",
+      "  pm.expect(((pm.response.json() || {}).plugin || {}).config.virtual_key_labels_enabled, pm.response.text()).to.eql(true);",
+      "});",
+    ],
+  }),
+  item({
     name: "setup: create a run-scoped virtual key with a $10 daily budget, granted harness-relay-jobs",
     method: "POST",
     url: "{{baseUrl}}/api/governance/virtual-keys",
@@ -1076,6 +1094,24 @@ export const textractJobs = folder("Async jobs: a Textract-shaped job is charged
     headers: { "Content-Type": "application/json" },
     test: [
       "pm.test('cleanup: HTTP 200 or 204', function () { pm.expect([200, 204], 'got: ' + pm.response.code + ' ' + pm.response.text()).to.include(pm.response.code); });",
+    ],
+  }),
+  item({
+    name: "cleanup: turn virtual_key_labels_enabled back off, as the gateway started",
+    method: "PUT",
+    url: "{{baseUrl}}/api/plugins/telemetry",
+    headers: { "Content-Type": "application/json" },
+    body: {
+      "enabled": true,
+      "config": {
+        "virtual_key_labels_enabled": false
+      }
+    },
+    test: [
+      "pm.test('virtual_key_labels_enabled is stored as false: HTTP 200', function () {",
+      "  pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200);",
+      "  pm.expect(((pm.response.json() || {}).plugin || {}).config.virtual_key_labels_enabled, pm.response.text()).to.eql(false);",
+      "});",
     ],
   }),
 ]);

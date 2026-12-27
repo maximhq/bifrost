@@ -102,8 +102,9 @@ When the call reached the API, its status and body are passed back to you unchan
 - credentials (`Authorization`, `x-api-key` and similar)
 - any header the relay also sets under **Extra Headers**, since the relay's value wins
 - under AWS SigV4, every `X-Amz-*` header except `X-Amz-Target`
+- any header the global [header filter](/deployment-guides/config-json/client#header-filtering) leaves out: once its allowlist has entries, only matching headers are forwarded, and denylist matches are always dropped
 
-**Fix:** if the API needs a fixed value, add it under [Extra headers](./configuration#extra-headers). If it needs a per-caller value, use a header name Bifrost does not remove.
+**Fix:** if the API needs a fixed value, add it under [Extra headers](./configuration#extra-headers). If it needs a per-caller value, use a header name Bifrost does not remove, and add it to the header filter allowlist if one is set.
 
 ### The call times out
 

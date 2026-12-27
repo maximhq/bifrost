@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -932,39 +933,51 @@ func sseEndpointServer(t *testing.T, endpoint func(serverURL string) string) (*h
 }
 
 // TestAWSSigV4MCPClient_SSEEndpointOnAnotherSchemeIsNotSigned: an HTTPS SSE stream that
-// advertises a plain http:// endpoint on the same host gets no signed request there;
-// the same stream advertising a same-origin endpoint has its posts signed.
+// advertises a plain http:// endpoint on the same host gets no signed request there: the
+// signer ends the stream with ErrAWSSigV4OriginMismatch as soon as the endpoint event
+// arrives, and the transport never starts. The same stream advertising a same-origin
+// endpoint has its posts signed.
 func TestAWSSigV4MCPClient_SSEEndpointOnAnotherSchemeIsNotSigned(t *testing.T) {
 	withEnvCredentials(t, "")
 	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("sse"))}
 	notification := mcp.JSONRPCNotification{JSONRPC: mcp.JSONRPC_VERSION, Notification: mcp.Notification{Method: "notifications/initialized"}}
 
-	run := func(t *testing.T, endpoint func(string) string) (*recordingTransport, error) {
+	start := func(t *testing.T, endpoint func(string) string) (*transport.SSE, *recordingTransport) {
 		server, rec := sseEndpointServer(t, endpoint)
 		client, err := NewAWSSigV4MCPClient(&http.Client{Transport: rec}, cfg, server.URL+"/sse")
 		require.NoError(t, err)
 		sse, err := transport.NewSSE(server.URL+"/sse", transport.WithHTTPClient(client))
 		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		require.NoError(t, sse.Start(ctx))
 		t.Cleanup(func() { _ = sse.Close() })
-		return rec, sse.SendNotification(ctx, notification)
+		return sse, rec
 	}
 
 	t.Run("plain http endpoint", func(t *testing.T) {
-		rec, err := run(t, func(serverURL string) string {
+		sse, rec := start(t, func(serverURL string) string {
 			return "http://" + strings.TrimPrefix(serverURL, "https://") + "/sse/message?sessionId=1"
 		})
-		require.ErrorIs(t, err, ErrAWSSigV4OriginMismatch)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		lost := make(chan error, 1)
+		sse.SetConnectionLostHandler(func(err error) {
+			lost <- err
+			cancel()
+		})
+		began := time.Now()
+		require.Error(t, sse.Start(ctx), "the transport never takes the endpoint")
+		require.ErrorIs(t, <-lost, ErrAWSSigV4OriginMismatch, "the stream ends with the signer's refusal")
+		assert.Less(t, time.Since(began), 4*time.Second, "the refusal ends the start before its timeout")
 		for _, req := range rec.requests() {
 			assert.False(t, strings.HasPrefix(req, "POST "), "no request leaves for the http endpoint: %v", rec.requests())
 		}
 	})
 
 	t.Run("same-origin endpoint", func(t *testing.T) {
-		rec, err := run(t, func(string) string { return "/sse/message?sessionId=1" })
-		require.NoError(t, err)
+		sse, rec := start(t, func(string) string { return "/sse/message?sessionId=1" })
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, sse.Start(ctx))
+		require.NoError(t, sse.SendNotification(ctx, notification))
 		rec.mu.Lock()
 		defer rec.mu.Unlock()
 		var posted *http.Request
@@ -977,6 +990,40 @@ func TestAWSSigV4MCPClient_SSEEndpointOnAnotherSchemeIsNotSigned(t *testing.T) {
 		assert.Equal(t, "https", posted.URL.Scheme)
 		assert.True(t, strings.HasPrefix(posted.Header.Get("Authorization"), "AWS4-HMAC-SHA256 "))
 	})
+}
+
+// TestSSEEndpointGuard_ReadsTheEndpointEventAcrossReads: the guard on an aws_sigv4 SSE
+// stream refuses an endpoint event on another origin and passes a same-origin one through
+// unchanged, whatever the read boundaries, with CRLF line ends, multi-line data and
+// events before the endpoint.
+func TestSSEEndpointGuard_ReadsTheEndpointEventAcrossReads(t *testing.T) {
+	base, err := url.Parse("https://gw.example.com/sse")
+	require.NoError(t, err)
+	pinned := &awsSigV4Transport{originScheme: "https", originHost: "gw.example.com", originPort: "443"}
+	cases := []struct {
+		name, stream string
+		refused      bool
+	}{
+		{"relative endpoint", "event: endpoint\ndata: /sse/message?s=1\n\n", false},
+		{"absolute same-origin endpoint, CRLF", "event: ping\r\ndata: x\r\n\r\nevent: endpoint\r\ndata: https://GW.example.com:443/m\r\n\r\n", false},
+		{"plain http on the same host", "event: endpoint\ndata: http://gw.example.com/m\n\n", true},
+		{"another host after a comment", ": hi\nevent: endpoint\ndata: https://evil.example.com/m\n\n", true},
+		{"another port", "event:endpoint\ndata:https://gw.example.com:8443/m\n\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := &sseEndpointGuard{body: io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.stream))), base: base, t: pinned}
+			got, err := io.ReadAll(guard)
+			if tc.refused {
+				require.ErrorIs(t, err, ErrAWSSigV4OriginMismatch)
+				assert.False(t, strings.HasSuffix(string(got), "\n\n"), "the event's closing blank line is withheld, so it is never dispatched")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.stream, string(got))
+			assert.True(t, guard.done, "the guard stops reading once the endpoint is accepted")
+		})
+	}
 }
 
 func TestAWSSigV4Credentials(t *testing.T) {
