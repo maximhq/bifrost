@@ -205,6 +205,7 @@ func runAbandonedRequests(t *testing.T, n int, fail bool, tracerOverride ...sche
 			},
 		})
 		msg.Context = ctx
+		msg.prePlugins = []schemas.LLMPlugin{counter}
 		pq.queue <- msg
 
 		select {
@@ -296,6 +297,7 @@ func TestRequestWorkerDeliversWhenCallerClaimsLate(t *testing.T) {
 			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}},
 	})
 	msg.Context = ctx
+	msg.prePlugins = []schemas.LLMPlugin{counter}
 	pq.queue <- msg
 	<-upstream.started
 	upstream.release <- struct{}{}
@@ -385,6 +387,7 @@ func runClaimedDeliveriesWithDeadCaller(t *testing.T, n int, fail bool) {
 			},
 		})
 		msg.Context = ctx
+		msg.prePlugins = []schemas.LLMPlugin{counter}
 		pq.queue <- msg
 
 		select {
@@ -517,6 +520,7 @@ func TestRequestWorkerBillsAbandonedKeySelectionError(t *testing.T) {
 				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}},
 		})
 		msg.Context = ctx
+		msg.prePlugins = []schemas.LLMPlugin{counter}
 		// The caller has already left by the time the worker dequeues.
 		cancel()
 		if !msg.abandonDelivery() {
@@ -1014,6 +1018,82 @@ func TestStreamCancelledBeforeFirstByteRunsPostHooks(t *testing.T) {
 	}
 }
 
+// TestAbandonedRequestFinishesOnThePluginsItStartedWith pins the same pairing for a request whose
+// caller has left: the worker ends it for the plugins that saw it start, though the plugin list
+// changed while the upstream still held the call.
+func TestAbandonedRequestFinishesOnThePluginsItStartedWith(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		stream, fail bool
+	}{
+		{name: "unary reply"},
+		{name: "unary error", fail: true},
+		{name: "stream error", stream: true, fail: true},
+		{name: "stream opened", stream: true, fail: false},
+	} {
+		for _, change := range pluginChanges {
+			t.Run(tc.name+"/"+change.name, func(t *testing.T) {
+				order := &hookOrder{}
+				account := oneWorkerOpenAIAccount("", 0)
+				client := newStreamTestClient(t, account, newOrderedPlugin("a", "a", order), newOrderedPlugin("b", "b", order), newOrderedPlugin("c", "c", order))
+				cfg, err := account.GetConfigForProvider(schemas.OpenAI)
+				if err != nil {
+					t.Fatalf("GetConfigForProvider: %v", err)
+				}
+				started, release := make(chan struct{}), make(chan struct{})
+				var releaseOnce sync.Once
+				base := openai.NewOpenAIProvider(cfg, NewNoOpLogger())
+				var upstream schemas.Provider = &abandonedUpstreamProvider{Provider: base, started: started, release: release, fail: tc.fail}
+				if tc.stream {
+					upstream = &slowFirstByteStreamProvider{Provider: base, started: started, release: release, fail: tc.fail}
+				}
+				realPq, err := client.getProviderQueue(schemas.OpenAI)
+				if err != nil {
+					t.Fatalf("getProviderQueue: %v", err)
+				}
+				pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+				client.requestQueues.Store(schemas.OpenAI, pq)
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go client.requestWorker(upstream, cfg, pq, &wg)
+				t.Cleanup(func() {
+					releaseOnce.Do(func() { close(release) })
+					pq.signalClosing()
+					wg.Wait()
+					client.requestQueues.Store(schemas.OpenAI, realPq)
+				})
+
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				returned := make(chan struct{})
+				go func() {
+					defer close(returned)
+					if tc.stream {
+						_, _ = client.ChatCompletionStreamRequest(ctx, chatRequest())
+					} else {
+						_, _ = client.ChatCompletionRequest(ctx, chatRequest())
+					}
+				}()
+				<-started
+				cancel()
+				<-returned // the caller has abandoned the message to the worker
+				if err := change.apply(client, order); err != nil {
+					t.Fatalf("changing the plugins: %v", err)
+				}
+				releaseOnce.Do(func() { close(release) })
+				pq.signalClosing()
+				wg.Wait() // the worker runs these hooks itself (or hands off an opened stream to drainAbandonedStream)
+				if tc.stream && !tc.fail {
+					deadline := time.Now().Add(5 * time.Second)
+					for order.terminalCount() < 3 && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+				}
+				order.requirePaired(t)
+			})
+		}
+	}
+}
+
 // billedStartupErrorStreamProvider opens a stream whose goroutine ends the request for
 // plugins with a billed startup error, then sends that error as the first chunk. A billed
 // error is not held back, so the provider goroutine runs the terminal post-hooks itself.
@@ -1115,6 +1195,53 @@ func BenchmarkRequestWorkerStreamAttempt(b *testing.B) {
 		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
 		msg := client.getChannelMessage(schemas.BifrostRequest{RequestType: schemas.ChatCompletionStreamRequest, ChatRequest: request})
 		msg.Context = ctx
+		pq.queue <- msg
+		select {
+		case stream := <-msg.ResponseStream:
+			for range stream {
+			}
+		case e := <-msg.Err:
+			b.Fatalf("stream attempt failed: %+v", e.Error)
+		}
+		client.releaseChannelMessage(msg)
+	}
+	pq.signalClosing()
+	wg.Wait()
+}
+
+// BenchmarkRequestWorkerStreamAttemptWithPlugins measures the stream worker path
+// with populated LLM plugins and a terminal post-hook invocation per attempt.
+func BenchmarkRequestWorkerStreamAttemptWithPlugins(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	plugins := []schemas.LLMPlugin{
+		&fakeRoutingPlugin{name: "p1"},
+		&fakeRoutingPlugin{name: "p2"},
+		&fakeRoutingPlugin{name: "p3"},
+	}
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger(), LLMPlugins: plugins})
+	if err != nil {
+		b.Fatalf("Init failed: %v", err)
+	}
+	b.Cleanup(client.Shutdown)
+	cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+	cfg.NetworkConfig.MaxRetries = 0
+	upstream := &instantStreamProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger())}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go client.requestWorker(upstream, cfg, pq, &wg)
+	request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}}
+	tracer := client.getTracer()
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+		msg := client.getChannelMessage(schemas.BifrostRequest{RequestType: schemas.ChatCompletionStreamRequest, ChatRequest: request})
+		msg.Context = ctx
+		msg.prePlugins = plugins
 		pq.queue <- msg
 		select {
 		case stream := <-msg.ResponseStream:

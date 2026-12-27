@@ -94,7 +94,8 @@ type ChannelMessage struct {
 	// handleStreamRequest decides it per attempt (never on the last one), so it
 	// travels on the message rather than on the context the attempts share.
 	firstTokenTimeout  time.Duration
-	streamPostHooksRan bool // the worker already ran this stream's error post-hooks
+	prePlugins         []schemas.LLMPlugin // plugins whose PreLLMHook ran for this attempt; its post-hooks run for exactly these
+	streamPostHooksRan bool                // the worker already ran this stream's error post-hooks
 	// handoff arbitrates who owns the terminal value (result, error or stream).
 	// Response/Err/ResponseStream are cap-1 channels drained on acquire, so the worker's send is
 	// always ready; once the caller's context ends, ctx.Done() is ready too and a
@@ -342,22 +343,26 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 		mcpPerUserDiscoveryStore: config.MCPPerUserDiscoveryStore,
 	}
 	bifrost.tracer.Store(&tracerWrapper{tracer: tracer})
-	if config.LLMPlugins == nil {
-		config.LLMPlugins = make([]schemas.LLMPlugin, 0)
+	llmPlugins := slices.Clone(config.LLMPlugins)
+	if llmPlugins == nil {
+		llmPlugins = make([]schemas.LLMPlugin, 0)
 	}
-	if config.MCPPlugins == nil {
-		config.MCPPlugins = make([]schemas.MCPPlugin, 0)
+	mcpPlugins := slices.Clone(config.MCPPlugins)
+	if mcpPlugins == nil {
+		mcpPlugins = make([]schemas.MCPPlugin, 0)
 	}
-	if config.A2APlugins == nil {
-		config.A2APlugins = make([]schemas.A2APlugin, 0)
+	a2aPlugins := slices.Clone(config.A2APlugins)
+	if a2aPlugins == nil {
+		a2aPlugins = make([]schemas.A2APlugin, 0)
 	}
-	if config.RelayPlugins == nil {
-		config.RelayPlugins = make([]schemas.RelayPlugin, 0)
+	relayPlugins := slices.Clone(config.RelayPlugins)
+	if relayPlugins == nil {
+		relayPlugins = make([]schemas.RelayPlugin, 0)
 	}
-	bifrost.llmPlugins.Store(&config.LLMPlugins)
-	bifrost.mcpPlugins.Store(&config.MCPPlugins)
-	bifrost.a2aPlugins.Store(&config.A2APlugins)
-	bifrost.relayPlugins.Store(&config.RelayPlugins)
+	bifrost.llmPlugins.Store(&llmPlugins)
+	bifrost.mcpPlugins.Store(&mcpPlugins)
+	bifrost.a2aPlugins.Store(&a2aPlugins)
+	bifrost.relayPlugins.Store(&relayPlugins)
 
 	// Initialize providers slice
 	bifrost.providers.Store(&[]schemas.Provider{})
@@ -4526,6 +4531,25 @@ func (bifrost *Bifrost) removeProviderLocked(providerKey schemas.ModelProvider) 
 // requests behind the provider read lock while slow in-flight old-worker
 // requests finish.
 func (bifrost *Bifrost) ReloadProvider(providerKey schemas.ModelProvider) error {
+	// Overflowed buffered requests are failed after both provider locks unlock
+	// so abandoned-request post-hooks never run while holding provider locks.
+	var overflowCancelled []*ChannelMessage
+	defer func() {
+		for _, r := range overflowCancelled {
+			bifrost.endQueueWaitSpan(r)
+			prov, mod, _ := r.BifrostRequest.GetRequestFields()
+			bifrost.sendWorkerError(r, schemas.BifrostError{
+				IsBifrostError: false,
+				Error:          &schemas.ErrorField{Message: "request failed during provider concurrency update: queue full"},
+				ExtraFields: schemas.BifrostErrorExtraFields{
+					RequestType:            r.RequestType,
+					Provider:               prov,
+					OriginalModelRequested: mod,
+				},
+			})
+		}
+	}()
+
 	bifrost.providerLifecycleMu.RLock()
 	defer bifrost.providerLifecycleMu.RUnlock()
 	providerMutex := bifrost.getProviderMutex(providerKey)
@@ -4657,30 +4681,14 @@ func (bifrost *Bifrost) ReloadProvider(providerKey schemas.ModelProvider) error 
 			case newPq.queue <- msg:
 				transferredCount++
 			default:
-				// newPq is full — cancel this message and all remaining in oldPq.
-				cancelMsg := func(r *ChannelMessage) {
-					// Cancelling instead of transferring: close its queue-wait span.
-					bifrost.endQueueWaitSpan(r)
-					prov, mod, _ := r.BifrostRequest.GetRequestFields()
-					select {
-					case r.Err <- schemas.BifrostError{
-						IsBifrostError: false,
-						Error:          &schemas.ErrorField{Message: "request failed during provider concurrency update: queue full"},
-						ExtraFields: schemas.BifrostErrorExtraFields{
-							RequestType:            r.RequestType,
-							Provider:               prov,
-							OriginalModelRequested: mod,
-						},
-					}:
-					case <-r.Context.Done():
-					}
-				}
-				cancelMsg(msg)
+				// newPq is full: collect this message and all remaining in oldPq
+				// and fail them through sendWorkerError once locks are released.
+				overflowCancelled = append(overflowCancelled, msg)
 				cancelledCount++
 				for {
 					select {
 					case r := <-oldPq.queue:
-						cancelMsg(r)
+						overflowCancelled = append(overflowCancelled, r)
 						cancelledCount++
 					default:
 						goto transferComplete
@@ -6976,6 +6984,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	msg := bifrost.getChannelMessage(*preReq)
 	msg.Context = ctx
+	if preCount > 0 {
+		msg.prePlugins = pipeline.llmPlugins[:preCount:preCount]
+	}
 	bifrost.endCoreSpan(preEnqueueSpan)
 
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
@@ -7030,7 +7041,6 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	var result *schemas.BifrostResponse
 	var resp *schemas.BifrostResponse
-	pluginCount := len(*bifrost.llmPlugins.Load())
 	// onResult / onError finish a terminal value: the normal receive path, and the
 	// path tryRequest takes on ctx.Done when the worker has already claimed delivery.
 	onResult := func(result *schemas.BifrostResponse) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -7049,7 +7059,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		// Accumulator is complete once the provider returns; stamp before post-hooks
 		// so logging reads it off ExtraFields.
 		populateLatencyExtraFields(msg.Context, result)
-		resp, bifrostErr := pipeline.RunPostLLMHooks(msg.Context, result, nil, pluginCount)
+		resp, bifrostErr := pipeline.RunPostLLMHooks(msg.Context, result, nil, preCount)
 		if bifrostErr != nil {
 			bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
 		} else if resp != nil {
@@ -7077,7 +7087,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		if ph := bifrost.startCoreSpan(msg.Context, "pipeline-post"); ph.h != nil {
 			defer bifrost.endCoreSpan(ph)
 		}
-		resp, bifrostErrPtr = pipeline.RunPostLLMHooks(msg.Context, nil, bifrostErrPtr, pluginCount)
+		resp, bifrostErrPtr = pipeline.RunPostLLMHooks(msg.Context, nil, bifrostErrPtr, preCount)
 		if bifrostErrPtr != nil {
 			bifrostErrPtr.PopulateExtraFields(req.RequestType, provider, model, model)
 		} else if resp != nil {
@@ -7341,6 +7351,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 
 	msg := bifrost.getChannelMessage(*preReq)
 	msg.Context = ctx
+	if preCount > 0 {
+		msg.prePlugins = pipeline.llmPlugins[:preCount:preCount]
+	}
 	msg.firstTokenTimeout = firstTokenTimeout
 	bifrost.endCoreSpan(preEnqueueSpan)
 
@@ -7412,7 +7425,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		// Marking final chunk
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 		// On error we will complete post-hooks
-		recoveredResp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, &bifrostErrVal, len(*bifrost.llmPlugins.Load()))
+		recoveredResp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, &bifrostErrVal, preCount)
 		if recoveredErr != nil {
 			recoveredErr.PopulateExtraFields(req.RequestType, provider, model, model)
 		} else if recoveredResp != nil {
@@ -9085,7 +9098,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// The Anthropic stream handlers mark usage provisional per attempt; a mark left
 				// by an earlier attempt must not mark this one's usage as provisional.
 				req.Context.ClearValue(schemas.BifrostContextKeyStreamUsageProvisional)
-				pipeline := bifrost.getPluginPipeline()
+				pipeline := bifrost.getPostHookPipeline(req.prePlugins)
 				// Mirrors the retry loop's startup check for this attempt.
 				var isPreamble func(*schemas.BifrostStreamChunk) bool
 				if streamHoldsStartupEvents(req.Context, provider.GetProviderKey(), model) {
@@ -9125,7 +9138,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						// region, and a failed request is priced from its usage alone.
 						err.ApplyProcessingRegion(perAttemptRoutingInfo.ProcessingRegion)
 					}
-					resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, len(*bifrost.llmPlugins.Load()))
+					resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, len(pipeline.llmPlugins))
 					if IsFinalChunk(ctx) {
 						drainAndAttachPluginLogs(ctx)
 						heldBackError.Store(false)
@@ -9248,7 +9261,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		if IsStreamRequestType(req.RequestType) && bifrostError != nil && heldBackError.Load() {
 			bifrostError.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
 			bifrostError.PopulateRoutingInfo(attemptRoutingInfo)
-			if recovered, recoveredErr := bifrost.runStreamErrorPostHooks(req.Context, bifrostError); recoveredErr != nil {
+			if recovered, recoveredErr := bifrost.runStreamErrorPostHooks(req, bifrostError); recoveredErr != nil {
 				bifrostError = recoveredErr
 				req.streamPostHooksRan = true
 			} else {
@@ -9333,11 +9346,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 // runStreamErrorPostHooks ends a streamed request for plugins with its final
 // error, as tryStreamRequest does on receiving it. A plugin may recover the
 // error into a response.
-func (bifrost *Bifrost) runStreamErrorPostHooks(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) runStreamErrorPostHooks(req *ChannelMessage, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	ctx := req.Context
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-	pipeline := bifrost.getPluginPipeline()
+	pipeline := bifrost.getPostHookPipeline(req.prePlugins)
 	defer bifrost.releasePluginPipeline(pipeline)
-	resp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, bifrostErr, len(*bifrost.llmPlugins.Load()))
+	resp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, bifrostErr, len(pipeline.llmPlugins))
 	pipeline.FinalizeStreamingPostHookSpans(ctx)
 	drainAndAttachPluginLogs(ctx)
 	if recoveredErr == nil && resp == nil {
@@ -9410,16 +9424,15 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 	streaming := IsStreamRequestType(req.RequestType)
 	if streaming {
 		if bifrostErr != nil && !req.streamPostHooksRan {
-			_, _ = bifrost.runStreamErrorPostHooks(req.Context, bifrostErr)
+			_, _ = bifrost.runStreamErrorPostHooks(req, bifrostErr)
 		}
 	} else {
-		pipeline := bifrost.getPluginPipeline()
+		pipeline := bifrost.getPostHookPipeline(req.prePlugins)
 		defer bifrost.releasePluginPipeline(pipeline)
-		pluginCount := len(*bifrost.llmPlugins.Load())
 		if bifrostErr != nil {
-			_, _ = pipeline.RunPostLLMHooks(req.Context, nil, bifrostErr, pluginCount)
+			_, _ = pipeline.RunPostLLMHooks(req.Context, nil, bifrostErr, len(pipeline.llmPlugins))
 		} else if result != nil {
-			_, _ = pipeline.RunPostLLMHooks(req.Context, result, nil, pluginCount)
+			_, _ = pipeline.RunPostLLMHooks(req.Context, result, nil, len(pipeline.llmPlugins))
 		}
 		drainAndAttachPluginLogs(req.Context)
 	}
@@ -11429,8 +11442,9 @@ func (p *PluginPipeline) RunMCPPostConnectionHooks(ctx *schemas.BifrostContext, 
 // on the root context, so it must happen while the store is still referenced.
 func (p *PluginPipeline) resetPluginPipeline() {
 	// Drop cross-request references while the object sits in the pool.
-	// getPluginPipeline rebinds all four on acquisition, so nil'ing here
-	// only affects GC hygiene — important when plugins are hot-swapped.
+	// getPluginPipeline rebinds all four slices and getPostHookPipeline binds
+	// only llmPlugins, so nil'ing here keeps non-LLM slices nil and prevents
+	// hot-swapped plugins from staying pinned.
 	p.llmPlugins = nil
 	p.mcpPlugins = nil
 	p.a2aPlugins = nil
@@ -11649,6 +11663,20 @@ func (bifrost *Bifrost) getPluginPipeline() *PluginPipeline {
 	pipeline.mcpPlugins = *bifrost.mcpPlugins.Load()
 	pipeline.a2aPlugins = *bifrost.a2aPlugins.Load()
 	pipeline.relayPlugins = *bifrost.relayPlugins.Load()
+	pipeline.logger = bifrost.logger
+	pipeline.tracer = bifrost.getTracer()
+	return pipeline
+}
+
+// getPostHookPipeline gets a PluginPipeline whose LLM hooks are plugins, the ones whose PreLLMHook
+// ran for a request, for the worker that finishes it. The installed list can change while the request
+// is queued, retried or streaming, so taking it again here would skip the post-hook of a plugin that
+// saw the request and run the hook of one that did not.
+// Non-LLM plugin slices are left nil (cleared by resetPluginPipeline) so long LLM streams do not
+// perform unnecessary atomic loads or pin hot-swapped MCP/A2A/Relay plugin slices.
+func (bifrost *Bifrost) getPostHookPipeline(plugins []schemas.LLMPlugin) *PluginPipeline {
+	pipeline := bifrost.pluginPipelinePool.Get().(*PluginPipeline)
+	pipeline.llmPlugins = plugins
 	pipeline.logger = bifrost.logger
 	pipeline.tracer = bifrost.getTracer()
 	return pipeline
@@ -12146,6 +12174,7 @@ func (bifrost *Bifrost) releaseChannelMessage(msg *ChannelMessage) {
 	msg.Err = nil
 	msg.queueSpan = nil
 	msg.firstTokenTimeout = 0
+	msg.prePlugins = nil
 	msg.streamPostHooksRan = false
 	bifrost.channelMessagePool.Put(msg)
 }

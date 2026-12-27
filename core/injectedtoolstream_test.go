@@ -788,3 +788,91 @@ func TestResponsesStream_GatewayToolSearchLastTurnCannotSearch(t *testing.T) {
 	require.NotNil(t, final)
 	assert.NotEmpty(t, final.Output, "the client gets the last turn's answer, not an empty completed response")
 }
+
+// TestChainInjectedStream_DelayedFirstTurnFinalizerDoesNotReleasePipelineEarly pins that
+// a delayed deferred finalizer from an earlier injected-tool turn cannot call
+// postHookSpanFinalizer (and recycle the PluginPipeline) while a later turn is still
+// inside its terminal postHookRunner call.
+func TestChainInjectedStream_DelayedFirstTurnFinalizerDoesNotReleasePipelineEarly(t *testing.T) {
+	turn1FinalizerReady := make(chan struct{})
+	turn1ReleaseFinalizer := make(chan struct{})
+	turn1FinalizerDone := make(chan struct{})
+	turn2InTerminalHook := make(chan struct{})
+	turn2ReleaseTerminalHook := make(chan struct{})
+
+	var finalizerCalls atomic.Int32
+	var postHookFinished atomic.Bool
+	var finalizedBeforeHookFinished atomic.Bool
+
+	turn := 0
+	turns := injectedStreamTurns{
+		process: func(result *schemas.BifrostResponse, final bool) ([]clientEmit, bool) {
+			if turn == 1 {
+				// Turn 1 triggers a continuation turn without ending the client stream.
+				return nil, true
+			}
+			// Turn 2 emits the terminal client chunk.
+			return []clientEmit{{result: result, terminal: final}}, true
+		},
+		continues: func() bool { return turn == 1 },
+		usage:     func() *schemas.BifrostLLMUsage { return nil },
+		advance:   func() {},
+		dispatch: func(runner schemas.PostHookRunner, finalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			turn++
+			thisTurn := turn
+			ch := make(chan *schemas.BifrostStreamChunk, 1)
+			go func() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				resp := &schemas.BifrostResponse{ChatResponse: chatStreamChunk(fmt.Sprintf("turn-%d", thisTurn), chatDelta{text: "ok", finish: "stop"})}
+				_, _ = runner(ctx, resp, nil)
+				close(ch)
+				if thisTurn == 1 {
+					// Simulate provider defer order: channel closes first, then delayed finalizer runs.
+					close(turn1FinalizerReady)
+					<-turn1ReleaseFinalizer
+					finalizer(ctx)
+					close(turn1FinalizerDone)
+					return
+				}
+				finalizer(ctx)
+			}()
+			return ch, nil
+		},
+	}
+
+	postHookRunner := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		close(turn2InTerminalHook)
+		<-turn2ReleaseTerminalHook
+		postHookFinished.Store(true)
+		return result, bifrostErr
+	}
+	postHookSpanFinalizer := func(_ context.Context) {
+		if !postHookFinished.Load() {
+			finalizedBeforeHookFinished.Store(true)
+		}
+		finalizerCalls.Add(1)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+	out, bifrostErr := chainInjectedStream(ctx, turns, postHookRunner, postHookSpanFinalizer)
+	require.Nil(t, bifrostErr)
+
+	<-turn1FinalizerReady
+	<-turn2InTerminalHook
+
+	// Let turn 1's delayed finalizer run while turn 2 is still blocked inside postHookRunner.
+	close(turn1ReleaseFinalizer)
+	<-turn1FinalizerDone
+
+	assert.Zero(t, finalizerCalls.Load(), "turn 1 finalizer must not finalize pipeline while turn 2 postHookRunner is still running")
+
+	close(turn2ReleaseTerminalHook)
+	for range out {
+	}
+
+	require.Eventually(t, func() bool {
+		return finalizerCalls.Load() == 1
+	}, 5*time.Second, time.Millisecond)
+	assert.False(t, finalizedBeforeHookFinished.Load(), "postHookSpanFinalizer must never run before terminal postHookRunner finishes")
+}
