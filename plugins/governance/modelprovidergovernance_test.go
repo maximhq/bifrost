@@ -2794,7 +2794,7 @@ func TestStore_ScopedAndGlobalModelBudgetsBothApply(t *testing.T) {
 	require.NoError(t, err)
 
 	// The holder has no model config of its own, so only the deployment's applies, and it refuses.
-	holderBudgets, _ := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false, nil, nil), schemas.OpenAI, "gpt-4")
+	holderBudgets, _ := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
 	require.Empty(t, holderBudgets, "nothing of the holder's")
 	budgets, _ := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "gpt-4")
 	require.Len(t, budgets, 1, "the deployment's model budget")

@@ -1,6 +1,6 @@
 import { ModelProvider } from "@/lib/types/config";
 import { createSlice, PayloadAction } from "@reduxjs/toolkit";
-import { providersApi } from "../apis";
+import { providersApi } from "../apis/providersApi";
 
 interface ProviderState {
 	selectedProvider: ModelProvider | null;

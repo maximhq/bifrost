@@ -31,9 +31,13 @@ const uiTestShell = `<!doctype html>
 // a favicon.
 func uiTestFS() fstest.MapFS {
 	return fstest.MapFS{
-		"ui/index.html":          {Data: []byte(uiTestShell)},
-		"ui/assets/index-abc.js": {Data: []byte("console.log(1)")},
-		"ui/favicon.ico":         {Data: []byte("ico")},
+		"ui/index.html":           {Data: []byte(uiTestShell)},
+		"ui/assets/index-abc.js":  {Data: []byte("console.log(1)")},
+		"ui/assets/app-xyz.js":    {Data: []byte("console.log('plain')")},
+		"ui/assets/app-xyz.js.br": {Data: []byte("brotli-body")},
+		"ui/assets/app-xyz.js.gz": {Data: []byte("gzip-body")},
+		"ui/index.html.br":        {Data: []byte("stale-brotli-shell")},
+		"ui/favicon.ico":          {Data: []byte("ico")},
 	}
 }
 
@@ -177,17 +181,154 @@ func BenchmarkUIHandler_ServeShell(b *testing.B) {
 		{"prefixed", newUIHandler(b, nil, "/bifrost"), "/workspace/logs"},
 		{"prefixed_rewriter", newUIHandler(b, identity, "/bifrost"), "/workspace/logs"},
 		{"asset", newUIHandler(b, nil, "/bifrost"), "/assets/index-abc.js"},
+		{"asset_precompressed", newUIHandler(b, nil, "/bifrost"), "/assets/app-xyz.js"},
 	}
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetRequestURI(c.path)
+			ctx.Request.Header.Set(fasthttp.HeaderAcceptEncoding, "gzip, deflate, br, zstd")
 			b.ReportAllocs()
 			for b.Loop() {
 				ctx.Response.Reset()
 				c.h.serveDashboard(ctx)
 			}
 		})
+	}
+}
+
+// serveUITestWithEncoding sends a GET for path with the given Accept-Encoding header.
+func serveUITestWithEncoding(h *UIHandler, path, acceptEncoding string) *fasthttp.RequestCtx {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI(path)
+	if acceptEncoding != "" {
+		ctx.Request.Header.Set(fasthttp.HeaderAcceptEncoding, acceptEncoding)
+	}
+	h.serveDashboard(ctx)
+	return ctx
+}
+
+// TestServeDashboardSendsPrecompressedAssets pins which stored copy an asset request gets for
+// each Accept-Encoding, and that every variant keeps the asset's type and cache policy.
+func TestServeDashboardSendsPrecompressedAssets(t *testing.T) {
+	h := newUIHandler(t, nil, "")
+	cases := []struct {
+		name           string
+		acceptEncoding string
+		wantBody       string
+		wantEncoding   string
+	}{
+		{"brotli preferred", "gzip, deflate, br, zstd", "brotli-body", "br"},
+		{"gzip only", "gzip", "gzip-body", "gzip"},
+		{"brotli refused with q=0", "br;q=0, gzip;q=0.8", "gzip-body", "gzip"},
+		{"gzip weighted above brotli", "br;q=0.1, gzip;q=1", "gzip-body", "gzip"},
+		{"gzip weighted above brotli by wildcard", "gzip;q=0.9, *;q=0.2", "gzip-body", "gzip"},
+		{"equal weights prefer brotli", "gzip;q=0.5, br;q=0.5", "brotli-body", "br"},
+		{"brotli weighted above gzip", "gzip;q=0.3, br;q=0.8", "brotli-body", "br"},
+		{"names are case-insensitive", "GZIP", "gzip-body", "gzip"},
+		{"wildcard", "*", "brotli-body", "br"},
+		{"wildcard with brotli refused", "br;q=0, *", "gzip-body", "gzip"},
+		{"everything refused", "br;q=0, gzip;q=0.0", "console.log('plain')", ""},
+		{"unsupported encoding", "deflate, zstd", "console.log('plain')", ""},
+		{"no header", "", "console.log('plain')", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := serveUITestWithEncoding(h, "/assets/app-xyz.js", c.acceptEncoding)
+			assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+			assert.Equal(t, c.wantBody, string(ctx.Response.Body()))
+			assert.Equal(t, c.wantEncoding, string(ctx.Response.Header.Peek(fasthttp.HeaderContentEncoding)))
+			assert.Equal(t, fasthttp.HeaderAcceptEncoding, string(ctx.Response.Header.Peek(fasthttp.HeaderVary)))
+			assert.Contains(t, string(ctx.Response.Header.ContentType()), "javascript")
+			assert.Equal(t, "public, max-age=31536000, immutable", string(ctx.Response.Header.Peek("Cache-Control")))
+		})
+	}
+}
+
+// TestServeDashboardPrecompressedFallbacks pins the paths that stay on the plain body: an asset
+// the build stored no copy of, the HTML shell (rewritten per request), and a missing asset.
+func TestServeDashboardPrecompressedFallbacks(t *testing.T) {
+	h := newUIHandler(t, nil, "/bifrost")
+
+	ctx := serveUITestWithEncoding(h, "/assets/index-abc.js", "br, gzip")
+	assert.Equal(t, "console.log(1)", string(ctx.Response.Body()))
+	assert.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderContentEncoding))
+
+	for _, path := range []string{"/", "/index.html", "/workspace/logs"} {
+		ctx = serveUITestWithEncoding(h, path, "br, gzip")
+		assert.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderContentEncoding), path)
+		assert.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderVary), path)
+		assert.Contains(t, string(ctx.Response.Body()), `window.__BIFROST_BASE_PATH__`, path)
+	}
+
+	ctx = serveUITestWithEncoding(h, "/assets/gone-123.js", "br, gzip")
+	assert.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode())
+	assert.True(t, strings.HasPrefix(string(ctx.Response.Body()), "404 - Static asset not found"))
+}
+
+// TestServeDashboardKeepsEarlierVaryValues pins that an asset response adds Accept-Encoding to the
+// Vary values set before it (CORS sets Vary: Origin), so a shared cache keys on both.
+func TestServeDashboardKeepsEarlierVaryValues(t *testing.T) {
+	h := newUIHandler(t, nil, "")
+	for _, path := range []string{"/assets/app-xyz.js", "/assets/index-abc.js"} {
+		for _, existing := range []string{"Origin", "origin, accept-encoding"} {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetRequestURI(path)
+			ctx.Request.Header.Set(fasthttp.HeaderAcceptEncoding, "br")
+			ctx.Response.Header.Set(fasthttp.HeaderVary, existing)
+			h.serveDashboard(ctx)
+
+			var values []string
+			for _, v := range ctx.Response.Header.PeekAll(fasthttp.HeaderVary) {
+				for _, part := range strings.Split(string(v), ",") {
+					values = append(values, strings.ToLower(strings.TrimSpace(part)))
+				}
+			}
+			assert.ElementsMatch(t, []string{"origin", "accept-encoding"}, values, "%s with Vary %q", path, existing)
+		}
+	}
+}
+
+func TestAcceptsEncoding(t *testing.T) {
+	cases := []struct {
+		header string
+		token  string
+		want   bool
+	}{
+		{"br", "br", true},
+		{"gzip, br", "br", true},
+		{" gzip ; q=0.5 ", "gzip", true},
+		{"gzip;q=0", "gzip", false},
+		{"gzip; Q=0.000", "gzip", false},
+		{"brotli", "br", false},
+		{"*;q=0", "br", false},
+		{"*;q=0.1", "br", true},
+		{"br;q=0, *", "br", false},
+		{"", "br", false},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, acceptsEncoding([]byte(c.header), c.token), "%q accepts %q", c.header, c.token)
+	}
+}
+
+func TestEncodingQuality(t *testing.T) {
+	cases := []struct {
+		header string
+		want   int
+	}{
+		{"br", 1000},
+		{"br;q=0.5", 500},
+		{"br; q=0.05", 50},
+		{"br;q=1.000", 1000},
+		{"br;q=0", 0},
+		{"br;q=1.5", 0},
+		{"br;q=0.1234", 0},
+		{"br;q=abc", 0},
+		{"gzip;q=0.9, *;q=0.25", 250},
+		{"gzip", 0},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, encodingQuality([]byte(c.header), "br"), "%q", c.header)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 )
 
@@ -15,6 +16,28 @@ const (
 	MaxTestPhrases  = 10
 	MaxTestExamples = 32
 )
+
+// MaxExamplesImpactFocus bounds the requests of the staged suggestions an
+// impact check asks about apart from its sample of the window: each is two
+// decision-model calls.
+const MaxExamplesImpactFocus = 20
+
+// DecisionRouting is the tier a router's decision model picked for one
+// request, empty when it gave no usable answer, with the confidence it
+// reported, if any.
+type DecisionRouting struct {
+	Tier       string   `json:"tier"`
+	Confidence *float64 `json:"confidence,omitempty"`
+}
+
+// TestedRequest is one request before and after adding draft examples.
+type TestedRequest struct {
+	LogID   string          `json:"log_id"`
+	Text    string          `json:"text"`
+	Current DecisionRouting `json:"current"`
+	With    DecisionRouting `json:"with_examples"`
+	Changed bool            `json:"changed"` // the tier picked changes
+}
 
 // ErrInvalidPhraseTest is a phrase test asked with phrases it cannot route.
 var ErrInvalidPhraseTest = errors.New("invalid phrase test")
@@ -137,4 +160,47 @@ func route(v []float32, live, candidates []complexity.SuggestionPhrase, minSimil
 
 func isTier(tier string) bool {
 	return tier == complexity.TierSimple || tier == complexity.TierMedium || tier == complexity.TierComplex
+}
+
+// ExamplesImpactOf is a decision-model router's counterpart of a replay: the
+// requests asked about, counted under the tier the decision model picked for
+// each without the draft (Live) and with it (Draft), and the ones whose tier
+// changes, in the order asked. An answer without a tier counts as matching
+// none. Total is how many requests the window held, the sample's source. A
+// decision model's answer names no phrase, so nothing is flagged.
+func ExamplesImpactOf(tested []TestedRequest, total int) Impact {
+	out := Impact{Requests: len(tested), Total: total, Live: map[string]int{}, Draft: map[string]int{}, Changed: []ImpactChange{}, Attention: []ImpactAttention{}}
+	tierOf := func(r DecisionRouting) string {
+		if r.Tier == "" {
+			return logstore.ComplexitySuggestionUnmatchedTier
+		}
+		return r.Tier
+	}
+	for _, r := range tested {
+		from, to := tierOf(r.Current), tierOf(r.With)
+		out.Live[from]++
+		out.Draft[to]++
+		if from != to {
+			out.Changed = append(out.Changed, ImpactChange{LogID: r.LogID, From: from, To: to})
+		}
+	}
+	return out
+}
+
+// ExamplesImpact is what a decision-model router's draft examples would do
+// to a sample of its recent traffic (Impact), what they do to the requests of
+// the suggestions they were staged from (Focus, asked about apart from the
+// sample), the text of the requests read (Texts, by log ID), what the
+// decision-model calls cost, and how many sampled requests the decision model
+// did not answer (Unanswered), which are left out of the sample. The staged
+// suggestions' requests it did not answer are left out of Focus and counted in
+// FocusUnanswered; they are not part of the sample, so Unanswered does not
+// count them.
+type ExamplesImpact struct {
+	Impact
+	Focus           []TestedRequest   `json:"focus"`
+	Cost            float64           `json:"cost"`
+	Unanswered      int               `json:"unanswered,omitempty"`
+	FocusUnanswered int               `json:"focus_unanswered,omitempty"` // staged suggestions' requests not answered
+	Texts           map[string]string `json:"-"`
 }
