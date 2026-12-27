@@ -55,6 +55,9 @@ import {
 } from "./pricingFields";
 import type { FieldErrors, FormState, PricingFieldKey, ScopeRoot } from "./pricingFields";
 
+// The name column is varchar(255) on Postgres, which counts characters.
+const MAX_NAME_LENGTH = 255;
+
 export function patternError(matchType: PricingOverrideMatchType, pattern: string): string | undefined {
 	const trimmed = pattern.trim();
 	if (!trimmed) return i18n.t("customPricing.patternRequired", { ns: "models" });
@@ -331,7 +334,13 @@ export default function PricingOverrideSheet({
 		if (sourceOverride) {
 			const state = toFormState(sourceOverride);
 			// An unnamed source stays unnamed, so the required check asks for a name.
-			if (!editingOverride && state.name) state.name = tc("copyOfName", { name: state.name });
+			if (!editingOverride && state.name) {
+				const suffixLength = Array.from(tc("copyOfName", { name: "" })).length;
+				const base = Array.from(state.name)
+					.slice(0, MAX_NAME_LENGTH - suffixLength)
+					.join("");
+				state.name = tc("copyOfName", { name: base });
+			}
 			// For provider_key scopes, provider_id is not stored in the DB (it's implicit from
 			// the key). Derive it from providerKeyOptions so the provider selector renders and
 			// the filtered key list shows the pre-selected key correctly.

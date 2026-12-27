@@ -126,6 +126,20 @@ it("duplicates an override into the create form and saves it as a new one", asyn
 	});
 });
 
+it.each([
+	["keeps a 248-character name whole", "a".repeat(248), "a".repeat(248)],
+	["shortens a 249-character name", "a".repeat(249), "a".repeat(248)],
+	["counts an emoji as one character and never splits it", "🙂".repeat(255), "🙂".repeat(248)],
+])("%s so that the duplicate fits the 255-character column", async (_case, name, kept) => {
+	state.rows = [{ ...override, name }];
+	await openMenu();
+	await click("pricing-override-duplicate-btn-po-1");
+	await click("pricing-override-save-btn");
+
+	expect(state.create.mock.calls[0][0].name).toBe(`${kept} (copy)`);
+	expect(Array.from(state.create.mock.calls[0][0].name)).toHaveLength(255);
+});
+
 it("keeps the scope of the duplicated override when the table is filtered to another scope", async () => {
 	state.searchStr = "?scope_kind=global";
 	await openMenu();
