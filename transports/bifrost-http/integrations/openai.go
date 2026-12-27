@@ -3926,6 +3926,7 @@ func parseOpenAIImageEditJSONRequest(body []byte, imageEditReq *openai.OpenAIIma
 	imageEditReq.OutputFormat = jsonReq.OutputFormat
 	imageEditReq.OutputCompression = jsonReq.OutputCompression
 	imageEditReq.User = jsonReq.User
+	imageEditReq.EncryptedEditState = jsonReq.EncryptedEditState
 	return nil
 }
 
@@ -4076,6 +4077,11 @@ func parseOpenAIImageEditMultipartRequest(ctx *fasthttp.RequestCtx, req interfac
 	if userValues := form.Value["user"]; len(userValues) > 0 && userValues[0] != "" {
 		user := userValues[0]
 		imageEditReq.User = &user
+	}
+
+	if encryptedEditStateValues := form.Value["encrypted_edit_state"]; len(encryptedEditStateValues) > 0 && encryptedEditStateValues[0] != "" {
+		encryptedEditState := encryptedEditStateValues[0]
+		imageEditReq.EncryptedEditState = &encryptedEditState
 	}
 
 	// Extract type (required for Bedrock, optional for others)

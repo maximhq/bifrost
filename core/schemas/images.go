@@ -198,12 +198,13 @@ type ImageGenerationResponseParameters struct {
 }
 
 type ImageData struct {
-	ID            string           `json:"id,omitempty"` // provider-side asset identifier, when one is assigned
-	URL           string           `json:"url,omitempty"`
-	B64JSON       string           `json:"b64_json,omitempty"`
-	RevisedPrompt string           `json:"revised_prompt,omitempty"`
-	Index         int              `json:"index"`
-	Detections    []ImageDetection `json:"detections,omitempty"`
+	ID                 string           `json:"id,omitempty"` // provider-side asset identifier, when one is assigned
+	URL                string           `json:"url,omitempty"`
+	B64JSON            string           `json:"b64_json,omitempty"`
+	RevisedPrompt      string           `json:"revised_prompt,omitempty"`
+	EncryptedEditState string           `json:"encrypted_edit_state,omitempty"`
+	Index              int              `json:"index"`
+	Detections         []ImageDetection `json:"detections,omitempty"`
 }
 
 // ImageDetection is a region located by a masking or segmentation model. Coordinates are absolute
@@ -385,25 +386,26 @@ func (i *ImageInput) UnmarshalJSON(data []byte) error {
 }
 
 type ImageEditParameters struct {
-	Type              *string                `json:"type,omitempty"`           // "inpainting", "outpainting", "background_removal", "remove_background", "erase_object", "recolor", "search_replace", "control_sketch", "control_structure", "style_guide", "style_transfer", "upscale", "upscale_fast", "upscale_creative", "upscale_conservative", "mask", "segmentation", "vectorize", "controlnet_preprocess"
-	Background        *string                `json:"background,omitempty"`     // "transparent", "opaque", "auto"
-	InputFidelity     *string                `json:"input_fidelity,omitempty"` // "low", "high"
-	Mask              []byte                 `json:"mask,omitempty"`
-	N                 *int                   `json:"n,omitempty"`                  // number of images to generate (1-10)
-	OutputCompression *int                   `json:"output_compression,omitempty"` // compression level (0-100%)
-	OutputFormat      *string                `json:"output_format,omitempty"`      // "png", "webp", "jpeg"
-	PartialImages     *int                   `json:"partial_images,omitempty"`     // 0-3
-	Quality           *string                `json:"quality,omitempty"`            // "auto", "high", "medium", "low", "standard"
-	ResponseFormat    *string                `json:"response_format,omitempty"`    // "url", "b64_json"
-	Size              *string                `json:"size,omitempty"`               // "256x256", "512x512", "1024x1024", "1536x1024", "1024x1536", "auto"
-	User              *string                `json:"user,omitempty"`
-	NegativePrompt    *string                `json:"negative_prompt,omitempty"`     // negative prompt for image editing
-	Seed              *int                   `json:"seed,omitempty"`                // seed for image editing
-	NumInferenceSteps *int                   `json:"num_inference_steps,omitempty"` // number of inference steps
-	UpscaleFactor     *int                   `json:"upscale_factor,omitempty"`      // type "upscale": multiply each dimension by N
-	TargetMegapixels  *int                   `json:"target_megapixels,omitempty"`   // type "upscale": target output size; mutually exclusive with upscale_factor
-	AspectRatio       *string                `json:"aspect_ratio,omitempty"`        // aspect ratio of the edited image
-	ExtraParams       map[string]interface{} `json:"-"`
+	Type               *string                `json:"type,omitempty"`           // "inpainting", "outpainting", "background_removal", "remove_background", "erase_object", "recolor", "search_replace", "control_sketch", "control_structure", "style_guide", "style_transfer", "upscale", "upscale_fast", "upscale_creative", "upscale_conservative", "mask", "segmentation", "vectorize", "controlnet_preprocess"
+	Background         *string                `json:"background,omitempty"`     // "transparent", "opaque", "auto"
+	InputFidelity      *string                `json:"input_fidelity,omitempty"` // "low", "high"
+	Mask               []byte                 `json:"mask,omitempty"`
+	N                  *int                   `json:"n,omitempty"`                  // number of images to generate (1-10)
+	OutputCompression  *int                   `json:"output_compression,omitempty"` // compression level (0-100%)
+	OutputFormat       *string                `json:"output_format,omitempty"`      // "png", "webp", "jpeg"
+	PartialImages      *int                   `json:"partial_images,omitempty"`     // 0-3
+	Quality            *string                `json:"quality,omitempty"`            // "auto", "high", "medium", "low", "standard"
+	ResponseFormat     *string                `json:"response_format,omitempty"`    // "url", "b64_json"
+	Size               *string                `json:"size,omitempty"`               // "256x256", "512x512", "1024x1024", "1536x1024", "1024x1536", "auto"
+	User               *string                `json:"user,omitempty"`
+	NegativePrompt     *string                `json:"negative_prompt,omitempty"`     // negative prompt for image editing
+	Seed               *int                   `json:"seed,omitempty"`                // seed for image editing
+	NumInferenceSteps  *int                   `json:"num_inference_steps,omitempty"` // number of inference steps
+	UpscaleFactor      *int                   `json:"upscale_factor,omitempty"`      // type "upscale": multiply each dimension by N
+	TargetMegapixels   *int                   `json:"target_megapixels,omitempty"`   // type "upscale": target output size; mutually exclusive with upscale_factor
+	AspectRatio        *string                `json:"aspect_ratio,omitempty"`        // aspect ratio of the edited image
+	EncryptedEditState *string                `json:"encrypted_edit_state,omitempty"`
+	ExtraParams        map[string]interface{} `json:"-"`
 }
 
 // BifrostImageVariationRequest represents an image variation request in bifrost format

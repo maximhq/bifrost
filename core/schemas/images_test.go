@@ -106,3 +106,71 @@ func TestImageEditBackfillsAspectRatio(t *testing.T) {
 		t.Fatalf("stream aspect_ratio = %q, want 3:2", streamResp.AspectRatio)
 	}
 }
+
+func TestImageDataEncryptedEditStateJSON(t *testing.T) {
+	const state = "opaque+state/with=chars:123"
+	raw := `{"created":1,"data":[{"b64_json":"aGk=","encrypted_edit_state":"` + state + `","index":0},{"b64_json":"bG8=","index":1}]}`
+	var resp BifrostImageGenerationResponse
+	if err := Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if len(resp.Data) != 2 {
+		t.Fatalf("data len = %d, want 2", len(resp.Data))
+	}
+	if resp.Data[0].EncryptedEditState != state {
+		t.Fatalf("data[0].encrypted_edit_state = %q, want %q", resp.Data[0].EncryptedEditState, state)
+	}
+	if resp.Data[1].EncryptedEditState != "" {
+		t.Fatalf("data[1].encrypted_edit_state = %q, want empty", resp.Data[1].EncryptedEditState)
+	}
+
+	out, err := Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal response: %v", err)
+	}
+	var decoded struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("unmarshal round-trip: %v", err)
+	}
+	if decoded.Data[0]["encrypted_edit_state"] != state {
+		t.Fatalf("round-trip data[0].encrypted_edit_state = %#v, want %q", decoded.Data[0]["encrypted_edit_state"], state)
+	}
+	if _, exists := decoded.Data[1]["encrypted_edit_state"]; exists {
+		t.Fatalf("empty encrypted_edit_state should be omitted: %#v", decoded.Data[1])
+	}
+}
+
+func TestImageEditParametersEncryptedEditStateJSON(t *testing.T) {
+	const state = "opaque+state/with=chars:456"
+	var params ImageEditParameters
+	if err := Unmarshal([]byte(`{"encrypted_edit_state":"`+state+`"}`), &params); err != nil {
+		t.Fatalf("unmarshal params: %v", err)
+	}
+	if params.EncryptedEditState == nil || *params.EncryptedEditState != state {
+		t.Fatalf("encrypted_edit_state = %v, want %q", params.EncryptedEditState, state)
+	}
+
+	out, err := Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if string(out) != `{"encrypted_edit_state":"`+state+`"}` {
+		t.Fatalf("marshalled params = %s", out)
+	}
+
+	var empty ImageEditParameters
+	out, err = Marshal(empty)
+	if err != nil {
+		t.Fatalf("marshal empty params: %v", err)
+	}
+	if string(out) != `{}` {
+		t.Fatalf("marshalled empty params = %s", out)
+	}
+
+	var invalid ImageEditParameters
+	if err := Unmarshal([]byte(`{"encrypted_edit_state":123}`), &invalid); err == nil {
+		t.Fatal("expected error for non-string encrypted_edit_state")
+	}
+}

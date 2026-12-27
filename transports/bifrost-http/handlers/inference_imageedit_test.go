@@ -2,10 +2,21 @@ package handlers
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"io"
 	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
 )
 
@@ -273,4 +284,218 @@ func TestPrepareImageEditRequest_Stream(t *testing.T) {
 	if req.Stream == nil || !*req.Stream {
 		t.Fatalf("stream = %v, want true from the multipart form", req.Stream)
 	}
+}
+
+func TestPrepareImageEditRequest_EncryptedEditState(t *testing.T) {
+	const state = "v1:opaque/edit+state== "
+
+	_, req, err := prepareImageEditRequest(jsonImageEditCtx(
+		`{"model":"openai/gpt-image-2.6-flare","images":[{"image_url":"data:image/png;base64,aGk="}],"prompt":"add shadow","encrypted_edit_state":"`+state+`","moderation":"low"}`), nil)
+	if err != nil {
+		t.Fatalf("json unexpected error: %v", err)
+	}
+	if req.Params.EncryptedEditState == nil || *req.Params.EncryptedEditState != state {
+		t.Fatalf("json encrypted_edit_state = %v, want %q", req.Params.EncryptedEditState, state)
+	}
+	if _, leaked := req.Params.ExtraParams["encrypted_edit_state"]; leaked {
+		t.Fatalf("json encrypted_edit_state leaked into extra params: %+v", req.Params.ExtraParams)
+	}
+	if req.Params.ExtraParams["moderation"] != "low" {
+		t.Fatalf("json moderation extra param = %#v, want low", req.Params.ExtraParams["moderation"])
+	}
+
+	_, req, err = prepareImageEditRequest(multipartImageEditCtx(t, map[string]string{
+		"model":                "openai/gpt-image-2.6-flare",
+		"prompt":               "add shadow",
+		"encrypted_edit_state": state,
+		"moderation":           "low",
+		"complexity":           "medium",
+	}, map[string][]byte{"image": []byte("png-bytes")}), nil)
+	if err != nil {
+		t.Fatalf("multipart unexpected error: %v", err)
+	}
+	if req.Params.EncryptedEditState == nil || *req.Params.EncryptedEditState != state {
+		t.Fatalf("multipart encrypted_edit_state = %v, want %q", req.Params.EncryptedEditState, state)
+	}
+	if _, leaked := req.Params.ExtraParams["encrypted_edit_state"]; leaked {
+		t.Fatalf("multipart encrypted_edit_state leaked into extra params: %+v", req.Params.ExtraParams)
+	}
+	if req.Params.ExtraParams["moderation"] != "low" || req.Params.ExtraParams["complexity"] != "medium" {
+		t.Fatalf("multipart extra params = %+v, want moderation and complexity", req.Params.ExtraParams)
+	}
+
+	_, req, err = prepareImageEditRequest(multipartImageEditCtx(t, map[string]string{
+		"model":                "openai/gpt-image-2.6-flare",
+		"prompt":               "add shadow",
+		"encrypted_edit_state": "",
+	}, map[string][]byte{"image": []byte("png-bytes")}), nil)
+	if err != nil {
+		t.Fatalf("empty multipart unexpected error: %v", err)
+	}
+	if req.Params.EncryptedEditState != nil {
+		t.Fatalf("empty multipart encrypted_edit_state = %q, want nil", *req.Params.EncryptedEditState)
+	}
+
+	if _, _, err := prepareImageEditRequest(jsonImageEditCtx(
+		`{"model":"openai/gpt-image-2.6-flare","images":[{"image_url":"data:image/png;base64,aGk="}],"prompt":"add shadow","encrypted_edit_state":123}`), nil); err == nil {
+		t.Fatal("expected an error when encrypted_edit_state is not a JSON string")
+	}
+}
+
+func TestImageRoutes_EncryptedEditState(t *testing.T) {
+	const genState = "v1:gen/opaque+state=="
+	const editJSONOutState = "v1:edit-json/opaque+state=="
+	const editMultipartOutState = "v1:edit-multipart/opaque+state=="
+
+	var mu sync.Mutex
+	var capturedPath string
+	var capturedContentType string
+	var capturedBody []byte
+	nextResp := ""
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		capturedPath = r.URL.Path
+		capturedContentType = r.Header.Get("Content-Type")
+		capturedBody = raw
+		respBody := nextResp
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer server.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsSpanTestAccount{baseURL: server.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	if err != nil {
+		t.Fatalf("init bifrost: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	h := &CompletionHandler{
+		client: client,
+		config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+	}
+
+	t.Run("generation preserves encrypted_edit_state", func(t *testing.T) {
+		mu.Lock()
+		nextResp = `{"created":1,"data":[{"b64_json":"aGk=","encrypted_edit_state":"` + genState + `"}]}`
+		mu.Unlock()
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/v1/images/generations")
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.SetBodyString(`{"model":"openai/gpt-image-2.6-flare","prompt":"a mug"}`)
+		h.imageGeneration(ctx)
+
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("status = %d, body = %s", ctx.Response.StatusCode(), ctx.Response.Body())
+		}
+		var resp schemas.BifrostImageGenerationResponse
+		if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(resp.Data) != 1 || resp.Data[0].EncryptedEditState != genState {
+			t.Fatalf("data = %+v, want encrypted_edit_state %q", resp.Data, genState)
+		}
+	})
+
+	t.Run("json edit forwards and preserves encrypted_edit_state", func(t *testing.T) {
+		mu.Lock()
+		nextResp = `{"created":1,"data":[{"b64_json":"bG8=","encrypted_edit_state":"` + editJSONOutState + `"}]}`
+		mu.Unlock()
+
+		ctx := jsonImageEditCtx(`{"model":"openai/gpt-image-2.6-flare","images":[{"image_url":"data:image/png;base64,aGk="}],"prompt":"add shadow","encrypted_edit_state":"` + genState + `"}`)
+		h.imageEdit(ctx)
+
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("status = %d, body = %s", ctx.Response.StatusCode(), ctx.Response.Body())
+		}
+		var resp schemas.BifrostImageGenerationResponse
+		if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(resp.Data) != 1 || resp.Data[0].EncryptedEditState != editJSONOutState {
+			t.Fatalf("data = %+v, want encrypted_edit_state %q", resp.Data, editJSONOutState)
+		}
+
+		mu.Lock()
+		gotPath := capturedPath
+		gotCT := capturedContentType
+		gotBody := append([]byte(nil), capturedBody...)
+		mu.Unlock()
+		if gotPath != "/v1/images/edits" {
+			t.Fatalf("upstream path = %q, want /v1/images/edits", gotPath)
+		}
+		if !strings.HasPrefix(gotCT, "application/json") {
+			t.Fatalf("upstream content-type = %q, want application/json", gotCT)
+		}
+		var sent map[string]any
+		if err := json.Unmarshal(gotBody, &sent); err != nil {
+			t.Fatalf("unmarshal upstream body: %v", err)
+		}
+		if sent["encrypted_edit_state"] != genState {
+			t.Fatalf("upstream encrypted_edit_state = %#v, want %q", sent["encrypted_edit_state"], genState)
+		}
+	})
+
+	t.Run("multipart edit forwards and preserves encrypted_edit_state", func(t *testing.T) {
+		mu.Lock()
+		nextResp = `{"created":1,"data":[{"b64_json":"bG8=","encrypted_edit_state":"` + editMultipartOutState + `"}]}`
+		mu.Unlock()
+
+		ctx := multipartImageEditCtx(t, map[string]string{
+			"model":                "openai/gpt-image-2.6-flare",
+			"prompt":               "add shadow",
+			"encrypted_edit_state": editJSONOutState,
+			"moderation":           "low",
+			"complexity":           "medium",
+		}, map[string][]byte{"image": []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")})
+		h.imageEdit(ctx)
+
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("status = %d, body = %s", ctx.Response.StatusCode(), ctx.Response.Body())
+		}
+		var resp schemas.BifrostImageGenerationResponse
+		if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(resp.Data) != 1 || resp.Data[0].EncryptedEditState != editMultipartOutState {
+			t.Fatalf("data = %+v, want encrypted_edit_state %q", resp.Data, editMultipartOutState)
+		}
+
+		mu.Lock()
+		gotPath := capturedPath
+		gotCT := capturedContentType
+		gotBody := append([]byte(nil), capturedBody...)
+		mu.Unlock()
+		if gotPath != "/v1/images/edits" {
+			t.Fatalf("upstream path = %q, want /v1/images/edits", gotPath)
+		}
+		if !strings.HasPrefix(gotCT, "multipart/form-data") {
+			t.Fatalf("upstream content-type = %q, want multipart/form-data", gotCT)
+		}
+		req, err := http.NewRequest(http.MethodPost, "http://example.invalid", bytes.NewReader(gotBody))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", gotCT)
+		if err := req.ParseMultipartForm(1 << 20); err != nil {
+			t.Fatalf("parse multipart: %v", err)
+		}
+		if vals := req.MultipartForm.Value["encrypted_edit_state"]; len(vals) != 1 || vals[0] != editJSONOutState {
+			t.Fatalf("upstream encrypted_edit_state = %v, want [%q]", vals, editJSONOutState)
+		}
+		if vals := req.MultipartForm.Value["moderation"]; len(vals) != 1 || vals[0] != "low" {
+			t.Fatalf("upstream moderation = %v, want [low]", vals)
+		}
+		if vals := req.MultipartForm.Value["complexity"]; len(vals) != 1 || vals[0] != "medium" {
+			t.Fatalf("upstream complexity = %v, want [medium]", vals)
+		}
+	})
 }
