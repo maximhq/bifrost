@@ -82,15 +82,12 @@
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
 
-## ⚠️ Breaking Changes
+## 🐞 Fixed
 
-- **Anthropic Message Batch downloads** - The Anthropic SDK now downloads results through Bifrost as JSONL. [@Constantine3](https://github.com/Constantine3)
+- **Anthropic Message Batch downloads (breaking)** - The Anthropic SDK now downloads results through Bifrost as JSONL (thanks [@Constantine3](https://github.com/Constantine3)!)
   <Warning>
   Direct HTTP clients now receive a relative `results_url` and one JSON object per line. Append the path to your configured SDK base URL, including any deployment prefix and `/anthropic`, and read the response as JSONL. For a single JSON envelope, use `GET /v1/batches/{batch_id}/results?provider=anthropic`.
   </Warning>
-
-## 🐞 Fixed
-
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
