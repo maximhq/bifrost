@@ -1458,10 +1458,35 @@ check("oauth token_url descriptions state the loopback and URL-part rules", test
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)
 check("adaptive routing PUT descriptions state that an empty reroute_target is stored as pool", test_adaptive_routing_put_descriptions_state_the_empty_reroute_target)
 
+
+def test_suggestions_embedding_contract_matches_config_schema():
+    """config.schema.json is the contract for a model router's suggestions.embedding block;
+    the OpenAPI source must require the same fields with the same minLength and nonblank
+    pattern, or a client built from the spec sends a whitespace-only name the gateway refuses."""
+    import json
+
+    want = json.loads((REPO_ROOT / "transports" / "config.schema.json").read_text(encoding="utf-8"))["$defs"][
+        "complexity_suggestions_config"
+    ]["properties"]["embedding"]
+    got = load(HERE / "schemas" / "management" / "governance.yaml")["ComplexitySuggestionsEmbedding"]
+    problems = []
+    if sorted(got.get("required") or []) != sorted(want["required"]):
+        problems.append(f"required {got.get('required')} != {want['required']}")
+    for field in want["required"]:
+        got_prop = (got.get("properties") or {}).get(field, {})
+        for constraint in ("minLength", "pattern"):
+            if got_prop.get(constraint) != want["properties"][field].get(constraint):
+                problems.append(
+                    f"{field}.{constraint} is {got_prop.get(constraint)!r}, config.schema.json says {want['properties'][field].get(constraint)!r}"
+                )
+    assert not problems, "governance.yaml ComplexitySuggestionsEmbedding drifts from config.schema.json:\n    " + "\n    ".join(problems)
+
+
 check("pricing patch OpenAI 12h cache-creation rates are non-negative numbers in source and bundle", test_pricing_patch_above_12hr_fields)
 check("clamped list endpoints document limit maximum 100 and default 25", test_clamped_list_endpoints_document_the_page_bounds)
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
+check("suggestions.embedding provider and model match config.schema.json", test_suggestions_embedding_contract_matches_config_schema)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

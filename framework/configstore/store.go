@@ -296,11 +296,10 @@ type ConfigStore interface {
 	UpdateFrameworkConfig(ctx context.Context, config *tables.TableFrameworkConfig) error
 	GetFrameworkConfig(ctx context.Context) (*tables.TableFrameworkConfig, error)
 
-	// Feature flag overrides: list + upsert. Flags themselves are
-	// code-declared (via featureflags.Register); only the toggle state
-	// lives here. There is intentionally no Delete: removing a flag means
-	// removing its Register() call in code.
-	ListFeatureFlags(ctx context.Context) ([]tables.TableFeatureFlag, error)
+	// Feature flag overrides. Flags themselves are code-declared (via
+	// featureflags.Register); only the toggle state lives here, read as
+	// live store records. There is intentionally no Delete: removing a
+	// flag means removing its Register() call in code.
 	UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error
 
 	// Provider config CRUD

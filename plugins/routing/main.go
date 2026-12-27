@@ -237,6 +237,11 @@ func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.Anal
 	if err != nil {
 		return err
 	}
+	// A config checked here is about to be saved, so it is held to the rules
+	// a stored config is not.
+	if err := resolved.ValidateForSave(); err != nil {
+		return err
+	}
 	usesSemantic := resolved.Classifier == complexity.ClassifierSemantic
 	if usesSemantic && resolved.Semantic != nil && p.embeddingExecutor() == nil {
 		return fmt.Errorf("semantic complexity embedding executor is unavailable")

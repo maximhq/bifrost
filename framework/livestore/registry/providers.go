@@ -15,9 +15,11 @@ import (
 
 // Provider is one configured provider's configuration. Its keys are records of their own
 // (ProviderKey), and ProviderConfig has no field for them: a key write re-reads only its key, and a
-// settings write never touches a key.
+// settings write never touches a key. RowID is its row's ID, which a provider created again under
+// the same name never reuses; 0 for a provider config.json declares without a database.
 type Provider struct {
 	Name   schemas.ModelProvider
+	RowID  uint
 	Config configstore.ProviderConfig
 	// BudgetID and RateLimitID name the limits governance holds every request to this provider
 	// to; "" for none.
@@ -54,7 +56,7 @@ func readProviders(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.
 	out := make([]*Provider, 0, len(rows))
 	for i := range rows {
 		out = append(out, &Provider{
-			Name: schemas.ModelProvider(rows[i].Name), Config: configstore.ProviderConfigFromTable(&rows[i]),
+			Name: schemas.ModelProvider(rows[i].Name), RowID: rows[i].ID, Config: configstore.ProviderConfigFromTable(&rows[i]),
 			BudgetID: deref(rows[i].BudgetID), RateLimitID: deref(rows[i].RateLimitID),
 		})
 	}
