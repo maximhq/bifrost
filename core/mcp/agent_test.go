@@ -1516,3 +1516,48 @@ func TestAddExecutedToolResultKeysMissingCallIDsByIndex(t *testing.T) {
 		t.Errorf("results without call IDs = %#v, want both keyed by index", toolResults["unknown_tool"])
 	}
 }
+
+// BenchmarkExecutedToolSummary measures building the response that carries the summary of executed
+// tool results beside one pending tool call, for chat and responses, with n results of 1 KB each
+// under unique tool names or one repeated name.
+func BenchmarkExecutedToolSummary(b *testing.B) {
+	payload := strings.Repeat("x", 1024)
+	pending := []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("pending"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("deploy")}}}
+	chatOriginal := &schemas.BifrostChatResponse{}
+	responsesOriginal := &schemas.BifrostResponsesResponse{}
+
+	for _, n := range []int{1, 10, 100} {
+		for _, naming := range []string{"unique", "repeated"} {
+			results := make([]*schemas.ChatMessage, 0, n)
+			executed := make([]schemas.ChatAssistantMessageToolCall, 0, n)
+			for i := 0; i < n; i++ {
+				callID := fmt.Sprintf("call%d", i)
+				name := "charge"
+				if naming == "unique" {
+					name = fmt.Sprintf("tool%d", i)
+				}
+				results = append(results, &schemas.ChatMessage{
+					Role:            schemas.ChatMessageRoleTool,
+					ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr(callID)},
+					Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr(payload)},
+				})
+				executed = append(executed, schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr(callID), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name)}})
+			}
+
+			b.Run(fmt.Sprintf("chat/n=%d/%s", n, naming), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(chatOriginal, results, executed, pending)
+				}
+			})
+			b.Run(fmt.Sprintf("responses/n=%d/%s", n, naming), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(responsesOriginal, results, executed, pending)
+				}
+			})
+		}
+	}
+}
