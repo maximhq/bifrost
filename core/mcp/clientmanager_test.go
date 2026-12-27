@@ -117,6 +117,9 @@ func TestResolveStdioExecCommand(t *testing.T) {
 		lookPathErr error
 		wantCommand string
 		wantArgs    []string
+		wantCmdLine string
+		wantErr     string
+		wantErrIs   error
 	}{
 		{
 			name:        "windows command resolving to a cmd shim runs through cmd.exe",
@@ -125,7 +128,8 @@ func TestResolveStdioExecCommand(t *testing.T) {
 			args:        []string{"-y", "@modelcontextprotocol/server-filesystem", `C:\Users\test\Documents`},
 			resolved:    `C:\Program Files\nodejs\npx.cmd`,
 			wantCommand: "cmd.exe",
-			wantArgs:    []string{"/c", `C:\Program Files\nodejs\npx.cmd`, "-y", "@modelcontextprotocol/server-filesystem", `C:\Users\test\Documents`},
+			wantArgs:    []string{"-y", "@modelcontextprotocol/server-filesystem", `C:\Users\test\Documents`},
+			wantCmdLine: `cmd.exe /d /e:on /v:off /s /c ""C:\Program Files\nodejs\npx.cmd" "-y" "@modelcontextprotocol/server-filesystem" "C:\Users\test\Documents""`,
 		},
 		{
 			name:        "windows bat shim with mixed case extension",
@@ -133,7 +137,7 @@ func TestResolveStdioExecCommand(t *testing.T) {
 			command:     `C:\tools\run-server.Bat`,
 			resolved:    `C:\tools\run-server.Bat`,
 			wantCommand: "cmd.exe",
-			wantArgs:    []string{"/c", `C:\tools\run-server.Bat`},
+			wantCmdLine: `cmd.exe /d /e:on /v:off /s /c ""C:\tools\run-server.Bat""`,
 		},
 		{
 			name:        "windows uppercase CMD extension keeps arguments with spaces and empty values",
@@ -142,17 +146,60 @@ func TestResolveStdioExecCommand(t *testing.T) {
 			args:        []string{"--config", `C:\My Dir\config.json`, ""},
 			resolved:    `C:\tools\server.CMD`,
 			wantCommand: "cmd.exe",
-			wantArgs:    []string{"/c", `C:\tools\server.CMD`, "--config", `C:\My Dir\config.json`, ""},
+			wantArgs:    []string{"--config", `C:\My Dir\config.json`, ""},
+			wantCmdLine: `cmd.exe /d /e:on /v:off /s /c ""C:\tools\server.CMD" "--config" "C:\My Dir\config.json" """`,
 		},
 		{
-			name:        "windows shim found in the current directory",
+			name:        "windows cmd metacharacters stay inside quoted arguments",
+			goos:        "windows",
+			command:     "npx",
+			args:        []string{"-y", "server&calc", "a|b", "x^y", "<in>", "(a;b,c=d)", "!PATH!", `C:\My Dir\`},
+			resolved:    `C:\tools\npx.cmd`,
+			wantCommand: "cmd.exe",
+			wantArgs:    []string{"-y", "server&calc", "a|b", "x^y", "<in>", "(a;b,c=d)", "!PATH!", `C:\My Dir\`},
+			wantCmdLine: `cmd.exe /d /e:on /v:off /s /c ""C:\tools\npx.cmd" "-y" "server&calc" "a|b" "x^y" "<in>" "(a;b,c=d)" "!PATH!" "C:\My Dir\\""`,
+		},
+		{
+			name:     "windows argument with a percent is refused without quoting it",
+			goos:     "windows",
+			command:  "npx",
+			args:     []string{"--token=%SECRET_TOKEN%"},
+			resolved: `C:\tools\npx.cmd`,
+			wantErr:  "cannot be passed safely through cmd.exe",
+		},
+		{
+			name:     "windows argument with a double quote is refused",
+			goos:     "windows",
+			command:  "npx",
+			args:     []string{`a" & calc`},
+			resolved: `C:\tools\npx.cmd`,
+			wantErr:  "cannot be passed safely through cmd.exe",
+		},
+		{
+			name:     "windows argument with a line break is refused",
+			goos:     "windows",
+			command:  "npx",
+			args:     []string{"a\r\ncalc"},
+			resolved: `C:\tools\npx.cmd`,
+			wantErr:  "cannot be passed safely through cmd.exe",
+		},
+		{
+			name:     "windows shim path with a percent is refused",
+			goos:     "windows",
+			command:  "npx",
+			args:     []string{"-y", "server"},
+			resolved: `C:\tools\%PATH%\npx.cmd`,
+			wantErr:  "cannot be passed safely through cmd.exe",
+		},
+		{
+			name:        "windows shim found only in the current directory is not started",
 			goos:        "windows",
 			command:     "npx",
 			args:        []string{"-y", "server"},
 			resolved:    `.\npx.cmd`,
 			lookPathErr: exec.ErrDot,
-			wantCommand: "cmd.exe",
-			wantArgs:    []string{"/c", `.\npx.cmd`, "-y", "server"},
+			wantErr:     "current directory",
+			wantErrIs:   exec.ErrDot,
 		},
 		{
 			name:        "windows executable is started as configured",
@@ -160,6 +207,16 @@ func TestResolveStdioExecCommand(t *testing.T) {
 			command:     "uvx",
 			args:        []string{"mcp-server-fetch"},
 			resolved:    `C:\Users\test\.local\bin\uvx.exe`,
+			wantCommand: "uvx",
+			wantArgs:    []string{"mcp-server-fetch"},
+		},
+		{
+			name:        "windows executable in the current directory is left for the start to report",
+			goos:        "windows",
+			command:     "uvx",
+			args:        []string{"mcp-server-fetch"},
+			resolved:    `.\uvx.exe`,
+			lookPathErr: exec.ErrDot,
 			wantCommand: "uvx",
 			wantArgs:    []string{"mcp-server-fetch"},
 		},
@@ -229,10 +286,25 @@ func TestResolveStdioExecCommand(t *testing.T) {
 				return tt.resolved, tt.lookPathErr
 			}
 
-			command, args := resolveStdioExecCommand(tt.goos, tt.command, tt.args, lookPath)
+			command, args, cmdLine, err := resolveStdioExecCommand(tt.goos, tt.command, tt.args, lookPath)
 
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				for _, arg := range tt.args {
+					assert.NotContains(t, err.Error(), arg, "the refusal must not quote a configured argument")
+				}
+				if tt.wantErrIs != nil {
+					assert.ErrorIs(t, err, tt.wantErrIs)
+				}
+				assert.Empty(t, command)
+				assert.Empty(t, cmdLine)
+				return
+			}
+			require.NoError(t, err)
 			assert.Equal(t, tt.wantCommand, command)
 			assert.Equal(t, tt.wantArgs, args)
+			assert.Equal(t, tt.wantCmdLine, cmdLine)
 			assert.Equal(t, originalArgs, tt.args, "configured arguments must not be modified")
 			if len(args) > 0 && len(tt.args) > 0 {
 				args[len(args)-1] = "changed"

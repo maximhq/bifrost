@@ -1359,41 +1359,105 @@ func (m *MCPManager) VerifyClient(ctx context.Context, config *schemas.MCPClient
 }
 
 // stdioCommandError reports, without starting the process or running any hook, whether a stdio
-// client's configured command resolves on this process's PATH, as starting it resolves it. A
+// client's configured command resolves on this process's PATH, as starting it resolves it, and
+// whether its arguments can be passed to that command safely (see resolveStdioExecCommand). A
 // failure wraps schemas.ErrMCPStdioCommandUnavailable. The environment variables the client lists
 // are checked when its process is started, not here.
 func stdioCommandError(config *schemas.MCPClientConfig) error {
-	if _, err := exec.LookPath(config.StdioConfig.Command); err != nil {
+	resolved, err := exec.LookPath(config.StdioConfig.Command)
+	if err != nil {
+		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
+	}
+	lookPath := func(string) (string, error) { return resolved, nil }
+	if _, _, _, err := resolveStdioExecCommand(runtime.GOOS, config.StdioConfig.Command, config.StdioConfig.Args, lookPath); err != nil {
 		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
 	}
 	return nil
 }
 
 // resolveStdioExecCommand returns the command and arguments to start a stdio
-// client's process with. On Windows a command that resolves to a .cmd or .bat
-// file (the shims package managers install for tools such as npx) cannot be
-// started directly, so it is run through cmd.exe /c with the resolved path and
-// the configured arguments unchanged. Every other command is returned as
-// configured, including a command that already names cmd.exe and one that does
-// not resolve, so starting it reports the same result as before. The returned
-// arguments never share storage with args.
-func resolveStdioExecCommand(goos, command string, args []string, lookPath func(string) (string, error)) (string, []string) {
+// client's process with, plus, when the process must be started with an
+// explicit Windows command line, that command line. On Windows a command that
+// resolves to a .cmd or .bat file (the shims package managers install for
+// tools such as npx) cannot be started directly, so it is run through
+// cmd.exe. Every other command is returned as configured, including a command
+// that already names cmd.exe (whose arguments the configuration already
+// writes for cmd.exe) and one that does not resolve, so starting it reports
+// the same result as before. The returned arguments never share storage with
+// args.
+//
+// The shim is not started by handing cmd.exe the resolved path and the
+// arguments as separate argv entries: os/exec quotes argv for
+// CommandLineToArgvW, which cmd.exe does not use, so an argument holding a
+// cmd.exe metacharacter such as &, | or ^ would be read as shell syntax
+// instead of argument text, on the first parse and again when the shim
+// forwards its arguments with %*. Instead the caller starts cmd.exe with the
+// returned command line (SysProcAttr.CmdLine), in which the resolved path and
+// every argument are wrapped in double quotes, the form that survives both
+// parses, with /d so no AutoRun command runs first and /v:off so !name! is
+// not expanded. A double quote, a line break or a % cannot be quoted that
+// way: cmd.exe expands %name% even inside quotes, and the other two end the
+// quoted text or the command. An argument, or a resolved path, holding one
+// is refused rather than passed on, and the refusal does not quote the
+// argument, which may hold a credential. A shim found only in the current
+// directory (exec.ErrDot) is refused too: starting it would run whatever
+// .cmd or .bat file the working directory happens to hold.
+func resolveStdioExecCommand(goos, command string, args []string, lookPath func(string) (string, error)) (string, []string, string, error) {
 	if goos != "windows" {
-		return command, slices.Clone(args)
+		return command, slices.Clone(args), "", nil
 	}
 	if base := stdioCommandBase(command); strings.EqualFold(base, "cmd") || strings.EqualFold(base, "cmd.exe") {
-		return command, slices.Clone(args)
+		return command, slices.Clone(args), "", nil
 	}
-	// A resolved path is used even when lookPath also reports an error, as it
-	// does for a command found in the current directory (exec.ErrDot).
-	resolved, _ := lookPath(command)
+	resolved, lookErr := lookPath(command)
 	if ext := stdioCommandExt(resolved); !strings.EqualFold(ext, ".cmd") && !strings.EqualFold(ext, ".bat") {
-		return command, slices.Clone(args)
+		return command, slices.Clone(args), "", nil
 	}
-	wrapped := make([]string, 0, len(args)+2)
-	wrapped = append(wrapped, "/c", resolved)
-	wrapped = append(wrapped, args...)
-	return "cmd.exe", wrapped
+	if errors.Is(lookErr, exec.ErrDot) {
+		return "", nil, "", fmt.Errorf("the stdio command resolves to a .cmd or .bat file in the current directory, which is not started: %w", exec.ErrDot)
+	}
+	cmdLine, err := stdioCmdExeCommandLine(resolved, args)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return "cmd.exe", slices.Clone(args), cmdLine, nil
+}
+
+// stdioCmdExeCommandLine builds the cmd.exe command line that runs the .cmd
+// or .bat file at resolved with args. /s makes cmd.exe strip the outermost
+// pair of quotes around the command, leaving the resolved path and each
+// argument quoted as written.
+func stdioCmdExeCommandLine(resolved string, args []string) (string, error) {
+	var b strings.Builder
+	b.WriteString(`cmd.exe /d /e:on /v:off /s /c "`)
+	quoted, err := quoteStdioCmdExeArgument(resolved)
+	if err != nil {
+		return "", err
+	}
+	b.WriteString(quoted)
+	for _, arg := range args {
+		quoted, err := quoteStdioCmdExeArgument(arg)
+		if err != nil {
+			return "", err
+		}
+		b.WriteByte(' ')
+		b.WriteString(quoted)
+	}
+	b.WriteByte('"')
+	return b.String(), nil
+}
+
+// quoteStdioCmdExeArgument wraps one argument in double quotes for cmd.exe.
+// Backslashes at the end are doubled so the program the shim starts does not
+// read the closing quote as escaped. An argument holding a double quote, a
+// line break or a % is refused: none of them can be carried through cmd.exe
+// as literal argument text.
+func quoteStdioCmdExeArgument(arg string) (string, error) {
+	if strings.ContainsAny(arg, "\"%\r\n") {
+		return "", errors.New("a stdio argument contains a double quote, a line break or a %, which cannot be passed safely through cmd.exe on Windows; point the command at an executable instead of a .cmd or .bat shim")
+	}
+	trailing := len(arg) - len(strings.TrimRight(arg, `\`))
+	return `"` + arg + strings.Repeat(`\`, trailing) + `"`, nil
 }
 
 // stdioCommandBase returns the final element of a command path, treating both
@@ -4512,9 +4576,25 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 	}
 
 	// Create STDIO transport. On Windows a command resolving to a .cmd/.bat
-	// shim is started through cmd.exe; cmdString keeps the configured form.
-	execCmd, execArgs := resolveStdioExecCommand(runtime.GOOS, cmd, args, exec.LookPath)
-	stdioTransport := transport.NewStdio(execCmd, envs, execArgs...)
+	// shim is started through cmd.exe with an explicit command line, so its
+	// arguments reach it as argument text and not as cmd.exe syntax;
+	// cmdString keeps the configured form.
+	execCmd, execArgs, cmdLine, err := resolveStdioExecCommand(runtime.GOOS, cmd, args, exec.LookPath)
+	if err != nil {
+		return nil, nil, misconfiguredError{fmt.Errorf("%w for MCP client %s", err, config.Name)}
+	}
+	var stdioTransport *transport.Stdio
+	if cmdLine == "" {
+		stdioTransport = transport.NewStdio(execCmd, envs, execArgs...)
+	} else {
+		stdioTransport = transport.NewStdioWithOptions(execCmd, envs, execArgs, transport.WithCommandFunc(
+			func(ctx context.Context, command string, env []string, _ []string) (*exec.Cmd, error) {
+				process := exec.CommandContext(ctx, command)
+				process.Env = append(os.Environ(), env...)
+				applyStdioCmdLine(process, cmdLine)
+				return process, nil
+			}))
+	}
 
 	// Prepare connection info
 	connectionInfo := &schemas.MCPClientConnectionInfo{
