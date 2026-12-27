@@ -146,9 +146,32 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
     cmd+=(--reporter-cli-no-failures false)
 fi
 
+# Use an ephemeral loopback port. The fixture announces it only after binding.
+fixture_log="$API_DIR/$REPORT_DIR/fixture.log"
+: > "$fixture_log"
+PROVIDER_ERROR_FIXTURE_PORT=0 node "$API_DIR/runners/provider-error-fixture.mjs" > "$fixture_log" 2>&1 &
+fixture_pid=$!
+cleanup_routing() {
+    kill "$fixture_pid" 2>/dev/null || true
+    wait "$fixture_pid" 2>/dev/null || true
+    if declare -F stop_clean_bifrost >/dev/null; then
+        stop_clean_bifrost "$API_DIR/$REPORT_DIR"
+    fi
+}
+trap cleanup_routing EXIT
+for ((i = 0; i < 50; i++)); do
+    fixture_url="$(sed -n 's/^provider-error-fixture listening on \(http:\/\/127\.0\.0\.1:[0-9][0-9]*\)$/\1/p' "$fixture_log")"
+    if [ -n "$fixture_url" ]; then break; fi
+    sleep 0.1
+done
+if [ -z "$fixture_url" ]; then
+    echo "Routing fixture did not start"
+    exit 1
+fi
+cmd+=(--env-var "fixture_url=$fixture_url")
+
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi

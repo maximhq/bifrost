@@ -409,6 +409,65 @@ function vkWeightAssertLines(step, jsNameOf) {
 // Step expansion
 // --------------------------------------------------------------------------- //
 
+// The seed request is the item itself. The fixture acknowledges the held request
+// before we start its sibling. No sleep decides which request finishes first.
+function exerciseSession(pm, mode, fixture, headers, model) {
+  const base = pm.variables.get("base_url");
+  const tag = mode + "-" + pm.variables.get("run_id");
+  const barrier = fixture + "/__session/" + encodeURIComponent(tag);
+  const fail = (message) => pm.test("session " + mode, () => { throw new Error(message); });
+  const info = (res) => res.json().extra_fields.routing_info;
+  if (pm.response.code !== 200) return fail("seed status " + pm.response.code);
+  const original = info(pm.response);
+  let replacement;
+  const id = "late-" + tag;
+  function turn(phase, callback) {
+    const body = { model, messages: [{ role: "user", content: "session:" + tag + ":" + phase }] };
+    const header = headers.map(h => ({ key: h.key, value: pm.variables.replaceIn(h.value) }));
+    header.push({ key: "Content-Type", value: "application/json" });
+    if (phase === "next") header.push({ key: "x-request-id", value: id });
+    pm.sendRequest({ method: "POST", url: base + "/v1/chat/completions", header, body: { mode: "raw", raw: JSON.stringify(body) } },
+      (err, res) => err ? fail(phase + " failed") : callback(res));
+  }
+  function readTrail(n) {
+    const header = [{ key: "X-Bifrost-Setup-Token", value: pm.variables.get("setup_token") }];
+    pm.sendRequest({ method: "GET", url: base + "/api/logs/" + id, header }, (err, res) => {
+      const row = !err && res.code === 200 && res.json();
+      if (!row || row.id !== id || row.status === "processing") {
+        if (n > 0) return setTimeout(() => readTrail(n - 1), 300);
+        return fail("missing next-request log");
+      }
+      const marker = mode === "key" ? "Session reused key " + replacement.key : "Session stays on " + replacement.provider + "/";
+      pm.test("next request followed the replacement binding", () => pm.expect(String(row.routing_engine_logs)).to.include(marker));
+    });
+  }
+  function waitForHold(n) {
+    pm.sendRequest({ method: "GET", url: barrier }, (err, res) => {
+      if (err || res.code !== 200) return fail("fixture unavailable");
+      if (!res.json().held) {
+        if (n > 0) return setTimeout(() => waitForHold(n - 1), 100);
+        return fail("first request never reached fixture");
+      }
+      turn("move", r => {
+        if (r.code === 200) replacement = info(r);
+        pm.sendRequest({ method: "POST", url: barrier }, (e, result) => {
+          if (e || result.code !== 200 || !result.json().held) fail("fixture release failed");
+        });
+      });
+    });
+  }
+  turn("hold", r => {
+    if (r.code !== 400 || !replacement) return fail("expected a late 400 after a successful move");
+    const field = mode === "key" ? "key" : "provider";
+    if (!original[field] || !replacement[field] || original[field] === replacement[field]) return fail("sibling did not move");
+    turn("next", next => {
+      if (next.code !== 200 || info(next)[field] !== replacement[field]) return fail("late failure erased the replacement");
+      readTrail(30);
+    });
+  });
+  waitForHold(40);
+}
+
 function expandScenario(sc) {
   const sid = sc.id;
   const seg = providerSeg(sid);
@@ -476,7 +535,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["sessionRace", "route", "storageRoute", "keyDistribution", "providerDistribution"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -489,6 +548,7 @@ function expandScenario(sc) {
         // the handler rejects a custom config on a standard provider name.
         const isStandard = step.providerKind === "standard" || !!prov.standardOnly;
         const body = { provider: pseg };
+        if (step.fixture) body.network_config = { base_url: "{{fixture_url}}" };
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
@@ -497,8 +557,10 @@ function expandScenario(sc) {
           events(null, mutationTest(name, [200, 201], cleanupTarget))));
         for (const k of step.keys || []) {
           const kname = uniq("add key " + k.id + plabel);
+          const config = keyBody(k, keyNameSeg(sid, k.id), prov);
+          if (step.fixture) config.value = "race-" + k.id;
           items.push(item(nextId("add-key"), kname,
-            request("POST", url(["api", "providers", pseg, "keys"]), keyBody(k, keyNameSeg(sid, k.id), prov)),
+            request("POST", url(["api", "providers", pseg, "keys"]), config),
             events(null, mutationTest(kname, [200, 201], cleanupTarget))));
         }
         catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
@@ -524,6 +586,18 @@ function expandScenario(sc) {
         const name = uniq("create vk");
         items.push(item(nextId("create-vk"), name, request("POST", url(["api", "governance", "virtual-keys"]), body),
           events(null, captureVkTest(name, sid, cleanupTarget))));
+        break;
+      }
+      case "sessionRace": {
+        const headers = [
+          { key: "x-bf-vk", value: `{{vkval_${sid}}}` },
+          { key: "x-bf-session-id", value: sid + "-{{run_id}}" },
+        ];
+        const model = "upstream-ok";
+        const body = { model, messages: [{ role: "user", content: "session:" + step.mode + "-{{run_id}}:seed" }] };
+        const script = `(${exerciseSession})(pm, ${JSON.stringify(step.mode)}, pm.variables.get("fixture_url"), ${JSON.stringify(headers)}, ${JSON.stringify(model)});`;
+        items.push(item(nextId("race"), uniq("a late failure preserves the replacement " + step.mode),
+          request("POST", url(["v1", "chat", "completions"]), body, headers), events(null, script.split("\n"))));
         break;
       }
       case "route": {
@@ -1406,6 +1480,24 @@ const SCENARIOS = [
   },
 ];
 
+for (const mode of ["key", "route"]) {
+  const provider = (ref, ids) => ({
+    type: "addProvider", ref, fixture: true, keys: ids.map(id => key({ id, models: ["upstream-ok"] })),
+  });
+  const providers = mode === "key" ? [provider("self", ["a", "b"])] : [provider("self", ["a"]), provider("other", ["b"])];
+  SCENARIOS.push({
+    id: "session-late-" + mode,
+    title: "A late failure preserves a sibling's replacement " + mode,
+    description: "Hold a session request, move its binding, then fail the held request and verify what the next turn followed.",
+    steps: [
+      ...providers,
+      { type: "createVK", providerConfigs: providers.map(p => vkProvider({ providerRef: p.ref })) },
+      { type: "sessionRace", mode },
+      { type: "cleanup" },
+    ],
+  });
+}
+
 const collection = buildCollection({
   id: "bifrost-routing-wiring",
   name: "Bifrost Routing Wiring (Governance x Catalog)",
@@ -1415,7 +1507,7 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [{ key: "fixture_url", value: "http://127.0.0.1:8791", type: "string" }, { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

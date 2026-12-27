@@ -1169,6 +1169,39 @@ function listenScript(item, listen) {
   return event ? event.script.exec.join("\n") : "";
 }
 
+// The initial random choice might coincide with the replacement even when the
+// binding vanished. Only a fresh affinity trail proves that the gateway reused it.
+for (const mode of ["key", "route"]) {
+  test("routing-wiring: require session reuse after a late " + mode + " failure", () => {
+    const item = routingWiringRequests().find(i => i.id.startsWith("rt-session-late-" + mode + "-") && i.id.endsWith("-race"));
+    const execute = new Function("pm", listenScript(item, "test"));
+    const answer = (provider, key) => ({ code: 200, json: () => ({ extra_fields: { routing_info: { provider, key } } }) });
+    const moved = answer(mode === "key" ? "a" : "b", "b");
+    function runRace(trail) {
+      let held, checked = false;
+      execute({
+        variables: { get: k => k, replaceIn: s => s },
+        response: answer("a", "a"),
+        test: (_, fn) => fn(),
+        expect: s => ({ to: { include: x => { assert.ok(s.includes(x), "missing affinity trail"); checked = true; } } }),
+        sendRequest(req, done) {
+          if (req.url.includes("/__session/")) {
+            assert.equal(typeof held, "function");
+            if (req.method === "POST") held(null, { code: 400 });
+            return done(null, { code: 200, json: () => ({ held: true }) });
+          }
+          if (req.url.includes("/api/logs/")) return done(null, { code: 200, json: () => ({ id: req.url.split("/").pop(), routing_engine_logs: trail }) });
+          if (JSON.parse(req.body.raw).messages[0].content.endsWith(":hold")) held = done;
+          else done(null, moved);
+        },
+      });
+      assert.ok(checked);
+    }
+    assert.throws(() => runRace(""), /missing affinity trail/);
+    runRace(mode === "key" ? "Session reused key b for a/m" : "Session stays on b/m for m");
+  });
+}
+
 // A virtual key update's provider configs are written as object literals inside the one
 // JSON.stringify that builds the body, never built up and changed field by field, so the payload's
 // field order is fixed (the repository's rule for E2E payloads).
