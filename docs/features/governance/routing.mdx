@@ -14,7 +14,7 @@ This page focuses specifically on configuring governance routing via Virtual Key
 
 ## Overview
 
-Bifrost's governance-based routing capabilities offer granular control over how requests are directed to different AI models and providers through Virtual Key configuration. By configuring routing rules on a Virtual Key, you can enforce which providers and models are accessible, implement weighted load balancing strategies, create automatic fallbacks, and restrict access to specific provider API keys.
+Bifrost's governance-based routing capabilities offer granular control over how requests are directed to different AI models and providers through Virtual Key configuration. By configuring providers on a Virtual Key, you can enforce which providers and models are accessible, implement weighted load balancing strategies, create automatic fallbacks, and restrict access to specific provider API keys.
 
 This powerful feature enables key use cases like:
 
@@ -24,7 +24,7 @@ This powerful feature enables key use cases like:
 - **Fine-grained Access Control**: Ensure that different teams or applications only use the models and API keys they are explicitly permitted to.
 
 <Info>
-This page covers **static governance routing** through Virtual Key provider configuration. If you want routing decisions to depend on runtime request attributes such as headers, budgets, or request-content complexity, use [Routing Rules](/providers/routing-rules). For complexity-based tiering specifically, see [Complexity Router](/features/complexity-router).
+This page covers **static governance routing** through Virtual Key provider configuration. If you want routing decisions to depend on runtime request attributes such as headers or budgets, use a [conditional router](/features/routers#conditional-routers). To route by how complex a request is, use a [classifier router](/features/routers#classifier-routers). Routers run before the Virtual Key's weighted provider selection, which is skipped when the router's target sets a provider; the Virtual Key's provider and model restrictions still apply to what the router picks.
 </Info>
 
 ## Provider/Model Restrictions

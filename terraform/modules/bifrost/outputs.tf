@@ -55,3 +55,8 @@ output "external_url" {
     try(module.azure[0].external_url, null),
   ), null)
 }
+
+output "alb_dns_name" {
+  description = "DNS name of the Application Load Balancer (AWS ECS with create_load_balancer); the target for the ecs_https_hostname DNS record. null otherwise."
+  value       = one(module.aws[*].alb_dns_name)
+}

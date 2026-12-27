@@ -11,8 +11,9 @@
 # instead of Fly's 5 second default.
 kill_timeout = "60s"
 
+# The image is the release tag every release bump moves; pass --image to keep an existing app on the version it runs.
 [build]
-  image = "maximhq/bifrost:latest"
+  image = "maximhq/bifrost:v2.8.0"
 
 [env]
   APP_HOST = "0.0.0.0"

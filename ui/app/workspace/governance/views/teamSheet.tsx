@@ -33,7 +33,7 @@ import { Validator } from "@/lib/utils/validation";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { formatDistanceToNow } from "date-fns";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
-import isEqual from "lodash.isequal";
+import { deepEqual } from "@/lib/utils/deepEqual";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -223,7 +223,7 @@ export default function TeamSheet({ team, onSave, onCancel }: TeamSheetProps) {
 		};
 		setFormData((prev) => ({
 			...prev,
-			isDirty: !isEqual(initialState, currentData),
+			isDirty: !deepEqual(initialState, currentData),
 		}));
 	}, [
 		formData.name,

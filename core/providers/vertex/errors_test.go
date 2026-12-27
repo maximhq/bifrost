@@ -3,6 +3,7 @@ package vertex
 import (
 	"testing"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -104,4 +105,23 @@ func TestVertexOperationErrors_RetryInfo(t *testing.T) {
 	jobErr := parseVertexJobAPIError(&job, "batch create")
 	assert.Equal(t, "Quota exceeded", jobErr.Error.Message)
 	assert.Equal(t, int64(5000), jobErr.ExtraFields.RetryAfter)
+}
+
+// The Vertex parsers carry the provider's request IDs as the shared error handler does.
+func TestVertexErrors_ProviderRequestIDs(t *testing.T) {
+	for name, parse := range map[string]func(*fasthttp.Response) *schemas.BifrostError{
+		"generate":       parseVertexError,
+		"cached content": parseVertexCachedContentError,
+		"batch job": func(resp *fasthttp.Response) *schemas.BifrostError {
+			return parseVertexJobAPIError(resp, "batch create")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var resp fasthttp.Response
+			resp.SetStatusCode(fasthttp.StatusBadRequest)
+			resp.Header.Set("x-request-id", "req_vertex")
+			resp.SetBodyString(`{"error":{"code":400,"message":"Invalid argument","status":"INVALID_ARGUMENT"}}`)
+			assert.Equal(t, map[string]string{"x-request-id": "req_vertex"}, parse(&resp).ExtraFields.ProviderRequestIDs)
+		})
+	}
 }

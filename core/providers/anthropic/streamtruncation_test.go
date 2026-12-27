@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -566,7 +567,8 @@ func TestStreamRawResponseDeclaresAnthropicFormat(t *testing.T) {
 	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
 	body := anthropicMessageStart + anthropicTextDelta + anthropicMessageStop
 
-	// assertDeclared fails on any raw payload without the Anthropic format and on a stream that carried none.
+	// assertDeclared fails on a raw payload of one event without the Anthropic format, on one carrying several
+	// (held frames riding ahead of the stream's last event) that declares it, and on a stream that carried none.
 	assertDeclared := func(t *testing.T, extras []*schemas.BifrostResponseExtraFields) {
 		t.Helper()
 		withRaw := 0
@@ -575,8 +577,12 @@ func TestStreamRawResponseDeclaresAnthropicFormat(t *testing.T) {
 				continue
 			}
 			withRaw++
-			if extra.RawResponseFormat != schemas.RawResponseFormatAnthropicMessagesStreamEvent {
-				t.Errorf("chunk %d carries raw %v with format %q", extra.ChunkIndex, extra.RawResponse, extra.RawResponseFormat)
+			want := schemas.RawResponseFormatAnthropicMessagesStreamEvent
+			if raw, _ := extra.RawResponse.(string); strings.Contains(raw, "\n\n") {
+				want = ""
+			}
+			if extra.RawResponseFormat != want {
+				t.Errorf("chunk %d carries raw %v with format %q, want %q", extra.ChunkIndex, extra.RawResponse, extra.RawResponseFormat, want)
 			}
 		}
 		if withRaw == 0 {
@@ -1496,4 +1502,55 @@ func TestAnthropicStreamingConcurrentCancellationStress(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("%d of %d dialed connections still open after idle cleanup", counter.open(), counter.totalDialed())
+}
+
+// TestAnthropicStreamErrorEventCarriesProviderRequestIDs pins that an error event on a committed
+// 200 carries the upstream's request IDs from that response, as an HTTP error response does, so
+// the retry logs name the request a host refused in its stream.
+func TestAnthropicStreamErrorEventCarriesProviderRequestIDs(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+
+	type streamFn func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError)
+	handlers := map[string]streamFn{
+		"chat": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicChatCompletionStreaming(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Azure, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+		"responses": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicResponsesStream(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Azure, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+	}
+	for name, run := range handlers {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("request-id", "req_011stream")
+				w.Header().Set("apim-request-id", "4f1c-stream")
+				io.WriteString(w, "event: error\ndata: "+`{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation."}}`+"\n\n")
+			}))
+			defer srv.Close()
+
+			stream, setupErr := run(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), srv.URL)
+			if setupErr != nil {
+				t.Fatalf("setup failed: %+v", setupErr)
+			}
+			var streamErr *schemas.BifrostError
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					streamErr = chunk.BifrostError
+				}
+			}
+			if streamErr == nil {
+				t.Fatal("expected the stream to end with the error event")
+			}
+			want := map[string]string{"request-id": "req_011stream", "apim-request-id": "4f1c-stream"}
+			if !maps.Equal(streamErr.ExtraFields.ProviderRequestIDs, want) {
+				t.Errorf("ProviderRequestIDs = %v, want %v", streamErr.ExtraFields.ProviderRequestIDs, want)
+			}
+		})
+	}
 }

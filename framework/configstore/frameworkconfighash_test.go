@@ -162,7 +162,7 @@ func TestGenerateRoutingRuleHash_PinnedFallbackChangesHash(t *testing.T) {
 
 // TestGenerateRoutingRuleHash_FallbackFormsStableAcrossRestart pins that the config-origin and
 // DB-origin hashes agree and that saving and reloading a rule does not change its hash or stored
-// column. A drift here rewrites the rule from config.json on every boot.
+// column.
 func TestGenerateRoutingRuleHash_FallbackFormsStableAcrossRestart(t *testing.T) {
 	for _, fallbacksJSON := range []string{
 		`["anthropic/claude-sonnet-4"]`,

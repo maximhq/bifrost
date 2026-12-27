@@ -180,3 +180,19 @@ run "generate_secrets_rejected_on_kubernetes" {
   }
   expect_failures = [terraform_data.validate_service_combination]
 }
+
+# --- EKS API endpoint inputs ---
+# The root module validates public_access_cidrs itself, so a caller of the root
+# module gets the error at its own variable.
+
+run "eks_public_access_cidrs_rejects_invalid_cidr" {
+  command = plan
+  variables {
+    cloud_provider      = "aws"
+    service             = "eks"
+    region              = "us-east-1"
+    config_json         = jsonencode({})
+    public_access_cidrs = ["10.0.0.0/40"]
+  }
+  expect_failures = [var.public_access_cidrs]
+}

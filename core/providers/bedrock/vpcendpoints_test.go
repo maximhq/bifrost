@@ -416,6 +416,25 @@ func TestBedrockHTTPSProxyPrivateDialWarnsOnce(t *testing.T) {
 	}
 }
 
+func TestBedrockPrivateDialWarningSuccessfulDialNoAllocs(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	logger := &bedrockWarningLogger{}
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return conn, nil
+	}}
+	var warned sync.Once
+	warnOnPrivateDial(transport, schemas.Bedrock, logger, &warned)
+
+	ctx := t.Context()
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = transport.DialContext(ctx, "tcp", "bedrock-runtime.us-east-1.amazonaws.com:443")
+	})
+	assert.Zero(t, allocs, "a successful dial must not pay for the blocked-dial check")
+	assert.Empty(t, logger.warnings)
+}
+
 func BenchmarkBedrockPrivateDialBlocked(b *testing.B) {
 	provider, err := NewBedrockProvider(&schemas.ProviderConfig{}, noopLogger{})
 	require.NoError(b, err)

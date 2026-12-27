@@ -1096,10 +1096,24 @@ func TestListDatasheetEntries_DoesNotCopyThePricingTable(t *testing.T) {
 		assert.Empty(t, e.DriftedFields, "%s/%s %s", e.Provider, e.Model, e.Mode)
 	}
 
-	perCall := bytesPerCall(10, func() { s.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"}) })
-	// One copy of the 2,010 rows alone would be about 2.6 MB.
-	if perCall > 1<<20 {
-		t.Fatalf("a listing of 10 rows out of 2,010 allocates %d KB per call, want at most 1 MB", perCall>>10)
+	// The ceiling is on growth, not on the total: under -race sync.Pool drops a quarter of its
+	// Puts, so the JSON decoder pool behind each matched row's patch re-allocates a fixed ~10 MB per
+	// call whatever the table size. A listing that copied the table grows with it; walking the key
+	// index barely does.
+	listingBytes := func(noiseRows int) uint64 {
+		big := testStore(t, nil)
+		big.SetPricingRowsForTest(capabilityRows(noiseRows, targetRows("target", 5)...))
+		big.SetEntryOverrides(ctx, modeWideOverrides("target", 5))
+		return bytesPerCall(50, func() { big.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"}) })
+	}
+	small, large := listingBytes(2000), listingBytes(20000)
+	var growth uint64
+	if large > small {
+		growth = large - small
+	}
+	// One copy of the 18,000 extra rows alone would be about 23 MB.
+	if growth > 4<<20 {
+		t.Fatalf("growing the table from 2,010 to 20,010 rows grows a 10-row listing by %d KB per call (%d KB -> %d KB), want at most 4 MB", growth>>10, small>>10, large>>10)
 	}
 }
 

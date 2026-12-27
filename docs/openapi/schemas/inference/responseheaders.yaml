@@ -28,7 +28,7 @@ BifrostRoutingInfoKey:
   schema: {type: string}
 
 BifrostRoutingInfoRequestedProvider:
-  description: "Provider the caller asked for, before routing rules, load balancing or session affinity changed it. Sent only when the caller sent provider/model."
+  description: "Provider the caller asked for, before model routers, load balancing or session affinity changed it. Sent only when the caller sent provider/model."
   schema: {type: string}
 
 BifrostRoutingInfoRequestedModel:

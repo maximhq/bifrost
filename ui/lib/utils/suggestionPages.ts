@@ -1,4 +1,4 @@
-import type { Suggestion, SuggestionsList } from "@/lib/types/complexityRouter";
+import type { Suggestion, SuggestionsList } from "@/lib/types/modelRouters";
 
 // SUGGESTIONS_PAGE_SIZE is how many suggestions the list loads at a time.
 export const SUGGESTIONS_PAGE_SIZE = 100;

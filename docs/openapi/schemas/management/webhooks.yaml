@@ -196,6 +196,13 @@ WebhookEndpointWithSecret:
     secret:
       type: string
       description: The signing secret in whsec_ format. Store it now; it is never returned again.
+    loaded:
+      type: boolean
+      description: >-
+        Whether the gateway applied the change. `false` when the endpoint was saved but the
+        gateway could not apply it yet: the secret is still returned, but until the endpoint is
+        saved again or Bifrost restarts, a new endpoint receives no deliveries and a rotated
+        one keeps being signed with its previous secret.
 
 TestWebhookRequest:
   type: object

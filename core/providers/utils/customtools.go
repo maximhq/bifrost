@@ -418,7 +418,7 @@ func RestoreResponsesToolCalls(prepared *schemas.BifrostResponsesRequest, resp *
 		return
 	}
 	if len(prepared.NamespaceToolAliases) > 0 {
-		restoreNamespacedItems(resp.Output, prepared.NamespaceToolAliases)
+		restoreNamespacedItems(resp.Output, prepared.NamespaceToolAliases, prepared.PlaintextToolArgs)
 	}
 	restoreResponsesCustomToolCalls(prepared.CustomToolNames, resp)
 }
@@ -429,7 +429,7 @@ func WrapResponsesToolRestorePostHookRunner(runner schemas.PostHookRunner, prepa
 		return runner
 	}
 	runner = wrapCustomToolRestorePostHookRunner(runner, prepared.CustomToolNames)
-	return wrapNamespaceRestorePostHookRunner(runner, prepared.NamespaceToolAliases)
+	return wrapNamespaceRestorePostHookRunner(runner, prepared.NamespaceToolAliases, prepared.PlaintextToolArgs)
 }
 
 // restoreResponsesCustomToolCalls turns function calls of rewritten custom tools back into custom_tool_call items.

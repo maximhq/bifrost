@@ -2,70 +2,12 @@ package bedrock
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
-
-// uploadToS3 uploads content to an S3 bucket using the provided credentials.
-func uploadToS3(
-	ctx context.Context,
-	accessKey, secretKey string,
-	sessionToken *string,
-	region string,
-	bucket, key string,
-	content []byte,
-) *schemas.BifrostError {
-	// Create AWS config with credentials
-	var cfg aws.Config
-	var err error
-
-	if accessKey != "" && secretKey != "" {
-		// Use provided credentials
-		var creds aws.CredentialsProvider
-		if sessionToken != nil && *sessionToken != "" {
-			creds = credentials.NewStaticCredentialsProvider(accessKey, secretKey, *sessionToken)
-		} else {
-			creds = credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")
-		}
-
-		cfg, err = config.LoadDefaultConfig(ctx,
-			config.WithRegion(region),
-			config.WithCredentialsProvider(creds),
-		)
-	} else {
-		// Use default credentials chain (IAM role, env vars, etc.)
-		cfg, err = config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	}
-
-	if err != nil {
-		return providerUtils.NewBifrostOperationError("failed to load aws config for s3", err)
-	}
-
-	// Create S3 client
-	client := s3.NewFromConfig(cfg)
-
-	// Upload the content
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(bucket),
-		Key:         aws.String(key),
-		Body:        bytes.NewReader(content),
-		ContentType: aws.String("application/jsonl"),
-	})
-
-	if err != nil {
-		return providerUtils.NewBifrostOperationError(fmt.Sprintf("failed to upload to s3: %s/%s", bucket, key), err)
-	}
-
-	return nil
-}
 
 // generateBatchInputS3Key generates a unique S3 key for batch input files.
 func generateBatchInputS3Key(jobName string) string {

@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 // Opus 4.7 rejects `thinking.type: "enabled"` with a 400, so convertChatParameters
@@ -685,6 +687,125 @@ func TestAnthropicIngressToConverse_BlockBinding(t *testing.T) {
 	}
 }
 
+// TestConverseCallerBlockBinding pins that a caller's thinking.block_binding reaches Converse on
+// every route that is not the native Anthropic one, with the beta it needs: from the neutral
+// reasoning.block_binding (/v1/responses, /v1/chat/completions, the Go SDK) whatever the
+// passthrough setting, and from a Converse client's own additionalModelRequestFields.thinking,
+// which the reasoning conversion used to drop and now carries on the neutral field the drop_block
+// retry reads. A thinking mode that takes no binding gets none.
+func TestConverseCallerBlockBinding(t *testing.T) {
+	const sonnet55 = "global.anthropic.claude-sonnet-5-5"
+	sent := func(t *testing.T, req *BedrockConverseRequest) (string, bool) {
+		t.Helper()
+		if req == nil || req.AdditionalModelRequestFields == nil {
+			return "", false
+		}
+		raw, _ := req.AdditionalModelRequestFields.Get("thinking")
+		thinking, _ := raw.(map[string]any)
+		bb, _ := thinking["block_binding"].(map[string]any)
+		v, _ := bb["prefix_mismatch_behavior"].(string)
+		betas, _ := req.AdditionalModelRequestFields.Get("anthropic_beta")
+		return v, strings.Contains(fmt.Sprint(betas), anthropic.AnthropicThinkingBindingControlsBetaHeader)
+	}
+	check := func(t *testing.T, out *BedrockConverseRequest, err error, want string) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, beta := sent(t, out)
+		if got != want || beta != (want != "") {
+			t.Fatalf("block_binding = %q, beta = %v; want %q with beta %v", got, beta, want, want != "")
+		}
+	}
+	binding := &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: schemas.Ptr("error")}
+	input := []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}}
+
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("responses reasoning.block_binding, passthrough=%v", passthrough), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+			out, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: sonnet55, Input: input,
+				Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}}})
+			check(t, out, err, "error")
+		})
+		t.Run(fmt.Sprintf("chat reasoning.block_binding, passthrough=%v", passthrough), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+			out, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: sonnet55,
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params: &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}}})
+			check(t, out, err, "error")
+		})
+	}
+	t.Run("responses reasoning.block_binding with the caller's thinking in additionalModelRequestFieldPaths", func(t *testing.T) {
+		// /v1 extra params arrive as plain maps (extractExtraParams), and the merge replaces thinking whole.
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		callerThinking := map[string]any{"type": "adaptive"}
+		out, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: sonnet55, Input: input,
+			Params: &schemas.ResponsesParameters{
+				Reasoning:   &schemas.ResponsesParametersReasoning{Effort: new("high"), BlockBinding: &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+				ExtraParams: map[string]any{"additionalModelRequestFieldPaths": map[string]any{"thinking": callerThinking}},
+			}})
+		check(t, out, err, "drop_block")
+		if _, written := callerThinking["block_binding"]; written {
+			t.Error("the caller's thinking map must not be written")
+		}
+	})
+	t.Run("converse client's own additionalModelRequestFields", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		var conv BedrockConverseRequest
+		if err := schemas.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"text":"hi"}]}],"additionalModelRequestFields":{"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}}}`), &conv); err != nil {
+			t.Fatal(err)
+		}
+		conv.ModelID = "bedrock/" + sonnet55
+		req, err := conv.ToBifrostResponsesRequest(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.Params.Reasoning == nil || req.Params.Reasoning.BlockBinding == nil {
+			t.Fatalf("reasoning.block_binding not carried: %+v", req.Params.Reasoning)
+		}
+		if _, leaked := req.Params.ExtraParams["thinking"]; leaked {
+			t.Error("the thinking object must not be forwarded as an extra param")
+		}
+		if !anthropic.CallerSetThinkingBlockBinding(ctx, nil, req.Params.Reasoning.BlockBinding, nil) {
+			t.Error("the drop_block retry must see the caller's own choice and leave it alone")
+		}
+		out, err := ToBedrockResponsesRequest(ctx, req)
+		check(t, out, err, "error")
+	})
+	t.Run("claude code invoke body served on InvokeModel", func(t *testing.T) {
+		ctx, req := invokeIngressRequest(t, sonnet55, `{"anthropic_version":"bedrock-2023-05-31","max_tokens":1024,"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"messages":[{"role":"user","content":"hi"}]}`)
+		body, bErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, anthropic.AnthropicRequestBuildConfig{Provider: schemas.Bedrock, Model: sonnet55})
+		if bErr != nil {
+			t.Fatal(bErr.Error.Message)
+		}
+		if got := providerUtils.GetJSONField(body, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
+			t.Fatalf("prefix_mismatch_behavior = %q, want drop_block; body=%s", got, body)
+		}
+	})
+	t.Run("a thinking mode that takes no binding gets none", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		out, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "global.anthropic.claude-sonnet-4-6", Input: input,
+			Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("none"), BlockBinding: binding}}})
+		check(t, out, err, "")
+	})
+}
+
+// BenchmarkToBedrockChatCompletionRequestThinking measures a Claude chat request with reasoning,
+// the common Converse chat build, which now also looks up a caller's thinking.block_binding.
+func BenchmarkToBedrockChatCompletionRequestThinking(b *testing.B) {
+	req := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "global.anthropic.claude-sonnet-5-5",
+		Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Params: &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high")}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ToBedrockChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // InvokeModel builds the native Anthropic body through the shared builder, on Claude
 // Code's raw body too, so thinking.block_binding is kept and its beta lands in the
 // body's anthropic_beta.
@@ -812,6 +933,65 @@ func TestConverseDropBlockOnRetry(t *testing.T) {
 	}
 }
 
+// TestConverseDropBlockNoopRecordedOnFirstAttempt pins the verdict the Converse builder leaves
+// for core's drop_block retry: set exactly when the thinking config it built takes no binding,
+// so core returns the binding 400 instead of resending the same body, and cleared otherwise.
+func TestConverseDropBlockNoopRecordedOnFirstAttempt(t *testing.T) {
+	build := func(t *testing.T, model string, thinking *anthropic.AnthropicThinking, stale bool) (bool, string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if stale {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+		}
+		in := &anthropic.AnthropicMessageRequest{
+			Model:     model,
+			MaxTokens: 4096,
+			Messages:  []anthropic.AnthropicMessage{{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")}}},
+			Thinking:  thinking,
+		}
+		req := in.ToBifrostResponsesRequest(ctx)
+		req.Provider = schemas.Bedrock
+		out, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := ""
+		if out.AdditionalModelRequestFields != nil {
+			raw, _ := out.AdditionalModelRequestFields.Get("thinking")
+			fields, _ := raw.(map[string]any)
+			sent, _ = fields["type"].(string)
+		}
+		noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool)
+		return noop, sent
+	}
+	const sonnet55, sonnet46 = "global.anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-4-6"
+	for _, c := range []struct {
+		name     string
+		model    string
+		thinking string
+		wantNoop bool
+	}{
+		{"between_tools", sonnet55, "between_tools", true},
+		{"disabled", sonnet46, "disabled", true},
+		{"adaptive", sonnet55, "adaptive", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			noop, sent := build(t, c.model, &anthropic.AnthropicThinking{Type: c.thinking}, false)
+			if takes := sent == "" || sent == "adaptive" || sent == "enabled"; noop == takes {
+				t.Fatalf("noop = %v for a body sending thinking.type %q", noop, sent)
+			}
+			if noop != c.wantNoop {
+				t.Fatalf("noop = %v, want %v (thinking.type sent %q)", noop, c.wantNoop, sent)
+			}
+		})
+	}
+	t.Run("a verdict left by an earlier attempt is cleared", func(t *testing.T) {
+		if noop, sent := build(t, sonnet55, &anthropic.AnthropicThinking{Type: "adaptive"}, true); noop {
+			t.Fatalf("stale noop kept for a body sending thinking.type %q", sent)
+		}
+	})
+}
+
 // Fable and Mythos think with no thinking config. Their binding 400 needs the retry to send the
 // adaptive default with the binding, since Converse refuses block_binding without thinking.type.
 func TestConverseDropBlockOnRetryWithThinkingOmitted(t *testing.T) {
@@ -891,6 +1071,96 @@ func TestConverseDropBlockRetryLeavesCallerThinkingMapAlone(t *testing.T) {
 		if _, leaked := callerThinking["block_binding"]; leaked {
 			t.Fatalf("%s: the retry wrote block_binding into the caller's thinking map: %v", name, callerThinking)
 		}
+	}
+}
+
+// A caller's thinking reaches the Converse fields as a plain map (HTTP extra params) or as an
+// *OrderedMap (a Go SDK caller's additionalModelRequestFieldPaths). The neutral binding, the
+// first attempt's drop_block verdict, and the retry's binding all read either form, and none
+// writes into the caller's object.
+func TestConverseBlockBindingReadsOrderedMapThinking(t *testing.T) {
+	const sonnet55 = "global.anthropic.claude-sonnet-5-5"
+	// sent reads the binding and its beta as they go on the wire, whatever map type holds thinking.
+	sent := func(t *testing.T, req *BedrockConverseRequest) (string, bool) {
+		t.Helper()
+		body, err := sonic.Marshal(req.AdditionalModelRequestFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gjson.GetBytes(body, "thinking.block_binding.prefix_mismatch_behavior").String(),
+			strings.Contains(gjson.GetBytes(body, "anthropic_beta").Raw, anthropic.AnthropicThinkingBindingControlsBetaHeader)
+	}
+	convert := func(t *testing.T, ctx *schemas.BifrostContext, path string, thinking *schemas.OrderedMap, binding *schemas.ReasoningBlockBinding) *BedrockConverseRequest {
+		t.Helper()
+		extra := map[string]any{"additionalModelRequestFieldPaths": map[string]any{"thinking": thinking}}
+		var out *BedrockConverseRequest
+		var err error
+		switch path {
+		case "responses":
+			params := &schemas.ResponsesParameters{ExtraParams: extra}
+			if binding != nil {
+				params.Reasoning = &schemas.ResponsesParametersReasoning{BlockBinding: binding}
+			}
+			out, err = ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: sonnet55, Params: params, Input: []schemas.ResponsesMessage{{
+				Role:    new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")},
+			}}})
+		case "chat":
+			params := &schemas.ChatParameters{ExtraParams: extra}
+			if binding != nil {
+				params.Reasoning = &schemas.ChatReasoning{BlockBinding: binding}
+			}
+			out, err = ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: sonnet55, Params: params,
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	adaptive := func() *schemas.OrderedMap { return schemas.NewOrderedMapFromPairs(schemas.KV("type", "adaptive")) }
+	unwritten := func(t *testing.T, caller *schemas.OrderedMap, keys int) {
+		t.Helper()
+		if caller.Len() != keys {
+			t.Fatalf("the caller's thinking object was written: %v", caller)
+		}
+	}
+	for _, path := range []string{"responses", "chat"} {
+		t.Run(path+" neutral binding", func(t *testing.T) {
+			caller := adaptive()
+			got, beta := sent(t, convert(t, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), path, caller,
+				&schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new("drop_block")}))
+			if got != "drop_block" || !beta {
+				t.Fatalf("block_binding = %q, beta = %v; want drop_block with its beta", got, beta)
+			}
+			unwritten(t, caller, 1)
+		})
+		t.Run(path+" first attempt keeps the retry", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			convert(t, ctx, path, adaptive(), nil)
+			if noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool); noop {
+				t.Fatal("adaptive thinking takes a binding, so the drop_block retry must stay available")
+			}
+		})
+		t.Run(path+" retry drops the block", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+			caller := adaptive()
+			if got, beta := sent(t, convert(t, ctx, path, caller, nil)); got != "drop_block" || !beta {
+				t.Fatalf("block_binding = %q, beta = %v; want drop_block with its beta", got, beta)
+			}
+			unwritten(t, caller, 1)
+		})
+		t.Run(path+" retry keeps the caller's own binding", func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+			caller := schemas.NewOrderedMapFromPairs(schemas.KV("type", "adaptive"),
+				schemas.KV("block_binding", schemas.NewOrderedMapFromPairs(schemas.KV("prefix_mismatch_behavior", "error"))))
+			if got, _ := sent(t, convert(t, ctx, path, caller, nil)); got != "error" {
+				t.Fatalf("block_binding = %q, want the caller's error", got)
+			}
+			unwritten(t, caller, 2)
+		})
 	}
 }
 

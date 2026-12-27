@@ -2,6 +2,7 @@ package oauth2
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -38,7 +39,56 @@ type cachedUserToken struct {
 // network I/O during refresh and revocation, so sharing it would stall
 // every cached read behind unrelated upstream traffic.
 type userTokenCache struct {
-	cache *livestore.Cache[cachedUserToken]
+	cache *livestore.Cache[userTokenRequest, cachedUserToken]
+}
+
+// userTokenSource is where the user token cache gets a token on a miss.
+type userTokenSource int
+
+const (
+	// storedUserToken reads the binding's stored OAuth token from the config store, refreshing it
+	// first when it has expired and has a refresh token.
+	storedUserToken userTokenSource = iota
+	// exchangedBearer exchanges the identity-provider token the request carried.
+	exchangedBearer
+	// exchangedStoredSignIn exchanges the token stored from the user's own sign-in.
+	exchangedStoredSignIn
+	// exchangedIDJAG runs the Cross App Access (ID-JAG) exchange for the user.
+	exchangedIDJAG
+)
+
+// userTokenRequest is a read of the user token cache: the (mode, identity, mcp client) binding it
+// names and where a miss gets the token. Its key holds the binding and, for an exchange, which
+// subject is exchanged; the subject token itself rides only in the request.
+type userTokenRequest struct {
+	source      userTokenSource
+	mode        schemas.MCPAuthMode
+	identity    string
+	mcpClientID string
+	// config is the MCP client an exchange runs for; nil for a stored token.
+	config *schemas.MCPClientConfig
+	// subjectToken is the identity-provider token an exchangedBearer request exchanges.
+	subjectToken string
+}
+
+// key is the cache key of the request's binding and subject (see userTokenCacheKey).
+func (r userTokenRequest) key() string {
+	return userTokenCacheKey(r.mode, r.identity, r.mcpClientID, r.subjectDiscriminator())
+}
+
+// subjectDiscriminator tells apart the tokens one binding holds for different subjects: the
+// fingerprint of the token a request carried, the stored sign-in, or the ID-JAG profile. A stored
+// OAuth token has none.
+func (r userTokenRequest) subjectDiscriminator() string {
+	switch r.source {
+	case exchangedBearer:
+		return subjectTokenFingerprint(r.subjectToken)
+	case exchangedStoredSignIn:
+		return storedSubjectDiscriminator
+	case exchangedIDJAG:
+		return schemas.TokenExchangeProfileIDJAG
+	}
+	return ""
 }
 
 // userTokenCacheKey builds the cache key for a (mode, identity, mcp client)
@@ -73,15 +123,20 @@ func splitUserTokenCacheKey(key string) (mode, identity, clientID, subjectDiscri
 	return parts[0], parts[1], parts[2], parts[3], true
 }
 
-// newUserTokenCache creates the token cache in live. An expired token is a miss: the caller falls
-// through to the full database path, which owns every expiry and refresh decision. A token is
-// dropped when it expires; one with no expiry stays until evicted. Session-mode identities are
-// caller-asserted strings, but only tokens that exist are cached: a lookup that finds none, and an
-// exchange the identity provider refuses, is an error, and errors are not cached. So the cache
-// holds at most the live tokens, whatever identities callers present.
-func newUserTokenCache(live *livestore.Store) (*userTokenCache, error) {
+// newUserTokenCache creates the token cache in live, whose misses load answers. An expired token is
+// a miss, so it is loaded again, and the database path owns every expiry and refresh decision. A
+// token is dropped when it expires; one with no expiry stays until evicted. Each token is registered
+// under its row ID, for EvictByTokenID. Session-mode identities are caller-asserted strings, but
+// only tokens that exist are cached: a lookup that finds none, and an exchange the identity provider
+// refuses, is an error, and errors are not cached. So the cache holds at most the live tokens,
+// whatever identities callers present.
+func newUserTokenCache(live *livestore.Store, load func(ctx context.Context, req userTokenRequest) (cachedUserToken, error)) (*userTokenCache, error) {
 	// caller-keyed: OAuth tokens
-	cache, err := live.NewCache[cachedUserToken](context.Background(), userTokensCache,
+	cache, err := live.NewCache[userTokenRequest, cachedUserToken](context.Background(), userTokensCache, userTokenRequest.key,
+		func(ctx context.Context, req userTokenRequest) (cachedUserToken, string, error) {
+			value, err := load(ctx, req)
+			return value, value.tokenID, err
+		},
 		// Concurrent requests for one identity cause one exchange and share its result or error.
 		livestore.WithSharedFills[cachedUserToken](),
 		livestore.WithValidator(func(v cachedUserToken) bool {
@@ -124,23 +179,38 @@ func mcpClientLabel(mcpClientID string) string {
 	return livestore.EncodeKey("oauth_mcp_client", mcpClientID)
 }
 
-// Get returns the cached value for key. A hit whose expiry has passed is
-// removed and reported as a miss.
-func (c *userTokenCache) Get(key string) (cachedUserToken, bool) {
-	return c.cache.Get(key)
+// Get returns the token for req's binding: a held one that has not expired, or else the one the
+// cache's loader gets for req. Concurrent misses for one binding share one load and its result and
+// error, so a refresh burst for one identity performs a single database read (and at most one
+// upstream refresh or exchange) instead of a stampede. A loaded token is held under the binding's
+// key and its token row ID; errors are returned but never cached.
+func (c *userTokenCache) Get(ctx context.Context, req userTokenRequest) (cachedUserToken, error) {
+	return c.cache.Get(ctx, req)
 }
 
-// Fill runs fill for key with single-flight deduplication: concurrent
-// callers for the same key wait for one leader and share its result and
-// error, so a refresh burst for one identity performs a single database
-// read (and at most one upstream refresh) instead of a stampede. A
-// successful result is cached under both the binding key and its token row
-// ID; errors are propagated but never cached.
-func (c *userTokenCache) Fill(ctx context.Context, key string, fill func() (cachedUserToken, error)) (cachedUserToken, error) {
-	return c.cache.Fill(ctx, key, func() (cachedUserToken, string, error) {
-		value, err := fill()
-		return value, value.tokenID, err
-	})
+// loadUserToken is the user token cache's loader: it gets the token for req's binding from the
+// source req names.
+func (p *OAuth2Provider) loadUserToken(ctx context.Context, req userTokenRequest) (cachedUserToken, error) {
+	var response *schemas.OAuth2TokenExchangeResponse
+	var err error
+	switch req.source {
+	case storedUserToken:
+		return p.loadUserAccessTokenByMode(ctx, req.mode, req.identity, req.mcpClientID)
+	case exchangedBearer:
+		return p.performExchange(ctx, req.config, subjectExchangeForm(req.config, req.subjectToken))
+	case exchangedStoredSignIn:
+		response, err = p.exchangeStoredSubject(ctx, req.config, req.identity)
+	case exchangedIDJAG:
+		response, _, err = p.exchangeIDJAG(ctx, req.config, idjagGrantKey{userID: req.identity, clientID: req.mcpClientID}, func() (*schemas.IDJAGSubjectToken, error) {
+			return p.idjagSubject(ctx, req.identity)
+		})
+	default:
+		return cachedUserToken{}, fmt.Errorf("unknown user token source %d", req.source)
+	}
+	if err != nil {
+		return cachedUserToken{}, err
+	}
+	return cachedExchangedToken(response), nil
 }
 
 // Evict removes the entry for an exact binding key, if present.

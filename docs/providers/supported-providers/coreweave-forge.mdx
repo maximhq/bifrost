@@ -1,0 +1,266 @@
+---
+title: "CoreWeave Forge"
+description: "CoreWeave Forge serverless and dedicated inference guide: OpenAI-compatible chat, text completions, streaming, tool calling, vision, reasoning, and per-key project billing"
+icon: "fire"
+---
+
+## Overview
+
+CoreWeave Forge is a built-in Bifrost provider (`coreweave_forge`) for CoreWeave's serverless inference API and Dedicated Inference gateways. It speaks the OpenAI wire format, so Bifrost routes requests through the OpenAI-compatible implementation.
+
+You can use CoreWeave Forge for:
+
+- Chat completions and text completions, both non-streaming and streaming
+- The OpenAI Responses API, converted internally to chat completions
+- Function tool calling, JSON mode, and `json_schema` structured outputs
+- Vision inputs on multimodal models such as `google/gemma-4-31B-it`
+- Reasoning models such as `openai/gpt-oss-120b`, with `reasoning_effort` support
+- Per-key project billing via `coreweave_forge_key_config.project`
+
+### Supported operations
+
+| Operation | Non-streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Text Completions | ✅ | ✅ | `/v1/completions` |
+| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| List Models | ✅ | - | `/v1/models` |
+| Embeddings | ❌ | - | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Video | ❌ | - | - |
+| Batch | ❌ | - | - |
+| Files | ❌ | - | - |
+| Rerank | ❌ | - | - |
+| Count Tokens | ❌ | - | - |
+
+<Note>
+Unsupported operations (embeddings, images, audio, video, batch, files, rerank, and count tokens) return `UnsupportedOperationError`.
+</Note>
+
+---
+
+## Setup and configuration
+
+By default, Bifrost sends requests to `https://api.inference.wandb.ai`, appends `/v1/...` paths itself, and authenticates with your Forge API key as a Bearer token. Create an API key at [forge.coreweave.com/settings](https://forge.coreweave.com/settings).
+
+Each key accepts an optional `coreweave_forge_key_config.project` value in `<team>/<project>` format. Bifrost sends it in the `OpenAI-Project` header so CoreWeave bills usage to that project. When omitted, CoreWeave bills your default team and the `inference` project.
+
+To find the values, open the project picker in the [Forge playground](https://forge.coreweave.com/inference/playground). The heading above the project list is the team, and each entry under it is a project. Use the team name, not the organization name shown under your account. CoreWeave accepts any project name under a team the key belongs to, so a misspelled project still succeeds; a team the key doesn't belong to is rejected with `401` or `403`.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Go to **Models** > **Model Providers**. Click **Add New Provider** and select **CoreWeave Forge**.
+2. Click **Add Key** or edit an existing key.
+3. Enter a name for the key.
+4. Paste your Forge API key, or reference an environment variable such as `env.COREWEAVE_FORGE_API_KEY`.
+5. Optionally set **Project** to `<team>/<project>` to bill usage to a specific CoreWeave project. Leave it blank to use your default team and the `inference` project.
+6. Set **Allowed Models** to **All Models** (default) or a specific model allowlist.
+7. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "coreweave_forge": {
+      "keys": [
+        {
+          "name": "coreweave-forge-key-1",
+          "value": "env.COREWEAVE_FORGE_API_KEY",
+          "models": ["*"],
+          "weight": 1.0,
+          "coreweave_forge_key_config": {
+            "project": "my-team/my-project"
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `coreweave_forge_key_config.project` | string | No | CoreWeave `<team>/<project>` to bill usage to, sent as the `OpenAI-Project` header. Omit to use the default team and project `inference` |
+
+</Tab>
+<Tab title="API">
+
+Refer to [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider). Include `coreweave_forge_key_config.project` in the key payload if you want to target a specific project.
+
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.CoreWeaveForge:
+    return []schemas.Key{{
+        Name:   "coreweave-forge-key-1",
+        Value:  *schemas.NewSecretVar("env.COREWEAVE_FORGE_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+        CoreWeaveForgeKeyConfig: &schemas.CoreWeaveForgeKeyConfig{
+            Project: "my-team/my-project",
+        },
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+## Dedicated inference
+
+To call a CoreWeave Dedicated Inference deployment instead of serverless Forge, point the provider's `network_config.base_url` at your dedicated gateway and use a CoreWeave API access token as the key value. Pass the deployment's model name (`model.name` in the deployment spec) as the model ID.
+
+How the gateway routes requests decides the `base_url`:
+
+- **Body-based routing** (the default): use the gateway endpoint as `base_url`. The model name in the request body selects the deployment.
+- **Path-based routing**: append the model name, for example `https://<gateway-name>.<org-id>.gw.cwinference.com/<model-name>`, since Bifrost adds `/v1/chat/completions` after it.
+- **Header-based routing**: use the gateway endpoint and add the routing header (for example `X-Model-Name`) through `network_config.extra_headers`.
+
+```json
+{
+  "providers": {
+    "coreweave_forge": {
+      "network_config": {
+        "base_url": "https://<gateway-name>.<org-id>.gw.cwinference.com"
+      },
+      "keys": [
+        {
+          "name": "coreweave-dedicated-key",
+          "value": "env.COREWEAVE_API_TOKEN",
+          "models": ["*"],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "coreweave_forge/<deployment-name>",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+---
+
+## 1. Chat completions
+
+CoreWeave Forge accepts standard OpenAI chat completion parameters. See [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions) for the full parameter reference.
+
+Example model IDs on serverless Forge:
+
+- `meta-llama/Llama-3.3-70B-Instruct`
+- `openai/gpt-oss-120b`
+- `google/gemma-4-31B-it`
+- `deepseek-ai/DeepSeek-V4.1-Flash`
+- `Qwen/Qwen3.6-35B-A3B`
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+### Streaming
+
+Pass `"stream": true` on the same endpoint. CoreWeave Forge always includes token usage in the final stream chunk.
+
+### Tool calling and structured outputs
+
+- **Tool calling.** Standard OpenAI `function` tools and `tool_choice` are supported. Non-function tool types are not supported. Parallel tool calls depend on the model: `meta-llama/Llama-3.3-70B-Instruct` makes one call per turn and CoreWeave returns `400 Invalid request` when a conversation replays an assistant turn holding several tool calls, while models such as `deepseek-ai/DeepSeek-V4.1-Flash`, `moonshotai/Kimi-K2.6` and `zai-org/GLM-5.3-Flash` handle parallel calls.
+- **Structured outputs.** Both JSON mode (`"response_format": { "type": "json_object" }`) and `json_schema` structured outputs work on models that support them.
+
+### Vision
+
+Vision models such as `google/gemma-4-31B-it` accept `image_url` content parts as either an `https` URL or a base64 data URI:
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "coreweave_forge/google/gemma-4-31B-it",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "text", "text": "What is in this image?"},
+          {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}}
+        ]
+      }
+    ]
+  }'
+```
+
+### Reasoning
+
+Reasoning models such as `openai/gpt-oss-120b` accept `reasoning_effort` and return their thinking in the message's `reasoning` field.
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "coreweave_forge/openai/gpt-oss-120b",
+    "reasoning_effort": "medium",
+    "messages": [{"role": "user", "content": "How many r characters are in strawberry?"}]
+  }'
+```
+
+---
+
+## 2. Text completions
+
+CoreWeave Forge supports `/v1/completions` for both non-streaming and streaming requests:
+
+```bash
+curl -X POST http://localhost:8080/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "coreweave_forge/meta-llama/Llama-3.3-70B-Instruct",
+    "prompt": "Write a haiku about GPUs:"
+  }'
+```
+
+---
+
+## 3. Responses API
+
+Bifrost serves Responses API requests by converting them to Chat Completions and converting the response back, for both non-streaming and streaming calls:
+
+```
+ResponsesRequest → ChatRequest → ChatCompletion → ResponsesResponse
+```
+
+Because conversion goes through Chat Completions, `previous_response_id` and `conversation` are not forwarded. Send the full conversation history in `input`.
+
+---
+
+## 4. List models
+
+Bifrost fetches available models from `/v1/models` and prefixes each ID with `coreweave_forge/`, for example `coreweave_forge/deepseek-ai/DeepSeek-V4.1-Flash` or `coreweave_forge/Qwen/Qwen3.6-35B-A3B`.
+
+---
+
+## Common errors
+
+| HTTP status | Meaning | What to check |
+|-------------|---------|---------------|
+| `401` | Invalid API key or access token | Verify the key value in your provider config or regenerate the key at `forge.coreweave.com/settings`. For Dedicated Inference, confirm you are using a CoreWeave API access token. A `coreweave_forge_key_config.project` whose team the key doesn't belong to also returns `401` |
+| `402` | Organization spending cap reached | Raise the spending limit for the CoreWeave organization or wait for the billing window to reset |
+| `403` | Region blocked or gateway not enabled for the org | Confirm the request originates from a permitted region and that CoreWeave Forge or the dedicated gateway is enabled for your organization. CoreWeave also returns `the inference gateway is not enabled for your organization` when `coreweave_forge_key_config.project` names a team that doesn't exist, so check that value first |
+| `404` | Unknown or retired model | Check available model IDs via `/v1/models`, or verify the deployment name for Dedicated Inference |
+| `429` | `"Concurrency limit reached for requests"` | Forge enforces concurrency-based limits per project and per user. Lower request concurrency, spread traffic across projects with `coreweave_forge_key_config.project`, or configure `network_config.max_retries` |
+| `503` | Inference engine overloaded | Retry the request or set `network_config.max_retries` to handle transient overload |

@@ -42,6 +42,29 @@ users:
         description: Search by name or email
         schema:
           type: string
+      - name: user_type
+        in: query
+        description: Filter by kind of user. `human` returns people only and `service_account` returns service accounts only.
+        schema:
+          type: string
+          enum: [all, human, service_account]
+          default: all
+      - name: role_id
+        in: query
+        description: Filter by RBAC role. A role ID returns the users holding that role, `none` the users with no role, and `all` applies no filter.
+        schema:
+          type: string
+          default: all
+      - name: team_id
+        in: query
+        description: Return only the members of this team
+        schema:
+          type: string
+      - name: business_unit_id
+        in: query
+        description: Return only the users in this business unit
+        schema:
+          type: string
       - name: sort_by
         in: query
         description: >-
@@ -92,7 +115,8 @@ users:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create user
     description: |
-      Manually creates a new user in the organization.
+      Manually creates a new user in the organization. Set `is_service_account` to true and omit
+      `email` to create a service account instead of a human user.
     tags:
       - Users
     requestBody:
@@ -120,7 +144,7 @@ users:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-email-virtual-keys:
   get:
@@ -337,7 +361,7 @@ users-by-id:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-me-permissions:
   get:
@@ -438,7 +462,7 @@ users-content-logging:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-role:
   put:
@@ -496,7 +520,7 @@ users-role:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-teams:
   get:
@@ -608,7 +632,7 @@ users-teams:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 
 # ---- Teams ----
@@ -722,7 +746,7 @@ team-members:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 team-member-by-id:
   delete:
@@ -777,7 +801,7 @@ team-member-by-id:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-limits-by-id:
   get:

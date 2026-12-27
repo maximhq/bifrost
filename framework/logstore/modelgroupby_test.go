@@ -87,6 +87,30 @@ func assertModelGroupByHistogram(t *testing.T, res *ModelHistogramResult) {
 	}
 	assert.Equal(t, int64(4), luna)
 	assert.Equal(t, int64(1), terra)
+	assert.Nil(t, res.CanonicalModelNames, "merged keys already are the canonical name")
+}
+
+// wantCanonicalNames maps each aliased wire model in the seed to its canonical name.
+var wantCanonicalNames = map[string]string{"gpt-6-luna-paygo": "gpt-6-luna", "openai.gpt-6-luna": "gpt-6-luna"}
+
+// assertPerProviderHistogram checks the default grouping keeps wire models as
+// keys and maps each aliased one to its canonical name.
+func assertPerProviderHistogram(t *testing.T, res *ModelHistogramResult) {
+	t.Helper()
+	assert.ElementsMatch(t, []string{"gpt-6-luna", "gpt-6-luna-paygo", "openai.gpt-6-luna", "gpt-6.1-terra"}, res.Models)
+	assert.Equal(t, wantCanonicalNames, res.CanonicalModelNames)
+}
+
+// assertCostHistogramNames checks the cost histogram maps aliased wire models to canonical names.
+func assertCostHistogramNames(t *testing.T, res *CostHistogramResult) {
+	t.Helper()
+	assert.ElementsMatch(t, []string{"gpt-6-luna", "gpt-6-luna-paygo", "openai.gpt-6-luna", "gpt-6.1-terra"}, res.Models)
+	assert.Equal(t, wantCanonicalNames, res.CanonicalModelNames)
+}
+
+func perProviderFilters(f SearchFilters) SearchFilters {
+	f.ModelGroupBy = ModelGroupByModelProvider
+	return f
 }
 
 func limitOne(f SearchFilters) SearchFilters {
@@ -112,6 +136,14 @@ func TestModelGroupBy_SQLite(t *testing.T) {
 	hist, err := store.GetModelHistogram(ctx, filters, 3600)
 	require.NoError(t, err)
 	assertModelGroupByHistogram(t, hist)
+
+	hist, err = store.GetModelHistogram(ctx, perProviderFilters(filters), 3600)
+	require.NoError(t, err)
+	assertPerProviderHistogram(t, hist)
+
+	cost, err := store.GetCostHistogram(ctx, filters, 3600)
+	require.NoError(t, err)
+	assertCostHistogramNames(t, cost)
 
 	perProvider := filters
 	perProvider.ModelGroupBy = ModelGroupByModelProvider
@@ -140,6 +172,14 @@ func TestModelGroupBy_PostgresRaw(t *testing.T) {
 	hist, err := store.GetModelHistogram(ctx, filters, 3600)
 	require.NoError(t, err)
 	assertModelGroupByHistogram(t, hist)
+
+	hist, err = store.GetModelHistogram(ctx, perProviderFilters(filters), 3600)
+	require.NoError(t, err)
+	assertPerProviderHistogram(t, hist)
+
+	cost, err := store.GetCostHistogram(ctx, filters, 3600)
+	require.NoError(t, err)
+	assertCostHistogramNames(t, cost)
 }
 
 func TestModelGroupBy_PostgresMatView(t *testing.T) {
@@ -159,6 +199,14 @@ func TestModelGroupBy_PostgresMatView(t *testing.T) {
 	hist, err := store.getModelHistogramFromMatView(ctx, filters, 3600)
 	require.NoError(t, err)
 	assertModelGroupByHistogram(t, hist)
+
+	hist, err = store.getModelHistogramFromMatView(ctx, perProviderFilters(filters), 3600)
+	require.NoError(t, err)
+	assertPerProviderHistogram(t, hist)
+
+	cost, err := store.getCostHistogramFromMatView(ctx, filters, 3600)
+	require.NoError(t, err)
+	assertCostHistogramNames(t, cost)
 }
 
 func TestModelGroupBy_ClickHouse(t *testing.T) {
@@ -177,4 +225,12 @@ func TestModelGroupBy_ClickHouse(t *testing.T) {
 	hist, err := store.GetModelHistogram(ctx, filters, 3600)
 	require.NoError(t, err)
 	assertModelGroupByHistogram(t, hist)
+
+	hist, err = store.GetModelHistogram(ctx, perProviderFilters(filters), 3600)
+	require.NoError(t, err)
+	assertPerProviderHistogram(t, hist)
+
+	cost, err := store.GetCostHistogram(ctx, filters, 3600)
+	require.NoError(t, err)
+	assertCostHistogramNames(t, cost)
 }

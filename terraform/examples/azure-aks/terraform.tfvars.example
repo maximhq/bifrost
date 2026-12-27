@@ -5,7 +5,7 @@
 # =============================================================================
 
 region              = "eastus"
-image_tag           = "latest"
+# image_tag           = "v2.8.0"  # a release tag (github.com/maximhq/bifrost/releases); unset runs latest
 name_prefix         = "bifrost"
 resource_group_name = "bifrost-rg"
 
@@ -64,3 +64,9 @@ create_load_balancer = true
 enable_autoscaling = false
 # min_capacity       = 1
 # max_capacity       = 5
+
+# AKS network policy engine (azure or calico). Off by default. Turning it on for
+# a cluster that has none updates it in place. WARNING: changing or removing a
+# policy the cluster already has replaces the cluster, with its nodes and
+# workloads; check the plan before applying.
+# network_policy = "azure"

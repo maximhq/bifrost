@@ -51,3 +51,8 @@ output "external_url" {
     null,
   ) : null
 }
+
+output "cluster_network_policy" {
+  description = "Network policy sent to the managed AKS cluster; null when none is set or create_cluster is false."
+  value       = var.create_cluster ? var.network_policy : null
+}

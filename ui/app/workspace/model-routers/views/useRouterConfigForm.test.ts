@@ -1,4 +1,4 @@
-import { type AnalyzerFormValues, analyzerConfigSchema, DEFAULT_FORM_VALUES } from "@/app/workspace/complexity-router/formSchema";
+import { type AnalyzerFormValues, analyzerConfigSchema, DEFAULT_FORM_VALUES } from "./classifierFormSchema";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { FieldErrors } from "react-hook-form";
 import { describe, expect, test } from "vitest";

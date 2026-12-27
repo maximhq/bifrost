@@ -42,3 +42,12 @@ output "external_url" {
     null,
   ) : null
 }
+
+output "cluster_endpoint_access" {
+  description = "API endpoint access sent to the managed EKS cluster (public_access, private_access, public_access_cidrs); null when create_cluster is false."
+  value = var.create_cluster ? {
+    public_access       = var.endpoint_public_access
+    private_access      = true
+    public_access_cidrs = local.public_access_cidrs
+  } : null
+}

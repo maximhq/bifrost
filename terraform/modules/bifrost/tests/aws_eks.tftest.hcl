@@ -182,3 +182,16 @@ run "eks_with_managed_database" {
     error_message = "generate_secrets must reference BIFROST_SETUP_TOKEN"
   }
 }
+
+run "eks_endpoint_inputs_through_root_module" {
+  command = plan
+  module { source = "./tests/setup" }
+  variables {
+    cloud_provider         = "aws"
+    service                = "eks"
+    region                 = "us-east-1"
+    config_json            = jsonencode({})
+    endpoint_public_access = false
+    public_access_cidrs    = ["203.0.113.0/24"]
+  }
+}

@@ -461,28 +461,48 @@ func isMistralPassthroughPath(path string) bool {
 	return strings.Contains(strings.ToLower(path), "/publishers/mistralai/")
 }
 
-// isOpenAICompatPassthroughPath reports whether a Vertex passthrough path targets the
+// isOpenAICompatPassthroughPath reports whether a Vertex passthrough path targets an
 // OpenAI-compatible endpoint. Vertex serves MaaS partner models (Llama, Grok, Qwen, DeepSeek,
-// gpt-oss) from /endpoints/openapi/*, which speaks OpenAI shapes, so usage must be parsed by
-// the OpenAI parsers rather than the Gemini ones.
+// gpt-oss) from /endpoints/openapi/*, and Muse and GPT-6 from the meta and openai publishers'
+// Responses API at /publishers/{meta,openai}/v1/*. All speak OpenAI shapes, so usage must be
+// parsed by the OpenAI parsers rather than the Gemini ones.
 func isOpenAICompatPassthroughPath(path string) bool {
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {
 		path = path[:idx]
 	}
-	return strings.Contains(strings.ToLower(path), "/endpoints/openapi/")
+	path = strings.ToLower(path)
+	return strings.Contains(path, "/endpoints/openapi/") ||
+		strings.Contains(path, "/publishers/meta/v1/") ||
+		strings.Contains(path, "/publishers/openai/v1/")
+}
+
+// isPublisherOpenAIPassthroughPath reports whether a Vertex passthrough path targets a publisher's
+// OpenAI-compatible API (/publishers/{openai|meta}/v1/responses), which speaks OpenAI Responses shapes.
+func isPublisherOpenAIPassthroughPath(path string) bool {
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	path = strings.ToLower(path)
+	idx := strings.Index(path, "/publishers/")
+	if idx < 0 {
+		return false
+	}
+	rest := path[idx+len("/publishers/"):]
+	slash := strings.IndexByte(rest, '/')
+	return slash > 0 && strings.HasPrefix(rest[slash:], "/v1/")
 }
 
 // PassthroughWireFormat reports which provider's wire shape a Vertex passthrough path speaks:
 // Anthropic for /publishers/anthropic/, Mistral (OpenAI chat shapes) for /publishers/mistralai/,
-// OpenAI for the /endpoints/openapi/ MaaS endpoint, and Gemini for everything else. Usage
-// extraction and passthrough log parsing both dispatch on this.
+// OpenAI for the /endpoints/openapi/ MaaS endpoint and the meta and openai publishers' /v1/ API,
+// and Gemini for everything else. Usage extraction and passthrough log parsing both dispatch on this.
 func PassthroughWireFormat(path string) schemas.ModelProvider {
 	switch {
 	case isAnthropicPassthroughPath(path):
 		return schemas.Anthropic
 	case isMistralPassthroughPath(path):
 		return schemas.Mistral
-	case isOpenAICompatPassthroughPath(path):
+	case isOpenAICompatPassthroughPath(path), isPublisherOpenAIPassthroughPath(path):
 		return schemas.OpenAI
 	}
 	return schemas.Gemini
