@@ -334,6 +334,9 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		schemas.Ollama: {withKey("k-ollama", func(k *schemas.Key) {
 			k.OllamaKeyConfig = &schemas.OllamaKeyConfig{URL: *secret("http://ollama.example:11434")}
 		})},
+		schemas.RapidMLX: {withKey("k-rapidmlx", func(k *schemas.Key) {
+			k.RapidMLXKeyConfig = &schemas.RapidMLXKeyConfig{URL: *secret("http://rapidmlx.example:8000")}
+		})},
 		schemas.SGL: {withKey("k-sgl", func(k *schemas.Key) {
 			k.SGLKeyConfig = &schemas.SGLKeyConfig{URL: *secret("http://sgl.example")}
 		})},
