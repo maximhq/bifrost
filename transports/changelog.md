@@ -87,7 +87,17 @@
 
 - **Automatic datasheet sync** - A zero `pricing_sync_interval` disables automatic pricing and model parameter downloads.
   <Warning>
-  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Clients that set an automatic interval through `PUT /api/config` must use a value from `3600` to `9223372036` seconds.
+  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. In a rolling upgrade, wait until all nodes support manual sync before setting the interval to zero.
+  </Warning>
+
+- **Pricing interval validation in the API** - `PUT /api/config` returns HTTP 400 for an unsupported `pricing_sync_interval`.
+  <Warning>
+  API clients must send `0` for manual sync only or `3600` through `9223372036` seconds for automatic sync. Check existing clients for positive intervals below one hour or above the upper bound.
+  </Warning>
+
+- **Go datasheet interval validation** - `modelcatalog.Init` and `ModelCatalog.UpdateSyncConfig` reject negative intervals, positive intervals below one hour and values above the maximum Go duration.
+  <Warning>
+  Leave `PricingSyncInterval` nil for daily sync, or point it to `0` for manual sync only or a value from `3600` through `9223372036` seconds for automatic sync. Check the returned error. A rejected update leaves the current schedule in place.
   </Warning>
 
 - **Manual sync HTTP response** - `POST /api/pricing/force-sync` returns HTTP 500 if either feed fails or is skipped.
