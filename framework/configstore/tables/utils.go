@@ -193,6 +193,7 @@ func CountCalendarPeriods(duration string, from, to time.Time, quarterStart time
 // as in TableBudget.WindowStart and the rate-limit reset path. Returns nil for an
 // empty, unparseable or non-positive duration, or with no anchor at all. The
 // result is in UTC.
+// A "never" duration has no next reset, so it returns nil too.
 func NextResetAt(duration string, calendarAligned bool, anchor, lastReset, now time.Time, quarterStart time.Month) *time.Time {
 	if calendarAligned && IsCalendarAlignableDuration(duration) {
 		start := GetCalendarPeriodStart(duration, now, quarterStart)
@@ -210,6 +211,9 @@ func NextResetAt(duration string, calendarAligned bool, anchor, lastReset, now t
 			next = start.AddDate(1, 0, 0)
 		}
 		return &next
+	}
+	if IsNeverResetDuration(duration) {
+		return nil
 	}
 	d, err := ParseDuration(duration)
 	if err != nil || d <= 0 {

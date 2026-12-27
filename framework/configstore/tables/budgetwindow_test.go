@@ -787,6 +787,8 @@ func TestNextResetAt(t *testing.T) {
 		{name: "unparseable duration", duration: "soon", anchor: longAgo, now: now},
 		{name: "zero duration", duration: "0h", anchor: longAgo, now: now},
 		{name: "no anchor", duration: "1h", now: now},
+		{name: "never", duration: "never", anchor: longAgo, lastReset: longAgo, now: now},
+		{name: "never ignores calendar alignment", duration: "never", aligned: true, anchor: longAgo, now: now},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
