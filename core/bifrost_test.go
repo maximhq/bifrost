@@ -4098,6 +4098,7 @@ type fakeRoutingPlugin struct {
 	name            string
 	pinKeyID        string // written to BifrostContextKeyRoutingPinnedAPIKeyID when non-empty
 	resolutionError string // written to req.ProviderResolutionError when non-empty
+	setModel        string // written to the request's model when non-empty
 }
 
 func (f *fakeRoutingPlugin) GetName() string { return f.name }
@@ -4110,6 +4111,9 @@ func (f *fakeRoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *sch
 	}
 	if f.resolutionError != "" {
 		req.ProviderResolutionError = f.resolutionError
+	}
+	if f.setModel != "" {
+		req.SetModel(f.setModel)
 	}
 	return nil
 }
@@ -4332,16 +4336,29 @@ func BenchmarkPluginPipelineRunPreRequestHooks(b *testing.B) {
 
 // TestProviderResolutionErrorReplacesAutoResolveMessage pins the error a request gets when no
 // PreRequestHook set a provider: the generic auto-resolve message, unless a plugin wrote why it
-// left the provider unset, in which case the caller gets that reason. Both are 400s.
+// left the provider unset, in which case the caller gets that reason. A later plugin that changes
+// the model drops a reason written for the earlier one. All are 400s.
 func TestProviderResolutionErrorReplacesAutoResolveMessage(t *testing.T) {
 	const reason = "model shared-model is served by more than one provider (azure, openai)"
 	for _, tc := range []struct {
-		name   string
-		plugin *fakeRoutingPlugin
-		want   string
+		name    string
+		plugins []schemas.LLMPlugin
+		want    string
 	}{
-		{"no reason keeps the generic message", &fakeRoutingPlugin{name: "noop"}, ProviderAutoResolveErrorMessage},
-		{"a plugin's reason is returned", &fakeRoutingPlugin{name: "resolver", resolutionError: reason}, reason},
+		{"no reason keeps the generic message", []schemas.LLMPlugin{&fakeRoutingPlugin{name: "noop"}}, ProviderAutoResolveErrorMessage},
+		{"a plugin's reason is returned", []schemas.LLMPlugin{&fakeRoutingPlugin{name: "resolver", resolutionError: reason}}, reason},
+		{"a later plugin that keeps the model keeps the reason", []schemas.LLMPlugin{
+			&fakeRoutingPlugin{name: "resolver", resolutionError: reason},
+			&fakeRoutingPlugin{name: "later"},
+		}, reason},
+		{"a later plugin that changes the model drops the reason", []schemas.LLMPlugin{
+			&fakeRoutingPlugin{name: "resolver", resolutionError: reason},
+			&fakeRoutingPlugin{name: "later", setModel: "other-model"},
+		}, ProviderAutoResolveErrorMessage},
+		{"a later plugin's own reason for its model is returned", []schemas.LLMPlugin{
+			&fakeRoutingPlugin{name: "resolver", resolutionError: "stale"},
+			&fakeRoutingPlugin{name: "later", setModel: "other-model", resolutionError: reason},
+		}, reason},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			account := NewMockAccount()
@@ -4349,7 +4366,7 @@ func TestProviderResolutionErrorReplacesAutoResolveMessage(t *testing.T) {
 			client, initErr := Init(context.Background(), schemas.BifrostConfig{
 				Account:    account,
 				Logger:     NewNoOpLogger(),
-				LLMPlugins: []schemas.LLMPlugin{tc.plugin},
+				LLMPlugins: tc.plugins,
 			})
 			if initErr != nil {
 				t.Fatalf("Init failed: %v", initErr)
