@@ -34,3 +34,26 @@ func TestTestPhrasesRoutesWithAndWithout(t *testing.T) {
 	_, err = TestPhrases(context.Background(), space, 0, []complexity.SuggestionPhrase{{Tier: "HARD", Text: "x"}}, nil)
 	require.ErrorContains(t, err, "tier")
 }
+
+// An examples impact counts the requests asked about under the tier the
+// decision model picked for each, without and with the draft, lists the
+// ones whose tier changes, and counts an answer without a tier as none.
+func TestExamplesImpactOfCountsEachSideAndListsTheChanges(t *testing.T) {
+	tested := []TestedRequest{
+		{LogID: "a", Current: DecisionRouting{Tier: "COMPLEX"}, With: DecisionRouting{Tier: "SIMPLE"}, Changed: true},
+		{LogID: "b", Current: DecisionRouting{Tier: "COMPLEX"}, With: DecisionRouting{Tier: "COMPLEX"}},
+		{LogID: "c", Current: DecisionRouting{}, With: DecisionRouting{Tier: "MEDIUM"}, Changed: true},
+		{LogID: "d", Current: DecisionRouting{Tier: "MEDIUM"}, With: DecisionRouting{}, Changed: true},
+	}
+	got := ExamplesImpactOf(tested, 40)
+	assert.Equal(t, 4, got.Requests)
+	assert.Equal(t, 40, got.Total)
+	assert.Equal(t, map[string]int{"COMPLEX": 2, "MEDIUM": 1, none: 1}, got.Live)
+	assert.Equal(t, map[string]int{"SIMPLE": 1, "COMPLEX": 1, "MEDIUM": 1, none: 1}, got.Draft)
+	assert.Equal(t, []ImpactChange{{LogID: "a", From: "COMPLEX", To: "SIMPLE"}, {LogID: "c", From: none, To: "MEDIUM"}, {LogID: "d", From: "MEDIUM", To: none}}, got.Changed)
+	assert.NotNil(t, got.Attention)
+	assert.Empty(t, got.Attention, "a decision model's answer names no phrase to flag")
+
+	empty := ExamplesImpactOf(nil, 0)
+	assert.Equal(t, Impact{Live: map[string]int{}, Draft: map[string]int{}, Changed: []ImpactChange{}, Attention: []ImpactAttention{}}, empty)
+}

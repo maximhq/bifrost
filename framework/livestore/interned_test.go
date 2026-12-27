@@ -339,7 +339,11 @@ func TestCacheInterns(t *testing.T) {
 	s, blobs := newBlobStore(t)
 	valid := atomic.Bool{}
 	valid.Store(true)
-	c, err := s.NewCache[*refRec](context.Background(), "blob_cache",
+	// A request is a key and the body its loaded record holds.
+	type blobLoad struct{ key, body string }
+	c, err := s.NewCache[blobLoad, *refRec](context.Background(), "blob_cache",
+		func(r blobLoad) string { return r.key },
+		func(_ context.Context, r blobLoad) (*refRec, string, error) { return refOf(r.body), "", nil },
 		Interns(blobs, blobPart),
 		WithValidator(func(*refRec) bool { return valid.Load() }),
 		WithCacheTTL(func(r *refRec) time.Duration {
@@ -353,7 +357,7 @@ func TestCacheInterns(t *testing.T) {
 	}
 	fill := func(key, body string) *refRec {
 		t.Helper()
-		v, err := c.Fill(context.Background(), key, func() (*refRec, string, error) { return refOf(body), "", nil })
+		v, err := c.Get(context.Background(), blobLoad{key: key, body: body})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -373,7 +377,7 @@ func TestCacheInterns(t *testing.T) {
 	c.EvictWhere(func(k string) bool { return k == "b" })
 	wantUses(t, blobs, one, 2, "two evicted")
 	valid.Store(false)
-	c.Get("c")
+	c.Peek("c")
 	valid.Store(true)
 	wantUses(t, blobs, one, 1, "one the validator rejected")
 	*clock = clock.Add(2 * time.Minute)
