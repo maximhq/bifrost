@@ -7175,6 +7175,7 @@ func ResolveFrameworkPricingConfig(
 	filePricingURL := (*string)(nil)
 	fileModelParametersURL := (*string)(nil)
 	fileSyncSeconds := (*int64)(nil)
+	var oversizedSyncSeconds *int64
 	fileMCPLibraryURL := (*string)(nil)
 	fileMCPLibrarySyncSeconds := (*int64)(nil)
 	fileLiveModelsSyncSeconds := (*int64)(nil)
@@ -7222,6 +7223,9 @@ func ResolveFrameworkPricingConfig(
 			val := *fileConfig.Pricing.PricingSyncInterval
 			switch {
 			case val < 0 || val > modelcatalog.MaximumPricingSyncIntervalSec:
+				if val > modelcatalog.MaximumPricingSyncIntervalSec {
+					oversizedSyncSeconds = &val
+				}
 				logger.Warn("pricing_sync_interval in config.json is invalid (%d seconds), ignoring — using default (%d seconds)", val, defaultSyncSeconds)
 			case val != modelcatalog.PricingSyncDisabled && val < modelcatalog.MinimumPricingSyncIntervalSec:
 				clamped := modelcatalog.MinimumPricingSyncIntervalSec
@@ -7367,7 +7371,7 @@ func ResolveFrameworkPricingConfig(
 		storedHash = dbConfig.ConfigHash
 	}
 	fileHash := ""
-	legacyZero := false
+	legacyIntervalHash := false
 	fileHasHashableMCPConfig := (fileMCPLibraryURL != nil && !skipMCPLibraryURLBackfill) || fileMCPLibrarySyncSeconds != nil
 	// Folded into the same predicate so a config.json edit that touches only
 	// live_models_sync_interval still registers as a file change.
@@ -7390,11 +7394,12 @@ func ResolveFrameworkPricingConfig(
 			logger.Warn("failed to compute framework config hash: %v", err)
 		} else {
 			fileHash = h
-			// If the stored hash matches the file with the interval omitted,
-			// apply the explicit zero once and preserve all other API edits.
-			if storedHash != "" && storedHash != h && fileSyncSeconds != nil && *fileSyncSeconds == modelcatalog.PricingSyncDisabled {
-				legacy, err := configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, nil, opts)
-				legacyZero = err == nil && legacy == storedHash
+			// Legacy hashes omitted zero but included oversized intervals. Match
+			// the whole file before migrating its hash so real URL edits still win.
+			zeroInterval := fileSyncSeconds != nil && *fileSyncSeconds == modelcatalog.PricingSyncDisabled
+			if storedHash != "" && storedHash != h && (zeroInterval || oversizedSyncSeconds != nil) {
+				legacy, err := configstore.GenerateFrameworkConfigHash(filePricingURL, fileModelParametersURL, oversizedSyncSeconds, opts)
+				legacyIntervalHash = err == nil && legacy == storedHash
 			}
 		}
 	}
@@ -7403,12 +7408,12 @@ func ResolveFrameworkPricingConfig(
 	// With no saved hash, use the unresolved reference as a baseline. Only
 	// an explicit zero takes precedence over a stored interval on this boot.
 	firstUnresolvedHash := hashChanged && storedHash == "" && skipURLBackfill
-	fileChanged := hashChanged && !legacyZero && !firstUnresolvedHash
+	fileChanged := hashChanged && !legacyIntervalHash && !firstUnresolvedHash
 	applyFileInterval := fileSyncSeconds != nil && (fileChanged || (hashChanged && *fileSyncSeconds == modelcatalog.PricingSyncDisabled))
 
 	if dbConfig != nil {
 		configID = dbConfig.ID
-		needsDBUpdate = firstUnresolvedHash
+		needsDBUpdate = firstUnresolvedHash || legacyIntervalHash
 
 		if dbConfig.PricingURL != nil {
 			if fileChanged && filePricingURL != nil && !skipURLBackfill {

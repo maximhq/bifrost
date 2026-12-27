@@ -21824,6 +21824,43 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("normalizing an oversized file interval preserves API edits", func(t *testing.T) {
+		for _, interval := range []int64{0, 7200} {
+			oversized := int64(1 << 55)
+			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{
+				PricingURL: &fileURL, PricingSyncInterval: &oversized,
+			}}
+			db, _, _ := ResolveFrameworkPricingConfig(nil, file)
+			normalizedHash := db.ConfigHash
+			legacyHash, err := configstore.GenerateFrameworkConfigHash(&fileURL, nil, &oversized)
+			require.NoError(t, err)
+			require.NotEqual(t, legacyHash, normalizedHash)
+			db.ConfigHash = legacyHash
+			db.PricingURL, db.PricingURLPublicOnly = &dbURL, true
+			db.PricingSyncInterval = &interval
+
+			table, catalog, update := ResolveFrameworkPricingConfig(db, file)
+			require.True(t, update)
+			require.Equal(t, normalizedHash, table.ConfigHash)
+			require.Equal(t, dbURL, *table.PricingURL)
+			require.True(t, table.PricingURLPublicOnly)
+			require.Equal(t, interval, *table.PricingSyncInterval)
+			require.Equal(t, dbURL, *catalog.PricingURL)
+			require.True(t, catalog.PricingURLPublicOnly)
+			require.Equal(t, interval, *catalog.PricingSyncInterval)
+
+			_, _, update = ResolveFrameworkPricingConfig(table, file)
+			require.False(t, update)
+
+			file.Pricing.PricingURL = new("https://changed.example.com/pricing")
+			_, catalog, update = ResolveFrameworkPricingConfig(db, file)
+			require.True(t, update)
+			require.Equal(t, file.Pricing.PricingURL, catalog.PricingURL)
+			require.False(t, catalog.PricingURLPublicOnly)
+			require.Equal(t, interval, *catalog.PricingSyncInterval)
+		}
+	})
+
 	t.Run("overflowing pricing interval cannot disable sync", func(t *testing.T) {
 		for _, seconds := range []int64{9223372037, 1 << 55} {
 			file := &framework.FrameworkConfig{Pricing: &modelcatalog.Config{PricingSyncInterval: &seconds}}
