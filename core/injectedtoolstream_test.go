@@ -274,7 +274,7 @@ func feedResponses(s *injectedResponsesStream, events ...*schemas.BifrostRespons
 }
 
 func TestInjectedResponsesStream_TwoTurnsBecomeOneResponse(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	t1 := &responsesEvents{respID: "resp_1"}
 	turn1 := feedResponses(s,
 		t1.created(),
@@ -329,7 +329,7 @@ func TestInjectedResponsesStream_TwoTurnsBecomeOneResponse(t *testing.T) {
 }
 
 func TestInjectedResponsesStream_ClientCallIsReleasedAtTurnEnd(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	emits := feedResponses(s,
 		r.created(),
@@ -358,7 +358,7 @@ func TestInjectedResponsesStream_ClientCallIsReleasedAtTurnEnd(t *testing.T) {
 // A call inside a caller's namespace is the caller's tool even when it shares a name
 // with an injected one, so the stream releases it to the client instead of hiding it.
 func TestInjectedResponsesStream_CallerNamespacedCallReachesClient(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	call := responsesFunctionCall("c1", "web_search")
 	call.Namespace = schemas.Ptr("mcp__demo")
@@ -378,7 +378,7 @@ func TestInjectedResponsesStream_CallerNamespacedCallReachesClient(t *testing.T)
 }
 
 func TestInjectedResponsesStream_ClientCallBeforeInjectedCallIsDropped(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	emits := feedResponses(s,
 		r.created(),
@@ -400,7 +400,7 @@ func TestInjectedResponsesStream_ClientCallBeforeInjectedCallIsDropped(t *testin
 // call is held, later items in the turn are held too and released in upstream order,
 // so output indexes and response.completed output keep the model's order.
 func TestInjectedResponsesStream_ClientCallBeforeTextKeepsOrder(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	emits := feedResponses(s,
 		r.created(),
@@ -427,7 +427,7 @@ func TestInjectedResponsesStream_ClientCallBeforeTextKeepsOrder(t *testing.T) {
 // When an injected call follows, the held client call is dropped and the text held
 // behind it is released at once, under the next contiguous index.
 func TestInjectedResponsesStream_HeldTextReleasedWhenInjectedCallDropsClientCall(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	emits := feedResponses(s,
 		r.created(),
@@ -452,7 +452,7 @@ func TestInjectedResponsesStream_HeldTextReleasedWhenInjectedCallDropsClientCall
 // response.completed describes the same response as response.created, so it keeps the
 // first turn's creation time.
 func TestInjectedResponsesStream_CompletedKeepsFirstTurnCreatedAt(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	t1 := &responsesEvents{respID: "resp_1"}
 	created := t1.created()
 	created.Response.CreatedAt = 100
@@ -478,7 +478,7 @@ func TestInjectedResponsesStream_HoldIsBounded(t *testing.T) {
 	defer func(limit int) { heldTextLimit = limit }(heldTextLimit)
 	heldTextLimit = 8
 
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	var live []responsesEmit
 	for _, e := range []*schemas.BifrostResponsesStreamResponse{
@@ -530,7 +530,7 @@ func TestInjectedResponsesStream_ReleasedClientCallEndsTheLoop(t *testing.T) {
 	defer func(limit int) { heldTextLimit = limit }(heldTextLimit)
 	heldTextLimit = 8
 
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	var emits []responsesEmit
 	for _, e := range []*schemas.BifrostResponsesStreamResponse{
@@ -563,7 +563,7 @@ func TestInjectedResponsesStream_ReleasedClientCallEndsTheLoop(t *testing.T) {
 func TestInjectedResponsesStream_ClientCallsSurviveAtMaxDepth(t *testing.T) {
 	set := testInjectedSet(t)
 	set.maxDepth = 1
-	s := newInjectedResponsesStream(set)
+	s := newInjectedResponsesStream(set, responsesClientCallRules{})
 	r := &responsesEvents{respID: "resp_1"}
 	emits := feedResponses(s,
 		r.created(),
@@ -580,7 +580,7 @@ func TestInjectedResponsesStream_ClientCallsSurviveAtMaxDepth(t *testing.T) {
 }
 
 func TestInjectedResponsesStream_KeepsAdvisorIterations(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	withAdvisorPass := func(e *schemas.BifrostResponsesStreamResponse, input int) *schemas.BifrostResponsesStreamResponse {
 		e.Response.Usage.Iterations = []schemas.ResponsesResponseUsage{{Type: schemas.Ptr("advisor_message"), Model: schemas.Ptr("claude-opus-4-8"), InputTokens: input, OutputTokens: 1}}
 		return e
@@ -610,7 +610,7 @@ func TestInjectedResponsesStream_KeepsAdvisorIterations(t *testing.T) {
 // A failure delivered as an ordinary event ends the client stream; it must still carry
 // the usage of the turns that finished before it.
 func TestInjectedResponsesStream_FailureEventCarriesEarlierUsage(t *testing.T) {
-	s := newInjectedResponsesStream(testInjectedSet(t))
+	s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
 	t1 := &responsesEvents{respID: "resp_1"}
 	feedResponses(s, t1.created(),
 		t1.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "web_search")),
@@ -787,4 +787,773 @@ func TestResponsesStream_GatewayToolSearchLastTurnCannotSearch(t *testing.T) {
 	assert.Equal(t, "It is sunny.", text.String())
 	require.NotNil(t, final)
 	assert.NotEmpty(t, final.Output, "the client gets the last turn's answer, not an empty completed response")
+}
+
+func BenchmarkInjectedResponsesStream_ClientCallTurn(b *testing.B) {
+	src := fakeInjectedToolSource{tools: map[string]schemas.ChatTool{"tavily-search": tavilySearchTool()}, maxDepth: 4}
+	set := resolveInjectedTools(context.Background(), src, webSearchConfig(), schemas.ResponsesStreamRequest, nil)
+	if set == nil {
+		b.Fatal("expected injected tool set")
+	}
+	fragment := strings.Repeat("a", 1024)
+	fullInput := strings.Repeat(fragment, 16)
+	addedItem := schemas.ResponsesMessage{
+		ID:     schemas.Ptr("ctc_1"),
+		Type:   schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+		Status: schemas.Ptr("in_progress"),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:                  schemas.Ptr("call_c1"),
+			Name:                    schemas.Ptr("code_exec"),
+			ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{},
+		},
+	}
+	doneItem := schemas.ResponsesMessage{
+		ID:     schemas.Ptr("ctc_1"),
+		Type:   schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+		Status: schemas.Ptr("completed"),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:                  schemas.Ptr("call_c1"),
+			Name:                    schemas.Ptr("code_exec"),
+			ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: fullInput},
+		},
+	}
+	r := &responsesEvents{respID: "resp_1"}
+	events := make([]*schemas.BifrostResponsesStreamResponse, 0, 20)
+	events = append(events, r.created(), r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, addedItem))
+	for i := 0; i < 16; i++ {
+		ev := r.ev(schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta)
+		ev.OutputIndex = schemas.Ptr(0)
+		ev.ItemID = schemas.Ptr("ctc_1")
+		ev.Delta = schemas.Ptr(fragment)
+		events = append(events, ev)
+	}
+	events = append(events, r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, doneItem), r.completed(100))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		s := newInjectedResponsesStream(set, responsesClientCallRules{})
+		var emitted int
+		for i, ev := range events {
+			emitted += len(s.onEvent(ev, i == len(events)-1))
+		}
+		if emitted == 0 {
+			b.Fatal("expected emitted events")
+		}
+	}
+}
+
+func BenchmarkInjectedChatStream_CustomCallTurn(b *testing.B) {
+	src := fakeInjectedToolSource{tools: map[string]schemas.ChatTool{"tavily-search": tavilySearchTool()}, maxDepth: 4}
+	set := resolveInjectedTools(context.Background(), src, webSearchConfig(), schemas.ChatCompletionStreamRequest, nil)
+	if set == nil {
+		b.Fatal("expected injected tool set")
+	}
+	fragment := strings.Repeat("b", 1024)
+	chunks := make([]*schemas.BifrostChatResponse, 0, 19)
+	chunks = append(chunks, chatStreamChunk("turn-1", chatDelta{
+		role: "assistant",
+		call: &schemas.ChatAssistantMessageToolCall{
+			Index:  0,
+			ID:     schemas.Ptr("call_c1"),
+			Type:   schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+			Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("code_exec")},
+		},
+	}))
+	for i := 0; i < 16; i++ {
+		chunks = append(chunks, chatStreamChunk("turn-1", chatDelta{
+			call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: fragment},
+			},
+		}))
+	}
+	chunks = append(chunks, chatStreamChunk("turn-1", chatDelta{finish: "tool_calls", usage: usage(100)}))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		s := newInjectedChatStream(set)
+		var emitted int
+		for i, chunk := range chunks {
+			emitted += len(s.onChunk(chunk, i == len(chunks)-1))
+		}
+		if emitted == 0 {
+			b.Fatal("expected emitted chunks")
+		}
+	}
+}
+
+func TestInjectedChatStream_CustomToolCalls(t *testing.T) {
+	t.Run("fragmented custom input is preserved", func(t *testing.T) {
+		s := newInjectedChatStream(testInjectedSet(t))
+		emits := feed(s, "t",
+			chatDelta{role: "assistant", call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				ID:     schemas.Ptr("c1"),
+				Type:   schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("code_exec"), Input: "print("},
+			}},
+			chatDelta{call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: "1)"},
+			}},
+			chatDelta{finish: "tool_calls", usage: usage(5)},
+		)
+		assert.False(t, s.continues())
+		terminal := emits[len(emits)-1]
+		require.True(t, terminal.terminal)
+		calls := terminal.resp.Choices[0].Delta.ToolCalls
+		require.Len(t, calls, 1)
+		require.NotNil(t, calls[0].Custom, "custom payload must be preserved")
+		require.NotNil(t, calls[0].Custom.Name)
+		assert.Equal(t, "code_exec", *calls[0].Custom.Name)
+		assert.Equal(t, "print(1)", calls[0].Custom.Input)
+		assert.Nil(t, calls[0].Function.Name)
+		assert.Empty(t, calls[0].Function.Arguments)
+	})
+
+	t.Run("empty custom input keeps non-nil Custom struct", func(t *testing.T) {
+		s := newInjectedChatStream(testInjectedSet(t))
+		emits := feed(s, "t",
+			chatDelta{call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				ID:     schemas.Ptr("c_empty"),
+				Type:   schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("noop"), Input: ""},
+			}},
+			chatDelta{finish: "tool_calls", usage: usage(5)},
+		)
+		assert.False(t, s.continues())
+		calls := emits[len(emits)-1].resp.Choices[0].Delta.ToolCalls
+		require.Len(t, calls, 1)
+		require.NotNil(t, calls[0].Custom)
+		require.NotNil(t, calls[0].Custom.Name)
+		assert.Equal(t, "noop", *calls[0].Custom.Name)
+		assert.Empty(t, calls[0].Custom.Input)
+		assert.Nil(t, calls[0].Function.Name)
+	})
+
+	t.Run("skeleton opening delta with Type custom and nil Custom", func(t *testing.T) {
+		s := newInjectedChatStream(testInjectedSet(t))
+		emits := feed(s, "t",
+			chatDelta{call: &schemas.ChatAssistantMessageToolCall{
+				Index: 0,
+				ID:    schemas.Ptr("c_skel"),
+				Type:  schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+			}},
+			chatDelta{call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("code_exec"), Input: "x = 1"},
+			}},
+			chatDelta{finish: "tool_calls", usage: usage(5)},
+		)
+		assert.False(t, s.continues())
+		calls := emits[len(emits)-1].resp.Choices[0].Delta.ToolCalls
+		require.Len(t, calls, 1)
+		require.NotNil(t, calls[0].Custom)
+		require.NotNil(t, calls[0].Custom.Name)
+		assert.Equal(t, "code_exec", *calls[0].Custom.Name)
+		assert.Equal(t, "x = 1", calls[0].Custom.Input)
+		assert.Nil(t, calls[0].Function.Name)
+	})
+
+	t.Run("standalone custom call colliding with injected name stays client call", func(t *testing.T) {
+		s := newInjectedChatStream(testInjectedSet(t))
+		emits := feed(s, "t",
+			chatDelta{call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				ID:     schemas.Ptr("c_col"),
+				Type:   schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("web_search"), Input: "raw query"},
+			}},
+			chatDelta{finish: "tool_calls", usage: usage(5)},
+		)
+		assert.False(t, s.continues(), "custom call colliding with injected name must not run as injected function")
+		calls := emits[len(emits)-1].resp.Choices[0].Delta.ToolCalls
+		require.Len(t, calls, 1)
+		require.NotNil(t, calls[0].Custom)
+		assert.Equal(t, "web_search", *calls[0].Custom.Name)
+		assert.Equal(t, "raw query", calls[0].Custom.Input)
+	})
+
+	t.Run("mixed real injected call and colliding custom call executes only the real function", func(t *testing.T) {
+		s := newInjectedChatStream(testInjectedSet(t))
+		emits := feed(s, "t",
+			chatDelta{call: &schemas.ChatAssistantMessageToolCall{
+				Index:  0,
+				ID:     schemas.Ptr("c_col"),
+				Type:   schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+				Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("web_search"), Input: "raw query"},
+			}},
+			chatDelta{call: callStart(1, "w1", "web_search")},
+			chatDelta{call: callArgs(1, `{"query":"paris"}`)},
+			chatDelta{finish: "tool_calls", usage: usage(5)},
+		)
+		assert.Empty(t, emits)
+		require.True(t, s.continues())
+		assistant, injected := s.endTurn()
+		require.Len(t, injected, 1, "endTurn must execute only the function call, not the colliding custom call")
+		assert.Equal(t, "w1", *injected[0].ID)
+		assert.Nil(t, injected[0].Custom)
+		require.Len(t, assistant.ToolCalls, 1, "endTurn must replay only the function call")
+		assert.Equal(t, "w1", *assistant.ToolCalls[0].ID)
+	})
+}
+
+func TestInjectedResponsesStream_NonFunctionClientCalls(t *testing.T) {
+	customAdded := schemas.ResponsesMessage{
+		ID:     schemas.Ptr("ctc_1"),
+		Type:   schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+		Status: schemas.Ptr("in_progress"),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:                  schemas.Ptr("c_custom"),
+			Name:                    schemas.Ptr("code_exec"),
+			ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{},
+		},
+	}
+	customDone := schemas.ResponsesMessage{
+		ID:     schemas.Ptr("ctc_1"),
+		Type:   schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+		Status: schemas.Ptr("completed"),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:                  schemas.Ptr("c_custom"),
+			Name:                    schemas.Ptr("code_exec"),
+			ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "print(1)"},
+		},
+	}
+
+	t.Run("custom_tool_call and its input delta before injected call are held and dropped", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		deltaEv := r.ev(schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta)
+		deltaEv.OutputIndex = schemas.Ptr(0)
+		deltaEv.ItemID = schemas.Ptr("ctc_1")
+		deltaEv.Delta = schemas.Ptr("print(1)")
+
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, customAdded),
+			deltaEv,
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, customDone),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, responsesFunctionCall("w1", "web_search")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, responsesFunctionCall("w1", "web_search")),
+			r.completed(10),
+		)
+		require.Len(t, emits, 1, "only response.created should reach client when custom_tool_call is dropped")
+		require.True(t, s.continues())
+		items, injected := s.endTurn()
+		require.Len(t, injected, 1)
+		require.Len(t, items, 1, "custom_tool_call must not be replayed without an output")
+		assert.Equal(t, "w1", *items[0].CallID)
+	})
+
+	t.Run("custom_tool_call without injected call is released in order at turn end", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		deltaEv := r.ev(schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta)
+		deltaEv.OutputIndex = schemas.Ptr(0)
+		deltaEv.ItemID = schemas.Ptr("ctc_1")
+		deltaEv.Delta = schemas.Ptr("print(1)")
+
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, customAdded),
+			deltaEv,
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, customDone),
+			r.completed(10),
+		)
+		assert.False(t, s.continues())
+		var types []schemas.ResponsesStreamResponseType
+		for _, e := range emits {
+			types = append(types, e.event.Type)
+		}
+		assert.Equal(t, []schemas.ResponsesStreamResponseType{
+			schemas.ResponsesStreamResponseTypeCreated,
+			schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
+			schemas.ResponsesStreamResponseTypeOutputItemDone,
+			schemas.ResponsesStreamResponseTypeCompleted,
+		}, types)
+		require.Len(t, emits[len(emits)-1].event.Response.Output, 1)
+		assert.Equal(t, schemas.ResponsesMessageTypeCustomToolCall, *emits[len(emits)-1].event.Response.Output[0].Type)
+	})
+
+	for _, tc := range []struct {
+		name string
+		item schemas.ResponsesMessage
+	}{
+		{
+			name: "computer_call",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("cu_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeComputerCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_cu")},
+			},
+		},
+		{
+			name: "local_shell_call",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("lsh_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeLocalShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_lsh")},
+			},
+		},
+		{
+			name: "apply_patch_call",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("ap_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeApplyPatchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ap")},
+			},
+		},
+		{
+			name: "mcp_approval_request",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("mcpr_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeMCPApprovalRequest),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: schemas.Ptr("delete_repo"), ServerLabel: schemas.Ptr("github")},
+			},
+		},
+		{
+			name: "local shell_call",
+			item: schemas.ResponsesMessage{
+				ID:   schemas.Ptr("sh_local"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:             schemas.Ptr("c_sh"),
+					ResponsesShellCall: &schemas.ResponsesShellCall{Environment: &schemas.ResponsesShellCallEnvironment{Type: "local"}},
+				},
+			},
+		},
+		{
+			name: "client tool_search_call",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("ts_c"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ts"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+			},
+		},
+		{
+			name: "client video_read_call",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("vr_c"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoReadCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vr"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+			},
+		},
+		{
+			name: "client video_metadata_call",
+			item: schemas.ResponsesMessage{
+				ID:                   schemas.Ptr("vm_c"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoMetadataCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vm"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+			},
+		},
+	} {
+		t.Run(tc.name+" dropped before injected call", func(t *testing.T) {
+			s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+			r := &responsesEvents{respID: "resp_1"}
+			emits := feedResponses(s,
+				r.created(),
+				r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, tc.item),
+				r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, tc.item),
+				r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, responsesFunctionCall("w1", "web_search")),
+				r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, responsesFunctionCall("w1", "web_search")),
+				r.completed(10),
+			)
+			require.Len(t, emits, 1, "%s must be held and dropped before injected call", tc.name)
+			require.True(t, s.continues())
+			items, _ := s.endTurn()
+			require.Len(t, items, 1, "%s must not be replayed into turn 2", tc.name)
+			assert.Equal(t, "w1", *items[0].CallID)
+		})
+	}
+}
+
+func TestInjectedResponsesStream_SparseAddedSkeletons(t *testing.T) {
+	t.Run("unnamed function_call added resolving to injected at done stays hidden", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		sparseAdded := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("fc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, sparseAdded),
+			r.argsDelta(0, "fc_1", `{"query":"q"}`),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("w1", "web_search")),
+			r.completed(10),
+		)
+		require.Len(t, emits, 1, "unnamed function_call resolving to injected must never leak to client")
+		require.True(t, s.continues())
+		items, injected := s.endTurn()
+		require.Len(t, injected, 1)
+		assert.Equal(t, "w1", *injected[0].ID)
+		require.Len(t, items, 1)
+	})
+
+	t.Run("unnamed function_call added resolving to client at done reaches client in order", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		sparseAdded := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("fc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, sparseAdded),
+			r.argsDelta(0, "fc_1", `{}`),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "get_weather")),
+			r.completed(10),
+		)
+		assert.False(t, s.continues())
+		var types []schemas.ResponsesStreamResponseType
+		for _, e := range emits {
+			types = append(types, e.event.Type)
+		}
+		assert.Equal(t, []schemas.ResponsesStreamResponseType{
+			schemas.ResponsesStreamResponseTypeCreated,
+			schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+			schemas.ResponsesStreamResponseTypeOutputItemDone,
+			schemas.ResponsesStreamResponseTypeCompleted,
+		}, types)
+		require.Len(t, emits[len(emits)-1].event.Response.Output, 1)
+		assert.Equal(t, "c1", *emits[len(emits)-1].event.Response.Output[0].CallID)
+	})
+
+	t.Run("sparse tool_search_call with clientToolSearch rule resolves Anthropic hosted nil execution as visible", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{clientToolSearch: true})
+		r := &responsesEvents{respID: "resp_1"}
+		hostedTS := schemas.ResponsesMessage{
+			ID:                   schemas.Ptr("ts_anth"),
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ts_anth")},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, hostedTS),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, hostedTS),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, responsesFunctionCall("w1", "web_search")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, responsesFunctionCall("w1", "web_search")),
+			r.completed(10),
+		)
+		require.True(t, s.continues())
+		var types []schemas.ResponsesStreamResponseType
+		for _, e := range emits {
+			types = append(types, e.event.Type)
+		}
+		assert.Equal(t, []schemas.ResponsesStreamResponseType{
+			schemas.ResponsesStreamResponseTypeCreated,
+			schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			schemas.ResponsesStreamResponseTypeOutputItemDone,
+		}, types, "Anthropic hosted tool_search_call resolves visible and emits added then done in order")
+		items, _ := s.endTurn()
+		require.Len(t, items, 2, "hosted tool_search_call and web_search are both replayed")
+		assert.Equal(t, schemas.ResponsesMessageTypeToolSearchCall, *items[0].Type)
+	})
+
+	t.Run("sparse tool_search_call with clientToolSearch rule resolving to execution client is held and dropped", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{clientToolSearch: true})
+		r := &responsesEvents{respID: "resp_1"}
+		sparseTS := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("ts_c"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+		}
+		doneTS := schemas.ResponsesMessage{
+			ID:                   schemas.Ptr("ts_c"),
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ts"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, sparseTS),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, doneTS),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, responsesFunctionCall("w1", "web_search")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, responsesFunctionCall("w1", "web_search")),
+			r.completed(10),
+		)
+		require.Len(t, emits, 1, "only response.created should reach client when client tool_search_call is dropped")
+		require.True(t, s.continues())
+		items, _ := s.endTurn()
+		require.Len(t, items, 1)
+		assert.Equal(t, "w1", *items[0].CallID)
+	})
+
+	t.Run("hosted shell_call and shell_call_output stream live and replay with hostedShell rule", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{hostedShell: true})
+		r := &responsesEvents{respID: "resp_1"}
+		shellCall := schemas.ResponsesMessage{
+			ID:                   schemas.Ptr("sh_1"),
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh")},
+		}
+		shellOut := schemas.ResponsesMessage{
+			ID:                   schemas.Ptr("sho_1"),
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh")},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, shellCall),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, shellCall),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, shellOut),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, shellOut),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 2, responsesFunctionCall("w1", "web_search")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 2, responsesFunctionCall("w1", "web_search")),
+			r.completed(10),
+		)
+		require.True(t, s.continues())
+		require.Len(t, emits, 5, "created + shell_call added/done + shell_call_output added/done stream live")
+		items, _ := s.endTurn()
+		require.Len(t, items, 3, "hosted shell_call, shell_call_output, and web_search all replay")
+	})
+
+	t.Run("video_read_call and video_metadata_call without execution follow clientVideoRead rule", func(t *testing.T) {
+		vr := schemas.ResponsesMessage{
+			ID:                   schemas.Ptr("vr_1"),
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoReadCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vr")},
+		}
+		vm := schemas.ResponsesMessage{
+			ID:                   schemas.Ptr("vm_1"),
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoMetadataCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vm")},
+		}
+
+		sc := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{clientVideoRead: true})
+		rc := &responsesEvents{respID: "resp_c"}
+		emitsC := feedResponses(sc,
+			rc.created(),
+			rc.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, vr),
+			rc.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, vr),
+			rc.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, vm),
+			rc.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, vm),
+			rc.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 2, responsesFunctionCall("w1", "web_search")),
+			rc.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 2, responsesFunctionCall("w1", "web_search")),
+			rc.completed(10),
+		)
+		require.Len(t, emitsC, 1)
+		itemsC, _ := sc.endTurn()
+		require.Len(t, itemsC, 1)
+
+		ss := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{clientVideoRead: false})
+		rs := &responsesEvents{respID: "resp_s"}
+		emitsS := feedResponses(ss,
+			rs.created(),
+			rs.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, vr),
+			rs.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, vr),
+			rs.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, vm),
+			rs.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, vm),
+			rs.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 2, responsesFunctionCall("w1", "web_search")),
+			rs.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 2, responsesFunctionCall("w1", "web_search")),
+			rs.completed(10),
+		)
+		require.Len(t, emitsS, 5)
+		itemsS, _ := ss.endTurn()
+		require.Len(t, itemsS, 3)
+	})
+
+	t.Run("heldTextLimit does not prematurely emit an unresolved pending skeleton", func(t *testing.T) {
+		defer func(limit int) { heldTextLimit = limit }(heldTextLimit)
+		heldTextLimit = 8
+
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		sparseAdded := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("fc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		}
+		var mid []responsesEmit
+		for _, e := range []*schemas.BifrostResponsesStreamResponse{
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, sparseAdded),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, textItem("msg_1", "")),
+			r.textDelta(1, "msg_1", "a long answer that passes heldTextLimit"),
+		} {
+			mid = append(mid, s.onEvent(e, false)...)
+		}
+		require.Len(t, mid, 1, "only response.created emitted while unnamed function_call is still pending")
+
+		afterDone := s.onEvent(r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("w1", "web_search")), false)
+		require.Len(t, afterDone, 2, "held text item added + delta release once pending skeleton resolves to injected")
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeOutputItemAdded, afterDone[0].event.Type)
+		assert.Equal(t, 0, *afterDone[0].event.OutputIndex)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeOutputTextDelta, afterDone[1].event.Type)
+		assert.Empty(t, s.onEvent(r.completed(10), true))
+		assert.True(t, s.continues())
+	})
+}
+
+func TestInjectedResponsesStream_TruncatedIncompleteResponse(t *testing.T) {
+	t.Run("response.incomplete before injected done preserves client call", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		incompleteEv := r.ev(schemas.ResponsesStreamResponseTypeIncomplete)
+		incompleteEv.Response = &schemas.BifrostResponsesResponse{
+			ID:    schemas.Ptr("resp_1"),
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "get_weather")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "get_weather")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, responsesFunctionCall("w1", "web_search")),
+			r.argsDelta(1, "fc_w1", `{"query":"trunc`),
+			incompleteEv,
+		)
+		assert.False(t, s.continues())
+		last := emits[len(emits)-1]
+		require.True(t, last.terminal)
+		require.Len(t, last.event.Response.Output, 1, "client call must survive when turn truncates before injected done")
+		assert.Equal(t, "c1", *last.event.Response.Output[0].CallID)
+	})
+
+	t.Run("Gemini-style injected output_item.done with status incomplete stays hidden and preserves client call", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		incompleteInjected := responsesFunctionCall("w1", "web_search")
+		incompleteInjected.Status = schemas.Ptr("incomplete")
+		incompleteEv := r.ev(schemas.ResponsesStreamResponseTypeIncomplete)
+		incompleteEv.Response = &schemas.BifrostResponsesResponse{
+			ID:    schemas.Ptr("resp_1"),
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "get_weather")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "get_weather")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, responsesFunctionCall("w1", "web_search")),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, incompleteInjected),
+			incompleteEv,
+		)
+		assert.False(t, s.continues(), "incomplete injected call must not continue the loop")
+		last := emits[len(emits)-1]
+		require.True(t, last.terminal)
+		require.Len(t, last.event.Response.Output, 1, "client call must survive while incomplete injected call stays hidden")
+		assert.Equal(t, "c1", *last.event.Response.Output[0].CallID)
+	})
+
+	t.Run("unnamed skeleton without output_item.done stays hidden on response.incomplete while releasing classified client call", func(t *testing.T) {
+		s := newInjectedResponsesStream(testInjectedSet(t), responsesClientCallRules{})
+		r := &responsesEvents{respID: "resp_1"}
+		sparseAdded := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("fc_pending"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		}
+		incompleteEv := r.ev(schemas.ResponsesStreamResponseTypeIncomplete)
+		incompleteEv.Response = &schemas.BifrostResponsesResponse{
+			ID:    schemas.Ptr("resp_1"),
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12},
+		}
+		customCall := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("ctc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("c1"),
+				Name:   schemas.Ptr("code_exec"),
+				ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{
+					Input: "print(1)",
+				},
+			},
+		}
+		emits := feedResponses(s,
+			r.created(),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, sparseAdded),
+			r.argsDelta(0, "fc_pending", `{"query":"secret`),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 1, customCall),
+			r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 1, customCall),
+			incompleteEv,
+		)
+		assert.False(t, s.continues())
+		for _, emit := range emits {
+			if emit.event.ItemID != nil {
+				assert.NotEqual(t, "fc_pending", *emit.event.ItemID, "unresolved skeleton delta must not reach client")
+			}
+			if emit.event.Item != nil && emit.event.Item.ID != nil {
+				assert.NotEqual(t, "fc_pending", *emit.event.Item.ID, "unresolved skeleton item must not reach client")
+			}
+		}
+		// Expect: response.created, custom call added (output_index 0), custom call done (output_index 0), response.incomplete.
+		require.Len(t, emits, 4)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeOutputItemAdded, emits[1].event.Type)
+		assert.Equal(t, 0, *emits[1].event.OutputIndex)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeOutputItemDone, emits[2].event.Type)
+		assert.Equal(t, 0, *emits[2].event.OutputIndex)
+		last := emits[len(emits)-1]
+		require.True(t, last.terminal)
+		require.Len(t, last.event.Response.Output, 1)
+		assert.Equal(t, "c1", *last.event.Response.Output[0].CallID)
+	})
+}
+
+func TestResponsesStream_GatewayToolSearchDropsClientCustomCall(t *testing.T) {
+	searchAndCustomTurn := sseHandler(
+		`{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","created_at":1,"status":"in_progress","model":"gpt-4o","output":[]}}`,
+		`{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"ctc_1","type":"custom_tool_call","status":"in_progress","call_id":"call_c1","name":"code_exec","input":""}}`,
+		`{"type":"response.custom_tool_call_input.delta","sequence_number":2,"output_index":0,"item_id":"ctc_1","delta":"print(1)"}`,
+		`{"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_c1","name":"code_exec","input":"print(1)"}}`,
+		`{"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_s1","name":"bifrost_tool_search","arguments":""}}`,
+		`{"type":"response.function_call_arguments.delta","sequence_number":5,"output_index":1,"item_id":"fc_1","delta":"{\"query\":\"weather\"}"}`,
+		`{"type":"response.output_item.done","sequence_number":6,"output_index":1,"item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_s1","name":"bifrost_tool_search","arguments":"{\"query\":\"weather\"}"}}`,
+		`{"type":"response.completed","sequence_number":7,"response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o","output":[{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_c1","name":"code_exec","input":"print(1)"},{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_s1","name":"bifrost_tool_search","arguments":"{\"query\":\"weather\"}"}],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}`,
+	)
+	finalCustomTurn := sseHandler(
+		`{"type":"response.created","sequence_number":0,"response":{"id":"resp_2","object":"response","created_at":2,"status":"in_progress","model":"gpt-4o","output":[]}}`,
+		`{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"ctc_2","type":"custom_tool_call","status":"in_progress","call_id":"call_c2","name":"code_exec","input":""}}`,
+		`{"type":"response.custom_tool_call_input.delta","sequence_number":2,"output_index":0,"item_id":"ctc_2","delta":"print(2)"}`,
+		`{"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"id":"ctc_2","type":"custom_tool_call","status":"completed","call_id":"call_c2","name":"code_exec","input":"print(2)"}}`,
+		`{"type":"response.completed","sequence_number":4,"response":{"id":"resp_2","object":"response","created_at":2,"status":"completed","model":"gpt-4o","output":[{"id":"ctc_2","type":"custom_tool_call","status":"completed","call_id":"call_c2","name":"code_exec","input":"print(2)"}],"usage":{"input_tokens":20,"output_tokens":3,"total_tokens":23}}}`,
+	)
+
+	recorder := &recordingServer{}
+	recorder.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if recorder.record(string(body)) == 1 {
+			searchAndCustomTurn(w, r)
+			return
+		}
+		finalCustomTurn(w, r)
+	}))
+	defer recorder.Close()
+
+	account := NewMockAccount()
+	configureUpstream(account, schemas.OpenAI, "openai-key", recorder.URL, 0)
+	client := newStreamTestClient(t, account)
+
+	req := deferredToolsResponsesRequest(schemas.OpenAI, "gpt-4o").ResponsesRequest
+	req.Params.Tools = append(req.Params.Tools, schemas.ResponsesTool{
+		Type: schemas.ResponsesToolTypeCustom,
+		Name: schemas.Ptr("code_exec"),
+	})
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+	stream, bifrostErr := client.ResponsesStreamRequest(ctx, req)
+	require.Nil(t, bifrostErr)
+
+	var seenCallIDs []string
+	var final *schemas.BifrostResponsesResponse
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError)
+		ev := chunk.BifrostResponsesStreamResponse
+		if ev == nil {
+			continue
+		}
+		if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemAdded && ev.Item != nil && ev.Item.ResponsesToolMessage != nil && ev.Item.CallID != nil {
+			seenCallIDs = append(seenCallIDs, *ev.Item.CallID)
+		}
+		if ev.Type == schemas.ResponsesStreamResponseTypeCompleted {
+			final = ev.Response
+		}
+	}
+
+	bodies := recorder.snapshot()
+	require.Len(t, bodies, 2)
+	assert.False(t, gjson.Get(bodies[1], `input.#(type=="custom_tool_call")`).Exists(),
+		"turn 1 custom_tool_call must not be replayed into turn 2 input without an output")
+	assert.Equal(t, []string{"call_c2"}, seenCallIDs, "client must only see turn 2 custom_tool_call, not turn 1's dropped call")
+	require.NotNil(t, final)
+	require.Len(t, final.Output, 1)
+	assert.Equal(t, "call_c2", *final.Output[0].CallID)
 }

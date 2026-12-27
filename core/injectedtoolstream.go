@@ -29,17 +29,26 @@ type streamedCall struct {
 	index        uint16
 	id           *string
 	callType     *string
+	custom       bool
 	name         *string
 	arguments    strings.Builder
 	extraContent []byte
 }
 
+func (c *streamedCall) isInjected(set *injectedToolSet) bool {
+	return !c.custom && c.name != nil && set.isInjected(*c.name)
+}
+
 func (c *streamedCall) toolCall() schemas.ChatAssistantMessageToolCall {
 	call := schemas.ChatAssistantMessageToolCall{
-		Index:    c.index,
-		ID:       c.id,
-		Type:     c.callType,
-		Function: schemas.ChatAssistantMessageToolCallFunction{Name: c.name, Arguments: c.arguments.String()},
+		Index: c.index,
+		ID:    c.id,
+		Type:  c.callType,
+	}
+	if c.custom {
+		call.Custom = &schemas.ChatAssistantMessageToolCallCustom{Name: c.name, Input: c.arguments.String()}
+	} else {
+		call.Function = schemas.ChatAssistantMessageToolCallFunction{Name: c.name, Arguments: c.arguments.String()}
 	}
 	if len(c.extraContent) > 0 {
 		call.ExtraContent = c.extraContent
@@ -103,7 +112,7 @@ func (s *injectedChatStream) onChunk(resp *schemas.BifrostChatResponse, final bo
 
 	var injected, client []schemas.ChatAssistantMessageToolCall
 	for _, call := range s.orderedCalls() {
-		if call.name != nil && s.set.isInjected(*call.name) {
+		if call.isInjected(s.set) {
 			injected = append(injected, call.toolCall())
 		} else {
 			client = append(client, call.toolCall())
@@ -174,10 +183,20 @@ func (s *injectedChatStream) absorbCall(delta schemas.ChatAssistantMessageToolCa
 	if delta.Type != nil {
 		call.callType = delta.Type
 	}
-	if delta.Function.Name != nil && *delta.Function.Name != "" {
-		call.name = delta.Function.Name
+	if delta.Custom != nil || (delta.Type != nil && *delta.Type == string(schemas.ChatToolTypeCustom)) {
+		call.custom = true
 	}
-	call.arguments.WriteString(delta.Function.Arguments)
+	if delta.Custom != nil {
+		if delta.Custom.Name != nil && *delta.Custom.Name != "" {
+			call.name = delta.Custom.Name
+		}
+		call.arguments.WriteString(delta.Custom.Input)
+	} else if !call.custom {
+		if delta.Function.Name != nil && *delta.Function.Name != "" {
+			call.name = delta.Function.Name
+		}
+		call.arguments.WriteString(delta.Function.Arguments)
+	}
 	if len(delta.ExtraContent) > 0 {
 		call.extraContent = delta.ExtraContent
 	}
@@ -255,7 +274,7 @@ func (s *injectedChatStream) continues() bool {
 func (s *injectedChatStream) endTurn() (schemas.ChatMessage, []schemas.ChatAssistantMessageToolCall) {
 	var injected []schemas.ChatAssistantMessageToolCall
 	for _, call := range s.orderedCalls() {
-		if call.name != nil && s.set.isInjected(*call.name) {
+		if call.isInjected(s.set) {
 			injected = append(injected, call.toolCall())
 		}
 	}
@@ -528,8 +547,8 @@ func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, pro
 // startInjectedResponsesStream serves a streaming Responses attempt whose provider
 // injects tools.
 func (bifrost *Bifrost) startInjectedResponsesStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, original *schemas.BifrostResponsesRequest, set *injectedToolSet, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	session := newInjectedResponsesStream(set)
 	original = set.responsesRequest(original)
+	session := newInjectedResponsesStream(set, clientCallRulesForRequest(original))
 	turn := firstResponsesTurn(original, set)
 	return chainInjectedStream(ctx, injectedStreamTurns{
 		process: func(result *schemas.BifrostResponse, final bool) ([]clientEmit, bool) {
@@ -586,9 +605,10 @@ type itemRoute int
 
 const (
 	routeVisible  itemRoute = iota // forwarded live with a client output index
-	routeClient                    // a client function call: held until the turn shows no injected call
+	routeClient                    // a client tool call: held until the turn shows no injected call
 	routeInjected                  // an injected function call: never reaches the client
 	routeDropped                   // a client call in a turn that also calls an injected tool
+	routePending                   // ambiguous sparse output_item.added skeleton resolved on output_item.done
 )
 
 // injectedResponsesStream is the Responses API parallel of injectedChatStream. The
@@ -597,6 +617,7 @@ const (
 // response.completed whose output and usage cover all turns.
 type injectedResponsesStream struct {
 	set   *injectedToolSet
+	rules responsesClientCallRules
 	depth int
 
 	responseID  *string
@@ -608,22 +629,61 @@ type injectedResponsesStream struct {
 	output      []schemas.ResponsesMessage // completed client-visible items, all turns
 
 	// Current turn.
-	routes      map[int]itemRoute
-	indexes     map[int]int // upstream output index -> client output index, assigned on first release
-	itemRoutes  map[string]int
-	holding     bool                                      // a client call was seen: later items wait so the turn keeps the model's order
-	heldText    int                                       // bytes of text deltas held behind a client call
-	live        bool                                      // held text passed heldTextLimit: the rest of the turn streams unheld
-	sentCall    bool                                      // a client call reached the client mid-turn: this turn ends the loop
-	held        []*schemas.BifrostResponsesStreamResponse // events waiting for the turn to show whether it calls an injected tool
-	replay      []schemas.ResponsesMessage                // completed items to send back as next turn's input
-	injected    []schemas.ChatAssistantMessageToolCall
-	hasInjected bool
-	more        bool
+	routes       map[int]itemRoute
+	indexes      map[int]int // upstream output index -> client output index, assigned on first release
+	itemRoutes   map[string]int
+	pendingCount int                                       // number of unresolved routePending items in routes
+	holding      bool                                      // a client call or pending skeleton was seen: later items wait so the turn keeps the model's order
+	heldText     int                                       // bytes of text deltas held behind a client call
+	live         bool                                      // held text passed heldTextLimit: the rest of the turn streams unheld
+	sentCall     bool                                      // a client call reached the client mid-turn: this turn ends the loop
+	held         []*schemas.BifrostResponsesStreamResponse // events waiting for the turn to show whether it calls an injected tool
+	replay       []schemas.ResponsesMessage                // completed items to send back as next turn's input
+	injected     []schemas.ChatAssistantMessageToolCall
+	hasInjected  bool
+	more         bool
 }
 
-func newInjectedResponsesStream(set *injectedToolSet) *injectedResponsesStream {
-	return &injectedResponsesStream{set: set, depth: 1}
+func newInjectedResponsesStream(set *injectedToolSet, rules responsesClientCallRules) *injectedResponsesStream {
+	return &injectedResponsesStream{set: set, rules: rules, depth: 1}
+}
+
+// isPendingAdded reports whether a sparse output_item.added skeleton cannot be
+// classified reliably until output_item.done supplies its name or execution target.
+func isPendingAdded(item schemas.ResponsesMessage, rules responsesClientCallRules) bool {
+	if item.Type == nil {
+		return false
+	}
+	switch *item.Type {
+	case schemas.ResponsesMessageTypeFunctionCall:
+		return item.ResponsesToolMessage == nil || item.Name == nil || *item.Name == ""
+	case schemas.ResponsesMessageTypeToolSearchCall:
+		return (item.ResponsesToolMessage == nil || item.Execution == nil) && rules.clientToolSearch
+	default:
+		return false
+	}
+}
+
+func (s *injectedResponsesStream) classifyCompleted(item schemas.ResponsesMessage) itemRoute {
+	if callsInjected(item, s.set) {
+		return routeInjected
+	}
+	if isClientCall(item, s.rules) {
+		if s.hasInjected {
+			return routeDropped
+		}
+		return routeClient
+	}
+	return routeVisible
+}
+
+func (s *injectedResponsesStream) hasHeldClient() bool {
+	for _, ev := range s.held {
+		if _, r, ok := s.routeFor(ev); ok && r == routeClient {
+			return true
+		}
+	}
+	return false
 }
 
 // onEvent takes one upstream event and returns the events the client should see.
@@ -655,37 +715,65 @@ func (s *injectedResponsesStream) onEvent(ev *schemas.BifrostResponsesStreamResp
 	}
 
 	var emits []responsesEmit
-	if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemAdded && ev.Item != nil && callsInjected(*ev.Item, s.set) {
-		// The turn calls an injected tool, so it is re-asked and its client calls are never
-		// answered: drop them, and release whatever was held behind them. On the last
-		// permitted turn nothing is re-asked, so the client calls stay, as in chat.
-		if s.depth < s.set.maxDepth && !s.sentCall {
-			s.dropClientCalls()
-			emits = s.releaseHeld()
-		}
-	}
 	upstreamIndex, route, known := s.routeOf(ev)
 	if !known {
 		return append(emits, responsesEmit{event: s.renumber(ev, nil), terminal: final})
 	}
-	if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && ev.Item != nil {
-		s.recordDone(route, *ev.Item)
+	wasPending := false
+	if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
+		if route == routePending {
+			wasPending = true
+			if ev.Item != nil {
+				route = s.classifyCompleted(*ev.Item)
+			} else {
+				route = routeVisible
+			}
+			s.routes[upstreamIndex] = route
+			s.pendingCount--
+		}
+		if ev.Item != nil {
+			s.recordDone(route, *ev.Item)
+		}
+		if route == routeInjected && !s.hasInjected && len(s.injected) > 0 && s.depth < s.set.maxDepth && !s.sentCall {
+			// A completed injected call means the turn is re-asked and its client calls are
+			// never answered: drop them, and release whatever was held behind them once no
+			// ambiguous skeleton item remains pending.
+			s.dropClientCalls()
+			if s.pendingCount == 0 {
+				emits = append(emits, s.releaseHeld()...)
+			}
+		}
 	}
 	switch {
 	case route == routeInjected || route == routeDropped:
+		if wasPending && s.pendingCount == 0 && s.holding && (s.live || !s.hasHeldClient() || s.heldText > heldTextLimit) {
+			if s.hasHeldClient() {
+				s.sentCall = true
+				s.live = true
+			}
+			emits = append(emits, s.releaseHeld()...)
+		}
 		return emits
-	case (route == routeClient || s.holding) && !s.live:
-		// Every tool call is held until the turn shows whether it also calls an injected
-		// tool. Items after a held call wait behind it, so the turn keeps its order.
+	case route == routePending || s.pendingCount > 0 || wasPending || ((route == routeClient || s.holding) && !s.live):
+		// Every client call and ambiguous skeleton is held until the turn shows whether it
+		// also calls an injected tool. Items after a held call wait behind it, so the turn
+		// keeps its order.
 		s.holding = true
 		s.held = append(s.held, ev)
 		if route == routeVisible && ev.Delta != nil {
 			s.heldText += len(*ev.Delta)
-			if s.heldText > heldTextLimit {
-				for _, held := range s.held {
-					if _, heldRoute, ok := s.routeFor(held); ok && heldRoute == routeClient {
-						s.sentCall = true
-					}
+		}
+		if s.pendingCount == 0 {
+			switch {
+			case wasPending && (s.live || !s.hasHeldClient() || s.heldText > heldTextLimit):
+				if s.hasHeldClient() {
+					s.sentCall = true
+					s.live = true
+				}
+				emits = append(emits, s.releaseHeld()...)
+			case route == routeVisible && ev.Delta != nil && s.heldText > heldTextLimit:
+				if s.hasHeldClient() {
+					s.sentCall = true
 				}
 				emits = append(emits, s.releaseHeld()...)
 				s.live = true
@@ -711,16 +799,15 @@ func (s *injectedResponsesStream) routeOf(ev *schemas.BifrostResponsesStreamResp
 	}
 	if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemAdded && ev.OutputIndex != nil && ev.Item != nil {
 		index := *ev.OutputIndex
-		route := routeVisible
-		if isFunctionCall(*ev.Item) {
-			switch {
-			case callsInjected(*ev.Item, s.set):
-				route = routeInjected
-			case s.hasInjected:
-				route = routeDropped
-			default:
-				route = routeClient
-			}
+		if prev, existed := s.routes[index]; existed && prev == routePending {
+			s.pendingCount--
+		}
+		var route itemRoute
+		if isPendingAdded(*ev.Item, s.rules) {
+			route = routePending
+			s.pendingCount++
+		} else {
+			route = s.classifyCompleted(*ev.Item)
 		}
 		s.routes[index] = route
 		if ev.Item.ID != nil {
@@ -770,11 +857,14 @@ func (s *injectedResponsesStream) dropClientCalls() {
 }
 
 // releaseHeld sends the held events that still belong to the client, in arrival order.
+// Any item still routePending at turn end (for example on a truncated response.incomplete
+// without output_item.done) is discarded so an unresolved call that could be injected
+// never leaks to the client.
 func (s *injectedResponsesStream) releaseHeld() []responsesEmit {
 	var emits []responsesEmit
 	for _, ev := range s.held {
 		upstream, route, known := s.routeFor(ev)
-		if !known || route == routeDropped || route == routeInjected {
+		if !known || route == routeDropped || route == routeInjected || route == routePending {
 			continue
 		}
 		index := s.clientIndex(upstream)
@@ -794,8 +884,8 @@ func (s *injectedResponsesStream) recordDone(route itemRoute, item schemas.Respo
 	case routeVisible:
 		s.replay = append(s.replay, item)
 	case routeInjected:
-		s.replay = append(s.replay, item)
 		if call, ok := injectedResponsesCall(item, s.set); ok {
+			s.replay = append(s.replay, item)
 			s.injected = append(s.injected, call)
 		}
 	}
@@ -857,6 +947,7 @@ func (s *injectedResponsesStream) endTurn() ([]schemas.ResponsesMessage, []schem
 	s.depth++
 	s.routes, s.indexes, s.itemRoutes = nil, nil, nil
 	s.held, s.replay, s.injected = nil, nil, nil
+	s.pendingCount = 0
 	s.holding, s.live, s.sentCall, s.hasInjected, s.more = false, false, false, false, false
 	s.heldText = 0
 	return replay, injected

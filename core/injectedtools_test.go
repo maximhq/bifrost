@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
@@ -1543,4 +1544,564 @@ func TestGatewayToolSearch_CodexDeferredNamespaceOnVertex(t *testing.T) {
 	require.NotNil(t, geminiReq.ToolConfig)
 	require.NotNil(t, geminiReq.ToolConfig.FunctionCallingConfig)
 	assert.Equal(t, []string{"mcp__demo__tool_42"}, geminiReq.ToolConfig.FunctionCallingConfig.AllowedFunctionNames, "the choice is realiased to the declared member")
+}
+
+func TestRunInjectedResponsesLoop_ClientAndProviderCalls(t *testing.T) {
+	additionalHostedShell, err := schemas.Marshal([]map[string]any{{
+		"type":        "shell",
+		"environment": map[string]any{"type": "container_auto"},
+	}})
+	require.NoError(t, err)
+
+	hostedShellTool := schemas.ResponsesTool{
+		Type: schemas.ResponsesToolTypeShell,
+		ResponsesToolShell: &schemas.ResponsesToolShell{
+			Environment: &schemas.ResponsesToolShellEnvironment{Type: "container_auto"},
+		},
+	}
+	containerRefShellTool := schemas.ResponsesTool{
+		Type: schemas.ResponsesToolTypeShell,
+		ResponsesToolShell: &schemas.ResponsesToolShell{
+			Environment: &schemas.ResponsesToolShellEnvironment{Type: "container_reference", ContainerID: schemas.Ptr("cntr_1")},
+		},
+	}
+	clientToolSearchTool := schemas.ResponsesTool{
+		Type:                    schemas.ResponsesToolTypeToolSearch,
+		ResponsesToolToolSearch: &schemas.ResponsesToolToolSearch{Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+	}
+	clientVideoReadTool := schemas.ResponsesTool{
+		Type:                   schemas.ResponsesToolTypeVideoRead,
+		ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+	}
+	serverVideoReadTool := schemas.ResponsesTool{
+		Type:                   schemas.ResponsesToolTypeVideoRead,
+		ResponsesToolVideoRead: &schemas.ResponsesToolVideoRead{Execution: schemas.Ptr("server")},
+	}
+
+	cases := []struct {
+		name       string
+		tools      []schemas.ResponsesTool
+		input      []schemas.ResponsesMessage
+		items      []schemas.ResponsesMessage
+		wantClient bool
+	}{
+		{
+			name: "function_call is client",
+			items: []schemas.ResponsesMessage{
+				responsesFunctionCall("c_fn", "get_weather"),
+			},
+			wantClient: true,
+		},
+		{
+			name: "custom_tool_call is client",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("ctc_1"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:                  schemas.Ptr("c_custom"),
+					Name:                    schemas.Ptr("code_exec"),
+					ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "print(1)"},
+				},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "custom_tool_call without ResponsesToolMessage is client",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("ctc_bare"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+			}},
+			wantClient: true,
+		},
+		{
+			name: "computer_call is client",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("cu_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeComputerCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_cu")},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "local_shell_call is client",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("lsh_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeLocalShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_lsh")},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "apply_patch_call is client",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("ap_1"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeApplyPatchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("c_ap"),
+					ResponsesApplyPatchCall: &schemas.ResponsesApplyPatchCall{
+						Operation: &schemas.ResponsesApplyPatchOperation{Type: "delete_file", Path: "old.txt"},
+					},
+				},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "mcp_approval_request is client",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("mcpr_1"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeMCPApprovalRequest),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: schemas.Ptr("delete_repo"), ServerLabel: schemas.Ptr("github")},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "shell_call with local environment is client",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("sh_local"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:             schemas.Ptr("c_sh_local"),
+					ResponsesShellCall: &schemas.ResponsesShellCall{Environment: &schemas.ResponsesShellCallEnvironment{Type: "local"}},
+				},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "shell_call without environment and no hosted shell is client",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("sh_bare"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh_bare")},
+			}},
+			wantClient: true,
+		},
+		{
+			name:  "tool_search_call with execution client is client",
+			tools: []schemas.ResponsesTool{clientToolSearchTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("ts_client"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ts"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "video_read_call with execution client is client",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vr_client"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoReadCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vr"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+			}},
+			wantClient: true,
+		},
+		{
+			name:  "video_read_call without execution and client video_read tool is client",
+			tools: []schemas.ResponsesTool{clientVideoReadTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vr_inferred"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoReadCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vr_inf")},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "video_metadata_call with execution client is client",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vm_client"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoMetadataCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vm"), Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)},
+			}},
+			wantClient: true,
+		},
+		{
+			name:  "video_metadata_call without execution and client video_read tool is client",
+			tools: []schemas.ResponsesTool{clientVideoReadTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vm_inferred"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoMetadataCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vm_inf")},
+			}},
+			wantClient: true,
+		},
+		{
+			name: "shell_call with container_reference environment is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("sh_cref"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:             schemas.Ptr("c_sh_cref"),
+					ResponsesShellCall: &schemas.ResponsesShellCall{Environment: &schemas.ResponsesShellCallEnvironment{Type: "container_reference", ContainerID: schemas.Ptr("cntr_1")}},
+				},
+			}},
+			wantClient: false,
+		},
+		{
+			name: "shell_call with container_auto environment is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("sh_cauto"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:             schemas.Ptr("c_sh_cauto"),
+					ResponsesShellCall: &schemas.ResponsesShellCall{Environment: &schemas.ResponsesShellCallEnvironment{Type: "container_auto"}},
+				},
+			}},
+			wantClient: false,
+		},
+		{
+			name:  "shell_call without environment when top-level container_auto shell declared is provider-run",
+			tools: []schemas.ResponsesTool{hostedShellTool},
+			items: []schemas.ResponsesMessage{
+				{
+					ID:                   schemas.Ptr("sh_hosted"),
+					Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh_hosted")},
+				},
+				{
+					ID:                   schemas.Ptr("sh_hosted_out"),
+					Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCallOutput),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh_hosted")},
+				},
+			},
+			wantClient: false,
+		},
+		{
+			name:  "shell_call without environment when top-level container_reference shell declared is provider-run",
+			tools: []schemas.ResponsesTool{containerRefShellTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("sh_hosted_ref"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh_hosted_ref")},
+			}},
+			wantClient: false,
+		},
+		{
+			name: "shell_call without environment when inline tool_addition declares hosted shell is provider-run",
+			input: []schemas.ResponsesMessage{{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem),
+				Content: &schemas.ResponsesMessageContent{
+					ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+						Type: schemas.ResponsesInputMessageContentBlockTypeToolAddition,
+						ToolChange: &schemas.ResponsesToolChangeTarget{
+							Type:       schemas.ResponsesToolChangeTargetTypeToolDefinition,
+							Definition: &hostedShellTool,
+						},
+					}},
+				},
+			}},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("sh_inline"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh_inline")},
+			}},
+			wantClient: false,
+		},
+		{
+			name: "shell_call without environment when additional_tools declares hosted shell is provider-run",
+			input: []schemas.ResponsesMessage{{
+				Type:            schemas.Ptr(schemas.ResponsesMessageTypeAdditionalTools),
+				AdditionalTools: additionalHostedShell,
+			}},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("sh_addtools"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_sh_addtools")},
+			}},
+			wantClient: false,
+		},
+		{
+			name: "tool_search_call with execution server is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("ts_srv"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ts_srv"), Execution: schemas.Ptr("server")},
+			}},
+			wantClient: false,
+		},
+		{
+			name:  "Anthropic hosted tool_search_call with nil execution stays provider-run even when client tool_search is declared",
+			tools: []schemas.ResponsesTool{clientToolSearchTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("ts_anth"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_ts_anth")},
+			}},
+			wantClient: false,
+		},
+		{
+			name: "video_read_call with execution server is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vr_srv"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoReadCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vr_srv"), Execution: schemas.Ptr("server")},
+			}},
+			wantClient: false,
+		},
+		{
+			name:  "video_read_call without execution and server video_read tool is provider-run",
+			tools: []schemas.ResponsesTool{serverVideoReadTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vr_srv_inf"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoReadCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vr_srv_inf")},
+			}},
+			wantClient: false,
+		},
+		{
+			name:  "video_metadata_call without execution and server video_read tool is provider-run",
+			tools: []schemas.ResponsesTool{serverVideoReadTool},
+			items: []schemas.ResponsesMessage{{
+				ID:                   schemas.Ptr("vm_srv_inf"),
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeVideoMetadataCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("c_vm_srv_inf")},
+			}},
+			wantClient: false,
+		},
+		{
+			name: "web_search_call is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("ws_1"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+			}},
+			wantClient: false,
+		},
+		{
+			name: "code_interpreter_call is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("ci_1"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+			}},
+			wantClient: false,
+		},
+		{
+			name: "mcp_call is provider-run",
+			items: []schemas.ResponsesMessage{{
+				ID:   schemas.Ptr("mcp_1"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMCPCall),
+			}},
+			wantClient: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			set := testInjectedSet(t)
+			req := &schemas.BifrostResponsesRequest{
+				Model: "gpt-5",
+				Input: append([]schemas.ResponsesMessage{{
+					Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				}}, tc.input...),
+				Params: &schemas.ResponsesParameters{Tools: tc.tools},
+			}
+			var turns []*schemas.BifrostResponsesRequest
+			resp, bifrostErr := runInjectedResponsesLoop(req, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+				turns = append(turns, turn)
+				if len(turns) == 1 {
+					out := append([]schemas.ResponsesMessage{}, tc.items...)
+					out = append(out, responsesFunctionCall("w1", "web_search"))
+					return &schemas.BifrostResponsesResponse{Output: out}, nil
+				}
+				return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{responsesText("done")}}, nil
+			}, searchResult)
+
+			require.Nil(t, bifrostErr)
+			require.Len(t, turns, 2)
+
+			probeID := *tc.items[0].ID
+			hasID := func(msgs []schemas.ResponsesMessage, id string) bool {
+				for _, m := range msgs {
+					if m.ID != nil && *m.ID == id {
+						return true
+					}
+				}
+				return false
+			}
+
+			if tc.wantClient {
+				assert.False(t, hasID(turns[1].Input, probeID), "client call %s must not be replayed into turn 2 input", probeID)
+				assert.False(t, hasID(resp.Output, probeID), "client call %s dropped on intermediate turn must not stay in final output", probeID)
+			} else {
+				assert.True(t, hasID(turns[1].Input, probeID), "provider-run item %s must be replayed into turn 2 input", probeID)
+				assert.True(t, hasID(resp.Output, probeID), "provider-run item %s must be preserved in final output", probeID)
+			}
+		})
+	}
+}
+
+func TestRunInjectedResponsesLoop_IncompleteInjectedCall(t *testing.T) {
+	t.Run("incomplete injected call only does not execute and keeps client custom call", func(t *testing.T) {
+		set := testInjectedSet(t)
+		incomplete := responsesFunctionCall("w_inc", "web_search")
+		incomplete.Status = schemas.Ptr("incomplete")
+		customCall := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("ctc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:                  schemas.Ptr("c1"),
+				Name:                    schemas.Ptr("code_exec"),
+				ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "print(1)"},
+			},
+		}
+		executed := 0
+		turns := 0
+		resp, bifrostErr := runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "gemini-2.5"}, set,
+			func(*schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+				turns++
+				return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{customCall, incomplete}}, nil
+			},
+			func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+				executed++
+				return searchResult(c)
+			})
+		require.Nil(t, bifrostErr)
+		assert.Equal(t, 1, turns, "incomplete injected call must not trigger another turn")
+		assert.Zero(t, executed, "incomplete injected call must never execute")
+		require.Len(t, resp.Output, 1, "incomplete injected call is stripped while client custom call survives")
+		assert.Equal(t, schemas.ResponsesMessageTypeCustomToolCall, *resp.Output[0].Type)
+	})
+
+	t.Run("mixed completed and incomplete injected calls replay only the completed one", func(t *testing.T) {
+		set := testInjectedSet(t)
+		completed := responsesFunctionCall("w_ok", "web_search")
+		completed.Status = schemas.Ptr("completed")
+		incomplete := responsesFunctionCall("w_inc", "web_search")
+		incomplete.Status = schemas.Ptr("incomplete")
+
+		var mu sync.Mutex
+		var executedIDs []string
+		var turns []*schemas.BifrostResponsesRequest
+		resp, bifrostErr := runInjectedResponsesLoop(&schemas.BifrostResponsesRequest{Model: "gemini-2.5"}, set,
+			func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+				turns = append(turns, turn)
+				if len(turns) == 1 {
+					return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{completed, incomplete}}, nil
+				}
+				return &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{responsesText("done")}}, nil
+			},
+			func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+				mu.Lock()
+				executedIDs = append(executedIDs, *c.ID)
+				mu.Unlock()
+				return searchResult(c)
+			})
+		require.Nil(t, bifrostErr)
+		require.Len(t, turns, 2)
+		assert.Equal(t, []string{"w_ok"}, executedIDs)
+		for _, item := range turns[1].Input {
+			if item.ResponsesToolMessage != nil && item.CallID != nil {
+				assert.NotEqual(t, "w_inc", *item.CallID, "incomplete injected call must not be replayed without an output")
+			}
+		}
+		require.Len(t, resp.Output, 1)
+		assert.Equal(t, "done", *resp.Output[0].Content.ContentStr)
+	})
+}
+
+func TestRunInjectedChatLoop_CustomToolCollidingWithInjectedName(t *testing.T) {
+	set := testInjectedSet(t)
+	customColliding := schemas.ChatAssistantMessageToolCall{
+		Index:  0,
+		ID:     schemas.Ptr("c_custom"),
+		Type:   schemas.Ptr(string(schemas.ChatToolTypeCustom)),
+		Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("web_search"), Input: "raw input"},
+	}
+
+	t.Run("standalone custom call colliding with injected name stays client call", func(t *testing.T) {
+		executed := 0
+		turns := 0
+		resp, bifrostErr := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "gpt-5"}, set,
+			func(*schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+				turns++
+				return chatTurnResponse("", "tool_calls", 10, customColliding), nil
+			},
+			func(c schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+				executed++
+				return searchResult(c)
+			})
+		require.Nil(t, bifrostErr)
+		assert.Equal(t, 1, turns)
+		assert.Zero(t, executed)
+		require.Len(t, resp.Choices[0].Message.ToolCalls, 1)
+		require.NotNil(t, resp.Choices[0].Message.ToolCalls[0].Custom)
+		assert.Equal(t, "raw input", resp.Choices[0].Message.ToolCalls[0].Custom.Input)
+	})
+
+	t.Run("other choices strip function injected call but preserve colliding custom call", func(t *testing.T) {
+		// Force Function.Name to also be populated alongside Custom (defensive) as well as a real function call.
+		collidingWithFuncName := customColliding
+		collidingWithFuncName.Function.Name = schemas.Ptr("web_search")
+		resp, bifrostErr := runInjectedChatLoop(&schemas.BifrostChatRequest{Model: "gpt-5"}, set,
+			func(*schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+				r := chatTurnResponse("done", "stop", 10)
+				r.Choices = append(r.Choices, schemas.BifrostResponseChoice{
+					Index:        1,
+					FinishReason: schemas.Ptr("tool_calls"),
+					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+						Message: &schemas.ChatMessage{
+							Role: schemas.ChatMessageRoleAssistant,
+							ChatAssistantMessage: &schemas.ChatAssistantMessage{
+								ToolCalls: []schemas.ChatAssistantMessageToolCall{
+									chatToolCall("w1", "web_search"),
+									collidingWithFuncName,
+								},
+							},
+						},
+					},
+				})
+				return r, nil
+			}, searchResult)
+		require.Nil(t, bifrostErr)
+		require.Len(t, resp.Choices, 2)
+		require.NotNil(t, resp.Choices[1].Message.ChatAssistantMessage, "custom call must not be stripped from other choices")
+		require.Len(t, resp.Choices[1].Message.ToolCalls, 1, "function injected call stripped, custom call preserved")
+		assert.Equal(t, "c_custom", *resp.Choices[1].Message.ToolCalls[0].ID)
+	})
+}
+
+func TestApplyInjectedToolsChat_AllowedToolsHandlesCustomEntries(t *testing.T) {
+	src := fakeInjectedToolSource{tools: map[string]schemas.ChatTool{"tavily-search": tavilySearchTool()}, maxDepth: 4}
+	set := resolveInjectedTools(context.Background(), src, &schemas.ProviderConfig{InjectedTools: []schemas.InjectedTool{
+		{Name: "web_search", MCPClientName: "tavily", ToolName: "search"},
+	}}, schemas.ChatCompletionRequest, nil)
+	require.NotNil(t, set)
+
+	original := &schemas.ChatToolChoice{ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+		Type: schemas.ChatToolChoiceTypeAllowedTools,
+		AllowedTools: &schemas.ChatToolChoiceAllowedTools{
+			Mode: "required",
+			Tools: []schemas.ChatToolChoiceAllowedToolsTool{
+				{Type: string(schemas.ChatToolChoiceTypeCustom), Custom: &schemas.ChatToolChoiceCustom{Name: "code_exec"}},
+				{Type: string(schemas.ChatToolChoiceTypeCustom), Custom: &schemas.ChatToolChoiceCustom{Name: "sql_exec"}},
+				{Type: string(schemas.ChatToolChoiceTypeCustom), Custom: &schemas.ChatToolChoiceCustom{Name: "web_search"}},
+				{Type: string(schemas.ChatToolChoiceTypeFunction), Function: schemas.ChatToolChoiceFunction{Name: "web_search"}},
+				{Type: string(schemas.ChatToolChoiceTypeCustom), Custom: &schemas.ChatToolChoiceCustom{Name: "tavily-search"}},
+			},
+		},
+	}}
+
+	got := applyInjectedToolsChat(&schemas.BifrostChatRequest{Params: &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{
+			{Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{Name: "code_exec"}},
+			{Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{Name: "sql_exec"}},
+			{Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{Name: "web_search"}},
+		},
+		ToolChoice: original,
+	}}, set)
+
+	allowed := got.Params.ToolChoice.ChatToolChoiceStruct.AllowedTools
+	require.NotNil(t, allowed)
+	var entries []string
+	for _, tool := range allowed.Tools {
+		if tool.Type == string(schemas.ChatToolChoiceTypeCustom) {
+			require.NotNil(t, tool.Custom)
+			entries = append(entries, "custom:"+tool.Custom.Name)
+		} else {
+			entries = append(entries, tool.Type+":"+tool.Function.Name)
+		}
+	}
+	assert.Equal(t, []string{"custom:code_exec", "custom:sql_exec", "function:web_search"}, entries,
+		"distinct custom tools must stay distinct and colliding custom/prefixed tools must rewrite and deduplicate to function:web_search")
+	assert.Len(t, original.ChatToolChoiceStruct.AllowedTools.Tools, 5, "caller choice must not be mutated")
 }

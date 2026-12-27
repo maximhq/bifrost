@@ -298,11 +298,20 @@ func pinInjectedChatAllowedTools(choice *schemas.ChatToolChoice, set *injectedTo
 	seen := make(map[string]struct{}, len(s.AllowedTools.Tools))
 	tools := make([]schemas.ChatToolChoiceAllowedToolsTool, 0, len(s.AllowedTools.Tools))
 	for _, tool := range s.AllowedTools.Tools {
-		if target, ok := injectedChoiceTarget(set, tool.Function.Name, true); ok {
+		isCustom := tool.Type == string(schemas.ChatToolChoiceTypeCustom)
+		name := tool.Function.Name
+		if isCustom {
+			name = ""
+			if tool.Custom != nil {
+				name = tool.Custom.Name
+			}
+		}
+		if target, ok := injectedChoiceTarget(set, name, !isCustom); ok {
 			tool = schemas.ChatToolChoiceAllowedToolsTool{Type: string(schemas.ChatToolChoiceTypeFunction), Function: schemas.ChatToolChoiceFunction{Name: target}}
+			name = target
 			changed = true
 		}
-		key := tool.Type + "\x00" + tool.Function.Name
+		key := tool.Type + "\x00" + name
 		if _, dup := seen[key]; dup {
 			changed = true
 			continue
@@ -460,7 +469,7 @@ func runInjectedChatLoop(
 		var injected, client []schemas.ChatAssistantMessageToolCall
 		if msg != nil && msg.ChatAssistantMessage != nil {
 			for _, call := range msg.ToolCalls {
-				if call.Function.Name != nil && set.isInjected(*call.Function.Name) {
+				if isInjectedChatCall(call, set) {
 					injected = append(injected, call)
 				} else {
 					client = append(client, call)
@@ -498,7 +507,7 @@ func runInjectedChatLoop(
 }
 
 // runInjectedResponsesLoop is the Responses API parallel of runInjectedChatLoop. Every
-// output item of an intermediate turn except the client's function calls is replayed as
+// output item of an intermediate turn except client-run tool calls is replayed as
 // input, so reasoning items and their signatures reach the next turn intact.
 func runInjectedResponsesLoop(
 	original *schemas.BifrostResponsesRequest,
@@ -507,6 +516,7 @@ func runInjectedResponsesLoop(
 	exec func(schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage,
 ) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	original = set.responsesRequest(original)
+	rules := clientCallRulesForRequest(original)
 	turn := firstResponsesTurn(original, set)
 	var usage *schemas.BifrostLLMUsage
 	var priorItems []schemas.ResponsesMessage
@@ -526,7 +536,7 @@ func runInjectedResponsesLoop(
 			output := make([]schemas.ResponsesMessage, 0, len(priorItems)+len(resp.Output))
 			output = append(output, priorItems...)
 			for _, item := range resp.Output {
-				if _, ok := injectedResponsesCall(item, set); !ok {
+				if !callsInjected(item, set) {
 					output = append(output, item)
 				}
 			}
@@ -542,14 +552,17 @@ func runInjectedResponsesLoop(
 		next.Input = make([]schemas.ResponsesMessage, 0, len(turn.Input)+len(resp.Output)+len(injected))
 		next.Input = append(next.Input, turn.Input...)
 		for _, item := range resp.Output {
-			_, isInjected := injectedResponsesCall(item, set)
-			if isFunctionCall(item) && !isInjected {
+			if callsInjected(item, set) {
+				if _, ok := injectedResponsesCall(item, set); ok {
+					next.Input = append(next.Input, item)
+				}
+				continue
+			}
+			if isClientCall(item, rules) {
 				continue
 			}
 			next.Input = append(next.Input, item)
-			if !isFunctionCall(item) {
-				priorItems = append(priorItems, item)
-			}
+			priorItems = append(priorItems, item)
 		}
 		for _, result := range results {
 			next.Input = append(next.Input, result.ToResponsesMessages()...)
@@ -683,6 +696,109 @@ func executeInjectedCalls(calls []schemas.ChatAssistantMessageToolCall, exec fun
 	return results
 }
 
+// responsesClientCallRules captures request-level tool declarations that disambiguate
+// Responses output items whose execution target (client vs provider) is not always
+// repeated on every emitted item.
+type responsesClientCallRules struct {
+	hostedShell      bool // shell tool declares container_auto or container_reference
+	clientToolSearch bool // request declares client tool_search or a mapped client search function
+	clientVideoRead  bool // video_read tool declares execution == "client"
+}
+
+func clientCallRulesForRequest(r *schemas.BifrostResponsesRequest) responsesClientCallRules {
+	var rules responsesClientCallRules
+	if r == nil {
+		return rules
+	}
+	inspect := func(tool *schemas.ResponsesTool) {
+		switch tool.Type {
+		case schemas.ResponsesToolTypeShell:
+			if tool.ResponsesToolShell != nil && tool.ResponsesToolShell.Environment != nil {
+				switch tool.ResponsesToolShell.Environment.Type {
+				case "container_auto", "container_reference":
+					rules.hostedShell = true
+				}
+			}
+		case schemas.ResponsesToolTypeToolSearch:
+			if tool.IsClientToolSearch() {
+				rules.clientToolSearch = true
+			}
+		case schemas.ResponsesToolTypeVideoRead:
+			if tool.ResponsesToolVideoRead != nil && tool.ResponsesToolVideoRead.Execution != nil && *tool.ResponsesToolVideoRead.Execution == schemas.ToolSearchExecutionClient {
+				rules.clientVideoRead = true
+			}
+		}
+	}
+	if r.Params != nil {
+		for i := range r.Params.Tools {
+			inspect(&r.Params.Tools[i])
+		}
+		if !rules.clientToolSearch && schemas.ClientToolSearchFunctionName(r.Params.Tools, r.Input) != "" {
+			rules.clientToolSearch = true
+		}
+	}
+	schemas.ForEachInlineToolDefinition(r.Input, func(def *schemas.ResponsesTool) bool {
+		inspect(def)
+		return true
+	})
+	for _, msg := range r.Input {
+		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeAdditionalTools || len(msg.AdditionalTools) == 0 {
+			continue
+		}
+		var declared []schemas.ResponsesTool
+		if err := schemas.Unmarshal(msg.AdditionalTools, &declared); err == nil {
+			for i := range declared {
+				inspect(&declared[i])
+			}
+		}
+	}
+	return rules
+}
+
+// isClientCall reports whether a Responses output item is a tool call that the caller
+// executes (and answers on the next turn) rather than a provider-executed item.
+func isClientCall(item schemas.ResponsesMessage, rules responsesClientCallRules) bool {
+	if item.Type == nil {
+		return false
+	}
+	switch *item.Type {
+	case schemas.ResponsesMessageTypeFunctionCall,
+		schemas.ResponsesMessageTypeCustomToolCall,
+		schemas.ResponsesMessageTypeComputerCall,
+		schemas.ResponsesMessageTypeLocalShellCall,
+		schemas.ResponsesMessageTypeApplyPatchCall,
+		schemas.ResponsesMessageTypeMCPApprovalRequest:
+		return true
+	case schemas.ResponsesMessageTypeShellCall:
+		if item.ResponsesToolMessage != nil && item.ResponsesShellCall != nil && item.ResponsesShellCall.Environment != nil {
+			switch item.ResponsesShellCall.Environment.Type {
+			case "container_reference", "container_auto":
+				return false
+			case "local":
+				return true
+			}
+		}
+		return !rules.hostedShell
+	case schemas.ResponsesMessageTypeToolSearchCall:
+		return item.IsClientToolSearchItem()
+	case schemas.ResponsesMessageTypeVideoReadCall,
+		schemas.ResponsesMessageTypeVideoMetadataCall:
+		if item.ResponsesToolMessage != nil && item.Execution != nil {
+			return *item.Execution == schemas.ToolSearchExecutionClient
+		}
+		return rules.clientVideoRead
+	default:
+		return false
+	}
+}
+
+func isInjectedChatCall(call schemas.ChatAssistantMessageToolCall, set *injectedToolSet) bool {
+	if call.Custom != nil || (call.Type != nil && *call.Type == string(schemas.ChatToolTypeCustom)) {
+		return false
+	}
+	return call.Function.Name != nil && set.isInjected(*call.Function.Name)
+}
+
 func isFunctionCall(item schemas.ResponsesMessage) bool {
 	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil
 }
@@ -693,9 +809,11 @@ func callsInjected(item schemas.ResponsesMessage, set *injectedToolSet) bool {
 	return isFunctionCall(item) && item.Name != nil && topLevelCall(item) && set.isInjected(*item.Name)
 }
 
-// injectedResponsesCall returns the item as a chat tool call when it calls an injected tool.
+// injectedResponsesCall returns the item as a chat tool call when it is a completed
+// top-level call of an injected tool. Incomplete calls (for example, truncated by
+// MAX_TOKENS) stay hidden via callsInjected without executing truncated arguments.
 func injectedResponsesCall(item schemas.ResponsesMessage, set *injectedToolSet) (schemas.ChatAssistantMessageToolCall, bool) {
-	if !callsInjected(item, set) {
+	if !callsInjected(item, set) || (item.Status != nil && *item.Status == "incomplete") {
 		return schemas.ChatAssistantMessageToolCall{}, false
 	}
 	arguments := ""
@@ -749,7 +867,7 @@ func stripInjectedCallsFromOtherChoices(resp *schemas.BifrostChatResponse, set *
 		var client []schemas.ChatAssistantMessageToolCall
 		found := false
 		for _, call := range choice.Message.ToolCalls {
-			if call.Function.Name != nil && set.isInjected(*call.Function.Name) {
+			if isInjectedChatCall(call, set) {
 				found = true
 			} else {
 				client = append(client, call)
