@@ -2537,6 +2537,28 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "PopNow",
+      "description": "Connect AI tools to PopNow to generate images, videos, music, and speech across 260+ models with exact USD cost quotes before execution and automatic failure refunds. Hosted remotely by PopNow.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://api.popnow.ai/api/v1/mcp",
+      "auth_type": "headers",
+      "required_header_keys": [
+        "Authorization"
+      ],
+      "docs_url": "https://popnow.ai/api/mcp",
+      "publisher": "PopNow AI",
+      "tags": [
+        "popnow",
+        "image-generation",
+        "video-generation",
+        "audio-generation",
+        "ai-media",
+        "hosted"
+      ],
+      "icon_url": "https://popnow.ai/brand/popnow-logo.png"
     }
   ]
 }
