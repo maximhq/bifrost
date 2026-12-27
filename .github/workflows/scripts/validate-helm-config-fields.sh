@@ -712,6 +712,7 @@ bifrost:
           Authorization: "Bearer token"
         tls_ca_cert: "/certs/ca.pem"
         insecure: true
+        included_attributes: ["gen_ai.request.*"]
     datadog:
       enabled: true
       config:
@@ -797,6 +798,7 @@ assert_field_value 'plugins: otel metrics_push_interval' '.plugins.[5].config.me
 assert_field 'plugins: otel headers' '.plugins.[5].config.headers'
 assert_field_value 'plugins: otel tls_ca_cert' '.plugins.[5].config.tls_ca_cert' '"/certs/ca.pem"'
 assert_field_value 'plugins: otel insecure' '.plugins.[5].config.insecure' 'true'
+assert_field_value 'plugins: otel included_attributes' '.plugins.[5].config.included_attributes' '["gen_ai.request.*"]'
 
 # Datadog plugin
 assert_field_value 'plugins: datadog name' '.plugins.[6].name' '"datadog"'

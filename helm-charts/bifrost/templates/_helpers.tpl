@@ -2142,6 +2142,9 @@ false
 {{- if hasKey $inputConfig "excluded_attributes" }}
 {{- $_ := set $otelConfig "excluded_attributes" $inputConfig.excluded_attributes }}
 {{- end }}
+{{- if hasKey $inputConfig "included_attributes" }}
+{{- $_ := set $otelConfig "included_attributes" $inputConfig.included_attributes }}
+{{- end }}
 {{- if hasKey $inputConfig "export_raw_payloads" }}
 {{- $_ := set $otelConfig "export_raw_payloads" $inputConfig.export_raw_payloads }}
 {{- end }}

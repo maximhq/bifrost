@@ -46,6 +46,7 @@ The plugin supports multiple trace formats to match your observability platform:
 | `group_traces_by_session` | `boolean` | ❌ No | Group requests sharing the same `x-bf-session-id` into one trace (default: `false`). See [Grouping Traces by Session](#grouping-traces-by-session) |
 | `disable_content_logging` | `boolean` | ❌ No | Drop message content from exported spans (default: `false`). See [Controlling Exported Content](#controlling-exported-content) |
 | `excluded_attributes` | `string[]` | ❌ No | Span attribute names to leave out of exported spans (default: none). See [Excluding Attributes](#excluding-attributes) |
+| `included_attributes` | `string[]` | ❌ No | Export only the span attributes matching these names or prefix wildcards (default: every attribute). See [Allowlisting Attributes](#allowlisting-attributes) |
 | `export_raw_payloads` | `boolean` | ❌ No | Attach raw provider request/response bodies to LLM spans (default: `false`). See [Raw Provider Payloads](#raw-provider-payloads) |
 | `disable_root_span_content` | `boolean` | ❌ No | Drop content from the **root span only**, keeping it on child spans (default: `false`). Overridden by `disable_content_logging`, which drops content from every span. See [Controlling Exported Content](#controlling-exported-content) |
 | `apply_trace_dimensions_to_child_spans` | `boolean` | ❌ No | Merge `x-bf-dim-*` request dimensions onto child spans as well as the root (default: `false`). Span-level attributes win on conflict. `path`, `method` and keys in reserved attribute namespaces (`gen_ai.`, `llm.`, `bifrost.`, `http.`, `url.`, `session.`, `service.`, `k8s.`, `langfuse.`, `openinference.`, `otel.`) are skipped. Each dimension is added to every exported span, so high-cardinality values raise ingestion cost |
@@ -877,6 +878,24 @@ The raw payload attributes can be excluded the same way. Naming `bifrost.raw_req
 Excluding an attribute controls what is **exported**, not what Bifrost collects. To stop provider-side raw-body capture, turn `store_raw_request_response` off on the provider. To stop OTEL raw-payload assembly and export, disable `export_raw_payloads` on every profile.
 </Note>
 
+### Allowlisting Attributes
+
+Request parameters Bifrost does not recognize are exported as span attributes under their own names. `disable_content_logging` does not drop them, and `excluded_attributes` can only name fields you already know about. To export nothing you did not choose, list the attributes you want in `included_attributes`:
+
+```json
+{
+  "included_attributes": ["gen_ai.operation.name", "gen_ai.provider.name", "http.response.*"]
+}
+```
+
+An entry is an exact attribute name, or a prefix when it ends in `*`. Names are case-sensitive, and an empty list exports every attribute. Keep wildcards narrow: `http.*` also matches the request headers captured by `request_headers`.
+
+- **Model and usage attributes are always exported**: `gen_ai.request.model`, `gen_ai.response.model` and `gen_ai.usage.*`, so the allowlist does not break token and cost tracking in your backend. Name them in `excluded_attributes` to drop them.
+- **`excluded_attributes` wins** when an attribute matches both lists.
+- **Content flags still apply.** Listing a content attribute does not export it when `disable_content_logging` is on.
+
+The list covers span and span event attributes, including captured request headers and `x-bf-dim-*` dimensions. Span names, status, resource attributes such as `service.name`, and metrics are not filtered.
+
 ### Raw Provider Payloads
 
 `export_raw_payloads` attaches the **raw bodies Bifrost exchanged with the provider** to LLM spans, as `bifrost.raw_request` and `bifrost.raw_response`. This is what makes the provider's wire format visible in Langfuse or any other OTLP backend.
@@ -1502,7 +1521,7 @@ Use the [Maxim Plugin](./maxim) for:
 
 Agent Gateway operations are exported through the same OTel profiles as LLM and MCP calls. Each A2A operation becomes a client span with `bifrost.a2a.operation.name`, the agent name, status, timing, and available task and conversation IDs. Protocol methods also carry `a2a.method.name`; gateway-owned operations such as `push_delivery` use the Bifrost operation name. Streaming status and artifact updates appear as span events.
 
-Structured request and response content uses `gen_ai.input.messages` and `gen_ai.output.messages`. Returned tasks, artifacts, and accumulated streaming output are represented in that content. Profile-level `disable_content_logging`, virtual-key or project content suppression, `disable_root_span_content`, and `excluded_attributes` apply to A2A exports too. Disabling content leaves operation metadata available.
+Structured request and response content uses `gen_ai.input.messages` and `gen_ai.output.messages`. Returned tasks, artifacts, and accumulated streaming output are represented in that content. Profile-level `disable_content_logging`, virtual-key or project content suppression, `disable_root_span_content`, `excluded_attributes`, and `included_attributes` apply to A2A exports too. Disabling content leaves operation metadata available.
 
 Raw HTTP bodies require both Agent Gateway raw capture and the profile's `export_raw_payloads`. Enabling capture alone does not export raw bodies. gRPC operations retain structured content but do not have raw HTTP capture.
 

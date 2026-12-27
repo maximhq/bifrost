@@ -73,7 +73,7 @@ func TestA2AExportContentPolicy(t *testing.T) {
 			trace.RootSpan.SetAttribute(schemas.AttrBifrostContentLoggingDisabled, tc.vk)
 			filtered := schemas.StripTraceAttributes(trace, tc.excluded)
 			rs := p.convertTraceToResourceSpan("fixture", filtered, convertOptions{disableContentLogging: tc.disabled, exportRawPayloads: tc.raw, disableRootSpanContent: tc.root})
-			stripExcludedFromResourceSpan(rs, tc.excluded)
+			filterResourceSpanAttributes(rs, tc.excluded, nil)
 			for _, span := range rs.ScopeSpans[0].Spans {
 				attrs := kvMap(span.Attributes)
 				root := span.Name == "request"
