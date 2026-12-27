@@ -89,6 +89,37 @@ func TestYAMLDocumentApply(t *testing.T) {
 	})
 }
 
+// TestYAMLDocumentRemovesTierBoundaries pins the removal of a declared router's tier_boundaries:
+// the key's lines go, with the rest of the file as written, whether it sits inside a router, opens
+// one (its "- " moves to the next key) or ends the list; a router written inline is refused.
+func TestYAMLDocumentRemovesTierBoundaries(t *testing.T) {
+	t.Run("inside a router, and on one line", func(t *testing.T) {
+		in := "bifrost:\n  modelRouters:\n    - id: a\n      tier_boundaries:\n        simple_medium: 0.2\n        medium_complex: 0.4\n      name: A\n" +
+			"    - id: b\n      name: B\n      tier_boundaries: {simple_medium: 0.2, medium_complex: 0.4}\n  client: {}\n"
+		want := "bifrost:\n  modelRouters:\n    - id: a\n      name: A\n    - id: b\n      name: B\n  client: {}\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{tierBoundaries: []int{0, 1}}))
+	})
+
+	t.Run("opening a router", func(t *testing.T) {
+		in := "bifrost:\n  modelRouters:\n    - tier_boundaries:\n        simple_medium: 0.2\n        medium_complex: 0.4\n      id: a\n      name: A\n"
+		want := "bifrost:\n  modelRouters:\n    - id: a\n      name: A\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{tierBoundaries: []int{0}}))
+	})
+
+	t.Run("ending the list, before a comment on the next key", func(t *testing.T) {
+		in := "bifrost:\n  modelRouters:\n    - id: a\n      tier_boundaries:\n        simple_medium: 0.2\n        medium_complex: 0.4\n\n  # Client.\n  client: {}\n"
+		want := "bifrost:\n  modelRouters:\n    - id: a\n\n  # Client.\n  client: {}\n"
+		assert.Equal(t, want, applyYAML(t, in, &plan{tierBoundaries: []int{0}}))
+	})
+
+	t.Run("a router written inline", func(t *testing.T) {
+		doc, err := parseYAMLDocument([]byte("bifrost:\n  modelRouters:\n    - {id: a, tier_boundaries: {simple_medium: 0.2, medium_complex: 0.4}}\n"))
+		require.NoError(t, err)
+		_, err = doc.apply(&plan{moved: map[int]int{}, tierBoundaries: []int{0}})
+		require.ErrorContains(t, err, "written inline")
+	})
+}
+
 // TestParseYAMLDocument pins what is read from a values file: the rules and settings as config.json
 // would get them from the chart, and the declared routers' routing.
 func TestParseYAMLDocument(t *testing.T) {
@@ -136,6 +167,23 @@ func TestYAMLDocumentAddsAnOmittedPriority(t *testing.T) {
 	assert.Contains(t, out, "    - {id: inline, routing: {enabled: true, scope: global, priority: 5}}\n")
 }
 
+func TestYAMLDocumentPreservesPreviousPriorities(t *testing.T) {
+	in := `bifrost:
+  governance:
+    routingRules: []
+  modelRouters:
+    - id: block
+      routing:
+        priority: 0
+        cel_expression: |
+          model == "start"
+    - {id: inline, routing: {scope: global, priority: 1}}
+`
+	out := applyYAML(t, in, &plan{moved: map[int]int{0: 4, 1: 5}, previousPriority: map[int]int{0: 0, 1: 1}})
+	assert.Contains(t, out, "      migration: {previous_priority: 0}")
+	assert.Contains(t, out, "{migration: {previous_priority: 1}, id: inline")
+}
+
 // TestYAMLDocumentAddsAPriorityAboveTheRoutersAppended pins that a priority added under the routing
 // of the list's last router stays with that router when the new routers are appended after it.
 func TestYAMLDocumentAddsAPriorityAboveTheRoutersAppended(t *testing.T) {
@@ -180,4 +228,92 @@ func TestYAMLDocumentKeepsTheRestOfAnInlineGovernance(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte(out), &values))
 	assert.Equal(t, map[string]any{"budgets": []any{map[string]any{"id": "b", "max_limit": 10, "reset_duration": "1M"}}}, values.Bifrost.Governance)
 	assert.Contains(t, out, "  client: {}\n")
+}
+
+func TestHelmRoleScopeAndComments(t *testing.T) {
+	in := `bifrost:
+  governance:
+    # Role for support
+    roles:
+      - name: support
+        entity_dac:
+          Routers: all-data
+          RoutingRules: team-data
+        permissions:
+          - resource: RoutingRules # Keep support access
+            operation: View
+          - resource: Routers
+            operation: View
+    routingRules: []
+`
+	doc, err := parseYAMLDocument([]byte(in))
+	require.NoError(t, err)
+	out, err := doc.apply(&plan{roles: planRoles(doc.decl.roles)})
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(out), "# Role for support"))
+	require.Contains(t, string(out), "Routers: team-data")
+	require.Contains(t, string(out), "resource: Routers # Keep support access")
+	require.Equal(t, 1, strings.Count(string(out), "operation: View"))
+	require.NotContains(t, string(out), "RoutingRules")
+}
+
+// TestYAMLDocumentMergesMigration covers both in-place edits and the rewrite
+// of an inline list when the migration adds another router.
+func TestYAMLDocumentMergesMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name, routers string
+		appendRouter  bool
+	}{
+		{"block", `
+    - id: old
+      migration:
+        chain_group: split # keep
+      routing: {priority: 2}`, false},
+		{"flow", " [{id: old, migration: {chain_group: split, previous_priority: 9}, routing: {priority: 2}}]", false},
+		{"inline rewrite", " [{id: old, migration: {chain_group: split}, routing: {priority: 2}}]", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &plan{moved: map[int]int{0: 4}, previousPriority: map[int]int{0: 2}}
+			if tc.appendRouter {
+				p.routers = []configstore.ModelRouter{conditionalRouter("new", 0)}
+			}
+			out := applyYAML(t, "bifrost:\n  modelRouters:"+tc.routers+"\n", p)
+			assert.Equal(t, 1, strings.Count(out, "migration:"))
+			assert.Contains(t, out, "chain_group: split")
+			assert.Contains(t, out, "previous_priority: 2")
+			if strings.Contains(tc.routers, "# keep") {
+				assert.Contains(t, out, "chain_group: split # keep")
+			}
+		})
+	}
+}
+
+// TestYAMLDocumentKeepsMultilineRouting checks that priority edits leave
+// complete literal and flow values intact, including internal blank lines.
+func TestYAMLDocumentKeepsMultilineRouting(t *testing.T) {
+	in := `bifrost:
+  modelRouters:
+    - id: block
+      routing:
+        priority: 0
+        cel_expression: |
+          model == "x" ||
+
+          model == "y"
+    - id: omitted
+      routing:
+        cel_expression: |
+          model == "a" ||
+
+          model == "b"
+    - id: flow
+      routing: {
+        priority: 1, enabled: true
+    }
+  client: {}
+`
+	out := applyYAML(t, in, &plan{moved: map[int]int{0: 4, 1: 6, 2: 5}, previousPriority: map[int]int{0: 0, 1: 0, 2: 1}})
+	assert.Contains(t, out, "          model == \"x\" ||\n\n          model == \"y\"\n      migration: {previous_priority: 0}\n    - id: omitted")
+	assert.Contains(t, out, "          model == \"b\"\n        priority: 6\n      migration: {previous_priority: 0}\n    - id: flow")
+	assert.Contains(t, out, "        priority: 5, enabled: true\n    }\n      migration: {previous_priority: 1}\n  client: {}")
 }

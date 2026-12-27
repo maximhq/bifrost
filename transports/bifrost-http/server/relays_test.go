@@ -399,12 +399,11 @@ func serveRelayRoute(r *router.Router, method, path, body string) *fasthttp.Requ
 	return ctx
 }
 
-// TestRelayCreateWhoseEndpointDoesNotCompileIsUndone checks the relay create route when the relay
-// passes the create checks before its write but its endpoint does not compile once stored (the
-// global proxy became unreadable): the row is deleted again, memory holds no record, nothing is
-// served and the caller gets a 400 naming the global proxy, so a retry once the proxy reads again
-// creates the relay.
-func TestRelayCreateWhoseEndpointDoesNotCompileIsUndone(t *testing.T) {
+// TestRelayCreateWhoseEndpointDoesNotCompileOnceStoredIsKept checks the relay create route when the
+// relay passes the create checks before its write but its endpoint does not compile once stored (the
+// global proxy became unreadable): the row and the record are kept, nothing is served, and the answer
+// is the saved-but-not-applied 500. Once the proxy reads again, the next reload serves the relay.
+func TestRelayCreateWhoseEndpointDoesNotCompileOnceStoredIsKept(t *testing.T) {
 	server, _ := relayServer(t)
 	broken := &atomic.Bool{}
 	server.Config.ConfigStore = proxyAfterCreateStore{ConfigStore: server.Config.ConfigStore, broken: broken}
@@ -418,19 +417,17 @@ func TestRelayCreateWhoseEndpointDoesNotCompileIsUndone(t *testing.T) {
 	const body = `{"name":"search","base_url":"https://search.example.com","auth":{"type":"bearer"},"credential":{"value":"sk-search"}}`
 
 	create := serveRelayRoute(routes, fasthttp.MethodPost, "/api/relays", body)
-	require.Equal(t, fasthttp.StatusBadRequest, create.Response.StatusCode(), string(create.Response.Body()))
-	require.Contains(t, string(create.Response.Body()), "global proxy")
+	require.Equal(t, fasthttp.StatusInternalServerError, create.Response.StatusCode(), string(create.Response.Body()))
+	require.Contains(t, string(create.Response.Body()), handlers.SavedNotAppliedCode)
 	_, err := server.Config.ConfigStore.GetRelay(context.Background(), "search")
-	require.ErrorIs(t, err, configstore.ErrNotFound, "the stored row is deleted again")
+	require.NoError(t, err, "the row is kept")
 	_, ok := liveRelay(server, "search")
-	require.False(t, ok, "memory holds no record of the relay")
+	require.True(t, ok, "memory holds the record")
 	require.Empty(t, server.Client.RelayNames(), "nothing is served")
 
 	broken.Store(false)
-	server.Config.ConfigStore = server.Config.ConfigStore.(proxyAfterCreateStore).ConfigStore
-	retry := serveRelayRoute(routes, fasthttp.MethodPost, "/api/relays", body)
-	require.Equal(t, fasthttp.StatusCreated, retry.Response.StatusCode(), string(retry.Response.Body()))
-	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "a retry creates the relay")
+	require.NoError(t, server.ReloadRelay(context.Background(), "search"))
+	require.Equal(t, []string{"search"}, server.Client.RelayNames(), "a reload once the proxy reads again serves the relay")
 }
 
 // TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt checks the relay update route when an edit
@@ -523,6 +520,39 @@ func TestAProxyChangeReadsTheRelaysAgainBeforeRebuildingThem(t *testing.T) {
 	require.Equal(t, "Bearer sk-rotated", servedCredential(t, server, "search", received), "the rebuilt endpoint sends the secret the reference resolves to now")
 }
 
+// TestAProxyChangeThatCannotReadTheRelaysNamesEachOne checks that a proxy change whose read of the
+// relays' rows fails answers a *lib.NotAppliedError per relay held, by name, since each still runs the
+// endpoint built with the proxy before.
+func TestAProxyChangeThatCannotReadTheRelaysNamesEachOne(t *testing.T) {
+	server, reads := relayServer(t)
+	ctx := context.Background()
+	for _, name := range []string{"search", "crawl"} {
+		require.NoError(t, server.Config.ConfigStore.CreateRelay(ctx, testRelay(name, "first"), ""))
+		require.NoError(t, server.ReloadRelay(ctx, name))
+	}
+	reads.table = "config_relays"
+	reads.left.Store(1)
+	err := server.ReloadProxyConfig(ctx)
+	require.Zero(t, reads.left.Load(), "the read of the relays failed")
+	var named []string
+	var walk func(err error)
+	walk = func(err error) {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, e := range joined.Unwrap() {
+				walk(e)
+			}
+			return
+		}
+		var na *lib.NotAppliedError
+		require.ErrorAs(t, err, &na)
+		require.Equal(t, livestore.KindRelay, na.Kind)
+		named = append(named, na.ID)
+	}
+	walk(err)
+	require.Equal(t, []string{"crawl", "search"}, named)
+	require.True(t, lib.IsSavedNotApplied(err))
+}
+
 // TestBootstrapStartsTheRelaySweeperWithLoggingOn checks that a server booted with the logs store
 // on runs the relay job sweeper once Bootstrap returns, so a relay job nobody polls still settles.
 // Bootstrap installs process-wide settings, so the server boots in a process of its own.
@@ -561,4 +591,28 @@ func TestBootstrapStartsTheRelaySweeperWithLoggingOn(t *testing.T) {
 	cmd.Env = []string{appDirEnv + "=" + dir}
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
+}
+
+// TestARelayRebuildNamesEachRelayItSkipped checks that a rebuild of every relay that skipped some
+// answers a *lib.NotAppliedError per relay skipped, by name, and that any other failure is one for
+// the kind.
+func TestARelayRebuildNamesEachRelayItSkipped(t *testing.T) {
+	errA, errB := errors.New("SYNTHETIC a"), errors.New("SYNTHETIC b")
+	err := relaysNotApplied(&relay.SkippedError{Relays: map[string]error{"b": errB, "a": errA}})
+	joined, ok := err.(interface{ Unwrap() []error })
+	require.True(t, ok, "one error per relay: %v", err)
+	var named []string
+	for _, e := range joined.Unwrap() {
+		var na *lib.NotAppliedError
+		require.ErrorAs(t, e, &na)
+		require.Equal(t, livestore.KindRelay, na.Kind)
+		named = append(named, na.ID)
+	}
+	require.Equal(t, []string{"a", "b"}, named)
+	require.ErrorIs(t, err, errA)
+
+	var na *lib.NotAppliedError
+	require.ErrorAs(t, relaysNotApplied(errors.New("SYNTHETIC account")), &na)
+	require.Empty(t, na.ID, "a failure no relay owns names the kind")
+	require.NoError(t, relaysNotApplied(nil))
 }

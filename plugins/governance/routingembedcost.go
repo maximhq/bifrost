@@ -40,6 +40,11 @@ func (p *GovernancePlugin) AttributeRoutingEmbeddingCost(provider schemas.ModelP
 	budgets := make([]schemas.Limit, 0, len(providerBudgets)+len(modelBudgets))
 	budgets = append(budgets, providerBudgets...)
 	budgets = append(budgets, modelBudgets...)
+	// No log row records this charge, so release the log part at once. The ticket still passes the freeze
+	// gate, so the charge never lands inside a batch the usage sync is committing.
+	ticket := p.tickets.Enter(nil, limitIDsOf(budgets), nil)
+	ticket.Logged()
+	defer ticket.Charged()
 	if err := p.store.ChargeBudgets(ctx, budgets, cost); err != nil && p.logger != nil {
 		p.logger.Error("failed to attribute warmup embedding cost to provider/model budgets: %v", err)
 	}

@@ -547,7 +547,7 @@ A key without access is refused before the API is called, with `403` and the typ
 | The key, team and customer budgets (and business unit, access profile and project budgets in Enterprise — a project with `accounting_mode: project_only` is the one exception: the project's budget alone is charged, and the caller's own budgets are skipped) | Provider access, model budgets and model rate limits |
 | The key's request rate limit | Token rate limits (a relay call has no tokens to count) |
 | Key status and expiry | Model restrictions, even when the relay [records a model](/relays/pricing#model-and-token-fields) |
-| [Required headers](/features/governance/required-headers) | Routing rules and fallbacks |
+| [Required headers](/features/governance/required-headers) | [Routers](/features/routers) and fallbacks |
 
 Every call that reaches the API counts as one request against the rate limit, whether or not it is charged. Only [charged calls](/relays/routes#which-calls-are-charged) add their [price](/relays/pricing) to the budgets.
 

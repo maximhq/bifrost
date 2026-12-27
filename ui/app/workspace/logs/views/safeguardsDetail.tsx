@@ -93,10 +93,20 @@ export function SafeguardsBadge({ log }: { log: LogEntry }) {
 	);
 }
 
-/** Body of the Safeguards section: the verdict and per-tool results, or a classifier row's stage. */
+/** Whether a row has anything for the Safeguards section to show. */
+export function hasSafeguardsDetail(safeguards: LogSafeguards): boolean {
+	return Boolean(safeguards.outcome || safeguards.stage || safeguards.safeguards_sent || safeguards.safeguard_results_received);
+}
+
+/**
+ * Body of the Safeguards section: whether safeguards reached the provider and results came back,
+ * the verdict and per-tool results, or a classifier row's stage.
+ */
 export function SafeguardsDetail({ safeguards, toolNames = {} }: { safeguards: LogSafeguards; toolNames?: Record<string, string> }) {
 	const { t } = useTranslation("observability");
-	if (!safeguards.outcome && !safeguards.stage) return null;
+	if (!hasSafeguardsDetail(safeguards)) return null;
+	// Rows logged before these flags existed carry neither, so neither row is shown rather than a wrong "No".
+	const presence = safeguards.safeguards_sent || safeguards.safeguard_results_received;
 	const tools = sortedTools(safeguards);
 	return (
 		<div className="grid w-full grid-cols-1 items-start gap-4 md:grid-cols-3">
@@ -108,6 +118,30 @@ export function SafeguardsDetail({ safeguards, toolNames = {} }: { safeguards: L
 					value={<span data-testid="logdetails-safeguards-stage">{safeguardStageLabel(safeguards, t)}</span>}
 				/>
 			) : null}
+			{presence && (
+				<>
+					<LogEntryDetailsView
+						className="w-full"
+						label={t("logs.detail.safeguardsSent")}
+						tooltip={t("logs.detail.safeguardsSentHelp")}
+						value={
+							<span data-testid="logdetails-safeguards-sent">
+								{safeguards.safeguards_sent ? t("yes", { ns: "common" }) : t("no", { ns: "common" })}
+							</span>
+						}
+					/>
+					<LogEntryDetailsView
+						className="w-full"
+						label={t("logs.detail.safeguardResultsReceived")}
+						tooltip={t("logs.detail.safeguardResultsReceivedHelp")}
+						value={
+							<span data-testid="logdetails-safeguards-results-received">
+								{safeguards.safeguard_results_received ? t("yes", { ns: "common" }) : t("no", { ns: "common" })}
+							</span>
+						}
+					/>
+				</>
+			)}
 			{safeguards.outcome && (
 				<LogEntryDetailsView
 					className="w-full"

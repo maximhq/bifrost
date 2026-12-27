@@ -8,10 +8,13 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/require"
 )
 
 // TestTelemetryPluginTakesVirtualKeyLabelsFromStoredConfig pins that the stored
@@ -111,4 +114,20 @@ func TestGovernanceLogTimestampPrecisionFollowsTheLogsStore(t *testing.T) {
 			t.Errorf("%s: precision = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+// TestSavedPluginsKeepTheOrderTheyWereSavedIn checks that boot meets custom plugins in the order
+// they were saved, not by name, so plugins with the same placement and order run in that order.
+func TestSavedPluginsKeepTheOrderTheyWereSavedIn(t *testing.T) {
+	ctx := context.Background()
+	cfg := libtest.Config(t, nil, nil)
+	for _, name := range []string{"zeta", "alpha", "mid"} {
+		require.NoError(t, cfg.ConfigStore.CreatePlugin(ctx, &configstoreTables.TablePlugin{Name: name, Enabled: true}))
+	}
+	require.NoError(t, cfg.LiveStore.RefreshKind(ctx, livestore.KindPlugin))
+	var names []string
+	for _, p := range (&BifrostHTTPServer{Config: cfg}).SavedPlugins() {
+		names = append(names, p.Name)
+	}
+	require.Equal(t, []string{"zeta", "alpha", "mid"}, names)
 }

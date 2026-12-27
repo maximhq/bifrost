@@ -18,7 +18,7 @@ import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector, type ProviderSelectorOption } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { ProviderIcons, ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
+import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
 import { getUserPicker } from "@/lib/registries/userPicker";
 import type { ModelRouterTarget } from "@/lib/types/modelRouters";
@@ -558,11 +558,11 @@ export function TargetRow({ target, index, idPrefix, referencedProviderOptions, 
 	);
 }
 
-// TargetGlyph is a target's provider icon, or a plain box for a provider
+// TargetGlyph is a target's provider icon (see useProviderIconKey), or a plain box for a provider
 // without one and for a target that keeps the request's model.
-export function TargetGlyph({ provider }: { provider?: string }) {
-	if (provider && Object.prototype.hasOwnProperty.call(ProviderIcons, provider)) {
-		return <RenderProviderIcon provider={provider as ProviderIconType} size="xs" className="h-4 w-4 shrink-0" />;
+export function TargetGlyph({ iconKey }: { iconKey?: ProviderIconType }) {
+	if (iconKey) {
+		return <RenderProviderIcon provider={iconKey} size="xs" className="h-4 w-4 shrink-0" />;
 	}
 	return <Box className="text-muted-foreground h-4 w-4 shrink-0" aria-hidden />;
 }

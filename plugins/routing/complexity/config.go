@@ -47,6 +47,10 @@ const (
 	TierComplex              = "COMPLEX"
 )
 
+// OrderedTiers returns the tiers from the lowest to the highest, a fresh
+// slice each call.
+func OrderedTiers() []string { return []string{TierSimple, TierMedium, TierComplex} }
+
 // Routing mechanism values recorded when a model router classifies a request
 // into a complexity tier. They surface in request logs (complexity_mechanism column) so admins can
 // see how each routing decision was classified. "skipped" means classification
@@ -66,10 +70,6 @@ const (
 	// produced no tier.
 	MechanismSkipped = "skipped"
 )
-
-// TierBoundaries contains deprecated score thresholds, accepted and returned in a
-// router's config; no classifier reads them.
-type TierBoundaries = configstore.ComplexityTierBoundaries
 
 // EditableKeywordConfig is the user-facing subset of analyzer keyword lists.
 type EditableKeywordConfig = configstore.ComplexityEditableKeywordConfig
@@ -98,12 +98,6 @@ const DefaultSuggestionsLookbackDays = configstore.DefaultComplexitySuggestionsL
 // AnalyzerConfig is the runtime configuration for the complexity analyzer.
 type AnalyzerConfig = configstore.ComplexityAnalyzerConfig
 
-// DefaultTierBoundaries returns the deprecated thresholds a config without its
-// own reads as.
-func DefaultTierBoundaries() TierBoundaries {
-	return configstore.DefaultComplexityTierBoundaries()
-}
-
 // DefaultEditableKeywordConfig returns the default per-tier reference phrases
 // the semantic classifier embeds.
 func DefaultEditableKeywordConfig() EditableKeywordConfig {
@@ -118,8 +112,7 @@ func DefaultEditableKeywordConfig() EditableKeywordConfig {
 // DefaultAnalyzerConfig returns the built-in analyzer config.
 func DefaultAnalyzerConfig() AnalyzerConfig {
 	return AnalyzerConfig{
-		TierBoundaries: DefaultTierBoundaries(),
-		Keywords:       DefaultEditableKeywordConfig(),
+		Keywords: DefaultEditableKeywordConfig(),
 	}
 }
 

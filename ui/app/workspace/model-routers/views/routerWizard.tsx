@@ -11,6 +11,7 @@ import { validateRateLimitAndBudgetRules, validateRoutingRegexes } from "@/lib/u
 import { getErrorMessage } from "@/lib/store";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { useBlocker } from "@tanstack/react-router";
 import { ArrowLeft, ArrowRight, LoaderCircle } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
@@ -149,6 +150,23 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 	};
 	const isSaving = config.isSaving || creatingConditional;
 
+	const back = () => {
+		if (stepIndex === 0) onCancel();
+		else setStepIndex(stepIndex - 1);
+	};
+
+	// Keep the draft on one history entry. Back walks the wizard until the
+	// first step, where the browser can return to the routers list normally.
+	useBlocker({
+		disabled: stepIndex === 0 && !isSaving,
+		enableBeforeUnload: false,
+		shouldBlockFn: ({ action }) => {
+			if (action !== "BACK") return false;
+			if (!isSaving) back();
+			return true;
+		},
+	});
+
 	const pageTitle = <PageTitle breadcrumbs={[{ label: t("title"), to: "/workspace/model-routers" }, { label: t("newRouter") }]} />;
 
 	if (isLoading) {
@@ -186,13 +204,7 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 				actions={stepKey === "configuration" ? <RouterConfigurationActions config={config} /> : undefined}
 				footer={
 					<>
-						<Button
-							type="button"
-							variant="ghost"
-							onClick={stepIndex === 0 ? onCancel : () => setStepIndex(stepIndex - 1)}
-							disabled={isSaving}
-							data-testid="model-router-wizard-back"
-						>
+						<Button type="button" variant="ghost" onClick={back} disabled={isSaving} data-testid="model-router-wizard-back">
 							<ArrowLeft className="h-4 w-4" />
 							{stepIndex === 0 ? t("title") : tc("back")}
 						</Button>

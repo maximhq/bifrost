@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,6 +93,11 @@ func parseYAMLDocument(data []byte) (*yamlDocument, error) {
 	d.bifrost = bifrost.value()
 	if governance, ok := d.find(bifrost, "governance"); ok && governance.value().Kind == yaml.MappingNode {
 		d.governance = governance.value()
+		if roles, ok := d.find(governance, "roles"); ok {
+			if err := decodeYAMLAsJSON(roles.value(), &d.decl.roles); err != nil {
+				return nil, fmt.Errorf("bifrost.governance.roles: %w", err)
+			}
+		}
 		if rules, ok := d.find(governance, "routingRules"); ok {
 			d.decl.hasRoutingRules = true
 			if err := decodeYAMLAsJSON(rules.value(), &d.decl.rules); err != nil {
@@ -244,19 +250,26 @@ func (d *yamlDocument) edit(p *plan) ([]byte, error) {
 	unit := d.unit()
 	var edits []lineEdit
 
+	// A router list that is written again carries the moved priorities itself, and drops the
+	// tier_boundaries removed from its nodes before it is written.
+	rewritten := len(p.routers) > 0 && d.routers != nil && !d.blockList()
+	tiers, err := d.tierBoundaryEdits(bifrost, p.tierBoundaries, rewritten)
+	if err != nil {
+		return nil, err
+	}
+	edits = append(edits, tiers...)
+
 	// The routers are queued before the priorities: a priority added under the last router's
 	// routing goes in at the line the routers are appended at, and goes in above them.
 	if len(p.routers) > 0 {
-		edit, err := d.routersEdit(bifrost, p.routers, p.moved, unit)
+		edit, err := d.routersEdit(bifrost, p, unit)
 		if err != nil {
 			return nil, err
 		}
 		edits = append(edits, edit)
 	}
-	// A router list that is written again carries the moved priorities itself.
-	rewritten := len(p.routers) > 0 && d.routers != nil && !d.blockList()
 	if !rewritten {
-		moved, err := d.priorityEdits(p.moved)
+		moved, err := d.priorityEdits(bifrost, p)
 		if err != nil {
 			return nil, err
 		}
@@ -264,6 +277,26 @@ func (d *yamlDocument) edit(p *plan) ([]byte, error) {
 	}
 
 	if governance, ok := d.find(bifrost, "governance"); ok && d.governance != nil {
+		if len(p.roles) > 0 {
+			roles, ok := d.find(governance, "roles")
+			if !ok {
+				return nil, errEditMismatch
+			}
+			if err := editRoleNodes(roles.value(), p.roles); err != nil {
+				return nil, err
+			}
+			// Inline governance is already rendered as a whole below.
+			if d.governance.Style&yaml.FlowStyle == 0 {
+				start, end := d.blockRange(roles)
+				key := *roles.key()
+				key.HeadComment = "" // outside blockRange
+				lines, err := blockLines(&yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{&key, roles.value()}}, key.Column-1, unit)
+				if err != nil {
+					return nil, err
+				}
+				edits = append(edits, lineEdit{start: start, end: end, lines: lines})
+			}
+		}
 		removed := map[string]bool{"routingRules": true, "complexityAnalyzerConfig": true}
 		kept := &yaml.Node{Kind: yaml.MappingNode}
 		for i := 0; i+1 < len(d.governance.Content); i += 2 {
@@ -312,6 +345,73 @@ func (d *yamlDocument) edit(p *plan) ([]byte, error) {
 		lines = append(next, lines[edit.end:]...)
 	}
 	return d.join(lines), nil
+}
+
+// tierBoundaryEdits removes tier_boundaries from the declared routers at indexes. When the router
+// list is written again (rewritten), the key is dropped from each router's node, which is what is
+// written; otherwise the key's lines are removed, and a router whose first key it is hands its "- "
+// to the key after it. A router written inline shares its lines with its other keys, so it is
+// refused, as is a router that holds nothing else.
+func (d *yamlDocument) tierBoundaryEdits(bifrost yamlPath, indexes []int, rewritten bool) ([]lineEdit, error) {
+	if len(indexes) == 0 {
+		return nil, nil
+	}
+	if d.routers == nil || d.routers.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("%s is not a list", yamlRoutersKey)
+	}
+	var edits []lineEdit
+	for _, index := range indexes {
+		if index >= len(d.routers.Content) {
+			return nil, fmt.Errorf("%s[%d] is not in the file", yamlRoutersKey, index)
+		}
+		item := d.routers.Content[index]
+		at := -1
+		for i := 0; i+1 < len(item.Content); i += 2 {
+			if item.Content[i].Value == "tier_boundaries" {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			continue
+		}
+		if rewritten {
+			item.Content = append(item.Content[:at:at], item.Content[at+2:]...)
+			continue
+		}
+		if item.Style&yaml.FlowStyle != 0 || d.routers.Style&yaml.FlowStyle != 0 {
+			return nil, fmt.Errorf("%s[%d] is written inline, so its tier_boundaries cannot be removed in place: remove it by hand", yamlRoutersKey, index)
+		}
+		if len(item.Content) == 2 {
+			return nil, fmt.Errorf("%s[%d] holds only tier_boundaries: remove the entry by hand", yamlRoutersKey, index)
+		}
+		key := item.Content[at]
+		start := key.Line - 1
+		keyIndent := key.Column - 1
+		end, err := d.routerFieldEnd(bifrost, index, at)
+		if err != nil {
+			return nil, err
+		}
+		if at > 0 {
+			edits = append(edits, lineEdit{start: start, end: end})
+			continue
+		}
+		// The key opens the item: its "- " moves onto the next key's line, which sits at the
+		// key's indentation on a line of its own.
+		next := item.Content[at+2]
+		nextLine := next.Line - 1
+		if next.Column-1 != keyIndent || indentOf(d.lines[nextLine]) != keyIndent || keyIndent < 2 {
+			return nil, fmt.Errorf("%s[%d] opens with tier_boundaries in a layout this command does not rewrite: remove it by hand", yamlRoutersKey, index)
+		}
+		opener := d.lines[start]
+		dash := strings.Index(opener, "-")
+		if dash < 0 || dash >= keyIndent {
+			return nil, fmt.Errorf("%s[%d] opens with tier_boundaries in a layout this command does not rewrite: remove it by hand", yamlRoutersKey, index)
+		}
+		rewrittenLine := opener[:keyIndent] + strings.TrimLeft(d.lines[nextLine], " ")
+		edits = append(edits, lineEdit{start: start, end: nextLine + 1, lines: []string{rewrittenLine}})
+	}
+	return edits, nil
 }
 
 // blockList reports whether bifrost.modelRouters is a list written in block form with items.
@@ -368,37 +468,55 @@ func closingBrace(line string, open int) int {
 	return -1
 }
 
-// lastLine is the last line, counted from 0, that node or anything in it starts on.
-func lastLine(node *yaml.Node) int {
-	last := node.Line - 1
-	for _, child := range node.Content {
-		if l := lastLine(child); l > last {
-			last = l
+// routerFieldEnd finds the line after a block field using the next key, router
+// or end of the list. Node positions alone give only the start of a multiline
+// value, which can include blank lines or a less indented closing brace.
+func (d *yamlDocument) routerFieldEnd(bifrost yamlPath, index, at int) (int, error) {
+	item := d.routers.Content[index]
+	key := item.Content[at]
+	start := key.Line - 1
+	var end int
+	switch {
+	case at+2 < len(item.Content):
+		end = item.Content[at+2].Line - 1
+	case index+1 < len(d.routers.Content):
+		end = d.routers.Content[index+1].Line - 1
+	default:
+		routers, ok := d.find(bifrost, "modelRouters")
+		if !ok {
+			return 0, fmt.Errorf("%s is not in the file", yamlRoutersKey)
 		}
+		_, end = d.blockRange(routers)
 	}
-	return last
+	keyIndent := key.Column - 1
+	for end > start+1 {
+		line := d.lines[end-1]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || (strings.HasPrefix(trimmed, "#") && indentOf(line) <= keyIndent) {
+			end--
+			continue
+		}
+		break
+	}
+	return end, nil
 }
 
-// priorityEdits sets the moved routers' priorities under bifrost.modelRouters: a priority the
-// routing names is rewritten in place, and one it omits, which is read as 0, is added to it.
-// Changes that fall on one line are made to that line together.
-func (d *yamlDocument) priorityEdits(moved map[int]int) ([]lineEdit, error) {
+// priorityEdits updates routing.priority and records the old file priority
+// in migration.previous_priority for split mode. Edits on one line are
+// applied together so the original column offsets stay valid.
+func (d *yamlDocument) priorityEdits(bifrost yamlPath, p *plan) ([]lineEdit, error) {
 	type change struct {
 		start, end int
 		text       string
 	}
 	byLine := map[int][]change{}
 	var edits []lineEdit
-	for index, priority := range moved {
-		if d.routers == nil || d.routers.Kind != yaml.SequenceNode || index >= len(d.routers.Content) {
-			return nil, fmt.Errorf("%s[%d] is not in the file", yamlRoutersKey, index)
+	setInt := func(index int, mapping *yaml.Node, key string, n int) error {
+		if mapping == nil || mapping.Kind != yaml.MappingNode {
+			return fmt.Errorf("%s[%d] needs a mapping for %s", yamlRoutersKey, index, key)
 		}
-		routing := mappingValue(d.routers.Content[index], "routing")
-		if routing == nil || routing.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("%s[%d].routing is not in the file", yamlRoutersKey, index)
-		}
-		text := strconv.Itoa(priority)
-		switch value := mappingValue(routing, "priority"); {
+		text := strconv.Itoa(n)
+		switch value := mappingValue(mapping, key); {
 		case value != nil && value.Kind == yaml.ScalarNode:
 			line := value.Line - 1
 			start := byteOffset(d.lines[line], value.Column-1)
@@ -407,27 +525,64 @@ func (d *yamlDocument) priorityEdits(moved map[int]int) ([]lineEdit, error) {
 				width += 2
 			}
 			if start+width > len(d.lines[line]) {
-				return nil, fmt.Errorf("%s[%d].routing.priority is written in a form this tool cannot rewrite", yamlRoutersKey, index)
+				return errEditMismatch
 			}
 			byLine[line] = append(byLine[line], change{start: start, end: start + width, text: text})
 		case value != nil:
-			return nil, fmt.Errorf("%s[%d].routing.priority is not a number", yamlRoutersKey, index)
-		case routing.Style&yaml.FlowStyle != 0:
-			line := routing.Line - 1
-			open := byteOffset(d.lines[line], routing.Column-1)
+			return fmt.Errorf("%s[%d] has a non-numeric %s", yamlRoutersKey, index, key)
+		case mapping.Style&yaml.FlowStyle != 0:
+			line := mapping.Line - 1
+			open := byteOffset(d.lines[line], mapping.Column-1)
 			end := closingBrace(d.lines[line], open)
+			entry := key + ": " + text
 			if end < 0 {
-				return nil, fmt.Errorf("%s[%d].routing spans lines and has no priority, which this tool cannot add", yamlRoutersKey, index)
+				end = open + 1
+				entry += ", "
+			} else if len(mapping.Content) > 0 {
+				entry = ", " + entry
 			}
-			sep := ", "
-			if strings.TrimSpace(d.lines[line][open+1:end]) == "" {
-				sep = ""
-			}
-			byLine[line] = append(byLine[line], change{start: end, end: end, text: sep + "priority: " + text})
+			byLine[line] = append(byLine[line], change{start: end, end: end, text: entry})
 		default:
-			at := lastLine(routing) + 1
-			indent := strings.Repeat(" ", routing.Content[0].Column-1)
-			edits = append(edits, lineEdit{start: at, end: at, lines: []string{indent + "priority: " + text}})
+			at := slices.Index(d.routers.Content[index].Content, mapping) - 1
+			end, err := d.routerFieldEnd(bifrost, index, at)
+			if err != nil {
+				return err
+			}
+			indent := strings.Repeat(" ", mapping.Content[0].Column-1)
+			edits = append(edits, lineEdit{start: end, end: end, lines: []string{indent + key + ": " + text}})
+		}
+		return nil
+	}
+	for index, priority := range p.moved {
+		if d.routers == nil || d.routers.Kind != yaml.SequenceNode || index >= len(d.routers.Content) {
+			return nil, fmt.Errorf("%s[%d] is not in the file", yamlRoutersKey, index)
+		}
+		item := d.routers.Content[index]
+		if previous, ok := p.previousPriority[index]; ok {
+			hint := fmt.Sprintf("migration: {previous_priority: %d}", previous)
+			if migration := mappingValue(item, "migration"); migration != nil {
+				if err := setInt(index, migration, "previous_priority", previous); err != nil {
+					return nil, err
+				}
+			} else if item.Style&yaml.FlowStyle != 0 {
+				line := item.Line - 1
+				// Insert before the first key, including in a multi-line flow mapping.
+				at := byteOffset(d.lines[line], item.Column)
+				byLine[line] = append(byLine[line], change{start: at, end: at, text: hint + ", "})
+			} else {
+				if len(item.Content) < 2 {
+					return nil, errEditMismatch
+				}
+				at, err := d.routerFieldEnd(bifrost, index, len(item.Content)-2)
+				if err != nil {
+					return nil, err
+				}
+				indent := strings.Repeat(" ", item.Content[0].Column-1)
+				edits = append(edits, lineEdit{start: at, end: at, lines: []string{indent + hint}})
+			}
+		}
+		if err := setInt(index, mappingValue(item, "routing"), "priority", priority); err != nil {
+			return nil, err
 		}
 	}
 	for line, changes := range byLine {
@@ -441,19 +596,17 @@ func (d *yamlDocument) priorityEdits(moved map[int]int) ([]lineEdit, error) {
 	return edits, nil
 }
 
-// setNodePriority sets priority on the routing of a router written as a node.
-func setNodePriority(router *yaml.Node, priority int) error {
-	routing := mappingValue(router, "routing")
-	if routing == nil || routing.Kind != yaml.MappingNode {
-		return errors.New("a moved router has no routing")
+// setNodeInt updates an integer in a mapping when the list is rendered again.
+func setNodeInt(mapping *yaml.Node, key string, n int) error {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return errEditMismatch
 	}
-	if value := mappingValue(routing, "priority"); value != nil {
-		value.Kind, value.Tag, value.Value, value.Style = yaml.ScalarNode, "!!int", strconv.Itoa(priority), 0
-		return nil
+	value := mappingValue(mapping, key)
+	if value == nil {
+		value = &yaml.Node{}
+		mapping.Content = append(mapping.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
 	}
-	routing.Content = append(routing.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "priority"},
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(priority)})
+	value.Kind, value.Tag, value.Value, value.Style = yaml.ScalarNode, "!!int", strconv.Itoa(n), 0
 	return nil
 }
 
@@ -461,7 +614,8 @@ func setNodePriority(router *yaml.Node, priority int) error {
 // in block form, or by writing the key again, with its items (their moved priorities set) and the
 // new ones in block form and the comment on its line kept, when it is empty, null or written
 // inline. Without the key, it is added as bifrost's last key.
-func (d *yamlDocument) routersEdit(bifrost yamlPath, routers []configstore.ModelRouter, moved map[int]int, unit int) (lineEdit, error) {
+func (d *yamlDocument) routersEdit(bifrost yamlPath, p *plan, unit int) (lineEdit, error) {
+	routers, moved := p.routers, p.moved
 	path, ok := d.find(bifrost, "modelRouters")
 	if !ok {
 		start, end := d.blockRange(bifrost)
@@ -497,7 +651,18 @@ func (d *yamlDocument) routersEdit(bifrost yamlPath, routers []configstore.Model
 		if index >= len(existing) {
 			return lineEdit{}, fmt.Errorf("%s[%d] is not in the file", yamlRoutersKey, index)
 		}
-		if err := setNodePriority(existing[index], priority); err != nil {
+		item := existing[index]
+		if previous, ok := p.previousPriority[index]; ok {
+			migration := mappingValue(item, "migration")
+			if migration == nil {
+				migration = &yaml.Node{Kind: yaml.MappingNode}
+				item.Content = append(item.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "migration"}, migration)
+			}
+			if err := setNodeInt(migration, "previous_priority", previous); err != nil {
+				return lineEdit{}, err
+			}
+		}
+		if err := setNodeInt(mappingValue(item, "routing"), "priority", priority); err != nil {
 			return lineEdit{}, fmt.Errorf("%s[%d]: %w", yamlRoutersKey, index, err)
 		}
 	}
@@ -600,4 +765,53 @@ func (d *yamlDocument) renderRouters(routers []configstore.ModelRouter) ([]byte,
 		return nil, err
 	}
 	return []byte("bifrost:\n  modelRouters:\n" + strings.Join(items, "\n") + "\n"), nil
+}
+
+// editRoleNodes edits the existing nodes so comments on retained permissions
+// and scopes stay attached. Never rewrite a shared YAML anchor through an alias.
+func editRoleNodes(roles *yaml.Node, edits []roleEdit) error {
+	for _, edit := range edits {
+		if roles.Kind != yaml.SequenceNode || edit.index >= len(roles.Content) {
+			return errEditMismatch
+		}
+		role := roles.Content[edit.index]
+		permissions := mappingValue(role, "permissions")
+		for _, i := range edit.rename {
+			if permissions == nil || permissions.Kind != yaml.SequenceNode || i >= len(permissions.Content) {
+				return errEditMismatch
+			}
+			resource := mappingValue(permissions.Content[i], "resource")
+			if resource == nil || resource.Kind != yaml.ScalarNode {
+				return errEditMismatch
+			}
+			resource.Value = "Routers"
+		}
+		for _, j := range edit.drop {
+			if permissions == nil || permissions.Kind != yaml.SequenceNode || j >= len(permissions.Content) {
+				return errEditMismatch
+			}
+			permissions.Content = slices.Delete(permissions.Content, j, j+1)
+		}
+		scopes := mappingValue(role, "entity_dac")
+		if scopes == nil {
+			continue
+		}
+		router := mappingValue(scopes, "Routers")
+		if router != nil && edit.scope != "" {
+			router.SetString(edit.scope)
+		}
+		for j := 0; j+1 < len(scopes.Content); j += 2 {
+			if scopes.Content[j].Value != "RoutingRules" {
+				continue
+			}
+			if router == nil && edit.scope != "" {
+				scopes.Content[j].Value = "Routers"
+				scopes.Content[j+1].SetString(edit.scope)
+			} else {
+				scopes.Content = slices.Delete(scopes.Content, j, j+2)
+			}
+			break
+		}
+	}
+	return nil
 }

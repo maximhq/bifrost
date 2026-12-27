@@ -101,11 +101,16 @@ func TestModelRouterTableRoundTripCoversEveryField(t *testing.T) {
 	}
 	router.EmbeddingFingerprint = ""     // the complexity config's bookkeeping; routers do not store it
 	router.Routing.PriorityUnset = false // a create's request for the next priority; never stored
+	// Decision-only columns (the suggestions embedding model) are read only
+	// for a decision router, so the router is one, to read every column back.
+	router.Classifier = ComplexityClassifierDecision
 
 	row, err := modelRouterToTable(&router)
 	require.NoError(t, err)
 	back, err := modelRouterFromTable(row)
 	require.NoError(t, err)
+	assert.Nil(t, back.Migration, "only config.json carries CLI hints")
+	router.Migration = nil
 	assert.Equal(t, router, *back)
 }
 
@@ -125,6 +130,7 @@ func TestModelRouterTableKeepsAbsentAndZeroBlocksApart(t *testing.T) {
 		assert.Nil(t, row.SuggestionsEnabled)
 		assert.Nil(t, row.SuggestionsScheduleEvery)
 		assert.Nil(t, row.SuggestionsTierClassifier)
+		assert.Nil(t, row.SuggestionsEmbeddingProvider)
 
 		back, err := modelRouterFromTable(row)
 		require.NoError(t, err)
@@ -200,7 +206,7 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 
 	t.Run("create, get and list", func(t *testing.T) {
 		store := setupRDBTestStore(t)
-		// Created in id order, so a created_at tie (falling back to id) cannot reorder them.
+		// Each new router goes after the last in its scope, so billing holds priority 0 and support 1.
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("billing", "Billing")))
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", " Support ")))
 
@@ -215,7 +221,7 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 		for _, r := range routers {
 			ids = append(ids, r.ID)
 		}
-		assert.Equal(t, []string{"billing", "support"}, ids, "oldest first")
+		assert.Equal(t, []string{"billing", "support"}, ids, "lowest priority first")
 	})
 
 	t.Run("taken id", func(t *testing.T) {
@@ -373,6 +379,72 @@ func TestModelRouterUnreadableRows(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestModelRouterJudgedByItsOwnDecisionModelStaysReadable pins that a stored
+// decision router whose suggestions tier is judged by its own decision model
+// is still read and listed, since earlier releases saved that shape, while a
+// save of that shape is refused.
+func TestModelRouterJudgedByItsOwnDecisionModelStaysReadable(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	router := testModelRouter("support", "Support")
+	router.Classifier = ComplexityClassifierDecision
+	router.Decision = &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	router.Suggestions = &ComplexitySuggestionsConfig{Tier: &ComplexitySuggestionsTierConfig{Classifier: ComplexitySuggestionsTierDecision, Provider: "openai", Model: "gpt-6-sol"}}
+	require.NoError(t, store.CreateModelRouter(ctx, router))
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "support").
+		Update("suggestions_tier_model", "gpt-6-luna").Error)
+
+	got, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-6-luna", got.Suggestions.Tier.Model)
+	routers, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	require.Len(t, routers, 1)
+
+	got.Description = "edited"
+	require.ErrorContains(t, store.UpdateModelRouter(ctx, got), "cannot use the router's own decision model")
+	fresh := *got
+	fresh.ID, fresh.Name = "billing", "Billing"
+	require.ErrorContains(t, store.CreateModelRouter(ctx, &fresh), "cannot use the router's own decision model")
+}
+
+// TestModelRouterSuggestionsEmbeddingIsReadOnlyForADecisionRouter pins that a
+// router a released gateway moved off the decision classifier stays readable.
+// Those gateways do not know the suggestions embedding columns, so the save
+// that moves the router leaves them as the decision router had them; they are
+// read only while the router is a decision router, which is the only kind an
+// embedding model is valid on. A decision router reads its embedding model
+// back as saved.
+func TestModelRouterSuggestionsEmbeddingIsReadOnlyForADecisionRouter(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	embedding := &ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}
+	decision := testModelRouter("decision", "Decision")
+	decision.Classifier = ComplexityClassifierDecision
+	decision.Decision = &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	decision.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.5, LookbackDays: 7, Provider: "openai", Model: "gpt-6-sol", Embedding: embedding}
+	require.NoError(t, store.CreateModelRouter(ctx, decision))
+	got, err := store.GetModelRouter(ctx, "decision")
+	require.NoError(t, err)
+	assert.Equal(t, embedding, got.Suggestions.Embedding, "a decision router reads its embedding model back")
+
+	// A released gateway saves the router as a semantic one with suggestions
+	// off, writing every column it knows and leaving the embedding columns.
+	moved := testModelRouter("moved", "Moved")
+	moved.Suggestions = &ComplexitySuggestionsConfig{Enabled: false, SampleRate: 0.5, LookbackDays: 7, Provider: "openai", Model: "gpt-6-sol"}
+	require.NoError(t, store.CreateModelRouter(ctx, moved))
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "moved").
+		Updates(map[string]any{"suggestions_embedding_provider": "openai", "suggestions_embedding_model": "text-embedding-3-small"}).Error)
+
+	got, err = store.GetModelRouter(ctx, "moved")
+	require.NoError(t, err, "a router a released gateway moved off the decision classifier is read")
+	assert.Equal(t, ComplexityClassifierSemantic, got.Classifier)
+	assert.Nil(t, got.Suggestions.Embedding, "a semantic router has no suggestions embedding model")
+	routers, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	assert.Len(t, routers, 2, "and listed with the rest")
+}
+
 // TestResetKeepsAMigratedRouterMarkedMigrated pins that a router made from
 // routing rules is returned as migrated by a reset that has to rebuild its
 // config from the defaults, as it reads back.
@@ -444,6 +516,51 @@ func TestMigrationAddModelRouterSuggestionTierColumns(t *testing.T) {
 	assert.True(t, back.Suggestions.Enabled)
 	assert.Equal(t, 14, back.Suggestions.LookbackDays)
 	assert.Nil(t, back.Suggestions.Tier, "no tier block was saved, so none reads back")
+}
+
+// TestMigrationAddModelRouterSuggestionEmbeddingColumns pins that a router
+// table created before the suggestions embedding block gets its columns, that
+// a router saved then reads back without one, that one saved after keeps it,
+// and that rerunning is a no-op.
+func TestMigrationAddModelRouterSuggestionEmbeddingColumns(t *testing.T) {
+	ctx := context.Background()
+	db := setupModelRouterMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableModelRouter{}))
+	saved := testModelRouter("support", "Support")
+	saved.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.25, LookbackDays: 14, Provider: "openai", Model: "gpt-5"}
+	row, err := modelRouterToTable(saved)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(row).Error)
+	for _, column := range modelRouterSuggestionEmbeddingColumns {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TableModelRouter{}, column))
+	}
+
+	require.NoError(t, migrationAddModelRouterSuggestionEmbeddingColumns(ctx, db, testMigrationLogger))
+	for _, column := range modelRouterSuggestionEmbeddingColumns {
+		assert.True(t, db.Migrator().HasColumn(&tables.TableModelRouter{}, column), column)
+	}
+	require.NoError(t, migrationAddModelRouterSuggestionEmbeddingColumns(ctx, db, testMigrationLogger))
+
+	var stored tables.TableModelRouter
+	require.NoError(t, db.First(&stored, "id = ?", "support").Error)
+	back, err := modelRouterFromTable(&stored)
+	require.NoError(t, err, "a router saved before the migration still reads")
+	require.NotNil(t, back.Suggestions)
+	assert.Nil(t, back.Suggestions.Embedding, "no embedding block was saved, so none reads back")
+
+	decision := testModelRouter("triage", "Triage")
+	decision.Classifier = ComplexityClassifierDecision
+	decision.Decision = &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	decision.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.25, LookbackDays: 14, Provider: "openai", Model: "gpt-5",
+		Embedding: &ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}}
+	row, err = modelRouterToTable(decision)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(row).Error)
+	var storedDecision tables.TableModelRouter
+	require.NoError(t, db.First(&storedDecision, "id = ?", "triage").Error)
+	back, err = modelRouterFromTable(&storedDecision)
+	require.NoError(t, err)
+	assert.Equal(t, decision.Suggestions.Embedding, back.Suggestions.Embedding)
 }
 
 // EditModelRouter edits the router as stored when it runs, under its row
@@ -695,10 +812,12 @@ func TestModelRouterModeIsSetOnCreate(t *testing.T) {
 	})
 }
 
-// TestGetModelRoutersListsOldestFirstWithRoutingAndTargets pins what the list
-// returns: routers in the order they were created, not by id or name, and each
-// one whole, with its own routing and its own targets, as a single read gives.
-func TestGetModelRoutersListsOldestFirstWithRoutingAndTargets(t *testing.T) {
+// TestGetModelRoutersListsByPriorityWithRoutingAndTargets pins what the lists
+// return: routers by priority, lowest first, as routing rules were listed; the
+// newer first when routers of different scopes share a priority; and each one
+// whole, with its own routing and its own targets, as a single read gives. The
+// paginated list pages the same order.
+func TestGetModelRoutersListsByPriorityWithRoutingAndTargets(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
@@ -707,33 +826,51 @@ func TestGetModelRoutersListsOldestFirstWithRoutingAndTargets(t *testing.T) {
 	require.NoError(t, store.CreateModelRouter(ctx, zeta))
 	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("alpha", "Alpha")))
 	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("middle", "Middle")))
+	beta := testModelRouter("beta", "Beta")
+	beta.Routing = &ModelRouterRouting{Scope: "team", ScopeID: bifrost.Ptr("team-1"), Priority: 0}
+	require.NoError(t, store.CreateModelRouter(ctx, beta))
 	require.NoError(t, store.SetModelRouterTargets(ctx, "zeta", testModelRouterTargets()))
 	require.NoError(t, store.SetModelRouterTargets(ctx, "alpha", []tables.TableModelRouterTarget{
 		{Tier: tables.ModelRouterTierMedium, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1},
 	}))
-	// Creation times set apart by hand, in an order no sort by id or name gives.
+	// Creation times set apart by hand: oldest first would list zeta, alpha, middle, beta, and
+	// neither the ids nor the names sort into the order asserted below.
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i, id := range []string{"zeta", "alpha", "middle"} {
+	for i, id := range []string{"zeta", "alpha", "middle", "beta"} {
 		require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", id).
 			UpdateColumn("created_at", created.Add(time.Duration(i)*time.Hour)).Error)
 	}
+	// beta (team) and alpha (global) share priority 0, and beta is the newer.
+	want := []string{"beta", "alpha", "middle", "zeta"}
 
 	listed, err := store.GetModelRouters(ctx)
 	require.NoError(t, err)
-	require.Len(t, listed, 3)
-	for i, id := range []string{"zeta", "alpha", "middle"} {
-		assert.Equal(t, id, listed[i].ID, "oldest first")
-		single, err := store.GetModelRouter(ctx, id)
+	ids := make([]string, 0, len(listed))
+	byID := make(map[string]ModelRouter, len(listed))
+	for _, router := range listed {
+		ids = append(ids, router.ID)
+		byID[router.ID] = router
+		single, err := store.GetModelRouter(ctx, router.ID)
 		require.NoError(t, err)
-		assert.Equal(t, *single, listed[i], "the list gives the router a single read gives")
+		assert.Equal(t, *single, router, "the list gives the router a single read gives")
 	}
-	assert.Equal(t, zeta.Routing, listed[0].Routing)
-	assert.Len(t, listed[0].Targets, 3)
-	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 0}, listed[1].Routing)
-	require.Len(t, listed[1].Targets, 1)
-	assert.Equal(t, "gpt-4o", derefStr(listed[1].Targets[0].Model))
-	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 1}, listed[2].Routing)
-	assert.Empty(t, listed[2].Targets, "a router without targets lists with none")
+	assert.Equal(t, want, ids, "lowest priority first, the newer first on a tie")
+	assert.Equal(t, zeta.Routing, byID["zeta"].Routing)
+	assert.Len(t, byID["zeta"].Targets, 3)
+	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 0}, byID["alpha"].Routing)
+	require.Len(t, byID["alpha"].Targets, 1)
+	assert.Equal(t, "gpt-4o", derefStr(byID["alpha"].Targets[0].Model))
+	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 1}, byID["middle"].Routing)
+	assert.Empty(t, byID["middle"].Targets, "a router without targets lists with none")
+
+	page, total, err := store.GetModelRoutersPaginated(ctx, ModelRoutersQueryParams{Limit: 2, Offset: 1})
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(want)), total)
+	paged := make([]string, 0, len(page))
+	for _, router := range page {
+		paged = append(paged, router.ID)
+	}
+	assert.Equal(t, want[1:3], paged, "a page holds the routers at its place in the same order")
 }
 
 // TestDeleteModelRouterFreesNameAndPriority pins that deleting a router gives

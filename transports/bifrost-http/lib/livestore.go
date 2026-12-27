@@ -142,7 +142,8 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	}
 	// The key never changes once created, so a load that started before a caller's miss returns the
 	// same key: callers arriving during the first load share it rather than load again after it.
-	signingKey, err := live.NewCache[*configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+	signingKey, err := live.NewCache[string, *configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+		func(key string) string { return key }, c.loadOAuth2SigningKey,
 		livestore.WithSharedFills[*configstoreTables.OAuth2SigningKey]())
 	if err != nil {
 		return err
@@ -229,20 +230,26 @@ type bootConfig struct {
 	// datasheetOverrides is config.json's datasheet overrides, set by
 	// loadDatasheetOverridesFromFile; the model catalog applies them in both modes.
 	datasheetOverrides []DatasheetOverrideFileConfig
-	// featureFlags is config.json's feature flag overrides, set by initFeatureFlags; the flag store
-	// applies them in both modes.
+	// featureFlags is config.json's feature flag values, set by initFeatureFlags; the flag store
+	// pins them in both modes.
 	featureFlags *FeatureFlagsFileConfig
+	// plugins is loadPlugins' merged plugin set: the stored plugins with config.json's merged in, or
+	// config.json's alone when it is the source of truth. Loaded without a config store.
+	plugins []*schemas.PluginConfig
 }
 
 // records builds the live store records a gateway without a config store loads, from b: the
-// providers with their keys, the governance lists and the settings records. Every other content
+// providers with their keys, the governance lists, the plugins and the settings records. Every other content
 // kind is skipped in that mode, as its loader has always skipped it: MCP clients and virtual MCPs
 // (loadMCPConfig warns that the MCP manager will not be initialized), webhooks, agents, relays,
 // model routers and routing rules. Datasheet overrides and feature flags are tables their owners
 // fill in both modes. Loading a skipped kind in this mode means adding its records here and
 // dropping its loader's early return.
 func (b *bootConfig) records(live *livestore.Store) []livestore.Record {
-	return append(FileOnlyRecords(live, b.providers, b.providerKeys, b.governance), b.settingsRecords(live)...)
+	files := live.Collections.FileRecords(registry.FromConfig(registry.FileInput{
+		Providers: b.providers, ProviderKeys: b.providerKeys, Governance: b.governance, Plugins: b.plugins,
+	}))
+	return append(files, b.settingsRecords(live)...)
 }
 
 // FileOnlyRecords wraps the records a gateway without a config store loads into live, as

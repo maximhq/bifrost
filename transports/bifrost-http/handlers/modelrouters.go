@@ -193,10 +193,11 @@ func decodeStrictJSON(ctx *fasthttp.RequestCtx, payload any) bool {
 	return true
 }
 
-// prepareModelRouter validates a router body for saving: its identity, its
-// config, and the runtime dependencies that config needs. A conditional
-// router classifies nothing, so it has no config to check: any the body sends
-// is dropped, as the store drops it.
+// prepareModelRouter validates a router body for saving: its identity and its
+// config, which it normalizes. A conditional router classifies nothing, so it
+// has no config to check: any the body sends is dropped, as the store drops it.
+// The runtime dependencies the config needs are checked by
+// checkModelRouterClassifiers once the router's name is known to be free.
 func (h *RoutingHandler) prepareModelRouter(ctx *fasthttp.RequestCtx, router *configstore.ModelRouter) bool {
 	if err := configstore.ValidateModelRouterIdentity(router); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -211,7 +212,19 @@ func (h *RoutingHandler) prepareModelRouter(ctx *fasthttp.RequestCtx, router *co
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return false
 	}
-	if err := h.manager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
+	router.ComplexityAnalyzerConfig = *normalized
+	return true
+}
+
+// checkModelRouterClassifiers checks the runtime dependencies a prepared
+// router's config needs (the executors its classifiers call), answering 400
+// when one is missing and 500 when the routing plugin is not loaded. A
+// conditional router classifies nothing, so it is not checked.
+func (h *RoutingHandler) checkModelRouterClassifiers(ctx *fasthttp.RequestCtx, router *configstore.ModelRouter) bool {
+	if router.Mode == configstoreTables.ModelRouterModeConditional {
+		return true
+	}
+	if err := h.manager.ValidateComplexityAnalyzerConfig(ctx, &router.ComplexityAnalyzerConfig); err != nil {
 		if errors.Is(err, ErrRoutingPluginUnavailable) {
 			SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 			return false
@@ -219,7 +232,6 @@ func (h *RoutingHandler) prepareModelRouter(ctx *fasthttp.RequestCtx, router *co
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return false
 	}
-	router.ComplexityAnalyzerConfig = *normalized
 	return true
 }
 
@@ -407,7 +419,12 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	// The name is checked before the classifiers, so a taken name answers 409 whatever their check
+	// would say.
 	if !h.modelRouterNameFree(ctx, router.ID, router.Name, router.Routing) {
+		return
+	}
+	if !h.checkModelRouterClassifiers(ctx, router) {
 		return
 	}
 	targets := router.Targets
@@ -503,6 +520,9 @@ func (h *RoutingHandler) updateModelRouter(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	if before != nil && router.Name != before.Name && !h.modelRouterNameFree(ctx, id, router.Name, before.Routing) {
+		return
+	}
+	if sentConfig && !h.checkModelRouterClassifiers(ctx, router) {
 		return
 	}
 	if err := h.configStore.UpdateModelRouter(ctx, router); err != nil {

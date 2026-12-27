@@ -3,14 +3,23 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -44,19 +53,19 @@ func TestProviderKeyReloadsBringTheirWriteIntoMemory(t *testing.T) {
 
 	added := reloadTestKey("k2", 1)
 	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
-	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, added))
 	rec, ok := server.Config.LiveStore.Collections.ProviderKeys.Get("k2")
 	require.True(t, ok, "the added key is in memory")
 	require.Equal(t, "sk-k2", rec.Key.Value.GetValue())
 
 	updated := reloadTestKey("k2", 3)
 	require.NoError(t, store.UpdateProviderKey(ctx, reloadTestProvider, "k2", updated))
-	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, updated))
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, updated))
 	weight, _ := heldKeyWeight(server, "k2")
 	require.Equal(t, 3.0, weight, "memory holds the update as written")
 
 	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 	_, ok = heldKeyWeight(server, "k2")
 	require.False(t, ok, "the deleted key is gone from memory")
 	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
@@ -77,14 +86,14 @@ func TestProviderKeyReloadsRetryAFailedReread(t *testing.T) {
 	added := reloadTestKey("k2", 1)
 	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
 	reads.left.Store(1)
-	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added), "the retry reads the key")
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, added), "the retry reads the key")
 	_, ok := heldKeyWeight(server, "k2")
 	require.True(t, ok, "the retried read is published")
 
 	updated := reloadTestKey("k2", 5)
 	require.NoError(t, store.UpdateProviderKey(ctx, reloadTestProvider, "k2", updated))
 	reads.left.Store(-1)
-	err := server.OnKeyUpdated(shortDeadline(t), reloadTestProvider, updated)
+	err := server.ReloadProviderKey(shortDeadline(t), reloadTestProvider, updated)
 	reads.left.Store(0)
 	require.Error(t, err)
 	require.True(t, lib.IsSavedNotApplied(err), "the update is saved but not loaded: %v", err)
@@ -106,12 +115,42 @@ func TestProviderKeyDeleteDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 		_ = tx.AddError(errors.New("database unreachable"))
 	}))
 
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 	require.Zero(t, failed.Load(), "the removal read nothing")
 	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
 	require.NoError(t, err)
 	require.Len(t, keys, 1)
 	require.Equal(t, "k1", keys[0].ID, "the deleted key is no longer served")
+}
+
+// TestAProviderCreatedAgainUnderItsNameReadsTheKeysGrantingItAgain checks a provider deleted and
+// created again under its name, which a node hears only as the new provider's save: its reload reads
+// the provider on its new row and reads again the virtual keys that granted it, so no key keeps the
+// grant the delete removed from its rows.
+func TestAProviderCreatedAgainUnderItsNameReadsTheKeysGrantingItAgain(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, []schemas.Key{reloadTestKey("k1", 1)}, false)
+	store := server.Config.ConfigStore
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true)}))
+	require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: string(reloadTestProvider), AllowedModels: schemas.WhiteList{"*"}}))
+	require.NoError(t, server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1"}}))
+	granted := func() bool {
+		t.Helper()
+		vk, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+		require.True(t, ok, "the key is in memory")
+		return vk.Grants != nil && slices.ContainsFunc(vk.Grants.Providers, func(g registry.ProviderGrant) bool { return g.Provider == string(reloadTestProvider) })
+	}
+	require.True(t, granted(), "the key grants the provider")
+
+	cfg, err := store.GetProviderConfig(ctx, reloadTestProvider)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteProvider(ctx, reloadTestProvider))
+	require.NoError(t, store.AddProvider(ctx, reloadTestProvider, *cfg))
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider))
+	require.False(t, granted(), "the key no longer grants the provider, as its rows do not")
 }
 
 // rearmRecorder is a base plugin that records each provider the complexity classifier is re-armed
@@ -141,31 +180,44 @@ func TestProviderAndKeyReloadsRearmTheComplexityClassifier(t *testing.T) {
 	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{recorder})
 	store := server.Config.ConfigStore
 
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true))
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, false))
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider))
 	added := reloadTestKey("k2", 1)
 	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
-	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
-	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, added))
+	require.NoError(t, server.ReloadProviderKey(ctx, reloadTestProvider, added))
 	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
-	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.RemoveProviderKey(ctx, reloadTestProvider, "k2"))
 
-	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
+	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
 }
 
-// TestReloadProviderRebuildsAnEditedProvider checks the provider reload rebuilds an edited
-// provider's instance, so a rebuild the runtime refuses is reported as saved but not applied,
-// while an added provider is left to be prepared on its first request.
-func TestReloadProviderRebuildsAnEditedProvider(t *testing.T) {
+// TestReloadProviderBuildsAnAddedOrEditedProvider checks the provider reload builds the provider's
+// instance whether the write added or edited it, and answers an instance the client cannot build as
+// not applied, which is saved but not applied, with the record in memory.
+func TestReloadProviderBuildsAnAddedOrEditedProvider(t *testing.T) {
 	ctx := context.Background()
 	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, nil, true)
-	// A client that is shutting down refuses every rebuild.
-	server.Client.Shutdown()
+	require.NoError(t, server.Client.RemoveProvider(reloadTestProvider))
 
-	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true), "an added provider is not rebuilt")
-	err := server.ReloadProvider(ctx, reloadTestProvider, false)
-	require.Error(t, err)
-	require.True(t, lib.IsSavedNotApplied(err), "a refused rebuild is saved but not applied: %v", err)
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider))
+	require.Contains(t, runningProviders(t, server), reloadTestProvider, "an added provider is built at once")
+
+	// A client that is shutting down refuses every build.
+	server.Client.Shutdown()
+	err := server.ReloadProvider(ctx, reloadTestProvider)
+	require.True(t, lib.IsNotApplied(err), "a refused build is not applied: %v", err)
+	require.True(t, lib.IsSavedNotApplied(err), "the route answers it as saved but not applied: %v", err)
+	require.Contains(t, err.Error(), "shutting down")
+	require.True(t, server.Config.IsProviderConfigured(reloadTestProvider), "memory holds the write")
+}
+
+// runningProviders lists the providers the client runs an instance of, without preparing any.
+func runningProviders(t *testing.T, server *BifrostHTTPServer) []schemas.ModelProvider {
+	t.Helper()
+	running, err := server.Client.GetConfiguredProviders()
+	if err != nil {
+		return nil
+	}
+	return running
 }
 
 // TestReloadProviderStopsAProviderWhoseRowIsGone checks that a reload whose refresh finds the
@@ -179,7 +231,7 @@ func TestReloadProviderStopsAProviderWhoseRowIsGone(t *testing.T) {
 	require.Contains(t, configured, reloadTestProvider, "fixture check: the client runs the provider")
 
 	require.NoError(t, server.Config.ConfigStore.DeleteProvider(ctx, reloadTestProvider))
-	require.ErrorIs(t, server.ReloadProvider(ctx, reloadTestProvider, false), lib.ErrNotFound)
+	require.ErrorIs(t, server.ReloadProvider(ctx, reloadTestProvider), lib.ErrNotFound)
 	require.False(t, server.Config.IsProviderConfigured(reloadTestProvider), "the record leaves memory")
 	configured, err = server.Client.GetConfiguredProviders()
 	require.NoError(t, err)
@@ -219,4 +271,167 @@ func TestProviderUpdateReadsTheProviderOnceAfterItsWrite(t *testing.T) {
 	rec, ok := server.Config.LiveStore.Collections.Providers.Get(string(reloadTestProvider))
 	require.True(t, ok)
 	require.Equal(t, 2, rec.Config.ConcurrencyAndBufferSize.Concurrency, "memory holds the update")
+}
+
+// TestAStatusUpdateServesAnEditItsNodeMissed checks that writing a model discovery status, which
+// re-reads the whole row, also rebuilds a provider whose settings changed in the row and were never
+// followed here: from then on the record shows the edit as followed, so nothing later would. A
+// status that changed alone rebuilds nothing, so it asks the upstream for no models.
+func TestAStatusUpdateServesAnEditItsNodeMissed(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	const provider = schemas.ModelProvider("status-local")
+	key := schemas.Key{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}
+
+	for _, tc := range []struct {
+		name    string
+		keyless bool
+		missed  func(t *testing.T, store configstore.ConfigStore, config configstore.ProviderConfig, url string)
+		rebuilt bool
+	}{
+		{name: "status alone, keyless", keyless: true},
+		{name: "status alone, keyed"},
+		{name: "a missed base URL", keyless: true, rebuilt: true, missed: func(t *testing.T, store configstore.ConfigStore, config configstore.ProviderConfig, url string) {
+			config.NetworkConfig = &schemas.NetworkConfig{BaseURL: url, AllowPrivateNetwork: true}
+			require.NoError(t, store.UpdateProvider(context.Background(), provider, config))
+		}},
+		{name: "a missed key edit", rebuilt: true, missed: func(t *testing.T, store configstore.ConfigStore, _ configstore.ProviderConfig, _ string) {
+			edited := key
+			edited.Models = schemas.WhiteList{"gpt-4o"}
+			require.NoError(t, store.UpdateProviderKey(context.Background(), provider, key.ID, edited))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits [2]atomic.Int64 // chat requests and model lists answered by the old and the new upstream
+			var lists atomic.Int64
+			upstream := func(i int) string {
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet {
+						lists.Add(1)
+						fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}`)
+						return
+					}
+					hits[i].Add(1)
+					fmt.Fprint(w, `{"id":"1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+				}))
+				t.Cleanup(ts.Close)
+				return ts.URL
+			}
+			before, after := upstream(0), upstream(1)
+			config := configstore.ProviderConfig{
+				NetworkConfig:        &schemas.NetworkConfig{BaseURL: before, AllowPrivateNetwork: true},
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: tc.keyless},
+			}
+			keys := map[schemas.ModelProvider][]schemas.Key{}
+			status := schemas.KeyStatus{Provider: provider, Status: schemas.KeyStatusListModelsFailed}
+			if !tc.keyless {
+				keys[provider] = []schemas.Key{key}
+				status.KeyID = key.ID
+			}
+			cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: config}, keys)
+			server := &BifrostHTTPServer{Config: cfg, Client: newProviderClient(t, cfg)}
+			t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+			if tc.missed != nil {
+				tc.missed(t, cfg.ConfigStore, config, after)
+			}
+
+			server.updateKeyStatus(context.Background(), []schemas.KeyStatus{status})
+
+			require.Equal(t, tc.rebuilt, lists.Load() > 0, "a rebuilt provider lists its models again")
+			_, bifrostErr := server.Client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostChatRequest{
+				Provider: provider, Model: "gpt-4o",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			})
+			require.Nil(t, bifrostErr)
+			serving := 0
+			if tc.rebuilt && tc.keyless {
+				serving = 1
+			}
+			require.EqualValues(t, 1, hits[serving].Load(), "the upstream the row names answers")
+		})
+	}
+}
+
+// TestAStatusUpdateWhoseRereadFailsKeepsTheRecord checks a model discovery status whose row is
+// written and then cannot be read again: the row holds the status, memory keeps the whole previous
+// record and the provider is not rebuilt. The status still differs from the record, so its next
+// report reads the row and serves what changed in it.
+func TestAStatusUpdateWhoseRereadFailsKeepsTheRecord(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	const provider = schemas.ModelProvider("status-unread")
+	key := schemas.Key{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}
+
+	for _, keyless := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keyless=%t", keyless), func(t *testing.T) {
+			var lists atomic.Int64
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				lists.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}`)
+			}))
+			t.Cleanup(ts.Close)
+			config := configstore.ProviderConfig{
+				NetworkConfig:        &schemas.NetworkConfig{BaseURL: ts.URL, AllowPrivateNetwork: true},
+				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: keyless},
+			}
+			keys := map[schemas.ModelProvider][]schemas.Key{}
+			status := schemas.KeyStatus{Provider: provider, Status: schemas.KeyStatusListModelsFailed}
+			ref := livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)}
+			if !keyless {
+				keys[provider] = []schemas.Key{key}
+				status.KeyID = key.ID
+				ref = livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID}
+			}
+			cfg := libtest.WithProviders(t, &lib.Config{ModelCatalog: catalogForTest(t, nil)}, map[schemas.ModelProvider]configstore.ProviderConfig{provider: config}, keys)
+			server := &BifrostHTTPServer{Config: cfg, Client: newProviderClient(t, cfg)}
+			t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+			store := cfg.ConfigStore
+			if keyless {
+				missed := config
+				missed.NetworkConfig = &schemas.NetworkConfig{BaseURL: ts.URL + "/v2", AllowPrivateNetwork: true}
+				require.NoError(t, store.UpdateProvider(context.Background(), provider, missed))
+			} else {
+				missed := key
+				missed.Models = schemas.WhiteList{"gpt-4o"}
+				require.NoError(t, store.UpdateProviderKey(context.Background(), provider, key.ID, missed))
+			}
+
+			// Every read fails from the status write on, and the retries end shortly after it.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reads := &readFailures{}
+			reads.install(t, store.DB())
+			require.NoError(t, store.DB().Callback().Update().After("gorm:update").Register("test:reads_fail_after_the_write", func(*gorm.DB) {
+				reads.left.Store(-1)
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}))
+			settings := server.providerSettings(ref)
+			server.updateKeyStatus(ctx, []schemas.KeyStatus{status})
+			reads.left.Store(0)
+			require.NoError(t, store.DB().Callback().Update().Remove("test:reads_fail_after_the_write"))
+
+			var stored string
+			if keyless {
+				require.NoError(t, store.DB().Model(&configstoreTables.TableProvider{}).Where("name = ?", string(provider)).Pluck("status", &stored).Error)
+			} else {
+				require.NoError(t, store.DB().Model(&configstoreTables.TableKey{}).Where("key_id = ?", key.ID).Pluck("status", &stored).Error)
+			}
+			require.Equal(t, string(status.Status), stored, "the row holds the status")
+			held, _, found := server.currentKeyStatus(status)
+			require.True(t, found)
+			require.NotEqual(t, stored, held, "memory keeps the previous status")
+			require.Equal(t, settings, server.providerSettings(ref), "memory keeps the previous settings")
+			require.Zero(t, lists.Load(), "nothing was rebuilt")
+
+			server.updateKeyStatus(context.Background(), []schemas.KeyStatus{status})
+			held, _, _ = server.currentKeyStatus(status)
+			require.NotEqual(t, settings, server.providerSettings(ref), "the next report reads the row, with the edit in it")
+			require.NotZero(t, lists.Load(), "and the provider is rebuilt from it")
+			require.Equal(t, string(schemas.KeyStatusSuccess), held, "the rebuilt provider listed its models, which reports its own status")
+		})
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,8 @@ import (
 // into the live store, then has the client rebuild the agent; a removal drops the record, the keys
 // that granted it being re-read, then has the client follow it. The other methods reach the
 // client's agent runtime. It records the names reloads and removals are called with, and when err
-// is set answers it instead of reading.
+// is set answers it instead of reading. A registration the runtime refuses is a *lib.NotAppliedError,
+// as the server returns it.
 type liveAgentManager struct {
 	config   *lib.Config
 	runtime  *bifrost.Bifrost
@@ -46,7 +48,10 @@ func (m *liveAgentManager) ReloadAgentRegistration(ctx context.Context, name str
 	if err := lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: name}}, opts...); err != nil {
 		return err
 	}
-	return m.runtime.ReloadAgentRegistration(name)
+	if err := m.runtime.ReloadAgentRegistration(name); err != nil {
+		return &lib.NotAppliedError{Kind: livestore.KindAgent, ID: name, Err: err}
+	}
+	return nil
 }
 
 // RemoveAgentRegistration records name, then drops the record, the keys that granted it being
@@ -314,6 +319,36 @@ func TestAgentReloadFailureAnswersTheSharedFiveHundred(t *testing.T) {
 	requireSingleAuditChange(t, remove, "agent.deleted")
 	require.Empty(t, reloader.reloadedBatches, "a delete leaves the keys that granted the agent to its manager")
 	require.Equal(t, []string{"alpha"}, manager.removals)
+}
+
+// TestAgentCreateChecksTheNameBeforeTheCard checks that creating an enabled agent with a name
+// another agent has answers 409 without fetching the new agent's card, so the conflict is reported
+// whether or not the card is reachable; a free name's card is then fetched and refused.
+func TestAgentCreateChecksTheNameBeforeTheCard(t *testing.T) {
+	config := agentTestConfig(t, &lib.Config{})
+	runtime := newAgentTestRuntime(t, config)
+	_, err := registerTestAgent(config, runtime, "alpha", agentCardUpstream(t), agentRegistrationFields{AllowByDefault: true})
+	require.NoError(t, err)
+	var fetches atomic.Int32
+	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(missing.Close)
+	h, err := NewAgentGatewayHandler(&liveAgentManager{config: config, runtime: runtime}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	cardURL := missing.URL + a2asrv.WellKnownAgentCardPath
+
+	taken := agentRequest("", `{"name":"alpha","agent_card_url":"`+cardURL+`","enabled":true}`)
+	h.create(taken)
+	require.Equal(t, fasthttp.StatusConflict, taken.Response.StatusCode(), string(taken.Response.Body()))
+	require.Contains(t, string(taken.Response.Body()), "An agent with this name already exists")
+	require.Zero(t, fetches.Load(), "the card is not fetched")
+
+	free := agentRequest("", `{"name":"beta","agent_card_url":"`+cardURL+`","enabled":true}`)
+	h.create(free)
+	require.Equal(t, fasthttp.StatusBadRequest, free.Response.StatusCode(), string(free.Response.Body()))
+	require.NotZero(t, fetches.Load(), "a free name's card is fetched")
 }
 
 // TestAgentWriteThatFailsLeavesMemoryAlone checks that an agent write the database refuses, or

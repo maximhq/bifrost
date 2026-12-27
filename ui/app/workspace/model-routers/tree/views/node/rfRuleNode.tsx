@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
-import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
+import { useProviderIconKey } from "@/hooks/useProviderIconKey";
+import { RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
 import { Position } from "@xyflow/react";
 import { Link2 } from "lucide-react";
@@ -15,6 +16,7 @@ export function RFRuleNode({ data }: { data: any }) {
 	const cfg = SCOPE_CONFIG[rule.scope as ScopeKey];
 	const multi = rule.targets.length > 1;
 	const [hovered, setHovered] = useState(false);
+	const iconOf = useProviderIconKey();
 
 	return (
 		<div
@@ -73,15 +75,14 @@ export function RFRuleNode({ data }: { data: any }) {
 					style={{ borderColor: `${scopeColor}40`, backgroundColor: `${scopeColor}08` }}
 				>
 					<div className="flex items-center gap-1">
-						{rule.targets
-							.slice(0, 4)
-							.map((target, i) =>
-								target.provider ? (
-									<RenderProviderIcon key={i} provider={target.provider as ProviderIconType} size={12} />
-								) : (
-									<span key={i} className="bg-muted-foreground/30 h-2 w-2 rounded-full" />
-								),
-							)}
+						{rule.targets.slice(0, 4).map((target, i) => {
+							const iconKey = iconOf(target.provider);
+							return iconKey ? (
+								<RenderProviderIcon key={i} provider={iconKey} size={12} />
+							) : (
+								<span key={i} className="bg-muted-foreground/30 h-2 w-2 rounded-full" />
+							);
+						})}
 						{rule.targets.length > 4 && <span className="text-muted-foreground text-[9px]">+{rule.targets.length - 4}</span>}
 					</div>
 					<span className="text-muted-foreground ml-auto text-[10px]">{t("routing.treeTargetCount", { count: rule.targets.length })}</span>
@@ -114,10 +115,11 @@ export function RFRuleNode({ data }: { data: any }) {
 						</p>
 						{rule.targets.map((target, i) => {
 							const isPassthrough = !target.provider && !target.model;
+							const iconKey = iconOf(target.provider);
 							return (
 								<div key={i} className="hover:bg-muted flex items-center gap-2 px-3 py-1.5">
-									{target.provider ? (
-										<RenderProviderIcon provider={target.provider as ProviderIconType} size={13} />
+									{iconKey ? (
+										<RenderProviderIcon provider={iconKey} size={13} />
 									) : (
 										<span className="bg-muted-foreground/30 h-3 w-3 flex-shrink-0 rounded-full" />
 									)}

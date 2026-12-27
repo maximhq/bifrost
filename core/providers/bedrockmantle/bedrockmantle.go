@@ -28,6 +28,7 @@ type BedrockMantleProvider struct {
 	networkConfig         schemas.NetworkConfig // Network configuration including extra headers
 	sendBackRawRequest    bool                  // Whether to include raw request in BifrostResponse
 	sendBackRawResponse   bool                  // Whether to include raw response in BifrostResponse
+	disableStore          bool                  // Whether to force store=false on OpenAI-compatible requests
 }
 
 // NewBedrockMantleProvider creates a new Bedrock Mantle provider instance.
@@ -62,6 +63,7 @@ func NewBedrockMantleProvider(config *schemas.ProviderConfig, logger schemas.Log
 		networkConfig:         config.NetworkConfig,
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
+		disableStore:          config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 	}, nil
 }
 
@@ -210,6 +212,10 @@ func (provider *BedrockMantleProvider) ChatCompletion(ctx *schemas.BifrostContex
 
 	url := mantleOpenAIURL(mantleEndpoints(key.BedrockMantleKeyConfig), region, schemas.ResolveCanonicalModel(ctx, request.Model), "chat/completions")
 	_, request.Model = parseBedrockRegionAndModel(request.Model)
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	resp, bifrostErr := openai.HandleOpenAIChatCompletionRequest(
 		ctx,
 		provider.mantleClient,
@@ -276,6 +282,10 @@ func (provider *BedrockMantleProvider) ChatCompletionStream(ctx *schemas.Bifrost
 
 	url := mantleOpenAIURL(mantleEndpoints(key.BedrockMantleKeyConfig), region, schemas.ResolveCanonicalModel(ctx, request.Model), "chat/completions")
 	_, request.Model = parseBedrockRegionAndModel(request.Model)
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIChatCompletionStreaming(
 		ctx, provider.mantleStreamingClient, url, request,
 		openai.BearerAuthHeader(key), bedrock.WithMantleProject(provider.networkConfig.ExtraHeaders, bedrock.MantleOpenAIProjectHeader, resolveProjectID(ctx, key)),
@@ -331,6 +341,10 @@ func (provider *BedrockMantleProvider) Responses(ctx *schemas.BifrostContext, ke
 
 	url := mantleOpenAIURL(mantleEndpoints(key.BedrockMantleKeyConfig), region, canonicalModel, "responses")
 	_, request.Model = parseBedrockRegionAndModel(request.Model)
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIResponsesRequest(
 		ctx,
 		provider.mantleClient,
@@ -399,6 +413,10 @@ func (provider *BedrockMantleProvider) ResponsesStream(ctx *schemas.BifrostConte
 
 	url := mantleOpenAIURL(mantleEndpoints(key.BedrockMantleKeyConfig), region, canonicalModel, "responses")
 	_, request.Model = parseBedrockRegionAndModel(request.Model)
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
+
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx, provider.mantleStreamingClient, url, request,
 		openai.BearerAuthHeader(key), bedrock.WithMantleProject(provider.networkConfig.ExtraHeaders, bedrock.MantleOpenAIProjectHeader, resolveProjectID(ctx, key)),

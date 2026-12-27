@@ -494,12 +494,12 @@ func modelRouterRead(t *testing.T, h *RoutingHandler, id string) map[string]any 
 // TestModelRouterListAcrossRouters walks several routers through the API: each
 // router created without routing starts off and global, one priority after the
 // last, a deleted router's priority is not handed out again, and the list
-// answers oldest first with every router's own routing and targets.
+// answers lowest priority first with every router's own routing and targets.
 func TestModelRouterListAcrossRouters(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 
 	// The ids are not in alphabetical order, so the order asserted below is the
-	// order of creation and not the order of the ids.
+	// order of the priorities and not the order of the ids.
 	for priority, id := range []string{"zulu", "mike", "alpha"} {
 		body := modelRouterOK(t, h.createModelRouter, routerBody(id, "Router "+id), nil)
 		assert.Equal(t, map[string]any{"enabled": false, "scope": "global", "priority": float64(priority)}, body["routing"],
@@ -539,7 +539,7 @@ func TestModelRouterListAcrossRouters(t *testing.T) {
 }
 
 // TestModelRouterListPages pins the routers list's paged form: limit and offset page the routers
-// oldest first with the total count, search matches the name, description or id ignoring case,
+// lowest priority first with the total count, search matches the name, description or id ignoring case,
 // include_keywords=false leaves the classifier keywords out of either form while a router read by
 // id keeps them, enabled lists only the routers on or off, combined with search, and a search's %
 // and _ match themselves.
@@ -570,7 +570,7 @@ func TestModelRouterListPages(t *testing.T) {
 	status, page := list("limit=2&offset=1")
 	require.Equal(t, fasthttp.StatusOK, status, page)
 	ids, _ := listed(page)
-	assert.Equal(t, []string{"mike", "alpha"}, ids, "a page of routers, oldest first")
+	assert.Equal(t, []string{"mike", "alpha"}, ids, "a page of routers, lowest priority first")
 	assert.Equal(t, map[string]any{"count": float64(2), "total_count": float64(4), "limit": float64(2), "offset": float64(1)},
 		map[string]any{"count": page["count"], "total_count": page["total_count"], "limit": page["limit"], "offset": page["offset"]})
 
@@ -604,6 +604,14 @@ func TestModelRouterListPages(t *testing.T) {
 		status, body := call(t, h.setModelRouterRouting, fmt.Sprintf(`{"enabled":true,"scope":"global","priority":%d}`, 90+i), map[string]string{"router_id": id})
 		require.Equal(t, fasthttp.StatusOK, status, "%v", body)
 	}
+	// mike moved from priority 1 to 90, so the list follows the priorities, not the order of creation.
+	_, page = list("")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"zulu", "alpha", "mike", "bravo"}, ids, "the list follows the priorities")
+	_, page = list("limit=2&offset=1")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"alpha", "mike"}, ids, "a page follows the priorities")
+
 	_, page = list("enabled=true")
 	ids, _ = listed(page)
 	assert.Equal(t, []string{"mike", "bravo"}, ids, "enabled=true lists only the routers that are on")
@@ -801,6 +809,7 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 		{"no name", `{"id":"fresh",` + modelRouterPhrases + `}`, fasthttp.StatusBadRequest, "requires a name"},
 		{"no phrases", `{"id":"fresh","name":"Fresh"}`, fasthttp.StatusBadRequest, "keyword lists must be non-empty"},
 		{"an unknown field", modelRouterBody("fresh", "Fresh", `"priority":1`), fasthttp.StatusBadRequest, "unknown field"},
+		{"tier boundaries, which v3.0.0 removed", modelRouterBody("fresh", "Fresh", `"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}`), fasthttp.StatusBadRequest, `unknown field "tier_boundaries"`},
 		{"an unknown routing field", withRouting(`{"scope":"global","prioritiy":9}`), fasthttp.StatusBadRequest, "unknown field"},
 		{"a second JSON value after the router", modelRouterBody("fresh", "Fresh") + ` {"id":"second"}`, fasthttp.StatusBadRequest, "multiple JSON values"},
 		{"a body that is not JSON", `fresh`, fasthttp.StatusBadRequest, "Invalid request payload"},
@@ -819,6 +828,42 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 			assert.Empty(t, manager.reloadedRouters, "a refused create serves nothing")
 		})
 	}
+}
+
+// refusingClassifierManager is a model router manager whose classifier check refuses every config
+// and counts the checks it is asked for.
+type refusingClassifierManager struct {
+	modelRouterManagerFake
+	checks int
+}
+
+// ValidateComplexityAnalyzerConfig counts the check and refuses the config.
+func (m *refusingClassifierManager) ValidateComplexityAnalyzerConfig(context.Context, *complexity.AnalyzerConfig) error {
+	m.checks++
+	return errors.New("semantic complexity embedding executor is unavailable")
+}
+
+// TestModelRouterNameIsCheckedBeforeItsClassifiers checks that a create naming a router another
+// router in the scope has, and a rename to such a name, answer 409 before the router's classifiers
+// are checked, so the conflict is reported whatever that check would say; a free name is then
+// refused by the check.
+func TestModelRouterNameIsCheckedBeforeItsClassifiers(t *testing.T) {
+	h, _, _ := modelRouterHandler(t)
+	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
+	modelRouterOK(t, h.createModelRouter, routerBody("billing", "Billing"), nil)
+	refusing := &refusingClassifierManager{}
+	h.manager = refusing
+
+	status, body := call(t, h.createModelRouter, routerBody("fresh", "Support"), nil)
+	assert.Equal(t, fasthttp.StatusConflict, status, "a create with a taken name: %v", body)
+	status, body = call(t, h.updateModelRouter, routerBody("ignored", "Support"), map[string]string{"router_id": "billing"})
+	assert.Equal(t, fasthttp.StatusConflict, status, "a rename to a taken name: %v", body)
+	assert.Zero(t, refusing.checks, "the classifiers are not checked")
+
+	status, body = call(t, h.createModelRouter, routerBody("fresh", "Fresh"), nil)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	assert.Contains(t, modelRouterErrorMessage(body), "embedding executor is unavailable")
+	assert.Equal(t, 1, refusing.checks)
 }
 
 // TestModelRouterIDsAreDecodedFromThePath pins that a router's id may carry
@@ -1063,7 +1108,7 @@ func TestModelRouterUpdate(t *testing.T) {
 		message string
 	}{
 		{"the name of another router in its scope", `{"name":"Team billing"}`, fasthttp.StatusConflict, `a model router named "Team billing" already exists in this scope`},
-		{"tier boundaries out of order", `{` + modelRouterPhrases + `,"tier_boundaries":{"simple_medium":0.9,"medium_complex":0.1}}`, fasthttp.StatusBadRequest, "tier boundaries must satisfy"},
+		{"tier boundaries, which v3.0.0 removed", `{` + modelRouterPhrases + `,"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}`, fasthttp.StatusBadRequest, `unknown field "tier_boundaries"`},
 		{"an unknown classifier", `{` + modelRouterPhrases + `,"classifier":"bogus"}`, fasthttp.StatusBadRequest, "complexity classifier must be"},
 		{"a classifier setting without the phrases, which the config it replaces had", `{"classifier":"semantic"}`, fasthttp.StatusBadRequest, "keyword lists must be non-empty"},
 		{"an unknown field", `{"name":"Renamed","priority":1}`, fasthttp.StatusBadRequest, "unknown field"},

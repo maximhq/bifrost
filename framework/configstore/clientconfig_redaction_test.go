@@ -493,6 +493,9 @@ func TestRedactedKeys_SurfacesLiteralIdentifiers(t *testing.T) {
 		CloudflareKeyConfig: &schemas.CloudflareKeyConfig{
 			AccountID: *schemas.NewSecretVar("0123456789abcdef0123456789abcdef"),
 		},
+		CoreWeaveForgeKeyConfig: &schemas.CoreWeaveForgeKeyConfig{
+			Project: "acme-team/prod-inference",
+		},
 	}}
 
 	redacted := RedactedKeys(keys)
@@ -508,6 +511,9 @@ func TestRedactedKeys_SurfacesLiteralIdentifiers(t *testing.T) {
 	assert.Equal(t, "http://ollama.internal.example.com:11434", key.OllamaKeyConfig.URL.GetValue())
 	assert.Equal(t, "http://sgl.internal.example.com:30000", key.SGLKeyConfig.URL.GetValue())
 	assert.Equal(t, "0123456789abcdef0123456789abcdef", key.CloudflareKeyConfig.AccountID.GetValue())
+	require.NotNil(t, key.CoreWeaveForgeKeyConfig)
+	assert.Equal(t, "acme-team/prod-inference", key.CoreWeaveForgeKeyConfig.Project)
+	assert.NotSame(t, keys[0].CoreWeaveForgeKeyConfig, key.CoreWeaveForgeKeyConfig)
 
 	// The redacted copy must not alias the live config: these are pointer
 	// fields, and an API response handing out the live SecretVar would let a

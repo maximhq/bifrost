@@ -43,6 +43,11 @@ func TestFindStore(t *testing.T) {
 	empty := t.TempDir()
 	_, _, err = findStore(Options{ConfigPath: filepath.Join(empty, "config.json")}, &declared{}, filepath.Join(empty, "config.json"))
 	require.ErrorContains(t, err, "--file-only")
+	// A store config.json names but this machine does not have, as a container without a volume
+	// leaves it, points at --file-only too.
+	_, _, err = findStore(Options{ConfigPath: filepath.Join(empty, "config.json")},
+		&declared{store: &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: "gone.db"}}}, filepath.Join(empty, "config.json"))
+	require.ErrorContains(t, err, "pass --config-db with its path, or --file-only when the store keeps nothing between restarts")
 
 	source, ok, err = findStore(Options{ConfigDB: "postgres://bifrost:secret@localhost:5432/bifrost?sslmode=disable"}, &declared{}, input)
 	require.NoError(t, err)

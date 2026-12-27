@@ -53,6 +53,8 @@ feature-flag-by-id:
     description: |
       Turns a feature flag on or off and persists the override so it survives restarts.
       A flag pinned by config.json or Helm is locked and refused with 409.
+      The override is saved before the gateway applies it, so a refused or failed save
+      leaves the flag as it was.
     tags:
       - Configuration
     parameters:
@@ -94,4 +96,4 @@ feature-flag-by-id:
         description: The flag is locked by config.json or Helm
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'

@@ -83,9 +83,10 @@ func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall sch
 			files = append(files, fmt.Sprintf("servers/%s.pyi", clientName))
 		} else {
 			// Tool-level: one file per tool
+			names := callableChatToolNames(clientName, tools)
 			for _, tool := range tools {
 				if tool.Function != nil && tool.Function.Name != "" {
-					toolName := getCanonicalToolName(clientName, tool.Function.Name)
+					toolName := names[tool.Function.Name]
 					if err := validateNormalizedToolName(toolName); err != nil {
 						s.logger.Warn("%s Skipping tool '%s' from client '%s': %v", codemcp.CodeModeLogPrefix, tool.Function.Name, clientName, err)
 						continue
@@ -106,7 +107,7 @@ func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall sch
 	// Build tree structure from file list
 	slices.Sort(serversWithInstructions)
 	responseText := buildListToolFilesResponse(files, bindingLevel, serversWithInstructions)
-	return createToolResponseMessage(toolCall, responseText, false), nil
+	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(responseText, "\n"), "text"), false), nil
 }
 
 func buildListToolFilesResponse(files []string, bindingLevel schemas.CodeModeBindingLevel, serversWithInstructions []string) string {

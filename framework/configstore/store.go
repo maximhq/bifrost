@@ -296,11 +296,10 @@ type ConfigStore interface {
 	UpdateFrameworkConfig(ctx context.Context, config *tables.TableFrameworkConfig) error
 	GetFrameworkConfig(ctx context.Context) (*tables.TableFrameworkConfig, error)
 
-	// Feature flag overrides: list + upsert. Flags themselves are
-	// code-declared (via featureflags.Register); only the toggle state
-	// lives here. There is intentionally no Delete: removing a flag means
-	// removing its Register() call in code.
-	ListFeatureFlags(ctx context.Context) ([]tables.TableFeatureFlag, error)
+	// Feature flag overrides. Flags themselves are code-declared (via
+	// featureflags.Register); only the toggle state lives here, read as
+	// live store records. There is intentionally no Delete: removing a
+	// flag means removing its Register() call in code.
 	UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error
 
 	// Provider config CRUD
@@ -348,7 +347,7 @@ type ConfigStore interface {
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
 	// UpdateMCPClientDiscovery writes only the discovery columns; safe from a background refresh.
 	UpdateMCPClientDiscovery(ctx context.Context, clientID string, discovery *schemas.MCPDiscovery) error
-	DeleteMCPClientConfig(ctx context.Context, id string) error
+	DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error
 
 	// MCP library catalog (synced + org-custom)
 	GetMCPLibraryPaginated(ctx context.Context, params MCPLibraryQueryParams) ([]tables.TableMCPLibrary, int64, error)
@@ -428,6 +427,10 @@ type ConfigStore interface {
 	GetVirtualKeyQuotaByValue(ctx context.Context, value string) (*tables.TableVirtualKey, error)
 	CreateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
 	UpdateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
+	// RotateVirtualKeyValue replaces the key's value under the row lock and writes only the
+	// columns rotation owns (the value, the previous-value grace fields and rotated_at), so
+	// an update committed since the caller read the key is kept. It returns the row as stored.
+	RotateVirtualKeyValue(ctx context.Context, id string, newValue string, cooldown time.Duration, tx ...*gorm.DB) (*tables.TableVirtualKey, error)
 	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error
@@ -471,14 +474,14 @@ type ConfigStore interface {
 	PruneAgentPushDeliveries(ctx context.Context, before time.Time) error
 
 	// Virtual key provider config CRUD
-	GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyProviderConfig, error)
+	GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableVirtualKeyProviderConfig, error)
 	CreateVirtualKeyProviderConfig(ctx context.Context, virtualKeyProviderConfig *tables.TableVirtualKeyProviderConfig, tx ...*gorm.DB) error
 	ReplaceVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string, virtualKeyProviderConfigs []tables.TableVirtualKeyProviderConfig, tx *gorm.DB) error
 	UpdateVirtualKeyProviderConfig(ctx context.Context, virtualKeyProviderConfig *tables.TableVirtualKeyProviderConfig, tx ...*gorm.DB) error
 	DeleteVirtualKeyProviderConfig(ctx context.Context, id uint, tx ...*gorm.DB) error
 
 	// Virtual key MCP config CRUD
-	GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyMCPConfig, error)
+	GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableVirtualKeyMCPConfig, error)
 	GetVirtualKeyMCPConfigsByMCPClientID(ctx context.Context, mcpClientID uint) ([]tables.TableVirtualKeyMCPConfig, error)
 	GetVirtualKeyMCPConfigsByMCPClientIDs(ctx context.Context, mcpClientIDs []uint) ([]tables.TableVirtualKeyMCPConfig, error)
 	GetVirtualKeyMCPConfigsByMCPClientStringIDs(ctx context.Context, clientIDs []string) ([]tables.TableVirtualKeyMCPConfig, error)
@@ -586,7 +589,7 @@ type ConfigStore interface {
 	GetModelConfigsForScope(ctx context.Context, tx *gorm.DB, scope, scopeID string) ([]tables.TableModelConfig, error)
 
 	// Governance config CRUD
-	GetGovernanceConfig(ctx context.Context) (*GovernanceConfig, error)
+	GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB) (*GovernanceConfig, error)
 
 	// Auth config CRUD
 	GetAuthConfig(ctx context.Context) (*AuthConfig, error)
@@ -715,6 +718,15 @@ type ConfigStore interface {
 	// of the given MCP client IDs in one query, keyed by MCPClientID. Not
 	// filtered by status; clients with no admin row are absent from the map.
 	GetAdminOauthTokensByMCPClientIDs(ctx context.Context, mcpClientIDs []string) (map[string]*tables.TableMCPOauthToken, error)
+	// GetLastSignedInOauthUserTokens returns up to limit active per-identity
+	// (user, vk, session) token rows of an MCP client, most recent sign-in first.
+	GetLastSignedInOauthUserTokens(ctx context.Context, mcpClientID string, limit int) ([]tables.TableMCPOauthToken, error)
+	// SetOauthStandInToken records which caller token row stands in for an MCP
+	// client's dead admin credential; an empty tokenID clears the record.
+	SetOauthStandInToken(ctx context.Context, mcpClientID, tokenID string, at time.Time) error
+	// GetOauthStandInTokensByMCPClientIDs returns the active recorded stand-in
+	// row of each given MCP client that has one, keyed by MCPClientID.
+	GetOauthStandInTokensByMCPClientIDs(ctx context.Context, mcpClientIDs []string) (map[string]*tables.TableMCPOauthToken, error)
 	// GetSharedOauthTokensByConfigIDs is GetSharedOauthTokenByConfigID's batch
 	// counterpart: resolves the shared-mode token row for each of the given
 	// oauth config IDs in one query, keyed by OauthConfigID. Same

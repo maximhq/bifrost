@@ -19,7 +19,6 @@ import (
 // run: as the semantic classifier's fallback.
 func llmFallbackAnalyzerTestConfig() *complexity.AnalyzerConfig {
 	return &complexity.AnalyzerConfig{
-		TierBoundaries: complexity.DefaultTierBoundaries(),
 		Keywords: complexity.EditableKeywordConfig{
 			SimpleKeywords:  []string{"papaya amber"},
 			MediumKeywords:  []string{"cedar cobalt"},

@@ -27,11 +27,11 @@ async function startFixture(t) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
-  const post = async (body, path = "/v1/chat/completions") => {
+  const post = async (body, path = "/v1/chat/completions", headers = {}) => {
     try {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
       });
     } catch (err) {
@@ -135,3 +135,32 @@ test("the decision classifier's tier comes from the latest user message, not the
   );
 });
 
+// The rerank route keys its hit count and error message on the model. One that is not a string,
+// even an object whose toString is not callable, is an unknown model and the fixture keeps serving.
+test("a rerank model that is not a string is an unknown model and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  for (const model of [{ toString: null }, 1, ["upstream-rerank-voyage"]]) {
+    const res = await post({ model, query: "q", documents: [] }, "/v1/rerank", auth);
+    assert.equal(res.status, 404, `model ${JSON.stringify(model)}`);
+    assert.equal((await res.json()).error.code, "model_not_found", `model ${JSON.stringify(model)}`);
+  }
+  const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
+  assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
+  assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
+});
+
+// A rerank body that parses but is not an object (null, a number, an array) is refused as invalid_body
+// instead of being read for a model, and the fixture keeps serving.
+test("a rerank body that is not a JSON object is refused and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  for (const body of [null, 42, []]) {
+    const res = await post(body, "/v1/rerank", auth);
+    assert.equal(res.status, 400, `body ${JSON.stringify(body)}`);
+    assert.equal((await res.json()).error.code, "invalid_body", `body ${JSON.stringify(body)}`);
+  }
+  const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
+  assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
+  assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
+});

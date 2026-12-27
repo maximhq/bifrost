@@ -1,8 +1,16 @@
 // Governance-related constants
 import i18n, { getLocale } from "@/lib/i18n";
 
+// A window that never resets on its own; mirrors ResetDurationNever on the Go side.
+export const RESET_DURATION_NEVER = "never";
+export const isNeverResetDuration = (duration?: string | null): boolean => duration === RESET_DURATION_NEVER;
+
+// Names a window inside a sentence or label: "lifetime" for never, the raw duration otherwise.
+export const budgetWindowName = (duration: string): string =>
+	isNeverResetDuration(duration) ? i18n.t("virtualKeys.lifetimeWindow", { ns: "models" }) : duration;
+
 const RESET_DURATION_VALUES = ["1m", "5m", "15m", "30m", "1h", "6h", "1d", "1w", "1M"] as const;
-type ResetDurationValue = (typeof RESET_DURATION_VALUES)[number] | "1Q";
+type ResetDurationValue = (typeof RESET_DURATION_VALUES)[number] | "1Q" | typeof RESET_DURATION_NEVER;
 
 // Labels resolve through i18n at read time (getters) so these shared constants stay
 // drop-in for every existing caller while following the active locale.
@@ -14,13 +22,13 @@ const resetDurationOption = (value: ResetDurationValue) => ({
 	value: value as string,
 });
 
-export const resetDurationOptions = RESET_DURATION_VALUES.map(resetDurationOption);
+export const resetDurationOptions = ([...RESET_DURATION_VALUES, RESET_DURATION_NEVER] as const).map(resetDurationOption);
 
 // Reset periods offered on budgets. Quarterly is budget-only: resetDurationOptions
 // above is shared with the rate-limit selects, and the backend has no notion of a
 // quarterly token or request limit, so adding "1Q" there would offer a window it
 // cannot enforce.
-export const budgetResetDurationOptions = [...resetDurationOptions, resetDurationOption("1Q")];
+export const budgetResetDurationOptions = ([...RESET_DURATION_VALUES, "1Q", RESET_DURATION_NEVER] as const).map(resetDurationOption);
 
 // Durations that support calendar-aligned resets (snap to day/week/month/quarter/year boundaries).
 // Must stay in sync with IsCalendarAlignableDuration in framework/configstore/tables/utils.go.
@@ -31,7 +39,10 @@ export const supportsCalendarAlignment = (duration: string): boolean => /^(1d|1w
 export const resetDurationLabels: Record<string, string> = Object.defineProperties(
 	{},
 	Object.fromEntries(
-		[...RESET_DURATION_VALUES, "1Q" as const].map((value) => [value, { get: () => resetDurationLabel(value), enumerable: true }]),
+		([...RESET_DURATION_VALUES, "1Q", RESET_DURATION_NEVER] as const).map((value) => [
+			value,
+			{ get: () => resetDurationLabel(value), enumerable: true },
+		]),
 	),
 );
 

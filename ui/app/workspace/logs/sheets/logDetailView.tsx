@@ -88,7 +88,7 @@ import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
-import { SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
+import { hasSafeguardsDetail, SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
@@ -131,6 +131,7 @@ import {
 	type MessageRole,
 } from "../views/responsesItemRow";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Full-precision cost for the detail view; per-request costs are often < $0.01,
 // where formatCost's 2-4 dp rounding would hide the value.
@@ -518,7 +519,7 @@ function NextSessionRequestLink({ log, onOpenLog }: { log: LogEntry; onOpenLog: 
 		},
 		// The caller may send its follow-up after this opens, so look again while
 		// the page is in view.
-		{ skip: !log.session_id, pollingInterval: 10_000, skipPollingIfUnfocused: true },
+		{ skip: !log.session_id, ...pollWhileVisible(10_000) },
 	);
 	const next = currentData ? pickNextSessionLog(currentData.logs, log) : undefined;
 	// A failed lookup is not "there is no next request": say so, and offer a retry.
@@ -963,10 +964,12 @@ export function LogDetailView({
 		return 0;
 	})();
 
-	const showToolsTab = isPassthrough
-		? isParsedPassthrough && declaredTools.length > 0
-		: !log.list_models_output && !isBatch && !isEmbedding;
-	const showRawTab = !isPassthrough || isParsedPassthrough;
+	// The server strips content for roles without Logs:ViewContent, so the tabs that only hold content go.
+	const contentWithheld = Boolean(log.content_withheld);
+	const showToolsTab =
+		!contentWithheld &&
+		(isPassthrough ? isParsedPassthrough && declaredTools.length > 0 : !log.list_models_output && !isBatch && !isEmbedding);
+	const showRawTab = !contentWithheld && (!isPassthrough || isParsedPassthrough);
 	const availableTabs = [
 		showBatchDetailsTab && "details",
 		showTabs && !isBatch && "messages",
@@ -1124,6 +1127,11 @@ export function LogDetailView({
 										</Badge>
 									</Link>
 								)}
+								{log.metadata?.client_disconnected ? (
+									<Badge variant="outline" className="rounded-sm px-2 py-0.5">
+										{t("logs.detail.clientDisconnect")}
+									</Badge>
+								) : null}
 								{log.metadata?.isAsyncRequest ? (
 									<Badge variant="outline" className="rounded-sm bg-teal-100 px-2 py-0.5 text-teal-800 dark:bg-teal-900 dark:text-teal-200">
 										{t("logs.detail.async")}
@@ -2580,7 +2588,7 @@ export function LogDetailView({
 								</div>
 							</>
 						)}
-						{!isContainer && (log.safeguards?.outcome || log.safeguards?.stage) && (
+						{!isContainer && log.safeguards && hasSafeguardsDetail(log.safeguards) && (
 							<>
 								<DottedSeparator />
 								<div className="space-y-4" data-testid="logdetails-safeguards">
@@ -2813,6 +2821,10 @@ export function LogDetailView({
 											))}
 										</Accordion>
 									</div>
+								) : contentWithheld ? (
+									<div data-testid="log-batch-content-withheld" className="text-muted-foreground p-5 text-center text-sm">
+										{t("logs.detail.contentWithheldForYourRole")}
+									</div>
 								) : (
 									<div className="text-muted-foreground p-5 text-center text-sm">
 										{t("logs.detail.noBatchRequestOrResultDetailsWereCapturedFor")}
@@ -2823,14 +2835,26 @@ export function LogDetailView({
 					)}
 
 					<TabsContent value="messages" className="space-y-4">
-						{log.content_hidden && (
-							<div className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm">
-								{t("logs.detail.contentLoggingHasBeenDisabledForThisRequest")}
+						{contentWithheld ? (
+							<div
+								data-testid="log-content-withheld"
+								className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm"
+							>
+								{t("logs.detail.contentWithheldForYourRole")}
 							</div>
+						) : (
+							log.content_hidden && (
+								<div className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm">
+									{t("logs.detail.contentLoggingHasBeenDisabledForThisRequest")}
+								</div>
+							)
 						)}
 						{/* An unparsed passthrough row just renders the raw json, so there's nothing to filter */}
 						<div
-							className={cn("flex justify-end", (log.content_hidden || (isPassthrough && !isParsedPassthrough) || isEmbedding) && "hidden")}
+							className={cn(
+								"flex justify-end",
+								(log.content_hidden || contentWithheld || (isPassthrough && !isParsedPassthrough) || isEmbedding) && "hidden",
+							)}
 						>
 							<DropdownMenu>
 								<DropdownMenuTrigger asChild>

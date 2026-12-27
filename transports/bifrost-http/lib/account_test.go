@@ -215,8 +215,8 @@ func TestGetConfigForProvider_InheritedSkipTLSVerifyDoesNotLeak(t *testing.T) {
 }
 
 // TestReloadGlobalProxyWithoutClientReadsTheRecord checks that re-reading the global proxy record
-// and rebuilding the providers that inherit it works before the core client exists, and that the
-// accessor then returns the stored proxy.
+// works before the core client exists, that the accessor then returns the stored proxy, and that a
+// provider with no proxy of its own is listed as inheriting it.
 func TestReloadGlobalProxyWithoutClientReadsTheRecord(t *testing.T) {
 	store := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
 	global := enabledGlobalProxy()
@@ -224,9 +224,7 @@ func TestReloadGlobalProxyWithoutClientReadsTheRecord(t *testing.T) {
 	if err := store.RefreshGlobalProxySettings(context.Background()); err != nil {
 		t.Fatalf("RefreshGlobalProxySettings: %v", err)
 	}
-	if err := store.RebuildProxyInheritingProviders(); err != nil {
-		t.Fatalf("RebuildProxyInheritingProviders: %v", err)
-	}
+	require.Equal(t, []schemas.ModelProvider{schemas.Vertex}, store.ProxyInheritingProviders())
 	if got := store.GlobalProxyConfig(); got == nil || got.URL != global.URL || got.NoProxy != global.NoProxy {
 		t.Errorf("the stored global proxy must be read, got %+v", got)
 	}
@@ -437,4 +435,24 @@ func TestAccountServesAgentRegistrationsFromTheLiveStore(t *testing.T) {
 
 	_, err = account.GetConfigForAgent("gone")
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestGetConfigForProvider_ABuildLeavesTheProviderRecordAsRead checks that the custom provider
+// config GetConfigForProvider hands out is a copy: a provider built from it writes its own name
+// into it, and the record the live store holds stays as it was read.
+func TestGetConfigForProvider_ABuildLeavesTheProviderRecordAsRead(t *testing.T) {
+	const provider = schemas.ModelProvider("acme-openai")
+	store := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		provider: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+	}, nil)
+
+	config, err := NewBaseAccount(store).GetConfigForProvider(provider)
+	require.NoError(t, err)
+	require.NotNil(t, config.CustomProviderConfig)
+	config.CustomProviderConfig.CustomProviderKey = string(provider)
+
+	held, ok := store.LiveStore.Collections.Providers.Get(string(provider))
+	require.True(t, ok)
+	require.NotNil(t, held.Config.CustomProviderConfig)
+	require.Empty(t, held.Config.CustomProviderConfig.CustomProviderKey, "the build changed the record memory holds")
 }

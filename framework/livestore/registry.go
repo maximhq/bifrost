@@ -3,13 +3,16 @@ package livestore
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"gorm.io/gorm"
 )
 
@@ -23,6 +26,9 @@ const (
 // providerKeyListsTable names the table behind Views.ProviderKeyLists. It is in the store's
 // internal range, so no component can create or drop a table under it.
 const providerKeyListsTable = internalPrefix + "provider_key_lists"
+
+const routerRankingGroupsTable = internalPrefix + "router_ranking_groups"
+const routerRankingGroupsKey = "routers"
 
 // KindMCPClient names the MCP client collection.
 const KindMCPClient Kind = "mcp_client"
@@ -55,6 +61,9 @@ const KindRelay Kind = "relay"
 // KindRelayRoute names the relay route collection, whose records are children of relays.
 const KindRelayRoute Kind = "relay_route"
 
+// KindPlugin names the plugin collection, keyed by plugin name.
+const KindPlugin Kind = "plugin"
+
 // KindModelRouter names the model router collection.
 const KindModelRouter Kind = "model_router"
 
@@ -63,6 +72,9 @@ const KindPricingOverride Kind = "pricing_override"
 
 // KindWebhookEndpoint names the webhook endpoint collection.
 const KindWebhookEndpoint Kind = "webhook_endpoint"
+
+// KindFeatureFlag names the feature flag override collection.
+const KindFeatureFlag Kind = "feature_flag"
 
 // KindFolder, KindPrompt and KindPromptVersion name the prompt collections: folders, prompts, and
 // their versions with their messages.
@@ -103,7 +115,8 @@ type Collections struct {
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
-	Relays             *Collection[registry.Relay] // every relay by name, its secrets decrypted
+	Relays             *Collection[registry.Relay]  // every relay by name, its secrets decrypted
+	Plugins            *Collection[registry.Plugin] // every saved plugin by name, its config decrypted
 	ModelRouters       *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
 	Folders *Collection[registry.Folder]
@@ -113,6 +126,9 @@ type Collections struct {
 	// WebhookEndpoints holds every webhook endpoint, by ID and by name, for async job submissions
 	// and the delivery worker.
 	WebhookEndpoints *Collection[registry.WebhookEndpoint]
+	// FeatureFlags holds every saved feature flag override. The flag store (framework/featureflags)
+	// lays config.json's pins over them and the code defaults under them; read a flag through it.
+	FeatureFlags *Collection[registry.FeatureFlag]
 	// PromptVersions holds every prompt version, by prompt and number and as each prompt's latest;
 	// a prompt's refresh re-reads its versions and its removal removes them.
 	PromptVersions *Collection[registry.PromptVersion]
@@ -131,7 +147,7 @@ type Collections struct {
 // loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
-		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides))
+		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides)+len(fc.Plugins))
 	for _, p := range fc.Providers {
 		recs = append(recs, Rec(c.Providers, p))
 	}
@@ -159,6 +175,9 @@ func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	for _, o := range fc.PricingOverrides {
 		recs = append(recs, Rec(c.PricingOverrides, o))
 	}
+	for _, p := range fc.Plugins {
+		recs = append(recs, Rec(c.Plugins, p))
+	}
 	return recs
 }
 
@@ -174,6 +193,16 @@ type Views struct {
 	// provider with no keys has no entry. The slice is shared by every reader and must not be
 	// changed. Get allocates nothing.
 	ProviderKeyLists *Table[string, *[]schemas.Key]
+	// One immutable snapshot so a request can keep the same ownership
+	// across both ranking periods while another publish replaces it.
+	routerRankingGroups *Table[string, logstore.RouterRankingGroups]
+}
+
+// RouterRankingGroups returns the shared, read-only mapping of historical
+// rule IDs to routers. It is empty when each router owns only its own ID.
+func (v *Views) RouterRankingGroups() logstore.RouterRankingGroups {
+	groups, _ := v.routerRankingGroups.Get(routerRankingGroupsKey)
+	return groups
 }
 
 // Singletons holds the typed singleton of each settings kind. New registers every one of them, so a
@@ -193,13 +222,20 @@ type Singletons struct {
 // singletons from the database, or LoadRecords from config.json when there is none, and the views
 // follow every publish, the load included. A build that adds kinds registers them on the returned
 // store before either runs.
+// It fails when WithHooks was given a nil hook.
 func New(opts ...StoreOption) (*Store, error) {
 	var o storeOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
+	for i, h := range o.hooks {
+		if h == nil {
+			return nil, fmt.Errorf("livestore: WithHooks was given a nil hook (hook %d of %d)", i+1, len(o.hooks))
+		}
+	}
 	s := newStore()
 	s.kindOptions = o.kinds
+	s.hooks = o.hooks
 	cols, err := registerCollections(s, &o)
 	if err != nil {
 		return nil, err
@@ -212,7 +248,12 @@ func New(opts ...StoreOption) (*Store, error) {
 	if err := s.addTable(providerKeyListsTable, lists, KindProvider); err != nil {
 		return nil, err
 	}
-	s.Views = &Views{ProviderKeyLists: lists}
+	groups := newTable[string, logstore.RouterRankingGroups](routerRankingGroupsTable, tableOptions{})
+	if err := s.addTable(routerRankingGroupsTable, groups, ""); err != nil {
+		return nil, err
+	}
+	s.Views = &Views{ProviderKeyLists: lists, routerRankingGroups: groups}
+	cols.ModelRouters.Subscribe(s.rebuildRouterRankingGroups)
 	cols.ProviderKeys.Subscribe(s.rebuildProviderKeyLists)
 	return s, nil
 }
@@ -235,6 +276,14 @@ func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
 		referencesVia(KindRelay, grants, registry.GrantedRelays, SetNull),
 		referencesVia(KindRelayRoute, grants, registry.GrantedRelayRoutes, SetNull),
 	}
+}
+
+// rowIDString is a row ID as a record's RowID names it: "" for 0, a record with no row.
+func rowIDString(id uint) string {
+	if id == 0 {
+		return ""
+	}
+	return strconv.FormatUint(uint64(id), 10)
 }
 
 // ModelConfigScope makes the model configs of scope children of parent's records, which the
@@ -268,10 +317,23 @@ func ModelConfigScope(parent Kind, scope string, toParent, toScope func(string) 
 }
 
 // storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
-// (LimitOwners) and the options it adds to kinds (KindOptions).
+// (LimitOwners), the options it adds to kinds (KindOptions) and the hooks the store calls as its
+// memory changes (WithHooks).
 type storeOptions struct {
 	limits registry.LimitReads
 	kinds  map[Kind][]any
+	hooks  []Hook
+}
+
+// WithHooks gives the store hooks, which it calls as Hook says for as long as it lives; they cannot
+// be changed or removed afterwards. Each call adds its hooks after those of the calls before it, so
+// WithHooks(a), WithHooks(b) and WithHooks(a, b) both give a then b, and the store calls them in
+// that order. New fails on a nil hook. New sets the store's hooks before it returns and nothing
+// changes them after, so the store reads them without a lock.
+func WithHooks(hooks ...Hook) StoreOption {
+	return func(o *storeOptions) {
+		o.hooks = append(o.hooks, hooks...)
+	}
 }
 
 // KindOptions adds opts to the registration of kind, for a build that links its own kinds to a kind
@@ -317,14 +379,17 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.ProviderName,
 		Page: registry.ProvidersPage,
 		ByID: registry.ProvidersByName,
-	}); err != nil {
+	}, RowID(func(p *registry.Provider) string { return rowIDString(p.RowID) })); err != nil {
 		return nil, err
 	}
 	if c.ProviderKeys, err = s.Register(KindProviderKey, []Kind{KindProvider}, Loader[registry.ProviderKey]{
 		ID:   registry.ProviderKeyID,
 		Page: registry.ProviderKeysPage,
 		ByID: registry.ProviderKeysByID,
-	}, ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade)); err != nil {
+	},
+		ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade),
+		RowID(func(k *registry.ProviderKey) string { return rowIDString(k.RowID) }),
+	); err != nil {
 		return nil, err
 	}
 	if c.MCPClients, err = s.Register(KindMCPClient, nil, Loader[registry.MCPClient]{
@@ -334,6 +399,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	},
 		UniqueIndex(registry.MCPClientByName, registry.MCPClientName),
 		UniqueIndex(registry.MCPClientBySlug, registry.MCPClientSlug),
+		RowID(func(c *registry.MCPClient) string { return rowIDString(c.RowID) }),
 	); err != nil {
 		return nil, err
 	}
@@ -364,6 +430,13 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	}, ChildOf(KindRelay, registry.RelayRouteRelay, registry.RelayRoutesByRelays, Cascade)); err != nil {
 		return nil, err
 	}
+	if c.Plugins, err = s.Register(KindPlugin, nil, Loader[registry.Plugin]{
+		ID:   registry.PluginName,
+		Page: registry.PluginsPage,
+		ByID: registry.PluginsByName,
+	}); err != nil {
+		return nil, err
+	}
 	if c.ModelRouters, err = s.Register(KindModelRouter, nil, Loader[registry.ModelRouter]{
 		ID:   registry.ModelRouterID,
 		Page: registry.ModelRoutersPage,
@@ -383,6 +456,13 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.WebhookEndpointsPage,
 		ByID: registry.WebhookEndpointsByID,
 	}, UniqueIndex(registry.WebhookEndpointByName, registry.WebhookEndpointName)); err != nil {
+		return nil, err
+	}
+	if c.FeatureFlags, err = s.Register(KindFeatureFlag, nil, Loader[registry.FeatureFlag]{
+		ID:   registry.FeatureFlagID,
+		Page: registry.FeatureFlagsPage,
+		ByID: registry.FeatureFlagsByID,
+	}); err != nil {
 		return nil, err
 	}
 	if c.Folders, err = s.Register(KindFolder, nil, Loader[registry.Folder]{
@@ -471,6 +551,49 @@ func (s *Store) rebuildProviderKeyLists(_ context.Context, changes []Change[regi
 		}
 		s.Views.ProviderKeyLists.Put(string(provider), &keys)
 	}
+}
+
+// rebuildRouterRankingGroups resolves ownership after the rule index is updated.
+// A router with the rule's ID wins, then the lowest ID among its split pieces.
+// Adding or removing one router can change another's ownership, so publish
+// all merged groups together. Single-ID routers need no mapping.
+func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registry.ModelRouter]) {
+	routers := s.Collections.ModelRouters
+	groups := make(logstore.RouterRankingGroups)
+	routers.Range(func(r *registry.ModelRouter) bool {
+		rules := registry.ModelRouterRoutingRules(r)
+		if len(rules) == 0 || len(rules) == 1 && rules[0] == r.Router.ID {
+			return true
+		}
+		ids := make([]string, 0, len(rules)+1)
+		seen := make(map[string]bool, len(rules))
+		for _, rule := range rules {
+			rule = strings.TrimSpace(rule)
+			if rule == "" || seen[rule] {
+				continue
+			}
+			seen[rule] = true
+			owner, ok := routers.Get(rule)
+			if !ok {
+				owner, ok = routers.GetBy(registry.ModelRouterByRoutingRule, rule)
+			}
+			if ok && owner.Router.ID == r.Router.ID {
+				ids = append(ids, rule)
+			}
+		}
+		if !seen[r.Router.ID] {
+			ids = append(ids, r.Router.ID)
+		}
+		if len(ids) > 1 {
+			groups.Add(r.Router.ID, ids)
+		}
+		return true
+	})
+	if len(groups) == 0 {
+		s.Views.routerRankingGroups.Delete(routerRankingGroupsKey)
+		return
+	}
+	s.Views.routerRankingGroups.Put(routerRankingGroupsKey, groups)
 }
 
 // registerGovernance registers the governance collections on s. A limit follows its holder: a

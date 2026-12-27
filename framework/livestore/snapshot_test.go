@@ -98,13 +98,13 @@ func TestSnapshotCountsEveryStructureOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	view.Put("a", []string{"x", "y"})
-	cache, err := s.NewCache[string](ctx, "tokens")
+	cache, err := s.NewCache[string, string](ctx, "tokens", func(key string) string { return key },
+		func(_ context.Context, key string) (string, string, error) { return "value-" + key, "row-" + key, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range 5 {
-		key := fmt.Sprintf("t%d", i)
-		if _, err := cache.Fill(ctx, key, func() (string, string, error) { return "value-" + key, "row-" + key, nil }); err != nil {
+		if _, err := cache.Get(ctx, fmt.Sprintf("t%d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}

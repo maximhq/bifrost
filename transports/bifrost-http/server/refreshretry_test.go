@@ -81,7 +81,7 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			reads := &readFailures{}
 			reads.install(t, store.DB())
 			reads.left.Store(tc.failures)
-			err = server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, false)
+			err = server.RemoveVirtualMCPAssignment(ctx, "vk-1", def.ID)
 			reads.left.Store(0)
 			if tc.failures > 0 {
 				require.NoError(t, err, "the retry reads the key")
@@ -130,6 +130,44 @@ func TestVirtualMCPDefinitionReloadRetriesItsRead(t *testing.T) {
 			}
 			require.True(t, lib.IsSavedNotApplied(err), "the failed refresh is saved but not loaded, for the route to answer: %v", err)
 			require.Equal(t, "research", live.Name, "memory keeps the previous definition")
+		})
+	}
+}
+
+// TestFeatureFlagReloadRetriesItsRead checks that the reload after a feature flag toggle retries a
+// failed read, so a read failing once still brings the toggle into memory, and that when every
+// retry fails the reload returns a saved but not loaded error, which the route answers with its
+// 500, and memory keeps the flag's previous value.
+func TestFeatureFlagReloadRetriesItsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+	}{
+		{name: "a read failing once is retried", failures: 1},
+		{name: "reads failing past the retries keep the previous value", failures: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := governedServer(t)
+			ctx := context.Background()
+			store := server.Config.ConfigStore
+			require.NoError(t, store.UpsertFeatureFlag(ctx, "reload.retry", false, 1))
+			require.NoError(t, server.ReloadFeatureFlag(ctx, "reload.retry"))
+
+			require.NoError(t, store.UpsertFeatureFlag(ctx, "reload.retry", true, 2))
+			reads := &readFailures{}
+			reads.install(t, store.DB())
+			reads.left.Store(tc.failures)
+			err := server.ReloadFeatureFlag(ctx, "reload.retry")
+			reads.left.Store(0)
+			live, ok := server.Config.LiveStore.Collections.FeatureFlags.Get("reload.retry")
+			require.True(t, ok, "the flag stays in memory")
+			if tc.failures > 0 {
+				require.NoError(t, err, "the retry reads the flag")
+				require.True(t, live.Enabled, "the toggle is in memory")
+				return
+			}
+			require.True(t, lib.IsSavedNotApplied(err), "the failed reload is saved but not loaded, for the route to answer: %v", err)
+			require.False(t, live.Enabled, "memory keeps the previous value")
 		})
 	}
 }
@@ -367,6 +405,63 @@ func (s *servedMCPTools) names() []string {
 	return nil
 }
 
+// TestMCPClientReloadRetriesItsRead checks that the refresh after an MCP client write retries a
+// failed read of the client's row, so a read failing once still brings the edited client into
+// memory, and that when every retry fails the reload returns a saved but not loaded error, which
+// the route answers with its 500, and memory keeps the previous client.
+func TestMCPClientReloadRetriesItsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+	}{
+		{name: "a read failing once is retried", failures: 1},
+		{name: "reads failing past the retries keep the previous record", failures: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
+			upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("found"), nil
+			})
+			ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
+			t.Cleanup(ts.Close)
+
+			server, _ := governedServer(t)
+			client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(server.Config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+			require.NoError(t, err)
+			t.Cleanup(client.Shutdown)
+			server.Client = client
+			server.Config.SetBifrostClient(client)
+			store := server.Config.ConfigStore
+			docs := &schemas.MCPClientConfig{
+				ID: "docs-id", Name: "docs", Description: "first", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
+			}
+			require.NoError(t, store.CreateMCPClientConfig(ctx, docs, nil))
+			require.NoError(t, server.ReloadMCPClient(ctx, docs.ID))
+			row, err := store.GetMCPClientByID(ctx, docs.ID)
+			require.NoError(t, err)
+			row.Description = "second"
+			require.NoError(t, store.UpdateMCPClientConfig(ctx, docs.ID, row))
+
+			reads := &readFailures{table: configstoreTables.TableMCPClient{}.TableName()}
+			reads.install(t, store.DB())
+			reads.left.Store(tc.failures)
+			err = server.ReloadMCPClient(ctx, docs.ID)
+			reads.left.Store(0)
+			live, ok := server.Config.LiveStore.Collections.MCPClients.Get(docs.ID)
+			require.True(t, ok, "the client stays in memory")
+			if tc.failures > 0 {
+				require.NoError(t, err, "the retry reads the client")
+				require.Equal(t, "second", live.Config.Description, "the edited client is in memory")
+				return
+			}
+			require.True(t, lib.IsSavedNotApplied(err), "the failed refresh is saved but not loaded, for the route to answer: %v", err)
+			require.Equal(t, "first", live.Config.Description, "memory keeps the previous client")
+		})
+	}
+}
+
 // TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails checks an MCP
 // client delete whose re-read of the key granting the client fails once the delete commits: the
 // runtime stops serving the client, and the hosted /mcp server drops the client's tools, whatever
@@ -391,7 +486,7 @@ func TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails(t
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
 	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs, nil))
-	require.NoError(t, server.Config.AddMCPClient(ctx, docs.ID))
+	require.NoError(t, server.Config.ReloadMCPClient(ctx, docs.ID))
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 	row, err := server.Config.ConfigStore.GetMCPClientByID(ctx, docs.ID)
 	require.NoError(t, err)

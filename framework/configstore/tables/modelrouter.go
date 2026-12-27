@@ -25,13 +25,15 @@ func NormalizeModelRouterMode(mode string) string {
 }
 
 // ModelRouterMeta is what the gateway records about a router for itself. It is
-// written once, by the upgrade that turned routing rules into routers, and no
-// API or config.json entry sets it.
+// written once at creation. Only the database upgrade can claim a rule's logs.
 type ModelRouterMeta struct {
 	// RoutingRuleIDs are the routing rules the router was made from: logs a
 	// rule recorded before the upgrade are listed under the router, and routers
 	// made from one rule fire once in a chain, as the rule did.
 	RoutingRuleIDs []string `json:"routing_rule_ids,omitempty"`
+	// ChainGroup is the shared fire key for a split rule imported into an
+	// empty store. It conveys no ownership of historical routing rule IDs.
+	ChainGroup string `json:"chain_group,omitempty"`
 }
 
 // TableModelRouter stores one model router and the routing that decides which
@@ -67,7 +69,7 @@ type TableModelRouter struct {
 	ChainRouter   bool    `gorm:"not null;default:false" json:"-"`                     // the routers are walked again after this one applies a target
 	EmptyTarget   string  `gorm:"type:varchar(20);not null;default:''" json:"-"`       // classifier routers: "next_router", or empty for original_model
 
-	// Deprecated lexical tier boundaries, still accepted and returned; zero reads as the default.
+	// Lexical tier boundaries, no longer a router setting: kept for a rolled-back release, which reads them.
 	SimpleMediumBoundary  float64 `json:"-"`
 	MediumComplexBoundary float64 `json:"-"`
 
@@ -116,6 +118,8 @@ type TableModelRouter struct {
 	SuggestionsTierInstructions     *string    `gorm:"type:text" json:"-"`
 	SuggestionsTierPrompt           *string    `gorm:"type:text" json:"-"`
 	SuggestionsTierCriteriaJSON     *string    `gorm:"column:suggestions_tier_criteria_json;type:text" json:"-"` // JSON map[tier]criteria
+	SuggestionsEmbeddingProvider    *string    `gorm:"type:varchar(255)" json:"-"`                               // anchor: NULL means no embedding block
+	SuggestionsEmbeddingModel       *string    `gorm:"type:varchar(255)" json:"-"`
 
 	ConfigHashesJSON string `gorm:"column:config_hashes_json;type:text" json:"-"` // per-section hashes of the config.json entry last applied
 	ConfigHash       string `gorm:"type:varchar(255)" json:"-"`                   // hash of that entry's name and description

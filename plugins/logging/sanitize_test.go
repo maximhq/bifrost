@@ -2,6 +2,7 @@ package logging
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +146,30 @@ func TestUpdateLogEntrySanitizesErrorDetails(t *testing.T) {
 	}
 	if !strings.Contains(logEntry.ErrorDetails, "provider rejected request") {
 		t.Errorf("stored error_details should still contain the error message, got %q", logEntry.ErrorDetails)
+	}
+}
+
+// With content logging off the error is cut down to what any log store may
+// keep: the message survives, the wrapped Go error and the param do not. With
+// content on (including content retained as hidden) the error stays whole.
+func TestSanitizeErrorForLoggingCutsDownWhenContentOff(t *testing.T) {
+	full := errorWithRawPayloads()
+	full.Error.Param = "PARAM_MARKER"
+	full.Error.Error = errors.New("WRAPPED_MARKER")
+
+	kept := sanitizeErrorForLogging(full, false, true)
+	if kept == nil || kept.Error == nil || kept.Error.Message != "provider rejected request" {
+		t.Fatalf("content-off error should keep its message, got %+v", kept)
+	}
+	if kept.Error.Param != nil || kept.Error.Error != nil {
+		t.Error("content-off error should drop the param and the wrapped error")
+	}
+	if kept.ExtraFields.RawRequest != nil || kept.ExtraFields.RawResponse != nil {
+		t.Error("content-off error should drop raw payloads even when raw storage is on")
+	}
+
+	whole := sanitizeErrorForLogging(full, true, false)
+	if whole.Error.Param == nil || whole.Error.Error == nil {
+		t.Error("content-on error should keep the param and the wrapped error")
 	}
 }
