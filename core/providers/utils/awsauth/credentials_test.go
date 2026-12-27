@@ -443,3 +443,96 @@ func TestCredentialsProvider_ConcurrentFirstUseFetchesOnce(t *testing.T) {
 	assert.Equal(t, int32(1), f.containerFetches.Load())
 	assert.Equal(t, int32(1), f.stsCalls.Load())
 }
+
+func TestAssumeRoleSweepKeepsTouchedEntries(t *testing.T) {
+	isolate(t)
+	now := time.Now()
+	stale := &assumeRoleEntry{}
+	stale.lastUsed.Store(now.Add(-2 * time.Hour).Unix())
+	fresh := &assumeRoleEntry{}
+	fresh.lastUsed.Store(now.Add(-2 * time.Hour).Unix())
+	require.True(t, fresh.touch(now.Unix()))
+	assumeRoleProviders.Store("stale", stale)
+	assumeRoleProviders.Store("fresh", fresh)
+	sweepAssumeRoleProviders(now)
+	_, exists := assumeRoleProviders.Load("stale")
+	assert.False(t, exists)
+	got, exists := assumeRoleProviders.Load("fresh")
+	require.True(t, exists)
+	assert.Same(t, fresh, got)
+	assert.False(t, stale.touch(now.Unix()))
+}
+
+func TestAssumeRoleConcurrentAcquisition(t *testing.T) {
+	isolate(t)
+	cfg := Config{AccessKey: "key", SecretKey: "secret", RoleARN: "arn:aws:iam::123456789012:role/test"}
+	const workers = 32
+	providers := make([]aws.CredentialsProvider, workers)
+	var wg sync.WaitGroup
+	for i := range providers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			provider, err := CredentialsProvider(context.Background(), cfg, "us-east-1")
+			if err != nil {
+				t.Errorf("CredentialsProvider: %v", err)
+				return
+			}
+			providers[i] = provider
+		}(i)
+	}
+	wg.Wait()
+	stored, ok := assumeRoleProviders.Load(assumeRoleKey(cfg, "us-east-1"))
+	require.True(t, ok)
+	for _, provider := range providers {
+		assert.Same(t, stored.(*assumeRoleEntry).provider, provider)
+	}
+}
+
+func BenchmarkAssumeRoleCacheHit(b *testing.B) {
+	var cache sync.Map
+	entry := &assumeRoleEntry{provider: aws.NewCredentialsCache(aws.AnonymousCredentials{})}
+	entry.lastUsed.Store(time.Now().Unix())
+	cache.Store("role", entry)
+	var baseline sync.Map
+	baseline.Store("role", entry.provider)
+	b.Run("baseline", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			v, _ := baseline.Load("role")
+			_ = v.(*aws.CredentialsCache)
+		}
+	})
+	b.Run("ttl", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			v, _ := cache.Load("role")
+			e := v.(*assumeRoleEntry)
+			if e.touch(time.Now().Unix()) {
+				_ = e.provider
+			}
+		}
+	})
+}
+
+func TestAssumeRoleSweepRacesTouch(t *testing.T) {
+	isolate(t)
+	now := time.Now()
+	for i := 0; i < 1000; i++ {
+		entry := &assumeRoleEntry{}
+		entry.lastUsed.Store(now.Add(-2 * time.Hour).Unix())
+		assumeRoleProviders.Store("race", entry)
+		start := make(chan struct{})
+		done := make(chan bool, 1)
+		go func() { <-start; done <- entry.touch(now.Unix()) }()
+		close(start)
+		sweepAssumeRoleProviders(now)
+		touched := <-done
+		got, exists := assumeRoleProviders.Load("race")
+		if touched {
+			require.True(t, exists)
+			require.Same(t, entry, got)
+		} else {
+			require.False(t, exists)
+		}
+		assumeRoleProviders.Delete("race")
+	}
+}
