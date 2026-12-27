@@ -412,6 +412,10 @@ func TestLiveTranslatorTextTurn(t *testing.T) {
 		"response.done",
 	}, liveEventTypes(events))
 
+	for _, eventType := range []string{"response.output_item.added", "conversation.item.added"} {
+		content := liveFind(t, events, eventType).Get("item.content")
+		require.True(t, content.IsArray() && len(content.Array()) == 0, "%s carries content: [] while in_progress, as OpenAI does; got %s", eventType, content.Raw)
+	}
 	require.Equal(t, "AQADAAQAEgA=", liveFind(t, events, "response.output_audio.delta").Get("delta").String(), "audio passes through untouched")
 	done := liveFind(t, events, "response.done").Get("response")
 	require.Equal(t, "completed", done.Get("status").String())
@@ -906,6 +910,18 @@ func TestLiveTranslatorToolCalls(t *testing.T) {
 		"response.output_item.added", "conversation.item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.output_item.done", "conversation.item.done",
 		"response.done",
 	}, liveEventTypes(events))
+	for _, event := range events {
+		if gjson.GetBytes(event, "type").String() != "conversation.item.added" {
+			continue
+		}
+		item := gjson.GetBytes(event, "item")
+		if item.Get("status").String() != "in_progress" || item.Get("type").String() != "function_call" {
+			continue
+		}
+		arguments := item.Get("arguments")
+		require.True(t, arguments.Exists() && arguments.String() == "", "function_call in_progress carries arguments: \"\", as OpenAI does; got %s", arguments.Raw)
+		break
+	}
 	done := liveFind(t, events, "response.done").Get("response")
 	require.Equal(t, "function_call", done.Get("output.0.type").String())
 	require.Equal(t, "get_weather", done.Get("output.0.name").String())

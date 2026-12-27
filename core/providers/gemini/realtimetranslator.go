@@ -739,7 +739,7 @@ func (t *liveTranslator) openMessage(out *liveOutput) (*liveResponseState, *live
 	}
 	r.message = &liveMessage{id: t.id("item_"), index: r.nextIndex}
 	r.nextIndex++
-	item := &liveItem{ID: r.message.id, Object: "realtime.item", Type: "message", Status: "in_progress", Role: "assistant"}
+	item := &liveItem{ID: r.message.id, Object: "realtime.item", Type: "message", Status: "in_progress", Role: "assistant", Content: []livePart{}}
 	added := t.newEvent("response.output_item.added")
 	added.ResponseID, added.OutputIndex, added.Item = r.id, new(r.message.index), item
 	out.client(added)
@@ -852,7 +852,7 @@ func (t *liveTranslator) toolCall(out *liveOutput, call *GeminiLiveToolCall) {
 		r.nextIndex++
 		t.calls[function.ID] = function.Name
 
-		pending := &liveItem{ID: t.id("item_"), Object: "realtime.item", Type: "function_call", Status: "in_progress", Name: function.Name, CallID: function.ID}
+		pending := &liveItem{ID: t.id("item_"), Object: "realtime.item", Type: "function_call", Status: "in_progress", Name: function.Name, CallID: function.ID, Arguments: new("")}
 		added := t.newEvent("response.output_item.added")
 		added.ResponseID, added.OutputIndex, added.Item = r.id, new(index), pending
 		out.client(added)
@@ -872,7 +872,7 @@ func (t *liveTranslator) toolCall(out *liveOutput, call *GeminiLiveToolCall) {
 		}
 
 		item := *pending
-		item.Status, item.Arguments = "completed", arguments
+		item.Status, item.Arguments = "completed", &arguments
 		r.items = append(r.items, item)
 		done := t.newEvent("response.output_item.done")
 		done.ResponseID, done.OutputIndex, done.Item = r.id, new(index), &item
