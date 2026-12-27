@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"plugin"
 	"strings"
 
@@ -42,7 +43,11 @@ func WithHTTPClientFactory(factory *network.HTTPClientFactory) LoaderOption {
 	return func(o *loaderOptions) { o.httpClients = factory }
 }
 
+// openPlugin opens dp's shared object, downloading it first when its path is a URL. The downloaded file is
+// deleted once it was opened or failed to be: the process keeps what it loaded, and the next load
+// downloads the plugin again. A downloaded plugin that does not open returns an ErrPluginUnusable.
 func (l *SharedObjectPluginLoader) openPlugin(dp *DynamicPlugin) (*plugin.Plugin, error) {
+	downloaded := false
 	// Checking if path is URL or file path
 	if strings.HasPrefix(dp.Path, "http") {
 		client := l.downloadClient
@@ -54,10 +59,14 @@ func (l *SharedObjectPluginLoader) openPlugin(dp *DynamicPlugin) (*plugin.Plugin
 		if err != nil {
 			return nil, err
 		}
-		dp.Path = tempPath
+		defer os.Remove(tempPath)
+		dp.Path, downloaded = tempPath, true
 	}
 	pluginObj, err := plugin.Open(dp.Path)
 	if err != nil {
+		if downloaded {
+			return nil, fmt.Errorf("%w: %w", ErrPluginUnusable, err)
+		}
 		return nil, err
 	}
 	dp.plugin = pluginObj
