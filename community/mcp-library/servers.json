@@ -2540,7 +2540,7 @@
     },
     {
       "name": "PopNow",
-      "description": "Connect AI tools to PopNow to generate images, videos, music, and speech across 260+ models with exact USD cost quotes before execution and automatic failure refunds. Hosted remotely by PopNow.",
+      "description": "Connect AI tools to PopNow to generate images, videos, music, and speech across 260+ models with exact USD cost quotes before execution and automatic failure refunds. Hosted remotely by PopNow. Requires an API key sent as an Authorization: Bearer <API key> header.",
       "category": "AI Tools",
       "connection_type": "http",
       "connection_url": "https://api.popnow.ai/api/v1/mcp",
