@@ -379,7 +379,7 @@ func (h *VirtualMCPHandler) attachVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_attached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, nil, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vk.Name})
-	if err := h.refreshAttachment(ctx, vkID, id, true); err != nil {
+	if err := h.governanceManager.ReloadVirtualMCPAssignment(ctx, vkID, id); err != nil {
 		h.logger.Error("failed to reload VK %s after attaching virtual MCP %d: %v", vkID, id, err)
 		SendReloadFailure(ctx, "Virtual MCP assignment attached")
 		return
@@ -415,7 +415,7 @@ func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_detached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vkName}, nil)
-	if err := h.refreshAttachment(ctx, vkID, id, false); err != nil {
+	if err := h.governanceManager.RemoveVirtualMCPAssignment(ctx, vkID, id); err != nil {
 		h.logger.Error("failed to reload VK %s after detaching virtual MCP %d: %v", vkID, id, err)
 		SendReloadFailure(ctx, "Virtual MCP assignment detached")
 		return
@@ -431,13 +431,6 @@ func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) erro
 		return err
 	}
 	return nil
-}
-
-// refreshAttachment brings a key's Virtual MCP assignment, attached or detached in the database, into
-// memory. A failure is returned so the caller answers it: until the key is reloaded, it keeps the
-// assignment it had before the write.
-func (h *VirtualMCPHandler) refreshAttachment(ctx context.Context, vkID string, id uint, attached bool) error {
-	return h.governanceManager.ReloadVirtualMCPAssignment(ctx, vkID, id, attached)
 }
 
 func (h *VirtualMCPHandler) parseID(ctx *fasthttp.RequestCtx) (uint, bool) {

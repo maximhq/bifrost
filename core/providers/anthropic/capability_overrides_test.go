@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -535,26 +536,67 @@ const perMessageEffortRawBody = `{"model":"claude-opus-5-5","max_tokens":64,"out
 	`{"role":"system","content":[{"type":"text","text":"reminder"}],"output_config":{"effort":"medium"}}]}`
 
 func TestSupportsPerMessageOutputConfig_FallbackIsHardcodedState(t *testing.T) {
-	// No datasheet record: Anthropic direct on the documented models only.
-	assert.True(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Anthropic, "claude-opus-5-5")))
-	assert.True(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Anthropic, "claude-sonnet-5-5")))
-	assert.True(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Anthropic, "claude-fable-5-1")))
-	assert.False(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Anthropic, "claude-opus-4-8")))
-	for _, p := range []schemas.ModelProvider{schemas.Vertex, schemas.Bedrock, schemas.BedrockMantle, schemas.Azure} {
-		assert.False(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(p, "claude-opus-5-5")), "provider %s", p)
+	// No datasheet record: the docs' availability table per surface.
+	// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		want     bool
+	}{
+		{schemas.Anthropic, "claude-opus-5-5", true},
+		{schemas.Anthropic, "claude-opus-5", true},
+		{schemas.Anthropic, "claude-sonnet-5-5", true},
+		{schemas.Anthropic, "claude-haiku-5-5", true},
+		{schemas.Anthropic, "claude-fable-5-1", true},
+		{schemas.Anthropic, "claude-mythos-5-1", true},
+		{schemas.Anthropic, "claude-fable-5-2", true},
+		{schemas.Anthropic, "claude-mythos-5-2", true},
+		{schemas.Anthropic, "claude-fable-5", false},
+		{schemas.Anthropic, "claude-mythos-5", false},
+		{schemas.Anthropic, "claude-sonnet-5", false},
+		{schemas.Anthropic, "claude-opus-4-8", false},
+		{schemas.Anthropic, "claude-haiku-4-5", false},
+		{schemas.Vertex, "claude-opus-5-5", true},
+		{schemas.Vertex, "claude-sonnet-5-5", true},
+		{schemas.Vertex, "claude-haiku-5-5", true},
+		{schemas.Vertex, "claude-fable-5-2", true},
+		{schemas.Vertex, "claude-sonnet-5", false},
+		{schemas.Azure, "claude-opus-5-5", true},
+		{schemas.Azure, "claude-sonnet-5-5", true},
+		{schemas.Azure, "claude-opus-4-8", false},
+		{schemas.BedrockMantle, "anthropic.claude-opus-5-5", true},
+		{schemas.BedrockMantle, "anthropic.claude-fable-5-1", true},
+		{schemas.BedrockMantle, "anthropic.claude-mythos-5-1", true},
+		{schemas.BedrockMantle, "anthropic.claude-opus-5", false},
+		{schemas.BedrockMantle, "anthropic.claude-sonnet-5-5", false},
+		{schemas.BedrockMantle, "anthropic.claude-fable-5-2", false},
+		{schemas.Bedrock, "global.anthropic.claude-opus-5-5", true},
+		{schemas.Bedrock, "us.anthropic.claude-fable-5-1", true},
+		{schemas.Bedrock, "global.anthropic.claude-fable-5-2", true},
+		{schemas.Bedrock, "global.anthropic.claude-mythos-5-2", true},
+		{schemas.Bedrock, "global.anthropic.claude-mythos-5-1", false},
+		{schemas.Bedrock, "global.anthropic.claude-opus-5", false},
+		{schemas.Bedrock, "global.anthropic.claude-haiku-5-5", false},
+		{schemas.DeepSeek, "claude-opus-5-5", false},
+	} {
+		assert.Equal(t, tc.want, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(tc.provider, tc.model)), "%s %s", tc.provider, tc.model)
 	}
 }
 
-func TestSupportsPerMessageOutputConfig_DatasheetTrueEnablesVertex(t *testing.T) {
+// A model a surface starts serving is enabled from the datasheet, and the beta reaches the wire:
+// the provider-level flag that gates the header is on for every Claude surface.
+func TestSupportsPerMessageOutputConfig_DatasheetTrueEnablesMantleModel(t *testing.T) {
+	const model = "anthropic.claude-sonnet-5-5"
 	yes := true
-	setProviderOverride(t, schemas.Vertex, "claude-opus-5-5", schemas.ModelCapabilities{SupportsMidConvOutputConfig: &yes})
+	setProviderOverride(t, schemas.BedrockMantle, model, schemas.ModelCapabilities{SupportsMidConvOutputConfig: &yes})
+	body := []byte(strings.Replace(perMessageEffortRawBody, "claude-opus-5-5", model, 1))
 
-	assert.True(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Vertex, "claude-opus-5-5")))
-	// The record is per provider: Bedrock keeps the hardcoded (false) answer.
-	assert.False(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Bedrock, "claude-opus-5-5")))
+	assert.True(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.BedrockMantle, model)))
+	// The record is per provider: Bedrock keeps the hardcoded answer.
+	assert.False(t, supportsPerMessageOutputConfig(schemas.ResolveModelCaps(schemas.Bedrock, model)))
 
 	t.Run("raw strip keeps the field", func(t *testing.T) {
-		out, err := StripUnsupportedFieldsFromRawBody([]byte(perMessageEffortRawBody), schemas.Vertex, "claude-opus-5-5")
+		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.BedrockMantle, model)
 		require.NoError(t, err)
 		assert.Equal(t, "medium", providerUtils.GetJSONField(out, "messages.1.output_config.effort").String(), "body=%s", out)
 	})
@@ -566,8 +608,8 @@ func TestSupportsPerMessageOutputConfig_DatasheetTrueEnablesVertex(t *testing.T)
 			{"type":"message","role":"system","content":[],"output_config":{"effort":"low"}}
 		]`), &input))
 		out, err := ToAnthropicResponsesRequest(effortTestCtx(t), &schemas.BifrostResponsesRequest{
-			Provider: schemas.Vertex,
-			Model:    "claude-opus-5-5",
+			Provider: schemas.BedrockMantle,
+			Model:    model,
 			Input:    input,
 			Params:   &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(128)},
 		})
@@ -577,10 +619,10 @@ func TestSupportsPerMessageOutputConfig_DatasheetTrueEnablesVertex(t *testing.T)
 		assertEffortOnlySystemMessage(t, msgs[1], "low", wire)
 	})
 
-	t.Run("beta header injected", func(t *testing.T) {
+	t.Run("beta header injected and forwarded", func(t *testing.T) {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		require.NoError(t, AddMissingBetaHeadersToContextFromRawBody(ctx, []byte(perMessageEffortRawBody), schemas.Vertex))
-		assert.Contains(t, MergeBetaHeaders(ctx, nil), AnthropicMidConversationOutputConfigBetaHeader)
+		require.NoError(t, AddMissingBetaHeadersToContextFromRawBody(ctx, body, schemas.BedrockMantle))
+		assert.Contains(t, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), schemas.BedrockMantle), AnthropicMidConversationOutputConfigBetaHeader)
 	})
 }
 

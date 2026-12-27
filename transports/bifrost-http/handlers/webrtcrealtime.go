@@ -370,6 +370,8 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	}
 
 	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
+	// The relay exchanges its SDP through rtProvider, and every turn derives from relayCtx.
+	recordUpstreamProcessingRegion(relayCtx, rtProvider)
 	session := bfws.NewSession(nil)
 	browserAnswer, relayErr := h.establishRelay(relayCtx, relayCancel, session, rtProvider, providerKey, model, selectedKey, sdpOffer, transcriptionSession, boundExchange)
 	if relayErr != nil {
@@ -745,8 +747,8 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyGovernanceVirtualKeyName,
 		schemas.BifrostContextKeyGovernanceDisableContentLogging,
 		governanceVirtualKeyMetadataContextKey,
-		schemas.BifrostContextKeyGovernanceRoutingRuleID,
-		schemas.BifrostContextKeyGovernanceRoutingRuleName,
+		schemas.BifrostContextKeyModelRouterID,
+		schemas.BifrostContextKeyModelRouterName,
 		schemas.BifrostContextKeyGovernanceCustomerID,
 		schemas.BifrostContextKeyGovernanceCustomerName,
 		schemas.BifrostContextKeyGovernanceTeamID,

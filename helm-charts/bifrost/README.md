@@ -4,13 +4,29 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.53
+**Latest Version:** 2.1.54
 
 ## Changelog
 
 ### Upcoming
 
-- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
+- Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
+- **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
+- Removed `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). `helm upgrade` fails while a values file sets either key, as the gateway refuses them in config.json. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`, which also removes `tier_boundaries` from the routers the file declares.
+- `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
+- Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
+
+### 2.1.54
+
+- Added `bifrost.scim.config.disableClaimMerge` (default `false`, every SSO provider), which renders into `scim_config.config.disableClaimMerge`. When `true`, the IdP's tokens are treated as complete: an attribute a token leaves out is removed instead of keeping its last known value, and a missing role attribute, in a token or a directory sync record, removes the role.
+- Added `bifrost.scim.config.skipUsersWithoutRole` (default `false`, every SSO provider), which renders into `scim_config.config.skipUsersWithoutRole`. When `true`, directory sync does not create or restore a user no attribute mapping gives a role.
+- Added `bifrost.client.mcpLastUserCredential` (`client.mcp_last_user_credential`): when enabled, keep refreshing a per-user OAuth MCP server's tool list with the most recent caller's sign-in while its admin credential needs re-authorization. Off by default; applies to servers that inherit it.
+- Added `bifrost.mcp.clientConfigs[].lastUserCredential` (`last_user_credential`): `inherit`, `enabled` or `disabled` per server. The chart refuses `enabled` on an `authType` other than `per_user_oauth`.
+- Added `bifrost.mcp.clientConfigs[].description` (`description`): a one-line summary of the server, shown to models in the code mode catalogue.
+- Added `bifrost.auditLogs.connectors` (`audit_logs.connectors`) to stream audit events to Splunk HEC, Sumo Logic or Amazon Security Lake, one entry per type. Entries pass through with their config.json field names; secrets accept `env.VAR_NAME` references, and helm rejects two entries of the same type.
+- Added `bifrost.auditLogs.retentionDays` (`audit_logs.retention_days`), `bifrost.auditLogs.includeReads` (`audit_logs.include_reads`), and `bifrost.auditLogs.hmacKeys` / `bifrost.auditLogs.activeKeyId` (`audit_logs.hmac_keys` / `audit_logs.active_key_id`) for signing-key rotation.
+- `audit_logs` is now rendered when any audit setting is set; before, `omitIpAddresses` alone was dropped.
 
 ### 2.1.53
 
@@ -1280,6 +1296,7 @@ bifrost:
 | --------------------------------------------- | ------------------------------------------- | ------- |
 | `bifrost.client.disableDbPingsInHealth`       | Disable DB pings in health check            | `false` |
 | `bifrost.client.dumpErrorsInConsoleLogs`      | Dump full error details to server console   | `false` |
+| `bifrost.client.disableBifrostUserAgent`      | Stop sending the Bifrost User-Agent         | `false` |
 | `bifrost.client.headerFilterConfig.allowlist` | Headers allowed to forward to LLM providers | `[]`    |
 | `bifrost.client.headerFilterConfig.denylist`  | Headers blocked from forwarding             | `[]`    |
 

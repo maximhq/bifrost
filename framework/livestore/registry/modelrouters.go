@@ -18,8 +18,22 @@ type ModelRouter struct {
 	Router configstore.ModelRouter
 }
 
+// ModelRouterByRoutingRule lists the routers made from one routing rule, by the rule's id, as each
+// router's meta names it. Logs written before routers replaced routing rules name the rule, so the
+// logs read those rows through this index.
+const ModelRouterByRoutingRule = "routing_rule"
+
 // ModelRouterID is a model router record's primary key.
 func ModelRouterID(r *ModelRouter) string { return r.Router.ID }
+
+// ModelRouterRoutingRules is a router's keys in ModelRouterByRoutingRule: the routing rules its meta
+// names, none for a router not made from a rule.
+func ModelRouterRoutingRules(r *ModelRouter) []string {
+	if r.Router.Meta == nil {
+		return nil
+	}
+	return r.Router.Meta.RoutingRuleIDs
+}
 
 // ModelRoutersPage reads up to limit routers with IDs after the cursor, in ID order. A router this
 // version cannot read fails the read.

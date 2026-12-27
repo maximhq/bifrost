@@ -118,3 +118,20 @@ func TestModelRetrieveUpstreamErrorIsPropagated(t *testing.T) {
 	require.Equal(t, schemas.Ptr(http.StatusNotFound), bifrostErr.StatusCode)
 	require.Contains(t, bifrostErr.Error.Message, "does not exist")
 }
+
+func TestToOpenAIListModelsResponseObject(t *testing.T) {
+	t.Parallel()
+
+	empty := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{})
+	require.Equal(t, "list", empty.Object)
+	require.NotNil(t, empty.Data)
+	require.Empty(t, empty.Data)
+
+	response := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{
+		Data: []schemas.Model{{ID: "openai/gpt-4o"}},
+	})
+	require.Equal(t, "list", response.Object)
+	require.Len(t, response.Data, 1)
+	require.Equal(t, "model", response.Data[0].Object)
+	require.Equal(t, "openai/gpt-4o", response.Data[0].ID)
+}

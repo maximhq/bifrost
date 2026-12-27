@@ -25,7 +25,7 @@ import (
 // OAuth-based client carrying the inline oauth_config block from config.json
 // that no admin has authorized yet.
 func newPendingClientConfig(id string, authType schemas.MCPAuthType) *schemas.MCPClientConfig {
-	return &schemas.MCPClientConfig{
+	config := &schemas.MCPClientConfig{
 		ID:                  id,
 		Name:                "pending-" + id,
 		AuthType:            authType,
@@ -34,6 +34,16 @@ func newPendingClientConfig(id string, authType schemas.MCPAuthType) *schemas.MC
 		PendingOAuthConfig:  &schemas.OAuth2Config{},
 		PendingVerification: true,
 	}
+	if authType == schemas.MCPAuthTypeTokenExchange {
+		config.TokenExchange = &schemas.MCPTokenExchangeConfig{
+			Audience: "https://example.invalid/api",
+			ClientID: schemas.NewSecretVar("exchange-app"),
+		}
+	}
+	if authType == schemas.MCPAuthTypePerUserHeaders {
+		config.PerUserHeaderKeys = []string{"x-api-key"}
+	}
+	return config
 }
 
 // TestEnableClient_StillPendingVerification_KeepsThatState covers the path that
@@ -109,7 +119,7 @@ func TestEnableClient_StillPendingVerification_KeepsThatState(t *testing.T) {
 // "something is wrong". Same treatment NeedsReauth already gets.
 func TestPerformCheck_PendingVerification_StaysQuiet(t *testing.T) {
 	cred := &fakeAdminCredStore{err: errors.New("admin credential unavailable")}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, account: newTestAccount(), clientMap: map[string]*clientConn{}}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, account: newTestAccount(), clientMap: map[string]*clientConn{}}
 
 	config := newPendingClientConfig("client-check-pending", schemas.MCPAuthTypePerUserOauth)
 	putClient(m, &schemas.MCPClientState{
@@ -131,7 +141,7 @@ func TestPerformCheck_PendingVerification_StaysQuiet(t *testing.T) {
 // the single writer, so a check already in flight when a client is parked in
 // pending_verification cannot land on it afterwards.
 func TestSetState_PendingVerification_NotOverwritten(t *testing.T) {
-	m := &MCPManager{logger: &MockLogger{}, account: newTestAccount(), clientMap: map[string]*clientConn{}}
+	m := &MCPManager{ctx: context.Background(), logger: &MockLogger{}, account: newTestAccount(), clientMap: map[string]*clientConn{}}
 	config := newPendingClientConfig("client-setstate-pending", schemas.MCPAuthTypeOauth)
 	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
@@ -218,6 +228,9 @@ func newVerifiedClientConfig(id string, authType schemas.MCPAuthType) *schemas.M
 			Audience: "https://example.invalid/api",
 			ClientID: schemas.NewSecretVar("exchange-app"),
 		}
+	}
+	if authType == schemas.MCPAuthTypePerUserHeaders {
+		config.PerUserHeaderKeys = []string{"x-api-key"}
 	}
 	return config
 }

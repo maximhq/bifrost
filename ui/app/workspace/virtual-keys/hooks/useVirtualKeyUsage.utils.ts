@@ -1,3 +1,4 @@
+import type { BudgetDisplayLine } from "@/components/budgetDisplay";
 import { Budget, RateLimit, VirtualKey } from "@/lib/types/governance";
 import { getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import type { TFunction } from "i18next";
@@ -94,6 +95,8 @@ export interface PayingProfile {
 	name: string;
 	is_active: boolean;
 	expires_at?: string;
+	/** The profile's reset mode; each profile paying for a key keeps its own. */
+	calendar_aligned?: boolean;
 	virtual_key_ids?: string[];
 	budgets?: ProfileBudget[];
 	rate_limit?: ProfileRateLimit;
@@ -107,8 +110,11 @@ export function payingProfiles<P extends PayingProfile>(profiles: P[], vkId: str
 	);
 }
 
-/** Every profile's budget lines, labelled with the profile's name when there is more than one profile. */
-export function profileBudgetLines(profiles: PayingProfile[]): (Budget & { label?: string })[] {
+/**
+ * Every profile's budget lines, labelled with the profile's name when there is more than one profile.
+ * Each line keeps its profile's reset mode, since profiles paying for one key can differ.
+ */
+export function profileBudgetLines(profiles: PayingProfile[]): BudgetDisplayLine[] {
 	const labelled = profiles.length > 1;
 	return profiles.flatMap((p) =>
 		(p.budgets ?? []).map((line) => ({
@@ -121,6 +127,7 @@ export function profileBudgetLines(profiles: PayingProfile[]): (Budget & { label
 			override_amount: line.override_amount,
 			override_mode: line.override_mode,
 			override_cycles_remaining: line.override_cycles_remaining,
+			calendarAligned: p.calendar_aligned,
 			...(labelled ? { label: p.name } : {}),
 		})),
 	);
@@ -148,6 +155,8 @@ export interface ProfileBudgetLine {
 	used: number;
 	limit?: number;
 	resetDuration?: string;
+	/** The profile's reset mode. */
+	calendarAligned?: boolean;
 	spent: boolean;
 }
 
@@ -157,6 +166,8 @@ export interface ProfileBudgetSummary {
 	limit: number;
 	/** Set when every budgeted profile resets on the same period. */
 	resetDuration?: string;
+	/** Whether every budgeted profile is calendar-aligned, so the shared period can say so. */
+	calendarAligned: boolean;
 	anySpent: boolean;
 	allSpent: boolean;
 	lines: ProfileBudgetLine[];
@@ -173,6 +184,7 @@ export function summarizeProfileBudgets(profiles: PayingProfile[]): ProfileBudge
 			used: tightest?.current_usage ?? 0,
 			limit: tightest ? getEffectiveBudgetLimit(tightest) : undefined,
 			resetDuration: tightest?.reset_duration,
+			calendarAligned: p.calendar_aligned,
 			spent: profileSpent(p),
 		};
 	});
@@ -182,6 +194,7 @@ export function summarizeProfileBudgets(profiles: PayingProfile[]): ProfileBudge
 		used: budgeted.reduce((sum, l) => sum + l.used, 0),
 		limit: budgeted.reduce((sum, l) => sum + (l.limit ?? 0), 0),
 		resetDuration: periods.size === 1 ? budgeted[0].resetDuration : undefined,
+		calendarAligned: budgeted.length > 0 && budgeted.every((l) => l.calendarAligned),
 		anySpent: lines.some((l) => l.spent),
 		allSpent: allProfilesSpent(profiles),
 		lines,

@@ -3561,6 +3561,18 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 			`{"role":"system","content":"","output_config":{"effort":"low"}},` +
 			`{"role":"user","content":[{"type":"text","text":"go on"}]}]}`
 	}
+	// piBody is Pi's shape: the top level pinned to "low" for caching, the active level in a
+	// trailing effort-only message after the newest user turn.
+	piBody := func(model, thinking string, tail string) string {
+		return `{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,"output_config":{"effort":"low"},"messages":[` +
+			`{"role":"user","content":"Review this diff."}` + tail + `]}`
+	}
+	const adaptive = `{"type":"adaptive"}`
+	const xhighMarker = `,{"role":"system","content":[],"output_config":{"effort":"xhigh"}}`
+	const toolLoop = `,{"role":"system","content":[],"output_config":{"effort":"high"}}` +
+		`,{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]}` +
+		`,{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}`
+	const userOnly = `[{"role":"user","content":"Review this diff."}]`
 
 	tests := []struct {
 		name         string
@@ -3569,26 +3581,20 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 		body         string
 		wantKept     bool   // messages[].output_config forwarded verbatim
 		wantMessages string // expected messages array when stripped
+		wantTop      string // expected top-level effort; "" means unchanged
 	}{
 		{
-			name: "vertex opus 5.5 claude code shape", provider: schemas.Vertex, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"),
+			name: "bedrock opus 5 claude code shape", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5", body: claudeCodeBody("global.anthropic.claude-opus-5"),
 			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
 		},
 		{
-			name: "vertex fable 5.1 claude code shape", provider: schemas.Vertex, model: "claude-fable-5-1", body: claudeCodeBody("claude-fable-5-1"),
+			name: "mantle opus 5 claude code shape", provider: schemas.BedrockMantle, model: "anthropic.claude-opus-5", body: claudeCodeBody("anthropic.claude-opus-5"),
 			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
 		},
 		{
-			name: "vertex sonnet 5.5 claude code shape", provider: schemas.Vertex, model: "claude-sonnet-5-5", body: claudeCodeBody("claude-sonnet-5-5"),
-			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
-		},
-		{
-			name: "bedrock opus 5.5 claude code shape", provider: schemas.Bedrock, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"),
-			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
-		},
-		{
-			name: "vertex effort-only system messages dropped whole", provider: schemas.Vertex, model: "claude-opus-5-5", body: effortOnlyBody("claude-opus-5-5"),
+			name: "vertex sonnet 5 effort-only system messages dropped whole, level moves up", provider: schemas.Vertex, model: "claude-sonnet-5", body: effortOnlyBody("claude-sonnet-5"),
 			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":[{"type":"text","text":"ok"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+			wantTop:      "low",
 		},
 		{
 			name: "anthropic opus 4.8 lacks per-turn effort", provider: schemas.Anthropic, model: "claude-opus-4-8", body: claudeCodeBody("claude-opus-4-8"),
@@ -3596,6 +3602,54 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 		},
 		{name: "anthropic opus 5.5 keeps per-message effort", provider: schemas.Anthropic, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"), wantKept: true},
 		{name: "anthropic opus 5.5 keeps effort-only system message", provider: schemas.Anthropic, model: "claude-opus-5-5", body: effortOnlyBody("claude-opus-5-5"), wantKept: true},
+		{name: "vertex opus 5.5 keeps per-message effort", provider: schemas.Vertex, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"), wantKept: true},
+		{name: "vertex fable 5.1 keeps per-message effort", provider: schemas.Vertex, model: "claude-fable-5-1", body: claudeCodeBody("claude-fable-5-1"), wantKept: true},
+		{name: "azure sonnet 5.5 keeps effort-only system message", provider: schemas.Azure, model: "claude-sonnet-5-5", body: effortOnlyBody("claude-sonnet-5-5"), wantKept: true},
+		{name: "bedrock invoke opus 5.5 keeps per-message effort", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5-5", body: claudeCodeBody("global.anthropic.claude-opus-5-5"), wantKept: true},
+		{name: "mantle opus 5.5 keeps per-message effort", provider: schemas.BedrockMantle, model: "anthropic.claude-opus-5-5", body: claudeCodeBody("anthropic.claude-opus-5-5"), wantKept: true},
+		{name: "anthropic haiku 5.5 keeps pi marker", provider: schemas.Anthropic, model: "claude-haiku-5-5", body: piBody("claude-haiku-5-5", adaptive, xhighMarker), wantKept: true},
+		{name: "anthropic fable 5.2 keeps pi marker", provider: schemas.Anthropic, model: "claude-fable-5-2", body: piBody("claude-fable-5-2", adaptive, xhighMarker), wantKept: true},
+		{name: "anthropic mythos 5.2 keeps pi marker", provider: schemas.Anthropic, model: "claude-mythos-5-2", body: piBody("claude-mythos-5-2", adaptive, xhighMarker), wantKept: true},
+		{name: "vertex opus 5.5 keeps pi marker and the pinned top level", provider: schemas.Vertex, model: "claude-opus-5-5", body: piBody("claude-opus-5-5", adaptive, xhighMarker), wantKept: true},
+		{
+			name: "bedrock opus 5 pi marker after the newest user turn sets the reply's effort", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body: piBody("global.anthropic.claude-opus-5", adaptive, xhighMarker), wantMessages: userOnly, wantTop: "xhigh",
+		},
+		{
+			name: "anthropic fable 5 pi marker sets the reply's effort", provider: schemas.Anthropic, model: "claude-fable-5",
+			body: piBody("claude-fable-5", adaptive, xhighMarker), wantMessages: userOnly, wantTop: "xhigh",
+		},
+		{
+			name: "opus 4.6 has no xhigh, so the moved level snaps onto its ladder", provider: schemas.Anthropic, model: "claude-opus-4-6",
+			body: piBody("claude-opus-4-6", adaptive, xhighMarker), wantMessages: userOnly, wantTop: "max",
+		},
+		{
+			name: "marker after an assistant turn waits for the next user turn", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body:         piBody("global.anthropic.claude-opus-5", adaptive, `,{"role":"assistant","content":"ok"},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}`),
+			wantMessages: `[{"role":"user","content":"Review this diff."},{"role":"assistant","content":"ok"}]`,
+		},
+		{
+			name: "tool loop keeps the level set before the loop", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body:         piBody("global.anthropic.claude-opus-5", adaptive, toolLoop+xhighMarker),
+			wantMessages: `[{"role":"user","content":"Review this diff."},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]`,
+			wantTop:      "high",
+		},
+		{
+			name: "tool result with new text counts as a user turn", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body: piBody("global.anthropic.claude-opus-5", adaptive, `,{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]}`+
+				`,{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"also check tests"}]}`+xhighMarker),
+			wantMessages: `[{"role":"user","content":"Review this diff."},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"also check tests"}]}]`,
+			wantTop:      "xhigh",
+		},
+		{
+			name: "thinking disabled keeps the top level", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body: piBody("global.anthropic.claude-opus-5", `{"type":"disabled"}`, xhighMarker), wantMessages: userOnly,
+		},
+		{
+			name: "model without top-level effort gets none", provider: schemas.Anthropic, model: "claude-haiku-4-5",
+			body:         `{"model":"claude-haiku-4-5","max_tokens":1024,"messages":[{"role":"user","content":"Review this diff."}` + xhighMarker + `]}`,
+			wantMessages: userOnly,
+		},
 	}
 
 	for _, tt := range tests {
@@ -3604,7 +3658,10 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
-			wantTop := providerUtils.GetJSONField([]byte(tt.body), "output_config.effort").String()
+			wantTop := tt.wantTop
+			if wantTop == "" {
+				wantTop = providerUtils.GetJSONField([]byte(tt.body), "output_config.effort").String()
+			}
 			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != wantTop {
 				t.Errorf("top-level output_config.effort = %q, want %q; body=%s", got, wantTop, out)
 			}
@@ -3620,6 +3677,26 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("hoist creates output_config and keeps its other fields", func(t *testing.T) {
+		body := `{"model":"claude-fable-5","max_tokens":64,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"messages":[` +
+			`{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"max"}}]}`
+		out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-fable-5")
+		if err != nil {
+			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+		}
+		if got := providerUtils.GetJSONField(out, "output_config").Raw; got != `{"format":{"type":"json_schema","schema":{"type":"object"}},"effort":"max"}` {
+			t.Errorf("output_config = %s", got)
+		}
+		noTop := `{"model":"claude-fable-5","max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"medium"}}]}`
+		out, err = StripUnsupportedFieldsFromRawBody([]byte(noTop), schemas.Anthropic, "claude-fable-5")
+		if err != nil {
+			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+		}
+		if got := providerUtils.GetJSONField(out, "output_config").Raw; got != `{"effort":"medium"}` {
+			t.Errorf("output_config = %s, want the hoisted effort", got)
+		}
+	})
 }
 
 // TestStripUnsupportedFieldsFromRawBody_NoPerMessageWorkWithoutCandidates pins the hot

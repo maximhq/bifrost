@@ -46,6 +46,8 @@ type AccumulatedData struct {
 	ImageGenerationOutput *schemas.BifrostImageGenerationResponse
 	PassthroughOutput     *schemas.BifrostPassthroughResponse // For passthrough streaming
 	FinishReason          *string
+	StopSequence          *string                       // Choice 0's matched custom stop sequence, if the provider reported one
+	StopDetails           *schemas.ResponsesStopDetails // Choice 0's refusal detail, if the provider reported one
 	LogProbs              *schemas.BifrostLogProbs
 	RawResponse           *string
 	RawResponseFormat     schemas.RawResponseFormat // Declared format of RawResponse's frames; empty when no chunk declared one
@@ -82,6 +84,8 @@ type ChatStreamChunk struct {
 	Timestamp          time.Time                              // When chunk was received
 	Delta              *schemas.ChatStreamResponseChoiceDelta // The actual delta content
 	FinishReason       *string                                // If this is the final chunk
+	StopSequence       *string                                // Choice 0's matched custom stop sequence, if reported
+	StopDetails        *schemas.ResponsesStopDetails          // Choice 0's refusal detail, if reported
 	LogProbs           *schemas.BifrostLogProbs               // LogProbs if available
 	TokenUsage         *schemas.BifrostLLMUsage               // Token usage if available
 	ServiceTier        *schemas.BifrostServiceTier            // Served OpenAI tier if available
@@ -91,6 +95,7 @@ type ChatStreamChunk struct {
 	ErrorDetails       *schemas.BifrostError                  // Error if any
 	ChunkIndex         int                                    // Index of the chunk in the stream
 	ChoiceIndex        int                                    // Index of the choice the delta belongs to
+	NoChoice           bool                                   // The event carried no choice (a usage-only frame), so it belongs to none
 	ExtraChoices       []ChatStreamChunk                      // Further choices carried by the same event, if any
 	RawResponse        *string                                // Raw response if available
 	RawResponseFormat  schemas.RawResponseFormat              // Declared format of RawResponse, if any
@@ -443,6 +448,14 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 			Choices: p.Data.responseChoices(chatResponseChoice),
 			Usage:   usage,
 		}
+		if p.Data.StopSequence != nil || p.Data.StopDetails != nil {
+			for i := range chatResp.Choices {
+				if c := &chatResp.Choices[i]; c.Index == 0 && c.ChatNonStreamResponseChoice != nil {
+					c.StopSequence, c.StopDetails = p.Data.StopSequence, p.Data.StopDetails
+					c.StopString = p.Data.StopSequence
+				}
+			}
+		}
 
 		resp.ChatResponse = chatResp
 		resp.ChatResponse.ExtraFields = schemas.BifrostResponseExtraFields{
@@ -473,6 +486,12 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 		if p.Data.TokenUsage != nil {
 			responsesResp.Usage = p.Data.TokenUsage.ToResponsesResponseUsage()
 		}
+		// FinishReason holds the provider stop reason here; "error" marks a failed stream, not a stop.
+		if p.Data.FinishReason != nil && *p.Data.FinishReason != "error" {
+			responsesResp.StopReason = p.Data.FinishReason
+		}
+		responsesResp.StopSequence = p.Data.StopSequence
+		responsesResp.StopDetails = p.Data.StopDetails
 		responsesResp.ExtraFields = schemas.BifrostResponseExtraFields{
 			RequestType:            schemas.ResponsesRequest,
 			Provider:               p.Provider,
@@ -582,5 +601,8 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 		}
 
 	}
+	// The stream's llm.call span is priced from this response, so it keeps the region the
+	// attempt was sent to for the regional processing uplift.
+	resp.ApplyProcessingRegion(p.RoutingInfo.ProcessingRegion)
 	return resp
 }

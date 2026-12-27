@@ -213,15 +213,15 @@
         },
         {
           "folder": "46. Reasoning × Tool-Call Multi-Turn Interleave (criss-cross)",
-          "name": "openai/gpt-5 /v1/responses turn 1: reasoning + tool call captured"
+          "name": "openai/gpt-5.1 /v1/responses turn 1: reasoning + tool call captured"
         },
         {
           "folder": "46. Reasoning × Tool-Call Multi-Turn Interleave (criss-cross)",
-          "name": "openai/gpt-5 /v1/responses turn 2: reasoning replayed across a tool result"
+          "name": "openai/gpt-5.1 /v1/responses turn 2: reasoning replayed across a tool result"
         },
         {
           "folder": "46. Reasoning × Tool-Call Multi-Turn Interleave (criss-cross)",
-          "name": "openai/gpt-5 /v1/responses turn 3: full interleaved history replays cleanly"
+          "name": "openai/gpt-5.1 /v1/responses turn 3: full interleaved history replays cleanly"
         },
         {
           "folder": "46. Reasoning × Tool-Call Multi-Turn Interleave (criss-cross)",
@@ -279,15 +279,15 @@
         },
         {
           "folder": "38. OpenAI Encrypted Reasoning Item ID Round-Trip via Anthropic Surface (#5186 / PR #5192)",
-          "name": "openai/gpt-5 /anthropic/v1/messages streaming carries encrypted reasoning as redacted_thinking block - #5186"
+          "name": "openai/gpt-5.1 /anthropic/v1/messages streaming carries encrypted reasoning as redacted_thinking block - #5186"
         },
         {
           "folder": "38. OpenAI Encrypted Reasoning Item ID Round-Trip via Anthropic Surface (#5186 / PR #5192)",
-          "name": "openai/gpt-5 /anthropic/v1/messages non-streaming preserves encrypted reasoning + captures replay content - #5186"
+          "name": "openai/gpt-5.1 /anthropic/v1/messages non-streaming preserves encrypted reasoning + captures replay content - #5186"
         },
         {
           "folder": "38. OpenAI Encrypted Reasoning Item ID Round-Trip via Anthropic Surface (#5186 / PR #5192)",
-          "name": "openai/gpt-5 /anthropic/v1/messages replay of encrypted reasoning accepted (no item_id mismatch) - #5186"
+          "name": "openai/gpt-5.1 /anthropic/v1/messages replay of encrypted reasoning accepted (no item_id mismatch) - #5186"
         },
         {
           "folder": "42. Cohere Encrypted Reasoning Round-Trip (PR #5982)",
@@ -315,7 +315,7 @@
         },
         {
           "folder": "44. Encrypted Reasoning Fail-Soft (unverifiable payload degrades instead of 400)",
-          "name": "openai/gpt-5-mini /openai/v1/responses unverifiable encrypted reasoning degrades - failsoft"
+          "name": "openai/gpt-5.4-mini /openai/v1/responses unverifiable encrypted reasoning degrades - failsoft"
         },
         {
           "folder": "39. Reasoning/Thinking Multi-Turn Replay — Criss-Cross Expansion",
@@ -349,7 +349,7 @@
       "requests": [
         {
           "folder": "8.1.B Native /v1/responses (Responses shape × all providers)",
-          "name": "openai/gpt-5"
+          "name": "openai/gpt-5.1"
         },
         {
           "folder": "8.1.B Native /v1/responses (Responses shape × all providers)",

@@ -635,9 +635,9 @@ All metrics include your configured `custom_tags` plus automatic tags for:
 - `model` - Model name
 - `method` - Type of request (chat, embedding, etc.)
 - `bifrost_node` - Per-instance identity (`BIFROST_NODE_ID` if set, otherwise `hostname-pid`)
-- plus Bifrost-context tags when available (virtual key, selected key, team, customer, fallback index, complexity tier/mechanism)
+- plus Bifrost-context tags when available (virtual key, selected key, router (`model_router_id`, `model_router_name`), team, customer, fallback index, complexity tier/mechanism)
 
-When a routing rule references `complexity_tier`, two additional tags are set:
+When a [classifier router](/features/routers#classifier-routers) classifies the request, two additional tags are set:
 - `complexity_tier` - The complexity tier the request was classified into: `SIMPLE`, `MEDIUM`, or `COMPLEX` (Datadog normalizes tag values to lowercase, so query as `simple`/`medium`/`complex`)
 - `complexity_mechanism` - How the tier was determined: `semantic`, `decision`, `llm`, `session`, or `skipped` when classification produced no tier
 
@@ -708,7 +708,7 @@ Values captured via `request_headers` are attached to spans regardless of this f
 - Selected key ID and name
 - Team ID and name
 - Customer ID and name
-- Complexity tier and mechanism (only when a routing rule references `complexity_tier`)
+- Complexity tier and mechanism (only when a classifier router classified the request)
 - Retry count and fallback index
 
 ---

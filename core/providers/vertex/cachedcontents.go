@@ -589,5 +589,6 @@ func parseVertexCachedContentError(resp *fasthttp.Response) *schemas.BifrostErro
 	bifrostErr := providerUtils.NewProviderAPIError(message, nil, statusCode, nil, nil)
 	gemini.ApplyRetryInfo(bifrostErr, errorResp.Error.Details)
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }

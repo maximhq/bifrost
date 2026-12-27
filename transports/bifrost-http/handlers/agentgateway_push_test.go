@@ -37,10 +37,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// agentPushStore layers an in-memory push store over the registration store so
-// the ingress route test runs against a push-enabled manager.
+// agentPushStore is an in-memory push store, so the ingress route test runs
+// against a push-enabled manager.
 type agentPushStore struct {
-	agentAuthStore
 	mu         sync.Mutex
 	configs    []schemas.AgentPushConfig
 	deliveries map[string]schemas.AgentPushDelivery
@@ -163,20 +162,12 @@ func TestAgentGatewayPushIngressRoute(t *testing.T) {
 		URL:              "http://client.example/callback",
 		IngressTokenHash: hex.EncodeToString(hash[:]),
 	}}}
-	manager, err := agent.NewManager(
-		context.Background(),
-		store,
-		nil,
-		"",
-		http.DefaultClient,
-		agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, ExternalURLProvider: func() string { return "http://gateway" }},
-	)
-	require.NoError(t, err)
-	defer manager.Close()
-	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "push-fixture", CredentialOrigins: []string{"http://unused"}, AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
+	config := agentTestConfig(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}))
+	manager := newAgentTestClient(t, config, schemas.AgentsConfig{PrivateAllowlist: func() []string { return []string{"127.0.0.1"} }, ExternalURL: func() string { return "http://gateway" }, PushStore: store})
+	_, err := registerTestAgent(config, manager, "push-fixture", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{CredentialOrigins: []string{"http://unused"}})
 	require.NoError(t, err)
 
-	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}), pricingOverrideTestGovernanceManager{})
+	h, err := NewAgentGatewayHandler(&liveAgentManager{config: config, runtime: manager}, config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	r := router.New()
 	// Registered without the Agent Gateway authentication middleware, exactly
@@ -419,7 +410,8 @@ func (s *statusRecordingTransport) last() int {
 // recording downstream callback, a JSON-RPC client and a REST client.
 type configStorePushGateway struct {
 	store       *configstore.RDBConfigStore
-	manager     *agent.Manager
+	config      *lib.Config
+	runtime     *bifrost.Bifrost
 	clients     map[string]*a2aclient.Client
 	restStatus  *statusRecordingTransport
 	upstream    *push.InMemoryPushConfigStore
@@ -446,8 +438,8 @@ type embeddedConfigStore struct {
 }
 
 // startConfigStorePushGatewayWith builds the gateway; with wrapped true the
-// manager receives the config store through embeddedConfigStore instead of
-// the concrete store.
+// agent runtime receives the config store as its push store through
+// embeddedConfigStore instead of the concrete store.
 func startConfigStorePushGatewayWith(t *testing.T, wrapped bool) *configStorePushGateway {
 	t.Helper()
 	ctx := context.Background()
@@ -486,27 +478,27 @@ func startConfigStorePushGatewayWith(t *testing.T, wrapped bool) *configStorePus
 	t.Cleanup(callback.Close)
 	g.callbackURL = callback.URL
 
-	var managerStore agent.Store = rdb
+	var pushStore schemas.AgentPushStore = rdb
 	if wrapped {
-		managerStore = embeddedConfigStore{ConfigStore: rdb}
+		pushStore = embeddedConfigStore{ConfigStore: rdb}
 	}
-	g.manager, err = agent.NewManager(ctx, managerStore, nil, "", http.DefaultClient, agent.ManagerConfig{
-		PrivateAllowlistProvider:  func() []string { return []string{"127.0.0.1"} },
-		ExternalURLProvider:       func() string { return "http://gateway" },
+	g.config = libtest.WithSettings(t, &lib.Config{ConfigStore: rdb}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}})
+	g.runtime = newAgentTestClient(t, g.config, schemas.AgentsConfig{
+		PrivateAllowlist:          func() []string { return []string{"127.0.0.1"} },
+		ExternalURL:               func() string { return "http://gateway" },
 		AllowPrivatePushCallbacks: true,
+		PushStore:                 pushStore,
 	})
-	require.NoError(t, err)
-	t.Cleanup(g.manager.Close)
-	_, err = g.manager.Create(ctx, agent.CreateRequest{Name: "push-store", AllowByDefault: true, CredentialOrigins: []string{upstream.URL}, AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
+	_, err = registerTestAgent(g.config, g.runtime, "push-store", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{AllowByDefault: true, CredentialOrigins: []string{upstream.URL}})
 	require.NoError(t, err)
 
-	protocol, ok := g.manager.ProtocolHandler("push-store")
+	protocol, ok := g.runtime.AgentProtocolHandler("push-store")
 	require.True(t, ok)
 	rpcServer := httptest.NewServer(protocol)
 	t.Cleanup(rpcServer.Close)
 	g.clients["jsonrpc"], err = a2aclient.NewFromEndpoints(ctx, []*a2a.AgentInterface{a2a.NewAgentInterface(rpcServer.URL, a2a.TransportProtocolJSONRPC)}, a2aclient.WithJSONRPCTransport(rpcServer.Client()))
 	require.NoError(t, err)
-	rest, ok := g.manager.RESTHandler("push-store")
+	rest, ok := g.runtime.AgentRESTHandler("push-store")
 	require.True(t, ok)
 	restServer := httptest.NewServer(rest)
 	t.Cleanup(restServer.Close)
@@ -517,7 +509,7 @@ func startConfigStorePushGatewayWith(t *testing.T, wrapped bool) *configStorePus
 		t.Cleanup(func() { _ = client.Destroy() })
 	}
 
-	h, err := NewAgentGatewayHandler(g.manager, localAgentManager{runtime: g.manager}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}), pricingOverrideTestGovernanceManager{})
+	h, err := NewAgentGatewayHandler(&liveAgentManager{config: g.config, runtime: g.runtime}, g.config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterPushIngressRoute(r)
@@ -1070,10 +1062,11 @@ func TestAgentGatewayPushMakesNoVaultCallsForPushColumns(t *testing.T) {
 	require.NoError(t, err)
 	_, err = g.clients["jsonrpc"].ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: explicitTask})
 	require.NoError(t, err)
-	_, _, err = g.manager.ListStoredPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
+	_, _, err = g.runtime.ListAgentPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
 	require.NoError(t, err)
 	require.NoError(t, g.clients["jsonrpc"].DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: explicitTask, ID: explicitConfig}))
-	require.NoError(t, g.manager.Delete(ctx, "push-store"))
+	require.NoError(t, g.config.ConfigStore.DeleteAgentRegistration(ctx, "push-store"))
+	require.NoError(t, (&liveAgentManager{config: g.config, runtime: g.runtime}).RemoveAgentRegistration(ctx, "push-store"))
 	stores, resolves, removes := vault.pushCalls()
 	require.Zero(t, stores, "push secrets must never be written to the vault")
 	require.Zero(t, resolves, "push secrets must never be read from the vault")
@@ -1131,7 +1124,7 @@ func testMetadataReadsLoadNoSecretColumns(t *testing.T, wrapped bool) {
 	_, err = g.clients["jsonrpc"].ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: taskID})
 	require.NoError(t, err)
 	setPhase("management list")
-	_, _, err = g.manager.ListStoredPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
+	_, _, err = g.runtime.ListAgentPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
 	require.NoError(t, err)
 	setPhase("ingress")
 	g.pushEvent(t, upstream, taskID)

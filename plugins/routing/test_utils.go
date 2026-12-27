@@ -12,7 +12,7 @@ type MockGovernance struct {
 	*rules.MockGovernanceStore
 
 	// Access is what ResolveAccess answers with. Nil stands for a request nothing granted anything,
-	// which routing rules see as unscoped.
+	// which routers see as unscoped.
 	Access schemas.Access
 
 	// AllowlistModels records the model passed to each PublishRoutingAllowlist call, in order.

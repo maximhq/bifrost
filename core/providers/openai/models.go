@@ -100,7 +100,8 @@ func ToOpenAIListModelsResponse(response *schemas.BifrostListModelsResponse) *Op
 		return nil
 	}
 	openaiResponse := &OpenAIListModelsResponse{
-		Data: make([]OpenAIModel, 0, len(response.Data)),
+		Object: "list",
+		Data:   make([]OpenAIModel, 0, len(response.Data)),
 	}
 	for _, model := range response.Data {
 		openaiModel := OpenAIModel{
