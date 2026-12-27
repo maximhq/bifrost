@@ -12,6 +12,15 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// DoMeteredPassthroughRequest requests plain events so callers cannot disable usage
+// accounting by negotiating compression. Apply this after all caller and provider headers.
+func DoMeteredPassthroughRequest(ctx *schemas.BifrostContext, client *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response) error {
+	// Set replaces only the first value when a header occurs more than once.
+	req.Header.Del("Accept-Encoding")
+	req.Header.Set("Accept-Encoding", "identity")
+	return DoStreamingRequest(ctx, client, req, resp)
+}
+
 // PassthroughStreamParams configures StreamPassthrough.
 type PassthroughStreamParams struct {
 	StatusCode int

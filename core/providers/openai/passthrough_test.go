@@ -363,3 +363,55 @@ func BenchmarkPassthroughStreamEncoding(b *testing.B) {
 		})
 	}
 }
+
+// TestPassthroughStreamRequestsIdentity checks that caller headers cannot disable usage accounting.
+func TestPassthroughStreamRequestsIdentity(t *testing.T) {
+	const event = "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}` + "\n\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if got := r.Header.Values("Accept-Encoding"); len(got) != 1 || got[0] != "identity" {
+			t.Errorf("Accept-Encoding = %q, want only identity", got)
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(event))
+			_ = gz.Close()
+			return
+		}
+		_, _ = w.Write([]byte(event))
+	}))
+	defer srv.Close()
+	p := NewOpenAIProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: srv.URL, AllowPrivateNetwork: true}}, passthroughTestLogger{})
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		safe  map[string]string
+	}{
+		{"extra", []string{"gzip"}, nil},
+		{"multiple", []string{"gzip", "br"}, nil},
+		{"safe", nil, map[string]string{"Accept-Encoding": "gzip"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+			defer ctx.Cancel()
+			// The HTTP transport collects x-bf-eh-accept-encoding here.
+			ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"accept-encoding": tc.extra})
+			req := &schemas.BifrostPassthroughRequest{Method: "POST", Path: "/responses", Body: []byte(`{"model":"test","stream":true}`), SafeHeaders: tc.safe}
+			ch, err := p.PassthroughStream(ctx, func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return r, e
+			}, nil, schemas.Key{}, req)
+			if err != nil {
+				t.Fatalf("PassthroughStream: %+v", err)
+			}
+			var usage *schemas.BifrostPassthroughUsage
+			for chunk := range ch {
+				if chunk.BifrostError != nil {
+					t.Fatalf("stream error: %+v", chunk.BifrostError)
+				}
+				usage = chunk.BifrostPassthroughResponse.PassthroughUsage
+			}
+			if usage == nil || usage.LLMUsage == nil || usage.LLMUsage.TotalTokens != 8 {
+				t.Errorf("final usage=%+v, want 8 tokens", usage)
+			}
+		})
+	}
+}
