@@ -517,7 +517,7 @@ In this example, instead of using OpenAI's default `/v1/chat/completions` path, 
 }
 ```
 
-Jarbird currently charges a 0% beta markup, capped at OpenRouter list prices. Automatic failover between relays applies only before streaming starts. Ordinary third-party relays can observe prompts and responses. For sensitive requests, send the request header `x-bf-passthrough-extra-params: true` and nest `"provider": { "zdr": true }` under `extra_params` in the request body to pin the request to OpenRouter. See [Jarbird pricing](https://jarbird.com/compare/) and [Jarbird safety notes](https://jarbird.com/safety/) for details.
+Jarbird currently charges a 0% beta markup, capped at OpenRouter list prices. Automatic failover between relays applies only before streaming starts. Ordinary third-party relays can observe prompts and responses. For sensitive requests on `/v1/chat/completions`, pass header `x-bf-passthrough-extra-params: true` with top-level `"provider": { "zdr": true }` (or nest `provider` under `extra_params` when using the `/openai` route) to pin the request to OpenRouter. See [Jarbird pricing](https://jarbird.com/compare/) and [Jarbird safety notes](https://jarbird.com/safety/) for details.
 
 ```bash
 curl --location 'http://localhost:8080/v1/chat/completions' \
@@ -528,9 +528,7 @@ curl --location 'http://localhost:8080/v1/chat/completions' \
     "messages": [
         {"role": "user", "content": "Hello!"}
     ],
-    "extra_params": {
-        "provider": { "zdr": true }
-    }
+    "provider": { "zdr": true }
 }'
 ```
 
