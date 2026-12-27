@@ -491,6 +491,34 @@ When a full URL (with scheme and host) is provided in `request_path_overrides`, 
 
 In this example, instead of using OpenAI's default `/v1/chat/completions` path, requests will be sent to `https://custom-endpoint.example.com/api/v2/chat`.
 
+### Example: Jarbird as an OpenAI-Compatible Provider
+
+[Jarbird](https://jarbird.com/) is an OpenAI-compatible router. A custom provider with the `openai` base type can point at `https://jarbird.com/api/v1`. Because the default OpenAI chat path would add an extra `/v1`, set the path override explicitly:
+
+```json
+{
+    "jarbird": {
+        "keys": [{ "name": "jarbird-key-1", "value": "env.JARBIRD_API_KEY", "models": ["anthropic/claude-sonnet-5.6", "anthropic/claude-opus-5.6"], "weight": 1.0 }],
+        "network_config": {
+            "base_url": "https://jarbird.com/api/v1"
+        },
+        "custom_provider_config": {
+            "base_provider_type": "openai",
+            "allowed_requests": {
+                "chat_completion": true,
+                "chat_completion_stream": true
+            },
+            "request_path_overrides": {
+                "chat_completion": "/chat/completions",
+                "chat_completion_stream": "/chat/completions"
+            }
+        }
+    }
+}
+```
+
+Jarbird currently charges a 0% beta markup, capped at OpenRouter list prices. Automatic failover between relays applies only before streaming starts. Ordinary third-party relays can observe prompts and responses, so for sensitive requests send `provider: { "zdr": true }` to pin them to OpenRouter. See [Jarbird pricing](https://jarbird.com/compare/) and [Jarbird safety notes](https://jarbird.com/safety/) for details.
+
 ### TLS for Self-Signed or Internal Certificates
 
 When connecting to providers with HTTPS endpoints that use self-signed certificates or internal CAs (e.g., air-gapped environments, internal services), you can configure TLS in `network_config`:
