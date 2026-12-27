@@ -395754,7 +395754,7 @@
       ]
     },
     {
-      "name": "496. Metadata user rankings (#11080 / PR #11231)",
+      "name": "600. Metadata user rankings (#11080 / PR #11231)",
       "description": "GET /api/logs/rankings/by-dimension accepts dimension=metadata_user and GET /api/logs/dashboard returns dimension_rankings.metadata_user, ranking requests by the string a caller sends in x-bf-dim-user (stored as metadata.user). The first case sends one cheap openai/gpt-4o-mini chat completion (max_tokens 8) with a label and a session id unique to the run, polls the rankings until the label appears, and pins its name and request count, that the governance user dimension does not list it, and that the dashboard scoped to the session returns exactly that label under metadata_user and not under user. Red before the change: the rankings endpoint answers 400 for an unknown dimension and the dashboard has no metadata_user key. The second case pins that the 400 for an unknown dimension lists metadata_user among the valid values. Numbers, empty strings and missing labels are excluded on every log store backend; those rows are covered by TestJSONFieldDimensionRankings in framework/logstore.",
       "item": [
         {
