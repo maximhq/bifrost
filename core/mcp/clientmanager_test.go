@@ -103,6 +103,143 @@ func TestCreateSTDIOConnectionRejectsEmptyEnvAssignmentName(t *testing.T) {
 	require.Contains(t, err.Error(), "environment variable name is empty")
 }
 
+func TestResolveStdioExecCommand(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		goos        string
+		command     string
+		args        []string
+		resolved    string
+		lookPathErr error
+		wantCommand string
+		wantArgs    []string
+	}{
+		{
+			name:        "windows command resolving to a cmd shim runs through cmd.exe",
+			goos:        "windows",
+			command:     "npx",
+			args:        []string{"-y", "@modelcontextprotocol/server-filesystem", `C:\Users\test\Documents`},
+			resolved:    `C:\Program Files\nodejs\npx.cmd`,
+			wantCommand: "cmd.exe",
+			wantArgs:    []string{"/c", `C:\Program Files\nodejs\npx.cmd`, "-y", "@modelcontextprotocol/server-filesystem", `C:\Users\test\Documents`},
+		},
+		{
+			name:        "windows bat shim with mixed case extension",
+			goos:        "windows",
+			command:     `C:\tools\run-server.Bat`,
+			resolved:    `C:\tools\run-server.Bat`,
+			wantCommand: "cmd.exe",
+			wantArgs:    []string{"/c", `C:\tools\run-server.Bat`},
+		},
+		{
+			name:        "windows uppercase CMD extension keeps arguments with spaces and empty values",
+			goos:        "windows",
+			command:     "server.CMD",
+			args:        []string{"--config", `C:\My Dir\config.json`, ""},
+			resolved:    `C:\tools\server.CMD`,
+			wantCommand: "cmd.exe",
+			wantArgs:    []string{"/c", `C:\tools\server.CMD`, "--config", `C:\My Dir\config.json`, ""},
+		},
+		{
+			name:        "windows shim found in the current directory",
+			goos:        "windows",
+			command:     "npx",
+			args:        []string{"-y", "server"},
+			resolved:    `.\npx.cmd`,
+			lookPathErr: exec.ErrDot,
+			wantCommand: "cmd.exe",
+			wantArgs:    []string{"/c", `.\npx.cmd`, "-y", "server"},
+		},
+		{
+			name:        "windows executable is started as configured",
+			goos:        "windows",
+			command:     "uvx",
+			args:        []string{"mcp-server-fetch"},
+			resolved:    `C:\Users\test\.local\bin\uvx.exe`,
+			wantCommand: "uvx",
+			wantArgs:    []string{"mcp-server-fetch"},
+		},
+		{
+			name:        "windows command without an extension below a dotted directory",
+			goos:        "windows",
+			command:     `C:\tools.v2\server`,
+			args:        []string{"--stdio"},
+			resolved:    `C:\tools.v2\server`,
+			wantCommand: `C:\tools.v2\server`,
+			wantArgs:    []string{"--stdio"},
+		},
+		{
+			name:        "windows cmd.exe is not wrapped again",
+			goos:        "windows",
+			command:     `C:\Windows\System32\CMD.EXE`,
+			args:        []string{"/c", "npx", "-y", "server"},
+			resolved:    `C:\Windows\System32\cmd.exe`,
+			wantCommand: `C:\Windows\System32\CMD.EXE`,
+			wantArgs:    []string{"/c", "npx", "-y", "server"},
+		},
+		{
+			name:        "windows bare cmd is not wrapped again",
+			goos:        "windows",
+			command:     "cmd",
+			args:        []string{"/c", "npx", "-y", "server"},
+			resolved:    `C:\Windows\System32\cmd.exe`,
+			wantCommand: "cmd",
+			wantArgs:    []string{"/c", "npx", "-y", "server"},
+		},
+		{
+			name:        "windows command that does not resolve is left for the start to report",
+			goos:        "windows",
+			command:     "missing-server",
+			args:        []string{"--stdio"},
+			lookPathErr: exec.ErrNotFound,
+			wantCommand: "missing-server",
+			wantArgs:    []string{"--stdio"},
+		},
+		{
+			name:        "linux command is unchanged",
+			goos:        "linux",
+			command:     "npx",
+			args:        []string{"-y", "server"},
+			resolved:    "/usr/local/bin/npx.cmd",
+			wantCommand: "npx",
+			wantArgs:    []string{"-y", "server"},
+		},
+		{
+			name:        "darwin bat command is unchanged",
+			goos:        "darwin",
+			command:     "run-server.bat",
+			args:        []string{"--stdio"},
+			resolved:    "/opt/tools/run-server.bat",
+			wantCommand: "run-server.bat",
+			wantArgs:    []string{"--stdio"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			originalArgs := append([]string(nil), tt.args...)
+			lookPath := func(command string) (string, error) {
+				assert.Equal(t, tt.command, command)
+				return tt.resolved, tt.lookPathErr
+			}
+
+			command, args := resolveStdioExecCommand(tt.goos, tt.command, tt.args, lookPath)
+
+			assert.Equal(t, tt.wantCommand, command)
+			assert.Equal(t, tt.wantArgs, args)
+			assert.Equal(t, originalArgs, tt.args, "configured arguments must not be modified")
+			if len(args) > 0 && len(tt.args) > 0 {
+				args[len(args)-1] = "changed"
+				assert.Equal(t, originalArgs, tt.args, "returned arguments must not share storage with the configured ones")
+			}
+		})
+	}
+}
+
 // TestAcquireClientConn_DropsTheDiscoveryOfACallerWhoMustSignInAgain: a caller
 // whose credential turns out to need sign-in keeps no discovery, so their next
 // request offers the client's connect tool rather than tools that cannot be
@@ -915,6 +1052,112 @@ func TestAWSSigV4SSEStreamRedirect_LogsNoURL(t *testing.T) {
 	for _, text := range []string{err.Error(), logs.String(), recorder.all()} {
 		assert.NotContains(t, text, marker)
 	}
+}
+
+// TestAFailedConnectNamesNoURL checks that a client whose server cannot be reached fails with an error,
+// and logs, that hold neither the path nor the query of its URL, where a server's key can be.
+func TestAFailedConnectNamesNoURL(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, kind := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeHTTP} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			config := &schemas.MCPClientConfig{
+				ID: "client-unreachable-" + string(kind), Name: "unreachable_" + string(kind), AuthType: schemas.MCPAuthTypeNone, ConnectionType: kind,
+				ConnectionString: schemas.NewSecretVar(gone.URL + "/s/" + marker + "/mcp?key=" + marker), ToolsToExecute: schemas.WhiteList{"*"},
+				NeedsSessionStickiness: schemas.Ptr(true),
+			}
+			recorder := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := m.AddClient(ctx, config.ID)
+			require.Error(t, err)
+			for _, text := range []string{err.Error(), recorder.all()} {
+				assert.NotContains(t, text, marker)
+			}
+		})
+	}
+}
+
+// TestAServerGoneAfterConnectNamesNoURL: once a connected server is gone, a tool call, a prompt, a
+// resource read and a ping fail without the URL's path or query in their error or in a log line.
+func TestAServerGoneAfterConnectNamesNoURL(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	for _, kind := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeHTTP} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			upstream := server.NewMCPServer("s", "1.0.0", server.WithToolCapabilities(true), server.WithPromptCapabilities(true), server.WithResourceCapabilities(true, true))
+			upstream.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				return mcpgo.NewToolResultText("hi"), nil
+			})
+			upstream.AddPrompt(mcpgo.NewPrompt("p"), func(context.Context, mcpgo.GetPromptRequest) (*mcpgo.GetPromptResult, error) {
+				return mcpgo.NewGetPromptResult("d", nil), nil
+			})
+			upstream.AddResource(mcpgo.NewResource("x://r", "r"), func(context.Context, mcpgo.ReadResourceRequest) ([]mcpgo.ResourceContents, error) {
+				return nil, nil
+			})
+			var handler http.Handler = server.NewStreamableHTTPServer(upstream, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20250618))
+			path := "/s/" + marker + "/mcp?key=" + marker
+			if kind == schemas.MCPConnectionTypeSSE {
+				handler, path = server.NewSSEServer(upstream, server.WithStaticBasePath("/s/"+marker)), "/s/"+marker+"/sse"
+			}
+			ts := httptest.NewServer(handler)
+			config := &schemas.MCPClientConfig{
+				ID: "client-gone-" + string(kind), Name: "srv", AuthType: schemas.MCPAuthTypeNone, ConnectionType: kind,
+				ConnectionString: schemas.NewSecretVar(ts.URL + path), ToolsToExecute: schemas.WhiteList{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
+			}
+			recorder := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			require.NoError(t, m.AddClient(context.Background(), config.ID))
+			request := func() *schemas.BifrostContext {
+				return schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+			}
+			call := &schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("srv-echo"), Arguments: "{}"}}
+			_, bErr := m.ExecuteChatTool(request(), call)
+			require.Nil(t, bErr)
+			require.NoError(t, ts.Listener.Close())
+			ts.CloseClientConnections()
+
+			_, bErr = m.ExecuteChatTool(request(), call)
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "tool call")
+			_, bErr = m.GetPrompt(request(), "srv-p", nil)
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "prompt")
+			_, bErr = m.ReadResource(request(), "x://r")
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "resource")
+			if kind == schemas.MCPConnectionTypeHTTP { // at the protocol version the SSE server negotiates, a ping sends nothing
+				m.mu.RLock()
+				conn := m.clientMap[config.ID].Conn
+				m.mu.RUnlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				err := m.runPingWithHooks(ctx, conn, "srv")
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), marker, "ping")
+			}
+			assert.NotContains(t, recorder.all(), marker, "logs")
+		})
+	}
+}
+
+// TestAURLThatDoesNotParseIsNotQuoted: verifying a client whose URL does not parse fails without the URL.
+func TestAURLThatDoesNotParseIsNotQuoted(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	config := &schemas.MCPClientConfig{ID: "client-bad-url", Name: "bad", AuthType: schemas.MCPAuthTypePerUserHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1/%zz?key=" + marker), ToolsToExecute: schemas.WhiteList{"*"}}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	_, err := m.VerifyHeadersConnection(context.Background(), config, map[string]string{"X": "y"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), marker)
+	_, err = m.VerifyPerUserOAuthConnection(context.Background(), config, "token")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), marker)
 }
 
 // syncBuffer is a bytes.Buffer safe for concurrent writes and reads.

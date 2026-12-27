@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -225,7 +226,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			}
 			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
-				return fmt.Errorf("failed to create HTTP transport: %w", err)
+				return fmt.Errorf("failed to create HTTP transport: %w", network.WithoutURL(err))
 			}
 			request := initRequest
 			perCallTransport := signerSafeTransport(config, httpTransport)
@@ -235,7 +236,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			} else {
 				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
-			if err := tempClient.Start(ctx); err != nil {
+			if err := network.WithoutURL(tempClient.Start(ctx)); err != nil {
 				return err
 			}
 
@@ -1306,7 +1307,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		}
 		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
+			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", network.WithoutURL(err))
 		}
 		return signerSafeTransport(config, sseTransport), nil
 	}
@@ -1316,7 +1317,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	}
 	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
+		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", network.WithoutURL(err))
 	}
 	return signerSafeTransport(config, httpTransport), nil
 }
@@ -1366,6 +1367,52 @@ func stdioCommandError(config *schemas.MCPClientConfig) error {
 		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
 	}
 	return nil
+}
+
+// resolveStdioExecCommand returns the command and arguments to start a stdio
+// client's process with. On Windows a command that resolves to a .cmd or .bat
+// file (the shims package managers install for tools such as npx) cannot be
+// started directly, so it is run through cmd.exe /c with the resolved path and
+// the configured arguments unchanged. Every other command is returned as
+// configured, including a command that already names cmd.exe and one that does
+// not resolve, so starting it reports the same result as before. The returned
+// arguments never share storage with args.
+func resolveStdioExecCommand(goos, command string, args []string, lookPath func(string) (string, error)) (string, []string) {
+	if goos != "windows" {
+		return command, slices.Clone(args)
+	}
+	if base := stdioCommandBase(command); strings.EqualFold(base, "cmd") || strings.EqualFold(base, "cmd.exe") {
+		return command, slices.Clone(args)
+	}
+	// A resolved path is used even when lookPath also reports an error, as it
+	// does for a command found in the current directory (exec.ErrDot).
+	resolved, _ := lookPath(command)
+	if ext := stdioCommandExt(resolved); !strings.EqualFold(ext, ".cmd") && !strings.EqualFold(ext, ".bat") {
+		return command, slices.Clone(args)
+	}
+	wrapped := make([]string, 0, len(args)+2)
+	wrapped = append(wrapped, "/c", resolved)
+	wrapped = append(wrapped, args...)
+	return "cmd.exe", wrapped
+}
+
+// stdioCommandBase returns the final element of a command path, treating both
+// / and \ as separators so a Windows path is read the same on every platform.
+func stdioCommandBase(command string) string {
+	if i := strings.LastIndexAny(command, `/\`); i >= 0 {
+		return command[i+1:]
+	}
+	return command
+}
+
+// stdioCommandExt returns the extension of a command path's final element,
+// including the dot, or "" when it has none.
+func stdioCommandExt(command string) string {
+	base := stdioCommandBase(command)
+	if i := strings.LastIndex(base, "."); i > 0 {
+		return base[i:]
+	}
+	return ""
 }
 
 // VerifyPerUserOAuthConnection creates a temporary MCP connection using the
@@ -1453,7 +1500,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -1642,7 +1689,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -3090,6 +3137,26 @@ func (m *MCPManager) RegisterTool(name, description string, toolFunction MCPTool
 // CONNECTION HELPER METHODS
 // ============================================================================
 
+// startWithin runs start with a context that lives as long as parent, as the event stream or the
+// subprocess it opens needs, and cancels that context when start has not returned within limit, so a
+// server that takes the connection and never answers fails the dial rather than holding it open.
+// A start that failed by itself after the limit keeps its error, which decides whether it is retried.
+func startWithin(parent context.Context, limit time.Duration, start func(ctx context.Context) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(limit, cancel)
+	err := start(ctx)
+	if !timer.Stop() {
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return fmt.Errorf("no answer within %s: %w", limit, err)
+	}
+	if err != nil {
+		cancel()
+	}
+	return err
+}
+
 // connectToMCPClient establishes a connection to an external MCP server and
 // registers its available tools with the manager. Uses exponential backoff
 // retry logic (5 retries, 1-30 seconds) for connection establishment.
@@ -3356,22 +3423,15 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 					return fmt.Errorf("unknown connection type: %s", config.ConnectionType)
 				}
 				if createErr != nil {
-					return createErr
+					return network.WithoutURL(createErr)
 				}
-				// Create per-attempt timeout context for Start operation
-				// Each attempt has a deadline to prevent indefinite hangs
-				var perAttemptCtx context.Context
 				if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-					// For STDIO/SSE: use longLivedCtx directly without additional timeout
-					// The subprocess needs the context to stay valid for the entire connection lifetime
-					// Do NOT defer cancel - the context manages the subprocess lifetime.
-					perAttemptCtx = longLivedCtx
-					m.logger.Debug("%s [%s] Starting transport...", MCPLogPrefix, config.Name)
-				} else {
-					// HTTP already has timeout
-					perAttemptCtx = ctx
+					// The event stream and the subprocess live on the context Start is given, so
+					// only the start itself is bounded.
+					return network.WithoutURL(startWithin(longLivedCtx, MCPClientConnectionEstablishTimeout, externalClient.Start))
 				}
-				return externalClient.Start(perAttemptCtx)
+				// HTTP already has timeout
+				return network.WithoutURL(externalClient.Start(ctx))
 			},
 			transportRetryConfig,
 			m.logger,
@@ -4447,8 +4507,10 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 		}
 	}
 
-	// Create STDIO transport
-	stdioTransport := transport.NewStdio(cmd, config.StdioConfig.Envs, args...)
+	// Create STDIO transport. On Windows a command resolving to a .cmd/.bat
+	// shim is started through cmd.exe; cmdString keeps the configured form.
+	execCmd, execArgs := resolveStdioExecCommand(runtime.GOOS, cmd, args, exec.LookPath)
+	stdioTransport := transport.NewStdio(execCmd, config.StdioConfig.Envs, execArgs...)
 
 	// Prepare connection info
 	connectionInfo := &schemas.MCPClientConnectionInfo{
