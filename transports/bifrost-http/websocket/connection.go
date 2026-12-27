@@ -101,6 +101,11 @@ func (c *UpstreamConn) Provider() schemas.ModelProvider {
 	return c.provider
 }
 
+// Endpoint returns the URL the connection was dialed to.
+func (c *UpstreamConn) Endpoint() string {
+	return c.endpoint
+}
+
 // KeyID returns the API key ID used for this connection.
 func (c *UpstreamConn) KeyID() string {
 	return c.keyID

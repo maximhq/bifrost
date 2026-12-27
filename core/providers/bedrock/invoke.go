@@ -1997,7 +1997,12 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 			break
 		}
 	}
-	result.StopReason = anthropicInvokeTerminalStopReason(resp, hasToolUse)
+	stopReason := anthropicInvokeTerminalStopReason(resp, hasToolUse)
+	if stopReason == string(anthropic.AnthropicStopReasonEndTurn) && resp.StopSequence != nil && !invokeGuardrailIntervened(resp) {
+		stopReason = string(anthropic.AnthropicStopReasonStopSequence)
+		result.StopSequence = resp.StopSequence
+	}
+	result.StopReason = stopReason
 	result.StopDetails = resp.StopDetails
 
 	// Usage
@@ -2565,10 +2570,18 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		// Emit message_delta + message_stop as two separate events
 		stopReason := anthropicInvokeTerminalStopReason(resp.Response, lookupBedrockInvokeStreamState(ctx).hasToolUse())
 
+		// A matched sequence turns end_turn into stop_sequence, as InvokeModel reports it.
+		var stopSequence interface{}
+		if stopReason == string(anthropic.AnthropicStopReasonEndTurn) && resp.Response != nil && resp.Response.StopSequence != nil &&
+			(resp.Response.StopReason == nil || *resp.Response.StopReason != bedrockStopReasonGuardrailIntervened) {
+			stopReason = string(anthropic.AnthropicStopReasonStopSequence)
+			stopSequence = *resp.Response.StopSequence
+		}
+
 		// Build message_delta event
 		delta := map[string]interface{}{
 			"stop_reason":   stopReason,
-			"stop_sequence": nil,
+			"stop_sequence": stopSequence,
 		}
 		if resp.Response != nil && resp.Response.StopDetails != nil {
 			delta["stop_details"] = resp.Response.StopDetails

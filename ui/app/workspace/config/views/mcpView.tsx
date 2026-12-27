@@ -134,7 +134,9 @@ export default function MCPView() {
 			!codeModeLimitsEqual(localConfig.mcp_code_mode_limits, config.mcp_code_mode_limits) ||
 			localConfig.mcp_disable_auto_tool_inject !== (config.mcp_disable_auto_tool_inject ?? false) ||
 			localConfig.mcp_enable_temp_token_auth !== (config.mcp_enable_temp_token_auth ?? false) ||
+			(localConfig.mcp_last_user_credential ?? false) !== (config.mcp_last_user_credential ?? false) ||
 			!stringListEquals(localConfig.mcp_oauth_private_allowlist, config.mcp_oauth_private_allowlist) ||
+			!stringListEquals(localConfig.mcp_oauth_return_url_allowlist, config.mcp_oauth_return_url_allowlist) ||
 			clientURLChanged ||
 			clientMetadataURLChanged ||
 			(localConfig.mcp_oauth_client_name ?? "") !== (config.mcp_oauth_client_name ?? "") ||
@@ -227,8 +229,19 @@ export default function MCPView() {
 		}));
 	}, []);
 
+	const handleLastUserCredentialChange = useCallback((checked: boolean) => {
+		setLocalConfig((prev) => ({
+			...prev,
+			mcp_last_user_credential: checked,
+		}));
+	}, []);
+
 	const handleOAuthPrivateAllowlistChange = useCallback((value: string[]) => {
 		setLocalConfig((prev) => ({ ...prev, mcp_oauth_private_allowlist: value }));
+	}, []);
+
+	const handleOAuthReturnURLAllowlistChange = useCallback((value: string[]) => {
+		setLocalConfig((prev) => ({ ...prev, mcp_oauth_return_url_allowlist: value }));
 	}, []);
 
 	const handleClientURLChange = useCallback((value: SecretVar) => {
@@ -529,6 +542,23 @@ export default function MCPView() {
 					/>
 				</div>
 
+				{/* Last signed-in user's credential default */}
+				<div className="flex items-center justify-between space-x-2 rounded-sm border p-4">
+					<div className="space-y-0.5">
+						<label htmlFor="mcp-last-user-credential" className="text-sm font-medium">
+							{t("mcpSettings.lastUserCredential")}
+						</label>
+						<p className="text-muted-foreground text-sm">{t("mcpSettings.lastUserCredentialHelp")}</p>
+					</div>
+					<Switch
+						id="mcp-last-user-credential"
+						checked={localConfig.mcp_last_user_credential ?? false}
+						onCheckedChange={handleLastUserCredentialChange}
+						disabled={!hasSettingsUpdateAccess}
+						data-testid="mcp-last-user-credential-default-switch"
+					/>
+				</div>
+
 				{/* OAuth Private Network Allowlist */}
 				<div className="space-y-2 rounded-sm border p-4">
 					<div className="space-y-0.5">
@@ -553,6 +583,33 @@ export default function MCPView() {
 						placeholder={t("mcpSettings.oauthPrivateAllowlistPlaceholder")}
 						value={localConfig.mcp_oauth_private_allowlist ?? []}
 						onValueChange={handleOAuthPrivateAllowlistChange}
+						readOnly={!hasSettingsUpdateAccess}
+					/>
+				</div>
+
+				{/* OAuth Return URL Allowlist */}
+				<div className="space-y-2 rounded-sm border p-4">
+					<div className="space-y-0.5">
+						<label htmlFor="mcp-oauth-return-url-allowlist" className="text-sm font-medium">
+							{t("mcpSettings.oauthReturnUrlAllowlist")}
+						</label>
+						<p className="text-muted-foreground text-sm">
+							<Trans
+								t={t}
+								i18nKey="mcpSettings.oauthReturnUrlAllowlistHelp"
+								components={{
+									code0: <code className="text-xs" />,
+									code1: <code className="text-xs" />,
+								}}
+							/>
+						</p>
+					</div>
+					<TagInput
+						id="mcp-oauth-return-url-allowlist"
+						data-testid="mcp-oauth-return-url-allowlist-input"
+						placeholder={t("mcpSettings.oauthReturnUrlAllowlistPlaceholder")}
+						value={localConfig.mcp_oauth_return_url_allowlist ?? []}
+						onValueChange={handleOAuthReturnURLAllowlistChange}
 						readOnly={!hasSettingsUpdateAccess}
 					/>
 				</div>

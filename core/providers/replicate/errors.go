@@ -28,5 +28,6 @@ func parseReplicateError(resp *fasthttp.Response) *schemas.BifrostError {
 	}
 
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }

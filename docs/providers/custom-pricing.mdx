@@ -319,6 +319,8 @@ Any field you set (including `0`) is applied as an override; omitted fields are 
 | `output_cost_per_token_ultrafast` | Output token cost for ultrafast requests |
 | `input_cost_per_token_flex` | Input token cost for flex requests |
 | `output_cost_per_token_flex` | Output token cost for flex requests |
+| `input_cost_per_token_deferred` | Input token cost for deferred requests (Vertex Interactions `service_tier: "deferred"`); falls back to the standard input rate for the request's context size when unset |
+| `output_cost_per_token_deferred` | Output token cost for deferred requests; falls back to the standard output rate for the request's context size when unset |
 | `input_cost_per_token_decisions` | Input token cost for decision requests, flat across the context window (no tiering). Always wins over `input_cost_per_token`, whether it comes from the datasheet or an override; `input_cost_per_token` is only the fallback when no decision rate is set. Cached decision tokens are priced at `cache_read_input_token_cost` and `cache_creation_input_token_cost`, flat beside a decision rate, or at the decision rate when the row has no cache rate |
 | `output_cost_per_token_decisions` | Output token cost for decision requests, flat across the context window (no tiering). Always wins over `output_cost_per_token`, whether it comes from the datasheet or an override; `output_cost_per_token` is only the fallback when no decision rate is set |
 | `input_cost_per_token_fast` | Input token cost for fast-mode requests (flat across the full context window - no tiering) |
@@ -337,6 +339,8 @@ Any field you set (including `0`) is applied as an override; omitted fields are 
 | `input_cost_per_token_above_200k_tokens_priority` | Input cost above 200k context for priority requests |
 | `output_cost_per_token_above_200k_tokens` | Output cost above 200k context |
 | `output_cost_per_token_above_200k_tokens_priority` | Output cost above 200k context for priority requests |
+| `input_cost_per_token_above_200k_tokens_deferred` | Input cost above 200k context for deferred requests |
+| `output_cost_per_token_above_200k_tokens_deferred` | Output cost above 200k context for deferred requests |
 | `input_cost_per_token_above_272k_tokens` | Input cost above 272k context |
 | `input_cost_per_token_above_272k_tokens_priority` | Input cost above 272k context for priority requests |
 | `input_cost_per_token_flex_above_272k_tokens` | Input cost above 272k context for flex requests |
@@ -356,9 +360,11 @@ Any field you set (including `0`) is applied as an override; omitted fields are 
 | `cache_creation_input_token_cost_above_200k_tokens` | Cache creation above 200k context |
 | `cache_read_input_token_cost_above_200k_tokens` | Cache read above 200k context |
 | `cache_read_input_token_cost_above_200k_tokens_priority` | Cache read above 200k context for priority requests |
+| `cache_read_input_token_cost_above_200k_tokens_deferred` | Cache read above 200k context for deferred requests |
 | `cache_read_input_token_cost_priority` | Priority cache read cost |
 | `cache_read_input_token_cost_ultrafast` | Ultrafast cache read cost |
 | `cache_read_input_token_cost_flex` | Flex cache read cost |
+| `cache_read_input_token_cost_deferred` | Deferred cache read cost |
 | `cache_read_input_token_cost_above_272k_tokens` | Cache read above 272k context |
 | `cache_read_input_token_cost_above_272k_tokens_priority` | Cache read above 272k context for priority requests |
 | `cache_read_input_token_cost_flex_above_272k_tokens` | Cache read above 272k context for flex requests |
@@ -495,6 +501,8 @@ Bifrost bills Azure Voice Live avatars. An avatar's time runs from its start (`s
 | `input_cost_per_query` | Cost per rerank query. One query covers up to 100 document chunks, so a larger request bills as several. Does not apply to Vertex, which bills content-size-derived ranking units |
 | `code_interpreter_cost_per_session` | Cost per container session, on the `container` and `container-<memory>` models. Billed on explicit container creates and on containers a request starts through a code interpreter, hosted shell or code execution tool |
 | `inference_geo_us_multiplier` | Data-residency cost multiplier applied when a request is served from a US inference region |
+| `regional_processing_uplift_multiplier_us` | Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests sent to the provider's US processing region. Flat fees are not scaled. Bifrost applies it when an OpenAI provider's `base_url` is `https://us.api.openai.com`. For a US-served request it takes precedence over `inference_geo_us_multiplier` |
+| `regional_processing_uplift_multiplier_eu` | Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests sent to the provider's EU processing region. Flat fees are not scaled. Bifrost applies it when an OpenAI provider's `base_url` is `https://eu.api.openai.com` |
 | `cost_per_request` | Flat fee added once per billed request, on top of any usage-based cost |
 
 ### OCR costs

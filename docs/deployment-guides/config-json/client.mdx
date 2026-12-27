@@ -73,6 +73,7 @@ When Bifrost acts as an OAuth client to upstream MCP servers, the `redirect_uri`
 | `mcp_oauth_client_name` | string | `Bifrost MCP Gateway` | Name upstream MCP servers show for Bifrost on their consent screens. See [client name, website and logo](/mcp/auth/oauth#client-name-website-and-logo) |
 | `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown next to that name. When unset, Bifrost's own public URL is used |
 | `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown next to that name. When unset, no logo is sent |
+| `mcp_oauth_return_url_allowlist` | array of strings | `[]` | Origins of your own pages an MCP OAuth sign-in may return the browser to. See [returning to your own page after sign-in](/mcp/auth/oauth#returning-to-your-own-page-after-sign-in) |
 
 `mcp_external_client_url` supports env var syntax (`"env.MY_VAR"`). When unset, it falls back to the incoming `Host` header. The name, website and logo are plain strings.
 

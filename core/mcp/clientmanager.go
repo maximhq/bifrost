@@ -225,7 +225,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			}
 			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
-				return fmt.Errorf("failed to create HTTP transport: %w", err)
+				return fmt.Errorf("failed to create HTTP transport: %w", network.WithoutURL(err))
 			}
 			request := initRequest
 			perCallTransport := signerSafeTransport(config, httpTransport)
@@ -235,7 +235,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			} else {
 				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
-			if err := tempClient.Start(ctx); err != nil {
+			if err := network.WithoutURL(tempClient.Start(ctx)); err != nil {
 				return err
 			}
 
@@ -1306,7 +1306,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		}
 		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
+			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", network.WithoutURL(err))
 		}
 		return signerSafeTransport(config, sseTransport), nil
 	}
@@ -1316,7 +1316,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	}
 	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
+		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", network.WithoutURL(err))
 	}
 	return signerSafeTransport(config, httpTransport), nil
 }
@@ -1453,7 +1453,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -1642,7 +1642,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -1745,11 +1745,22 @@ func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *sche
 		cancel()
 	}()
 	ctx = discoveryCtx
-	headers, err := m.credStore.AdminConnectionHeaders(ctx, config)
-	if err != nil {
+	// last_user_credential: a stand-in sign-in the MCP server rejects is followed by the one before it.
+	var discovery *schemas.MCPDiscovery
+	tried := false
+	err := m.credStore.TryAdminConnectionHeaders(ctx, config, func(headers http.Header) (bool, error) {
+		tried = true
+		var discErr error
+		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList)
+		return discErr != nil && isAuthFailureErrorText(discErr.Error()), discErr
+	})
+	if err != nil && !tried {
 		return nil, fmt.Errorf("failed to resolve admin credential: %w", err)
 	}
-	return m.discoverWithHeaders(ctx, config, headers, eachList)
+	if err != nil {
+		return nil, err
+	}
+	return discovery, nil
 }
 
 // discoverWithHeaders runs the one-shot connect-discover-close cycle with a
@@ -3079,6 +3090,26 @@ func (m *MCPManager) RegisterTool(name, description string, toolFunction MCPTool
 // CONNECTION HELPER METHODS
 // ============================================================================
 
+// startWithin runs start with a context that lives as long as parent, as the event stream or the
+// subprocess it opens needs, and cancels that context when start has not returned within limit, so a
+// server that takes the connection and never answers fails the dial rather than holding it open.
+// A start that failed by itself after the limit keeps its error, which decides whether it is retried.
+func startWithin(parent context.Context, limit time.Duration, start func(ctx context.Context) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(limit, cancel)
+	err := start(ctx)
+	if !timer.Stop() {
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return fmt.Errorf("no answer within %s: %w", limit, err)
+	}
+	if err != nil {
+		cancel()
+	}
+	return err
+}
+
 // connectToMCPClient establishes a connection to an external MCP server and
 // registers its available tools with the manager. Uses exponential backoff
 // retry logic (5 retries, 1-30 seconds) for connection establishment.
@@ -3345,22 +3376,15 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 					return fmt.Errorf("unknown connection type: %s", config.ConnectionType)
 				}
 				if createErr != nil {
-					return createErr
+					return network.WithoutURL(createErr)
 				}
-				// Create per-attempt timeout context for Start operation
-				// Each attempt has a deadline to prevent indefinite hangs
-				var perAttemptCtx context.Context
 				if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-					// For STDIO/SSE: use longLivedCtx directly without additional timeout
-					// The subprocess needs the context to stay valid for the entire connection lifetime
-					// Do NOT defer cancel - the context manages the subprocess lifetime.
-					perAttemptCtx = longLivedCtx
-					m.logger.Debug("%s [%s] Starting transport...", MCPLogPrefix, config.Name)
-				} else {
-					// HTTP already has timeout
-					perAttemptCtx = ctx
+					// The event stream and the subprocess live on the context Start is given, so
+					// only the start itself is bounded.
+					return network.WithoutURL(startWithin(longLivedCtx, MCPClientConnectionEstablishTimeout, externalClient.Start))
 				}
-				return externalClient.Start(perAttemptCtx)
+				// HTTP already has timeout
+				return network.WithoutURL(externalClient.Start(ctx))
 			},
 			transportRetryConfig,
 			m.logger,
@@ -4039,7 +4063,9 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 	}
 	switch v := t.(type) {
 	case *transport.SSE:
-		return &signedSSETransport{SSE: v}
+		signed := &signedSSETransport{SSE: v}
+		v.SetConnectionLostHandler(signed.connectionLost)
+		return signed
 	case *transport.StreamableHTTP:
 		return &signedStreamableHTTPTransport{StreamableHTTP: v}
 	}
@@ -4047,11 +4073,43 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 }
 
 // signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
-type signedSSETransport struct{ *transport.SSE }
+// The signer ends the stream with utils.ErrAWSSigV4OriginMismatch when the server
+// advertises its message endpoint on another origin; a start waiting for that endpoint
+// then fails at once with the refusal instead of waiting until mcp-go's endpoint timeout.
+type signedSSETransport struct {
+	*transport.SSE
+	lost     atomic.Pointer[func(error)]             // the handler SetConnectionLostHandler set
+	starting atomic.Pointer[context.CancelCauseFunc] // cancels the start in flight
+}
 
-// Start starts the stream, reporting a signer error without its URL.
+// Start starts the stream, reporting a signer error without its URL, and the signer's
+// refusal of the advertised endpoint as utils.ErrAWSSigV4OriginMismatch.
 func (t *signedSSETransport) Start(ctx context.Context) error {
-	return utils.StripSignerRequestURL(t.SSE.Start(ctx))
+	// The stream runs under the start's context, so it is cancelled only by a refusal.
+	startCtx, cancel := context.WithCancelCause(ctx)
+	t.starting.Store(&cancel)
+	err := t.SSE.Start(startCtx)
+	t.starting.Store(nil)
+	if err != nil {
+		if cause := context.Cause(startCtx); errors.Is(cause, utils.ErrAWSSigV4OriginMismatch) {
+			return utils.ErrAWSSigV4OriginMismatch
+		}
+	}
+	return utils.StripSignerRequestURL(err)
+}
+
+// connectionLost passes the stream's error on without a signer URL, failing a start in
+// flight when the signer refused the advertised endpoint.
+func (t *signedSSETransport) connectionLost(err error) {
+	err = utils.StripSignerRequestURL(err)
+	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+		if cancel := t.starting.Load(); cancel != nil {
+			(*cancel)(utils.ErrAWSSigV4OriginMismatch)
+		}
+	}
+	if handler := t.lost.Load(); handler != nil {
+		(*handler)(err)
+	}
 }
 
 // SendRequest posts request, reporting a signer error without its URL.
@@ -4067,7 +4125,11 @@ func (t *signedSSETransport) SendNotification(ctx context.Context, notification 
 
 // SetConnectionLostHandler hands handler the stream's errors without a signer URL.
 func (t *signedSSETransport) SetConnectionLostHandler(handler func(error)) {
-	t.SSE.SetConnectionLostHandler(func(err error) { handler(utils.StripSignerRequestURL(err)) })
+	if handler == nil {
+		t.lost.Store(nil)
+		return
+	}
+	t.lost.Store(&handler)
 }
 
 // signedStreamableHTTPTransport is an aws_sigv4 client's streamable HTTP transport; see
@@ -4383,23 +4445,27 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 
 	cmdString := fmt.Sprintf("%s %s", cmd, strings.Join(args, " "))
 
-	// Check referenced environment variables are set. Inline KEY=value
-	// assignments are passed directly to the stdio transport.
+	// Resolve references without changing the stored config. Bare names are
+	// invalid in a Windows subprocess environment.
+	envs := make([]string, 0, len(config.StdioConfig.Envs))
 	for _, env := range config.StdioConfig.Envs {
 		envName, _, hasInlineValue := strings.Cut(env, "=")
 		if envName == "" {
 			return nil, nil, misconfiguredError{fmt.Errorf("environment variable name is empty for MCP client %s", config.Name)}
 		}
 		if hasInlineValue {
+			envs = append(envs, env)
 			continue
 		}
-		if os.Getenv(envName) == "" {
+		value := os.Getenv(envName)
+		if value == "" {
 			return nil, nil, misconfiguredError{fmt.Errorf("environment variable %s is not set for MCP client %s", envName, config.Name)}
 		}
+		envs = append(envs, envName+"="+value)
 	}
 
 	// Create STDIO transport
-	stdioTransport := transport.NewStdio(cmd, config.StdioConfig.Envs, args...)
+	stdioTransport := transport.NewStdio(cmd, envs, args...)
 
 	// Prepare connection info
 	connectionInfo := &schemas.MCPClientConnectionInfo{

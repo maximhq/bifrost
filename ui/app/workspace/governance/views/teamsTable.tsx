@@ -20,7 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { resetDurationLabels } from "@/lib/constants/governance";
+import { resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { getErrorMessage, useDeleteTeamMutation } from "@/lib/store";
 import { Team } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
@@ -34,11 +34,12 @@ import { toast } from "sonner";
 import TeamSheet from "./teamSheet";
 import { TeamsEmptyState } from "./teamsEmptyState";
 import { useActionParam } from "@/hooks/useActionParam";
-import { getLocale } from "@/lib/i18n";
+import i18n, { getLocale } from "@/lib/i18n";
 
-// Helper to format reset duration for display
-const formatResetDuration = (duration: string) => {
-	return resetDurationLabels[duration] || duration;
+// Reset label, with the "(calendar)" suffix when the owner of the limits is calendar-aligned.
+const formatResetDuration = (duration: string, calendarAligned?: boolean) => {
+	const label = resetDurationLabels[duration] || duration;
+	return calendarAligned && supportsCalendarAlignment(duration) ? i18n.t("calendarAlignedLabel", { ns: "common", label }) : label;
 };
 
 function TeamActionsMenu({
@@ -371,7 +372,9 @@ export default function TeamsTable({
 																				<div className="space-y-1.5">
 																					<div className="flex items-center justify-between gap-4">
 																						<span className="font-medium">{formatCurrency(limit)}</span>
-																						<span className="text-muted-foreground text-xs">{formatResetDuration(b.reset_duration)}</span>
+																						<span className="text-muted-foreground text-xs">
+																							{formatResetDuration(b.reset_duration, team.calendar_aligned)}
+																						</span>
 																					</div>
 																					<Progress
 																						aria-label={t("usage.budgetAria")}
@@ -392,7 +395,7 @@ export default function TeamsTable({
 																					{formatCurrency(b.current_usage)} / {formatCurrency(limit)}
 																				</p>
 																				<p className="text-primary-foreground/80 text-xs">
-																					{t("usage.resets", { period: formatResetDuration(b.reset_duration) })}
+																					{t("usage.resets", { period: formatResetDuration(b.reset_duration, team.calendar_aligned) })}
 																				</p>
 																			</TooltipContent>
 																		</Tooltip>
@@ -415,7 +418,7 @@ export default function TeamsTable({
 																						{t("usage.tokens", { value: team.rate_limit.token_max_limit.toLocaleString(getLocale()) })}
 																					</span>
 																					<span className="text-muted-foreground">
-																						{formatResetDuration(team.rate_limit.token_reset_duration || "1h")}
+																						{formatResetDuration(team.rate_limit.token_reset_duration || "1h", team.calendar_aligned)}
 																					</span>
 																				</div>
 																				<Progress
@@ -440,7 +443,9 @@ export default function TeamsTable({
 																				})}
 																			</p>
 																			<p className="text-primary-foreground/80 text-xs">
-																				{t("usage.resets", { period: formatResetDuration(team.rate_limit.token_reset_duration || "1h") })}
+																				{t("usage.resets", {
+																					period: formatResetDuration(team.rate_limit.token_reset_duration || "1h", team.calendar_aligned),
+																				})}
 																			</p>
 																		</TooltipContent>
 																	</Tooltip>
@@ -454,7 +459,7 @@ export default function TeamsTable({
 																						{t("usage.req", { value: team.rate_limit.request_max_limit.toLocaleString(getLocale()) })}
 																					</span>
 																					<span className="text-muted-foreground">
-																						{formatResetDuration(team.rate_limit.request_reset_duration || "1h")}
+																						{formatResetDuration(team.rate_limit.request_reset_duration || "1h", team.calendar_aligned)}
 																					</span>
 																				</div>
 																				<Progress
@@ -479,7 +484,12 @@ export default function TeamsTable({
 																				})}
 																			</p>
 																			<p className="text-primary-foreground/80 text-xs">
-																				{t("usage.resets", { period: formatResetDuration(team.rate_limit.request_reset_duration || "1h") })}
+																				{t("usage.resets", {
+																					period: formatResetDuration(
+																						team.rate_limit.request_reset_duration || "1h",
+																						team.calendar_aligned,
+																					),
+																				})}
 																			</p>
 																		</TooltipContent>
 																	</Tooltip>

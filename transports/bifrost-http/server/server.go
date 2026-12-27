@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -80,6 +81,7 @@ var enterprisePlugins = []string{
 type Managers interface {
 	handlers.AgentManager
 	handlers.ConfigManager
+	handlers.FeatureFlagManager
 	handlers.GovernanceManager
 	handlers.MCPManager
 	handlers.PluginManager
@@ -106,6 +108,12 @@ type LogRedactionMappingResolverProvider interface {
 type MCPLogRedactionMappingResolverProvider interface {
 	// GetMCPLogRedactionMappingResolver returns the resolver used by the logging handler.
 	GetMCPLogRedactionMappingResolver() handlers.MCPLogRedactionMappingResolver
+}
+
+// LogContentAccessCheckerProvider is implemented by servers that can withhold log content from some readers.
+type LogContentAccessCheckerProvider interface {
+	// GetLogContentAccessChecker returns the checker used by the logging handler.
+	GetLogContentAccessChecker() handlers.LogContentAccessChecker
 }
 
 // BifrostHTTPServer represents a HTTP server instance.
@@ -1463,6 +1471,12 @@ func (s *BifrostHTTPServer) RemoveWebhookEndpoint(ctx context.Context, id string
 	return s.removeRecord(ctx, livestore.KindWebhookEndpoint, id)
 }
 
+// ReloadFeatureFlag re-reads a toggled flag's saved override into the live store, which the flag
+// store reads. A server that embeds this one may override it to act after the refresh.
+func (s *BifrostHTTPServer) ReloadFeatureFlag(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindFeatureFlag, ID: id}}, opts...)
+}
+
 // EvictOauthTokenCacheByID drops the cached per-user MCP OAuth access token
 // backed by the given token row ID from the in-memory cache after a database
 // write. A clustered deployment overrides this to also notify peers.
@@ -1672,7 +1686,8 @@ func (s *BifrostHTTPServer) ReloadClientConfig(ctx context.Context, opts ...live
 // lib.RefreshLiveStore (RefreshRetry unless opts are given), and hands the
 // record to the auth middleware, which then permanently clears the one-time bootstrap setup token: an
 // admin account exists from here on. A read that still fails keeps the previous record and middleware
-// and returns a *lib.SavedNotAppliedError.
+// and returns a *lib.SavedNotAppliedError. Rows that are gone clear the record and leave the middleware
+// on the credentials it runs until the next start: handed none, it would let every request in.
 func (s *BifrostHTTPServer) ReloadAuthConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
@@ -1680,8 +1695,8 @@ func (s *BifrostHTTPServer) ReloadAuthConfig(ctx context.Context, opts ...livest
 	if err := s.Config.RefreshAuthSettings(ctx, opts...); err != nil {
 		return err
 	}
-	if s.AuthMiddleware != nil {
-		s.AuthMiddleware.UpdateAuthConfig(s.Config.AuthSettings())
+	if settings := s.Config.AuthSettings(); settings != nil && s.AuthMiddleware != nil {
+		s.AuthMiddleware.UpdateAuthConfig(settings)
 		s.AuthMiddleware.ClearBootstrapToken()
 	}
 	return nil
@@ -2782,9 +2797,9 @@ func (s *BifrostHTTPServer) startEndpointJobSweeper(reporter jobaccounting.Relay
 // its own proxy resolved the inherited one when it was built. Every relay's row is read into the live
 // store again first, so each secret a relay reads from the environment or a vault is resolved again,
 // and the endpoints are then rebuilt from the account: a relay that does not compile keeps the
-// endpoint built before and is returned in a *lib.NotAppliedError. A failed read leaves every
-// endpoint as it was and is a *lib.NotAppliedError too: the proxy's own record was read, so memory
-// holds the change and only the relays did not follow it.
+// endpoint built before and is returned as a *lib.NotAppliedError naming it, joined with the others'.
+// A failed read leaves every endpoint as it was and is a *lib.NotAppliedError for each relay held: the
+// proxy's own record was read, so memory holds the change and only the relays did not follow it.
 func (s *BifrostHTTPServer) rebuildRelays(ctx context.Context) error {
 	if !s.hasClientAndConfigStore() {
 		return nil
@@ -2794,9 +2809,36 @@ func (s *BifrostHTTPServer) rebuildRelays(ctx context.Context) error {
 		err = live.RefreshKind(ctx, livestore.KindRelay)
 	}
 	if err != nil {
-		return lib.NotApplied(livestore.KindRelay, "", fmt.Errorf("failed to reload relays after a proxy change: %w", err))
+		err = fmt.Errorf("failed to reload relays after a proxy change: %w", err)
+		if live != nil {
+			held := map[string]error{}
+			live.Collections.Relays.Range(func(r *registry.Relay) bool {
+				held[registry.RelayName(r)] = err
+				return true
+			})
+			if len(held) > 0 {
+				return relaysNotApplied(&relay.SkippedError{Relays: held})
+			}
+		}
+		return lib.NotApplied(livestore.KindRelay, "", err)
 	}
-	return lib.NotApplied(livestore.KindRelay, "", s.Client.ReloadRelays())
+	return relaysNotApplied(s.Client.ReloadRelays())
+}
+
+// relaysNotApplied turns a rebuild of every relay that skipped some (a *relay.SkippedError) into a
+// *lib.NotAppliedError per relay skipped, joined, so a caller can tell which relays run on settings
+// older than their configuration. Any other failure is one *lib.NotAppliedError for the kind.
+func relaysNotApplied(err error) error {
+	var skipped *relay.SkippedError
+	if !errors.As(err, &skipped) {
+		return lib.NotApplied(livestore.KindRelay, "", err)
+	}
+	names := slices.Sorted(maps.Keys(skipped.Relays))
+	errs := make([]error, len(names))
+	for i, name := range names {
+		errs[i] = lib.NotApplied(livestore.KindRelay, name, skipped.Relays[name])
+	}
+	return errors.Join(errs...)
 }
 
 // rebuildProxyInheritingProviders rebuilds every provider with no proxy of its own after the global
@@ -3252,6 +3294,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			if resolverProvider, ok := managers.(MCPLogRedactionMappingResolverProvider); ok {
 				h.SetMCPLogRedactionMappingResolver(resolverProvider.GetMCPLogRedactionMappingResolver())
 			}
+			if checkerProvider, ok := managers.(LogContentAccessCheckerProvider); ok {
+				h.SetLogContentAccessChecker(checkerProvider.GetLogContentAccessChecker())
+			}
 			// Wire the sidekiq runner so cost recalculation runs as a durable background
 			// job. Registering the handler here (before RecoverIncomplete) lets a job
 			// interrupted by a restart resume on boot.
@@ -3359,6 +3404,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		CallerRestriction:    s.WarpCallerRestrictionResolver,
 	})); ok {
 		s.WarpHandler = h
+		if checkerProvider, ok := managers.(LogContentAccessCheckerProvider); ok {
+			h.SetLogContentAccessChecker(checkerProvider.GetLogContentAccessChecker())
+		}
 		if loggingHandler != nil {
 			loggingHandler.SetTopicLister(h.Service())
 		}
@@ -3456,7 +3504,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if h, ok := CreateHandler(handlers.NewPromptsHandler(s.Config.ConfigStore, managers)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
-	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
+	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(managers, s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
 	// The client builds the relay runtime (RelaysConfig), only with a config store.

@@ -54,6 +54,15 @@ test.describe('public sign-in pages', () => {
     await expect(page.getByTestId('mcp-sessions-tools-pending-alert')).toHaveCount(0)
   })
 
+  test('MCP registry OAuth callback page shows the outcome to a visitor with no dashboard session', async ({ page }) => {
+    // Every API call is refused as it is for a signed-out visitor: the page must not need one.
+    await page.route('**/api/**', route => route.fulfill({ status: 401, json: { error: { message: 'unauthorized' } } }))
+    await page.goto('/workspace/mcp-registry/oauth-callback?status=failed&error=Authentication%20was%20denied')
+    await expect(page.getByTestId('mcp-callback')).toBeVisible()
+    await expect(page.getByTestId('mcp-callback-error')).toHaveText('Authentication was denied')
+    await expect(page).toHaveURL(/\/workspace\/mcp-registry\/oauth-callback/)
+  })
+
   test('headers success card says discovery is not finished yet, with the reason', async ({ page }) => {
     await stubHeadersFlow(page, { ...SUBMITTED, discovery_error: 'failed to store the per-user discovery of MCP client notes: disk full' })
     await submitHeaders(page)

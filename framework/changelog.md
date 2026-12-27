@@ -1,3 +1,4 @@
+- fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - feat: modelcatalog - set `pricing_sync_interval` to `0` to sync pricing and model parameters only on demand. For explicit intervals, `Init` and `UpdateSyncConfig` accept only zero or 3600 through 9223372036 seconds [@Constantine3](https://github.com/Constantine3)
   <Warning>
   If your Go application relied on a zero or negative `PricingSyncInterval` for daily sync, pass `nil` or `86400` seconds before upgrading. Zero now disables automatic sync. Negative values cause `Init` and `UpdateSyncConfig` to return an error.

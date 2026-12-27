@@ -83,6 +83,7 @@ func TestCreateSTDIOConnectionRequiresReferencedEnvVars(t *testing.T) {
 
 	_, _, err := (&MCPManager{}).createSTDIOConnection(context.Background(), config, nil)
 	require.Error(t, err)
+	require.ErrorAs(t, err, &misconfiguredError{})
 	require.Contains(t, err.Error(), "environment variable TEST_STDIO_ENV_REFERENCE_MISSING is not set")
 }
 
@@ -100,6 +101,7 @@ func TestCreateSTDIOConnectionRejectsEmptyEnvAssignmentName(t *testing.T) {
 
 	_, _, err := (&MCPManager{}).createSTDIOConnection(context.Background(), config, nil)
 	require.Error(t, err)
+	require.ErrorAs(t, err, &misconfiguredError{})
 	require.Contains(t, err.Error(), "environment variable name is empty")
 }
 
@@ -263,6 +265,72 @@ func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T)
 		assert.Equal(t, 1, rejected.count("alice-old"))
 		assert.Equal(t, 1, rejected.count("alice-new"), "the refreshed token gets one handshake")
 	})
+}
+
+// TestCreateSTDIOConnectionStartsWithEnvVars verifies that resolved references
+// reach the child independently of the environment inherited at process start.
+func TestCreateSTDIOConnectionStartsWithEnvVars(t *testing.T) {
+	t.Setenv("BIFROST_STDIO_TEST_HOST", "host=value")
+	t.Setenv("BIFROST_STDIO_TEST_INLINE", "host-inline")
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		envs []string
+		want string
+	}{
+		{"reference", []string{"BIFROST_STDIO_TEST_HOST"}, "host=value|host-inline"},
+		{"inline", []string{"BIFROST_STDIO_TEST_INLINE=inline=value"}, "host=value|inline=value"},
+		{"mixed", []string{"BIFROST_STDIO_TEST_HOST", "BIFROST_STDIO_TEST_INLINE=inline=value"}, "host=value|inline=value"},
+		{"empty inline", []string{"BIFROST_STDIO_TEST_HOST", "BIFROST_STDIO_TEST_INLINE="}, "host=value|"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envs := append([]string{"BIFROST_STDIO_TEST_HELPER=1"}, tc.envs...)
+			config := &schemas.MCPClientConfig{
+				Name:           "test-stdio-client",
+				ConnectionType: schemas.MCPConnectionTypeSTDIO,
+				StdioConfig: &schemas.MCPStdioConfig{
+					Command: executable,
+					Args:    []string{"-test.run=^TestSTDIOEnvHelperProcess$"},
+					Envs:    append([]string(nil), envs...),
+				},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			conn, _, err := (&MCPManager{}).createSTDIOConnection(ctx, config, nil)
+			require.NoError(t, err)
+			assert.Equal(t, envs, config.StdioConfig.Envs, "connection setup must not resolve references in the stored config")
+			for _, env := range tc.envs {
+				if env == "BIFROST_STDIO_TEST_HOST" {
+					t.Setenv(env, "inherited-after-setup")
+				}
+			}
+			require.NoError(t, conn.Start(ctx))
+			defer func() { assert.NoError(t, conn.Close()) }()
+
+			request := mcpgo.InitializeRequest{}
+			request.Params.ProtocolVersion = mcpgo.LATEST_PROTOCOL_VERSION
+			request.Params.ClientInfo = mcpgo.Implementation{Name: "stdio-env-test", Version: "1.0.0"}
+			result, err := conn.Initialize(ctx, request)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.ServerInfo.Name)
+		})
+	}
+}
+
+// TestSTDIOEnvHelperProcess runs the test binary as a real STDIO MCP server to check process
+// creation and the environment actually received by the child on every platform.
+func TestSTDIOEnvHelperProcess(t *testing.T) {
+	if os.Getenv("BIFROST_STDIO_TEST_HELPER") != "1" {
+		return
+	}
+	name := os.Getenv("BIFROST_STDIO_TEST_HOST") + "|" + os.Getenv("BIFROST_STDIO_TEST_INLINE")
+	err := server.NewStdioServer(server.NewMCPServer(name, "1.0.0")).Listen(context.Background(), os.Stdin, os.Stdout)
+	if err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 // TestCloseAndMarkNeedsReauth_ClosesLiveConnectionAndFlipsState covers the
@@ -815,8 +883,10 @@ func TestVerifyClient_KeepsTheSignerRefusal(t *testing.T) {
 		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-10")},
 	}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &recordingLogger{}, nil)
+	began := time.Now()
 	_, err := m.VerifyClient(context.Background(), config)
 	require.Error(t, err)
+	assert.Less(t, time.Since(began), 10*time.Second, "the refusal fails the check at once, not at the endpoint timeout")
 	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the check's error carries the signer's refusal")
 	assert.True(t, strings.HasPrefix(err.Error(), "failed to verify MCP connection: "), "the text is the check's own: %v", err)
 }
@@ -913,6 +983,112 @@ func TestAWSSigV4SSEStreamRedirect_LogsNoURL(t *testing.T) {
 	for _, text := range []string{err.Error(), logs.String(), recorder.all()} {
 		assert.NotContains(t, text, marker)
 	}
+}
+
+// TestAFailedConnectNamesNoURL checks that a client whose server cannot be reached fails with an error,
+// and logs, that hold neither the path nor the query of its URL, where a server's key can be.
+func TestAFailedConnectNamesNoURL(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, kind := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeHTTP} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			config := &schemas.MCPClientConfig{
+				ID: "client-unreachable-" + string(kind), Name: "unreachable_" + string(kind), AuthType: schemas.MCPAuthTypeNone, ConnectionType: kind,
+				ConnectionString: schemas.NewSecretVar(gone.URL + "/s/" + marker + "/mcp?key=" + marker), ToolsToExecute: schemas.WhiteList{"*"},
+				NeedsSessionStickiness: schemas.Ptr(true),
+			}
+			recorder := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := m.AddClient(ctx, config.ID)
+			require.Error(t, err)
+			for _, text := range []string{err.Error(), recorder.all()} {
+				assert.NotContains(t, text, marker)
+			}
+		})
+	}
+}
+
+// TestAServerGoneAfterConnectNamesNoURL: once a connected server is gone, a tool call, a prompt, a
+// resource read and a ping fail without the URL's path or query in their error or in a log line.
+func TestAServerGoneAfterConnectNamesNoURL(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	for _, kind := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeHTTP} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			upstream := server.NewMCPServer("s", "1.0.0", server.WithToolCapabilities(true), server.WithPromptCapabilities(true), server.WithResourceCapabilities(true, true))
+			upstream.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				return mcpgo.NewToolResultText("hi"), nil
+			})
+			upstream.AddPrompt(mcpgo.NewPrompt("p"), func(context.Context, mcpgo.GetPromptRequest) (*mcpgo.GetPromptResult, error) {
+				return mcpgo.NewGetPromptResult("d", nil), nil
+			})
+			upstream.AddResource(mcpgo.NewResource("x://r", "r"), func(context.Context, mcpgo.ReadResourceRequest) ([]mcpgo.ResourceContents, error) {
+				return nil, nil
+			})
+			var handler http.Handler = server.NewStreamableHTTPServer(upstream, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20250618))
+			path := "/s/" + marker + "/mcp?key=" + marker
+			if kind == schemas.MCPConnectionTypeSSE {
+				handler, path = server.NewSSEServer(upstream, server.WithStaticBasePath("/s/"+marker)), "/s/"+marker+"/sse"
+			}
+			ts := httptest.NewServer(handler)
+			config := &schemas.MCPClientConfig{
+				ID: "client-gone-" + string(kind), Name: "srv", AuthType: schemas.MCPAuthTypeNone, ConnectionType: kind,
+				ConnectionString: schemas.NewSecretVar(ts.URL + path), ToolsToExecute: schemas.WhiteList{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
+			}
+			recorder := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			require.NoError(t, m.AddClient(context.Background(), config.ID))
+			request := func() *schemas.BifrostContext {
+				return schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+			}
+			call := &schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("srv-echo"), Arguments: "{}"}}
+			_, bErr := m.ExecuteChatTool(request(), call)
+			require.Nil(t, bErr)
+			require.NoError(t, ts.Listener.Close())
+			ts.CloseClientConnections()
+
+			_, bErr = m.ExecuteChatTool(request(), call)
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "tool call")
+			_, bErr = m.GetPrompt(request(), "srv-p", nil)
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "prompt")
+			_, bErr = m.ReadResource(request(), "x://r")
+			require.NotNil(t, bErr)
+			assert.NotContains(t, bErr.GetErrorString(), marker, "resource")
+			if kind == schemas.MCPConnectionTypeHTTP { // at the protocol version the SSE server negotiates, a ping sends nothing
+				m.mu.RLock()
+				conn := m.clientMap[config.ID].Conn
+				m.mu.RUnlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				err := m.runPingWithHooks(ctx, conn, "srv")
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), marker, "ping")
+			}
+			assert.NotContains(t, recorder.all(), marker, "logs")
+		})
+	}
+}
+
+// TestAURLThatDoesNotParseIsNotQuoted: verifying a client whose URL does not parse fails without the URL.
+func TestAURLThatDoesNotParseIsNotQuoted(t *testing.T) {
+	const marker = "url-credential-marker-0123456789"
+	config := &schemas.MCPClientConfig{ID: "client-bad-url", Name: "bad", AuthType: schemas.MCPAuthTypePerUserHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1/%zz?key=" + marker), ToolsToExecute: schemas.WhiteList{"*"}}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	_, err := m.VerifyHeadersConnection(context.Background(), config, map[string]string{"X": "y"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), marker)
+	_, err = m.VerifyPerUserOAuthConnection(context.Background(), config, "token")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), marker)
 }
 
 // syncBuffer is a bytes.Buffer safe for concurrent writes and reads.
@@ -2558,6 +2734,27 @@ func TestUpdateClient_OpenAPI_RejectsInvalidReplacementConfig(t *testing.T) {
 	m.mu.RUnlock()
 }
 
+// TestUpdateClient_RejectsUnknownInheritableSetting: a record with an unknown server_type_on_slug or
+// last_user_credential is refused and the running client keeps the record it was built from.
+func TestUpdateClient_RejectsUnknownInheritableSetting(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
+	config := newOpenAPITestConfig("petstore", "listPets")
+	require.NoError(t, addClient(context.Background(), m, config))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	require.ErrorContains(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ServerTypeOnSlug = "on" }), `invalid server_type_on_slug "on"`)
+	require.ErrorContains(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.ServerTypeOnSlug = schemas.MCPServerTypeOnSlugInherit
+		c.LastUserCredential = "on"
+	}), `invalid last_user_credential "on"`)
+
+	m.mu.RLock()
+	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, m.clientMap[config.ID].dialed.ServerTypeOnSlug)
+	assert.Equal(t, schemas.MCPLastUserCredentialInherit, m.clientMap[config.ID].dialed.LastUserCredential)
+	m.mu.RUnlock()
+}
+
 // TestUpdateClient_OpenAPI_ConfigMutatedInPlaceStillRebuilds: the manager
 // compares a new record against the record its entry was built from, and
 // never writes into either, so each edited openapi_config stored as a changed
@@ -3654,6 +3851,34 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUpdateClient_LastUserCredential: an edit replaces the running client's
+// setting, inherit included, and enabling it is refused off per_user_oauth.
+func TestUpdateClient_LastUserCredential(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { m.checkerManager.StopAll() })
+
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserOauth)
+	config.LastUserCredential = schemas.MCPLastUserCredentialEnabled
+	putClient(m, &schemas.MCPClientState{ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
+	lastUserCredential := func(id string) schemas.MCPLastUserCredential {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.clientMap[id].dialed.LastUserCredential
+	}
+
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = mode }))
+		assert.Equal(t, mode, lastUserCredential(config.ID))
+	}
+
+	headers := newVerifiedClientConfig("headersclient", schemas.MCPAuthTypeHeaders)
+	putClient(m, &schemas.MCPClientState{ExecutionConfig: headers, State: schemas.MCPConnectionStateHealthy})
+	err := editClient(m, headers.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = schemas.MCPLastUserCredentialEnabled })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "last_user_credential can only be enabled for the per_user_oauth auth type")
+	require.NoError(t, editClient(m, headers.ID, func(c *schemas.MCPClientConfig) { c.LastUserCredential = schemas.MCPLastUserCredentialDisabled }), "disabling it is accepted on any auth type")
 }
 
 // TestGetClients_ListsAClientTheAccountDroppedWithItsRecord: a caller may drop a client from its

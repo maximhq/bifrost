@@ -1,6 +1,6 @@
 import "i18next";
 
-import type { resources } from "./resources";
+import type { EnglishResources } from "./resources";
 
 // Arrays (e.g. warp.errors.*.suggestions, read with returnObjects) are typed as
 // leaves. Left as-is, i18next expands them into `${number}` keys crossed with
@@ -15,6 +15,6 @@ declare module "i18next" {
 		defaultNS: "common";
 		// Matches the runtime init; also halves the key union TypeScript has to build.
 		nsSeparator: false;
-		resources: ArraysAsLeaves<(typeof resources)["en"]>;
+		resources: ArraysAsLeaves<EnglishResources>;
 	}
 }

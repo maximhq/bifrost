@@ -31,6 +31,7 @@
   If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. Update callers of `POST /api/pricing/force-sync` to handle HTTP 500 when either feed fails or is skipped. Earlier versions could return success after a failed pricing download if stored prices were available. One feed can still be saved before the other fails.
   </Warning>
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
+- **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>
@@ -155,6 +156,7 @@
   The allowlist is empty by default, so no plugin URL is fetched until its host is listed. Set `BIFROST_PLUGIN_URL_ALLOWLIST` (comma-separated hosts, `*.example.com` or `*`) before upgrading if you load plugins from a URL.
   </Warning>
 - **Dashboard** - Log headers and the date picker fit on mobile, the upgrading screen appears only when the server confirms a chunk is gone, and the datasheet editor hides entries without a provider
+- **Chat Completions** - Parsed native and OpenAI-compatible chat requests now return HTTP 400 `invalid_request_error` for a missing, null or empty message `role`. Clients that previously received 200 from a permissive backend such as Ollama must supply a role for every message
 
 ## 🔧 Maintenance
 
@@ -214,6 +216,7 @@ All new migrations add tables, nullable columns or indexes and never rewrite exi
 - [#8467](https://github.com/maximhq/bifrost/issues/8467) - [Bug]: ElevenLabs Scribe is blocked by wildcard virtual-key permissions despite appearing in Models
 - [#8976](https://github.com/maximhq/bifrost/issues/8976) - [Bug]: /bedrock/model/{id}/invoke drops tool_reference blocks inside tool_result, so deferred tools are never expanded
 - [#9276](https://github.com/maximhq/bifrost/issues/9276) - [Feature]: Add Kimchi as a first-class provider
+- [#9298](https://github.com/maximhq/bifrost/issues/9298) - [Bug]: /v1/chat/completions accepts messages missing the required "role" attribute
 - [#9579](https://github.com/maximhq/bifrost/issues/9579) - [Bug]: bifrost_upstream_latency_seconds includes provider queue wait
 - [#9591](https://github.com/maximhq/bifrost/issues/9591) - [Bug]: /anthropic/v1/messages injects web_search_tool_result after a deferred server_tool_use, so the mixed-tool continuation 400s (tool_use without tool_result)
 - [#9721](https://github.com/maximhq/bifrost/issues/9721) - [Bug]: Anthropic→OpenAI conversion drops role on messages containing mcp_tool_use/mcp_tool_result blocks, causing 400 from all OpenAI-compatible providers

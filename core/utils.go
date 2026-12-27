@@ -29,6 +29,7 @@ const (
 // dynamicallyConfigurableProviders is the list of providers that can be dynamically configured.
 // Excluding providers that require extra configuration (e.g. Ollama, SGL, vLLM).
 var dynamicallyConfigurableProviders = []schemas.ModelProvider{
+	schemas.Alchemy,
 	schemas.Anthropic,
 	schemas.Azure,
 	schemas.Bedrock,
@@ -264,10 +265,10 @@ func keyValueMayBeEmpty(providerKey schemas.ModelProvider, key *schemas.Key) boo
 // routingErrorSummary produces a sanitized, audit-safe one-line summary of a
 // BifrostError for emission to the per-request routing engine log trail.
 // It deliberately omits the upstream provider message — which can echo back
-// API keys, tokens, or user input — and surfaces only the error type and HTTP
-// status code. Used by the core fallback orchestrator so the routing log
-// records *why* a fallback was triggered without leaking secrets into log
-// storage or the UI.
+// API keys, tokens, or user input — and surfaces only the error type, HTTP
+// status code and the provider's own request IDs. Used by the core fallback
+// orchestrator so the routing log records *why* a fallback was triggered
+// without leaking secrets into log storage or the UI.
 func routingErrorSummary(e *schemas.BifrostError) string {
 	if e == nil {
 		return "unknown error"
@@ -280,6 +281,9 @@ func routingErrorSummary(e *schemas.BifrostError) string {
 	}
 	if e.StatusCode != nil {
 		parts = append(parts, fmt.Sprintf("HTTP %d", *e.StatusCode))
+	}
+	if ids := providerUtils.FormatProviderRequestIDs(e.ExtraFields.ProviderRequestIDs); ids != "" {
+		parts = append(parts, ids)
 	}
 	if len(parts) == 0 {
 		return "request failed"
@@ -473,8 +477,12 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	// previous provider's headers would otherwise survive on the context and
 	// be forwarded with the fallback's error response (#6973).
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
-	// Tools a provider dropped belong to the attempt that dropped them.
+	// Tools and parameters a provider dropped belong to the attempt that dropped them. The compat
+	// plugin clears its own entries in its pre-hook; a provider request builder appends to the same list.
 	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
+	ctx.ClearValue(schemas.BifrostContextKeyCompatDroppedParams)
+	// Whether safeguards went upstream belongs to the attempt that sent them.
+	ctx.ClearValue(schemas.BifrostContextKeySafeguardsSent)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the
@@ -985,8 +993,11 @@ func isPromptOptionalVideoEditType(t *string) bool {
 func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType) schemas.PostHookRunner {
 	roleSent := false
 	var identity chatStreamIdentity
-	var streamedInput map[string]struct{} // custom calls whose input arrived as deltas
-	var toolIndexes map[int]uint16        // chat tool call index by Responses output index
+	var streamedInput map[string]struct{}     // custom calls whose input arrived as deltas
+	var toolIndexes map[int]uint16            // chat tool call index by Responses output index
+	var commentary *commentaryHold            // phase "commentary" text awaiting the next item
+	var heldOutputMark map[string]interface{} // created once, lazily, and shared by every held delta of this stream
+	holdsOutput := false                      // mirrors commentary != nil on the stream's context
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -1003,6 +1014,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				if event := result.ResponsesStreamResponse; event != nil {
 					event, streamedInput = customInputAsDelta(event, streamedInput)
 					if converted := event.ToBifrostChatResponse(); converted != nil {
+						commentary = holdCommentaryText(converted, event, commentary, &heldOutputMark)
 						toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
 						roleSent = setAssistantRoleOnce(converted, roleSent)
 						identity.apply(converted)
@@ -1012,8 +1024,37 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				}
 			}
 		}
+		if commentary != nil && (bifrostErr != nil || IsFinalChunk(ctx)) {
+			settleCommentaryAtStreamEnd(result, bifrostErr, commentary)
+			commentary = nil
+		}
+		if held := commentary != nil; held != holdsOutput {
+			// Lets the provider write held text when the body closes cleanly
+			// without a terminal event (see providerUtils.SendHeldStreamOutput).
+			providerUtils.SetStreamHoldsOutput(ctx, held)
+			holdsOutput = held
+		}
 		return postHookRunner(ctx, result, bifrostErr)
 	}
+}
+
+// settleCommentaryAtStreamEnd settles a hold the stream ends on without having
+// settled it. On an error (a failed response, a cancel, a timeout) the held text
+// is dropped: the turn failed and the client gets the error. On a clean last
+// chunk that is not response.completed, such as the one a provider sends when
+// the body ends on [DONE] without a terminal event, the held text is written on
+// that chunk. Either way the hold goes back to the pool.
+func settleCommentaryAtStreamEnd(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, hold *commentaryHold) {
+	if bifrostErr != nil || result == nil || result.ChatResponse == nil {
+		releaseCommentaryHold(hold)
+		return
+	}
+	if hold.comparing {
+		finishCommentaryComparison(result.ChatResponse, hold)
+		return
+	}
+	flushCommentaryText(result.ChatResponse, hold)
+	releaseCommentaryHold(hold)
 }
 
 // setChatToolCallIndex numbers a converted stream's tool calls in the order their items were added.
@@ -1038,6 +1079,402 @@ func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.Bif
 	}
 	choice.Delta.ToolCalls[0].Index = index
 	return indexes
+}
+
+// commentaryHold buffers the text of one phase "commentary" message item until
+// the next output item decides its fate. Chat Completions cannot express phase,
+// so a commentary message and a final_answer that repeats it would otherwise
+// both land in one choice and show the client the same reply twice. The final
+// text repeats the commentary when it starts with the whole commentary.
+//
+// Once a final_answer item opens, its deltas are compared with the held text and
+// kept back while they are still a prefix. That is what lets a later divergence
+// emit the commentary before any of the final text, including when a delta
+// boundary falls in the middle of the shared prefix.
+//
+// Holds come from commentaryHoldPool and are released once the hold settles or
+// the stream ends, so the struct and its buffers are reused across streams. A
+// stream owns its hold alone and drops its reference on release. Text written
+// to a chunk is copied out of a buffer the pool keeps, or takes over a buffer
+// too large to keep, and logprobs written to a chunk are handed over with the
+// hold letting go of that slice, so a chunk never shares memory with a hold that
+// goes back to the pool.
+type commentaryHold struct {
+	itemID      string
+	outputIndex int    // -1 when the added event carried none
+	text        []byte // commentary text; read-only once the comparison starts
+	logprobs    []schemas.ContentLogProb
+
+	comparing        bool
+	finalItemID      string
+	finalOutputIndex int // -1 until the final_answer event carries one
+	matched          int // bytes of text matched by final_answer deltas
+	finalText        []byte
+	finalLogprobs    []schemas.ContentLogProb
+}
+
+// Buffers that grew past these caps are not kept when a hold is released, so one
+// long commentary does not pin its memory in the pool.
+const (
+	maxPooledCommentaryTextBytes = 64 * 1024
+	maxPooledCommentaryLogprobs  = 1024
+)
+
+// commentaryHoldPool provides a pool for commentary holds of converted chat streams.
+var commentaryHoldPool = sync.Pool{
+	New: func() interface{} {
+		return &commentaryHold{outputIndex: -1, finalOutputIndex: -1}
+	},
+}
+
+// acquireCommentaryHold gets a reset commentary hold from the pool.
+func acquireCommentaryHold() *commentaryHold {
+	hold := commentaryHoldPool.Get().(*commentaryHold)
+	hold.reset()
+	return hold
+}
+
+// releaseCommentaryHold resets hold and returns it to the pool. The caller must
+// drop its reference: the hold may be handed to another stream right away.
+func releaseCommentaryHold(hold *commentaryHold) {
+	if hold == nil {
+		return
+	}
+	hold.reset()
+	commentaryHoldPool.Put(hold)
+}
+
+// reset clears every field, keeping buffers within the pooling caps for reuse.
+func (hold *commentaryHold) reset() {
+	hold.itemID = ""
+	hold.outputIndex = -1
+	hold.text = reusableCommentaryText(hold.text)
+	hold.logprobs = reusableCommentaryLogprobs(hold.logprobs)
+	hold.comparing = false
+	hold.finalItemID = ""
+	hold.finalOutputIndex = -1
+	hold.matched = 0
+	hold.finalText = reusableCommentaryText(hold.finalText)
+	hold.finalLogprobs = reusableCommentaryLogprobs(hold.finalLogprobs)
+}
+
+func reusableCommentaryText(buf []byte) []byte {
+	if cap(buf) > maxPooledCommentaryTextBytes {
+		return nil
+	}
+	return buf[:0]
+}
+
+// takeCommentaryText returns a hold's text buffer as a chunk's text. The bytes
+// are always copied into a new string, so the chunk never aliases a buffer the
+// hold may reuse. A buffer within the pooling cap stays with the hold for the
+// next stream; a larger one would be dropped on release anyway, so the hold
+// lets go of it here. The copy of a larger buffer is rare.
+func takeCommentaryText(buf *[]byte) string {
+	text := string(*buf)
+	if cap(*buf) > maxPooledCommentaryTextBytes {
+		*buf = nil
+	}
+	return text
+}
+
+func reusableCommentaryLogprobs(lp []schemas.ContentLogProb) []schemas.ContentLogProb {
+	if cap(lp) > maxPooledCommentaryLogprobs {
+		return nil
+	}
+	clear(lp) // drop references to the previous stream's tokens
+	return lp[:0]
+}
+
+// holdCommentaryText applies the commentary hold to one converted chunk.
+// Commentary text deltas and their logprobs stay buffered. A following
+// final_answer drops that buffer when its text starts with the whole commentary
+// (a full repeat, whether the final text ends there or continues past it), and
+// then the final text gathered so far is written once, with the final text's
+// own logprobs. A delta that leaves the shared prefix before the commentary is
+// consumed writes the commentary on that chunk immediately before the final
+// text gathered so far, and later final deltas stream live. A final_answer that
+// ends while it is still a proper prefix is not a repeat: the held commentary
+// is written and the shorter final text is not, because every byte of it is the
+// start of the commentary and the rest never arrived. Any other next item, or
+// the end of the stream on the commentary, writes the held commentary on that
+// chunk. A message without a phase is left untouched. Whenever the hold
+// settles it goes back to the pool and nil is returned.
+func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold, heldOutputMark *map[string]interface{}) *commentaryHold {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+		if hold != nil {
+			if messageHasPhase(event.Item, "final_answer") {
+				beginFinalComparison(hold, event)
+			} else {
+				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
+				hold = nil
+			}
+		}
+		if hold == nil && messageHasPhase(event.Item, "commentary") {
+			hold = acquireCommentaryHold()
+			if event.Item.ID != nil {
+				hold.itemID = *event.Item.ID
+			}
+			if event.OutputIndex != nil {
+				hold.outputIndex = *event.OutputIndex
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+		if hold == nil {
+			break
+		}
+		if hold.comparing {
+			if finalOwnsDelta(hold, event) {
+				hold = compareFinalDelta(chunk, hold, event, heldOutputMark)
+			}
+			break
+		}
+		if commentaryOwnsDelta(hold, event) {
+			if event.Delta != nil {
+				hold.text = append(hold.text, *event.Delta...)
+			}
+			if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
+				hold.logprobs = append(hold.logprobs, lp...)
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		if hold != nil {
+			if hold.comparing {
+				hold = finishCommentaryComparison(chunk, hold)
+			} else {
+				flushCommentaryText(chunk, hold)
+				releaseCommentaryHold(hold)
+				hold = nil
+			}
+		}
+	}
+	return hold
+}
+
+// beginFinalComparison starts matching a final_answer item against the held
+// commentary without releasing either text yet.
+func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) {
+	hold.comparing = true
+	hold.finalOutputIndex = -1
+	if event.Item != nil && event.Item.ID != nil {
+		hold.finalItemID = *event.Item.ID
+	}
+	if event.OutputIndex != nil {
+		hold.finalOutputIndex = *event.OutputIndex
+	}
+}
+
+// compareFinalDelta matches one final_answer delta against the unmatched suffix
+// of the held commentary. A delta that is still a prefix stays buffered. A delta
+// that consumes the rest of that suffix and continues past it means the final
+// text starts with the whole commentary, which is a full repeat: the commentary
+// and its logprobs are dropped and the final text gathered so far is written
+// once on this chunk, with the final text's own logprobs. Later final deltas
+// stream live. A delta that diverges before the commentary is consumed releases
+// the commentary and then the final text on this chunk. Both settle the hold,
+// which goes back to the pool.
+func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse, heldOutputMark *map[string]interface{}) *commentaryHold {
+	delta := ""
+	if event.Delta != nil {
+		delta = *event.Delta
+	}
+	if lp := takeChatDeltaText(chunk, heldOutputMark); len(lp) > 0 {
+		hold.finalLogprobs = append(hold.finalLogprobs, lp...)
+	}
+	hold.finalText = append(hold.finalText, delta...)
+	remaining := hold.text[hold.matched:]
+	// The string conversions below are comparison operands and do not allocate.
+	if len(delta) <= len(remaining) && string(remaining[:len(delta)]) == delta {
+		hold.matched += len(delta)
+		return hold
+	}
+	if len(delta) >= len(remaining) && delta[:len(remaining)] == string(remaining) {
+		hold.matched = len(hold.text)
+		writeFinalText(chunk, hold)
+	} else {
+		deliverCommentaryThenFinal(chunk, hold)
+	}
+	releaseCommentaryHold(hold)
+	return nil
+}
+
+// finishCommentaryComparison closes a final_answer comparison. A full repeat is
+// a final text that starts with the whole commentary. An exact one, the final
+// text equal to the commentary, releases the final text once and drops the
+// commentary, logprobs included. A final text that continued past the commentary
+// was already released that way, on the delta that passed the end. A
+// final_answer that ended as a proper prefix releases the held commentary
+// instead, and does not write the shorter final text again. The one exception
+// is an empty final text: it carries no prefix bytes to suppress, so when the
+// held commentary is nonempty its text and logprobs are kept and the final
+// logprobs are written right after them on the same chunk. An empty held
+// commentary keeps the exact-repeat path above, which writes only the final
+// logprobs. The hold always settles here and goes back to the pool.
+func finishCommentaryComparison(chunk *schemas.BifrostChatResponse, hold *commentaryHold) *commentaryHold {
+	switch {
+	case hold.matched == len(hold.text) && len(hold.finalText) == len(hold.text):
+		writeFinalText(chunk, hold)
+	case len(hold.text) > 0 && len(hold.finalText) == 0 && len(hold.finalLogprobs) > 0:
+		deliverCommentaryThenFinal(chunk, hold)
+	default:
+		flushCommentaryText(chunk, hold)
+	}
+	releaseCommentaryHold(hold)
+	return nil
+}
+
+// finalOwnsDelta reports whether a text delta belongs to the final_answer item
+// under comparison. Items stream one at a time, so a delta with neither item id
+// nor output index belongs to the open item.
+func finalOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.finalItemID != "" {
+		return *event.ItemID == hold.finalItemID
+	}
+	if event.OutputIndex != nil && hold.finalOutputIndex >= 0 {
+		return *event.OutputIndex == hold.finalOutputIndex
+	}
+	return true
+}
+
+// heldStreamOutputParam marks a converted chunk whose text or logprobs were
+// withheld. The first-token check treats an empty chat delta as startup
+// metadata and leaves the attempt deadline armed. A non-empty ExtraParams map
+// counts as output for that check, and the map is not serialized, so the
+// withheld text stays off the chunk until the comparison releases it.
+const heldStreamOutputParam = "held_output"
+
+// takeChatDeltaText removes the converted delta's text and returns its logprobs.
+// A delta that carried text or logprobs still counts as output after they move
+// into the hold. Every held delta carries the same per-stream mark map, created
+// on the first held delta: a plugin may skip the chunk that first carried the
+// mark with SkipStream, and the remaining deltas must still count as output for
+// the preamble check.
+func takeChatDeltaText(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) []schemas.ContentLogProb {
+	if chunk == nil || len(chunk.Choices) == 0 {
+		return nil
+	}
+	var lp []schemas.ContentLogProb
+	countsAsOutput := false
+	if probs := chunk.Choices[0].LogProbs; probs != nil {
+		lp = probs.Content
+		chunk.Choices[0].LogProbs = nil
+		countsAsOutput = true
+	}
+	if choice := chunk.Choices[0].ChatStreamResponseChoice; choice != nil && choice.Delta != nil {
+		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+			countsAsOutput = true
+		}
+		choice.Delta.Content = nil
+	}
+	if countsAsOutput {
+		noteHeldStreamOutput(chunk, heldOutputMark)
+	}
+	return lp
+}
+
+// noteHeldStreamOutput marks chunk as output for the converted-stream startup
+// check without putting the withheld text back. The mark map is created once
+// per stream and assigned, not copied, to every held delta, so marking later
+// deltas allocates nothing. Nothing downstream writes to a response's
+// ExtraParams, so sharing the map across chunks cannot leak a mutation from
+// one chunk into another.
+func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse, heldOutputMark *map[string]interface{}) {
+	if *heldOutputMark == nil {
+		*heldOutputMark = map[string]interface{}{heldStreamOutputParam: true}
+	}
+	chunk.ExtraParams = *heldOutputMark
+}
+
+// deliverCommentaryThenFinal writes the held commentary followed by the final
+// text gathered so far. The text is copied into one new string, and the merged
+// logprobs slice is handed to the chunk, so the hold lets go of it.
+func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	var sb strings.Builder
+	sb.Grow(len(hold.text) + len(hold.finalText))
+	sb.Write(hold.text)
+	sb.Write(hold.finalText)
+	text := sb.String()
+	choice.Delta.Content = &text
+	if len(hold.logprobs) == 0 && len(hold.finalLogprobs) == 0 {
+		return
+	}
+	merged := append(hold.logprobs, hold.finalLogprobs...)
+	hold.logprobs = nil
+	chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: merged}
+}
+
+// writeFinalText writes the final text gathered so far (see takeCommentaryText)
+// and hands the final logprobs slice to the chunk.
+func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	if len(hold.finalText) > 0 {
+		text := takeCommentaryText(&hold.finalText)
+		choice.Delta.Content = &text
+	}
+	if len(hold.finalLogprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.finalLogprobs}
+		hold.finalLogprobs = nil
+	}
+}
+
+func messageHasPhase(item *schemas.ResponsesMessage, phase string) bool {
+	return item != nil && item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMessage &&
+		item.Phase != nil && *item.Phase == phase
+}
+
+// commentaryOwnsDelta reports whether a text delta belongs to the held item.
+// Items stream one at a time, so a delta with neither item id nor output index
+// belongs to the open item; an explicit identifier that disagrees does not.
+func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.itemID != "" {
+		return *event.ItemID == hold.itemID
+	}
+	if event.OutputIndex != nil && hold.outputIndex >= 0 {
+		return *event.OutputIndex == hold.outputIndex
+	}
+	return true
+}
+
+// flushCommentaryText writes the held commentary (see takeCommentaryText) and
+// hands its logprobs slice to the chunk.
+func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	if len(hold.text) > 0 {
+		text := takeCommentaryText(&hold.text)
+		choice.Delta.Content = &text
+	}
+	if len(hold.logprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
+		hold.logprobs = nil
+	}
 }
 
 // customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
