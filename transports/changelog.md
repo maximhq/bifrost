@@ -92,7 +92,7 @@
 
 - **Pricing interval validation in the API** - `PUT /api/config` returns HTTP 400 for an unsupported `pricing_sync_interval`.
   <Warning>
-  API clients must send `0` for manual sync only or `3600` through `9223372036` seconds for automatic sync. Check existing clients for positive intervals below one hour or above the upper bound.
+  You can omit `pricing_sync_interval` to keep the stored value. If no value is stored, the default is `86400` seconds (daily). To change the interval, send `0` for manual sync only or `3600` through `9223372036` seconds for automatic sync.
   </Warning>
 
 - **Go datasheet interval validation** - `modelcatalog.Init` and `ModelCatalog.UpdateSyncConfig` reject negative intervals, positive intervals below one hour and values above the maximum Go duration.
