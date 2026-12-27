@@ -472,6 +472,26 @@ func TestResolveChatAudioURLsEnforcesPerRequestTotal(t *testing.T) {
 	require.Equal(t, int32(3), fetches.Load(), "the fetch that crosses the budget is the last one")
 }
 
+// One-byte clips never reach the byte total, so the number of fetches has its own cap.
+func TestResolveChatAudioURLsCapsFetchCount(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, []byte("a"))
+	urls := make([]string, maxAudioURLFetchesPerRequest+1)
+	for i := range urls {
+		urls[i] = "https://audio.example/a.wav"
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, err := ResolveChatAudioURLs(ctx, chatAudioURLRequest(urls[:maxAudioURLFetchesPerRequest]...))
+	require.NoError(t, err, "a request at the cap must be accepted")
+	require.EqualValues(t, maxAudioURLFetchesPerRequest, fetches.Load())
+
+	fetches.Store(0)
+	_, err = ResolveChatAudioURLs(ctx, chatAudioURLRequest(urls...))
+	require.Error(t, err)
+	require.True(t, providerUtils.IsInvalidRequestError(err), "want a 400-class error, got %v", err)
+	require.EqualValues(t, maxAudioURLFetchesPerRequest, fetches.Load(), "the URL past the cap must not be fetched")
+}
+
 func TestResolveChatAudioURLsLeavesTextRequestUntouched(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	request := chatTextRequest()
@@ -575,6 +595,20 @@ func TestResolveBatchAudioURLsSharesBudgetAcrossItems(t *testing.T) {
 	require.NotNil(t, bErr.StatusCode)
 	require.Equal(t, http.StatusBadRequest, *bErr.StatusCode)
 	require.True(t, strings.HasPrefix(bErr.Error.Message, `batch request item 1 (custom_id "item-b"): `), bErr.Error.Message)
+}
+
+// The fetch cap is shared the same way, so splitting URLs over batch items does not raise it.
+func TestResolveBatchAudioURLsSharesFetchCapAcrossItems(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, []byte("a"))
+
+	budget := NewAudioURLBudget()
+	for range maxAudioURLFetchesPerRequest {
+		_, err := ResolveBatchAudioURLs(context.Background(), batchAudioBody("https://audio.example/a.wav"), budget)
+		require.NoError(t, err)
+	}
+	_, err := ResolveBatchAudioURLs(context.Background(), batchAudioBody("https://audio.example/a.wav"), budget)
+	require.True(t, providerUtils.IsInvalidRequestError(err), "want a 400-class error, got %v", err)
+	require.EqualValues(t, maxAudioURLFetchesPerRequest, fetches.Load())
 }
 
 func TestBatchAudioURLErrorKeepsInternalFaultsAs500(t *testing.T) {

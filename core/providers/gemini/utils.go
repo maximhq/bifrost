@@ -2440,14 +2440,23 @@ var fetchAudioURL = providerUtils.FetchAndEncodeURL
 // upstream; refusing early keeps a request with many URL blocks from holding N x 25 MiB.
 const maxAudioURLBytesPerRequest = 25 * 1024 * 1024
 
-// AudioURLBudget tracks how much URL-fetched audio a request has used. Create one per request
-// (or one per inline batch, shared by every item) with NewAudioURLBudget. Not safe for
-// concurrent use; resolution is sequential.
-type AudioURLBudget struct{ remaining int }
+// maxAudioURLFetchesPerRequest bounds how many audio URLs one request, or one inline batch, may
+// fetch. Tiny responses barely touch the byte total, so without a count a caller could make the
+// gateway send thousands of requests to a host of their choice.
+const maxAudioURLFetchesPerRequest = 32
 
-// NewAudioURLBudget returns a budget of maxAudioURLBytesPerRequest decoded bytes.
+// AudioURLBudget tracks how much URL-fetched audio a request has used, in bytes and in fetches.
+// Create one per request (or one per inline batch, shared by every item) with NewAudioURLBudget.
+// Not safe for concurrent use; resolution is sequential.
+type AudioURLBudget struct {
+	remaining        int
+	remainingFetches int
+}
+
+// NewAudioURLBudget returns a budget of maxAudioURLBytesPerRequest decoded bytes over at most
+// maxAudioURLFetchesPerRequest fetches.
 func NewAudioURLBudget() *AudioURLBudget {
-	return &AudioURLBudget{remaining: maxAudioURLBytesPerRequest}
+	return &AudioURLBudget{remaining: maxAudioURLBytesPerRequest, remainingFetches: maxAudioURLFetchesPerRequest}
 }
 
 // fetch downloads audioURL as base64 and charges its decoded size to the budget. It also returns
@@ -2456,6 +2465,10 @@ func NewAudioURLBudget() *AudioURLBudget {
 // input, so it is returned as InvalidRequestErrorf and reaches the client as a 400; a cancelled
 // or expired request context is returned as-is.
 func (b *AudioURLBudget) fetch(ctx context.Context, audioURL, location string) (encoded, audioType string, err error) {
+	if b.remainingFetches <= 0 {
+		return "", "", providerUtils.InvalidRequestErrorf("more than %d audio URLs in one request (at %s)", maxAudioURLFetchesPerRequest, location)
+	}
+	b.remainingFetches--
 	mediaType, encoded, err := fetchAudioURL(ctx, audioURL)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
