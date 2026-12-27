@@ -1,4 +1,4 @@
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useWarp } from "@/lib/contexts/warpContext";
 import { useHotkeys } from "react-hotkeys-hook";

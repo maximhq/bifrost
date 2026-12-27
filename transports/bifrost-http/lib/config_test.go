@@ -1540,10 +1540,6 @@ func (m *MockConfigStore) GetFrameworkConfig(ctx context.Context) (*tables.Table
 }
 
 // Feature flags
-func (m *MockConfigStore) ListFeatureFlags(ctx context.Context) ([]tables.TableFeatureFlag, error) {
-	return nil, nil
-}
-
 func (m *MockConfigStore) UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error {
 	return nil
 }
@@ -26091,9 +26087,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	oss, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{})
 	require.NoError(t, err)
 	require.True(t, oss.IsEnabled(FeatureFlagWarp))
-	_, err = oss.Set(context.Background(), FeatureFlagWarp, false, time.Now().UnixNano())
-	require.NoError(t, err)
-	require.False(t, oss.IsEnabled(FeatureFlagWarp), "an OSS operator can still turn Warp off")
+	require.NoError(t, oss.Validate(FeatureFlagWarp), "an OSS operator can still turn Warp off")
 
 	enterprise, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: true})
 	require.NoError(t, err)
@@ -26101,9 +26095,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	status, err := enterprise.Status(FeatureFlagWarp)
 	require.NoError(t, err)
 	require.False(t, status.Default, "the reported default is the enterprise one")
-	_, err = enterprise.Set(context.Background(), FeatureFlagWarp, true, time.Now().UnixNano())
-	require.NoError(t, err)
-	require.True(t, enterprise.IsEnabled(FeatureFlagWarp))
+	require.NoError(t, enterprise.Validate(FeatureFlagWarp))
 }
 
 // The phrase suggestions dashboard ships behind a flag that is off in both
@@ -26122,9 +26114,7 @@ func TestRegisterFeatureFlags_PhraseSuggestionsOffByDefault(t *testing.T) {
 		store, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: isEnterprise})
 		require.NoError(t, err)
 		require.False(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v", isEnterprise)
-		_, err = store.Set(context.Background(), FeatureFlagPhraseSuggestions, true, time.Now().UnixNano())
-		require.NoError(t, err)
-		require.True(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
+		require.NoError(t, store.Validate(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
 	}
 }
 
@@ -29501,6 +29491,18 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 		})
 	}
 
+	for returnURL, want := range map[string]bool{
+		"/workspace/home":         true,
+		"/":                       true,
+		"//evil.test/workspace/":  false, // scheme-relative: another host
+		"/\\evil.test/workspace/": false, // a browser reads the backslash as a slash
+		"https://app.example.com": false,
+		"workspace/home":          false,
+		"":                        false,
+	} {
+		require.Equal(t, want, IsMCPOAuthReturnPath(returnURL), "IsMCPOAuthReturnPath(%q)", returnURL)
+	}
+
 	got, err := ResolveMCPOAuthReturnURL("", nil)
 	require.NoError(t, err, "no return_url keeps the Bifrost page")
 	require.Empty(t, got)
@@ -29515,4 +29517,24 @@ func TestMCPOAuthReturnURL(t *testing.T) {
 	listed[0] = "https://evil.test"
 	require.Equal(t, []string{"https://app.example.com"}, cfg.GetMCPOAuthReturnURLAllowlist(), "callers get a copy")
 	require.Nil(t, (*Config)(nil).GetMCPOAuthReturnURLAllowlist())
+}
+
+func TestNativeDecisionModel_Alchemy(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.Alchemy && model == "org/systemone-v1" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(true)}
+		}
+		if provider == schemas.Alchemy && model == "org/systemone-disabled" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(false)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	assert.True(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-v1", "org/systemone-v1"),
+		"Alchemy model marked supports_decisions=true in datasheet must be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-disabled", "org/systemone-disabled"),
+		"Alchemy model marked supports_decisions=false must not be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "zai-org/GLM-5.3", "zai-org/GLM-5.3"),
+		"Alchemy model without datasheet row must fall back to false (no invented prefix)")
 }

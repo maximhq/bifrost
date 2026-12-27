@@ -288,7 +288,7 @@ const oauthFlowOtherBrowserMessage = "This sign-in was started in a different br
 // per-user flow is left to the rest of the callback. Returns true if the request was answered.
 // A flow that cannot be read is answered too: the check fails closed.
 func (h *OAuthHandler) refuseCallbackFromAnotherBrowser(ctx *fasthttp.RequestCtx, state string) bool {
-	if h.store == nil || h.store.ConfigStore == nil {
+	if h.store.ConfigStore == nil {
 		return false
 	}
 	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)

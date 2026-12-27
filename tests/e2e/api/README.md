@@ -136,6 +136,28 @@ Completions and Responses must return only the successful attempt's events and a
 terminal result.
 The cases are skipped unless `azureStreamPreambleFixture=1`.
 
+The same fixture and profile also serve folder `453. Chat->Responses streaming
+commentary phase (local fixture) (#10755 / PR #10789)`: the fixture answers `gpt-5.3-codex` on the
+responses route with a phase `commentary` message followed by a phase
+`final_answer` message carrying the same text (or, with the
+`x-bf-eh-fixture-scenario: tool-call` header, a commentary message followed by a
+function call; or, with `x-bf-eh-fixture-scenario: diverge`, a commentary preamble
+followed by a different final_answer text; or, with
+`x-bf-eh-fixture-scenario: done-without-terminal`, a commentary preamble after
+which the body ends on `[DONE]`, 20 ms after the last event, with no `response.completed`). The cases send a streaming chat completion with
+`x-bf-compat: ["convert_chat_to_responses"]` and pin that the converted chat
+stream contains the duplicated text once, keeps pre-tool-call commentary as
+reply content, sends a divergent preamble before its final text, and still
+sends a held preamble when the body ends on `[DONE]` alone. Run them
+against the same fixture and gateway:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "453. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)" \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var azureStreamPreambleFixture=1
+```
+
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
 ## Fixed-length response truncation
