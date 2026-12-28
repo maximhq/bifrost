@@ -147,6 +147,10 @@ export const quarterStartMonthOptions = Array.from({ length: 12 }, (_, index) =>
 // Multi-unit windows remain rolling even when their owner enables alignment.
 export const isMultiUnitDuration = (duration: string): boolean => /^\d+[smhdwMQY]$/.test(duration) && Number(duration.slice(0, -1)) > 1;
 
+// Usage above this share of a cap is shown as near it. The gateway counts the holders near a limit at the same share
+// (NearLimitPercent, plugins/governance/limitcounter.go).
+export const NEAR_LIMIT_PERCENT = 80;
+
 export interface CalendarWindowInput {
 	budgets?: { max_limit?: number; reset_duration?: string }[];
 	rate_limit?: {

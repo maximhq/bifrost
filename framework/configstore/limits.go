@@ -781,9 +781,10 @@ func ScopeHasModelConfigs(scope string) bool {
 // limitModelConfigScopes are the scopes ScopeHasModelConfigs names, an unset one being the global scope, and
 // modelConfigOwnerTables the owners of those RegisterModelConfigOwner added.
 var (
-	limitModelConfigScopesMu sync.RWMutex
-	limitModelConfigScopes   = []string{tables.ModelConfigScopeGlobal, "", tables.ModelConfigScopeVirtualKey}
-	modelConfigOwnerTables   []modelConfigOwner
+	limitModelConfigScopesMu  sync.RWMutex
+	limitModelConfigScopes    = []string{tables.ModelConfigScopeGlobal, "", tables.ModelConfigScopeVirtualKey}
+	modelConfigOwnerTables    []modelConfigOwner
+	readOnlyModelConfigScopes []string // those of RegisterReadOnlyModelConfigScope
 )
 
 // modelConfigOwner is a kind of owner RegisterModelConfigOwner added: the scope of its model configs, and the table that
@@ -820,6 +821,24 @@ func RegisterModelConfigOwner(scope, ownerTable string) {
 	}
 }
 
+// RegisterReadOnlyModelConfigScope makes the list of model configs and the read of one show the limits of scope as well,
+// whichever models they are on. They are set with their owner: no write takes one as a model config, and nothing else that
+// reads model configs, as the config.json sync does, sees them.
+func RegisterReadOnlyModelConfigScope(scope string) {
+	limitModelConfigScopesMu.Lock()
+	defer limitModelConfigScopesMu.Unlock()
+	if !slices.Contains(readOnlyModelConfigScopes, scope) {
+		readOnlyModelConfigScopes = append(slices.Clone(readOnlyModelConfigScopes), scope)
+	}
+}
+
+// ReadOnlyModelConfigScopes lists the scopes RegisterReadOnlyModelConfigScope added. The caller does not change it.
+func ReadOnlyModelConfigScopes() []string {
+	limitModelConfigScopesMu.RLock()
+	defer limitModelConfigScopesMu.RUnlock()
+	return readOnlyModelConfigScopes
+}
+
 // modelConfigOwners lists the owners RegisterModelConfigOwner added. The caller does not change it.
 func modelConfigOwners() []modelConfigOwner {
 	limitModelConfigScopesMu.RLock()
@@ -844,9 +863,9 @@ func LimitIsModelConfig(scope, model string) bool {
 	return ScopeHasModelConfigs(scope) && !(model == tables.ModelConfigAllModels && modelConfigOwnerTable(scope) != "")
 }
 
-// limitsOfModelConfigs narrows a query of limits to those LimitIsModelConfig names.
-func limitsOfModelConfigs(q *gorm.DB) *gorm.DB {
-	q = q.Where("scope IN ?", LimitModelConfigScopes())
+// limitsOfModelConfigs narrows a query of limits to those LimitIsModelConfig names and every one of the scopes in readOnly.
+func limitsOfModelConfigs(q *gorm.DB, readOnly ...string) *gorm.DB {
+	q = q.Where("scope IN ?", slices.Concat(LimitModelConfigScopes(), readOnly))
 	for _, owner := range modelConfigOwners() {
 		q = q.Where("(scope <> ? OR model <> ?)", owner.scope, tables.ModelConfigAllModels)
 	}

@@ -1490,7 +1490,14 @@
 		"requestUsageAria": "请求用量",
 		"usageTokens": "{{used}} / {{max}} 个 token",
 		"usageRequests": "{{used}} / {{max}} 个请求",
-		"budgetWithDuration": "预算（{{duration}}）"
+		"budgetWithDuration": "预算（{{duration}}）",
+		"holderPeople_other": "{{count}} 人",
+		"holderGroups_other": "{{count}} 个团队、部门和客户",
+		"holdersNear": "{{count}} 接近上限",
+		"holdersUsedUp": "{{count}} 已用尽",
+		"holdersPartial": "仅统计您可以查看的持有者，还有其他持有者。",
+		"holdersHint": "每个持有者单独使用此限额，并按使用最多的上限在此只计一次。接近指超过 {{percent}}%。",
+		"openOwner": "打开{{scope}}"
 	},
 	"customPricing": {
 		"title": "定价覆盖",

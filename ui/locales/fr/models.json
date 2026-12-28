@@ -1490,7 +1490,16 @@
 		"requestUsageAria": "Utilisation des requêtes",
 		"usageTokens": "{{used}} / {{max}} jetons",
 		"usageRequests": "{{used}} / {{max}} requêtes",
-		"budgetWithDuration": "Budget ({{duration}})"
+		"budgetWithDuration": "Budget ({{duration}})",
+		"holderPeople_one": "{{count}} personne",
+		"holderPeople_other": "{{count}} personnes",
+		"holderGroups_one": "{{count}} équipe, unité ou client",
+		"holderGroups_other": "{{count}} équipes, unités et clients",
+		"holdersNear": "Proches du plafond : {{count}}",
+		"holdersUsedUp": "Épuisés : {{count}}",
+		"holdersPartial": "Seuls les titulaires que vous pouvez voir sont comptés. Il y en a d’autres.",
+		"holdersHint": "Chaque titulaire consomme cette limite séparément et compte ici une fois : selon le plafond le plus utilisé. Proche signifie plus de {{percent}} %.",
+		"openOwner": "Ouvrir {{scope}}"
 	},
 	"customPricing": {
 		"title": "Remplacements de tarification",

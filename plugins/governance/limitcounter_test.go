@@ -902,3 +902,27 @@ func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
 	_, err = store.CheckLimits(t.Context(), held, nil)
 	require.ErrorContains(t, err, "20.0000 >= 20.0000 dollars")
 }
+
+// TestLevelIsTheClosestCapsOwn checks how close a consumer is said to be to a window: by the cap it has used most of, near
+// above 80% of it, used up at the cap, with a raised cost cap in place of the window's and a cap of zero used up at once.
+func TestLevelIsTheClosestCapsOwn(t *testing.T) {
+	caps := configstoreTables.TableLimitWindow{MaxCost: schemas.Ptr(10.0), MaxTokens: schemas.Ptr(int64(100)), MaxRequests: schemas.Ptr(int64(10))}
+	for name, c := range map[string]struct {
+		window configstoreTables.TableLimitWindow
+		used   CounterUsage
+		cap    float64
+		want   LimitLevel
+	}{
+		"nothing used":        {caps, CounterUsage{}, 10, LimitLevelBelow},
+		"at 80%":              {caps, CounterUsage{Cost: 8, Tokens: 80, Requests: 8}, 10, LimitLevelBelow},
+		"cost above 80%":      {caps, CounterUsage{Cost: 8.1}, 10, LimitLevelNear},
+		"tokens above 80%":    {caps, CounterUsage{Tokens: 81}, 10, LimitLevelNear},
+		"requests at the cap": {caps, CounterUsage{Cost: 9, Requests: 10}, 10, LimitLevelUsedUp},
+		"raised":              {caps, CounterUsage{Cost: 11}, 20, LimitLevelBelow},
+		"zero":                {configstoreTables.TableLimitWindow{MaxCost: schemas.Ptr(0.0)}, CounterUsage{}, 0, LimitLevelUsedUp},
+		"no cap":              {configstoreTables.TableLimitWindow{}, CounterUsage{Cost: 5}, 0, LimitLevelBelow},
+	} {
+		w := WindowUse{LimitWindow: &registry.LimitWindow{TableLimitWindow: c.window}, CounterUsage: c.used, CostCap: c.cap}
+		require.Equal(t, c.want, w.Level(), name)
+	}
+}

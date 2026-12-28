@@ -13,14 +13,14 @@ import {
 } from "@/components/ui/alertDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
+import { NEAR_LIMIT_PERCENT, resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
 import { getModelLimitScope, getModelLimitScopes } from "@/lib/registries/modelLimitScopes";
@@ -34,6 +34,7 @@ import { ArrowUpRight, ChevronLeft, ChevronRight, Edit, MoreHorizontal, Plus, Se
 import { useQueryState } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { LimitHoldersSummary } from "./limitHoldersSummary";
 import ModelLimitSheet from "./modelLimitSheet";
 import { ModelLimitsEmptyState } from "./modelLimitsEmptyState";
 // Side-effect import: pull in downstream scope registrations (enterprise
@@ -62,16 +63,19 @@ function ModelLimitActionsMenu({
 	hasDeleteAccess,
 	onEdit,
 	onDelete,
+	onOpenOwner,
 }: {
 	config: ModelConfig;
 	hasUpdateAccess: boolean;
 	hasDeleteAccess: boolean;
 	onEdit: (config: ModelConfig) => void;
 	onDelete: (configId: string) => void;
+	onOpenOwner: (config: ModelConfig) => void;
 }) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const [isOpen, setIsOpen] = useState(false);
+	const scope = getModelLimitScope(config.scope ?? "global");
 
 	return (
 		<DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
@@ -87,33 +91,46 @@ function ModelLimitActionsMenu({
 				</Button>
 			</DropdownMenuTrigger>
 			<DropdownMenuContent align="end">
-				<DisabledReasonMenuItem
-					reason={actionDisabledReason(hasUpdateAccess, "edit", "model limits")}
-					className="cursor-pointer"
-					data-testid={`model-limit-button-edit-${toTestIdPart(config.model_name)}-${toTestIdPart(config.provider || "all")}`}
-					onSelect={(e) => {
-						e.preventDefault();
-						onEdit(config);
-						setIsOpen(false);
-					}}
-				>
-					<Edit className="h-4 w-4" />
-					{tc("edit")}
-				</DisabledReasonMenuItem>
-				<DisabledReasonMenuItem
-					reason={actionDisabledReason(hasDeleteAccess, "delete", "model limits")}
-					variant="destructive"
-					className="cursor-pointer"
-					data-testid={`model-limit-button-delete-${toTestIdPart(config.model_name)}-${toTestIdPart(config.provider || "all")}`}
-					onSelect={(e) => {
-						e.preventDefault();
-						onDelete(config.id);
-						setIsOpen(false);
-					}}
-				>
-					<Trash2 className="h-4 w-4" />
-					{tc("delete")}
-				</DisabledReasonMenuItem>
+				{scope?.readOnly ? (
+					<DropdownMenuItem
+						className="cursor-pointer"
+						data-testid={`model-limit-button-open-owner-${config.id}`}
+						onSelect={() => onOpenOwner(config)}
+					>
+						<ArrowUpRight className="h-4 w-4" />
+						{t("modelLimits.openOwner", { scope: scope.label })}
+					</DropdownMenuItem>
+				) : (
+					<>
+						<DisabledReasonMenuItem
+							reason={actionDisabledReason(hasUpdateAccess, "edit", "model limits")}
+							className="cursor-pointer"
+							data-testid={`model-limit-button-edit-${toTestIdPart(config.model_name)}-${toTestIdPart(config.provider || "all")}`}
+							onSelect={(e) => {
+								e.preventDefault();
+								onEdit(config);
+								setIsOpen(false);
+							}}
+						>
+							<Edit className="h-4 w-4" />
+							{tc("edit")}
+						</DisabledReasonMenuItem>
+						<DisabledReasonMenuItem
+							reason={actionDisabledReason(hasDeleteAccess, "delete", "model limits")}
+							variant="destructive"
+							className="cursor-pointer"
+							data-testid={`model-limit-button-delete-${toTestIdPart(config.model_name)}-${toTestIdPart(config.provider || "all")}`}
+							onSelect={(e) => {
+								e.preventDefault();
+								onDelete(config.id);
+								setIsOpen(false);
+							}}
+						>
+							<Trash2 className="h-4 w-4" />
+							{tc("delete")}
+						</DisabledReasonMenuItem>
+					</>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	);
@@ -191,7 +208,9 @@ export default function ModelLimitsTable({
 
 	// Don't flash the sheet in "create" mode while a linked config is loading.
 	const isResolvingEditParam = needsEditFetch && (isFetchingEditingModelConfig || (!editingModelConfig && !fetchedModelConfigError));
-	const isSheetOpen = (isCreatingModelLimit || !!editingModelConfigId) && !isResolvingEditParam;
+	// A linked limit that is set with its owner has no form to open.
+	const isEditingReadOnly = getModelLimitScope(editingModelConfig?.scope ?? "global")?.readOnly === true;
+	const isSheetOpen = (isCreatingModelLimit || (!!editingModelConfigId && !isEditingReadOnly)) && !isResolvingEditParam;
 
 	const deletingModelConfig = useMemo(
 		() => (deleteModelConfigId ? (modelConfigs.find((mc) => mc.id === deleteModelConfigId) ?? null) : null),
@@ -223,6 +242,12 @@ export default function ModelLimitsTable({
 	const handleEditModelLimit = (config: ModelConfig) => {
 		setIsCreatingModelLimit(false);
 		void setEditParam(config.id);
+	};
+
+	const openScopeTarget = (config: ModelConfig) => {
+		if (!config.scope_id) return;
+		const target = getModelLimitScope(config.scope ?? "global")?.buildDeepLink?.(config.scope_id, config.scope_name);
+		if (target) navigate(target as never);
 	};
 
 	const closeModelLimitSheet = () => {
@@ -381,7 +406,8 @@ export default function ModelLimitsTable({
 										(config.rate_limit?.request_max_limit &&
 											config.rate_limit.request_max_limit > 0 &&
 											config.rate_limit.request_current_usage >= config.rate_limit.request_max_limit);
-									const isExhausted = isBudgetExhausted || isRateLimitExhausted;
+									const isPerHolder = getModelLimitScope(config.scope ?? "global")?.readOnly === true;
+									const isExhausted = !isPerHolder && (isBudgetExhausted || isRateLimitExhausted);
 
 									// Compute safe percentages to avoid division by zero
 									const tokenPercentage =
@@ -437,11 +463,7 @@ export default function ModelLimitsTable({
 																			getModelLimitScope(config.scope ?? "global")?.buildDeepLink && "cursor-pointer hover:opacity-80",
 																		)}
 																		data-testid={`model-limit-scope-target-${config.scope_id}`}
-																		onClick={() => {
-																			if (!config.scope_id) return;
-																			const target = getModelLimitScope(config.scope ?? "global")?.buildDeepLink?.(config.scope_id);
-																			if (target) navigate(target as never);
-																		}}
+																		onClick={() => openScopeTarget(config)}
 																	>
 																		<span className="truncate">{config.scope_name}</span>
 																		{getModelLimitScope(config.scope ?? "global")?.buildDeepLink && (
@@ -455,6 +477,7 @@ export default function ModelLimitsTable({
 													) : (
 														<span className="text-muted-foreground text-sm">-</span>
 													)}
+													{config.holders && <LimitHoldersSummary holders={config.holders} testId={`model-limit-holders-${config.id}`} />}
 												</div>
 											</TableCell>
 											<TableCell className="min-w-[180px]">
@@ -465,7 +488,10 @@ export default function ModelLimitsTable({
 																<span
 																	className={cn("font-mono text-sm", b.max_limit > 0 && b.current_usage >= b.max_limit && "text-red-400")}
 																>
-																	{formatCurrency(b.current_usage)} / {formatCurrency(b.max_limit)}
+																	{/* Each holder of a read-only scope's limit has usage of its own, so the row shows the cap. */}
+																	{isPerHolder
+																		? formatCurrency(b.max_limit)
+																		: `${formatCurrency(b.current_usage)} / ${formatCurrency(b.max_limit)}`}
 																</span>
 																<span className="text-muted-foreground text-xs">
 																	{t("modelLimits.resets", { period: formatResetDuration(b.reset_duration) })}
@@ -501,27 +527,31 @@ export default function ModelLimitsTable({
 																						t("virtualKeys.calendarSuffix")}
 																				</span>
 																			</div>
-																			<Progress
-																				aria-label={t("modelLimits.tokenUsageAria")}
-																				value={tokenPercentage}
-																				className={cn(
-																					"bg-muted/70 dark:bg-muted/30 h-1",
-																					config.rate_limit.token_current_usage >= config.rate_limit.token_max_limit
-																						? "[&>div]:bg-red-500/70"
-																						: tokenPercentage > 80
-																							? "[&>div]:bg-amber-500/70"
-																							: "[&>div]:bg-emerald-500/70",
-																				)}
-																			/>
+																			{!isPerHolder && (
+																				<Progress
+																					aria-label={t("modelLimits.tokenUsageAria")}
+																					value={tokenPercentage}
+																					className={cn(
+																						"bg-muted/70 dark:bg-muted/30 h-1",
+																						config.rate_limit.token_current_usage >= config.rate_limit.token_max_limit
+																							? "[&>div]:bg-red-500/70"
+																							: tokenPercentage > NEAR_LIMIT_PERCENT
+																								? "[&>div]:bg-amber-500/70"
+																								: "[&>div]:bg-emerald-500/70",
+																					)}
+																				/>
+																			)}
 																		</div>
 																	</TooltipTrigger>
 																	<TooltipContent>
-																		<p className="font-medium">
-																			{t("modelLimits.usageTokens", {
-																				used: config.rate_limit.token_current_usage.toLocaleString(getLocale()),
-																				max: config.rate_limit.token_max_limit.toLocaleString(getLocale()),
-																			})}
-																		</p>
+																		{!isPerHolder && (
+																			<p className="font-medium">
+																				{t("modelLimits.usageTokens", {
+																					used: config.rate_limit.token_current_usage.toLocaleString(getLocale()),
+																					max: config.rate_limit.token_max_limit.toLocaleString(getLocale()),
+																				})}
+																			</p>
+																		)}
 																		<p className="text-primary-foreground/80 text-xs">
 																			{t("modelLimits.resets", {
 																				period: formatResetDuration(config.rate_limit.token_reset_duration || "1h"),
@@ -552,27 +582,31 @@ export default function ModelLimitsTable({
 																						t("virtualKeys.calendarSuffix")}
 																				</span>
 																			</div>
-																			<Progress
-																				aria-label={t("modelLimits.requestUsageAria")}
-																				value={requestPercentage}
-																				className={cn(
-																					"bg-muted/70 dark:bg-muted/30 h-1",
-																					config.rate_limit.request_current_usage >= config.rate_limit.request_max_limit
-																						? "[&>div]:bg-red-500/70"
-																						: requestPercentage > 80
-																							? "[&>div]:bg-amber-500/70"
-																							: "[&>div]:bg-emerald-500/70",
-																				)}
-																			/>
+																			{!isPerHolder && (
+																				<Progress
+																					aria-label={t("modelLimits.requestUsageAria")}
+																					value={requestPercentage}
+																					className={cn(
+																						"bg-muted/70 dark:bg-muted/30 h-1",
+																						config.rate_limit.request_current_usage >= config.rate_limit.request_max_limit
+																							? "[&>div]:bg-red-500/70"
+																							: requestPercentage > NEAR_LIMIT_PERCENT
+																								? "[&>div]:bg-amber-500/70"
+																								: "[&>div]:bg-emerald-500/70",
+																					)}
+																				/>
+																			)}
 																		</div>
 																	</TooltipTrigger>
 																	<TooltipContent>
-																		<p className="font-medium">
-																			{t("modelLimits.usageRequests", {
-																				used: config.rate_limit.request_current_usage.toLocaleString(getLocale()),
-																				max: config.rate_limit.request_max_limit.toLocaleString(getLocale()),
-																			})}
-																		</p>
+																		{!isPerHolder && (
+																			<p className="font-medium">
+																				{t("modelLimits.usageRequests", {
+																					used: config.rate_limit.request_current_usage.toLocaleString(getLocale()),
+																					max: config.rate_limit.request_max_limit.toLocaleString(getLocale()),
+																				})}
+																			</p>
+																		)}
 																		<p className="text-primary-foreground/80 text-xs">
 																			{t("modelLimits.resets", {
 																				period: formatResetDuration(config.rate_limit.request_reset_duration || "1h"),
@@ -604,6 +638,7 @@ export default function ModelLimitsTable({
 														hasDeleteAccess={hasDeleteAccess}
 														onEdit={handleEditModelLimit}
 														onDelete={setDeleteModelConfigId}
+														onOpenOwner={openScopeTarget}
 													/>
 												</div>
 											</TableCell>

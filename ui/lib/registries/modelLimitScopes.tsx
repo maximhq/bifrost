@@ -39,7 +39,7 @@ export interface ModelLimitScopeEntry {
 	// Optional. Scopes without a target (e.g. global) omit this.
 	PickerComponent?: ComponentType<ScopePickerProps>;
 	// Optional. Scopes without a navigable target omit this.
-	buildDeepLink?: (scopeId: string) => ScopeDeepLink;
+	buildDeepLink?: (scopeId: string, scopeName?: string) => ScopeDeepLink;
 	// When explicitly false, this scope is never offered as a choice when
 	// creating a limit, but an EXISTING row of it stays fully editable and
 	// deletable through the normal form. Defaults to true (creatable) when
@@ -47,6 +47,9 @@ export interface ModelLimitScopeEntry {
 	// creation is retired but whose pre-existing rows must keep working exactly
 	// as before — e.g. enterprise's "user" scope.
 	creatable?: boolean;
+	// The scope's limits are set with their owner: a row opens the owner in place of
+	// the edit form and cannot be deleted. Set creatable to false with it.
+	readOnly?: boolean;
 }
 
 const registry = new Map<string, ModelLimitScopeEntry>();

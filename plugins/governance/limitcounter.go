@@ -756,6 +756,42 @@ type WindowUse struct {
 	CostCap      float64                               // the cost cap with an active raise added, 0 when the window caps no cost
 }
 
+// NearLimitPercent is the share of a cap above which its consumer is near it: the budget bar of the dashboard changes
+// colour there (NEAR_LIMIT_PERCENT, ui/lib/constants/governance.ts), so a count and a bar agree.
+const NearLimitPercent = 80
+
+// LimitLevel says how close a consumer is to a cap.
+type LimitLevel int
+
+const (
+	LimitLevelBelow  LimitLevel = iota // no cap is near
+	LimitLevelNear                     // more than NearLimitPercent of a cap is used
+	LimitLevelUsedUp                   // a cap is reached, so requests are refused
+)
+
+// Level is how close the consumer is to the cap of the window it has used most of, its raised cap counted while active.
+func (w *WindowUse) Level() LimitLevel {
+	level := LimitLevelBelow
+	add := func(used, limitTo float64) {
+		switch {
+		case used >= limitTo:
+			level = LimitLevelUsedUp
+		case used > limitTo*NearLimitPercent/100:
+			level = max(level, LimitLevelNear)
+		}
+	}
+	if w.MaxCost != nil {
+		add(w.Cost, w.CostCap)
+	}
+	if w.MaxTokens != nil {
+		add(float64(w.Tokens), float64(*w.MaxTokens))
+	}
+	if w.MaxRequests != nil {
+		add(float64(w.Requests), float64(*w.MaxRequests))
+	}
+	return level
+}
+
 // LimitUse returns the limit ref names and where ref's consumer stands on each of its windows, with what remote
 // returns for each counter added. It returns no windows for a consumer that is gone, and nil for a limit memory does not hold.
 func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsage) (*registry.Limit, []WindowUse) {

@@ -740,6 +740,59 @@ func (m *modelConfigTestGovernanceManager) ModelConfigIndexKey(model string, pro
 	return name
 }
 
+// TestAReadOnlyLimitIsListedWithItsHoldersAndRefusesWrites checks a scope whose limits are set with their owner: its limits
+// are in the list of model configs and read by ID, each with the counts of its holders, and an update or a delete answers
+// 400 and changes nothing. A failed count leaves the counts out.
+func TestAReadOnlyLimitIsListedWithItsHoldersAndRefusesWrites(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const scope = "read-only-test"
+	configstore.RegisterReadOnlyModelConfigScope(scope)
+	fail := false
+	RegisterLimitHoldersResolver(scope, func(_ context.Context, limits []*configstoreTables.TableModelConfig) error {
+		if fail {
+			return errors.New("SYNTHETIC count failed")
+		}
+		for _, l := range limits {
+			l.Holders = &configstoreTables.LimitHolders{Partial: true, Counts: map[string]configstoreTables.LimitHolderCounts{"user": {Total: 3, NearLimit: 1, UsedUp: 1}}}
+		}
+		return nil
+	})
+	store := setupPricingOverrideHandlerStore(t)
+	require.NoError(t, store.DB().Create(&configstoreTables.TableLimit{ID: "shared", Scope: scope, ScopeID: schemas.Ptr("plan"), Model: "*"}).Error)
+	require.NoError(t, store.DB().Omit("Limit").Create(&configstoreTables.TableLimitWindow{ID: "day", LimitID: "shared", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0)}).Error)
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+	call := func(h fasthttp.RequestHandler, body, query string) (int, string) {
+		ctx := newTestRequestCtx(body)
+		ctx.Request.SetRequestURI("/api/governance/model-configs?" + query)
+		ctx.SetUserValue("mc_id", "shared")
+		h(ctx)
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+	const counted = `"holders":{"counts":{"user":{"total":3,"near_limit":1,"used_up":1}},"partial":true}`
+	for _, query := range []string{"", "limit=10", "scope=" + scope} {
+		status, body := call(handler.getModelConfigs, "", query)
+		require.Equal(t, fasthttp.StatusOK, status, body)
+		require.Contains(t, body, counted, query)
+		require.Contains(t, body, `"max_limit":5`, query)
+	}
+	status, body := call(handler.getModelConfig, "", "")
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	require.Contains(t, body, counted)
+	for _, write := range []struct {
+		handler fasthttp.RequestHandler
+		body    string
+	}{{handler.updateModelConfig, `{"budgets":[{"max_limit":9,"reset_duration":"1d"}]}`}, {handler.updateModelConfig, `{"model_name":"gpt-4o"}`}, {handler.deleteModelConfig, ""}} {
+		status, body := call(write.handler, write.body, "")
+		require.Equal(t, fasthttp.StatusBadRequest, status, body)
+		require.Contains(t, body, "read-only")
+	}
+	fail = true
+	status, body = call(handler.getModelConfig, "", "")
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	require.Contains(t, body, `"max_limit":5`, "the refused writes changed nothing")
+	require.NotContains(t, body, `"holders"`)
+}
+
 // TestModelConfig_RejectsCanonicalNameCollision pins that two configs which only differ in
 // spelling (case, whitespace, a provider prefix naming the config's own provider) cannot
 // coexist in the same scope and provider: the in-memory index keys them identically and the

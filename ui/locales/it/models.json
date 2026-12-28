@@ -1490,7 +1490,16 @@
 		"requestUsageAria": "Utilizzo delle richieste",
 		"usageTokens": "{{used}} / {{max}} token",
 		"usageRequests": "{{used}} / {{max}} richieste",
-		"budgetWithDuration": "Budget ({{duration}})"
+		"budgetWithDuration": "Budget ({{duration}})",
+		"holderPeople_one": "{{count}} persona",
+		"holderPeople_other": "{{count}} persone",
+		"holderGroups_one": "{{count}} team, unità o cliente",
+		"holderGroups_other": "{{count}} team, unità e clienti",
+		"holdersNear": "Vicini al tetto: {{count}}",
+		"holdersUsedUp": "Esauriti: {{count}}",
+		"holdersPartial": "Vengono contati solo i titolari che puoi vedere. Ce ne sono altri.",
+		"holdersHint": "Ogni titolare consuma questo limite per conto proprio e conta qui una volta: in base al tetto più usato. Vicino significa oltre il {{percent}}%.",
+		"openOwner": "Apri {{scope}}"
 	},
 	"customPricing": {
 		"title": "Override dei prezzi",

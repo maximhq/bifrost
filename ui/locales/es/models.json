@@ -1490,7 +1490,16 @@
 		"requestUsageAria": "Uso de solicitudes",
 		"usageTokens": "{{used}} / {{max}} tokens",
 		"usageRequests": "{{used}} / {{max}} solicitudes",
-		"budgetWithDuration": "Presupuesto ({{duration}})"
+		"budgetWithDuration": "Presupuesto ({{duration}})",
+		"holderPeople_one": "{{count}} persona",
+		"holderPeople_other": "{{count}} personas",
+		"holderGroups_one": "{{count}} equipo, unidad o cliente",
+		"holderGroups_other": "{{count}} equipos, unidades y clientes",
+		"holdersNear": "Cerca del tope: {{count}}",
+		"holdersUsedUp": "Agotados: {{count}}",
+		"holdersPartial": "Solo se cuentan los titulares que puede ver. Hay más.",
+		"holdersHint": "Cada titular consume este límite por separado y cuenta aquí una vez: por el tope más usado. Cerca es más del {{percent}} %.",
+		"openOwner": "Abrir {{scope}}"
 	},
 	"customPricing": {
 		"title": "Cambios de precios",
