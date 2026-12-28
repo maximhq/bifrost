@@ -211,6 +211,7 @@ resp, err := client.ChatCompletionRequest(schemas.NewBifrostContext(ctx, schemas
 - **Role remapping**: "assistant" → "model", "system" → part of user/model content flow
 - **Consecutive tool responses**: Tool response messages merged into single user message with function response parts
 - **Content flattening**: Multi-part content in single message preserved as parts array
+- **Empty text parts**: Text parts with empty content are dropped, and a message left with no parts is omitted from the request
 
 ### Image Conversion
 
@@ -328,6 +329,7 @@ resp, err := client.ResponsesRequest(schemas.NewBifrostContext(ctx, schemas.NoDe
 
 - **Input**: String wrapped as user message or array converted to messages
 - **Instructions**: Becomes system instruction (single text block)
+- **Empty text**: Empty text parts are dropped, a message left with no parts is omitted, and an empty `instructions` is ignored
 
 ## Tool Support
 
