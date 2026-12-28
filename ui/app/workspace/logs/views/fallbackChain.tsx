@@ -9,6 +9,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { buildFallbackChain, fallbackChainOutcome, fallbackChainRootId, type FallbackChainOutcome } from "../sheets/logDetailView.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // The search endpoint's page cap. The server takes any number of fallbacks, so
 // one page this size holds every attempt of any real request.
@@ -34,12 +35,11 @@ export function useFallbackChain(log: LogEntry): LogEntry[] | undefined {
 				order: "asc",
 			},
 		},
-		{ skip, pollingInterval, skipPollingIfUnfocused: true },
+		{ skip, ...pollWhileVisible(pollingInterval) },
 	);
 	const { currentData: root } = useGetLogByIdQuery(rootId, {
 		skip: skip || rootId === log.id,
-		pollingInterval,
-		skipPollingIfUnfocused: true,
+		...pollWhileVisible(pollingInterval),
 	});
 	const chain = skip || !children ? undefined : buildFallbackChain(log, root, children.logs);
 	const running = !!chain?.some((e) => e.status === "processing");

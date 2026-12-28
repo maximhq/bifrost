@@ -137,7 +137,7 @@ func (h *WSRealtimeHandler) handleElevenlabsScribeUpgrade(ctx *fasthttp.RequestC
 		return
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
-	// The query feeds routing rules, which have no use for the single-use token a browser client sends.
+	// The query feeds model router conditions, which have no use for the single-use token a browser client sends.
 	if query, ok := preReqCtx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string); ok {
 		delete(query, "token")
 	}

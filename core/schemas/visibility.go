@@ -16,7 +16,6 @@ const (
 	EntityVirtualKey       Entity = "virtual_key"
 	EntityPrompt           Entity = "prompt"
 	EntityLog              Entity = "log"
-	EntityRoutingRule      Entity = "routing_rule"
 	EntityUser             Entity = "user"
 	EntityRole             Entity = "role"
 	EntityTeam             Entity = "team"
@@ -29,14 +28,6 @@ const (
 	EntityPromptDeployment Entity = "prompt_deployment"
 	EntityProvider         Entity = "provider"
 )
-
-// RoutingScopeMatch is a single (scope, scope_id) pair the caller is
-// allowed to see in routing_rules. The "global" scope is always implicitly
-// allowed and does not need to be enumerated.
-type RoutingScopeMatch struct {
-	Scope   string
-	ScopeID string
-}
 
 // VisibilityFilter restricts list and read queries to rows the caller is
 // allowed to see.
@@ -64,7 +55,6 @@ type RoutingScopeMatch struct {
 //   - VirtualKeyIDs   → governance_virtual_keys.id (when scoping the
 //     virtual_keys table itself) or table.virtual_key_id
 //     (when scoping logs)
-//   - RoutingScopes   → routing_rules.(scope, scope_id) tuples
 //   - RoleIDs         → enterprise_governance_roles.id
 //   - BusinessUnitIDs → governance_business_units.id
 //   - CustomerIDs     → governance_customers.id
@@ -73,7 +63,6 @@ type VisibilityFilter struct {
 	TeamIDs         *[]string
 	OwnTeamIDs      *[]string
 	VirtualKeyIDs   *[]string
-	RoutingScopes   *[]RoutingScopeMatch
 	RoleIDs         *[]uint
 	BusinessUnitIDs *[]string
 	CustomerIDs     *[]string
@@ -90,7 +79,6 @@ func (f *VisibilityFilter) IsUnrestricted() bool {
 		f.TeamIDs == nil &&
 		f.OwnTeamIDs == nil &&
 		f.VirtualKeyIDs == nil &&
-		f.RoutingScopes == nil &&
 		f.RoleIDs == nil &&
 		f.BusinessUnitIDs == nil &&
 		f.CustomerIDs == nil

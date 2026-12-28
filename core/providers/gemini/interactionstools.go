@@ -504,12 +504,24 @@ func geminiInteractionsAnnotationsToResponses(raw json.RawMessage) []schemas.Res
 
 // responsesAnnotationsToGeminiInteractions maps Responses citations back to Interactions ones.
 func responsesAnnotationsToGeminiInteractions(annotations []schemas.ResponsesOutputMessageContentTextAnnotation) json.RawMessage {
+	return geminiInteractionsCitations(annotations, false)
+}
+
+// Image citations have no text offsets and support URLs only.
+func geminiInteractionsCitations(annotations []schemas.ResponsesOutputMessageContentTextAnnotation, image bool) json.RawMessage {
 	out := make([]geminiInteractionsAnnotation, 0, len(annotations))
 	for _, a := range annotations {
 		switch a.Type {
 		case "url_citation":
-			out = append(out, geminiInteractionsAnnotation{Type: "url_citation", URL: a.URL, Title: a.Title, StartIndex: a.StartIndex, EndIndex: a.EndIndex})
+			citation := geminiInteractionsAnnotation{Type: "url_citation", URL: a.URL, Title: a.Title}
+			if !image {
+				citation.StartIndex, citation.EndIndex = a.StartIndex, a.EndIndex
+			}
+			out = append(out, citation)
 		case "file_citation":
+			if image {
+				continue
+			}
 			out = append(out, geminiInteractionsAnnotation{Type: "file_citation", DocumentURI: a.FileID, FileName: a.Filename, StartIndex: a.StartIndex, EndIndex: a.EndIndex})
 		}
 	}

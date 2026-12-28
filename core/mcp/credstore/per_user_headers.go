@@ -95,6 +95,11 @@ func (r *perUserHeadersResolver) AdminConnectionHeaders(ctx context.Context, con
 	return buildPerUserHeaderValues(config.PerUserHeaderKeys, cred.Headers), nil
 }
 
+// TryAdminConnectionHeaders: see tryAdminHeadersOnce.
+func (r *perUserHeadersResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	return tryAdminHeadersOnce(ctx, config, r.AdminConnectionHeaders, try)
+}
+
 // buildAuthRequiredError creates a pending mcp_per_user_header_flows row
 // via the provider, then constructs the inline-401 payload pointing at
 // that flow's auth-page URL. Mirrors per_user_oauth.go's call to

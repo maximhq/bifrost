@@ -33,9 +33,12 @@ interface Props {
 const ANTHROPIC_FAMILY_PROVIDERS = ["anthropic", "vertex", "bedrock", "bedrock_mantle", "azure"];
 
 // Providers whose openai_config (disable_store) is honoured, mapped to their config tab label.
-const OPENAI_CONFIG_TAB_LABELS: Record<string, string> = {
+export const OPENAI_CONFIG_TAB_LABELS: Record<string, string> = {
 	openai: "OpenAI Config",
 	fireworks: "OpenAI Config",
+	bedrock: "OpenAI Config",
+	bedrock_mantle: "OpenAI Config",
+	vertex: "OpenAI Config",
 };
 
 export const availableTabs = (

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -117,7 +118,7 @@ func setupCodeModeWithSTDIOServers(t *testing.T, serverNames ...string) (*mcp.MC
 	requireCodeModeClientsReady(t, manager, clientConfigs)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	return manager, bifrost
 }
@@ -1815,7 +1816,7 @@ func setupCodeModeTestToolsServer(t *testing.T, toolsToExecute, toolsToAutoExecu
 	})
 	require.NoError(t, err)
 	t.Cleanup(bf.Shutdown)
-	bf.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bf, manager))
 	return manager, bf
 }
 

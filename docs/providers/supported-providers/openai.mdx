@@ -191,7 +191,7 @@ This conversion ensures compatibility across different model architectures for t
 **Other conversions:**
 - Action types `zoom` and `region` are converted to `screenshot`
 - `cache_control` fields are stripped from messages and tools
-- Unsupported tool types are silently filtered (only these are supported: `function`, `file_search`, `computer_use_preview`, `web_search`, `mcp`, `code_interpreter`, `image_generation`, `local_shell`, `shell`, `programmatic_tool_calling`, `apply_patch`, `custom`, `web_search_preview`, `tool_search`, `namespace`)
+- Unsupported tool types are dropped and listed in `extra_fields.dropped_unsupported_tools`. Supported: `function`, `file_search`, `computer`, `computer_use_preview`, `web_search`, `web_search_preview`, `web_fetch`, `mcp`, `code_interpreter`, `image_generation`, `local_shell`, `shell`, `programmatic_tool_calling`, `apply_patch`, `custom`, `memory`, `tool_search` and `namespace`. `video_read` and `clock` are sent only to models that support them (see [GPT-6.3 Astra input and tools](#gpt-63-astra-input-and-tools)).
 
 **Response:** Includes `id`, `status` (`completed`, `incomplete`, `pending`, `error`), `output` array with message content, and token `usage`.
 
@@ -213,6 +213,26 @@ OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) prog
 - Approval is set up on OpenAI's side, per organization and per non-default project. The API key Bifrost uses must belong to a project with the program enabled.
 - A fallback to a provider other than OpenAI runs without the program. If a workload requires Daybreak, don't configure non-OpenAI fallbacks for it.
 - Daybreak models such as `gpt-6-cyber` are priced as their own models; the program selection does not change token prices.
+
+### GPT-6.3 Astra input and tools
+
+`gpt-6.3-astra` accepts input and tools that other OpenAI models reject. The datasheet flag decides support when it is set for the model. Without a flag, video reading and persistent reasoning are sent only to `gpt-6.3-astra` and its dated snapshots on OpenAI and Azure OpenAI. Flat audio input is refused without a flag only for other OpenAI and Azure OpenAI models; on every other provider Bifrost passes it on and leaves the decision to the provider.
+
+| Feature | Request shape | Datasheet flag | On a model without it |
+|---------|---------------|----------------|------------------------|
+| Flat audio input | `{"type":"input_audio","audio_url":"data:audio/wav;base64,..."}`, `{"type":"input_audio","file_id":"file_..."}`, or raw PCM with `"format":{"type":"audio/pcm","sample_rate":24000}` | `supports_responses_audio_input` | `400 invalid_request_error`, and fallbacks still run |
+| Video reading | the `video_read` tool, with `{"type":"input_video_reference","video_id":"..."}` in the input | `supports_video_read` | the tool is dropped and listed in `extra_fields.dropped_unsupported_tools`; a video reference gets a `400` |
+| Persistent reasoning (beta) | `"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}` and the `clock` tool | `supports_persistent_reasoning` | `reasoning.experimental` is dropped and listed in `extra_fields.dropped_compat_plugin_params`; `clock` is dropped like `video_read` |
+
+- Bifrost passes the nested `input_audio` object (`{"data":"...","format":"wav"}`) to every model, as before; whether the model accepts audio is up to the provider. When a flat block is routed to Gemini or to a Chat Completions provider, Bifrost converts a base64 `audio_url` into the nested form. A `file_id` or raw PCM block has no such conversion, and Gemini Interactions rejects it with a `400`.
+- A video reference is refused wherever the `video_read` tool would be dropped, since nothing else reads it.
+- In client mode the model first asks for the video's metadata with a `video_metadata_call`. The client answers with a `video_metadata_call_output` (`duration_seconds`, `width`, `height`, `source_fps`, `has_audio`) and `previous_response_id`. The model then returns `video_read_call` items for time ranges, and the client answers each with a `video_read_call_output` carrying the frames.
+- Bifrost keeps `video_read_call`, `video_read_call_output`, `video_metadata_call`, `video_metadata_call_output`, `reasoning_deadline`, `current_time_reminder`, `clock_call` and `clock_call_output` items byte for byte, so a client can replay them on the next turn. Request logs store `video_read_call_output` frames and audio as a size placeholder rather than the base64 data.
+- With extra fields placement set to `"headers"`, the two lists come as the `x-bifrost-dropped-unsupported-tools` and `x-bifrost-dropped-compat-params` headers instead. Set it with **Extra Fields Placement** on the **Client Settings** page of the Web UI, as `client_config.extra_fields_placement` in a [`PUT /api/config`](/api-reference/configuration/update-configuration) body, or as `client.extra_fields_placement` in `config.json`.
+- A `400` for audio carries `code: "invalid_value"` and `param: "input"`, and one for a video reference carries `param: "tools"`, as OpenAI's own refusals do.
+- A response cut off by its deadline ends with `status: "incomplete"` and `incomplete_details.reason: "reasoning_deadline_exceeded"`.
+- With persistent reasoning and no `reasoning.effort`, Bifrost leaves `effort` out of the request instead of sending a default. A `reasoning.max_tokens` budget is dropped rather than converted to an effort, since OpenAI rejects an effort beside persistent reasoning.
+- Over the native Responses WebSocket, Bifrost forwards the `response.create` input without these checks, so OpenAI rejects unsupported input instead.
 
 **Streaming:** Server-Sent Events. `stream_options: { include_usage: true }` is set by default for all streaming calls. Each event carries a `type` field ([`ResponsesStreamResponseType`](https://github.com/maximhq/bifrost/blob/main/core/schemas/responses.go#L3039)) with one of the following values:
 

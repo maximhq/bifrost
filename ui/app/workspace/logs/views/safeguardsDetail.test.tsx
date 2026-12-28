@@ -34,6 +34,39 @@ describe("SafeguardsDetail", () => {
 	it("renders nothing without a verdict or stage", () => {
 		expect(renderToStaticMarkup(<SafeguardsDetail safeguards={{ requested: true }} />)).toBe("");
 	});
+	it("shows safeguards that reached the provider when no results came back", () => {
+		const html = renderToStaticMarkup(<SafeguardsDetail safeguards={{ safeguards_sent: true }} />);
+		expect(html).toContain("SENT TO PROVIDER");
+		expect(html).toContain('data-testid="logdetails-safeguards-sent">Yes<');
+		expect(html).toContain('data-testid="logdetails-safeguards-results-received">No<');
+		expect(html).not.toContain("VERDICT");
+	});
+	it("shows both flags next to the verdict", () => {
+		const html = renderToStaticMarkup(
+			<SafeguardsDetail
+				safeguards={{
+					safeguards_sent: true,
+					safeguard_results_received: true,
+					outcome: "not_flagged",
+					tool_uses: { call1: "not_flagged" },
+				}}
+			/>,
+		);
+		expect(html).toContain('data-testid="logdetails-safeguards-sent">Yes<');
+		expect(html).toContain('data-testid="logdetails-safeguards-results-received">Yes<');
+		expect(html).toContain('data-testid="logdetails-safeguards-outcome"');
+	});
+	it("leaves the flags out of a verdict-only row", () => {
+		const html = renderToStaticMarkup(<SafeguardsDetail safeguards={{ outcome: "flagged", tool_uses: { call1: "flagged" } }} />);
+		expect(html).not.toContain("logdetails-safeguards-sent");
+		expect(html).not.toContain("logdetails-safeguards-results-received");
+	});
+	it("translates the flags", async () => {
+		await i18n.changeLanguage("de");
+		const html = renderToStaticMarkup(<SafeguardsDetail safeguards={{ safeguards_sent: true }} />);
+		expect(html).toContain("AN ANBIETER GESENDET");
+		expect(html).toContain('data-testid="logdetails-safeguards-sent">Ja<');
+	});
 	it("summarizes the response as flagged when any tool was flagged", () => {
 		const log = { safeguards: { outcome: "flagged", tool_uses: { call1: "not_flagged", call2: "flagged" } } } as unknown as LogEntry;
 		const html = renderToStaticMarkup(<SafeguardsBadge log={log} />);

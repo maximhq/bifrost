@@ -772,9 +772,10 @@ func TestAUsageResetAnswersTheUsageTheResetLeft(t *testing.T) {
 }
 
 // TestEveryLimitResponseCarriesLiveUsage checks contract columns (b) and (c): every write response
-// that shows a budget or rate limit shows the usage memory counts for it plus the baselines the
-// governance store reports, with memory's last resets and reset epochs, and a write that rewrites
-// a limit keeps the token and request usage, last resets and reset epochs memory held for it.
+// that shows a budget or rate limit shows its row as stored, with the limits the write saved, and
+// the usage memory counts for it plus the baselines the governance store reports, with memory's
+// last resets and reset epochs, and a write that rewrites a limit keeps the token and request
+// usage, last resets and reset epochs memory held for it.
 func TestEveryLimitResponseCarriesLiveUsage(t *testing.T) {
 	for _, row := range responseRows() {
 		t.Run(row.name, func(t *testing.T) {
@@ -786,7 +787,11 @@ func TestEveryLimitResponseCarriesLiveUsage(t *testing.T) {
 			budgets, rateLimits := limitsShown(t, body)
 			require.Len(t, budgets, row.budgets, body)
 			require.Len(t, rateLimits, row.rateLimits, body)
+			store := server.Config.ConfigStore
 			for id, b := range budgets {
+				row, err := store.GetBudget(ctx, id)
+				require.NoError(t, err)
+				require.Equal(t, row.MaxLimit, b.MaxLimit, "budget %s shows its row as stored", id)
 				live := gs.LoadBudget(ctx, id)
 				require.NotNil(t, live, "memory holds budget %s", id)
 				require.Equal(t, live.CurrentUsage+contractBudgetBaseline, b.CurrentUsage, "budget %s shows memory's usage and the baseline", id)
@@ -794,6 +799,10 @@ func TestEveryLimitResponseCarriesLiveUsage(t *testing.T) {
 				require.Equal(t, live.UsageResetEpoch, b.UsageResetEpoch, "budget %s shows memory's reset epoch", id)
 			}
 			for id, rl := range rateLimits {
+				row, err := store.GetRateLimit(ctx, id)
+				require.NoError(t, err)
+				require.Equal(t, row.TokenMaxLimit, rl.TokenMaxLimit, "rate limit %s shows its row as stored", id)
+				require.Equal(t, row.RequestMaxLimit, rl.RequestMaxLimit, "rate limit %s shows its row as stored", id)
 				live := gs.LoadRateLimit(ctx, id)
 				require.NotNil(t, live, "memory holds rate limit %s", id)
 				require.Equal(t, live.TokenCurrentUsage+contractTokenBaseline, rl.TokenCurrentUsage, "rate limit %s shows memory's token usage and the baseline", id)

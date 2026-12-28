@@ -20,24 +20,15 @@ func testEmbeddingSemanticConfig() *complexity.SemanticConfig {
 	}
 }
 
-func TestValidateComplexityAnalyzerConfigRequiresSemanticClassifier(t *testing.T) {
+// TestValidateComplexityAnalyzerConfigRequiresEmbeddingExecutor pins that
+// semantic settings need the embedding executor wired, and keyword-only
+// settings need nothing.
+func TestValidateComplexityAnalyzerConfigRequiresEmbeddingExecutor(t *testing.T) {
 	plugin := &RoutingPlugin{}
 	config := complexity.DefaultAnalyzerConfig()
+	require.NoError(t, plugin.ValidateComplexityAnalyzerConfig(&config), "keyword-only settings")
+
 	config.Semantic = testEmbeddingSemanticConfig()
-
-	require.EqualError(t, plugin.ValidateComplexityAnalyzerConfig(&config), "semantic complexity classifier is unavailable")
-
-	config.Semantic = nil
-	require.NoError(t, plugin.ValidateComplexityAnalyzerConfig(&config))
-}
-
-func TestValidateComplexityAnalyzerConfigRequiresEmbeddingExecutor(t *testing.T) {
-	plugin := &RoutingPlugin{
-		semanticClassifier: complexity.NewSemanticClassifier(t.Context(), nil),
-	}
-	config := complexity.DefaultAnalyzerConfig()
-	config.Semantic = testEmbeddingSemanticConfig()
-
 	require.EqualError(t, plugin.ValidateComplexityAnalyzerConfig(&config), "semantic complexity embedding executor is unavailable")
 
 	plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {

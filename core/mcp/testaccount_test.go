@@ -11,8 +11,9 @@ import (
 // testAccount is an Account serving the MCP client records a test sets, as the live store serves
 // them to the manager. It configures no providers.
 type testAccount struct {
-	mu      sync.RWMutex
-	clients map[string]*schemas.MCPClientConfig
+	mu        sync.RWMutex
+	clients   map[string]*schemas.MCPClientConfig
+	afterRead func(id string) // when set, runs after a client read decided its answer, before it returns
 }
 
 // newTestAccount returns a testAccount serving clients.
@@ -68,11 +69,24 @@ func (a *testAccount) GetConfiguredMCPClients() ([]string, error) {
 // GetConfigForMCPClient returns the record with this ID.
 func (a *testAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if client, ok := a.clients[id]; ok {
+	client, ok := a.clients[id]
+	afterRead := a.afterRead
+	a.mu.RUnlock()
+	if afterRead != nil {
+		afterRead(id)
+	}
+	if ok {
 		return client, nil
 	}
 	return nil, fmt.Errorf("MCP client %s is not configured", id)
+}
+
+// setAfterRead installs fn to run after each client read decided its answer, so a test can change
+// the records between a caller's read and what it does next.
+func (a *testAccount) setAfterRead(fn func(id string)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.afterRead = fn
 }
 
 // GetConfigForMCPClientByName returns the record with this name.
@@ -85,6 +99,26 @@ func (a *testAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClie
 		}
 	}
 	return nil, fmt.Errorf("MCP client %s is not configured", name)
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *testAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *testAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a *testAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *testAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
 }
 
 // accountOf returns the testAccount m reads its clients from.

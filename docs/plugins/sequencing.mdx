@@ -38,11 +38,12 @@ Post-hooks execute in **reverse order** of pre-hooks (LIFO pattern). This means 
 
 | Order | Plugin | Role |
 |-------|--------|------|
-| 4 | governance | Routing rules (CEL) + VK-scoped weighted load balancing |
+| 4 | governance | Resolves the request's virtual key, team and customer, and stamps them on the context so router conditions can read them |
+| 5 | routing | [Routers](/features/routers) (CEL conditions, classifier tiers), then the virtual key's provider allowlist and weighted load balancing on the provider and model the routers chose |
 | Higher | adaptive-loadbalancer (Enterprise) | Performance-based provider selection across the model catalog |
 | 9 (last) | model-catalog-resolver | **Final fallback** — fills in `req.Provider` from the model catalog for unprefixed models when no earlier plugin picked one |
 
-The resolver runs last so CEL routing rules can match on `provider == ""` (the unresolved state) and earlier plugins always get the canonical bare model. After `PreRequestHook` returns, the core validates that `req.Provider` is non-empty — an unresolvable request returns a 400 with a clear error.
+The resolver runs last so [router conditions](/features/router-conditions) can match on `provider == ""` (the unresolved state) and earlier plugins always get the canonical bare model. After `PreRequestHook` returns, the core validates that `req.Provider` is non-empty — an unresolvable request returns a 400 with a clear error.
 
 Custom routing plugins can slot into this chain via `placement` + `order` like any other plugin. Place them in `pre_builtin` to override governance, or `post_builtin` to act as a custom fallback after all built-ins.
 

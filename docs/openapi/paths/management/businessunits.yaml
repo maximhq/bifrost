@@ -133,7 +133,7 @@ business-units:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 business-units-by-id:
   get:
@@ -239,7 +239,7 @@ business-units-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   delete:
     operationId: deleteBusinessUnit
@@ -289,7 +289,7 @@ business-units-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 # ---- Business Unit - User Membership (M:N) ----
 
@@ -419,7 +419,7 @@ business-units-users:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 business-units-user-by-id:
   delete:
@@ -476,7 +476,7 @@ business-units-user-by-id:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
 # ---- Business Unit Governance (budget + rate limit) ----
 
@@ -543,7 +543,7 @@ business-units-governance:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   put:
     operationId: updateBusinessUnitGovernance
@@ -600,7 +600,7 @@ business-units-governance:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
 
   delete:
     operationId: deleteBusinessUnitGovernance
@@ -648,4 +648,4 @@ business-units-governance:
             schema:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
-        $ref: "../../openapi.yaml#/components/responses/InternalError"
+        $ref: "../../openapi.yaml#/components/responses/SavedNotApplied"
