@@ -965,19 +965,32 @@ func extractResponsesToolChoicePin(choice *schemas.ResponsesToolChoice) string {
 	return ""
 }
 
+// clearPreInjectionSnapshot drops the pin an earlier attempt or request recorded on ctx.
+// It writes nothing when there is none.
+func clearPreInjectionSnapshot(ctx *schemas.BifrostContext) {
+	if ctx != nil && ctx.Value(schemas.BifrostContextKeyPreInjectionSnapshot) != nil {
+		ctx.ClearValue(schemas.BifrostContextKeyPreInjectionSnapshot)
+	}
+}
+
 // recordPreInjectionChatSnapshot stores the client's original Chat tool names and
 // tool_choice pin on ctx before gateway tool injection appends or rewrites entries.
-// Unpinned requests skip recording so no context value or slice is allocated.
+// Unpinned requests skip recording so no context value or slice is allocated; they only
+// drop a snapshot left by an earlier request.
 func recordPreInjectionChatSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
-	if ctx == nil || req == nil || req.Params == nil {
+	if ctx == nil {
 		return
 	}
-	pin := extractChatToolChoicePin(req.Params.ToolChoice)
+	pin := ""
+	if req != nil && req.Params != nil {
+		pin = extractChatToolChoicePin(req.Params.ToolChoice)
+	}
 	if pin == "" {
+		clearPreInjectionSnapshot(ctx)
 		return
 	}
 	names, allHaveNames := providerUtils.CollectChatToolNames(req.Params.Tools)
-	ctx.SetValue(schemas.BifrostContextKeyPreInjectionChatSnapshot, schemas.PreInjectionChatSnapshot{
+	ctx.SetValue(schemas.BifrostContextKeyPreInjectionSnapshot, schemas.PreInjectionSnapshot{
 		ToolNames:    names,
 		AllHaveNames: allHaveNames,
 		OriginalPin:  pin,
@@ -988,13 +1001,18 @@ func recordPreInjectionChatSnapshot(ctx *schemas.BifrostContext, req *schemas.Bi
 // names (with namespace members, embedded additional_tools declarations and the tools
 // client tool_search_output items loaded resolved) and tool_choice pin on ctx before
 // gateway tool injection or request preparation appends or rewrites entries. Unpinned
-// requests skip recording so no context value or slice is allocated.
+// requests skip recording so no context value or slice is allocated; they only drop a
+// snapshot left by an earlier request.
 func recordPreInjectionResponsesSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) {
-	if ctx == nil || req == nil || req.Params == nil {
+	if ctx == nil {
 		return
 	}
-	pin := extractResponsesToolChoicePin(req.Params.ToolChoice)
+	pin := ""
+	if req != nil && req.Params != nil {
+		pin = extractResponsesToolChoicePin(req.Params.ToolChoice)
+	}
 	if pin == "" {
+		clearPreInjectionSnapshot(ctx)
 		return
 	}
 	tools := req.Params.Tools
@@ -1030,7 +1048,7 @@ func recordPreInjectionResponsesSnapshot(ctx *schemas.BifrostContext, req *schem
 	}
 	limit := providerUtils.ResolveToolNameLimit(ctx, schemas.ResolveBaseProvider(ctx, req.Provider), req.Model)
 	names, allHaveNames := providerUtils.CollectResponsesToolNames(tools, limit)
-	ctx.SetValue(schemas.BifrostContextKeyPreInjectionResponsesSnapshot, schemas.PreInjectionResponsesSnapshot{
+	ctx.SetValue(schemas.BifrostContextKeyPreInjectionSnapshot, schemas.PreInjectionSnapshot{
 		ToolNames:    names,
 		AllHaveNames: allHaveNames,
 		OriginalPin:  pin,
@@ -1048,9 +1066,6 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 	case schemas.ChatCompletionRequest:
 		original := req.BifrostRequest.ChatRequest
 		recordPreInjectionChatSnapshot(ctx, original)
-		if ctx != nil {
-			defer ctx.ClearValue(schemas.BifrostContextKeyPreInjectionChatSnapshot)
-		}
 		resp, bifrostErr := runInjectedChatLoop(original, set, func(turn *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 			return bifrost.dispatchChat(ctx, provider, config, key, turn, original)
 		}, exec)
@@ -1061,9 +1076,6 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 	case schemas.ResponsesRequest:
 		original := req.BifrostRequest.ResponsesRequest
 		recordPreInjectionResponsesSnapshot(ctx, set.responsesRequest(original))
-		if ctx != nil {
-			defer ctx.ClearValue(schemas.BifrostContextKeyPreInjectionResponsesSnapshot)
-		}
 		resp, bifrostErr := runInjectedResponsesLoop(original, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 			return bifrost.dispatchResponses(ctx, provider, config, key, turn, original)
 		}, exec)

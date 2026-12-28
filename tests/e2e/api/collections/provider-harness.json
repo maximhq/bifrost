@@ -395282,7 +395282,7 @@
       ]
     },
     {
-      "name": "600. Bedrock unknown tool_choice pin (#9797 / PR #9811)",
+      "name": "600. Bedrock unknown tool_choice pin (#9797 / PR #9811) [PROVIDER:bedrock]",
       "item": [
         {
           "name": "[EXPECT-400] Bedrock Chat Completions unknown tool_choice pin - pin names tool never sent - #9797",

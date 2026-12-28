@@ -794,9 +794,15 @@ func ServerToolNameForType(toolType string) string {
 	}
 }
 
+// isToolSearchType reports whether toolType is a provider's tool search: the neutral
+// tool_search or one of Anthropic's tool_search_tool_* variants, dated or not.
+func isToolSearchType(toolType string) bool {
+	return strings.HasPrefix(toolType, string(schemas.ResponsesToolTypeToolSearch))
+}
+
 // ChatToolResolvedName returns the client-facing name for a ChatTool, or skip=true for
-// nameless declarations (such as mcp_toolset) that do not carry a callable tool name
-// and must not disable pin validation.
+// nameless declarations (mcp_toolset and the tool search tools) that do not carry a
+// callable tool name and must not disable pin validation.
 func ChatToolResolvedName(tool schemas.ChatTool) (name string, skip bool) {
 	name = tool.Name
 	if tool.Function != nil && tool.Function.Name != "" {
@@ -805,7 +811,7 @@ func ChatToolResolvedName(tool schemas.ChatTool) (name string, skip bool) {
 		name = tool.Custom.Name
 	}
 	if name == "" {
-		if tool.Type == "mcp_toolset" {
+		if tool.Type == "mcp_toolset" || isToolSearchType(string(tool.Type)) {
 			return "", true
 		}
 		name = ServerToolNameForType(string(tool.Type))
@@ -840,7 +846,7 @@ func ResponsesToolResolvedName(tool schemas.ResponsesTool) (name string, skip bo
 		name = *tool.Name
 	}
 	if name == "" {
-		if tool.Type == schemas.ResponsesToolTypeMCP || tool.Type == schemas.ResponsesToolTypeToolSearch {
+		if tool.Type == schemas.ResponsesToolTypeMCP || isToolSearchType(string(tool.Type)) {
 			return "", true
 		}
 		name = ServerToolNameForType(string(tool.Type))

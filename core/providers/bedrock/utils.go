@@ -764,7 +764,7 @@ func validateResponsesToolChoicePinNames(rawPin string, submittedNames []string,
 // Otherwise rawPin is checked against tools.
 func validateSubmittedChatPin(ctx *schemas.BifrostContext, rawPin string, tools []schemas.ChatTool) error {
 	if ctx != nil {
-		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionChatSnapshot).(schemas.PreInjectionChatSnapshot); ok && snap.OriginalPin != "" {
+		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionSnapshot).(schemas.PreInjectionSnapshot); ok && snap.OriginalPin != "" {
 			return validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, 0)
 		}
 	}
@@ -784,7 +784,7 @@ func validateSubmittedResponsesPin(ctx *schemas.BifrostContext, rawPin string, t
 			}
 			novaTools = prov.novaTools
 		}
-		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionResponsesSnapshot).(schemas.PreInjectionResponsesSnapshot); ok && snap.OriginalPin != "" {
+		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionSnapshot).(schemas.PreInjectionSnapshot); ok && snap.OriginalPin != "" {
 			return validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, novaTools)
 		}
 	}

@@ -9038,6 +9038,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// An earlier attempt with injected tools may have switched passthrough off;
 				// this attempt decides afresh from the caller's settings.
 				restoreAnthropicPassthroughAfterInjectedTools(req.Context)
+				// The recorded pin decides the tool_choice check, so an earlier attempt's or
+				// request's must not judge this one.
+				clearPreInjectionSnapshot(req.Context)
 				// Disable Anthropic raw-body passthrough when this attempt's provider/model isn't Anthropic-native.
 				clearAnthropicPassthroughForNonNativeProvider(req.Context, baseProvider, resolvedModel)
 				// Disable it too when this attempt's provider has no native structured outputs.
@@ -9193,6 +9196,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// An earlier attempt with injected tools may have switched passthrough off;
 				// this attempt decides afresh from the caller's settings.
 				restoreAnthropicPassthroughAfterInjectedTools(req.Context)
+				// The recorded pin decides the tool_choice check, so an earlier attempt's or
+				// request's must not judge this one.
+				clearPreInjectionSnapshot(req.Context)
 				req.Context.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, false)
 				// Disable Anthropic raw-body passthrough when this attempt's provider/model isn't Anthropic-native.
 				clearAnthropicPassthroughForNonNativeProvider(req.Context, baseProvider, resolvedModel)

@@ -1034,7 +1034,7 @@ Tool definitions are restructured:
 | `"required"`  | `any`                              |
 | Specific tool | `{type: "tool", name: "X"}`        |
 
-A `tool_choice` that names a tool the request did not send returns a 400 that names it. A tool that was sent but that Bedrock does not support is dropped together with its choice.
+A `tool_choice` that names a tool the request did not send returns a 400 that names it. A tool that was sent but that Bedrock does not support is dropped together with its choice. This applies to requests sent through Converse, not to requests Bifrost sends through InvokeModel.
 
 ### Tool Call Handling
 
