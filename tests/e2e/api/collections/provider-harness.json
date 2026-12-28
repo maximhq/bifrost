@@ -396184,7 +396184,7 @@
           }
         },
         {
-          "name": "openai team cleanup: delete the control team - vk-legacy-budget - #5673",
+          "name": "cleanup: openai team delete the control team - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
@@ -396449,7 +396449,7 @@
           }
         },
         {
-          "name": "openai model config cleanup: delete the control model config - vk-legacy-budget - #5673",
+          "name": "cleanup: openai model config delete the control model config - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
@@ -396644,7 +396644,7 @@
           }
         },
         {
-          "name": "openai virtual key cleanup: delete the legacy-budget key - vk-legacy-budget - #5673",
+          "name": "cleanup: openai virtual key delete the legacy-budget key - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
@@ -396680,7 +396680,7 @@
           }
         },
         {
-          "name": "openai cleanup: delete a provider-config key the refused create left behind - vk-legacy-budget - #5673",
+          "name": "cleanup: openai delete a provider-config key the refused create left behind - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
@@ -396713,7 +396713,7 @@
           }
         },
         {
-          "name": "openai cleanup: delete a duplicate-key key the refused create left behind - vk-legacy-budget - #5673",
+          "name": "cleanup: openai delete a duplicate-key key the refused create left behind - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
@@ -396746,7 +396746,7 @@
           }
         },
         {
-          "name": "openai cleanup: delete a team the refused create left behind - vk-legacy-budget - #5673",
+          "name": "cleanup: openai delete a team the refused create left behind - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
@@ -396779,7 +396779,7 @@
           }
         },
         {
-          "name": "openai cleanup: delete a model config the refused create left behind - vk-legacy-budget - #5673",
+          "name": "cleanup: openai delete a model config the refused create left behind - vk-legacy-budget - #5673",
           "event": [
             {
               "listen": "prerequest",
