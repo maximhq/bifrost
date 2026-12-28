@@ -151,6 +151,20 @@ func TestFilterPassthroughModelList(t *testing.T) {
 		assert.Equal(t, list, string(resp.Body))
 	})
 
+	t.Run("a rebuilt listing is labelled as JSON", func(t *testing.T) {
+		ctx := presentCtx("sk-bf-test")
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, schemas.PassthroughModelListFilter(func([]byte, func(string) bool) ([]byte, error) {
+			return []byte(`{"data":[]}`), nil
+		}))
+		resp := modelListResponse(200, "<html>not a listing</html>")
+		resp.Headers["Content-Type"] = "text/html; charset=utf-8"
+		resp.ExtraFields.ProviderResponseHeaders["content-type"] = "text/html"
+		run(ctx, resp)
+		assert.Equal(t, `{"data":[]}`, string(resp.Body))
+		assert.Equal(t, "application/json", resp.Headers["Content-Type"])
+		assert.Equal(t, "application/json", resp.ExtraFields.ProviderResponseHeaders["content-type"])
+	})
+
 	t.Run("fails open when the body cannot be read", func(t *testing.T) {
 		ctx := presentCtx("sk-bf-test")
 		ctx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, schemas.PassthroughModelListFilter(csvModelListFilter))

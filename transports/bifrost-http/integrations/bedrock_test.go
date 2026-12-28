@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -1629,6 +1632,256 @@ func Test_bedrockPreCallback_ReadsInvokeGuardrailHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The Bedrock control-plane listings match their own routes ahead of a dashboard catch-all, next to the
+// /bedrock runtime routes, and nothing else under /bedrock changes owner.
+func TestBedrockControlPlaneRouterRegistersOnlyTheListings(t *testing.T) {
+	r := router.New()
+	const dashboard = 299
+	r.GET("/{filepath:*}", func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(dashboard) })
+	NewBedrockRouter(nil, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+	NewBedrockControlPlaneRouter(nil, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }
+	})
+
+	cases := []struct {
+		method, uri string
+		want        int
+	}{
+		{fasthttp.MethodGet, "/bedrock/inference-profiles?type=SYSTEM_DEFINED&maxResults=2", fasthttp.StatusNoContent},
+		{fasthttp.MethodGet, "/bedrock/inference-profiles/us.anthropic.claude-sonnet-4-6", fasthttp.StatusNoContent},
+		{fasthttp.MethodGet, "/bedrock/foundation-models", fasthttp.StatusNoContent},
+		{fasthttp.MethodGet, "/bedrock/foundation-models/anthropic.claude-3-haiku-20240307-v1:0", fasthttp.StatusNoContent},
+		// An ARN, percent-encoded as AWS SDKs send it or with a raw "/": both reach the passthrough, which
+		// answers with a JSON 400, not the dashboard.
+		{fasthttp.MethodGet, "/bedrock/inference-profiles/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fabc", fasthttp.StatusNoContent},
+		{fasthttp.MethodGet, "/bedrock/foundation-models/arn%3Aaws%3Abedrock%3Aus-east-1%3A%3Afoundation-model%2Fanthropic.claude-v2", fasthttp.StatusNoContent},
+		{fasthttp.MethodGet, "/bedrock/inference-profiles/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc", fasthttp.StatusNoContent},
+		// Only the listings are claimed: other control-plane paths keep their previous owner.
+		{fasthttp.MethodGet, "/bedrock/custom-models", dashboard},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.uri, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode())
+		})
+	}
+}
+
+// The control-plane operations are governed the same way under /bedrock and /bedrock_passthrough: a list
+// reaches core with the prefix stripped and the query kept, names no model, skips model allowlists and
+// carries the filter that trims it to the caller's access; a get addresses its id as the request's model,
+// so model allowlists apply to it. They take no body: one sent anyway names no model, sets no stream flag
+// and is not forwarded.
+func TestBedrockControlPlaneOperationsReachCoreGoverned(t *testing.T) {
+	routers := map[string]func(*bifrost.Bifrost) *PassthroughRouter{
+		"/bedrock": func(c *bifrost.Bifrost) *PassthroughRouter {
+			return NewBedrockControlPlaneRouter(c, &mockHandlerStore{}, nil, &testLogger{})
+		},
+		"/bedrock_passthrough": func(c *bifrost.Bifrost) *PassthroughRouter {
+			return NewBedrockPassthroughRouter(c, &mockHandlerStore{}, nil, &testLogger{})
+		},
+	}
+	cases := []struct {
+		name, path, query, wantModel string
+		list                         bool
+	}{
+		{"ListInferenceProfiles", "/inference-profiles", "type=SYSTEM_DEFINED&maxResults=2", "", true},
+		{"ListFoundationModels", "/foundation-models", "byProvider=Anthropic", "", true},
+		{"GetInferenceProfile", "/inference-profiles/us.anthropic.claude-sonnet-4-6", "", "us.anthropic.claude-sonnet-4-6", false},
+		{"GetFoundationModel", "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0", "", "anthropic.claude-3-haiku-20240307-v1:0", false},
+	}
+	for prefix, newRouter := range routers {
+		for _, tc := range cases {
+			t.Run(prefix+" "+tc.name, func(t *testing.T) {
+				plugin := &codexPassthroughReceipt{}
+				client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+				require.NoError(t, err)
+				defer client.Shutdown()
+				r := router.New()
+				newRouter(client).RegisterRoutes(r)
+
+				uri := prefix + tc.path
+				if tc.query != "" {
+					uri += "?" + tc.query
+				}
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+				ctx.Request.SetRequestURI(uri)
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.SetBodyString(`{"model":"not-supported","stream":true}`)
+				r.Handler(&ctx)
+
+				require.Equal(t, 403, ctx.Response.StatusCode())
+				require.NotNil(t, plugin.request)
+				require.Equal(t, schemas.PassthroughRequest, plugin.request.RequestType, "the control plane answers with plain JSON")
+				pt := plugin.request.PassthroughRequest
+				require.Equal(t, schemas.Bedrock, pt.Provider)
+				require.Equal(t, fasthttp.MethodGet, pt.Method)
+				require.Equal(t, tc.path, pt.Path)
+				require.Equal(t, tc.query, pt.RawQuery)
+				require.Equal(t, tc.wantModel, pt.Model, "a body never names the model")
+				require.Empty(t, pt.Body, "a control-plane GET forwards no body")
+				require.Equal(t, tc.list, plugin.skipModelCheck, "only a list skips model allowlists")
+				require.Equal(t, tc.list, plugin.modelListFilter != nil, "only a list is trimmed to the caller's access")
+				require.True(t, plugin.literalModel, "the ids are forwarded as written, so key aliases must not widen the check")
+			})
+		}
+	}
+}
+
+// bedrockControlPlaneAccount serves one Bedrock key whose control-plane endpoint is a local TLS server.
+type bedrockControlPlaneAccount struct {
+	codexPassthroughAccount
+	controlPlane string // host:port of the stand-in for AWS
+}
+
+// GetConfiguredProviders configures Bedrock alone.
+func (bedrockControlPlaneAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.Bedrock}, nil
+}
+
+// GetKeysForProvider returns a throwaway key pointed at the local control plane.
+func (a bedrockControlPlaneAccount) GetKeysForProvider(context.Context, schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{ID: "k1", Name: "k1", Models: schemas.WhiteList{"*"}, Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+		AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+		SecretKey: *schemas.NewSecretVar("synthetic-secret"),
+		Region:    schemas.NewSecretVar("us-west-2"),
+		Endpoints: &schemas.BedrockEndpoints{ControlPlane: schemas.NewSecretVar(a.controlPlane)},
+	}}}, nil
+}
+
+// GetConfigForProvider accepts the local server's self-signed certificate.
+func (bedrockControlPlaneAccount) GetConfigForProvider(schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return &schemas.ProviderConfig{
+		NetworkConfig:            schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10, InsecureSkipVerify: true},
+		ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 1},
+	}, nil
+}
+
+// An error the gateway raises on a control-plane route under /bedrock has the shape of every other
+// /bedrock route, with the message at the top level where AWS SDK clients read it. /bedrock_passthrough
+// answers the same refusal in the shape every passthrough prefix uses. The status is the same on both.
+func TestBedrockControlPlaneGatewayErrorShape(t *testing.T) {
+	const profile = "/inference-profiles/us.anthropic.claude-sonnet-4-6"
+	bedrockRouter := func(c *bifrost.Bifrost) *PassthroughRouter {
+		return NewBedrockControlPlaneRouter(c, &mockHandlerStore{}, nil, &testLogger{})
+	}
+	passthroughRouter := func(c *bifrost.Bifrost) *PassthroughRouter {
+		return NewBedrockPassthroughRouter(c, &mockHandlerStore{}, nil, &testLogger{})
+	}
+	// Serves the same operations through the streaming handler, which resolves its errors the same way.
+	streamingRouter := func(c *bifrost.Bifrost) *PassthroughRouter {
+		r := bedrockRouter(c)
+		r.passthroughCfg.StreamingPath = func(string, string) bool { return true }
+		return r
+	}
+	const arn = "/inference-profiles/arn%3Aaws%3Abedrock%3Aus-west-2%3A123456789012%3Aapplication-inference-profile%2Fabc"
+	bedrockError := func(message string) string { return `{"__type":"InternalServerError","message":"` + message + `"}` }
+	denied := bedrockError("synthetic policy denial")
+	cases := []struct {
+		name       string
+		newRouter  func(*bifrost.Bifrost) *PassthroughRouter
+		uri        string
+		refuse     bool
+		wantStatus int
+		wantBody   string
+	}{
+		{"refusal on a get under /bedrock", bedrockRouter, "/bedrock" + profile, true, 403, denied},
+		{"refusal on a list under /bedrock", bedrockRouter, "/bedrock/foundation-models", true, 403, denied},
+		{"refusal on a streamed request under /bedrock", streamingRouter, "/bedrock" + profile, true, 403, denied},
+		{"ARN id under /bedrock", bedrockRouter, "/bedrock" + arn, false, 400, bedrockError("bedrock passthrough only forwards POST InvokeAgent, Retrieve and ApplyGuardrail, and GET ListInferenceProfiles, GetInferenceProfile, ListFoundationModels and GetFoundationModel requests")},
+		{"path refused by the router under /bedrock", bedrockRouter, "/bedrock/inference-profiles/a%5Cb", false, 400, bedrockError("invalid passthrough path: must not contain backslashes")},
+		{"refusal under /bedrock_passthrough", passthroughRouter, "/bedrock_passthrough" + profile, true, 403, `{"is_bifrost_error":false,"status_code":403,"error":{"message":"synthetic policy denial"},"extra_fields":{"routing_info":{},"provider":"bedrock","original_model_requested":"us.anthropic.claude-sonnet-4-6","resolved_model_used":"us.anthropic.claude-sonnet-4-6","request_type":"passthrough"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := schemas.BifrostConfig{Account: bedrockControlPlaneAccount{controlPlane: "127.0.0.1:1"}, Logger: bifrost.NewNoOpLogger()}
+			if tc.refuse {
+				cfg.LLMPlugins = []schemas.LLMPlugin{&codexPassthroughReceipt{}}
+			}
+			client, err := bifrost.Init(context.Background(), cfg)
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			tc.newRouter(client).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI(tc.uri)
+			r.Handler(&ctx)
+
+			body := ctx.Response.Body()
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(body))
+			require.Equal(t, "application/json", string(ctx.Response.Header.ContentType()))
+			require.Empty(t, ctx.Response.Header.Peek("X-Amzn-Errortype"), "the native /bedrock routes set no AWS error header")
+			require.Equal(t, tc.wantBody, string(body))
+		})
+	}
+}
+
+// An error AWS returns is a passthrough answer, not a gateway error: its body and headers reach the
+// client as sent, under /bedrock too.
+func TestBedrockControlPlaneForwardsAWSErrorsVerbatim(t *testing.T) {
+	const awsBody = `{"message":"inference profile not found",  "detail":{"kept":"as sent"}}`
+	aws := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		w.Header().Set("X-Amzn-Errortype", "ResourceNotFoundException")
+		w.Header().Set("X-Amzn-Requestid", "req-missing")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(awsBody))
+	}))
+	defer aws.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: bedrockControlPlaneAccount{controlPlane: strings.TrimPrefix(aws.URL, "https://")}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	NewBedrockControlPlaneRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+	ctx.Request.SetRequestURI("/bedrock/inference-profiles/us.missing.profile")
+	r.Handler(&ctx)
+
+	require.Equal(t, 404, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.Equal(t, awsBody, string(ctx.Response.Body()))
+	require.Equal(t, "application/x-amz-json-1.1", string(ctx.Response.Header.ContentType()))
+	require.Equal(t, "ResourceNotFoundException", string(ctx.Response.Header.Peek("X-Amzn-Errortype")))
+	require.Equal(t, "req-missing", string(ctx.Response.Header.Peek("X-Amzn-Requestid")))
+}
+
+// A list is trimmed to the profiles and foundation models the caller may run; nextToken and every other
+// field come back as AWS sent them.
+func TestBedrockControlPlaneListFilterKeepsAllowedEntries(t *testing.T) {
+	allowed := func(model string) bool {
+		return model == "us.anthropic.claude-sonnet-4-6" || model == "anthropic.claude-3-haiku-20240307-v1:0"
+	}
+
+	profiles := bedrock.ControlPlaneListFilter(fasthttp.MethodGet, "/inference-profiles")
+	require.NotNil(t, profiles)
+	got, err := profiles([]byte(`{"inferenceProfileSummaries":[{"inferenceProfileId":"us.anthropic.claude-sonnet-4-6","inferenceProfileArn":"arn:a"},{"inferenceProfileId":"us.meta.llama3-70b","inferenceProfileArn":"arn:b"}],"nextToken":"t1"}`), allowed)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"inferenceProfileSummaries":[{"inferenceProfileId":"us.anthropic.claude-sonnet-4-6","inferenceProfileArn":"arn:a"}],"nextToken":"t1"}`, string(got))
+
+	models := bedrock.ControlPlaneListFilter(fasthttp.MethodGet, "/foundation-models")
+	require.NotNil(t, models)
+	got, err = models([]byte(`{"modelSummaries":[{"modelId":"amazon.titan-text-express-v1"},{"modelId":"anthropic.claude-3-haiku-20240307-v1:0"}]}`), allowed)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"modelSummaries":[{"modelId":"anthropic.claude-3-haiku-20240307-v1:0"}]}`, string(got))
+
+	// An allowlist may name a profile by its ARN: the entry is kept when either name is allowed.
+	byARN := func(model string) bool {
+		return model == "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"
+	}
+	got, err = profiles([]byte(`{"inferenceProfileSummaries":[{"inferenceProfileId":"abc","inferenceProfileArn":"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"},{"inferenceProfileId":"def","inferenceProfileArn":"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/def"}]}`), byARN)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"inferenceProfileSummaries":[{"inferenceProfileId":"abc","inferenceProfileArn":"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"}]}`, string(got))
+
+	require.Nil(t, bedrock.ControlPlaneListFilter(fasthttp.MethodGet, "/foundation-models/anthropic.claude-v2"), "a get is checked against the allowlist, not trimmed")
+	require.Nil(t, bedrock.ControlPlaneListFilter(fasthttp.MethodPost, "/knowledgebases/KB12345678/retrieve"))
 }
 
 func TestStreamDisconnectBeforeTerminalUsage(t *testing.T) {
