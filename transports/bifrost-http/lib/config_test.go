@@ -32407,3 +32407,9 @@ func TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges(t *testing.T) {
 	config.Close(ctx)
 	assert.NotZero(t, queries, "a changed boot did not read calendar alignment, so the count proves nothing")
 }
+
+func TestNativeDecisionModel_Subq(t *testing.T) {
+	assert.True(t, nativeDecisionModel(schemas.Subq, "subq-snap-1.2", "subq-snap-1.2"))
+	assert.True(t, nativeDecisionModel(schemas.Subq, "classifier", "subq-snap-1.2"), "an alias resolves to its Snap target")
+	assert.False(t, nativeDecisionModel(schemas.Subq, "subq-savant-1.4", "subq-savant-1.4"))
+}

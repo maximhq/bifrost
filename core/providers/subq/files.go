@@ -182,7 +182,7 @@ func (provider *SubqProvider) FileList(ctx *schemas.BifrostContext, keys []schem
 	var openAIResp openai.OpenAIFileListResponse
 	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
 	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
-	_, _, bifrostErr = providerUtils.HandleProviderResponse(body, &openAIResp, nil, sendBackRawRequest, sendBackRawResponse)
+	_, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(body, &openAIResp, nil, sendBackRawRequest, sendBackRawResponse)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -210,6 +210,9 @@ func (provider *SubqProvider) FileList(ctx *schemas.BifrostContext, keys []schem
 			Latency:                 latency.Milliseconds(),
 			ProviderResponseHeaders: providerUtils.ExtractProviderResponseHeaders(resp),
 		},
+	}
+	if sendBackRawResponse {
+		bifrostResp.ExtraFields.RawResponse = rawResponse
 	}
 	nextCursor, hasMore := helper.BuildNextCursor(openAIResp.HasMore && lastFileID != "", lastFileID)
 	bifrostResp.HasMore = hasMore
@@ -277,9 +280,12 @@ func (provider *SubqProvider) FileRetrieve(ctx *schemas.BifrostContext, keys []s
 			continue
 		}
 
+		headers := providerUtils.ExtractProviderResponseHeaders(resp)
 		fasthttp.ReleaseRequest(req)
 		fasthttp.ReleaseResponse(resp)
-		return openAIResp.ToBifrostFileRetrieveResponse(provider.GetProviderKey(), latency, sendBackRawRequest, sendBackRawResponse, rawRequest, rawResponse), nil
+		result := openAIResp.ToBifrostFileRetrieveResponse(provider.GetProviderKey(), latency, sendBackRawRequest, sendBackRawResponse, rawRequest, rawResponse)
+		result.ExtraFields.ProviderResponseHeaders = headers
+		return result, nil
 	}
 	return nil, lastErr
 }
@@ -342,6 +348,7 @@ func (provider *SubqProvider) FileDelete(ctx *schemas.BifrostContext, keys []sch
 			continue
 		}
 
+		headers := providerUtils.ExtractProviderResponseHeaders(resp)
 		fasthttp.ReleaseRequest(req)
 		fasthttp.ReleaseResponse(resp)
 
@@ -350,7 +357,8 @@ func (provider *SubqProvider) FileDelete(ctx *schemas.BifrostContext, keys []sch
 			Object:  openAIResp.Object,
 			Deleted: openAIResp.Deleted,
 			ExtraFields: schemas.BifrostResponseExtraFields{
-				Latency: latency.Milliseconds(),
+				Latency:                 latency.Milliseconds(),
+				ProviderResponseHeaders: headers,
 			},
 		}
 		if sendBackRawRequest {

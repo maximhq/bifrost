@@ -265,3 +265,17 @@ func TestBuildNextCursorWithinKey(t *testing.T) {
 		t.Fatalf("cursor = %+v, want key 2 after file-9", decoded)
 	}
 }
+
+func TestNewSerialListHelper_NegativeKeyIndex(t *testing.T) {
+	raw := schemas.EncodeSerialCursor(schemas.NewSerialCursor(-1, ""))
+	if _, err := NewSerialListHelper(makeKeys(3), &raw, nil, true); err == nil {
+		t.Fatal("expected error for a negative key index")
+	}
+	helper, err := NewSerialListHelper(makeKeys(1), &raw, nil, true)
+	if err != nil {
+		t.Fatalf("single key treats it as a native cursor: %v", err)
+	}
+	if _, cursor, ok := helper.GetCurrentKey(); !ok || cursor != raw {
+		t.Fatalf("expected the raw cursor on the first key, got %q ok=%v", cursor, ok)
+	}
+}

@@ -499,3 +499,41 @@ func BenchmarkSubqResponses(b *testing.B) {
 		})
 	}
 }
+
+func TestSubqFileResponsesKeepUpstreamMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req_1")
+		body := map[string]any{"id": "file_a", "object": "file", "purpose": "assistants", "status": "processed", "deleted": true}
+		if r.URL.Path == "/v1/files" {
+			body = map[string]any{"object": "list", "data": []map[string]any{body}, "has_more": false}
+		}
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	defer server.Close()
+	provider := newTestSubqProvider(t, server.URL)
+	keys := []schemas.Key{{Value: *schemas.NewSecretVar("key-a")}}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
+
+	list, bifrostErr := provider.FileList(ctx, keys, &schemas.BifrostFileListRequest{})
+	if bifrostErr != nil {
+		t.Fatalf("list: %v", bifrostErr.Error.Message)
+	}
+	if list.ExtraFields.RawResponse == nil {
+		t.Error("list dropped the raw response")
+	}
+	retrieved, bifrostErr := provider.FileRetrieve(ctx, keys, &schemas.BifrostFileRetrieveRequest{FileID: "file_a"})
+	if bifrostErr != nil {
+		t.Fatalf("retrieve: %v", bifrostErr.Error.Message)
+	}
+	deleted, bifrostErr := provider.FileDelete(ctx, keys, &schemas.BifrostFileDeleteRequest{FileID: "file_a"})
+	if bifrostErr != nil {
+		t.Fatalf("delete: %v", bifrostErr.Error.Message)
+	}
+	for name, headers := range map[string]map[string]string{"retrieve": retrieved.ExtraFields.ProviderResponseHeaders, "delete": deleted.ExtraFields.ProviderResponseHeaders} {
+		if headers["X-Request-Id"] != "req_1" {
+			t.Errorf("%s dropped the provider response headers: %v", name, headers)
+		}
+	}
+}

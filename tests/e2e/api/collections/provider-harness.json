@@ -405988,7 +405988,7 @@
           }
         },
         {
-          "name": "/v1/responses - input_image with previous_response_id is refused - subq/subq-savant-1.4",
+          "name": "/v1/responses - input_image with previous_response_id is refused - subq/subq-savant-1.4 [EXPECT-400]",
           "event": [
             {
               "listen": "test",
@@ -406146,7 +406146,7 @@
           }
         },
         {
-          "name": "/v1/files delete - subq",
+          "name": "cleanup: /v1/files delete - subq",
           "event": [
             {
               "listen": "test",
