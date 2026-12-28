@@ -262956,6 +262956,118 @@
           "response": []
         },
         {
+          "name": "[EXPECT-404] openai object-ownership: another key cannot run commands against the file through a shell container",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without both keys and the uploaded file there is nothing to compare; the failed setup request already reports why.",
+                  "if (!pm.collectionVariables.get('objOwnVkValue') || !pm.collectionVariables.get('objOtherVkValue') || !pm.collectionVariables.get('objFileId')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// A shell tool can seed an automatic container (container_auto) with file_ids, as a code_interpreter tool can; the provider would run commands against them for whoever asks.",
+                  "// Naming another key's file is refused before the provider is called: 404 on the file, never a model",
+                  "// answer and never a 401/403/500 that would mean the request was refused for a different reason.",
+                  "pm.test('object-ownership: a shell tool seeding its container with a file of another key is 404 on /v1/responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(404);",
+                  "});",
+                  "pm.test('object-ownership: the 404 names the file as not found on /v1/responses', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.error && body.error.message, 'unexpected 404 body: ' + txt.slice(0, 400)).to.be.a('string');",
+                  "  pm.expect(body.error.message, 'unexpected message: ' + txt.slice(0, 400)).to.include('not found');",
+                  "  pm.expect(body.error.message, 'unexpected message: ' + txt.slice(0, 400)).to.include(pm.collectionVariables.get('objFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{objOtherVkValue}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"List the files you can see.\",\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"container_auto\",\"file_ids\":[\"{{objFileId}}\"]}}],\"max_output_tokens\":16}"
+            },
+            "url": "{{baseUrl}}/v1/responses"
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-404] openai object-ownership: another key cannot run commands against the file through a shell container on the OpenAI route",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without both keys and the uploaded file there is nothing to compare; the failed setup request already reports why.",
+                  "if (!pm.collectionVariables.get('objOwnVkValue') || !pm.collectionVariables.get('objOtherVkValue') || !pm.collectionVariables.get('objFileId')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// A shell tool can seed an automatic container (container_auto) with file_ids, as a code_interpreter tool can; the provider would run commands against them for whoever asks.",
+                  "// Naming another key's file is refused before the provider is called: 404 on the file, never a model",
+                  "// answer and never a 401/403/500 that would mean the request was refused for a different reason.",
+                  "pm.test('object-ownership: a shell tool seeding its container with a file of another key is 404 on /openai/v1/responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(404);",
+                  "});",
+                  "pm.test('object-ownership: the 404 names the file as not found on /openai/v1/responses', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.error && body.error.message, 'unexpected 404 body: ' + txt.slice(0, 400)).to.be.a('string');",
+                  "  pm.expect(body.error.message, 'unexpected message: ' + txt.slice(0, 400)).to.include('not found');",
+                  "  pm.expect(body.error.message, 'unexpected message: ' + txt.slice(0, 400)).to.include(pm.collectionVariables.get('objFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{objOtherVkValue}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"List the files you can see.\",\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"container_auto\",\"file_ids\":[\"{{objFileId}}\"]}}],\"max_output_tokens\":16}"
+            },
+            "url": "{{baseUrl}}/openai/v1/responses"
+          },
+          "response": []
+        },
+        {
           "name": "openai object-ownership: the file list under the other key omits the file",
           "event": [
             {
