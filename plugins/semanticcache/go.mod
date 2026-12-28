@@ -6,9 +6,9 @@ require (
 	github.com/bytedance/sonic v1.15.3-0.20260730064818-2a36d6da63e2
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/google/uuid v1.6.0
-	github.com/maximhq/bifrost/core v1.21.0
-	github.com/maximhq/bifrost/framework v1.18.0
-	github.com/maximhq/bifrost/plugins/mocker v1.6.23
+	github.com/maximhq/bifrost/core v1.22.0
+	github.com/maximhq/bifrost/framework v1.19.0
+	github.com/maximhq/bifrost/plugins/mocker v1.6.24
 	github.com/qdrant/go-client v1.16.2
 	github.com/redis/go-redis/v9 v9.17.2
 	github.com/stretchr/testify v1.12.1
