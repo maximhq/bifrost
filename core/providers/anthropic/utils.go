@@ -4409,9 +4409,11 @@ func anthropicStopReasonForToolUse(reason AnthropicStopReason, hasToolUse bool) 
 // stop), so every call the turn made reaches the client before the message_delta
 // that reports tool_use. Calls already streamed are matched by tool_use ID and
 // skipped. If a streamed tool_use block carried no ID nothing can be matched, so
-// nothing is synthesized rather than risk sending a call twice.
+// nothing is synthesized rather than risk sending a call twice. Nothing is
+// synthesized on the passthrough path either: the raw upstream frames already carry
+// every block there and are not recorded in the state.
 func unstreamedToolUseEvents(state *anthropicToResponsesStreamState, output []schemas.ResponsesMessage) []*AnthropicStreamEvent {
-	if state.streamedToolUseWithoutID {
+	if state.passthrough || state.streamedToolUseWithoutID {
 		return nil
 	}
 	var events []*AnthropicStreamEvent
@@ -4445,7 +4447,7 @@ func unstreamedToolUseEvents(state *anthropicToResponsesStreamState, output []sc
 			}
 			pending = append(pending, pendingBlock{block: block, input: input})
 		case schemas.ResponsesMessageTypeComputerCall:
-			for _, block := range convertBifrostComputerCallToAnthropicToolUse(item) {
+			for _, block := range convertBifrostComputerCallToAnthropicToolUse(computerCallWithCallID(item)) {
 				pending = append(pending, pendingBlock{block: block, input: string(block.Input)})
 			}
 		}

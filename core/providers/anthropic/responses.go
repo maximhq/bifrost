@@ -282,17 +282,8 @@ type anthropicToResponsesStreamState struct {
 	// closed at output_item.done from the verbatim carry input instead.
 	codeExecServerClosedByItem map[string]bool
 
-	// sawToolUse records that a client tool_use content block was opened on this
-	// stream. Translated upstreams (Gemini, OpenAI-shaped Responses) report a
-	// natural stop on tool-call turns, so the terminal message_delta consults this
-	// to report tool_use instead of end_turn, matching the non-streaming converter.
-	sawToolUse bool
-	// streamedToolUseIDs holds the IDs of the tool_use blocks already sent, so the
-	// terminal path delivers only the completed-output calls missing from the stream.
-	// streamedToolUseWithoutID marks a streamed tool_use block that carried no ID;
-	// such a block can't be matched, so the terminal path then synthesizes nothing.
-	streamedToolUseIDs       map[string]bool
-	streamedToolUseWithoutID bool
+	streamedToolUseIDs       map[string]bool // IDs of the tool_use blocks already sent
+	streamedToolUseWithoutID bool            // a tool_use block went out with no ID
 }
 
 // emittedTextProgress records one Anthropic text block's wire-visible prefix.
@@ -450,7 +441,10 @@ func (s *anthropicToResponsesStreamState) recordEmittedTextEvents(events []*Anth
 	}
 }
 
-// recordStreamedToolUse notes a tool_use block sent on the stream, by ID.
+// recordStreamedToolUse notes a tool_use block sent on the stream, by ID, so the
+// terminal path delivers only the completed-output calls missing from the stream. A
+// block without an ID cannot be matched later, so it is noted separately and stops
+// the terminal path from synthesizing any block (unstreamedToolUseEvents).
 func (s *anthropicToResponsesStreamState) recordStreamedToolUse(id *string) {
 	if id == nil || *id == "" {
 		s.streamedToolUseWithoutID = true
@@ -3827,7 +3821,7 @@ func ToAnthropicResponsesStreamResponse(ctx *schemas.BifrostContext, bifrostResp
 // the tests in streamblocktype_test.go assert the emitted shape directly rather than
 // relying on this to launder it.
 //
-// It also records when a client tool_use block opens (state.sawToolUse), so the
+// It also records when a client tool_use block opens (state.emittedToolUse), so the
 // terminal message_delta can report tool_use for translated tool-call turns.
 func enforceStreamBlockTypes(state *anthropicToResponsesStreamState, events []*AnthropicStreamEvent) []*AnthropicStreamEvent {
 	kept := events[:0]
@@ -3843,7 +3837,6 @@ func enforceStreamBlockTypes(state *anthropicToResponsesStreamState, events []*A
 			if event.ContentBlock != nil {
 				state.setBlockType(index, event.ContentBlock.Type)
 				if event.ContentBlock.Type == AnthropicContentBlockTypeToolUse {
-					state.sawToolUse = true
 					state.recordStreamedToolUse(event.ContentBlock.ID)
 					state.emittedToolUse = true
 				}
@@ -4473,17 +4466,8 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 					Index: state.blockIndexFor(reverseStreamItemKey(bifrostResp)),
 				}}
 			}
-			item := *bifrostResp.Item
-			if item.ResponsesToolMessage == nil {
-				item.ResponsesToolMessage = &schemas.ResponsesToolMessage{}
-			}
-			if item.ResponsesToolMessage.CallID == nil {
-				toolMsg := *item.ResponsesToolMessage
-				toolMsg.CallID = item.ID
-				item.ResponsesToolMessage = &toolMsg
-			}
 			var events []*AnthropicStreamEvent
-			for i, block := range convertBifrostComputerCallToAnthropicToolUse(&item) {
+			for i, block := range convertBifrostComputerCallToAnthropicToolUse(computerCallWithCallID(bifrostResp.Item)) {
 				idx := state.blockIndexFor(reverseStreamItemKey(bifrostResp))
 				if i > 0 {
 					idx = state.allocBlockIndex("")
@@ -4846,7 +4830,7 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			},
 		}
 		streamState := getOrCreateAnthropicToResponsesStreamState(ctx)
-		hasToolUse := streamState.sawToolUse
+		hasToolUse := streamState.emittedToolUse
 		var toolUseEvents []*AnthropicStreamEvent
 		// Convert usage from Bifrost to Anthropic
 		if bifrostResp.Response != nil {
@@ -4868,11 +4852,6 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 					StopReason:   schemas.Ptr(reason),
 					StopSequence: nil,
 				}
-			} else if getOrCreateAnthropicToResponsesStreamState(ctx).emittedToolUse {
-				// OpenAI-shaped upstreams send no stop reason; a turn that handed the client
-				// a tool_use (a function call or a client tool search) ends on tool_use, as
-				// the non-streaming conversion infers.
-				anthropicContentDeltaEvent.Delta.StopReason = schemas.Ptr(AnthropicStopReasonToolUse)
 			}
 			if sd := stopDetailsToAnthropic(bifrostResp.Response.StopDetails); sd != nil {
 				if anthropicContentDeltaEvent.Delta == nil {
@@ -9385,6 +9364,23 @@ func convertBifrostItemReferenceToAnthropicMessage(msg *schemas.ResponsesMessage
 		return &referenceMsg
 	}
 	return nil
+}
+
+// computerCallWithCallID returns a computer call whose call_id falls back to the item ID,
+// so its tool_use blocks carry the same IDs wherever the item is rendered. The item is
+// returned as is when it has a call_id; otherwise a copy is, and the item is not modified.
+func computerCallWithCallID(item *schemas.ResponsesMessage) *schemas.ResponsesMessage {
+	if item.ResponsesToolMessage != nil && item.ResponsesToolMessage.CallID != nil {
+		return item
+	}
+	toolMsg := schemas.ResponsesToolMessage{}
+	if item.ResponsesToolMessage != nil {
+		toolMsg = *item.ResponsesToolMessage
+	}
+	toolMsg.CallID = item.ID
+	call := *item
+	call.ResponsesToolMessage = &toolMsg
+	return &call
 }
 
 // convertBifrostComputerCallToAnthropicToolUse converts a Bifrost computer call to Anthropic tool use blocks, one per action.

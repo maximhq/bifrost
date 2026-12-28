@@ -5691,6 +5691,94 @@ func TestToAnthropicResponsesStreamResponse_CompletedOnlyWebSearchIsSanitized(t 
 	}
 }
 
+// stopReasonTestComputerCall returns a completed screenshot computer_call output item
+// that is identified only by its item ID and carries no call_id.
+func stopReasonTestComputerCall() schemas.ResponsesMessage {
+	call := schemas.ResponsesMessage{
+		ID:                   schemas.Ptr("cu_1"),
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeComputerCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{},
+	}
+	setResponsesComputerCallAction(call.ResponsesToolMessage, &schemas.ResponsesComputerToolCallAction{Type: "screenshot"})
+	return call
+}
+
+// TestToAnthropicResponsesStreamResponse_ComputerCallWithoutCallID checks that a
+// computer_call without a call_id reaches the client as exactly one tool_use block
+// carrying the item ID, whether it was streamed and repeated on response.completed or
+// appears only there, and that the shared response item is left unchanged.
+func TestToAnthropicResponsesStreamResponse_ComputerCallWithoutCallID(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		streamed bool // stream the item before response.completed repeats it
+	}{
+		{name: "streamed and repeated on completed output", streamed: true},
+		{name: "only in completed output"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			extra := schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI}
+			var frames []*schemas.BifrostResponsesStreamResponse
+			if tt.streamed {
+				for _, eventType := range []schemas.ResponsesStreamResponseType{
+					schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					schemas.ResponsesStreamResponseTypeOutputItemDone,
+				} {
+					item := stopReasonTestComputerCall()
+					frames = append(frames, &schemas.BifrostResponsesStreamResponse{
+						Type:        eventType,
+						OutputIndex: schemas.Ptr(0),
+						Item:        &item,
+						ExtraFields: extra,
+					})
+				}
+			}
+			output := []schemas.ResponsesMessage{stopReasonTestComputerCall()}
+			frames = append(frames, &schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeCompleted,
+				Response:    &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Output: output},
+				ExtraFields: extra,
+			})
+
+			events := driveAnthropicEgress(t, frames)
+			assertToolUseMessageDelta(t, events)
+			var ids []string
+			for _, event := range events {
+				if event == nil || event.Type != AnthropicStreamEventTypeContentBlockStart ||
+					event.ContentBlock == nil || event.ContentBlock.Type != AnthropicContentBlockTypeToolUse {
+					continue
+				}
+				id := "<none>"
+				if event.ContentBlock.ID != nil {
+					id = *event.ContentBlock.ID
+				}
+				ids = append(ids, id)
+			}
+			if len(ids) != 1 || ids[0] != "cu_1" {
+				t.Errorf("tool_use block ids = %v, want [cu_1]", ids)
+			}
+			if output[0].ResponsesToolMessage.CallID != nil {
+				t.Errorf("completed output call_id = %q, want the shared item left unchanged", *output[0].ResponsesToolMessage.CallID)
+			}
+		})
+	}
+}
+
+// TestUnstreamedToolUseEvents_PassthroughSendsNothing checks that no tool_use block is
+// synthesized on the passthrough path, where the raw upstream frames already carry
+// every block and are not recorded in the stream state.
+func TestUnstreamedToolUseEvents_PassthroughSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	output := []schemas.ResponsesMessage{stopReasonTestFunctionCall(), stopReasonTestComputerCall()}
+	if events := unstreamedToolUseEvents(&anthropicToResponsesStreamState{passthrough: true}, output); len(events) != 0 {
+		t.Errorf("events = %d, want none on the passthrough path", len(events))
+	}
+}
+
 // TestToAnthropicResponsesStreamResponse_CompletedStopSequenceIsNull guards the
 // message_delta wire shape: with no stop sequence matched, Anthropic sends
 // "stop_sequence": null, never an empty string.
