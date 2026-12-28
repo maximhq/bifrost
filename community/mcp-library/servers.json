@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "ion7",
+      "description": "Connect AI tools to ion7 to inspect runtimes and projects, create or duplicate full-stack Object Pascal (Free Pascal + HTMX) and PHP web apps, steer builds, approve plans, ask read-only codebase questions, check live previews, and publish live URLs. Hosted remotely by Peacekeeper Enterprises, LLC; requires an ion7 account.",
+      "category": "Developer Tools",
+      "connection_type": "http",
+      "connection_url": "https://ion7.com/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://ion7.com/docs/agent-integrations",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "ion7",
+        "web-apps",
+        "pascal",
+        "php",
+        "developer-tools"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/ion7-mcp/main/assets/icon.png"
     }
   ]
 }
