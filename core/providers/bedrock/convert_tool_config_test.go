@@ -3206,6 +3206,74 @@ func TestBedrockConverseIngress_NovaSystemToolPins(t *testing.T) {
 	})
 }
 
+// TestBedrockConverseIngress_NovaNeutralNamePins checks that a pin on a native Converse
+// request is matched against the names the client sent: a Nova system tool answers to its
+// own name, not to the name of the neutral tool it is converted to.
+func TestBedrockConverseIngress_NovaNeutralNamePins(t *testing.T) {
+	const (
+		systemTools = `{"systemTool":{"name":"nova_grounding"}},{"systemTool":{"name":"nova_code_interpreter"}}`
+		namedSpec   = `{"systemTool":{"name":"nova_grounding"}},{"toolSpec":{"name":"web_search","description":"Client search","inputSchema":{"json":{"type":"object","properties":{}}}}}`
+	)
+	for _, tc := range []struct {
+		name, tools, pin string
+		rejected         bool
+		sentChoice       string // toolChoice.tool.name on the wire, "" when it is dropped
+	}{
+		{name: "web_search_with_system_tools_only", tools: systemTools, pin: "web_search", rejected: true},
+		{name: "code_execution_with_system_tools_only", tools: systemTools, pin: "code_execution", rejected: true},
+		{name: "nova_grounding", tools: systemTools, pin: "nova_grounding"},
+		{name: "nova_code_interpreter", tools: systemTools, pin: "nova_code_interpreter"},
+		{name: "client_tool_named_web_search", tools: namedSpec, pin: "web_search", sentChoice: "web_search"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var converseReq BedrockConverseRequest
+			body := fmt.Sprintf(`{
+				"messages": [{"role": "user", "content": [{"text": "hello"}]}],
+				"toolConfig": {"tools": [%s], "toolChoice": {"tool": {"name": %q}}}
+			}`, tc.tools, tc.pin)
+			if err := json.Unmarshal([]byte(body), &converseReq); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			converseReq.ModelID = "bedrock/amazon.nova-2-lite-v1:0"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+			if err != nil {
+				t.Fatalf("ingress: %v", err)
+			}
+			if len(bifrostReq.Params.Tools) != 2 || bifrostReq.Params.Tools[0].Type != schemas.ResponsesToolTypeWebSearch || bifrostReq.Params.Tools[0].Name != nil {
+				t.Fatalf("expected both tools, the system tool as a nameless web_search, got %+v", bifrostReq.Params.Tools)
+			}
+			req, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+			if tc.rejected {
+				if err == nil {
+					t.Fatalf("expected a 400 for a pin on %s, which the client never sent", tc.pin)
+				}
+				badRequest, ok := providerUtils.AsBifrostBadRequestError(err)
+				if !ok || badRequest.StatusCode == nil || *badRequest.StatusCode != 400 {
+					t.Fatalf("expected a 400 invalid-request error, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "The tool "+tc.pin+" at") {
+					t.Errorf("expected the error to name %s, got %v", tc.pin, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected the %s pin to be accepted, got %v", tc.pin, err)
+			}
+			if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 2 {
+				t.Fatalf("expected both tools on the wire, got %+v", req.ToolConfig)
+			}
+			sent := ""
+			if choice := req.ToolConfig.ToolChoice; choice != nil && choice.Tool != nil {
+				sent = choice.Tool.Name
+			}
+			if sent != tc.sentChoice {
+				t.Errorf("toolChoice.tool.name = %q, want %q", sent, tc.sentChoice)
+			}
+		})
+	}
+}
+
 func TestValidateResponsesToolChoicePin_NovaAliases(t *testing.T) {
 	t.Run("nameless_web_search_matches_nova_grounding_with_converse_provenance", func(t *testing.T) {
 		err := validateResponsesToolChoicePin(

@@ -2249,7 +2249,11 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 		}
 	}
 	if ctx != nil && novaProvenance != 0 {
-		submittedNames, allHaveNames := collectResponsesToolNames(bifrostReq.Params.Tools)
+		// Only system tools convert to these types, and novaProvenance carries their names.
+		clientTools := slices.DeleteFunc(slices.Clone(bifrostReq.Params.Tools), func(tool schemas.ResponsesTool) bool {
+			return tool.Type == schemas.ResponsesToolTypeWebSearch || tool.Type == schemas.ResponsesToolTypeCodeInterpreter
+		})
+		submittedNames, allHaveNames := collectResponsesToolNames(clientTools)
 		submittedPin := ""
 		if request.ToolConfig != nil && request.ToolConfig.ToolChoice != nil && request.ToolConfig.ToolChoice.Tool != nil {
 			submittedPin = request.ToolConfig.ToolChoice.Tool.Name
