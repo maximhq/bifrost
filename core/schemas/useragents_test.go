@@ -1,6 +1,9 @@
 package schemas
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestDetectAppFromUserAgent distinguishes known clients using version-independent identifiers.
 func TestDetectAppFromUserAgent(t *testing.T) {
@@ -136,5 +139,14 @@ func BenchmarkDetectAppFromUserAgent(benchmark *testing.B) {
 				DetectAppFromUserAgent(userAgent)
 			}
 		})
+	}
+}
+
+// TestHarnessSessionHeadersIncludesCopilot keeps GitHub Copilot CLI's session header in the
+// fallback table. Copilot CLI 1.0.129 sends only x-client-session-id on every request (the
+// same UUID across --resume), so its absence drops every Copilot request to session_id=null.
+func TestHarnessSessionHeadersIncludesCopilot(t *testing.T) {
+	if !slices.Contains(HarnessSessionHeaders, "x-client-session-id") {
+		t.Fatal("HarnessSessionHeaders must include x-client-session-id for GitHub Copilot CLI affinity")
 	}
 }
