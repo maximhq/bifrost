@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -4021,4 +4022,372 @@ func TestSetRateLimitUsageInMemoryInstallsUsageAndBaseline(t *testing.T) {
 			require.False(t, store.SetRateLimitUsageInMemory(ctx, "missing", 1, 1))
 		})
 	}
+}
+
+func statusTestBudget(id string, usage float64, dur string, aligned bool, created, lastReset time.Time) configstoreTables.TableBudget {
+	return configstoreTables.TableBudget{
+		ID: id, MaxLimit: 100, CurrentUsage: usage, ResetDuration: dur,
+		IsCalendarAligned: aligned, CreatedAt: created, LastReset: lastReset,
+	}
+}
+
+func statusTestRateLimit(id string, tokUsage int64, tokDur string, tokReset time.Time, reqUsage int64, reqDur string, reqReset time.Time, aligned bool, created time.Time) configstoreTables.TableRateLimit {
+	tokMax, reqMax := int64(1000), int64(100)
+	return configstoreTables.TableRateLimit{
+		ID: id, TokenMaxLimit: &tokMax, TokenCurrentUsage: tokUsage,
+		TokenResetDuration: &tokDur, TokenLastReset: tokReset,
+		RequestMaxLimit: &reqMax, RequestCurrentUsage: reqUsage,
+		RequestResetDuration: &reqDur, RequestLastReset: reqReset,
+		IsCalendarAligned: aligned, CreatedAt: created,
+	}
+}
+
+// TestGetBudgetAndRateLimitStatus_IgnoresExpiredBudgetsAndBaselines verifies that
+// GetBudgetAndRateLimitStatus skips expired-but-unswept budgets (including their remote baselines)
+// using the same reset predicate as CheckBudgets, while keeping active, "never", and non-positive
+// duration budgets visible to routing.
+func TestGetBudgetAndRateLimitStatus_IgnoresExpiredBudgetsAndBaselines(t *testing.T) {
+	now := time.Now()
+
+	t.Run("expired budget and baseline are ignored while active budget stays visible", func(t *testing.T) {
+		const vkValue = "sk-bf-expired-budget-status"
+		expiredVK := statusTestBudget("vk-budget-expired", 100, "1h", false, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+		activeTeam := statusTestBudget("team-budget-active", 40, "1d", false, now.Add(-time.Hour), now.Add(-time.Hour))
+		team := buildTeam("team-active", "Team Active", &activeTeam)
+		vk := buildVirtualKey("vk-expired", vkValue, "Expired VK", true)
+		vk.Budgets = []configstoreTables.TableBudget{expiredVK}
+		vk.TeamID, vk.Team = &team.ID, team
+
+		store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+			Teams:       []configstoreTables.TableTeam{*team},
+			Budgets:     []configstoreTables.TableBudget{expiredVK, activeTeam},
+		}, nil, nil)
+		require.NoError(t, err)
+		putBudget(t, store, expiredVK.ID, &expiredVK)
+		putBudget(t, store, activeTeam.ID, &activeTeam)
+
+		ctx := resolverCtx(store, vkValue)
+		baselines := map[string]float64{expiredVK.ID: 50, activeTeam.ID: 15}
+		budgets, _, err := store.GatherLimits(ctx, ctx.Grant().Access(), schemas.OpenAI, "gpt-4o")
+		require.NoError(t, err)
+		decision, err := store.CheckBudgets(ctx, budgets, baselines)
+		require.NoError(t, err)
+		assert.Equal(t, DecisionAllow, decision)
+
+		status := store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", baselines, nil, nil)
+		assert.InDelta(t, 55.0, status.BudgetPercentUsed, 1e-9,
+			"expired VK budget and baseline must be ignored, leaving active team budget at 55%")
+	})
+
+	for _, tc := range []struct {
+		name           string
+		budget         configstoreTables.TableBudget
+		seedDuration   string
+		checkBaselines map[string]float64
+		statusBaseline map[string]float64
+		wantDecision   Decision
+		wantPercent    float64
+	}{
+		{
+			name:           "single expired budget with remote baseline reports zero",
+			budget:         statusTestBudget("provider-openai-expired", 100, "1h", false, now.Add(-2*time.Hour), now.Add(-2*time.Hour)),
+			checkBaselines: map[string]float64{"provider-openai-expired": 25},
+			statusBaseline: map[string]float64{"provider-openai-expired": 25},
+			wantDecision:   DecisionAllow,
+			wantPercent:    0.0,
+		},
+		{
+			name:           "never reset duration never expires even when calendar aligned",
+			budget:         statusTestBudget("provider-openai-never", 80, configstoreTables.ResetDurationNever, true, now.Add(-365*24*time.Hour), now.Add(-365*24*time.Hour)),
+			checkBaselines: map[string]float64{"provider-openai-never": 20},
+			statusBaseline: map[string]float64{"provider-openai-never": 10},
+			wantDecision:   DecisionBudgetExceeded,
+			wantPercent:    90.0,
+		},
+		{
+			name:           "non-positive reset duration stays active like checkBudget",
+			budget:         statusTestBudget("provider-openai-zero-dur", 85, "0s", false, now.Add(-2*time.Hour), now.Add(-2*time.Hour)),
+			seedDuration:   "1h",
+			checkBaselines: map[string]float64{"provider-openai-zero-dur": 20},
+			wantDecision:   DecisionBudgetExceeded,
+			wantPercent:    85.0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := tc.budget
+			if tc.seedDuration != "" {
+				seed.ResetDuration = tc.seedDuration
+			}
+			store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+				Providers: []configstoreTables.TableProvider{{Name: "openai", BudgetID: &seed.ID}},
+				Budgets:   []configstoreTables.TableBudget{seed},
+			}, nil, nil)
+			require.NoError(t, err)
+			putBudget(t, store, tc.budget.ID, &tc.budget)
+
+			decision, _ := store.CheckBudgets(context.Background(), []schemas.Limit{{ID: tc.budget.ID}}, tc.checkBaselines)
+			assert.Equal(t, tc.wantDecision, decision)
+
+			status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.OpenAI, "gpt-4o", tc.statusBaseline, nil, nil)
+			assert.InDelta(t, tc.wantPercent, status.BudgetPercentUsed, 1e-9)
+		})
+	}
+}
+
+// TestGetBudgetAndRateLimitStatus_RateLimitIndependentExpiryAndBaselines verifies that
+// GetBudgetAndRateLimitStatus evaluates token and request reset windows independently (including
+// their baselines), preserves active counters and "never"/non-positive durations, and does not
+// emit error logs for misconfigured durations on the request path.
+func TestGetBudgetAndRateLimitStatus_RateLimitIndependentExpiryAndBaselines(t *testing.T) {
+	now := time.Now()
+	dur1h := "1h"
+	anchor10m := now.Add(-2*time.Hour - 10*time.Minute)
+
+	for _, tc := range []struct {
+		name             string
+		rl               configstoreTables.TableRateLimit
+		seedValidDur     bool
+		tokenBaselines   map[string]int64
+		requestBaselines map[string]int64
+		wantDecision     Decision
+		wantTokenPct     float64
+		wantReqPct       float64
+		assertNoLogErrs  bool
+	}{
+		{
+			name:             "expired token window does not hide active request window",
+			rl:               statusTestRateLimit("rl-token-expired", 1000, "1m", now.Add(-2*time.Minute), 60, "1h", now.Add(-10*time.Minute), false, anchor10m),
+			tokenBaselines:   map[string]int64{"rl-token-expired": 500},
+			requestBaselines: map[string]int64{"rl-token-expired": 15},
+			wantDecision:     DecisionAllow,
+			wantTokenPct:     0.0,
+			wantReqPct:       75.0,
+		},
+		{
+			name:             "expired request window does not hide active token window",
+			rl:               statusTestRateLimit("rl-req-expired", 400, "1h", now.Add(-10*time.Minute), 100, "1m", now.Add(-2*time.Minute), false, anchor10m),
+			tokenBaselines:   map[string]int64{"rl-req-expired": 200},
+			requestBaselines: map[string]int64{"rl-req-expired": 50},
+			wantDecision:     DecisionAllow,
+			wantTokenPct:     60.0,
+			wantReqPct:       0.0,
+		},
+		{
+			name:         "never reset duration never expires even when calendar aligned",
+			rl:           statusTestRateLimit("rl-never", 800, configstoreTables.ResetDurationNever, now.Add(-365*24*time.Hour), 70, configstoreTables.ResetDurationNever, now.Add(-365*24*time.Hour), true, now.Add(-365*24*time.Hour)),
+			wantDecision: DecisionAllow,
+			wantTokenPct: 80.0,
+			wantReqPct:   70.0,
+		},
+		{
+			name:            "non-positive reset duration stays active without logging errors",
+			rl:              statusTestRateLimit("rl-zero-dur", 900, "0m", now.Add(-2*time.Hour), 80, "0m", now.Add(-2*time.Hour), false, now.Add(-2*time.Hour)),
+			seedValidDur:    true,
+			wantDecision:    DecisionAllow,
+			wantTokenPct:    90.0,
+			wantReqPct:      80.0,
+			assertNoLogErrs: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := tc.rl
+			if tc.seedValidDur {
+				seed.TokenResetDuration, seed.RequestResetDuration = &dur1h, &dur1h
+			}
+			logger := NewMockLogger()
+			store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+				Providers:  []configstoreTables.TableProvider{{Name: "openai", RateLimitID: &seed.ID}},
+				RateLimits: []configstoreTables.TableRateLimit{seed},
+			}, nil, nil)
+			require.NoError(t, err)
+			putRateLimit(t, store, tc.rl.ID, &tc.rl)
+
+			decision, _ := store.CheckRateLimits(context.Background(), []schemas.Limit{{ID: tc.rl.ID}}, tc.tokenBaselines, tc.requestBaselines)
+			assert.Equal(t, tc.wantDecision, decision)
+
+			status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.OpenAI, "gpt-4o", nil, tc.tokenBaselines, tc.requestBaselines)
+			assert.InDelta(t, tc.wantTokenPct, status.RateLimitTokenPercentUsed, 1e-9)
+			assert.InDelta(t, tc.wantReqPct, status.RateLimitRequestPercentUsed, 1e-9)
+			if tc.assertNoLogErrs {
+				assert.Empty(t, logger.errors, "status query must not spam error logs for misconfigured rate limit durations")
+			}
+		})
+	}
+
+	t.Run("expired tighter rate limit does not mask active looser rate limit", func(t *testing.T) {
+		const vkValue = "sk-bf-rl-mask"
+		expiredVKRL := statusTestRateLimit("vk-rl-expired", 1000, "1m", now.Add(-2*time.Minute), 100, "1m", now.Add(-2*time.Minute), false, now.Add(-2*time.Hour))
+		activeProviderRL := statusTestRateLimit("provider-rl-active", 300, "1h", now.Add(-10*time.Minute), 45, "1h", now.Add(-10*time.Minute), false, anchor10m)
+		vk := buildVirtualKeyWithRateLimit("vk-rl-mask", vkValue, "VK RL Mask", &expiredVKRL)
+		store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+			Providers:   []configstoreTables.TableProvider{{Name: "openai", RateLimitID: &activeProviderRL.ID}},
+			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+			RateLimits:  []configstoreTables.TableRateLimit{expiredVKRL, activeProviderRL},
+		}, nil, nil)
+		require.NoError(t, err)
+		putRateLimit(t, store, expiredVKRL.ID, &expiredVKRL)
+		putRateLimit(t, store, activeProviderRL.ID, &activeProviderRL)
+
+		status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.OpenAI, "gpt-4o", nil, nil, nil)
+		assert.InDelta(t, 30.0, status.RateLimitTokenPercentUsed, 1e-9)
+		assert.InDelta(t, 45.0, status.RateLimitRequestPercentUsed, 1e-9)
+	})
+}
+
+// TestGetBudgetAndRateLimitStatus_CalendarAlignedWindows verifies that calendar-aligned budgets
+// and rate limits match CheckBudgets/CheckRateLimits across period boundaries, on the last day of
+// longer calendar periods (31-day month, 91-day quarter, leap year), across midnight UTC, for
+// custom fiscal quarter starts, and during a new limit's first rolling window.
+func TestGetBudgetAndRateLimitStatus_CalendarAlignedWindows(t *testing.T) {
+	// synctest.Test starts at 2000-01-01 00:00:00 UTC (a leap year). Building the SQLite store
+	// outside synctest keeps database/sql's background cleaner out of the fake-clock bubble.
+	synctestEpoch := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+	newCalendarVKStore := func(t *testing.T, id string, budget *configstoreTables.TableBudget, rl *configstoreTables.TableRateLimit) (*LocalGovernanceStore, *schemas.BifrostContext) {
+		t.Helper()
+		vkValue := "sk-bf-" + id
+		vk := buildVirtualKey("vk-"+id, vkValue, "Cal "+id, true)
+		vk.CalendarAligned = true
+		cfg := &configstore.GovernanceConfig{}
+		if budget != nil {
+			vk.Budgets = []configstoreTables.TableBudget{*budget}
+			cfg.Budgets = []configstoreTables.TableBudget{*budget}
+		}
+		if rl != nil {
+			vk.RateLimitID, vk.RateLimit = &rl.ID, rl
+			cfg.RateLimits = []configstoreTables.TableRateLimit{*rl}
+		}
+		cfg.VirtualKeys = []configstoreTables.TableVirtualKey{*vk}
+		store, err := newTestGovernanceStore(t, NewMockLogger(), cfg, nil, nil)
+		require.NoError(t, err)
+		if budget != nil {
+			putBudget(t, store, budget.ID, budget)
+		}
+		if rl != nil {
+			putRateLimit(t, store, rl.ID, rl)
+		}
+		return store, resolverCtx(store, vkValue)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		duration string
+		lastDay  time.Duration
+	}{
+		{"1M on Jan 31", "1M", 30*24*time.Hour + 12*time.Hour},
+		{"1Q on Mar 31", "1Q", 90*24*time.Hour + 12*time.Hour},
+		{"1Y on Dec 31 of a leap year", "1Y", 365*24*time.Hour + 12*time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := statusTestBudget("cal-budget-"+tc.duration, 100, tc.duration, true, synctestEpoch, synctestEpoch)
+			rl := statusTestRateLimit("cal-rl-"+tc.duration, 1000, tc.duration, synctestEpoch, 100, tc.duration, synctestEpoch, true, synctestEpoch)
+			store, ctx := newCalendarVKStore(t, tc.duration, &budget, &rl)
+
+			synctest.Test(t, func(t *testing.T) {
+				require.True(t, time.Now().UTC().Equal(synctestEpoch))
+
+				// Last day of a longer calendar period: rolling 30d/90d/365d elapsed, calendar still open.
+				time.Sleep(tc.lastDay)
+				decision, _ := store.CheckBudgets(context.Background(), []schemas.Limit{{ID: budget.ID}}, nil)
+				require.Equal(t, DecisionBudgetExceeded, decision)
+				decision, _ = store.CheckRateLimits(context.Background(), []schemas.Limit{{ID: rl.ID}}, nil, nil)
+				require.Equal(t, DecisionRateLimited, decision)
+
+				status := store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", nil, nil, nil)
+				assert.InDelta(t, 100.0, status.BudgetPercentUsed, 1e-9)
+				assert.InDelta(t, 100.0, status.RateLimitTokenPercentUsed, 1e-9)
+				assert.InDelta(t, 100.0, status.RateLimitRequestPercentUsed, 1e-9)
+
+				// Past the calendar boundary: unswept windows are expired and report 0%.
+				time.Sleep(24 * time.Hour)
+				decision, _ = store.CheckBudgets(context.Background(), []schemas.Limit{{ID: budget.ID}}, nil)
+				require.Equal(t, DecisionAllow, decision)
+				decision, _ = store.CheckRateLimits(context.Background(), []schemas.Limit{{ID: rl.ID}}, nil, nil)
+				require.Equal(t, DecisionAllow, decision)
+
+				status = store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", nil, nil, nil)
+				assert.Equal(t, 0.0, status.BudgetPercentUsed)
+				assert.Equal(t, 0.0, status.RateLimitTokenPercentUsed)
+				assert.Equal(t, 0.0, status.RateLimitRequestPercentUsed)
+			})
+		})
+	}
+
+	t.Run("calendar-aligned 1M expires on Mar 1 after 29-day Feb", func(t *testing.T) {
+		feb1 := time.Date(2000, time.February, 1, 0, 0, 0, 0, time.UTC)
+		budget := statusTestBudget("cal-feb-budget", 100, "1M", true, feb1, feb1)
+		rl := statusTestRateLimit("cal-feb-rl", 1000, "1M", feb1, 100, "1M", feb1, true, feb1)
+		store, ctx := newCalendarVKStore(t, "feb", &budget, &rl)
+
+		synctest.Test(t, func(t *testing.T) {
+			require.True(t, time.Now().UTC().Equal(synctestEpoch))
+			// 31d (Jan) + 29d (leap Feb) + 12h = 2000-03-01 12:00 UTC (29.5d < 30d rolling "1M").
+			time.Sleep(60*24*time.Hour + 12*time.Hour)
+			require.Equal(t, time.March, time.Now().UTC().Month())
+			require.Equal(t, 1, time.Now().UTC().Day())
+
+			decision, _ := store.CheckBudgets(context.Background(), []schemas.Limit{{ID: budget.ID}}, nil)
+			require.Equal(t, DecisionAllow, decision)
+			decision, _ = store.CheckRateLimits(context.Background(), []schemas.Limit{{ID: rl.ID}}, nil, nil)
+			require.Equal(t, DecisionAllow, decision)
+
+			status := store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", nil, nil, nil)
+			assert.Equal(t, 0.0, status.BudgetPercentUsed)
+			assert.Equal(t, 0.0, status.RateLimitTokenPercentUsed)
+			assert.Equal(t, 0.0, status.RateLimitRequestPercentUsed)
+		})
+	})
+
+	t.Run("calendar-aligned 1d expires across midnight UTC while 1M stays open", func(t *testing.T) {
+		opened := synctestEpoch.Add(23*time.Hour + 59*time.Minute)
+		budget := statusTestBudget("cal-midnight-budget", 100, "1d", true, opened, opened)
+		rl := statusTestRateLimit("cal-midnight-rl", 1000, "1d", opened, 100, "1M", opened, true, opened)
+		store, ctx := newCalendarVKStore(t, "midnight", &budget, &rl)
+
+		synctest.Test(t, func(t *testing.T) {
+			require.True(t, time.Now().UTC().Equal(synctestEpoch))
+			time.Sleep(24*time.Hour + time.Minute) // 2000-01-02 00:01 UTC (2 minutes after opened)
+			status := store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", nil, nil, nil)
+			assert.Equal(t, 0.0, status.BudgetPercentUsed)
+			assert.Equal(t, 0.0, status.RateLimitTokenPercentUsed)
+			assert.InDelta(t, 100.0, status.RateLimitRequestPercentUsed, 1e-9)
+		})
+	})
+
+	t.Run("calendar-aligned quarterly budget honors custom fiscal quarter start", func(t *testing.T) {
+		budget := statusTestBudget("cal-fiscal-quarter", 100, "1Q", true, synctestEpoch, synctestEpoch)
+		budget.ResetConfig = &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.February)}
+		store, ctx := newCalendarVKStore(t, "fiscal", &budget, nil)
+
+		synctest.Test(t, func(t *testing.T) {
+			require.True(t, time.Now().UTC().Equal(synctestEpoch))
+			time.Sleep(31*24*time.Hour + time.Minute) // 2000-02-01 00:01 UTC: Feb Q1 boundary
+			decision, _ := store.CheckBudgets(context.Background(), []schemas.Limit{{ID: budget.ID}}, nil)
+			require.Equal(t, DecisionAllow, decision)
+
+			status := store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", nil, nil, nil)
+			assert.Equal(t, 0.0, status.BudgetPercentUsed)
+		})
+	})
+
+	t.Run("newly created limit in its first rolling window stays visible", func(t *testing.T) {
+		opened := time.Now().Add(-time.Minute)
+		created := opened.Add(3 * time.Millisecond)
+		budget := statusTestBudget("first-window-budget", 80, "1h", false, created, opened)
+		rl := statusTestRateLimit("first-window-rl", 750, "1h", opened, 65, "1h", opened, false, created)
+		store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+			Providers:  []configstoreTables.TableProvider{{Name: "openai", BudgetID: &budget.ID, RateLimitID: &rl.ID}},
+			Budgets:    []configstoreTables.TableBudget{budget},
+			RateLimits: []configstoreTables.TableRateLimit{rl},
+		}, nil, nil)
+		require.NoError(t, err)
+		putBudget(t, store, budget.ID, &budget)
+		putRateLimit(t, store, rl.ID, &rl)
+
+		status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.OpenAI, "gpt-4o", nil, nil, nil)
+		assert.InDelta(t, 80.0, status.BudgetPercentUsed, 1e-9)
+		assert.InDelta(t, 75.0, status.RateLimitTokenPercentUsed, 1e-9)
+		assert.InDelta(t, 65.0, status.RateLimitRequestPercentUsed, 1e-9)
+	})
 }
