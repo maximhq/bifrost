@@ -5,6 +5,9 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
@@ -109,24 +112,244 @@ func PrepareResponseStreaming(ctx *schemas.BifrostContext, client *fasthttp.Clie
 	return BuildLargeResponseClient(client, responseThreshold)
 }
 
+// maxStreamErrorBodyBytes caps how much of a streamed error body is read: 512 KiB.
+const maxStreamErrorBodyBytes = 512 * 1024
+
+// streamErrorBodyUnreadable is the body set on resp when a streamed error body
+// could not be read to its end.
+const streamErrorBodyUnreadable = "the provider's error response body could not be read: the upstream stopped sending or the request ended"
+
+// errUnboundableEncoding refuses a streamed error body whose Content-Encoding the
+// bounded reader cannot decode, so its decoded size cannot be bounded.
+var errUnboundableEncoding = errors.New("the error body's content encoding cannot be decoded within the bound")
+
 // MaterializeStreamErrorBody reads a streamed error body into resp so that resp.Body()
-// returns the error payload for parsing. No-op when response streaming is not active.
+// returns the error payload for parsing. No-op when resp has no body stream (response
+// streaming off, or a body already read). Every read, a decoder's header read
+// included, is bounded by the stream idle timeout and ends when the request is
+// cancelled or the attempt's first-token deadline fires. The guard belongs to this read
+// alone: it neither consults nor sets the request-wide connection-closed claim, so a
+// retry on the same context reads its own body. A gzip, deflate, br or zstd body is
+// decoded here, so the bound holds for the decoded bytes the provider parser reads, and
+// resp keeps no Content-Encoding; any other encoding is refused. On success at most
+// maxStreamErrorBodyBytes decoded bytes are kept. On failure the connection is marked to
+// close and the body is a fixed message. The body stream is closed exactly once,
+// through resp, which then holds the body bytes and no stream.
 func MaterializeStreamErrorBody(ctx *schemas.BifrostContext, resp *fasthttp.Response) {
-	responseThreshold, _ := ctx.Value(schemas.BifrostContextKeyLargeResponseThreshold).(int64)
-	if responseThreshold <= 0 {
+	bodyStream := resp.BodyStream()
+	if bodyStream == nil {
 		return
 	}
-	if bodyStream := resp.BodyStream(); bodyStream != nil {
-		gz, reader, wasGzip := decompressBodyStreamIfGzip(resp, bodyStream)
-		if wasGzip {
-			defer ReleaseGzipReader(gz)
+	guard := newErrorBodyGuard(ctx, bodyStream, func() { _ = resp.CloseBodyStream() }, GetStreamIdleTimeout(ctx))
+	bodyBytes, readErr := readDecodedErrorBody(resp, guard)
+	failed := guard.stop() || readErr != nil
+	// The body is plaintext from here, the fixed message included.
+	resp.Header.Del("Content-Encoding")
+	if failed {
+		resp.SetConnectionClose()
+		resp.SetBodyString(streamErrorBodyUnreadable)
+		return
+	}
+	resp.SetBody(bodyBytes)
+}
+
+// ReadStreamErrorBodyHTTP is MaterializeStreamErrorBody for a net/http response
+// body: it reads at most maxStreamErrorBodyBytes of body, each read bounded by the
+// stream idle timeout and ended by the request's cancellation or the attempt's
+// first-token deadline, without the request-wide connection-closed claim. It closes
+// body exactly once, itself or through the guard. When the read fails it returns the
+// fixed message streamErrorBodyUnreadable in place of the body. The caller resolves
+// the idle timeout (SetStreamIdleTimeoutIfEmpty) before calling it.
+func ReadStreamErrorBodyHTTP(ctx *schemas.BifrostContext, body io.ReadCloser) []byte {
+	guard := newErrorBodyGuard(ctx, body, func() { _ = body.Close() }, GetStreamIdleTimeout(ctx))
+	data, readErr := io.ReadAll(io.LimitReader(guard, maxStreamErrorBodyBytes))
+	closedByGuard := guard.stop()
+	if !closedByGuard {
+		_ = body.Close()
+	}
+	if closedByGuard || readErr != nil {
+		return []byte(streamErrorBodyUnreadable)
+	}
+	return data
+}
+
+// readDecodedErrorBody reads at most maxStreamErrorBodyBytes decoded bytes from r,
+// decoding it per resp's Content-Encoding (none, gzip, deflate, br or zstd). Any other
+// encoding, a list of several included, is refused with errUnboundableEncoding.
+func readDecodedErrorBody(resp *fasthttp.Response, r io.Reader) ([]byte, error) {
+	limited := func(src io.Reader) ([]byte, error) {
+		return io.ReadAll(io.LimitReader(src, maxStreamErrorBodyBytes))
+	}
+	switch strings.ToLower(strings.TrimSpace(string(resp.Header.Peek("Content-Encoding")))) {
+	case "", "identity":
+		return limited(r)
+	case "gzip", "x-gzip":
+		gz, err := AcquireGzipReader(r)
+		defer ReleaseGzipReader(gz)
+		if err != nil {
+			return nil, err
 		}
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(reader, 512*1024)) // 512KB cap for error bodies
-		if readErr != nil {
+		return limited(gz)
+	case "deflate":
+		fr, err := AcquireFlateReader(r)
+		defer ReleaseFlateReader(fr)
+		if err != nil {
+			return nil, err
+		}
+		return limited(fr)
+	case "br":
+		br := AcquireBrotliReader(r)
+		defer ReleaseBrotliReader(br)
+		return limited(br)
+	case "zstd":
+		dec, err := AcquireZstdDecoder(r)
+		defer ReleaseZstdDecoder(dec)
+		if err != nil {
+			return nil, err
+		}
+		return limited(dec)
+	default:
+		return nil, errUnboundableEncoding
+	}
+}
+
+// errorBodyGuard bounds the reads of one streamed error body: a read that waits longer
+// than the idle timeout, the whole body taking longer than errorBodyTotalIdles idle
+// timeouts (an upstream that trickles bytes just inside the idle timeout), the request
+// ending, or the attempt's first-token deadline firing closes the body stream, which
+// unblocks the read. It holds its own state, never
+// the context's connection-closed claim. It closes through closeStream, which belongs
+// to the stream's one owner (resp.CloseBodyStream for a fasthttp response, so a later
+// body replacement finds nothing to close), and after stop nothing it started can close
+// anything: a timer callback that was already queued, or that belongs to an earlier
+// read, finds the guard stopped or the read's deadline not yet reached.
+type errorBodyGuard struct {
+	closeStream func()
+	stream      io.Reader
+	idle        time.Duration
+	mu          sync.Mutex
+	timer       *time.Timer
+	deadline    time.Time // when the current read times out
+	reading     bool
+	stopped     bool
+	closed      bool
+	done        chan struct{}
+	watching    chan struct{}
+}
+
+// errorBodyTotalIdles is how many idle timeouts reading a whole error body may take.
+const errorBodyTotalIdles = 3
+
+// newErrorBodyGuard starts the guard; stop must be called once the read is over. The
+// whole read is given errorBodyTotalIdles times idle from here.
+func newErrorBodyGuard(ctx *schemas.BifrostContext, stream io.Reader, closeStream func(), idle time.Duration) *errorBodyGuard {
+	g := &errorBodyGuard{closeStream: closeStream, stream: stream, idle: idle, done: make(chan struct{}), watching: make(chan struct{})}
+	abort := AttemptAbortFromContext(ctx)
+	var totalDone <-chan time.Time
+	var total *time.Timer
+	if idle > 0 {
+		total = time.NewTimer(errorBodyTotalIdles * idle)
+		totalDone = total.C
+	}
+	go func() {
+		defer close(g.watching)
+		if total != nil {
+			defer total.Stop()
+		}
+		abortDone, abortStopped := abort.Done(), abort.Stopped()
+		for {
+			select {
+			case <-ctx.Done():
+				g.close()
+			case <-totalDone:
+				// The body did not arrive in full within its total deadline.
+				g.close()
+			case <-abortDone:
+				// The attempt missed its first-token deadline; the request stays live for a fallback.
+				g.close()
+			case <-abortStopped:
+				abortDone, abortStopped = nil, nil
+				continue
+			case <-g.done:
+			}
 			return
 		}
-		resp.SetBody(bodyBytes)
+	}()
+	return g
+}
+
+// Read reads from the stream with the idle timer armed only while the read waits.
+func (g *errorBodyGuard) Read(p []byte) (int, error) {
+	g.mu.Lock()
+	if g.closed || g.stopped {
+		g.mu.Unlock()
+		return 0, ErrStreamIdleTimeout
 	}
+	g.reading = true
+	g.deadline = time.Now().Add(g.idle)
+	if g.timer == nil {
+		g.timer = time.AfterFunc(g.idle, g.onTimeout)
+	} else {
+		g.timer.Reset(g.idle)
+	}
+	g.mu.Unlock()
+	n, err := g.stream.Read(p)
+	g.mu.Lock()
+	g.reading = false
+	g.timer.Stop()
+	if g.closed && err == nil {
+		err = ErrStreamIdleTimeout
+	}
+	g.mu.Unlock()
+	return n, err
+}
+
+// onTimeout closes the stream when a read is still waiting past its deadline. A
+// callback queued before the timer was stopped or reset, or after stop, does nothing.
+func (g *errorBodyGuard) onTimeout() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped || !g.reading || time.Now().Before(g.deadline) {
+		return
+	}
+	g.closeLocked()
+}
+
+// close closes the stream once, unless the guard has stopped.
+func (g *errorBodyGuard) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closeLocked()
+}
+
+// closeLocked closes the stream through its owner's closeStream. The caller holds g.mu.
+func (g *errorBodyGuard) closeLocked() {
+	if g.closed || g.stopped {
+		return
+	}
+	g.closed = true
+	defer func() {
+		if rec := recover(); rec != nil {
+			getLogger().Debug("recovered panic closing a stalled error body: %v", rec)
+		}
+	}()
+	g.closeStream()
+}
+
+// stop ends the guard: from here neither the timer nor the watcher closes anything. It
+// waits for the watcher and reports whether the guard closed the stream (the read timed
+// out, the request ended or the attempt's deadline fired).
+func (g *errorBodyGuard) stop() bool {
+	g.mu.Lock()
+	g.stopped = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	closed := g.closed
+	g.mu.Unlock()
+	close(g.done)
+	<-g.watching
+	return closed
 }
 
 // FinalizeResponseWithLargeDetection processes the response body with optional large response

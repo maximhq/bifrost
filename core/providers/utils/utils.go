@@ -4509,6 +4509,33 @@ func closeBodyStream(bodyStream io.Reader, err error) {
 	}
 }
 
+// errStreamAbandoned closes a streamed body its reader stopped reading early.
+var errStreamAbandoned = errors.New("stream abandoned by its reader")
+
+// AbandonStreamingResponse closes the body of a streamed response that its
+// reader stops reading before the end (a bound was passed), so the connection
+// is closed rather than drained or reused. It claims the same close as
+// cancellation and the idle timeout, so ReleaseStreamingResponse then skips its
+// drain. Safe to call with a nil response or one that is already closed.
+func AbandonStreamingResponse(ctx *schemas.BifrostContext, resp *fasthttp.Response) {
+	if resp == nil {
+		return
+	}
+	bodyStream := resp.BodyStream()
+	if bodyStream == nil {
+		return
+	}
+	if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
+		return
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			getLogger().Debug("recovered panic closing an abandoned stream: %v", rec)
+		}
+	}()
+	closeBodyStream(bodyStream, errStreamAbandoned)
+}
+
 // idleTimeoutReader wraps an io.Reader and closes the underlying body stream
 // if a Read blocks beyond the configured timeout, unblocking that Read.
 // The timer is disarmed while the consumer processes returned data.

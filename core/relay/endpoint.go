@@ -433,12 +433,38 @@ func (e *endpoint) doBuffered(ctx *schemas.BifrostContext, req upstreamRequest) 
 	return e.readBuffered(resp, start, false)
 }
 
-// readBuffered reads an open reply in full. There is no size bound of the relay's own, as there is
-// none on a provider's unary reply: the only cap on this path is the one the server puts on the
-// request body. bounded applies the endpoint timeout to the read, for a reply opened on the
-// streaming client, which has none.
+// maxBufferedReplyBytes is the most of a reply the relay reads whole: 64 MiB of the bytes it reads
+// (decoded when the transport decoded them). A larger reply on a path that reads replies whole (a
+// route that does not stream, an auto route whose reply is not an event stream, a job poll) is
+// refused with a 502; a route marked streaming forwards a reply of any size.
+const maxBufferedReplyBytes = 64 << 20
+
+// replyTooLarge is the error for a reply past maxBufferedReplyBytes on a path that reads it whole.
+func replyTooLarge(latency time.Duration) *schemas.BifrostError {
+	return providerUtils.SetErrorLatency(statusError(http.StatusBadGateway, "the upstream reply is larger than 64 MiB, the most the relay reads whole; mark the route as streaming to relay larger replies"), latency)
+}
+
+// replyHasBody reports whether resp can carry a body: not a reply to HEAD, and not a 1xx, 204 or
+// 304. A reply without one may still declare the length of the representation it describes.
+func replyHasBody(resp *http.Response) bool {
+	if resp.Request != nil && resp.Request.Method == http.MethodHead {
+		return false
+	}
+	code := resp.StatusCode
+	return code >= 200 && code != http.StatusNoContent && code != http.StatusNotModified
+}
+
+// readBuffered reads an open reply in full, up to maxBufferedReplyBytes: a reply that announces a
+// larger length for a body it carries is refused before it is read (a reply without a body, such
+// as one to HEAD, is answered whatever length it declares), and one that grows past the bound is
+// refused once the bound is passed, so no more than the bound and one byte is ever held. bounded
+// applies the endpoint timeout to the read, for a reply opened on the streaming client, which has
+// none.
 func (e *endpoint) readBuffered(resp *http.Response, start time.Time, bounded bool) (*bufferedResult, *schemas.BifrostError) {
 	defer resp.Body.Close()
+	if resp.ContentLength > maxBufferedReplyBytes && replyHasBody(resp) {
+		return nil, replyTooLarge(time.Since(start))
+	}
 	var timedOut atomic.Bool
 	if bounded {
 		timer := time.AfterFunc(max(e.client.Timeout-time.Since(start), 0), func() {
@@ -447,14 +473,22 @@ func (e *endpoint) readBuffered(resp *http.Response, start time.Time, bounded bo
 		})
 		defer timer.Stop()
 	}
-	// DoHTTPRequest wraps the body so time blocked reading it counts as upstream time too.
-	body, err := io.ReadAll(resp.Body)
+	// DoHTTPRequest wraps the body so time blocked reading it counts as upstream time too. A known
+	// length (checked above) already ends the body there, so only an unknown one takes a limiter.
+	var reader io.Reader = resp.Body
+	if resp.ContentLength < 0 {
+		reader = io.LimitReader(resp.Body, maxBufferedReplyBytes+1)
+	}
+	body, err := io.ReadAll(reader)
 	latency := time.Since(start)
 	if timedOut.Load() {
 		return nil, transportError(context.DeadlineExceeded, latency, e.timeouts())
 	}
 	if err != nil {
 		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError("error reading response body", err), latency)
+	}
+	if len(body) > maxBufferedReplyBytes {
+		return nil, replyTooLarge(latency)
 	}
 	return &bufferedResult{
 		status:      resp.StatusCode,
@@ -476,14 +510,19 @@ func largeResponseThreshold(ctx context.Context) int64 {
 // readOrHandOff reads a reply opened on the streaming client as readBuffered does, unless it is
 // larger than threshold, in which case it is not held: large is true and ahead holds what was read
 // while deciding, the reply's body still open for the caller to forward. A known length decides at
-// once; an unknown one (chunked, or decompressed by the transport) is read up to the threshold, as
-// FinalizeResponseWithLargeDetection classifies an LLM reply.
+// once; an unknown one (chunked, or decompressed by the transport) is read up to the threshold or
+// maxBufferedReplyBytes, whichever is smaller, as FinalizeResponseWithLargeDetection classifies an
+// LLM reply, and handed off as a stream past that, so it is never buffered beyond the bound.
 func (e *endpoint) readOrHandOff(resp *http.Response, start time.Time, threshold int64) (reply *bufferedResult, ahead []byte, large bool, bErr *schemas.BifrostError) {
-	if resp.ContentLength >= 0 && resp.ContentLength <= threshold {
+	// A reply is held whole only up to the threshold and the relay's own bound, whichever
+	// is smaller, whether its length is known or not; past that it is handed off.
+	probe := min(threshold, maxBufferedReplyBytes)
+	// A reply without a body is read whole whatever length it declares: there is nothing to hand off.
+	if !replyHasBody(resp) || (resp.ContentLength >= 0 && resp.ContentLength <= probe) {
 		reply, bErr = e.readBuffered(resp, start, true)
 		return reply, nil, false, bErr
 	}
-	if resp.ContentLength > threshold {
+	if resp.ContentLength > probe {
 		return nil, nil, true, nil
 	}
 	var timedOut atomic.Bool
@@ -491,7 +530,7 @@ func (e *endpoint) readOrHandOff(resp *http.Response, start time.Time, threshold
 		timedOut.Store(true)
 		_ = resp.Body.Close()
 	})
-	ahead, err := io.ReadAll(io.LimitReader(resp.Body, threshold+1))
+	ahead, err := io.ReadAll(io.LimitReader(resp.Body, probe+1))
 	stopped := timer.Stop()
 	latency := time.Since(start)
 	if err != nil {
@@ -501,7 +540,7 @@ func (e *endpoint) readOrHandOff(resp *http.Response, start time.Time, threshold
 		}
 		return nil, nil, false, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError("error reading response body", err), latency)
 	}
-	if int64(len(ahead)) > threshold {
+	if int64(len(ahead)) > probe {
 		if !stopped {
 			// The deadline fired as the read ended and closed the body the stream would forward.
 			return nil, nil, false, transportError(context.DeadlineExceeded, latency, e.timeouts())

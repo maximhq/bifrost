@@ -21,6 +21,15 @@ import (
 // this is minutes of audio; reaching it means the session is not coming up, or the client never asks.
 const liveMaxQueuedBytes = 4 << 20
 
+// liveHeldPartOverhead is what each part held for response.create is charged on
+// top of its text: 64 bytes, about the memory a part and its slot take, so many
+// tiny parts cannot pass liveMaxQueuedBytes.
+const liveHeldPartOverhead = 64
+
+// maxPendingParts bounds the parts (text parts, instructions and function
+// outputs) held for response.create: 4096.
+const maxPendingParts = 4096
+
 const (
 	liveEventItemTruncate = "conversation.item.truncate"
 	liveEventItemRetrieve = "conversation.item.retrieve"
@@ -61,7 +70,8 @@ type liveTranslator struct {
 
 	turns        []*Content          // client turns held until response.create
 	outputs      []*FunctionResponse // function outputs held until response.create
-	heldBytes    int                 // the size of the turns and outputs held
+	heldBytes    int                 // the size of the turns and outputs held, with each part's overhead
+	heldParts    int                 // the parts of the turns and outputs held
 	calls        map[string]string   // function call id to name, until the client answers it
 	inputActive  bool                // with manual detection, activityStart is sent and activityEnd is not
 	audioPending bool                // audio was sent and the model has not started answering it
@@ -468,33 +478,44 @@ func (t *liveTranslator) bufferItem(item *liveClientItem) (*liveItem, error) {
 		default:
 			return nil, fmt.Errorf("messages with role %q cannot be added to a gemini live session, set instructions with session.update", item.Role)
 		}
-		turn := &Content{Role: role}
-		size := 0
+		// The item is checked and charged before anything is built for it, so a
+		// refused item allocates nothing and leaves the counters as they were.
+		size, parts := 0, 0
 		for _, part := range item.Content {
 			switch part.Type {
 			case "input_text", "output_text", "text":
 				if part.Text == "" {
 					continue
 				}
-				turn.Parts = append(turn.Parts, &Part{Text: part.Text})
-				echo.Content = append(echo.Content, livePart{Type: partType, Text: new(part.Text)})
-				size += len(part.Text)
+				size += len(part.Text) + liveHeldPartOverhead
 			case "input_audio", "output_audio":
 				if part.Transcript == "" {
 					return nil, errors.New("audio in a conversation item is not supported by gemini live, stream it with input_audio_buffer.append")
 				}
-				turn.Parts = append(turn.Parts, &Part{Text: part.Transcript})
-				echo.Content = append(echo.Content, livePart{Type: partType, Text: new(part.Transcript)})
-				size += len(part.Transcript)
+				size += len(part.Transcript) + liveHeldPartOverhead
 			default:
 				return nil, fmt.Errorf("content of type %q is not supported by gemini live", part.Type)
 			}
+			parts++
 		}
-		if len(turn.Parts) == 0 {
+		if parts == 0 {
 			return nil, errors.New("the message has no content gemini live can use")
 		}
-		if err := t.hold(size); err != nil {
+		if err := t.hold(size, parts); err != nil {
 			return nil, err
+		}
+		turn := &Content{Role: role, Parts: make([]*Part, 0, parts)}
+		echo.Content = make([]livePart, 0, parts)
+		for _, part := range item.Content {
+			text := part.Text
+			if part.Type == "input_audio" || part.Type == "output_audio" {
+				text = part.Transcript
+			}
+			if text == "" {
+				continue
+			}
+			turn.Parts = append(turn.Parts, &Part{Text: text})
+			echo.Content = append(echo.Content, livePart{Type: partType, Text: new(text)})
 		}
 		t.turns = append(t.turns, turn)
 	case "function_call_output":
@@ -506,11 +527,17 @@ func (t *liveTranslator) bufferItem(item *liveClientItem) (*liveItem, error) {
 		if !open {
 			return nil, fmt.Errorf("no open function call has call_id %q", item.CallID)
 		}
+		// The output is never shorter once shaped for Live (an object is kept as is, any
+		// other value is wrapped and escaped), so it is refused on the least size its
+		// shaped form can have before that copy is built; the exact size is charged once it is.
+		if err := t.canHold(liveToolOutputMinSize(item.Output)+liveHeldPartOverhead, 1); err != nil {
+			return nil, err
+		}
 		response, err := liveToolOutput(item.Output)
 		if err != nil {
 			return nil, err
 		}
-		if err := t.hold(len(response)); err != nil {
+		if err := t.hold(len(response)+liveHeldPartOverhead, 1); err != nil {
 			return nil, err
 		}
 		t.outputs = append(t.outputs, &FunctionResponse{ID: item.CallID, Name: name, Response: response})
@@ -522,13 +549,48 @@ func (t *liveTranslator) bufferItem(item *liveClientItem) (*liveItem, error) {
 	return echo, nil
 }
 
-// hold counts an item kept until response.create, and refuses the one that would pass the bound.
-func (t *liveTranslator) hold(size int) error {
-	if t.heldBytes+size > liveMaxQueuedBytes {
+// canHold reports, without counting anything, whether an item of size bytes and
+// parts parts fits the bounds on what is held for response.create.
+func (t *liveTranslator) canHold(size, parts int) error {
+	if t.heldBytes+size > liveMaxQueuedBytes || t.heldParts+parts > maxPendingParts {
 		return errors.New("too many items are waiting for response.create; send it, or open a new session")
 	}
-	t.heldBytes += size
 	return nil
+}
+
+// hold counts an item kept until response.create, its size with each part's
+// overhead and its parts, and refuses the one that would pass either bound. The
+// counters change only when the item is accepted.
+func (t *liveTranslator) hold(size, parts int) error {
+	if err := t.canHold(size, parts); err != nil {
+		return err
+	}
+	t.heldBytes += size
+	t.heldParts += parts
+	return nil
+}
+
+// liveToolOutputMinSize is the least size liveToolOutput's result can have,
+// computed without building it: the output itself when it is a JSON object, else
+// the {"output":"..."} wrapper with each quote, backslash and control character
+// escaped as the JSON encoder does. It is never larger than the real size, so a
+// refusal based on it is always right. O(len(output)), no allocation.
+func liveToolOutputMinSize(output string) int {
+	if gjson.Valid(output) && gjson.Parse(output).IsObject() {
+		return len(output)
+	}
+	size := len(`{"output":""}`)
+	for i := 0; i < len(output); i++ {
+		switch c := output[i]; {
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f':
+			size += 2
+		case c < 0x20:
+			size += 6
+		default:
+			size++
+		}
+	}
+	return size
 }
 
 // liveToolOutput shapes a function's output as the JSON object Live requires.
@@ -559,12 +621,16 @@ func (t *liveTranslator) responseCreate(out *liveOutput, event *schemas.BifrostR
 	}
 	// A refused request is refused whole: the items held before it stay held, and the calls it answered are
 	// open to answer again.
-	turnsHeld, outputsHeld, bytesHeld, textOnlyBefore := len(t.turns), len(t.outputs), t.heldBytes, t.nextTextOnly
+	turnsHeld, outputsHeld, bytesHeld, partsHeld, textOnlyBefore := len(t.turns), len(t.outputs), t.heldBytes, t.heldParts, t.nextTextOnly
 	refuse := func(err error) error {
 		for _, output := range t.outputs[outputsHeld:] {
 			t.calls[output.ID] = output.Name
 		}
-		t.turns, t.outputs, t.heldBytes, t.nextTextOnly = t.turns[:turnsHeld], t.outputs[:outputsHeld], bytesHeld, textOnlyBefore
+		// The dropped slots are cleared so the backing arrays keep no reference
+		// to what the refused request added.
+		clear(t.turns[turnsHeld:])
+		clear(t.outputs[outputsHeld:])
+		t.turns, t.outputs, t.heldBytes, t.heldParts, t.nextTextOnly = t.turns[:turnsHeld], t.outputs[:outputsHeld], bytesHeld, partsHeld, textOnlyBefore
 		return err
 	}
 	for i := range create.Input {
@@ -574,6 +640,9 @@ func (t *liveTranslator) responseCreate(out *liveOutput, event *schemas.BifrostR
 	}
 	// Live cannot scope instructions to one response, so they ride along as a turn from the user.
 	if strings.TrimSpace(create.Instructions) != "" {
+		if err := t.hold(len(create.Instructions)+liveHeldPartOverhead, 1); err != nil {
+			return refuse(err)
+		}
 		t.turns = append(t.turns, &Content{Role: "user", Parts: []*Part{{Text: create.Instructions}}})
 	}
 	if textOnly, ok := liveWantsTextOnly(create.OutputModalities, create.Modalities); ok {
@@ -602,7 +671,7 @@ func (t *liveTranslator) responseCreate(out *liveOutput, event *schemas.BifrostR
 	if err != nil {
 		return refuse(err)
 	}
-	t.turns, t.outputs, t.heldBytes = nil, nil, 0
+	t.turns, t.outputs, t.heldBytes, t.heldParts = nil, nil, 0, 0
 	return nil
 }
 
@@ -640,7 +709,8 @@ func (t *liveTranslator) ToClient(frame json.RawMessage) (schemas.RealtimeTransl
 				if output.ID != id {
 					return false
 				}
-				t.heldBytes -= len(output.Response)
+				t.heldBytes -= len(output.Response) + liveHeldPartOverhead
+				t.heldParts--
 				return true
 			})
 		}

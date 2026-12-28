@@ -3,7 +3,9 @@ package gemini
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -529,7 +531,8 @@ func TestLiveTranslatorFunctionOutputsAnswerOpenCalls(t *testing.T) {
 
 		require.Len(t, tr.outputs, 1, "only the cancelled call's output goes")
 		require.Equal(t, "call_960821", tr.outputs[0].ID)
-		require.Equal(t, len(tr.outputs[0].Response), tr.heldBytes, "the cancelled output's bytes are released")
+		require.Equal(t, len(tr.outputs[0].Response)+liveHeldPartOverhead, tr.heldBytes, "the cancelled output's bytes are released")
+		require.Equal(t, 1, tr.heldParts, "the cancelled output's part is released")
 
 		out := liveSend(t, tr, `{"type":"response.create"}`)
 		responses := gjson.ParseBytes(out.Provider[0]).Get("toolResponse.functionResponses").Array()
@@ -566,7 +569,8 @@ func TestLiveTranslatorFunctionOutputsAnswerOpenCalls(t *testing.T) {
 func TestLiveTranslatorHeldItemsAreBounded(t *testing.T) {
 	t.Parallel()
 	tr := readyLiveTranslator(t, `{"type":"realtime"}`)
-	item := `{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("a", 1<<20) + `"}]}}`
+	// Each item is charged its text plus one part's overhead, so four of them fill the bound exactly.
+	item := `{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("a", (1<<20)-liveHeldPartOverhead) + `"}]}}`
 
 	held := 0
 	var err error
@@ -1214,4 +1218,158 @@ func TestLiveTranslatorNamesTheModelByItsPath(t *testing.T) {
 
 	plain := newLiveTestTranslator(t)
 	require.Equal(t, "models/gemini-3.8-live", gjson.ParseBytes(liveSend(t, plain, update).Provider[0]).Get("setup.model").String(), "without a path the Gemini API form is kept")
+}
+
+// liveItemWithParts is a conversation.item.create for a user message with
+// count text parts of the given text.
+func liveItemWithParts(count int, text string) string {
+	parts := make([]string, count)
+	for i := range parts {
+		parts[i] = `{"type":"input_text","text":` + strconv.Quote(text) + `}`
+	}
+	return `{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[` + strings.Join(parts, ",") + `]}}`
+}
+
+// TestLiveTranslatorHeldItemsAreChargedPerPart: items held for response.create
+// are charged for each part as well as its text, and the number of held parts
+// is bounded, so many tiny parts cannot pass the byte bound.
+func TestLiveTranslatorHeldItemsAreChargedPerPart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("one item with more parts than the bound", func(t *testing.T) {
+		tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+		_, err := tr.ToProvider(liveClientEvent(t, liveItemWithParts(5000, "a")))
+		require.Error(t, err, "an item of 5000 one-byte parts was held")
+		require.Empty(t, tr.turns)
+		require.Zero(t, tr.heldBytes)
+	})
+	t.Run("items whose held parts add up past the bound", func(t *testing.T) {
+		tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+		var err error
+		for range 5 {
+			if _, err = tr.ToProvider(liveClientEvent(t, liveItemWithParts(1000, "a"))); err != nil {
+				break
+			}
+		}
+		require.Error(t, err, "5000 held one-byte parts were accepted across items")
+		require.Len(t, tr.turns, 4, "the items held before the refused one stay held")
+	})
+	t.Run("text near the byte bound split into parts", func(t *testing.T) {
+		tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+		text := strings.Repeat("a", (liveMaxQueuedBytes-1000)/100)
+		_, err := tr.ToProvider(liveClientEvent(t, liveItemWithParts(100, text)))
+		require.Error(t, err, "100 parts carrying %d bytes of text were held without their per-part charge", 100*len(text))
+	})
+	t.Run("a function output near the byte bound", func(t *testing.T) {
+		tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+		liveReceive(t, tr, liveToolCallFrame)
+		output := strings.Repeat("a", liveMaxQueuedBytes-40)
+		_, err := tr.ToProvider(liveClientEvent(t, `{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"call_960817","output":`+strconv.Quote(`{"o":"`+output+`"}`)+`}}`))
+		require.Error(t, err, "a function output was held without its per-item charge")
+		require.Contains(t, tr.calls, "call_960817", "the refused answer leaves the call open")
+	})
+}
+
+// TestLiveTranslatorRefusedResponseCreateClearsDroppedItems: when a
+// response.create is refused, the items it had already taken are dropped and
+// their slots no longer reference them.
+func TestLiveTranslatorRefusedResponseCreateClearsDroppedItems(t *testing.T) {
+	t.Parallel()
+	tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+	liveSend(t, tr, `{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"kept"}]}}`)
+	_, err := tr.ToProvider(liveClientEvent(t, `{"type":"response.create","response":{"input":[
+{"type":"message","role":"user","content":[{"type":"input_text","text":"dropped 1"}]},
+{"type":"message","role":"user","content":[{"type":"input_text","text":"dropped 2"}]},
+{"type":"message","role":"system","content":[{"type":"input_text","text":"refused"}]}]}}`))
+	require.Error(t, err)
+	require.Len(t, tr.turns, 1)
+	for i, turn := range tr.turns[len(tr.turns):cap(tr.turns)] {
+		require.Nil(t, turn, "dropped slot %d still references a turn", i)
+	}
+}
+
+// TestLiveTranslatorHoldsOrdinaryItems: ordinary items, a long text in one
+// part and a few parts each, are held and sent together as before.
+func TestLiveTranslatorHoldsOrdinaryItems(t *testing.T) {
+	t.Parallel()
+	tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+	liveSend(t, tr, liveItemWithParts(1, strings.Repeat("a", 1<<20)))
+	liveSend(t, tr, liveItemWithParts(8, "hello"))
+	liveSend(t, tr, liveItemWithParts(500, "b"))
+	out := liveSend(t, tr, `{"type":"response.create"}`)
+	require.Len(t, out.Provider, 1)
+	turns := gjson.ParseBytes(out.Provider[0]).Get("clientContent.turns")
+	require.Len(t, turns.Array(), 3)
+	require.Len(t, turns.Get("2.parts").Array(), 500)
+	require.Zero(t, tr.heldBytes, "sending the turns releases what they held")
+}
+
+// TestLiveTranslatorRefusesAFunctionOutputBeforeShapingIt: a function output
+// that cannot fit what is left of the budget is refused on its own length,
+// before the wrapped copy Live needs is built, and leaves the counters and the
+// open call as they were.
+func TestLiveTranslatorRefusesAFunctionOutputBeforeShapingIt(t *testing.T) {
+	tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+	liveReceive(t, tr, liveToolCallFrame)
+	liveSend(t, tr, liveItemWithParts(1, strings.Repeat("a", liveMaxQueuedBytes-1024)))
+	bytesBefore, partsBefore := tr.heldBytes, tr.heldParts
+	output := strconv.Quote(strings.Repeat("o", 2<<20))
+	allocated := func(callID string) (uint64, error) {
+		event := liveClientEvent(t, `{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"`+callID+`","output":`+output+`}}`)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := tr.ToProvider(event)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc, err
+	}
+	// The baseline is the same event for a call that is not open: refused before
+	// any shaping, so it costs only decoding the event.
+	baseline, err := allocated("call_unknown")
+	require.Error(t, err)
+	refused, err := allocated("call_960817")
+	require.Error(t, err)
+	require.Equal(t, bytesBefore, tr.heldBytes)
+	require.Equal(t, partsBefore, tr.heldParts)
+	require.Contains(t, tr.calls, "call_960817", "the refused answer leaves the call open")
+	require.Less(t, refused, baseline+(512<<10), "the refused output was shaped before it was refused (%d bytes against %d)", refused, baseline)
+}
+
+// TestLiveTranslatorRefusesAFunctionOutputWhoseEscapedFormDoesNotFit: an output
+// whose raw text fits what is left of the budget but whose escaped, wrapped form
+// does not is refused before that form is built.
+func TestLiveTranslatorRefusesAFunctionOutputWhoseEscapedFormDoesNotFit(t *testing.T) {
+	tr := readyLiveTranslator(t, `{"type":"realtime"}`)
+	liveReceive(t, tr, liveToolCallFrame)
+	liveSend(t, tr, liveItemWithParts(1, strings.Repeat("a", liveMaxQueuedBytes-(2<<20))))
+	bytesBefore := tr.heldBytes
+	output := strings.Repeat(`"`, 1536<<10) // 1.5 MiB raw fits the 2 MiB left; escaped it is 3 MiB
+	quoted := strconv.Quote(output)
+	allocated := func(callID string) (uint64, error) {
+		event := liveClientEvent(t, `{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"`+callID+`","output":`+quoted+`}}`)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := tr.ToProvider(event)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc, err
+	}
+	baseline, err := allocated("call_unknown")
+	require.Error(t, err)
+	refused, err := allocated("call_960817")
+	require.Error(t, err)
+	require.Equal(t, bytesBefore, tr.heldBytes)
+	require.Contains(t, tr.calls, "call_960817", "the refused answer leaves the call open")
+	require.Less(t, refused, baseline+(512<<10), "the escaped output was built before it was refused (%d bytes against %d)", refused, baseline)
+}
+
+// TestLiveToolOutputMinSizeNeverExceedsTheShapedSize: the size used to refuse an
+// output early is never larger than the output once shaped, so no output that
+// fits is refused.
+func TestLiveToolOutputMinSizeNeverExceedsTheShapedSize(t *testing.T) {
+	for _, output := range []string{"", "plain", `{"o":1}`, `"quoted" \\ back`, "tab\tnew\nline\rret\bbs\fff", "\x01\x02\x1f", "é€😀", "<html>&amp;", "\u2028\u2029", "[1,2]"} {
+		shaped, err := liveToolOutput(output)
+		require.NoError(t, err)
+		require.LessOrEqual(t, liveToolOutputMinSize(output), len(shaped), "output %q", output)
+	}
 }

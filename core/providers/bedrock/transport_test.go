@@ -326,6 +326,61 @@ func (noopLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuild
 	return schemas.NoopLogEvent
 }
 
+// TestBedrockStreamErrorBodyIsBoundedByTheProviderIdleTimeout: a non-200 stream
+// reply whose body stops arriving is given up at the provider's configured stream
+// idle timeout (no request override set), and a small ordinary error still keeps
+// its status and the provider's message.
+func TestBedrockStreamErrorBodyIsBoundedByTheProviderIdleTimeout(t *testing.T) {
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"message":"slow`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); stalled.Close() })
+	provider := newTestProviderWithServer(t, stalled)
+	provider.networkConfig.StreamIdleTimeoutInSeconds = 1
+	req := testChatRequest()
+	req.Model = testConverseStreamModel
+	done := make(chan *schemas.BifrostError, 1)
+	go func() {
+		_, bifrostErr := provider.ChatCompletionStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
+		done <- bifrostErr
+	}()
+	select {
+	case bifrostErr := <-done:
+		require.NotNil(t, bifrostErr, "a 503 reply must fail the call")
+	case <-time.After(2500 * time.Millisecond):
+		// The total deadline would end the read at 3s (three idle periods), so
+		// returning within 2.5s shows the 1s per-read idle timeout ended it.
+		t.Fatal("the stalled error body held the stream past the provider's 1 second idle timeout")
+	}
+
+	ordinary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"message":"Too many tokens, please wait"}`))
+	}))
+	t.Cleanup(ordinary.Close)
+	provider = newTestProviderWithServer(t, ordinary)
+	provider.networkConfig.StreamIdleTimeoutInSeconds = 1
+	_, bifrostErr := provider.ChatCompletionStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.StatusCode)
+	require.Equal(t, http.StatusTooManyRequests, *bifrostErr.StatusCode)
+	require.Equal(t, "Too many tokens, please wait", bifrostErr.Error.Message)
+}
+
 // newTestProviderWithServer returns a BedrockProvider whose HTTP client is
 // redirected to the given httptest.Server.
 func newTestProviderWithServer(t *testing.T, ts *httptest.Server) *BedrockProvider {

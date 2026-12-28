@@ -807,9 +807,9 @@ func TestServeStreamCaptureFollowsPluginDecision(t *testing.T) {
 	}
 }
 
-// A streamed reply's body reaches the post-hooks in full, as a buffered reply's does and as the
-// stream accumulator keeps an LLM stream: there is no bound of the relay's own on the capture.
-func TestServeStreamCapturesWholeReply(t *testing.T) {
+// A long streamed reply reaches the post-hooks as its first MiB, marked truncated, while the caller
+// gets and is metered for every byte.
+func TestServeStreamCapturesTheStartOfALongReply(t *testing.T) {
 	body := strings.Repeat("data: {\"chunk\":\"xxxxxxxx\"}\n\n", 160*1024) // ~4.7 MiB
 	upstream := sseUpstream(t, body)
 	cfg := bearerConfig("llm", upstream.URL)
@@ -820,17 +820,19 @@ func TestServeStreamCapturesWholeReply(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyRelayContentCapture, true)
 	res, bErr := m.Serve(ctx, Request{Endpoint: "llm", Method: "POST", Path: "/chat", Headers: map[string]string{}})
 	require.Nil(t, bErr)
-	_, err := io.ReadAll(res.Stream)
+	got, err := io.ReadAll(res.Stream)
 	require.NoError(t, err)
 	require.NoError(t, res.Stream.Close())
 
+	assert.Equal(t, body, string(got), "the caller gets the whole reply")
 	require.Len(t, pipeline.post, 1)
-	require.Equal(t, len(body), len(pipeline.post[0].Body), "the whole streamed reply is captured")
-	assert.True(t, string(pipeline.post[0].Body) == body, "the captured bytes are the reply's bytes")
+	assert.Equal(t, int64(len(body)), pipeline.post[0].BytesOut, "every byte is metered")
+	require.Equal(t, 1<<20, len(pipeline.post[0].Body), "the capture keeps the first MiB")
+	assert.True(t, strings.HasPrefix(body, string(pipeline.post[0].Body)), "the captured bytes are the start of the reply")
+	assert.True(t, pipeline.post[0].BodyTruncated, "the capture is marked truncated")
 }
 
-// pastFormerCap is just over the 64 MiB the relay once refused a buffered reply above and cut a
-// streamed capture at, so the size tests fail against that bound and pass without it.
+// pastFormerCap is just over the 64 MiB the relay reads whole.
 const pastFormerCap = 64<<20 + 1<<20
 
 // sizedUpstream serves size bytes in 1 MiB writes, so the test never holds the reply as one string.
@@ -849,26 +851,29 @@ func sizedUpstream(t *testing.T, contentType string, size int) *httptest.Server 
 	return upstream
 }
 
-// A buffered reply has no size bound of the relay's own, as a provider's unary reply has none: a
-// large JSON or binary reply on a route that does not stream is relayed whole, never refused.
-func TestServeBufferedRelaysLargeReplyWhole(t *testing.T) {
+// A buffered reply past 64 MiB on a route that does not stream is refused with a 502 that names the
+// bound, and the post-hooks see the error, not a response.
+func TestServeRefusesALargeBufferedReplyWith502(t *testing.T) {
 	upstream := sizedUpstream(t, "application/octet-stream", pastFormerCap)
 	cfg := bearerConfig("files", upstream.URL)
 	cfg.Routes = []schemas.RelayRouteConfig{{Method: "GET", Path: "/download", Stream: schemas.Ptr(false)}}
 	m, pipeline := newTestManager(t, cfg)
 
 	res, bErr := m.Serve(testCtx(t), Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}})
-	require.Nil(t, bErr, "a large buffered reply is not refused for its size")
-	require.NotNil(t, res.Response)
-	assert.Equal(t, http.StatusOK, res.Response.StatusCode)
-	assert.Equal(t, pastFormerCap, len(res.Response.Body))
+	require.NotNil(t, bErr, "a buffered reply past the bound is refused")
+	assert.Nil(t, res)
+	require.NotNil(t, bErr.StatusCode)
+	assert.Equal(t, http.StatusBadGateway, *bErr.StatusCode)
+	assert.Contains(t, bErr.Error.Message, "64 MiB")
 	require.Len(t, pipeline.post, 1)
-	assert.Equal(t, int64(pastFormerCap), pipeline.post[0].BytesOut)
+	assert.Nil(t, pipeline.post[0], "no response reaches the post-hooks")
+	require.Len(t, pipeline.postErr, 1)
+	assert.NotNil(t, pipeline.postErr[0], "the post-hooks see the refusal")
 }
 
-// A streamed reply is captured whole for the log row past any former bound, as the stream
-// accumulator keeps an LLM stream.
-func TestServeStreamCapturesPastFormerCap(t *testing.T) {
+// A route marked streaming forwards a reply past the buffered bound whole; the log row keeps its
+// first MiB, marked truncated.
+func TestServeStreamForwardsAReplyPastTheBufferedBound(t *testing.T) {
 	upstream := sizedUpstream(t, "application/octet-stream", pastFormerCap)
 	cfg := bearerConfig("files", upstream.URL)
 	cfg.Routes = []schemas.RelayRouteConfig{{Method: "GET", Path: "/download", Stream: schemas.Ptr(true)}}
@@ -878,11 +883,28 @@ func TestServeStreamCapturesPastFormerCap(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyRelayContentCapture, true)
 	res, bErr := m.Serve(ctx, Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}})
 	require.Nil(t, bErr)
-	_, err := io.Copy(io.Discard, res.Stream)
+	n, err := io.Copy(io.Discard, res.Stream)
 	require.NoError(t, err)
 	require.NoError(t, res.Stream.Close())
+	assert.EqualValues(t, pastFormerCap, n, "the caller gets the whole reply")
 	require.Len(t, pipeline.post, 1)
-	assert.Equal(t, pastFormerCap, len(pipeline.post[0].Body), "the capture is not cut at a size of the relay's own")
+	assert.Equal(t, int64(pastFormerCap), pipeline.post[0].BytesOut)
+	assert.Equal(t, 1<<20, len(pipeline.post[0].Body), "the capture keeps the first MiB")
+	assert.True(t, pipeline.post[0].BodyTruncated)
+}
+
+// TestServeStreamCaptureMarksTruncation: a streamed reply larger than the
+// capture bound is marked truncated on the response the post-hooks see; one
+// under it is not.
+func TestServeStreamCaptureMarksTruncation(t *testing.T) {
+	_, big := streamedCapture(t, "application/octet-stream", []byte(strings.Repeat("x", 3<<20)), true, nil)
+	assert.True(t, big.BodyTruncated)
+	assert.Len(t, big.Body, 1<<20)
+	_, small := streamedCapture(t, "application/octet-stream", []byte("small"), true, nil)
+	assert.False(t, small.BodyTruncated)
+	_, exact := streamedCapture(t, "application/octet-stream", []byte(strings.Repeat("x", 1<<20)), true, nil)
+	assert.False(t, exact.BodyTruncated, "a reply of exactly the bound is captured whole")
+	assert.Len(t, exact.Body, 1<<20)
 }
 
 // Every forwarded chunk touches the logging plugin's activity slot, so a live stream is never
@@ -2267,6 +2289,36 @@ func TestStreamUsagePanicIsAnInternalError(t *testing.T) {
 	assert.Equal(t, schemas.ErrorTypeBifrostInternal, schemas.ClassifyErrorType(gotErr, schemas.RelayRequest))
 }
 
+// TestStreamUsageErrorKeepsTheChunkInTheCapture: a chunk whose usage reading
+// ends the stream is still handed over, so it is metered and in the capture the
+// post-hooks see, truncated at the capture limit and marked so.
+func TestStreamUsageErrorKeepsTheChunkInTheCapture(t *testing.T) {
+	chunk := "data: {\"usage\":1,\"pad\":\"" + strings.Repeat("x", 64) + "\"}\n\n"
+	var got *schemas.BifrostRelayResponse
+	s := &Stream{
+		ctx:          testCtx(t),
+		body:         io.NopCloser(strings.NewReader("")),
+		reader:       strings.NewReader(chunk),
+		stop:         func() {},
+		counted:      true,
+		framer:       &providerUtils.SSEFramer{},
+		observe:      func([]byte) *schemas.RelayUsage { panic("bad usage mapping") },
+		capture:      make([]byte, 0, 16),
+		captureLimit: 32,
+		finish: func(resp *schemas.BifrostRelayResponse, _ *schemas.BifrostError) {
+			got = resp
+		},
+	}
+	buf := make([]byte, 256)
+	n, err := s.Read(buf)
+	require.Error(t, err)
+	require.Equal(t, len(chunk), n, "the chunk is handed over")
+	require.NotNil(t, got)
+	assert.EqualValues(t, len(chunk), got.BytesOut, "the chunk is metered")
+	assert.Equal(t, chunk[:32], string(got.Body), "the capture holds the chunk's start")
+	assert.True(t, got.BodyTruncated, "the capture is marked truncated")
+}
+
 // TestStreamUsagePanicAtEOFIsAnInternalError pins the same for the last event, which only completes
 // when the upstream ends (no blank line after it) and is read when the framer is flushed: the panic
 // does not escape Read, where the gateway would recover it as a cancellation.
@@ -2685,4 +2737,319 @@ func TestRelaySpanCarriesItsEnrichmentFromItsStart(t *testing.T) {
 	before := rec.span.Enrichment
 	span.end(ctx, nil, nil)
 	assert.Same(t, before, rec.span.Enrichment, "the end does not write it again")
+}
+
+// bufferedReplyBound is the size past which the relay refuses to hold a reply
+// whole: 64 MiB of decoded bytes.
+const bufferedReplyBound = 64 << 20
+
+// sizedUpstreamWithLength serves size bytes in 1 MiB writes and announces the
+// length up front.
+func sizedUpstreamWithLength(t *testing.T, contentType string, size int) *httptest.Server {
+	t.Helper()
+	chunk := []byte(strings.Repeat("x", 1<<20))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		for sent := 0; sent < size; sent += len(chunk) {
+			if _, err := w.Write(chunk[:min(len(chunk), size-sent)]); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream
+}
+
+// TestServeRefusesABufferedReplyPastTheBound: every path that reads a reply
+// whole (a route that does not stream, an auto route whose reply is not an event
+// stream, a route that reads its usage from the reply even under a large-response
+// threshold, and a job poll) refuses one larger than 64 MiB instead of holding it.
+func TestServeRefusesABufferedReplyPastTheBound(t *testing.T) {
+	const size = bufferedReplyBound + 1
+	for _, tc := range []struct {
+		name      string
+		stream    *bool
+		threshold int64
+		length    bool
+		usage     bool
+	}{
+		{name: "route that does not stream", stream: schemas.Ptr(false)},
+		{name: "auto route with a JSON reply", stream: nil},
+		{name: "route that reads its usage from the reply, under a large-response threshold", stream: nil, threshold: 1 << 20, usage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := sizedUpstream(t, "application/json", size)
+			if tc.length {
+				upstream = sizedUpstreamWithLength(t, "application/json", size)
+			}
+			cfg := bearerConfig("files", upstream.URL)
+			cfg.Routes = []schemas.RelayRouteConfig{{Method: "GET", Path: "/download", Stream: tc.stream}}
+			if tc.usage {
+				cfg.Usage = &schemas.RelayUsageConfig{CostPath: "usage.credits"}
+				cfg.Routes[0].Billable = schemas.Ptr(true)
+			}
+			m, _ := newTestManager(t, cfg)
+			ctx := testCtx(t)
+			if tc.threshold > 0 {
+				ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, tc.threshold)
+			}
+			res, bErr := m.Serve(ctx, Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}})
+			if bErr == nil && res != nil && res.Response != nil {
+				t.Fatalf("a %d byte reply was held whole", len(res.Response.Body))
+			}
+			if res != nil && res.Stream != nil {
+				_ = res.Stream.Close()
+			}
+			require.NotNil(t, bErr, "a reply past the bound is refused")
+		})
+	}
+	t.Run("job poll", func(t *testing.T) {
+		upstream := sizedUpstream(t, "application/json", size)
+		m, _ := newTestManager(t, bearerConfig("jobs", upstream.URL))
+		reply, bErr := m.PollJob(testCtx(t), "jobs", JobPollRequest{Method: "GET", Path: "/jobs/j1"})
+		if bErr == nil {
+			t.Fatalf("a %d byte job poll reply was held whole", len(reply.Body))
+		}
+	})
+}
+
+// bodilessDeclaredLengthUpstream answers HEAD and a GET carrying If-None-Match
+// (with 304) with a declared length past the bound and no body, and any other GET
+// with that many bytes.
+func bodilessDeclaredLengthUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	const size = bufferedReplyBound + 1
+	chunk := []byte(strings.Repeat("x", 1<<20))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Method == http.MethodHead {
+			return
+		}
+		for sent := 0; sent < size; sent += len(chunk) {
+			if _, err := w.Write(chunk[:min(len(chunk), size-sent)]); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream
+}
+
+// TestServeRelaysABodilessReplyWhoseDeclaredLengthIsPastTheBound: a reply that
+// carries no body (to a HEAD, or a 304) is relayed with its status whatever
+// length it declares, on a route that does not stream and under a large-response
+// threshold, while a GET whose body has that length is still refused.
+func TestServeRelaysABodilessReplyWhoseDeclaredLengthIsPastTheBound(t *testing.T) {
+	upstream := bodilessDeclaredLengthUpstream(t)
+	cfg := bearerConfig("files", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{
+		{Method: "HEAD", Path: "/download", Stream: schemas.Ptr(false)},
+		{Method: "GET", Path: "/download", Stream: schemas.Ptr(false)},
+	}
+	m, _ := newTestManager(t, cfg)
+	for _, tc := range []struct {
+		name      string
+		method    string
+		headers   map[string]string
+		threshold int64
+		status    int
+	}{
+		{name: "HEAD on a route that does not stream", method: "HEAD", headers: map[string]string{}, status: http.StatusOK},
+		{name: "HEAD under a large-response threshold", method: "HEAD", headers: map[string]string{}, threshold: 1 << 20, status: http.StatusOK},
+		{name: "304 to a GET", method: "GET", headers: map[string]string{"If-None-Match": `"v1"`}, status: http.StatusNotModified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testCtx(t)
+			if tc.threshold > 0 {
+				ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, tc.threshold)
+			}
+			res, bErr := m.Serve(ctx, Request{Endpoint: "files", Method: tc.method, Path: "/download", Headers: tc.headers})
+			if bErr != nil {
+				t.Fatalf("a reply with no body was refused by its declared length: %+v", bErr.Error)
+			}
+			require.NotNil(t, res.Response, "a reply with no body is answered whole")
+			assert.Equal(t, tc.status, res.Response.StatusCode)
+			assert.Empty(t, res.Response.Body)
+		})
+	}
+	t.Run("GET with that length is refused", func(t *testing.T) {
+		res, bErr := m.Serve(testCtx(t), Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}})
+		if res != nil && res.Stream != nil {
+			_ = res.Stream.Close()
+		}
+		require.NotNil(t, bErr, "a body past the bound is still refused")
+		assert.Contains(t, bErr.Error.Message, "64 MiB")
+	})
+}
+
+// TestServeHandsOffAnUnknownLengthReplyPastTheBound: under a large-response
+// threshold above the bound, a reply past the bound is handed off as a stream:
+// one of unknown length is read only up to the bound first, and one of known
+// length is handed off at once, so both shapes of the same reply get the same
+// answer.
+func TestServeHandsOffAnUnknownLengthReplyPastTheBound(t *testing.T) {
+	const size = bufferedReplyBound + 1<<20
+	for name, upstream := range map[string]*httptest.Server{
+		"unknown length": sizedUpstream(t, "application/octet-stream", size),
+		"known length":   sizedUpstreamWithLength(t, "application/octet-stream", size),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := bearerConfig("files", upstream.URL)
+			cfg.Routes = []schemas.RelayRouteConfig{{Method: "GET", Path: "/download"}}
+			m, _ := newTestManager(t, cfg)
+			ctx := testCtx(t)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(2*bufferedReplyBound))
+			res, bErr := m.Serve(ctx, Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}})
+			require.Nil(t, bErr, "a reply past the bound under a higher threshold is handed off, not refused")
+			if res.Response != nil {
+				t.Fatalf("a %d byte reply was buffered under the threshold", len(res.Response.Body))
+			}
+			require.NotNil(t, res.Stream)
+			n, err := io.Copy(io.Discard, res.Stream)
+			require.NoError(t, err)
+			require.NoError(t, res.Stream.Close())
+			assert.EqualValues(t, size, n, "the caller still gets the whole reply")
+		})
+	}
+}
+
+// TestServeBuffersAReplyAtTheBound: a reply of exactly 64 MiB is still read and
+// relayed whole on a route that does not stream.
+func TestServeBuffersAReplyAtTheBound(t *testing.T) {
+	upstream := sizedUpstream(t, "application/octet-stream", bufferedReplyBound)
+	cfg := bearerConfig("files", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{{Method: "GET", Path: "/download", Stream: schemas.Ptr(false)}}
+	m, pipeline := newTestManager(t, cfg)
+	res, bErr := m.Serve(testCtx(t), Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}})
+	require.Nil(t, bErr)
+	require.NotNil(t, res.Response)
+	assert.Equal(t, bufferedReplyBound, len(res.Response.Body))
+	require.Len(t, pipeline.post, 1)
+	assert.EqualValues(t, bufferedReplyBound, pipeline.post[0].BytesOut)
+}
+
+// streamedCapture serves body on a streamed route with capture on or off and
+// returns what the caller received and what the post-hook saw.
+func streamedCapture(t *testing.T, contentType string, body []byte, capture bool, usage *schemas.RelayUsageConfig) ([]byte, *schemas.BifrostRelayResponse) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		for i := 0; i < len(body); i += 64 << 10 {
+			_, _ = w.Write(body[i:min(i+64<<10, len(body))])
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := bearerConfig("llm", upstream.URL)
+	cfg.Usage = usage
+	cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/chat", Stream: schemas.Ptr(true)}}
+	m, pipeline := newTestManager(t, cfg)
+	ctx := testCtx(t)
+	ctx.SetValue(schemas.BifrostContextKeyRelayContentCapture, capture)
+	res, bErr := m.Serve(ctx, Request{Endpoint: "llm", Method: "POST", Path: "/chat", Headers: map[string]string{}})
+	require.Nil(t, bErr)
+	got, err := io.ReadAll(res.Stream)
+	require.NoError(t, err)
+	require.NoError(t, res.Stream.Close())
+	require.Len(t, pipeline.post, 1)
+	return got, pipeline.post[0]
+}
+
+// TestServeStreamCaptureKeepsTheFirstMiB: a streamed reply is forwarded and
+// metered whole while the capture for the log row keeps only its first 1 MiB.
+func TestServeStreamCaptureKeepsTheFirstMiB(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"event stream": []byte(strings.Repeat("data: {\"chunk\":\"xxxxxxxx\"}\n\n", 110*1024)),
+		"binary":       []byte(strings.Repeat("\x00\xff\x0a\x0d", 768*1024)),
+		"split UTF-8":  []byte("a" + strings.Repeat("é", 1536*1024)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, post := streamedCapture(t, "application/octet-stream", body, true, nil)
+			assert.Equal(t, len(body), len(got), "the caller gets the whole reply")
+			assert.EqualValues(t, len(body), post.BytesOut, "every byte is metered")
+			assert.LessOrEqual(t, len(post.Body), 1<<20, "the capture holds %d bytes", len(post.Body))
+			assert.True(t, strings.HasPrefix(string(body), string(post.Body)), "the capture is the start of the reply")
+		})
+	}
+}
+
+// TestServeStreamCaptureOffAndSmallReplies: with capture off nothing is kept,
+// a reply under 1 MiB is captured whole, and the price of a stream billed by
+// size does not depend on the capture.
+func TestServeStreamCaptureOffAndSmallReplies(t *testing.T) {
+	small := []byte(strings.Repeat("data: {\"delta\":\"a\"}\n\n", 1000))
+	_, post := streamedCapture(t, "text/event-stream", small, true, nil)
+	assert.Equal(t, small, post.Body, "a small reply is captured whole")
+	_, post = streamedCapture(t, "text/event-stream", small, false, nil)
+	assert.Empty(t, post.Body, "nothing is captured with capture off")
+
+	priced := []byte(strings.Repeat("x", 2<<20))
+	usage := &schemas.RelayUsageConfig{UnitsMeasure: schemas.RelayUnitsBodyBytes, CostPerUnit: schemas.Ptr(0.000001)}
+	_, captured := streamedCapture(t, "audio/mpeg", priced, true, usage)
+	_, uncaptured := streamedCapture(t, "audio/mpeg", priced, false, usage)
+	require.NotNil(t, captured.Usage)
+	require.NotNil(t, uncaptured.Usage)
+	assert.InDelta(t, float64(len(priced))*0.000001, captured.Usage.Cost, 1e-9, "the whole stream is billed")
+	assert.InDelta(t, uncaptured.Usage.Cost, captured.Usage.Cost, 1e-12, "capture does not change the price")
+}
+
+// BenchmarkRelayBufferedRead measures reading a buffered reply whole, the path
+// the reply bound adds one comparison per read to.
+func BenchmarkRelayBufferedRead(b *testing.B) {
+	for _, size := range []int{4 << 10, 1 << 20} {
+		b.Run(fmt.Sprintf("bytes=%d", size), func(b *testing.B) {
+			payload := []byte(strings.Repeat("x", size))
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(payload)
+			}))
+			b.Cleanup(upstream.Close)
+			cfg := bearerConfig("files", upstream.URL)
+			cfg.Routes = []schemas.RelayRouteConfig{{Method: "GET", Path: "/download", Stream: schemas.Ptr(false)}}
+			m, pipeline := newTestManager(b, cfg)
+			ctx := testCtx(b)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, bErr := m.Serve(ctx, Request{Endpoint: "files", Method: "GET", Path: "/download", Headers: map[string]string{}}); bErr != nil {
+					b.Fatal(bErr.Error.Message)
+				}
+				pipeline.mu.Lock()
+				pipeline.pre, pipeline.post, pipeline.postErr = pipeline.pre[:0], pipeline.post[:0], pipeline.postErr[:0]
+				pipeline.mu.Unlock()
+			}
+		})
+	}
+}
+
+// BenchmarkRelayStreamCaptureLarge measures forwarding a 4 MiB streamed reply
+// with capture on, where the capture bound caps what is retained.
+func BenchmarkRelayStreamCaptureLarge(b *testing.B) {
+	payload := []byte(strings.Repeat("x", 4<<20))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(payload)
+	}))
+	b.Cleanup(upstream.Close)
+	cfg := bearerConfig("llm", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/chat", Stream: schemas.Ptr(true)}}
+	m, pipeline := newTestManager(b, cfg)
+	ctx := testCtx(b)
+	ctx.SetValue(schemas.BifrostContextKeyRelayContentCapture, true)
+	b.ReportAllocs()
+	for b.Loop() {
+		res, bErr := m.Serve(ctx, Request{Endpoint: "llm", Method: "POST", Path: "/chat", Headers: map[string]string{}})
+		if bErr != nil {
+			b.Fatal(bErr.Error.Message)
+		}
+		_, _ = io.Copy(io.Discard, res.Stream)
+		_ = res.Stream.Close()
+		pipeline.mu.Lock()
+		pipeline.pre, pipeline.post, pipeline.postErr = pipeline.pre[:0], pipeline.post[:0], pipeline.postErr[:0]
+		pipeline.mu.Unlock()
+	}
 }

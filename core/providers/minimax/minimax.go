@@ -760,6 +760,14 @@ func (provider *MiniMaxProvider) Transcription(ctx *schemas.BifrostContext, key 
 	return bifrostResp, nil
 }
 
+// maxTranscriptionStreamTextBytes bounds the transcript a streaming
+// transcription accumulates for its done event: 10 MiB.
+const maxTranscriptionStreamTextBytes = 10 << 20
+
+// errTranscriptTooLong ends a transcription stream whose transcript would pass
+// maxTranscriptionStreamTextBytes.
+var errTranscriptTooLong = errors.New("transcript is longer than 10 MiB; the stream was closed")
+
 // TranscriptionStream performs a streaming speech-to-text request; MiniMax streams {index, delta, finish} events.
 func (provider *MiniMaxProvider) TranscriptionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostTranscriptionRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	minimaxReq, err := toMiniMaxTranscriptionRequest(request, true)
@@ -784,6 +792,11 @@ func (provider *MiniMaxProvider) TranscriptionStream(ctx *schemas.BifrostContext
 			var event MiniMaxTranscriptionStreamEvent
 			if err := sonic.Unmarshal(data, &event); err != nil {
 				return nil, false, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+			}
+			// The transcript is held until the done event; every delta, the final
+			// one included, is checked against the bound before it is kept.
+			if text.Len()+len(event.Delta) > maxTranscriptionStreamTextBytes {
+				return nil, true, providerUtils.NewBifrostOperationError(errTranscriptTooLong.Error(), errTranscriptTooLong)
 			}
 			text.WriteString(event.Delta)
 			if !event.Finish {
@@ -970,7 +983,10 @@ func (provider *MiniMaxProvider) streamMiniMaxSSE(ctx *schemas.BifrostContext, p
 					provider.logger.Warn("Failed to parse minimax stream chunk: %v", bifrostErr.Error.Message)
 					continue
 				}
+				// The stream ends here, so the rest of the upstream body is not read:
+				// the connection is closed instead of drained.
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.AbandonStreamingResponse(ctx, resp)
 				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, providerUtils.EnrichError(ctx, bifrostErr, rawRequest, nil, sendBackRawRequest, sendBackRawResponse, latency), responseChan, provider.logger, postHookSpanFinalizer)
 				return
 			}

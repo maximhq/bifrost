@@ -948,16 +948,19 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 	// Extract provider response headers before status check so error responses also forward them
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerUtils.ExtractProviderResponseHeaders(resp))
 
-	// Check for HTTP errors
+	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
+
+	// Check for HTTP errors. The streamed error body is read through the bounded,
+	// cancellable materializer before it is parsed, so a silent upstream cannot hold
+	// the caller and a huge error body is capped.
 	if resp.StatusCode() != fasthttp.StatusOK {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
+		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		return nil, providerUtils.EnrichError(ctx, openai.ParseOpenAIError(resp), jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
 	// Create response channel
 	responseChan := make(chan *schemas.BifrostStreamChunk, schemas.DefaultStreamBufferSize)
-
-	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
 
 	// Start streaming in a goroutine
 	go func() {
@@ -994,7 +997,7 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 		// SSE format: "data: <content>\n\n" - events are separated by double newlines
 		// We can't use bufio.Scanner because MP3 data contains 0x0a bytes which get interpreted as newlines
 		readBuffer := make([]byte, 64*1024) // 64KB read chunks
-		var accumulated []byte
+		framer := &speechEventFramer{}
 		doneReceived := false
 
 		for {
@@ -1005,30 +1008,23 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 			// Read from stream
 			n, readErr := reader.Read(readBuffer)
 			if n > 0 {
-				accumulated = append(accumulated, readBuffer[:n]...)
+				framer.write(readBuffer[:n])
 
 				// Process complete SSE events (separated by \r\n\r\n or \n\n)
 				for {
-					// Find the next double-newline separator (try CRLF first, then LF)
-					var idx int
-					var separatorLen int
-					idx = bytes.Index(accumulated, []byte("\r\n\r\n"))
-					if idx != -1 {
-						separatorLen = 4 // \r\n\r\n
-					} else {
-						idx = bytes.Index(accumulated, []byte("\n\n"))
-						if idx != -1 {
-							separatorLen = 2 // \n\n
-						}
-					}
-					if idx == -1 {
+					event, ok := framer.next()
+					if !ok {
 						// No complete event yet, need more data
 						break
 					}
-
-					// Extract the event (everything up to the separator)
-					event := accumulated[:idx]
-					accumulated = accumulated[idx+separatorLen:] // Skip the separator
+					// An event is bounded whether its separator arrived in the same read or a
+					// later one, so acceptance does not depend on read boundaries.
+					if len(event) > maxSpeechStreamEventBytes {
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						providerUtils.AbandonStreamingResponse(ctx, resp)
+						providerUtils.ProcessAndSendError(ctx, postHookRunner, errSpeechStreamEventTooLarge, responseChan, provider.logger, postHookSpanFinalizer)
+						return
+					}
 
 					// Skip empty events and comments
 					if len(event) == 0 || bytes.HasPrefix(event, []byte(":")) {
@@ -1110,6 +1106,14 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 				if doneReceived {
 					break
 				}
+				// What is left is the start of one event still waiting for its
+				// separator; an event that outgrows the bound ends the stream.
+				if framer.pending() > maxSpeechStreamEventBytes {
+					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+					providerUtils.AbandonStreamingResponse(ctx, resp)
+					providerUtils.ProcessAndSendError(ctx, postHookRunner, errSpeechStreamEventTooLarge, responseChan, provider.logger, postHookSpanFinalizer)
+					return
+				}
 			}
 
 			// Handle read errors
@@ -1161,6 +1165,70 @@ func (provider *AzureProvider) SpeechStream(ctx *schemas.BifrostContext, postHoo
 	}()
 
 	return responseChan, nil
+}
+
+// maxSpeechStreamEventBytes bounds one speech stream event while it waits for
+// its separator: 10 MiB. A longer event ends the stream with an error.
+const maxSpeechStreamEventBytes = 10 << 20
+
+// errSpeechStreamEventTooLarge ends a speech stream whose event outgrew
+// maxSpeechStreamEventBytes without a separator.
+var errSpeechStreamEventTooLarge = errors.New("speech stream event is larger than 10 MiB without a separator; the stream was closed")
+
+// speechEventFramer splits a speech stream into SSE events separated by a CRLF
+// pair, or by an LF pair when the buffered window holds no CRLF pair. It keeps
+// where each search resumes, so every byte is searched for each separator O(1)
+// times however the events are split across reads: O(bytes) per stream.
+type speechEventFramer struct {
+	buf      []byte
+	crlfFrom int // no CRLF pair starts before this index
+	lfFrom   int // no LF pair starts before this index
+}
+
+// write appends one read to the buffer.
+func (f *speechEventFramer) write(p []byte) {
+	f.buf = append(f.buf, p...)
+}
+
+// pending is the number of bytes buffered for the event still waiting for its
+// separator, not counting trailing bytes that may be the start of that separator
+// (up to 3: "\r", "\r\n", "\r\n\r" or "\n"), so whether an event is within the
+// bound does not depend on where a read split its separator.
+func (f *speechEventFramer) pending() int {
+	n := len(f.buf)
+	for _, prefix := range []string{"\r\n\r", "\r\n", "\r", "\n"} {
+		if bytes.HasSuffix(f.buf, []byte(prefix)) {
+			return n - len(prefix)
+		}
+	}
+	return n
+}
+
+// next returns the next complete event, without its separator, and true; or nil
+// and false when the buffer holds no complete event yet.
+func (f *speechEventFramer) next() ([]byte, bool) {
+	if idx := bytes.Index(f.buf[f.crlfFrom:], []byte("\r\n\r\n")); idx != -1 {
+		return f.take(f.crlfFrom+idx, 4), true
+	}
+	// A pair split across reads can start in the last 3 bytes, so those are searched again.
+	f.crlfFrom = max(0, len(f.buf)-3)
+	if idx := bytes.Index(f.buf[f.lfFrom:], []byte("\n\n")); idx != -1 {
+		return f.take(f.lfFrom+idx, 2), true
+	}
+	f.lfFrom = max(0, len(f.buf)-1)
+	return nil, false
+}
+
+// take removes the event ending at idx and its separator of sepLen bytes from
+// the buffer and returns the event. The search positions move with the buffer:
+// the CRLF cache holds for what is left, the LF search restarts after the event.
+func (f *speechEventFramer) take(idx, sepLen int) []byte {
+	event := f.buf[:idx]
+	consumed := idx + sepLen
+	f.buf = f.buf[consumed:]
+	f.crlfFrom = max(0, f.crlfFrom-consumed)
+	f.lfFrom = 0
+	return event
 }
 
 // Transcription is not supported by the Azure provider.

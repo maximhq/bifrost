@@ -206,3 +206,32 @@ func TestSarvamDecision_PassesErrorsThrough(t *testing.T) {
 	require.Equal(t, "questions.is_frustrated.noul.instruction", bifrostErr.Error.Param)
 	require.False(t, bifrostErr.IsBifrostError)
 }
+
+// TestSarvamSpeechStreamReturnsASmallErrorBodyParsed pins that a short, complete error
+// reply to a streamed speech request reaches the caller with its status and the
+// provider's own message.
+func TestSarvamSpeechStreamReturnsASmallErrorBodyParsed(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"speaker 'nobody' is not supported","code":"invalid_request_error"}}`))
+	}))
+	defer server.Close()
+
+	voice := "nobody"
+	passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	_, bifrostErr := newSarvamDecisionProvider(t, server.URL).SpeechStream(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), passthrough, nil, schemas.Key{Value: *schemas.NewSecretVar("sv-test")}, &schemas.BifrostSpeechRequest{
+		Provider: schemas.Sarvam,
+		Model:    "bulbul:v2",
+		Input:    &schemas.SpeechInput{Input: "hi"},
+		Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: &voice}},
+	})
+	require.NotNil(t, bifrostErr, "a 400 reply must fail the call")
+	require.NotNil(t, bifrostErr.StatusCode)
+	require.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.Error)
+	require.Contains(t, bifrostErr.Error.Message, "speaker 'nobody' is not supported")
+}
