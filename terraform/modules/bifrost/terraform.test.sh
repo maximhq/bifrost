@@ -465,4 +465,10 @@ if 'effective_azure_volume_gb' not in block:
 #     range input. Paths that must stay as they are run with them.
 python3 "$SCRIPT_DIR/tests/access_structure_check.py" "$SCRIPT_DIR" "$SCRIPT_DIR/../../examples" access regression selfcheck || FAILED=1
 
+# 24. Exposure defaults and opt-ins: the Kubernetes examples default to
+#     ClusterIP, anonymous Cloud Run access is its own flag, ACI offers no
+#     private-network input, the Azure-wide database rule can be turned off and
+#     an image digest wins over the tag.
+python3 "$SCRIPT_DIR/tests/access_structure_check.py" "$SCRIPT_DIR" "$SCRIPT_DIR/../../examples" exposure || FAILED=1
+
 [ "$FAILED" -eq 0 ] && echo "PASS: terraform module structural checks" || exit 1

@@ -763,6 +763,201 @@ cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AZURE-PIN-
 pin_reset
 rm -f "$PIN_FILE"
 
+# AZURE-DIGEST-1: BIFROST_IMAGE_DIGEST pins the image: a new terraform.tfvars
+# gets image_digest, and the settings show <repository>@<digest>.
+DIGEST="sha256:$(printf 'ab%.0s' $(seq 1 32))"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export BIFROST_IMAGE_DIGEST="$DIGEST"
+if run; then
+  grep -qxF "image_digest     = \"$DIGEST\"" "$EXAMPLE/terraform.tfvars" || fail "AZURE-DIGEST-1: terraform.tfvars lacks image_digest = \"$DIGEST\""
+  grep -qF "@$DIGEST" "$WORK/log" || fail "AZURE-DIGEST-1: the settings must show the image pinned by digest"
+else
+  cat "$WORK/log" >&2; fail "AZURE-DIGEST-1: script exited non-zero"
+fi
+
+# AZURE-DIGEST-2: a malformed digest stops the script before it writes
+# terraform.tfvars.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export BIFROST_IMAGE_DIGEST="latest"
+if run; then
+  fail "AZURE-DIGEST-2: a malformed BIFROST_IMAGE_DIGEST must stop the script"
+fi
+[ ! -f "$EXAMPLE/terraform.tfvars" ] || fail "AZURE-DIGEST-2: terraform.tfvars was written for a malformed digest"
+grep -q 'BIFROST_IMAGE_DIGEST must be' "$WORK/log" || fail "AZURE-DIGEST-2: the error must name BIFROST_IMAGE_DIGEST; log: $(tr '\n' ' ' < "$WORK/log")"
+unset BIFROST_IMAGE_DIGEST
+
+# AZURE-DIGEST-3: without a digest the written terraform.tfvars has no
+# image_digest, so the tag decides the image.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  grep -q 'image_digest' "$EXAMPLE/terraform.tfvars" && fail "AZURE-DIGEST-3: terraform.tfvars must not set image_digest without BIFROST_IMAGE_DIGEST"
+else
+  cat "$WORK/log" >&2; fail "AZURE-DIGEST-3: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-TFVARS-VALUE: a name prefix, region, repository or project id that would
+# break out of its quotes in terraform.tfvars stops the script before the file
+# is written.
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_NAME_PREFIX='bad"prefix'; then
+  fail "AZURE-TFVARS-VALUE (name prefix): a value with a quote must stop the script"
+else
+  grep -q 'name_prefix' "$WORK/log" || fail "AZURE-TFVARS-VALUE (name prefix): the refusal must name name_prefix; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AZURE-TFVARS-VALUE (name prefix): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_IMAGE_REPOSITORY='evil"repo'; then
+  fail "AZURE-TFVARS-VALUE (repository): a value with a quote must stop the script"
+else
+  grep -q 'image_repository' "$WORK/log" || fail "AZURE-TFVARS-VALUE (repository): the refusal must name image_repository; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AZURE-TFVARS-VALUE (repository): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run AZURE_LOCATION='us-east-1"x'; then
+  fail "AZURE-TFVARS-VALUE (region): a value with a quote must stop the script"
+else
+  grep -q 'region' "$WORK/log" || fail "AZURE-TFVARS-VALUE (region): the refusal must name region; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AZURE-TFVARS-VALUE (region): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-TFVARS-TAG: an image tag from BIFROST_IMAGE_TAG outside OCI tag syntax
+# stops the script before terraform.tfvars is written; a valid custom tag is
+# written as given.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_IMAGE_TAG='v1"x'; then
+  fail "AZURE-TFVARS-TAG: an image tag with a quote must stop the script"
+else
+  grep -q 'image_tag' "$WORK/log" || fail "AZURE-TFVARS-TAG: the refusal must name image_tag; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AZURE-TFVARS-TAG: terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_IMAGE_TAG=my_build-1.2.3; then
+  grep -q '^image_tag *= *"my_build-1.2.3"' "$EXAMPLE/terraform.tfvars" \
+    || fail "AZURE-TFVARS-TAG: a valid custom tag must be written as given: $(grep image_tag "$EXAMPLE/terraform.tfvars")"
+else
+  cat "$WORK/log" >&2; fail "AZURE-TFVARS-TAG: a valid custom tag must not stop the script"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-IMG-3: a digest that comes only from TF_VAR_image_digest is shown, since
+# Terraform applies it, and is never written to the new terraform.tfvars; a
+# rerun without it shows no digest.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+env_digest="sha256:$(printf 'ef%.0s' $(seq 1 32))"
+if run TF_VAR_image_digest="$env_digest"; then
+  grep -q 'image_digest' "$EXAMPLE/terraform.tfvars" && fail "AZURE-IMG-3: TF_VAR_image_digest must not be written to terraform.tfvars"
+  grep -q "Image: .*@$env_digest" "$WORK/log" || fail "AZURE-IMG-3: the settings must show the digest Terraform takes from TF_VAR_image_digest; log: $(grep 'Image:' "$WORK/log")"
+else
+  cat "$WORK/log" >&2; fail "AZURE-IMG-3: first run exited non-zero"
+fi
+if run; then
+  grep -q "$env_digest" "$WORK/log" && fail "AZURE-IMG-3: a rerun without the variable must not show its digest"
+else
+  cat "$WORK/log" >&2; fail "AZURE-IMG-3: rerun exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-DIGEST-RERUN: a rerun keeps terraform.tfvars, which decides the image, so
+# an inherited malformed BIFROST_IMAGE_DIGEST is not read and does not stop it;
+# a new deployment still refuses it.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  cp "$EXAMPLE/terraform.tfvars" "$WORK/rerun-kept.tfvars"
+  if BIFROST_IMAGE_DIGEST=latest run; then
+    cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/rerun-kept.tfvars" || fail "AZURE-DIGEST-RERUN: the rerun must keep terraform.tfvars as it was"
+  else
+    fail "AZURE-DIGEST-RERUN: a rerun with a kept terraform.tfvars must ignore BIFROST_IMAGE_DIGEST; log: $(tr '\n' ' ' < "$WORK/log" | cut -c1-400)"
+  fi
+else
+  cat "$WORK/log" >&2; fail "AZURE-DIGEST-RERUN: first run exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-IMG-NULL: on a rerun the kept file decides the image. An explicit
+# image_digest = null keeps the tag even with TF_VAR_image_digest set (the
+# file wins over the environment), an explicit image_tag = null shows the
+# example's default tag, and only a name the file leaves out falls back to
+# TF_VAR_*.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+null_digest="sha256:$(printf '12%.0s' $(seq 1 32))"
+if run; then
+  printf 'image_digest     = null\n' >> "$EXAMPLE/terraform.tfvars"
+  if run TF_VAR_image_digest="$null_digest"; then
+    grep -q "$null_digest" "$WORK/log" && fail "AZURE-IMG-NULL: an explicit image_digest = null must not show TF_VAR_image_digest; log: $(grep 'Image:' "$WORK/log")"
+    grep -q 'Image: *maximhq/bifrost:' "$WORK/log" || fail "AZURE-IMG-NULL: the settings must show the tag; log: $(grep 'Image:' "$WORK/log")"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-IMG-NULL: rerun with image_digest = null exited non-zero"
+  fi
+  sed -i.bak -e '/^image_digest/d' -e 's/^image_tag .*/image_tag        = null/' "$EXAMPLE/terraform.tfvars"
+  if run TF_VAR_image_tag=v9.9.9 TF_VAR_image_digest="$null_digest"; then
+    grep -q 'Image: *maximhq/bifrost@'"$null_digest" "$WORK/log" || fail "AZURE-IMG-NULL: a digest the file leaves out comes from TF_VAR_image_digest; log: $(grep 'Image:' "$WORK/log")"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-IMG-NULL: rerun without image_digest exited non-zero"
+  fi
+  # Without a digest Terraform builds <repository>:<tag> and a null tag fails
+  # the plan, so the settings report it instead of a tag.
+  if run TF_VAR_image_tag=v9.9.9; then
+    grep -q 'Image: *none: terraform.tfvars sets image_tag to null' "$WORK/log" || fail "AZURE-IMG-NULL: an explicit image_tag = null without a digest must be reported; log: $(grep 'Image:' "$WORK/log")"
+    grep -qE 'Image: .*(latest|v9\.9\.9)' "$WORK/log" && fail "AZURE-IMG-NULL: an explicit image_tag = null must not show a tag; log: $(grep 'Image:' "$WORK/log")"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-IMG-NULL: rerun with image_tag = null exited non-zero"
+  fi
+  # A null repository fails the plan with or without a digest.
+  sed -i.bak 's/^image_repository .*/image_repository = null/' "$EXAMPLE/terraform.tfvars"
+  printf 'image_digest     = "%s"\n' "$null_digest" >> "$EXAMPLE/terraform.tfvars"
+  if run; then
+    grep -q 'Image: *none: terraform.tfvars sets image_repository to null' "$WORK/log" || fail "AZURE-IMG-NULL: an explicit image_repository = null must be reported; log: $(grep 'Image:' "$WORK/log")"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-IMG-NULL: rerun with image_repository = null exited non-zero"
+  fi
+else
+  cat "$WORK/log" >&2; fail "AZURE-IMG-NULL: first run exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfvars.bak" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-IMG-COMMENT: a /* */ block comment in the kept terraform.tfvars is not
+# read as a setting, as Terraform does not read it: a commented digest is not
+# shown, and a commented tag before the active one does not replace it.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+comment_digest="sha256:$(printf '34%.0s' $(seq 1 32))"
+if run; then
+  { printf '/*\nimage_tag = "v0.0.1"\n*/\n'; cat "$EXAMPLE/terraform.tfvars"; printf '/*\nimage_digest = "%s"\n*/\n' "$comment_digest"; } > "$WORK/commented.tfvars"
+  cp "$WORK/commented.tfvars" "$EXAMPLE/terraform.tfvars"
+  if run; then
+    grep -q "$comment_digest" "$WORK/log" && fail "AZURE-IMG-COMMENT: a block-commented image_digest must not be shown; log: $(grep 'Image:' "$WORK/log")"
+    grep -qx 'Image: *maximhq/bifrost:latest' "$WORK/log" || fail "AZURE-IMG-COMMENT: the settings must show the active tag; log: $(grep 'Image:' "$WORK/log")"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-IMG-COMMENT: rerun exited non-zero"
+  fi
+else
+  cat "$WORK/log" >&2; fail "AZURE-IMG-COMMENT: first run exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AZURE-IMG-UNREAD: an image value that is not a plain string is reported, not
+# guessed, and a *.auto.tfvars file, which outranks terraform.tfvars, is named.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  printf 'image_digest     = var.other\n' >> "$EXAMPLE/terraform.tfvars"
+  run || true
+  grep -q 'Image: *decided by terraform.tfvars (its image_digest value' "$WORK/log" || fail "AZURE-IMG-UNREAD: an unreadable image_digest must be reported; log: $(grep 'Image:' "$WORK/log")"
+  sed -i.bak '/^image_digest/d' "$EXAMPLE/terraform.tfvars"
+  printf 'image_tag = "v7.7.7"\n' > "$EXAMPLE/override.auto.tfvars"
+  if run; then
+    grep -q 'Image: *set by override.auto.tfvars' "$WORK/log" || fail "AZURE-IMG-UNREAD: an auto tfvars file decides the image and must be named; log: $(grep 'Image:' "$WORK/log")"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-IMG-UNREAD: rerun with an auto tfvars file exited non-zero"
+  fi
+else
+  cat "$WORK/log" >&2; fail "AZURE-IMG-UNREAD: first run exited non-zero"
+fi
+rm -f "$EXAMPLE/override.auto.tfvars" "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfvars.bak" "$EXAMPLE/terraform.tfstate"
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi

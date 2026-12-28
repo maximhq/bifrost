@@ -76,3 +76,19 @@ run "registry_credentials_must_be_complete" {
   }
   expect_failures = [var.image_registry_credentials]
 }
+
+# The container group is public-only: it gets a public address and a DNS
+# label, and the module is planned without any subnet input.
+run "container_group_stays_public" {
+  command = plan
+  module { source = "./azure/services/aci" }
+
+  assert {
+    condition     = azurerm_container_group.bifrost.ip_address_type == "Public"
+    error_message = "the ACI container group stays public; there is no private ACI mode"
+  }
+  assert {
+    condition     = azurerm_container_group.bifrost.dns_name_label != null
+    error_message = "the public container group keeps its DNS label"
+  }
+}

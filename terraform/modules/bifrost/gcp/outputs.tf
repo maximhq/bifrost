@@ -44,3 +44,13 @@ output "cluster_project" {
   description = "Project the cluster was created in."
   value       = var.project_id
 }
+
+output "kubernetes_namespace" {
+  description = "Kubernetes namespace Bifrost runs in (GKE only), for kubectl."
+  value       = try(module.gke[0].namespace, null)
+}
+
+output "kubernetes_service_name" {
+  description = "Name of the Kubernetes Service in front of Bifrost (GKE only), for kubectl port-forward."
+  value       = try(module.gke[0].service_name, null)
+}

@@ -25,6 +25,7 @@ resource "google_cloud_run_v2_service" "bifrost" {
   name     = var.service_name
   project  = var.project_id
   location = var.region
+  ingress  = var.ingress
 
   labels = var.tags
 
@@ -149,17 +150,34 @@ resource "google_cloud_run_v2_service" "bifrost" {
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
-# IAM – Allow unauthenticated access (optional, when create_load_balancer is true)
+# IAM – who can invoke the service
+#
+# allUsers gets the invoker role only when allow_unauthenticated is set;
+# otherwise the service answers only callers with a Google identity that holds
+# run.invoker, such as the members in invoker_members.
 # ──────────────────────────────────────────────────────────────────────────────
 
 resource "google_cloud_run_v2_service_iam_member" "public_access" {
-  count = var.create_load_balancer ? 1 : 0
+  count = var.allow_unauthenticated ? 1 : 0
 
   project  = var.project_id
   location = var.region
   name     = google_cloud_run_v2_service.bifrost.name
   role     = "roles/run.invoker"
   member   = "allUsers"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "invoker" {
+  # Keyed by the member, so an edit elsewhere in the list never moves a
+  # remaining member's grant and a duplicate is one grant. Members must be
+  # known at plan time.
+  for_each = toset(var.invoker_members)
+
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.bifrost.name
+  role     = "roles/run.invoker"
+  member   = each.value
 }
 
 # ──────────────────────────────────────────────────────────────────────────────

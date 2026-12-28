@@ -21,6 +21,16 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "image_digest" {
+  description = "Image digest (sha256:<64 hex>). When set, the image is pinned as <image_repository>@<image_digest> and image_tag is ignored. Use the digest of the multi-arch index so every node architecture resolves."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.image_digest))
+    error_message = "image_digest must be null or sha256: followed by 64 lowercase hex characters."
+  }
+}
+
 variable "name_prefix" {
   description = "Prefix for all resource names."
   type        = string
@@ -92,4 +102,34 @@ variable "tags" {
   description = "Labels applied to every resource."
   type        = map(string)
   default     = { app = "bifrost" }
+}
+
+variable "allowed_cidr" {
+  description = "Source range for the network firewall the module creates. It does not restrict the Cloud Run URL: a narrow value fails the plan unless ingress_cidr_enforced_by_caller is true. Use cloud_run_ingress and cloud_run_invoker_members to control who reaches the service."
+  type        = string
+  default     = "0.0.0.0/0"
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true with a narrow allowed_cidr to state that you enforce that range yourself (for example a load balancer in front with cloud_run_ingress = INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER)."
+  type        = bool
+  default     = false
+}
+
+variable "cloud_run_allow_unauthenticated" {
+  description = "Grant allUsers roles/run.invoker, so anyone can call the URL without a Google identity; Bifrost authenticates these callers only while enforce_auth_on_inference is on (the default for a new deployment; an existing one keeps its stored value). True keeps the one-click stack public; false leaves only cloud_run_invoker_members."
+  type        = bool
+  default     = true
+}
+
+variable "cloud_run_ingress" {
+  description = "Which networks can reach the service: INGRESS_TRAFFIC_ALL (default), INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  type        = string
+  default     = "INGRESS_TRAFFIC_ALL"
+}
+
+variable "cloud_run_invoker_members" {
+  description = "IAM members granted roles/run.invoker, such as serviceAccount:caller@project.iam.gserviceaccount.com. Values must be known at plan time."
+  type        = list(string)
+  default     = []
 }

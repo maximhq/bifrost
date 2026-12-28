@@ -15,6 +15,16 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "image_digest" {
+  description = "Image digest (sha256:<64 hex>). When set, the image is pinned as <image_repository>@<image_digest> and image_tag is ignored. Use the digest of the multi-arch index so every node architecture resolves."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.image_digest))
+    error_message = "image_digest must be null or sha256: followed by 64 lowercase hex characters."
+  }
+}
+
 variable "name_prefix" {
   description = "Prefix for all resource names."
   type        = string
@@ -84,9 +94,21 @@ variable "node_count" {
 }
 
 variable "create_load_balancer" {
-  description = "Create a load balancer via Kubernetes Ingress."
+  description = "Create a public load balancer via Kubernetes Ingress (plain HTTP). Off by default: reach the dashboard with kubectl port-forward, or turn it on with a narrow allowed_cidr and TLS in front. Turning it off on an existing deployment removes its external IP on the next apply."
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "allowed_cidr" {
+  description = "Source range allowed to reach Bifrost: the node firewall and a LoadBalancer Service. A narrow range with create_load_balancer fails at plan unless ingress_cidr_enforced_by_caller states that a Cloud Armor policy you attach to the Ingress backend enforces it."
+  type        = string
+  default     = "0.0.0.0/0"
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when a Cloud Armor security policy you attach to the Ingress backend enforces a narrow allowed_cidr; the GCE Ingress has no source-range setting the module can write."
+  type        = bool
+  default     = false
 }
 
 # --- Autoscaling ---

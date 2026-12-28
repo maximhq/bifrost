@@ -296,6 +296,7 @@ module "aks" {
     terraform_data.validate_network_inputs,
     azurerm_postgresql_flexible_server_database.bifrost,
     azurerm_postgresql_flexible_server_firewall_rule.azure_services,
+    azurerm_postgresql_flexible_server_firewall_rule.allowed_ip,
   ]
 }
 
@@ -315,7 +316,6 @@ module "aci" {
   desired_count       = var.desired_count
   cpu                 = var.cpu
   memory              = var.memory
-  subnet_ids          = local.subnet_ids
   identity_id         = azurerm_user_assigned_identity.this.id
 
   # Managed database and generated secrets
@@ -328,6 +328,7 @@ module "aci" {
   depends_on = [
     azurerm_postgresql_flexible_server_database.bifrost,
     azurerm_postgresql_flexible_server_firewall_rule.azure_services,
+    azurerm_postgresql_flexible_server_firewall_rule.allowed_ip,
   ]
 }
 
@@ -466,13 +467,27 @@ resource "azurerm_postgresql_flexible_server_database" "bifrost" {
 # Azure service within Azure to this server". It is broader than this
 # deployment's network (other subscriptions' Azure resources match too) and is
 # what lets the container group, which has no fixed egress address, connect.
+# database_allow_azure_services = false drops it; database_allowed_ips then
+# admits named outbound addresses instead.
 resource "azurerm_postgresql_flexible_server_firewall_rule" "azure_services" {
-  count = local.manage_database ? 1 : 0
+  count = local.manage_database && var.database_allow_azure_services ? 1 : 0
 
   name             = "allow-azure-services"
   server_id        = azurerm_postgresql_flexible_server.bifrost[0].id
   start_ip_address = "0.0.0.0"
   end_ip_address   = "0.0.0.0"
+}
+
+resource "azurerm_postgresql_flexible_server_firewall_rule" "allowed_ip" {
+  # Keyed by the address and named after it, so an edit elsewhere in the
+  # list never moves a remaining address's rule and a duplicate is one rule.
+  # Addresses must be known at plan time.
+  for_each = local.manage_database ? toset(var.database_allowed_ips) : toset([])
+
+  name             = "allow-ip-${replace(each.value, ".", "-")}"
+  server_id        = azurerm_postgresql_flexible_server.bifrost[0].id
+  start_ip_address = each.value
+  end_ip_address   = each.value
 }
 
 # This lock prevents deletion through the Azure portal or the Azure CLI/API.
