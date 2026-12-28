@@ -322,6 +322,8 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "datasheet decision model on alchemy is native", enabled: true, req: decision(schemas.Alchemy, "org/systemone-v1")},
 		{name: "unmarked model on alchemy marked", enabled: true, req: decision(schemas.Alchemy, "zai-org/GLM-5.3"), wantConverted: true},
 		{name: "typesafe name on alchemy marked", enabled: true, req: decision(schemas.Alchemy, "~typesafe/jev-latest"), wantConverted: true},
+		{name: "snap model on subq is native", enabled: true, req: decision(schemas.Subq, "subq-snap-1.2")},
+		{name: "chat model on subq marked", enabled: true, req: decision(schemas.Subq, "subq-savant-1.4"), wantConverted: true},
 		{name: "decision model on gemini is native", enabled: true, req: decision(schemas.Gemini, "gemini-decision-1")},
 		{name: "chat model on gemini marked", enabled: true, req: decision(schemas.Gemini, "gemini-3-flash"), wantConverted: true},
 		{name: "decision model on vertex is native", enabled: true, req: decision(schemas.Vertex, "gemini-decision-2")},
@@ -648,6 +650,29 @@ func BenchmarkPreLLMHookDropParams(b *testing.B) {
 				if _, _, err := p.PreLLMHook(ctx, newStopChatRequest(schemas.Bedrock, model)); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkMarkDecisionForEmulation(b *testing.B) {
+	p, err := Init(Config{ConvertDecisionToResponses: true}, bifrost.NewNoOpLogger(), nil)
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	for _, bc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{name: "subq", provider: schemas.Subq, model: "subq-snap-1.2"},
+		{name: "openai", provider: schemas.OpenAI, model: "gpt-6-luna"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := newTestContext()
+			b.ReportAllocs()
+			for b.Loop() {
+				p.markDecisionForEmulation(ctx, bc.provider, bc.model)
 			}
 		})
 	}

@@ -12008,6 +12008,8 @@ func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) b
 		fallback = schemas.IsGeminiDecisionModel(model)
 	case provider == schemas.Fireworks:
 		fallback = schemas.IsFireworksDecisionModel(model)
+	case provider == schemas.Subq:
+		fallback = schemas.IsSubqDecisionModel(model)
 	}
 	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
 }

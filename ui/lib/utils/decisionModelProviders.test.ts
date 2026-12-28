@@ -160,6 +160,7 @@ describe("decision model provider helpers", () => {
 
 	test("starts each provider on its known model", () => {
 		expect(defaultDecisionModel(typesafe)).toBe("jev-latest");
+		expect(defaultDecisionModel(provider({ name: "subq" } as Partial<ModelProvider>))).toBe("subq-snap-1.2");
 		expect(defaultDecisionModel(openrouter)).toBe("~typesafe/jev-latest");
 		expect(defaultDecisionModel(openai)).toBe("gpt-6-luna");
 		expect(defaultDecisionModel(gemini)).toBe("gemini-decision-1");
