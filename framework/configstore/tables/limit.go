@@ -105,8 +105,8 @@ func (w *TableLimitWindow) BeforeSave(tx *gorm.DB) error {
 // (CountsSince); nil is not known, which counts as cleared before any Reset Usage of the window.
 // PeriodsFrom is when a consumer that counted before it had this limit began to: its rolling periods are counted from there, so each ends when it would have, and nil counts them from
 // the window's creation. It is written with the row and never changed. V2BudgetID and V2RateLimitID name
-// the v2 budget and rate limit a consumer's counter was made from, which request logs written before the
-// upgrade name; an owner's counter leaves them empty.
+// the v2 budget and rate limit whose usage the counter took over, an owner's as a consumer's: request logs
+// written before the upgrade name those rows.
 //
 // The table has no foreign key. A window can have a counter per consumer, so removing a window must not
 // delete all its counters in the transaction that removes it: the counters of a window that is gone
