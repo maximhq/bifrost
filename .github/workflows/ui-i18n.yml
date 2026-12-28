@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   i18n-check:
+    # Fork pull requests are skipped: these checks run for branches of this repository only.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
     name: Hardcoded strings and locale catalogs
     runs-on: builder-8-32
     timeout-minutes: 10
