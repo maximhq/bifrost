@@ -16,6 +16,8 @@ permissions:
 
 jobs:
   check-egress-allowlist:
+    # Fork pull requests are skipped: these checks run for branches of this repository only.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
     name: Egress allowlist covers apt + provider-harness hosts
     # Pull requests from outside contributors (forks, or authors who are not members
     # or owners of maximhq) cannot get a runner until @maximhq/bifrost-admin approves
@@ -53,6 +55,11 @@ jobs:
 
       - name: Check egress allowlists
         run: ./.github/workflows/scripts/check-egress-allowlist.sh
+
+      - name: Check pull request workflows skip fork pull requests
+        run: |
+          python3 .github/workflows/scripts/check-fork-pr-skip.test.py
+          python3 .github/workflows/scripts/check-fork-pr-skip.py
 
       - name: Check version-format guard
         run: ./.github/workflows/scripts/version-format.test.sh
