@@ -19719,7 +19719,7 @@
     },
     {
       "name": "An exhausted chain returns the primary's error on /v1/responses",
-      "description": "Two providers on the scripted upstream, each with one key whose alias sends it a different error that is not retried: the primary gets upstream-400-detail, the fallback upstream-404. Both fail, so /v1/responses answers the primary's 400 and its message, and the routing-info provider header names the primary. The fallback's own log row, under the request as its parent, shows it was tried, and the upstream counts one attempt for each model. The check that no anthropic-* header leaks from the fallback stays only in exhausted-fallback-headers, since it needs a real Anthropic answer.",
+      "description": "Two providers on the scripted upstream, each with one key whose alias sends it a different error that is not retried: the primary gets upstream-400-detail, the fallback upstream-404. Both fail, so /v1/responses answers the primary's 400 and its message, extra_fields.fallback_attempts lists the fallback with its 404, and the routing-info provider header names the primary. The fallback's own log row, under the request as its parent, shows it was tried, and the upstream counts one attempt for each model. The check that no anthropic-* header leaks from the fallback stays only in exhausted-fallback-headers, since it needs a real Anthropic answer.",
       "item": [
         {
           "id": "rt-exhausted-fallback-responses-01-add-provider",
@@ -20084,6 +20084,9 @@
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
                   "  var expectedSubstr = pm.variables.replaceIn(\"The input exceeds context length.\");",
                   "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var wantAttempts = JSON.stringify([['catwiring-rt-exhausted-fallback-responses-b-' + pm.variables.get('run_id'), pm.variables.replaceIn(\"catwiring-exresp-fallback\"), 404]]);",
+                  "  var gotAttempts = JSON.stringify(((body.extra_fields || {}).fallback_attempts || []).filter(function (a) { return !a.skipped; }).map(function (a) { return [a.provider, a.model, a.status_code]; }));",
+                  "  if (gotAttempts !== wantAttempts) { throw new Error('fallback_attempts=' + gotAttempts + ' expected ' + wantAttempts); }",
                   "  var headerProvider = 'catwiring-rt-exhausted-fallback-responses-' + pm.variables.get('run_id');",
                   "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
                   "}",

@@ -203,4 +203,54 @@ test("the routing runner passes each --folder to newman whole and refuses one wi
   }
 });
 
+// portOpen says whether something accepts connections on a local port.
+const portOpen = (port) => spawnSync("bash", ["-c", `(echo >/dev/tcp/127.0.0.1/${port}) 2>/dev/null`]).status === 0;
+
+// freePort picks a random local port nothing listens on.
+function freePort(taken) {
+  for (;;) {
+    const port = String(20000 + Math.floor(Math.random() * 20000));
+    if (port !== taken && !portOpen(port)) return port;
+  }
+}
+
+test("the routing runner returns newman's exit code and stops the fixture and the server it started", () => {
+  // Unlike FAKE, this server listens on --port, so a closed port shows it is gone.
+  const server = join(WORK, "listening-bifrost");
+  writeFileSync(
+    server,
+    `#!/bin/bash
+while [ $# -gt 0 ]; do case "$1" in --port) port="$2"; shift ;; esac; shift; done
+exec node -e 'require("net").createServer().listen(Number(process.argv[1]), () => console.log("successfully started bifrost"))' "$port"
+`,
+  );
+  chmodSync(server, 0o755);
+  const port = freePort();
+  const fixturePort = freePort(port);
+  // This newman reports which of the two ports it can reach, then fails with a code nothing else uses.
+  const bin = join(WORK, "failing-newman");
+  execFileSync("mkdir", ["-p", bin]);
+  writeFileSync(
+    join(bin, "newman"),
+    `#!/bin/bash
+for p in ${port} ${fixturePort}; do (echo >/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo "newman reached $p"; done
+exit 37
+`,
+  );
+  chmodSync(join(bin, "newman"), 0o755);
+  const { code, out } = runRoutingRunner(["--binary", server, "--port", port], {
+    PATH: `${bin}:${RUNNER_ENV.PATH}`,
+    PROVIDER_ERROR_FIXTURE_URL: "",
+    PROVIDER_ERROR_FIXTURE_PORT: fixturePort,
+  });
+  assert.equal(code, 37, out);
+  assert.match(out, new RegExp(`newman reached ${port}\\n`), "the server was up during the run");
+  assert.match(out, new RegExp(`newman reached ${fixturePort}\\n`), "the fixture was up during the run");
+  for (const [what, p] of [["server", port], ["fixture", fixturePort]]) {
+    // A stopped process may take a moment to go on a busy machine.
+    for (let i = 0; i < 50 && portOpen(p); i++) execFileSync("sleep", ["0.2"]);
+    assert.equal(portOpen(p), false, `the ${what} still listens on ${p} after the runner returned`);
+  }
+});
+
 console.log(`\n${passed} passed`);

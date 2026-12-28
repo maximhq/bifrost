@@ -274,6 +274,14 @@ function routeAssertLines(sid, step, jsNameOf) {
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
   }
+  if (step.expectFallbackAttempts) {
+    // extra_fields.fallback_attempts lists the fallbacks tried, in order, each under the model the
+    // request named (an alias stays an alias). Entries marked skipped were never attempted.
+    const want = step.expectFallbackAttempts.map((a) => `[${jsNameOf(a.providerRef)}, pm.variables.replaceIn(${JSON.stringify(a.model)}), ${a.statusCode}]`);
+    lines.push(`var wantAttempts = JSON.stringify([${want.join(", ")}]);`);
+    lines.push("var gotAttempts = JSON.stringify(((body.extra_fields || {}).fallback_attempts || []).filter(function (a) { return !a.skipped; }).map(function (a) { return [a.provider, a.model, a.status_code]; }));");
+    lines.push("if (gotAttempts !== wantAttempts) { throw new Error('fallback_attempts=' + gotAttempts + ' expected ' + wantAttempts); }");
+  }
   return [...lines, ...routeHeaderLines(step, jsNameOf)];
 }
 
@@ -1219,11 +1227,11 @@ const SCENARIOS = [
   {
     id: "exhausted-fallback-responses",
     title: "An exhausted chain returns the primary's error on /v1/responses",
-    description: "Two providers on the scripted upstream, each with one key whose alias sends it a different error that is not retried: the primary gets upstream-400-detail, the fallback upstream-404. Both fail, so /v1/responses answers the primary's 400 and its message, and the routing-info provider header names the primary. The fallback's own log row, under the request as its parent, shows it was tried, and the upstream counts one attempt for each model. The check that no anthropic-* header leaks from the fallback stays only in exhausted-fallback-headers, since it needs a real Anthropic answer.",
+    description: "Two providers on the scripted upstream, each with one key whose alias sends it a different error that is not retried: the primary gets upstream-400-detail, the fallback upstream-404. Both fail, so /v1/responses answers the primary's 400 and its message, extra_fields.fallback_attempts lists the fallback with its 404, and the routing-info provider header names the primary. The fallback's own log row, under the request as its parent, shows it was tried, and the upstream counts one attempt for each model. The check that no anthropic-* header leaks from the fallback stays only in exhausted-fallback-headers, since it needs a real Anthropic answer.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "fixture", keys: [key({ id: "kp", models: ["catwiring-exresp-primary"], aliases: { "catwiring-exresp-primary": "upstream-400-detail~exresp-{{run_id}}" } })] },
       { type: "addProvider", ref: "b", providerType: "fixture", keys: [key({ id: "kf", models: ["catwiring-exresp-fallback"], aliases: { "catwiring-exresp-fallback": "upstream-404~exresp-{{run_id}}" } })] },
-      { type: "route", endpoint: "responses", model: "catwiring-exresp-primary", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "catwiring-exresp-fallback" }], expectStatus: 400, expectErrorSubstr: "The input exceeds context length.", expectHeaderProviderRef: "self", label: "/v1/responses: both fail; the primary's 400 with the primary's routing header" },
+      { type: "route", endpoint: "responses", model: "catwiring-exresp-primary", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "catwiring-exresp-fallback" }], expectStatus: 400, expectErrorSubstr: "The input exceeds context length.", expectHeaderProviderRef: "self", expectFallbackAttempts: [{ providerRef: "b", model: "catwiring-exresp-fallback", statusCode: 404 }], label: "/v1/responses: both fail; the primary's 400 with the primary's routing header" },
       { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "upstream-404~exresp-{{run_id}}", waitSeconds: 2, label: "/v1/responses: the fallback was tried and failed (fallback_index 1)" },
       { type: "assertUpstreamHits", model: "upstream-400-detail~exresp-{{run_id}}", expectHits: 1, label: "the upstream received one primary attempt" },
       { type: "assertUpstreamHits", model: "upstream-404~exresp-{{run_id}}", expectHits: 1, label: "the upstream received one fallback attempt" },
