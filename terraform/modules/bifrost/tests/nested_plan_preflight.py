@@ -9,7 +9,18 @@ refuses both before any plan starts.
 Usage:
   nested_plan_preflight.py strip <dir>
       Removes every provider block from the .tf files of <dir> (the scratch
-      copy of the root module) and prints how many it removed.
+      copy of the root module) and prints how many it removed. Refuses when
+      <dir> or one of its .tf entries is a symlink or not a regular file, and
+      writes each rewritten file as a new file. Also refuses a <dir> whose
+      path goes through a symlink.
+  nested_plan_preflight.py tree <root>
+      Refuses (exit 1) the private scratch tree at <root> unless its path has
+      no symlink component, it is owned by the caller and not writable by
+      others, and everything below it is a directory or a regular file.
+  nested_plan_preflight.py copy <root> <relative path> <destination>
+      Copies the regular file <root>/<relative path> to the new file
+      <destination>, opening each directory on the way and the file itself
+      without following a link; refuses (exit 1) a link or a special file.
   nested_plan_preflight.py check --declared <a,b,...> <dir> <test file>...
       <dir> is the directory `terraform test` runs in. For each test file it
       follows the module calls from <dir> and from every run block's module
@@ -23,7 +34,9 @@ Exit codes: 0 safe to plan, 1 refused, 2 usage or unreadable input.
 """
 import os
 import re
+import stat
 import sys
+import tempfile
 
 
 def blocks(text):
@@ -138,12 +151,12 @@ def tf_files(directory):
 
 
 def read(path):
-    """Returns the text of a file, or stops with a setup error."""
-    try:
-        with open(path) as handle:
-            return handle.read()
-    except OSError as err:
-        raise SystemExit(f"ERROR: cannot read {path}: {err}")
+    """Returns the text of a regular file, opened without following a link.
+
+    Stops with a setup error when the path is a symlink, not a regular file or
+    unreadable.
+    """
+    return read_regular(path)[0]
 
 
 def module_facts(directory):
@@ -165,11 +178,190 @@ def module_facts(directory):
     return configured, used, sources
 
 
-def strip(directory):
-    """Removes the provider blocks of one module directory."""
-    removed = 0
+def resolved_path_problem(path):
+    """Returns why path is not a plain absolute path, or None.
+
+    Every ancestor and the path itself must be real directories: the path is
+    absolute and equal to its resolved form, so no component is a symlink.
+    """
+    if not os.path.isabs(path):
+        return f"{path} is not an absolute path"
+    if os.path.realpath(path) != os.path.normpath(path):
+        return f"{path} goes through a symlink ({os.path.realpath(path)}); use the resolved path"
+    return None
+
+
+def tree_problems(root):
+    """Returns why the private tree at root is unsafe to write into, if it is.
+
+    root must be a plain absolute path (no symlink in any ancestor), a
+    directory owned by the caller that no other user can write, and every
+    entry below it a directory or a regular file: no symlink, no special file.
+    Entries are checked with lstat and never opened or followed.
+    """
+    problem = resolved_path_problem(root)
+    if problem:
+        return [problem]
+    try:
+        info = os.lstat(root)
+    except OSError as err:
+        raise SystemExit(f"ERROR: cannot read {root}: {err}")
+    if not stat.S_ISDIR(info.st_mode):
+        return [f"{root} is not a directory"]
+    problems = []
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        problems.append(f"{root} is not owned by the current user")
+    if info.st_mode & 0o022:
+        problems.append(f"{root} can be written by other users (mode {stat.S_IMODE(info.st_mode):o})")
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError as err:
+            raise SystemExit(f"ERROR: cannot read {current}: {err}")
+        for entry in entries:
+            mode = entry.stat(follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                problems.append(f"{entry.path} is a symlink")
+            elif stat.S_ISDIR(mode):
+                pending.append(entry.path)
+            elif not stat.S_ISREG(mode):
+                problems.append(f"{entry.path} is not a regular file or directory")
+    return sorted(problems)
+
+
+def tree(root):
+    """Refuses (exit 1) a private tree that tree_problems finds unsafe."""
+    problems = tree_problems(root)
+    for problem in problems:
+        print(f"REFUSED: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def strip_targets(directory):
+    """Returns the .tf files strip may rewrite, or the reasons it refuses.
+
+    The directory must be a real directory, not a symlink, and every .tf entry
+    in it a regular file, not a symlink or a special file, so a rewrite can
+    only land inside the scratch tree. Entries are checked with lstat and are
+    never opened here, so a named pipe cannot block the run.
+    """
+    try:
+        info = os.lstat(directory)
+    except OSError as err:
+        raise SystemExit(f"ERROR: cannot read {directory}: {err}")
+    if not stat.S_ISLNK(info.st_mode):
+        problem = resolved_path_problem(os.path.abspath(directory))
+        if problem:
+            return [], [problem]
+    if stat.S_ISLNK(info.st_mode):
+        return [], [f"{directory} is a symlink; strip only rewrites a real directory"]
+    if not stat.S_ISDIR(info.st_mode):
+        return [], [f"{directory} is not a directory"]
+    paths, problems = [], []
     for path in tf_files(directory):
-        text = read(path)
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError as err:
+            raise SystemExit(f"ERROR: cannot read {path}: {err}")
+        if stat.S_ISLNK(mode):
+            problems.append(f"{path} is a symlink; strip does not follow links out of the tree")
+        elif not stat.S_ISREG(mode):
+            problems.append(f"{path} is not a regular file")
+        else:
+            paths.append(path)
+    return paths, problems
+
+
+def read_regular(path):
+    """Returns the text and mode of a regular file, opened without following a link."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as err:
+        raise SystemExit(f"ERROR: cannot read {path}: {err}")
+    with os.fdopen(fd) as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"ERROR: {path} is not a regular file")
+        return handle.read(), stat.S_IMODE(info.st_mode)
+
+
+def write_fresh(path, text, mode):
+    """Replaces path with a new file holding text, keeping its mode.
+
+    The text goes to a new file in the same directory, which then takes the
+    old name, so a hard link to the old file elsewhere keeps its content.
+    """
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".strip-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def copy_regular(root, relative, destination):
+    """Copies root/relative to a new file, refusing a link anywhere on the way.
+
+    root is the trusted starting directory. Each directory below it and the
+    file itself are opened relative to the one before, without following a
+    link, so a linked directory or file stops the copy; the file is checked to
+    be regular on its open descriptor, and the destination must not exist yet.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    parts = [p for p in relative.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        print(f"REFUSED: {relative} must be a plain relative path below {root}", file=sys.stderr)
+        return 1
+    source = os.path.join(root, *parts)
+    dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow, dir_fd=dir_fd)
+            except OSError as err:
+                print(f"REFUSED: {source}: {part} cannot be opened as a directory ({err.strerror}); a linked directory is refused", file=sys.stderr)
+                return 1
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+        except OSError as err:
+            print(f"REFUSED: {source} cannot be opened as a regular file ({err.strerror}); a symlink is refused", file=sys.stderr)
+            return 1
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            print(f"REFUSED: {source} is not a regular file", file=sys.stderr)
+            return 1
+        data = handle.read()
+    out = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(out, "wb") as handle:
+        handle.write(data)
+    return 0
+
+
+def strip(directory):
+    """Removes the provider blocks of one module directory.
+
+    Refuses (exit 1, nothing rewritten) when the directory or one of its .tf
+    entries is a symlink or not a regular file.
+    """
+    paths, problems = strip_targets(directory)
+    if problems:
+        for problem in problems:
+            print(f"REFUSED: {problem}", file=sys.stderr)
+        return 1
+    removed = 0
+    for path in paths:
+        text, mode = read_regular(path)
         spans = [(start, end) for kind, _, start, end, _ in blocks(text) if kind == "provider"]
         for start, end in reversed(spans):
             line_start = text.rfind("\n", 0, start) + 1
@@ -178,8 +370,7 @@ def strip(directory):
             text = text[:line_start] + text[end:]
             removed += 1
         if spans:
-            with open(path, "w") as handle:
-                handle.write(text)
+            write_fresh(path, text, mode)
     print(removed)
     return 0
 
@@ -246,6 +437,10 @@ def main(argv):
     """Runs one subcommand."""
     if len(argv) == 3 and argv[1] == "strip":
         return strip(argv[2])
+    if len(argv) == 3 and argv[1] == "tree":
+        return tree(argv[2])
+    if len(argv) == 5 and argv[1] == "copy":
+        return copy_regular(argv[2], argv[3], argv[4])
     if len(argv) >= 6 and argv[1] == "check" and argv[2] == "--declared":
         return check(set(argv[3].split(",")), argv[4], argv[5:])
     print(__doc__, file=sys.stderr)

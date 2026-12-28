@@ -31,7 +31,18 @@ terraform {
 # --- Locals ---
 
 locals {
-  service_name      = "${var.name_prefix}-service"
+  service_name = "${var.name_prefix}-service"
+
+  # allowed_cidr as a CIDR field takes it: * is 0.0.0.0/0, a bare address
+  # becomes a /32 or /128 and host bits are cleared; ::/0 stays IPv6. A
+  # Service source range is left off only for * and 0.0.0.0/0; the Ingress
+  # also treats ::/0 as open.
+  allowed_cidr_open    = contains(["*", "0.0.0.0/0"], var.allowed_cidr)
+  ingress_cidr_open    = contains(["*", "0.0.0.0/0", "::/0"], var.allowed_cidr)
+  allowed_cidr_block   = var.allowed_cidr == "*" ? "0.0.0.0/0" : try(cidrsubnet(var.allowed_cidr, 0, 0), can(cidrnetmask("${var.allowed_cidr}/32")) ? "${var.allowed_cidr}/32" : cidrsubnet("${var.allowed_cidr}/128", 0, 0), null)
+  allowed_cidr_is_ipv6 = local.allowed_cidr_block != null && !can(cidrnetmask(local.allowed_cidr_block))
+  # The module writes inbound-cidrs unless the caller enforces the range.
+  alb_inbound_cidrs = !local.ingress_cidr_open && !var.ingress_cidr_enforced_by_caller
   instance_type     = coalesce(var.node_machine_type, "t3.medium")
   availability_zone = "${var.region}a"
 
@@ -465,12 +476,24 @@ resource "kubernetes_deployment" "bifrost" {
 
         # --- Init container: fix volume permissions ---
         init_container {
+          # The image is pinned to the digest of the busybox 1.36.1 multi-arch index.
+          # The volume goes to uid 1000 with directories 0770 and files 0660, so the
+          # pod's fs_group keeps access and nothing is world-readable or executable;
+          # -xdev keeps find on the data volume.
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
+          # chown needs CHOWN, chmod on files uid 1000 now owns needs FOWNER, and
+          # reading the 0770 directories needs DAC_OVERRIDE; nothing else is kept.
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -622,7 +645,7 @@ resource "kubernetes_service" "bifrost" {
     type = var.service_type
 
     # Narrow the cloud load balancer itself, not only the node security rules.
-    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !contains(["0.0.0.0/0", "*"], var.allowed_cidr) ? [var.allowed_cidr] : null
+    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !local.allowed_cidr_open ? [local.allowed_cidr_block] : null
   }
 
   depends_on = [kubernetes_deployment.bifrost]
@@ -691,7 +714,9 @@ resource "kubernetes_ingress_v1" "bifrost" {
 
     labels = local.common_labels
 
-    annotations = merge({
+    # Caller annotations first, so the module's ALB settings win; the
+    # inbound-cidrs key is refused below when the module writes it.
+    annotations = merge(var.ingress_annotations, {
       "kubernetes.io/ingress.class"                = "alb"
       "alb.ingress.kubernetes.io/scheme"           = "internet-facing"
       "alb.ingress.kubernetes.io/target-type"      = "ip"
@@ -699,7 +724,28 @@ resource "kubernetes_ingress_v1" "bifrost" {
       "alb.ingress.kubernetes.io/healthcheck-path" = var.health_check_path
       }, var.certificate_arn != null ? {
       "alb.ingress.kubernetes.io/certificate-arn" = var.certificate_arn
+      } : {}, local.alb_inbound_cidrs ? {
+      # The ALB's security group admits allowed_cidr only.
+      "alb.ingress.kubernetes.io/inbound-cidrs" = local.allowed_cidr_block
     } : {})
+  }
+
+
+  lifecycle {
+    precondition {
+      condition     = !local.alb_inbound_cidrs || !contains(keys(var.ingress_annotations), "alb.ingress.kubernetes.io/inbound-cidrs")
+      error_message = "ingress_annotations sets alb.ingress.kubernetes.io/inbound-cidrs while allowed_cidr is narrower than 0.0.0.0/0, which writes that annotation itself. Set the range in allowed_cidr only, or set ingress_cidr_enforced_by_caller = true to enforce it yourself."
+    }
+    # With explicit frontend security groups the controller ignores
+    # inbound-cidrs, so the range would not be applied.
+    precondition {
+      condition     = !local.alb_inbound_cidrs || !contains(keys(var.ingress_annotations), "alb.ingress.kubernetes.io/security-groups")
+      error_message = "ingress_annotations sets alb.ingress.kubernetes.io/security-groups while allowed_cidr is narrower than 0.0.0.0/0; with explicit security groups the AWS Load Balancer Controller ignores inbound-cidrs. Admit only that range in your security groups and set ingress_cidr_enforced_by_caller = true, or drop the annotation."
+    }
+    precondition {
+      condition     = !local.alb_inbound_cidrs || !local.allowed_cidr_is_ipv6 || contains(["dualstack", "dualstack-without-public-ipv4"], lookup(var.ingress_annotations, "alb.ingress.kubernetes.io/ip-address-type", "ipv4"))
+      error_message = "allowed_cidr is an IPv6 range, which an IPv4 ALB refuses in inbound-cidrs. Set alb.ingress.kubernetes.io/ip-address-type = dualstack in ingress_annotations, or use an IPv4 range."
+    }
   }
 
   spec {

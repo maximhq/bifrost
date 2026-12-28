@@ -184,7 +184,7 @@ resource "kubernetes_secret" "bifrost_config" {
 Create the Bifrost deployment with proper security contexts and volume mounts.
 
 <Note>
-**Volume Permissions**: The deployment includes an init container that sets proper ownership (1000:1000) and permissions (755) on the mounted volume. This ensures the Bifrost container can read/write to the volume.
+**Volume Permissions**: The deployment includes an init container that sets ownership (1000:1000) and modes (directories 0770, files 0660) on the mounted volume, so only uid 1000 and the pod's group can use it. This ensures the Bifrost container can read/write to the volume.
 - `fs_group: 1000` sets the volume's group ownership
 - `run_as_user: 1000` runs the container as non-root user
 - Init container runs as root to fix permissions before the main container starts
@@ -226,11 +226,17 @@ resource "kubernetes_deployment" "bifrost_deployment" {
 
         init_container {
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -513,11 +519,17 @@ resource "kubernetes_deployment" "bifrost_deployment" {
 
         init_container {
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -768,7 +780,7 @@ resource "kubernetes_secret" "bifrost_config" {
 Create the Bifrost deployment with proper security contexts and volume mounts.
 
 <Note>
-**Volume Permissions**: The deployment includes an init container that sets proper ownership (1000:1000) and permissions (755) on the mounted volume. This ensures the Bifrost container can read/write to the volume.
+**Volume Permissions**: The deployment includes an init container that sets ownership (1000:1000) and modes (directories 0770, files 0660) on the mounted volume, so only uid 1000 and the pod's group can use it. This ensures the Bifrost container can read/write to the volume.
 - `fs_group: 1000` sets the volume's group ownership
 - `run_as_user: 1000` runs the container as non-root user
 - Init container runs as root to fix permissions before the main container starts
@@ -810,11 +822,17 @@ resource "kubernetes_deployment" "bifrost_deployment" {
 
         init_container {
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -1084,11 +1102,17 @@ resource "kubernetes_deployment" "bifrost_deployment" {
 
         init_container {
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -1348,7 +1372,7 @@ resource "kubernetes_secret" "bifrost_config" {
 Create the Bifrost deployment with proper security contexts and volume mounts.
 
 <Note>
-**Volume Permissions**: The deployment includes an init container that sets proper ownership (1000:1000) and permissions (755) on the mounted volume. This ensures the Bifrost container can read/write to the volume.
+**Volume Permissions**: The deployment includes an init container that sets ownership (1000:1000) and modes (directories 0770, files 0660) on the mounted volume, so only uid 1000 and the pod's group can use it. This ensures the Bifrost container can read/write to the volume.
 - `fs_group: 1000` sets the volume's group ownership
 - `run_as_user: 1000` runs the container as non-root user
 - Init container runs as root to fix permissions before the main container starts
@@ -1390,11 +1414,17 @@ resource "kubernetes_deployment" "bifrost_deployment" {
 
         init_container {
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -1673,11 +1703,17 @@ resource "kubernetes_deployment" "bifrost_deployment" {
 
         init_container {
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {

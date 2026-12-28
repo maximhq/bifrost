@@ -15,6 +15,13 @@ terraform {
 
 locals {
   machine_type = coalesce(var.node_machine_type, "e2-standard-4")
+
+  # allowed_cidr as loadBalancerSourceRanges takes it: none for * and
+  # 0.0.0.0/0, a bare address becomes a /32 or /128, and ::/0 stays IPv6. The
+  # Ingress also treats ::/0 as open.
+  allowed_cidr_open  = contains(["*", "0.0.0.0/0"], var.allowed_cidr)
+  ingress_cidr_open  = contains(["*", "0.0.0.0/0", "::/0"], var.allowed_cidr)
+  allowed_cidr_block = var.allowed_cidr == "*" ? "0.0.0.0/0" : try(cidrsubnet(var.allowed_cidr, 0, 0), can(cidrnetmask("${var.allowed_cidr}/32")) ? "${var.allowed_cidr}/32" : cidrsubnet("${var.allowed_cidr}/128", 0, 0), null)
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -267,12 +274,24 @@ resource "kubernetes_deployment" "bifrost" {
 
         # Init container: fix permissions on the data volume
         init_container {
+          # The image is pinned to the digest of the busybox 1.36.1 multi-arch index.
+          # The volume goes to uid 1000 with directories 0770 and files 0660, so the
+          # pod's fs_group keeps access and nothing is world-readable or executable;
+          # -xdev keeps find on the data volume.
           name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+          image   = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+          command = ["sh", "-c", "chown -R 1000:1000 /app/data && find /app/data -xdev -type d -exec chmod 0770 {} + && find /app/data -xdev -type f -exec chmod 0660 {} +"]
 
+          # chown needs CHOWN, chmod on files uid 1000 now owns needs FOWNER, and
+          # reading the 0770 directories needs DAC_OVERRIDE; nothing else is kept.
           security_context {
-            run_as_user = 0
+            run_as_user                = 0
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+              add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+            }
           }
 
           volume_mount {
@@ -422,7 +441,7 @@ resource "kubernetes_service" "bifrost" {
     type = var.service_type
 
     # Narrow the cloud load balancer itself, not only the node security rules.
-    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !contains(["0.0.0.0/0", "*"], var.allowed_cidr) ? [var.allowed_cidr] : null
+    load_balancer_source_ranges = var.service_type == "LoadBalancer" && !local.allowed_cidr_open ? [local.allowed_cidr_block] : null
   }
 }
 
@@ -489,6 +508,16 @@ resource "kubernetes_ingress_v1" "bifrost" {
     }
 
     labels = var.tags
+  }
+
+  # The GCE Ingress has no source-range setting: a narrow allowed_cidr is
+  # enforced by a Cloud Armor security policy the caller attaches to the
+  # backend, which ingress_cidr_enforced_by_caller states.
+  lifecycle {
+    precondition {
+      condition     = local.ingress_cidr_open || var.ingress_cidr_enforced_by_caller
+      error_message = "allowed_cidr is narrower than 0.0.0.0/0, but the GKE Ingress (GCE load balancer) cannot be restricted by source range from here. Attach a Cloud Armor security policy that allows only that range to the Ingress backend (a BackendConfig securityPolicy on the Service) and set ingress_cidr_enforced_by_caller = true, or turn create_load_balancer off."
+    }
   }
 
   spec {

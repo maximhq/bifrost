@@ -388,77 +388,33 @@ if 'identity_principal_id' not in block:
 grep -q 'identity_principal_id' "$KUBE_TEST" \
   || fail "tests/kubernetes_services.tftest.hcl: shared variables block must include identity_principal_id; it has no default and all AKS runs omit it, so 'terraform test' fails before evaluating their assertions"
 
-# 22. The database_from_vpc fallback security-group rule must guard on both
-#     local.create_subnets AND local.create_vpc.  When existing_vpc_id is set
-#     (create_vpc=false) but existing_subnet_ids is not (create_subnets=true),
-#     aws_vpc.this has count=0; indexing [0] for cidr_block fails at plan time.
-#     The same pattern is used by subnet route-table associations (line 98).
+# 22. When the module creates the subnets (in its own VPC or in the caller's),
+#     the database admits each module subnet CIDR through
+#     database_from_module_subnet, guarded on local.create_subnets so it never
+#     indexes aws_subnet.public when the caller supplies subnets. Those CIDRs
+#     are configuration, so they are known at plan. No rule admits the whole
+#     VPC CIDR: database_from_vpc and database_from_existing_vpc are gone.
 python3 -c "
 import re, sys
 tf = open(sys.argv[1]).read()
-m = re.search(r'resource\s+\"aws_vpc_security_group_ingress_rule\"\s+\"database_from_vpc\"\s*\{(.*?)\n\}', tf, re.DOTALL)
+for name in ('database_from_vpc', 'database_from_existing_vpc'):
+    if re.search(r'resource\s+\"aws_vpc_security_group_ingress_rule\"\s+\"' + name + r'\"', tf):
+        print('FAIL: aws/main.tf still declares ' + name + ', which admits PostgreSQL from the whole VPC CIDR; admit the module subnet CIDRs instead')
+        sys.exit(1)
+m = re.search(r'resource\s+\"aws_vpc_security_group_ingress_rule\"\s+\"database_from_module_subnet\"\s*\{(.*?)\n\}', tf, re.DOTALL)
 if not m:
-    print('FAIL: aws_vpc_security_group_ingress_rule.database_from_vpc not found in aws/main.tf')
+    print('FAIL: aws_vpc_security_group_ingress_rule.database_from_module_subnet not found in aws/main.tf; module-created subnets need a PostgreSQL rule each')
     sys.exit(1)
 block = m.group(1)
-# Extract the full count expression even if it spans multiple lines
-# (multiline expressions start at a 'count' line and end at the next
-# non-continuation line).  We collect lines starting at 'count =' until
-# we see a line that is not a continuation (not blank, not pure operators,
-# not a trailing parenthesis) — erring on the side of collecting more.
-count_expr = ''
-in_count = False
-for line in block.splitlines():
-    stripped = line.strip()
-    if re.match(r'count\s*=', stripped):
-        count_expr = stripped
-        in_count = not stripped.endswith('0') and not stripped.endswith('1')
-    elif in_count:
-        count_expr += ' ' + stripped
-        in_count = not stripped.endswith('0') and not stripped.endswith('1')
-if 'create_vpc' not in count_expr:
-    print('FAIL: aws_vpc_security_group_ingress_rule.database_from_vpc count must guard on local.create_vpc; without it a plan with existing_vpc_id + no existing_subnet_ids fails because aws_vpc.this[0] does not exist')
+count = re.search(r'^\s*count\s*=\s*(.+)$', block, re.MULTILINE)
+if not count or 'create_subnets' not in count.group(1) or 'local.azs' not in count.group(1):
+    print('FAIL: database_from_module_subnet count must guard on local.create_subnets and size by local.azs; without the guard it indexes aws_subnet.public when the caller supplies subnets')
     sys.exit(1)
-import re as _re
-if _re.search(r'!\s*local\.create_vpc', count_expr):
-    print('FAIL: database_from_vpc count guard must be positive local.create_vpc (count=1 when creating the VPC), not !local.create_vpc; an inverted guard would create the rule when aws_vpc.this[0] does not exist')
+if re.search(r'!\s*local\.create_subnets', count.group(1)):
+    print('FAIL: database_from_module_subnet count must use positive local.create_subnets')
     sys.exit(1)
-" "$AWS_MAIN" || FAILED=1
-
-# 14b. The database_from_existing_vpc security-group rule must exist and guard on
-#      create_subnets && !create_vpc.  It covers the case where the caller supplies
-#      an existing VPC (create_vpc=false) but lets the module create subnets
-#      (create_subnets=true).  At plan time the new subnet IDs are unknown so
-#      per-subnet lookups are not possible; a VPC-CIDR rule fills the gap.
-#      A missing resource leaves no ingress when create_vpc=false; an inverted
-#      create_vpc guard would fire when aws_vpc.this[0] exists and data.aws_vpc.existing
-#      has count=0, causing a plan-time index error.
-python3 -c "
-import re as _re, sys
-tf = open(sys.argv[1]).read()
-m = _re.search(r'resource\s+\"aws_vpc_security_group_ingress_rule\"\s+\"database_from_existing_vpc\"\s*\{(.*?)\n\}', tf, _re.DOTALL)
-if not m:
-    print('FAIL: aws_vpc_security_group_ingress_rule.database_from_existing_vpc not found in aws/main.tf; it must exist for the case where create_vpc=false and create_subnets=true')
-    sys.exit(1)
-block = m.group(1)
-count_expr = ''
-in_count = False
-for line in block.splitlines():
-    stripped = line.strip()
-    if _re.match(r'count\s*=', stripped):
-        count_expr = stripped
-        in_count = not stripped.endswith('0') and not stripped.endswith('1')
-    elif in_count:
-        count_expr += ' ' + stripped
-        in_count = not stripped.endswith('0') and not stripped.endswith('1')
-if 'create_subnets' not in count_expr:
-    print('FAIL: database_from_existing_vpc count must guard on local.create_subnets; without it the rule fires even when subnets are pre-existing (per-subnet rules already handle that case)')
-    sys.exit(1)
-if 'create_vpc' not in count_expr:
-    print('FAIL: database_from_existing_vpc count must guard on local.create_vpc; without it the resource may reference data.aws_vpc.existing[0] when that data source has count=0')
-    sys.exit(1)
-if not _re.search(r'!\s*local\.create_vpc', count_expr):
-    print('FAIL: database_from_existing_vpc count must use !local.create_vpc (the resource is for the existing-VPC case, not the module-created-VPC case)')
+if not re.search(r'cidr_ipv4\s*=\s*aws_subnet\.public\[count\.index\]\.cidr_block', block):
+    print('FAIL: database_from_module_subnet must admit aws_subnet.public[count.index].cidr_block')
     sys.exit(1)
 " "$AWS_MAIN" || FAILED=1
 
@@ -503,5 +459,10 @@ if 'effective_azure_volume_gb' not in block:
     print('FAIL: module \"azure\" block in main.tf must pass volume_size_gb = local.effective_azure_volume_gb, not var.volume_size_gb directly')
     sys.exit(1)
 " "$ROOT_MAIN" || FAILED=1
+
+# 23. Access scope: secret and Cloud SQL grants, the data-volume init
+#     container, ingress and database source ranges, and the GKE control-plane
+#     range input. Paths that must stay as they are run with them.
+python3 "$SCRIPT_DIR/tests/access_structure_check.py" "$SCRIPT_DIR" "$SCRIPT_DIR/../../examples" access regression selfcheck || FAILED=1
 
 [ "$FAILED" -eq 0 ] && echo "PASS: terraform module structural checks" || exit 1

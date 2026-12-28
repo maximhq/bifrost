@@ -39,7 +39,7 @@ The script uses your current `gcloud` project (it asks when none is set; on a re
 
 | Resource | What it is |
 |---|---|
-| Service account | Secret Manager accessor, log writer, Cloud SQL client |
+| Service account | Secret Manager accessor on each secret the service reads, log writer, Cloud SQL client limited to the created instance |
 | Cloud SQL PostgreSQL 16 (`db-custom-1-3840`, 20 GB SSD, backups with point-in-time recovery) | Configuration store and log store |
 | Secret Manager `<prefix>-config`, `<prefix>-db-password`, `<prefix>-encryption-key`, `<prefix>-setup-token` | `config.json` and the runtime secrets |
 | Cloud Run v2 service, public, 1 vCPU and 2 GB, one instance | The Bifrost image behind Google-managed TLS |
