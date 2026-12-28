@@ -215,6 +215,8 @@ const DECISION_ENDPOINTS = new Set(Object.keys(DECISION_ROUTE_PATHS));
 // The OpenAI-format Decisions paths other than /openai/v1/decisions: the same route factory, so the
 // same bare-model resolution as /openai/v1/decisions.
 const OPENAI_DECISION_ALIAS_ENDPOINTS = Object.keys(DECISION_ROUTE_PATHS).filter((e) => e.endsWith("-unversioned") || /^(langchain|litellm|pydanticai)-/.test(e));
+// Every path that prefers openai for a bare model while openai is a candidate.
+const OPENAI_DECISION_ENDPOINTS = ["openai-decisions", ...OPENAI_DECISION_ALIAS_ENDPOINTS];
 const DECISION_BODY = {
   input: "Customer message: I was double charged last month and want a refund.",
   questions: [{ type: "predicate", name: "is_frustrated", instructions: "Is the customer frustrated?" }],
@@ -1006,6 +1008,24 @@ function expandScenario(sc) {
   };
 }
 
+// One bare request of the decisions-openai-key-candidates scenario on every decision route. onOpenAI is
+// the outcome on the OpenAI-format routes, elsewhere the one on the others: the key that serves it,
+// "ambiguous" (400, several candidates) or "none" (400, no candidate can serve it).
+function decisionKeyRoutes(request, elsewhere, onOpenAI, what) {
+  const model = "catwiring-dok-{{run_id}}";
+  const refused = { expectStatus: 400, expectCandidateRefs: ["self", "b"] };
+  const outcomes = {
+    ambiguous: { ...refused, expectErrorSubstr: `decision model ${model} is served by more than one provider (`, says: "refused with 400 naming both" },
+    none: { ...refused, expectErrorSubstr: [`decision model ${model} is served only by providers that cannot serve this decision (`, "or their keys or allowed_requests block it"], says: "refused with 400, no candidate can serve it" },
+    kd: { expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "kd", expectIsFallback: false, says: "openai serves with kd" },
+    kb: { expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, says: "B serves with kb" },
+  };
+  return Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => {
+    const { says, ...expected } = outcomes[OPENAI_DECISION_ENDPOINTS.includes(endpoint) ? onOpenAI : elsewhere];
+    return { type: "route", endpoint, model, bareModel: true, ...request, ...expected, label: `${DECISION_ROUTE_PATHS[endpoint]}, ${what}: ${says}` };
+  });
+}
+
 // --------------------------------------------------------------------------- //
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
@@ -1680,26 +1700,27 @@ const SCENARIOS = [
   {
     id: "decisions-openai-key-candidates",
     title: "Only the keys a request may use decide whether openai is a bare decision model's candidate",
-    description: "The standard openai provider maps a run-scoped alias to gpt-6-luna on key kd and to gpt-4o-mini, which openai does not serve on its decisions endpoint, on key kc; a run-scoped OpenAI-backed provider B maps it to gpt-6-luna on key kb and has a key kx for another model only. Unrestricted, kd makes openai a candidate, so the bare alias is refused with a 400 naming both. Pinned to kd, openai serves it; pinned to kb, B does; pinned to kc, neither can and the 400 says so. A weightless virtual key granting openai only kc leaves B; one granting openai only kd and B only kx leaves openai; one granting kd and kb makes the alias ambiguous again. Serial-only (global provider).",
+    description: "The standard openai provider maps a run-scoped alias to gpt-6-luna on key kd and to gpt-4o-mini, which openai does not serve on its decisions endpoint, on key kc; a run-scoped OpenAI-backed provider B maps it to gpt-6-luna on key kb and has a key kx for another model only. Every request runs on every decision route. While openai has a usable decision key and B is a candidate too, the OpenAI-format routes prefer openai and kd serves, while /v1/decisions and /typesafe/v1/systemone, whose own provider is not a candidate, refuse the bare alias with a 400 naming both: that is the case with no pin and with a weightless virtual key granting kd and kb. A pin or a virtual key that leaves one candidate decides it on every route, over the route's own provider: pinned to kd, openai serves; pinned to kb, or with a virtual key granting openai only kc, B does; with one granting openai only kd and B only kx, openai does. Pinned to kc, neither can and every route answers 400 saying so. kc has weight 0, so an unpinned request openai serves always uses kd. Serial-only (global provider).",
     steps: [
       { type: "addProvider", ref: "self", providerKind: "standard", providerType: "openai", keys: [
-        key({ id: "kd", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": "gpt-6-luna" } }),
-        key({ id: "kc", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": MODEL_B } }),
+        // Weighted so an unpinned request openai serves always draws kd.
+        key({ id: "kd", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": "gpt-6-luna" }, weight: 1 }),
+        key({ id: "kc", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": MODEL_B }, weight: 0 }),
       ] },
       { type: "addProvider", ref: "b", keys: [
         key({ id: "kb", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": "gpt-6-luna" } }),
         key({ id: "kx", models: [MODEL_B] }),
       ] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dok-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions: one of openai's keys maps the alias to a decision model, so it is ambiguous" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, pinKey: "kd", expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "kd", expectIsFallback: false, label: "/v1/decisions pinned to openai's decision key: openai serves" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, pinKey: "kc", expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dok-{{run_id}} is served only by providers that cannot serve this decision (", "or their keys or allowed_requests block it"], expectCandidateRefs: ["self", "b"], label: "/v1/decisions pinned to openai's chat key: no candidate can serve it" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, pinKey: "kb", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions pinned to B's key: B serves" },
+      ...decisionKeyRoutes({ useVk: false }, "ambiguous", "kd", "no pin: openai's key kd can serve it"),
+      ...decisionKeyRoutes({ useVk: false, pinKey: "kd" }, "kd", "kd", "pinned to openai's decision key"),
+      ...decisionKeyRoutes({ useVk: false, pinKey: "kc" }, "none", "none", "pinned to openai's chat key"),
+      ...decisionKeyRoutes({ useVk: false, pinKey: "kb" }, "kb", "kb", "pinned to B's key"),
       { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["kc"], weight: null }), vkProvider({ providerRef: "b", weight: null })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions with a virtual key granting openai only its chat key: B serves" },
+      ...decisionKeyRoutes({}, "kb", "kb", "virtual key granting openai only its chat key"),
       { type: "updateVK", providerConfigs: [vkProvider({ keyIds: ["kd"], weight: null }), vkProvider({ providerRef: "b", keyIds: ["kx"], weight: null })], expectStatus: 200, label: "grant openai only its decision key and B only the key for another model" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "kd", expectIsFallback: false, label: "/v1/decisions with a virtual key ruling out B's key for the alias: openai serves" },
+      ...decisionKeyRoutes({}, "kd", "kd", "virtual key ruling out B's key for the alias"),
       { type: "updateVK", providerConfigs: [vkProvider({ keyIds: ["kd"], weight: null }), vkProvider({ providerRef: "b", keyIds: ["kb"], weight: null })], expectStatus: 200, label: "grant each provider its decision key" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dok-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with a virtual key granting both decision keys: ambiguous again" },
+      ...decisionKeyRoutes({}, "ambiguous", "kd", "virtual key granting both decision keys"),
       { type: "cleanup" },
     ],
   },

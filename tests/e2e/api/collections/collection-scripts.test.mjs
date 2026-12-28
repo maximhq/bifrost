@@ -1421,8 +1421,9 @@ test("routing-wiring: the Hugging Face emulation candidates need both operations
 });
 
 // openai is a candidate only through a key the request may use: the scenario splits one alias over two
-// of its keys, a decision model and a chat model, and pins or grants keys to change the outcome. Each
-// check must refuse the answers the other keys would give.
+// of its keys, a decision model and a chat model, and pins or grants keys to change the outcome on every
+// decision route. The OpenAI-format routes prefer openai while it is a candidate; the others do not.
+// Each check must refuse the answers the other keys would give.
 test("routing-wiring: the keys a request may use decide openai's bare decision candidacy", () => {
   const title = "Only the keys a request may use decide";
   const prefix = "catwiring-rt-decisions-openai-key-candidates";
@@ -1437,22 +1438,25 @@ test("routing-wiring: the keys a request may use decide openai's bare decision c
     [`${prefix}-b-{{run_id}}/kb-{{run_id}}`]: "gpt-6-luna",
     [`${prefix}-b-{{run_id}}/kx-{{run_id}}`]: null,
   });
+  const weights = items.filter((i) => i.request.url.path.join("/") === "api/providers/openai/keys").map((i) => bodyOf(i).weight);
+  assert.deepStrictEqual(weights, [1, 0], "an unpinned request could draw openai's chat key");
 
   const b = `${prefix}-b-run7`;
   const both = [b, "openai"].join(", ");
   const model = "catwiring-dok-run7";
-  const served = (provider, key) => ({
+  const served = (typesafe, provider, key) => ({
     code: 200,
-    body: { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.5 }] },
+    body: typesafe ? { answers: { is_frustrated: { type: "noul", noul: 0.5 } } } : { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.5 }] },
     headers: { "x-bifrost-routing-info-provider": provider, "x-bifrost-routing-info-key": `${prefix}-${key}-run7` },
   });
-  const answers = {
-    kd: served("openai", "kd"),
-    kc: served("openai", "kc"),
-    kb: served(b, "kb"),
-    ambiguous: { code: 400, body: { error: { message: ambiguousMessage(model, both) } } },
-    none: { code: 400, body: { error: { message: allIneligibleMessage(model, both) } } },
-  };
+  const refusal = (typesafe, message) => ({ code: 400, body: typesafe ? { detail: { error_type: "api_error", message } } : { error: { message } } });
+  const answersOn = (typesafe) => ({
+    kd: served(typesafe, "openai", "kd"),
+    kc: served(typesafe, "openai", "kc"),
+    kb: served(typesafe, b, "kb"),
+    ambiguous: refusal(typesafe, ambiguousMessage(model, both)),
+    none: refusal(typesafe, allIneligibleMessage(model, both)),
+  });
   const updates = items.filter((i) => i.request.method === "PUT").map((item) => {
     let sent;
     new Function("pm", listenScript(item, "prerequest"))({
@@ -1463,18 +1467,32 @@ test("routing-wiring: the keys a request may use decide openai's bare decision c
     return Object.fromEntries(sent.provider_configs.map((c) => [c.provider, c.key_ids]));
   });
   assert.deepStrictEqual(updates, [{ openai: ["kd-run7"], [b]: ["kx-run7"] }, { openai: ["kd-run7"], [b]: ["kb-run7"] }], "the virtual key updates grant the wrong keys");
-  // One row per request, in order: the pinned key, whether it sends the virtual key, the one answer it takes.
-  const want = [[null, false, "ambiguous"], ["kd", false, "kd"], ["kc", false, "none"], ["kb", false, "kb"], [null, true, "kb"], [null, true, "kd"], [null, true, "ambiguous"]];
-  const routes = items.filter((i) => i.request.url.path.join("/") === "v1/decisions");
-  assert.strictEqual(routes.length, want.length);
-  routes.forEach((route, i) => {
-    const [pin, vk, answer] = want[i];
-    const header = (name) => route.request.header.find((h) => h.key === name)?.value ?? null;
-    assert.strictEqual(bodyOf(route).model, alias, `${route.name} does not send the bare alias`);
-    assert.strictEqual(header("x-bf-api-key-id"), pin && `${pin}-{{run_id}}`, `${route.name} pins the wrong key`);
-    assert.strictEqual(header("x-bf-vk") !== null, vk, `${route.name}: virtual key sent`);
-    for (const [name, response] of Object.entries(answers)) {
-      assert.strictEqual(runRouteCheck(route, response), name === answer, `${route.name}: answer ${name}`);
+  // One row per request, in order: the pinned key, whether it sends the virtual key, the one answer it
+  // takes on the OpenAI-format routes and the one on the others.
+  const want = [
+    [null, false, "kd", "ambiguous"],
+    ["kd", false, "kd", "kd"],
+    ["kc", false, "none", "none"],
+    ["kb", false, "kb", "kb"],
+    [null, true, "kb", "kb"],
+    [null, true, "kd", "kd"],
+    [null, true, "kd", "ambiguous"],
+  ];
+  const routes = items.filter((i) => i.request.method === "POST" && !i.request.url.path.includes("api"));
+  assert.strictEqual(routes.length, want.length * DECISION_PATHS.length);
+  want.forEach(([pin, vk, onOpenAI, elsewhere], row) => {
+    const group = routes.slice(row * DECISION_PATHS.length, (row + 1) * DECISION_PATHS.length);
+    assert.deepStrictEqual(group.map((i) => i.request.url.path.join("/")).sort(), DECISION_PATHS, `request ${row + 1} misses a decision route`);
+    for (const route of group) {
+      const header = (name) => route.request.header.find((h) => h.key === name)?.value ?? null;
+      const path = route.request.url.path.join("/");
+      const answer = path === "v1/decisions" || path === "typesafe/v1/systemone" ? elsewhere : onOpenAI;
+      assert.strictEqual(bodyOf(route).model, alias, `${route.name} does not send the bare alias`);
+      assert.strictEqual(header("x-bf-api-key-id"), pin && `${pin}-{{run_id}}`, `${route.name} pins the wrong key`);
+      assert.strictEqual(header("x-bf-vk") !== null, vk, `${route.name}: virtual key sent`);
+      for (const [name, response] of Object.entries(answersOn(path.startsWith("typesafe/")))) {
+        assert.strictEqual(runRouteCheck(route, response), name === answer, `${route.name}: answer ${name}`);
+      }
     }
   });
 });
