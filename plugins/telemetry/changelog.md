@@ -1,3 +1,0 @@
-- fix: invalid UTF-8 in the `path` label and `x-bf-dim-*` dimension values is replaced, so Prometheus no longer rejects HTTP metrics
-- fix: partial usage on failed or cancelled requests is priced with the resolved alias
-- chore: upgraded core to v1.22.0 and framework to v1.19.0

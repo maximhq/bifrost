@@ -1,1 +1,0 @@
-- chore: upgraded core to v1.22.0 and framework to v1.19.0, and moved to Go 1.27.5

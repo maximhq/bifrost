@@ -1,2 +1,0 @@
-- fix: fallback access for direct key and OAuth requests under a wildcard virtual key
-- chore: upgraded core to v1.22.0 and framework to v1.19.0
