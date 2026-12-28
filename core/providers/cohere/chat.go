@@ -9,6 +9,89 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+// applyCohereToolChoice sets the tool choice of a converted request and, when the
+// caller's choice names tools, narrows the request to them. Cohere's tool_choice
+// cannot name a tool, so leaving a tool out is the only way to keep the model from
+// calling it. When tools were declared (declared counts the caller's) and names
+// matches none of them, the choice becomes NONE and the tools stay. The narrowed list
+// is a new slice.
+func applyCohereToolChoice(req *CohereChatRequest, choice *CohereToolChoice, names map[string]struct{}, declared int) {
+	req.ToolChoice = choice
+	if len(names) == 0 || declared == 0 || (choice != nil && *choice == ToolChoiceNone) {
+		return
+	}
+	kept := make([]CohereChatRequestTool, 0, min(len(names), len(req.Tools)))
+	for _, tool := range req.Tools {
+		if _, ok := names[tool.Function.Name]; ok {
+			kept = append(kept, tool)
+		}
+	}
+	if len(kept) == 0 {
+		none := ToolChoiceNone
+		req.ToolChoice = &none
+		return
+	}
+	req.Tools = kept
+}
+
+// convertChatToolChoiceToCohereToolChoice converts a chat tool choice to Cohere's.
+// Cohere only accepts REQUIRED and NONE; leaving tool_choice unset lets the model
+// decide, which is what "auto" means.
+func convertChatToolChoiceToCohereToolChoice(toolChoice *schemas.ChatToolChoice) *CohereToolChoice {
+	if isChatToolChoiceNone(toolChoice) {
+		choice := ToolChoiceNone
+		return &choice
+	}
+	if toolChoice.IsForced() {
+		choice := ToolChoiceRequired
+		return &choice
+	}
+	return nil
+}
+
+// isChatToolChoiceNone reports whether the choice is "none", as a bare string, a
+// {"type":"none"} struct, or an allowed_tools struct with mode "none".
+func isChatToolChoiceNone(toolChoice *schemas.ChatToolChoice) bool {
+	if toolChoice.ChatToolChoiceStr != nil {
+		return schemas.ChatToolChoiceType(*toolChoice.ChatToolChoiceStr) == schemas.ChatToolChoiceTypeNone
+	}
+	if s := toolChoice.ChatToolChoiceStruct; s != nil {
+		switch s.Type {
+		case schemas.ChatToolChoiceTypeNone:
+			return true
+		case schemas.ChatToolChoiceTypeAllowedTools:
+			return s.AllowedTools != nil && schemas.ChatToolChoiceType(s.AllowedTools.Mode) == schemas.ChatToolChoiceTypeNone
+		}
+	}
+	return false
+}
+
+// chatToolChoiceNames returns the function and custom tool names a chat tool choice
+// limits the model to, or nil when it names none.
+func chatToolChoiceNames(toolChoice *schemas.ChatToolChoice) map[string]struct{} {
+	s := toolChoice.ChatToolChoiceStruct
+	if s == nil {
+		return nil
+	}
+	switch {
+	case s.Type == schemas.ChatToolChoiceTypeFunction && s.Function != nil && s.Function.Name != "":
+		return map[string]struct{}{s.Function.Name: {}}
+	case s.Type == schemas.ChatToolChoiceTypeCustom && s.Custom != nil && s.Custom.Name != "":
+		return map[string]struct{}{s.Custom.Name: {}}
+	case s.Type == schemas.ChatToolChoiceTypeAllowedTools && s.AllowedTools != nil:
+		names := make(map[string]struct{}, len(s.AllowedTools.Tools))
+		for _, tool := range s.AllowedTools.Tools {
+			if tool.Function.Name != "" {
+				names[tool.Function.Name] = struct{}{}
+			} else if tool.Custom != nil && tool.Custom.Name != "" {
+				names[tool.Custom.Name] = struct{}{}
+			}
+		}
+		return names
+	}
+	return nil
+}
+
 // ToCohereChatCompletionRequest converts a Bifrost request to Cohere v2 format
 func ToCohereChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) (*CohereChatRequest, error) {
 	if bifrostReq == nil || bifrostReq.Input == nil {
@@ -219,17 +302,9 @@ func ToCohereChatCompletionRequest(bifrostReq *schemas.BifrostChatRequest) (*Coh
 			cohereReq.Tools = cohereTools
 		}
 
-		// Convert tool choice. Cohere only accepts REQUIRED and NONE; leaving
-		// tool_choice unset lets the model decide, which is what "auto" means.
+		// Convert tool choice
 		if toolChoice := bifrostReq.Params.ToolChoice; toolChoice != nil {
-			if (toolChoice.ChatToolChoiceStr != nil && schemas.ChatToolChoiceType(*toolChoice.ChatToolChoiceStr) == schemas.ChatToolChoiceTypeNone) ||
-				(toolChoice.ChatToolChoiceStruct != nil && toolChoice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone) {
-				choice := ToolChoiceNone
-				cohereReq.ToolChoice = &choice
-			} else if toolChoice.IsForced() {
-				choice := ToolChoiceRequired
-				cohereReq.ToolChoice = &choice
-			}
+			applyCohereToolChoice(cohereReq, convertChatToolChoiceToCohereToolChoice(toolChoice), chatToolChoiceNames(toolChoice), len(bifrostReq.Params.Tools))
 		}
 	}
 

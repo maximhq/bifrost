@@ -198,9 +198,12 @@ Tool definitions are adapted to Cohere format with the following mappings:
 - Strict mode (`strict: true`) is silently dropped (not supported)
 
 Tool choice mapping:
-- `"none"` or `{"type": "none"}` → `"NONE"`
+- `"none"`, `{"type": "none"}`, or `allowed_tools` in `none` mode → `"NONE"`
 - `"required"`, a named tool, or `allowed_tools` in `required` mode → `"REQUIRED"`
-- `"auto"` → not sent, so the model decides
+- `"auto"` or `allowed_tools` in `auto` mode → not sent, so the model decides
+- A server tool pinned on the Responses API (for example `{"type": "web_search_preview"}`) → not sent, since Cohere does not receive that tool
+
+Cohere's `tool_choice` cannot name a tool, so a named tool, or `allowed_tools` in `auto` or `required` mode, sends only the tools it names. If none of the declared tools has one of those names, every tool is sent with `"NONE"`, so the model calls none of them.
 
 ## Response Format
 
