@@ -33,7 +33,7 @@ Vertex AI is Google's unified ML platform providing access to Google's Gemini mo
 | Speech (TTS)         | ✅            | ✅ (Gemini TTS) | `/text:synthesize` (Cloud Text-to-Speech), `:generateContent` (Gemini TTS) |
 | Transcriptions (STT) | ❌            | ❌        | -                                         |
 | Realtime (Gemini Live) | -           | ✅        | `/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent` (WebSocket) |
-| Files                | ✅            | -         | Cloud Storage JSON API (`storage.googleapis.com`), limited by the key's `batch_gcs_config` bucket list; a key whose list is empty or absent reaches any bucket its Google credentials can |
+| Files                | ✅            | -         | Cloud Storage JSON API (`storage.googleapis.com`), limited by the key's `batch_gcs_config` bucket list; on a key whose list is empty or absent, a virtual-key request is refused unless `allow_any_bucket` is set, and other requests reach any bucket its Google credentials can |
 | Batch                | ✅            | -         | `/batchPredictionJobs` (create, list, retrieve, cancel, delete, results) |
 
 <Note>
@@ -981,6 +981,10 @@ The key configuration for Vertex requires Google Cloud credentials:
   - Examples: `us-central1`, `us-west1`, `eu-west1`, `global`
 - `auth_credentials` - Service account JSON credentials (optional if using default credentials)
 - `aws_workload_identity` - AWS → GCP Workload Identity Federation block; takes precedence over `auth_credentials` (see [section 4](#4-aws-workload-identity-federation-eks))
+- `batch_gcs_config` - Cloud Storage buckets the key serves (optional):
+  - `buckets` - a list of `bucket_name` and optional `prefix`. A key that lists buckets serves file and batch operations, and `gs://` values in the request body, only for those buckets, for every caller.
+  - `allow_any_bucket` - on a key that lists no buckets, accepts any bucket a virtual-key request names. Without it, such a key refuses every Cloud Storage location a virtual-key request names with a `403` naming the bucket, `batch_gcs_config.buckets` and `batch_gcs_config.allow_any_bucket`, and Bifrost logs a startup warning naming the key. It has no effect on a key that lists buckets.
+  - A request without a virtual key may name any bucket on a key that lists none, as before. The raw `/vertex` passthrough route and large payload bodies are not checked. See [GCS bucket list](/deployment-guides/config-json/providers) for the full rules.
 
 ### Authentication Methods
 

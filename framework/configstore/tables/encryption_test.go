@@ -491,6 +491,38 @@ func TestTableKey_BedrockAllowAnyBucketRoundTrips(t *testing.T) {
 	}
 }
 
+// A Vertex key's allow_any_bucket is stored inside the batch_gcs_config JSON column, alone or beside a
+// bucket list, and read back unchanged, as on Bedrock.
+func TestTableKey_VertexAllowAnyBucketRoundTrips(t *testing.T) {
+	for name, batch := range map[string]string{
+		"alone":         `{"allow_any_bucket":true}`,
+		"beside a list": `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}],"allow_any_bucket":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := setupTestDB(t)
+			var cfg schemas.BatchGCSConfig
+			require.NoError(t, sonic.Unmarshal([]byte(batch), &cfg))
+			key := &TableKey{
+				Name: "vertex-opt-out", ProviderID: 1, Provider: "vertex", KeyID: "vertex-opt-out-" + name,
+				VertexKeyConfig: &schemas.VertexKeyConfig{
+					ProjectID:      *schemas.NewSecretVar("my-project"),
+					Region:         *schemas.NewSecretVar("us-central1"),
+					BatchGCSConfig: &cfg,
+				},
+			}
+			require.NoError(t, db.Create(key).Error)
+
+			var found TableKey
+			require.NoError(t, db.First(&found, key.ID).Error)
+			require.NotNil(t, found.VertexKeyConfig)
+			require.NotNil(t, found.VertexKeyConfig.BatchGCSConfig, "the batch config was lost on read")
+			data, err := sonic.Marshal(found.VertexKeyConfig.BatchGCSConfig)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket did not survive the key JSON column")
+		})
+	}
+}
+
 func TestTableKey_SecretVarNotEncrypted(t *testing.T) {
 	db := setupTestDB(t)
 

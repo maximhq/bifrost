@@ -25303,6 +25303,43 @@ func TestLoadConfig_BedrockAllowAnyBucketSurvivesBoot(t *testing.T) {
 	}
 }
 
+// A Vertex key's allow_any_bucket survives boot from config.json, with no store (file-only) and with
+// the default SQLite store, where it is written to the key row and read back from it.
+func TestLoadConfig_VertexAllowAnyBucketSurvivesBoot(t *testing.T) {
+	initTestLogger()
+	const keys = `{"vertex": {"keys": [{"name": "vertex-opt-out", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1", "batch_gcs_config": {"allow_any_bucket": true}}}]}}`
+	allowAnyBucket := func(t *testing.T, keys []schemas.Key) {
+		t.Helper()
+		require.Len(t, keys, 1)
+		require.NotNil(t, keys[0].VertexKeyConfig)
+		require.NotNil(t, keys[0].VertexKeyConfig.BatchGCSConfig, "the batch config was lost on boot")
+		data, err := sonic.Marshal(keys[0].VertexKeyConfig.BatchGCSConfig)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket was dropped on boot")
+	}
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			allowAnyBucket(t, config.GetProviderKeys(schemas.Vertex))
+			if config.ConfigStore == nil {
+				return
+			}
+			stored, err := config.ConfigStore.GetProviderKeys(ctx, schemas.Vertex)
+			require.NoError(t, err)
+			allowAnyBucket(t, stored)
+		})
+	}
+}
+
 // Boot warns once per Bedrock provider (including a custom provider built on Bedrock), naming every
 // key that lists no buckets and does not opt out, since such a key now refuses every S3 location a
 // virtual-key caller names. Keys with a list or the opt-out, and other providers, are not named.
@@ -25333,6 +25370,38 @@ func TestBedrockKeysRefusingCallerBuckets(t *testing.T) {
 		assert.Contains(t, line, "batch_s3_config.buckets")
 		assert.Contains(t, line, "batch_s3_config.allow_any_bucket")
 	}
+}
+
+// Boot warns once per Vertex provider (including a custom provider built on Vertex), naming every key
+// that lists no buckets in batch_gcs_config and does not opt out, since such a key refuses every Cloud
+// Storage location a virtual-key caller names. The Bedrock and Vertex lines come back together, sorted.
+func TestKeysRefusingCallerBucketsVertex(t *testing.T) {
+	vertexKey := func(name string, cfg *schemas.BatchGCSConfig) schemas.Key {
+		return schemas.Key{Name: name, VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: cfg}}
+	}
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Vertex:  {},
+		"my-vertex":     {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Vertex}},
+		schemas.Bedrock: {},
+		schemas.OpenAI:  {},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		schemas.Vertex: {
+			vertexKey("no-config", nil),
+			vertexKey("empty-list", &schemas.BatchGCSConfig{}),
+			vertexKey("listed", &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team"}}}),
+			vertexKey("opt-out", &schemas.BatchGCSConfig{AllowAnyBucket: true}),
+		},
+		"my-vertex":     {vertexKey("custom-open", nil)},
+		schemas.Bedrock: {{Name: "bedrock-open"}},
+		schemas.OpenAI:  {{Name: "openai-key"}},
+	}
+	lines := keysRefusingCallerBuckets(providers, keys)
+	require.Len(t, lines, 3, "%v", lines)
+	assert.Contains(t, lines[0], `provider bedrock keys "bedrock-open" list no buckets in batch_s3_config`)
+	assert.Equal(t, `provider my-vertex keys "custom-open" list no buckets in batch_gcs_config: virtual-key requests that name a Cloud Storage location with these keys are refused; list the buckets in batch_gcs_config.buckets, or set batch_gcs_config.allow_any_bucket to accept any bucket (both through config.json or the API)`, lines[1])
+	assert.Contains(t, lines[2], `provider vertex keys "empty-list", "no-config" list no buckets in batch_gcs_config`)
+	assert.Equal(t, bedrockKeysRefusingCallerBuckets(providers, keys), lines[:1], "the Bedrock line must not change")
 }
 
 // bootWarnLogger is a test logger that keeps every warning, for checks on what boot logs.
@@ -25405,6 +25474,45 @@ func TestLoadConfig_WarnsAboutBedrockKeysThatListNoBuckets(t *testing.T) {
 			require.Len(t, found, 1, "boot did not warn once about the Bedrock key that lists no buckets: %v", recorder.warnings)
 			assert.Contains(t, found[0], `provider bedrock keys "bedrock-open" list no buckets`)
 			assert.NotContains(t, found[0], "bedrock-listed")
+		})
+	}
+}
+
+// Boot from config.json, with no store and with the default SQLite store, logs the warning for a
+// Vertex key that lists no buckets, and names neither a key with a list nor one with the opt-out.
+func TestLoadConfig_WarnsAboutVertexKeysThatListNoBuckets(t *testing.T) {
+	const keys = `{"vertex": {"keys": [{"name": "vertex-open", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1"}},
+		{"name": "vertex-listed", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1", "batch_gcs_config": {"buckets": [{"bucket_name": "team"}]}}},
+		{"name": "vertex-opt-out", "value": "", "weight": 1, "models": ["*"],
+		"vertex_key_config": {"project_id": "my-project", "region": "us-central1", "batch_gcs_config": {"allow_any_bucket": true}}}]}}`
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &bootWarnLogger{}
+			SetLogger(recorder)
+			t.Cleanup(initTestLogger)
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			var found []string
+			for _, warning := range recorder.warnings {
+				if strings.Contains(warning, "list no buckets in batch_gcs_config") {
+					found = append(found, warning)
+				}
+			}
+			require.Len(t, found, 1, "boot did not warn once about the Vertex key that lists no buckets: %v", recorder.warnings)
+			assert.Contains(t, found[0], `provider vertex keys "vertex-open" list no buckets`)
+			assert.NotContains(t, found[0], "vertex-listed")
+			assert.NotContains(t, found[0], "vertex-opt-out")
 		})
 	}
 }
