@@ -16,18 +16,18 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.20.4
 	github.com/mark3labs/mcp-go v1.10.0
-	github.com/maximhq/bifrost/core v1.21.0
-	github.com/maximhq/bifrost/framework v1.18.0
-	github.com/maximhq/bifrost/plugins/compat v0.5.12
-	github.com/maximhq/bifrost/plugins/governance v1.12.8
-	github.com/maximhq/bifrost/plugins/logging v1.13.4
-	github.com/maximhq/bifrost/plugins/maxim v1.7.23
-	github.com/maximhq/bifrost/plugins/modelcatalogresolver v1.1.23
-	github.com/maximhq/bifrost/plugins/otel v1.7.2
-	github.com/maximhq/bifrost/plugins/prompts v1.1.23
-	github.com/maximhq/bifrost/plugins/routing v1.4.5
-	github.com/maximhq/bifrost/plugins/semanticcache v1.7.13
-	github.com/maximhq/bifrost/plugins/telemetry v1.9.13
+	github.com/maximhq/bifrost/core v1.22.0
+	github.com/maximhq/bifrost/framework v1.19.0
+	github.com/maximhq/bifrost/plugins/compat v0.5.13
+	github.com/maximhq/bifrost/plugins/governance v1.13.0
+	github.com/maximhq/bifrost/plugins/logging v1.14.0
+	github.com/maximhq/bifrost/plugins/maxim v1.7.24
+	github.com/maximhq/bifrost/plugins/modelcatalogresolver v1.1.24
+	github.com/maximhq/bifrost/plugins/otel v1.8.0
+	github.com/maximhq/bifrost/plugins/prompts v1.1.24
+	github.com/maximhq/bifrost/plugins/routing v1.4.6
+	github.com/maximhq/bifrost/plugins/semanticcache v1.7.14
+	github.com/maximhq/bifrost/plugins/telemetry v1.9.14
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/logging v0.2.4
 	github.com/pion/rtcp v1.2.20
@@ -97,7 +97,6 @@ require (
 	github.com/bytedance/gopkg v0.1.3 // indirect
 	github.com/bytedance/sonic/loader v0.5.2 // indirect
 	github.com/canonical/starlark v0.0.0-20260428155828-9a81051fac39 // indirect
-	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudflare/circl v1.6.3 // indirect
@@ -163,7 +162,7 @@ require (
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-sqlite3 v1.14.53 // indirect
-	github.com/maximhq/bifrost/plugins/mocker v1.6.23 // indirect
+	github.com/maximhq/bifrost/plugins/mocker v1.6.24 // indirect
 	github.com/maximhq/maxim-go v0.2.1 // indirect
 	github.com/molecule-man/go-brrr v1.0.1 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
