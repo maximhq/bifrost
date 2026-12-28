@@ -1099,3 +1099,69 @@ func TestGenAIStreamFunctionCallArgumentsFollowsTheClient(t *testing.T) {
 		})
 	}
 }
+
+func TestGenAIRouteAcceptsFloatTopK(t *testing.T) {
+	route := findGenAIRouteForTest(t, CreateGenAIRouteConfigs("/genai"), "/genai/v1beta/models/{model:*}", "POST")
+
+	cases := []struct {
+		name   string
+		model  string
+		body   string
+		wantOK bool
+	}{
+		{
+			name:   "vertex generateContent float topK",
+			model:  "vertex/gemini-2.5-flash:generateContent",
+			body:   `{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generationConfig":{"topK":10.0}}`,
+			wantOK: true,
+		},
+		{
+			name:   "vertex streamGenerateContent float topK",
+			model:  "vertex/gemini-2.5-flash:streamGenerateContent",
+			body:   `{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generationConfig":{"topK":10.0}}`,
+			wantOK: true,
+		},
+		{
+			name:   "gemini generateContent snake_case float top_k",
+			model:  "gemini/gemini-2.5-flash:generateContent",
+			body:   `{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generation_config":{"top_k":10.0}}`,
+			wantOK: true,
+		},
+		{
+			name:   "fractional float topK rejected",
+			model:  "vertex/gemini-2.5-flash:generateContent",
+			body:   `{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generationConfig":{"topK":10.5}}`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			requestCtx := &fasthttp.RequestCtx{}
+			requestCtx.SetUserValue("model", tc.model)
+			requestCtx.Request.Header.SetMethod("POST")
+			requestCtx.Request.SetBody([]byte(tc.body))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+			req := route.GetRequestTypeInstance(ctx)
+			err := parseJSONRequestBody([]byte(tc.body), req)
+			if !tc.wantOK {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, route.PreCallback(requestCtx, ctx, req))
+
+			converted, err := route.RequestConverter(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, converted.ResponsesRequest)
+			require.NotNil(t, converted.ResponsesRequest.Params)
+			assert.Equal(t, 10, converted.ResponsesRequest.Params.ExtraParams["top_k"])
+
+			out, err := gemini.ToGeminiResponsesRequest(ctx, converted.ResponsesRequest)
+			require.NoError(t, err)
+			require.NotNil(t, out.GenerationConfig.TopK)
+			assert.Equal(t, 10, *out.GenerationConfig.TopK)
+		})
+	}
+}

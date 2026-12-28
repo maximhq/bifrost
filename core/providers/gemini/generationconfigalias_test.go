@@ -3,8 +3,11 @@ package gemini
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"strconv"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -241,4 +244,181 @@ func TestToGeminiChatCompletionRequest_ReasoningSummaryNone(t *testing.T) {
 	defaultWire, err := json.Marshal(outDefault)
 	require.NoError(t, err)
 	assert.Contains(t, string(defaultWire), `"includeThoughts":true`)
+}
+
+func TestGenerationConfig_TopKAcceptsIntegerValuedFloat(t *testing.T) {
+	unmarshalers := []struct {
+		name string
+		fn   func([]byte, any) error
+	}{
+		{"sonic", sonic.Unmarshal},
+		{"encoding/json", json.Unmarshal},
+	}
+
+	validCases := []struct {
+		name string
+		body string
+		want *int
+	}{
+		{"integer camelCase", `{"topK": 10}`, schemas.Ptr(10)},
+		{"integer-valued float camelCase", `{"topK": 10.0}`, schemas.Ptr(10)},
+		{"trailing zeros float camelCase", `{"topK": 10.000}`, schemas.Ptr(10)},
+		{"zero float", `{"topK": 0.0}`, schemas.Ptr(0)},
+		{"negative zero float", `{"topK": -0.0}`, schemas.Ptr(0)},
+		{"negative integer float", `{"topK": -10.0}`, schemas.Ptr(-10)},
+		{"scientific integer", `{"topK": 1e1}`, schemas.Ptr(10)},
+		{"scientific explicit plus", `{"topK": 1e+1}`, schemas.Ptr(10)},
+		{"scientific fractional mantissa integer value", `{"topK": 1.5e1}`, schemas.Ptr(15)},
+		{"scientific small mantissa integer value", `{"topK": 0.001e3}`, schemas.Ptr(1)},
+		{"scientific negative exponent integer value", `{"topK": 100.0e-1}`, schemas.Ptr(10)},
+		{"zero with huge exponent", `{"topK": 0e99999999999999999999}`, schemas.Ptr(0)},
+		{"int max float", `{"topK": ` + strconv.Itoa(math.MaxInt) + `.0}`, schemas.Ptr(math.MaxInt)},
+		{"int min float", `{"topK": ` + strconv.Itoa(math.MinInt) + `.0}`, schemas.Ptr(math.MinInt)},
+		{"integer-valued float snake_case", `{"top_k": 10.0}`, schemas.Ptr(10)},
+		{"camelCase float beats snake_case", `{"topK": 10.0, "top_k": 20.0}`, schemas.Ptr(10)},
+		{"explicit zero float camelCase beats snake_case", `{"topK": 0.0, "top_k": 20.0}`, schemas.Ptr(0)},
+		{"explicit null camelCase beats snake_case", `{"topK": null, "top_k": 20.0}`, nil},
+		{"explicit null camelCase", `{"topK": null}`, nil},
+		{"explicit null snake_case", `{"top_k": null}`, nil},
+	}
+
+	for _, u := range unmarshalers {
+		t.Run(u.name+"/valid", func(t *testing.T) {
+			for _, tc := range validCases {
+				t.Run(tc.name, func(t *testing.T) {
+					var cfg GenerationConfig
+					require.NoError(t, u.fn([]byte(tc.body), &cfg))
+					if tc.want == nil {
+						assert.Nil(t, cfg.TopK)
+					} else {
+						require.NotNil(t, cfg.TopK)
+						assert.Equal(t, *tc.want, *cfg.TopK)
+					}
+				})
+			}
+		})
+
+		t.Run(u.name+"/null clears prior value on reuse", func(t *testing.T) {
+			for _, body := range []string{
+				`{"topK": null}`,
+				`{"TopK": null}`,
+				`{"TOPK": null}`,
+				`{"top_k": null}`,
+				`{"Top_K": null}`,
+				`{"TopK": null, "top_k": 20.0}`,
+			} {
+				cfg := GenerationConfig{TopK: schemas.Ptr(40)}
+				require.NoError(t, u.fn([]byte(body), &cfg))
+				assert.Nil(t, cfg.TopK, "body=%s", body)
+			}
+
+			// Control: omitting topK/top_k must leave a reused config's TopK intact.
+			cfg := GenerationConfig{TopK: schemas.Ptr(40)}
+			require.NoError(t, u.fn([]byte(`{"temperature": 0.5}`), &cfg))
+			require.NotNil(t, cfg.TopK)
+			assert.Equal(t, 40, *cfg.TopK)
+		})
+
+		invalidCases := []struct {
+			name string
+			body string
+		}{
+			{"fractional float camelCase", `{"topK": 10.5}`},
+			{"fractional float snake_case", `{"top_k": 10.5}`},
+			{"scientific fractional", `{"topK": 1e-1}`},
+			{"scientific small mantissa fractional", `{"topK": 0.001e2}`},
+			{"scientific negative exponent fractional", `{"topK": 100.0e-3}`},
+			{"above float64 exact precision fractional", `{"topK": 9007199254740993.5}`},
+			{"int64 max plus one float", `{"topK": 9223372036854775808.0}`},
+			{"int64 min minus one float", `{"topK": -9223372036854775809.0}`},
+			{"max int64 exponent", `{"topK": 1e+9223372036854775807}`},
+			{"min int64 exponent", `{"topK": 1e-9223372036854775808}`},
+			{"huge positive exponent", `{"topK": 1e99999999999999999999}`},
+			{"huge negative exponent", `{"topK": 1e-99999999999999999999}`},
+			{"quoted string", `{"topK": "10"}`},
+			{"boolean", `{"topK": true}`},
+			{"object", `{"topK": {}}`},
+			{"array", `{"topK": []}`},
+		}
+
+		t.Run(u.name+"/invalid", func(t *testing.T) {
+			for _, tc := range invalidCases {
+				t.Run(tc.name, func(t *testing.T) {
+					var cfg GenerationConfig
+					require.Error(t, u.fn([]byte(tc.body), &cfg))
+				})
+			}
+		})
+	}
+}
+
+func TestGeminiGenerationRequest_FloatTopKRoundTripsAsInt(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	const model = "gemini-2.5-flash"
+
+	bodies := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "camelCase float topK (google-genai SDK wire format)",
+			body: `{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generationConfig":{"topK":10.0}}`,
+		},
+		{
+			name: "snake_case float top_k",
+			body: `{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generation_config":{"top_k":10.0}}`,
+		},
+	}
+
+	for _, tc := range bodies {
+		t.Run(tc.name, func(t *testing.T) {
+			var req GeminiGenerationRequest
+			require.NoError(t, sonic.Unmarshal([]byte(tc.body), &req))
+			req.Model = "vertex/" + model
+			require.NotNil(t, req.GenerationConfig.TopK)
+			assert.Equal(t, 10, *req.GenerationConfig.TopK)
+
+			bifrostReq := req.ToBifrostResponsesRequest(ctx)
+			require.NotNil(t, bifrostReq)
+			require.NotNil(t, bifrostReq.Params)
+			assert.Equal(t, 10, bifrostReq.Params.ExtraParams["top_k"])
+
+			outReq, err := ToGeminiResponsesRequest(ctx, bifrostReq)
+			require.NoError(t, err)
+			require.NotNil(t, outReq.GenerationConfig.TopK)
+			assert.Equal(t, 10, *outReq.GenerationConfig.TopK)
+
+			wireJSON, err := json.Marshal(outReq)
+			require.NoError(t, err)
+			assert.Contains(t, string(wireJSON), `"topK":10`)
+			assert.NotContains(t, string(wireJSON), `"topK":10.0`)
+		})
+	}
+
+	t.Run("countTokens envelope with float topK", func(t *testing.T) {
+		var req GeminiCountTokensRequest
+		err := sonic.Unmarshal([]byte(`{"generateContentRequest":{"contents":[{"role":"user","parts":[{"text":"Say hi"}]}],"generationConfig":{"topK":10.0}}}`), &req)
+		require.NoError(t, err)
+		require.NotNil(t, req.GenerateContentRequest)
+		require.NotNil(t, req.GenerateContentRequest.GenerationConfig.TopK)
+		assert.Equal(t, 10, *req.GenerateContentRequest.GenerationConfig.TopK)
+	})
+
+	t.Run("batch inline request with float topK", func(t *testing.T) {
+		req, err := ToGeminiBatchGenerateContentRequest(map[string]interface{}{
+			"contents": []interface{}{
+				map[string]interface{}{
+					"role":  "user",
+					"parts": []interface{}{map[string]interface{}{"text": "Say hi"}},
+				},
+			},
+			"generationConfig": map[string]interface{}{
+				"topK": 10.0,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.GenerationConfig)
+		require.NotNil(t, req.GenerationConfig.TopK)
+		assert.Equal(t, 10, *req.GenerationConfig.TopK)
+	})
 }
