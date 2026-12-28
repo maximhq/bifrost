@@ -395468,11 +395468,23 @@
                   "var dump = JSON.stringify(messages).slice(0, 800);",
                   "pm.test('the reasoning-only turn is not sent as an empty assistant message', function () {",
                   "  pm.expect(emptyAssistants(messages).length, dump).to.equal(0);",
-                  "  pm.expect(messages.map(function (m) { return m.role; }), dump).to.eql(['user', 'user', 'assistant', 'user']);",
+                  "  pm.expect(messages.map(function (m) { return m.role; }), dump).to.eql(['user', 'user', 'assistant', 'user', 'assistant', 'tool']);",
                   "});",
                   "pm.test('the closing reasoning is on the assistant message it closes', function () {",
                   "  var a = messages.filter(function (m) { return m.role === 'assistant'; })[0] || {};",
                   "  pm.expect(String(a.reasoning_content || ''), dump).to.include('closing-thought-7319');",
+                  "});",
+                  "pm.test('both reasoning runs of the tool turn reach the chat upstream once, in order', function () {",
+                  "  var turns = messages.filter(function (m) { return (m.tool_calls || []).length > 0; });",
+                  "  var sent = JSON.stringify(messages);",
+                  "  pm.expect(turns.length, 'want one assistant message with a tool call: ' + sent).to.equal(1);",
+                  "  var text = String((turns[0] || {}).reasoning_content || '');",
+                  "  var markers = ['first run marker 9212A', 'second run marker 9212B'];",
+                  "  markers.forEach(function (marker) {",
+                  "    pm.expect(text.split(marker).length - 1, marker + ' in reasoning_content: ' + text).to.equal(1);",
+                  "    pm.expect(sent.split(marker).length - 1, marker + ' in the whole request: ' + sent).to.equal(1);",
+                  "  });",
+                  "  pm.expect(text.indexOf(markers[0]) < text.indexOf(markers[1]), 'runs out of order: ' + text).to.equal(true);",
                   "});"
                 ]
               }
@@ -395492,7 +395504,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"bedrock_mantle/deepseek.v3.2\",\n  \"max_output_tokens\": 200,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"I will ask two short sums.\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_only\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"The user will ask two sums.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 2 + 2?\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"4\"\n        }\n      ]\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_closing\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"closing-thought-7319: 2 + 2 is 4.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 3 + 3?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"bedrock_mantle/deepseek.v3.2\",\n  \"max_output_tokens\": 200,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"I will ask two short sums.\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_only\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"The user will ask two sums.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 2 + 2?\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"4\"\n        }\n      ]\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_closing\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"closing-thought-7319: 2 + 2 is 4.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 3 + 3?\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_first_run\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"first run marker 9212A: the add tool can do this.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"I will add them with the tool.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"id\": \"fc_harness_add\",\n      \"call_id\": \"call_harness_add\",\n      \"name\": \"add\",\n      \"arguments\": \"{\\\"a\\\":3,\\\"b\\\":3}\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_second_run\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"second run marker 9212B: the tool has both numbers.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_harness_add\",\n      \"output\": \"6\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"add\",\n      \"description\": \"Add two integers.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"a\": {\n            \"type\": \"integer\"\n          },\n          \"b\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"a\",\n          \"b\"\n        ]\n      }\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
