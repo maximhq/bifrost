@@ -51,6 +51,12 @@ HOST_ARCH=$(uname -m)
 
 MODULE_PATH="$PROJECT_ROOT/transports/bifrost-http"
 
+# License inventory of the UI packages, the same for every platform. It reads ui/node_modules,
+# which the UI build that runs before this script has installed.
+LICENSES_WORK="$(mktemp -d)"
+trap 'rm -rf "$LICENSES_WORK"' EXIT
+node "$PROJECT_ROOT/ui/scripts/thirdPartyLicenses.mjs" "$LICENSES_WORK/ui.txt"
+
 
 for platform in "${platforms[@]}"; do
   IFS='/' read -r PLATFORM_DIR GOARCH <<< "$platform"
@@ -64,6 +70,10 @@ for platform in "${platforms[@]}"; do
 
   output_name="bifrost-http"
   [[ "$GOOS" = "windows" ]] && output_name+='.exe'
+
+  # Build tags of this platform's binary; the license inventory below reads the same set.
+  BUILD_TAGS=""
+  [[ "$GOOS" = "linux" ]] && BUILD_TAGS="netgo,osusergo,sqlite_static"
 
   echo "Building bifrost-http for $PLATFORM_DIR/$GOARCH..."
   mkdir -p "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH"
@@ -90,7 +100,7 @@ for platform in "${platforms[@]}"; do
     fi
 
     env GOWORK=off CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" CC="$CC_COMPILER" CXX="$CXX_COMPILER" \
-      go build -trimpath -tags "netgo,osusergo,sqlite_static" \
+      go build -trimpath -tags "$BUILD_TAGS" \
       -ldflags "-s -w -buildid= -extldflags '-static' -X main.Version=v${VERSION}" \
       -o "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name" .
 
@@ -121,6 +131,11 @@ for platform in "${platforms[@]}"; do
   # Generate SHA-256 checksum for the binary
   (cd "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH" && shasum -a 256 "$output_name" > "$output_name.sha256")
   echo "  → checksum: $(cat "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name.sha256")"
+
+  # License inventory for this platform's module set, uploaded beside the binary
+  env GOWORK=off CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" LICENSE_BUILD_TAGS="$BUILD_TAGS" \
+    sh "$PROJECT_ROOT/transports/third-party-licenses.sh" "$MODULE_PATH" \
+    "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/THIRD_PARTY_LICENSES.txt" "$LICENSES_WORK/ui.txt"
 
   # Change back to project root
   cd "$PROJECT_ROOT"
