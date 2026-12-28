@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1002,7 +1002,7 @@ type signerRefusingTransport struct{}
 
 // RoundTrip returns the signer's redirect refusal.
 func (signerRefusingTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, mcputils.ErrAWSSigV4Redirect
+	return nil, awsauth.ErrAWSSigV4Redirect
 }
 
 // TestExecute_SignerRefusalNamesNoURL: a call the aws_sigv4 signer refused is reported with
@@ -1015,7 +1015,7 @@ func TestExecute_SignerRefusalNamesNoURL(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.IsError)
 	text := fmt.Sprint(res.Content)
-	assert.Contains(t, text, "request to upstream failed: "+mcputils.ErrAWSSigV4Redirect.Error())
+	assert.Contains(t, text, "request to upstream failed: "+awsauth.ErrAWSSigV4Redirect.Error())
 	assert.NotContains(t, text, "path-marker-7")
 	assert.NotContains(t, text, strings.TrimPrefix(ts.URL, "http://"))
 }

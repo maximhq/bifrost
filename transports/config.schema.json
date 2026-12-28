@@ -249,6 +249,8 @@
           "description": "Controls behavior when an inference request carries both an IDP access token (Authorization: Bearer <jwt>) and a virtual key (x-bf-vk header). 'error' rejects with 400. 'prefer_vk' drops the IDP token and authenticates via the VK. 'prefer_idp' (default) uses the IDP token for identity."
         },
         "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
+        "safeguards_classifier_threshold": {"type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "Stage 1 severity at or above which gateway review sends a tool call to the reviewer, whichever classifier model runs. Unset means 50. Lower it to catch more of what the reviewer would flag, at the cost of more reviewer calls."},
+        "safeguards_reviewer_threshold": {"type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "Stage 2 severity at or above which gateway review flags a tool call, whichever reviewer model runs. Unset means 50."},
         "extra_fields_placement": {
           "type": "string",
           "enum": [
@@ -7080,6 +7082,12 @@
           "minimum": 1,
           "maximum": 300
         },
+        "metrics_max_export_batch_size": {
+          "type": "integer",
+          "description": "Maximum number of metric data points sent in one export request; larger exports are split into several requests. 0 or unset sets no limit on the profile; a limit from the OTEL_METRIC_EXPORT_MAX_BATCH_SIZE environment variable still applies.",
+          "default": 0,
+          "minimum": 0
+        },
         "overhead_breakdown_enabled": {
           "type": "boolean",
           "description": "Export the per-component overhead histogram bifrost_overhead_component_microseconds (overhead latency split by the overhead_component attribute). Off by default. Requires metrics_enabled and an active trace, since the breakdown is computed from completed spans.",
@@ -8690,6 +8698,11 @@
         "disable_store": {
           "type": "boolean",
           "description": "Force store=false on outgoing Responses API requests (openai, fireworks, the OpenAI-compatible bedrock and bedrock_mantle surfaces, and the vertex publisher Responses API)."
+        },
+        "exclude_chatgpt_passthrough_from_limits": {
+          "type": "boolean",
+          "default": false,
+          "description": "Read on the openai provider only. When true, requests on the ChatGPT sign-in passthrough (/chatgpt_passthrough) that run on the caller's own ChatGPT token are not checked against or charged to budgets and rate limits; their cost is still logged and their log row carries metadata usage_not_charged. Access checks still apply. A request without a ChatGPT token is served by the stored OpenAI key and is charged as usual."
         }
       },
       "additionalProperties": false
@@ -9979,7 +9992,7 @@
                 },
                 "use_native_structured_output": {
                   "type": "boolean",
-                  "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.",
+                  "description": "Send response formats on Claude models as native structured outputs (output_config.format) instead of a synthetic tool, and keep strict on tools. Enable only after the GCP organization allows the publishers/anthropic:structured_outputs feature in the vertexai.allowedPartnerModelFeatures policy.",
                   "default": false
                 },
                 "aws_workload_identity": {
@@ -11077,6 +11090,44 @@
       ],
       "additionalProperties": false
     },
+    "aws_sigv4_config": {
+      "type": "object",
+      "description": "AWS SigV4 signing settings. Bifrost signs every request with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first.",
+      "properties": {
+        "region": {
+          "type": "string",
+          "pattern": "^([a-z]{2}(-[a-z]+)+-[0-9]+|env\\..+|vault\\..+)$",
+          "description": "AWS region requests are signed for, such as us-east-1 or us-gov-west-1. Can use env. or vault. prefix."
+        },
+        "service": {
+          "type": "string",
+          "enum": ["", "bedrock-agentcore", "aws-mcp", "lambda", "execute-api"],
+          "description": "SigV4 signing name. Empty (default): bedrock-agentcore. aws-mcp for the AWS MCP Server, lambda for Lambda function URLs, execute-api for API Gateway."
+        },
+        "role_arn": {
+          "type": "string",
+          "pattern": "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[\\w+=,.@/-]+|env\\..+|vault\\..+)$",
+          "description": "IAM role to assume before signing. Omitted: sign with Bifrost's own identity. Can use env. or vault. prefix."
+        },
+        "external_id": {
+          "type": "string",
+          "description": "External ID for the AssumeRole call, when the role's trust policy requires one. Requires role_arn. Can use env. or vault. prefix."
+        },
+        "session_name": {
+          "type": "string",
+          "pattern": "^(|[\\w+=,.@-]{2,64}|env\\..+|vault\\..+)$",
+          "description": "Role session name. Empty (default): bifrost-session. Requires role_arn. Can use env. or vault. prefix."
+        }
+      },
+      "required": [
+        "region"
+      ],
+      "dependentRequired": {
+        "external_id": ["role_arn"],
+        "session_name": ["role_arn"]
+      },
+      "additionalProperties": false
+    },
     "agent_upstream_auth": {
       "type": "object",
       "description": "Authentication for upstream A2A agent requests. Secret values support env.<VAR> and vault.<key> references.",
@@ -11086,7 +11137,8 @@
           "enum": [
             "none",
             "headers",
-            "oauth"
+            "oauth",
+            "aws_sigv4"
           ],
           "description": "Authentication type."
         },
@@ -11095,7 +11147,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Headers to attach (for type 'headers'). Values can use env. or vault. prefix."
+          "description": "Headers to attach. Required for type 'headers'; sent alongside the signature for type 'aws_sigv4', where Authorization, X-Amz-* and x-bf-* names other than x-bf-vk are refused. Values can use env. or vault. prefix."
         },
         "oauth": {
           "type": "object",
@@ -11138,6 +11190,10 @@
           },
           "additionalProperties": false
         },
+        "aws_sigv4": {
+          "$ref": "#/$defs/aws_sigv4_config",
+          "description": "AWS SigV4 signing for type 'aws_sigv4', used for every request to the agent. For agents on Amazon Bedrock AgentCore Runtime and other AWS-hosted agents that require IAM."
+        },
         "security_schemes": {
           "type": "array",
           "items": {
@@ -11170,6 +11226,31 @@
       },
       "additionalProperties": false,
       "allOf": [
+        {
+          "$comment": "aws_sigv4 requires its signing block, and the block only applies to that type.",
+          "if": {
+            "properties": {
+              "type": {
+                "const": "aws_sigv4"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "aws_sigv4"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "aws_sigv4"
+              ]
+            }
+          }
+        },
         {
           "if": {
             "properties": {
@@ -11352,42 +11433,8 @@
           "description": "Authentication type for MCP connection"
         },
         "aws_sigv4": {
-          "type": "object",
-          "description": "AWS SigV4 signing for auth_type 'aws_sigv4': Bifrost signs every request to the MCP server (or, for connection_type 'openapi', to the upstream API) with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first. For Amazon Bedrock AgentCore Gateway and other AWS-hosted MCP servers that require IAM.",
-          "properties": {
-            "region": {
-              "type": "string",
-              "pattern": "^([a-z]{2}(-[a-z]+)+-[0-9]+|env\\..+|vault\\..+)$",
-              "description": "AWS region requests are signed for, such as us-east-1 or us-gov-west-1. Can use env. or vault. prefix."
-            },
-            "service": {
-              "type": "string",
-              "enum": ["", "bedrock-agentcore", "aws-mcp", "lambda", "execute-api"],
-              "description": "SigV4 signing name. Empty (default): bedrock-agentcore. aws-mcp for the AWS MCP Server, lambda for Lambda function URLs, execute-api for API Gateway."
-            },
-            "role_arn": {
-              "type": "string",
-              "pattern": "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[\\w+=,.@/-]+|env\\..+|vault\\..+)$",
-              "description": "IAM role to assume before signing. Omitted: sign with Bifrost's own identity. Can use env. or vault. prefix."
-            },
-            "external_id": {
-              "type": "string",
-              "description": "External ID for the AssumeRole call, when the role's trust policy requires one. Requires role_arn. Can use env. or vault. prefix."
-            },
-            "session_name": {
-              "type": "string",
-              "pattern": "^(|[\\w+=,.@-]{2,64}|env\\..+|vault\\..+)$",
-              "description": "Role session name. Empty (default): bifrost-session. Requires role_arn. Can use env. or vault. prefix."
-            }
-          },
-          "required": [
-            "region"
-          ],
-          "dependentRequired": {
-            "external_id": ["role_arn"],
-            "session_name": ["role_arn"]
-          },
-          "additionalProperties": false
+          "$ref": "#/$defs/aws_sigv4_config",
+          "description": "AWS SigV4 signing for auth_type 'aws_sigv4': Bifrost signs every request to the MCP server (or, for connection_type 'openapi', to the upstream API) with its own AWS identity from the default credential chain (environment, Pod Identity, IRSA, instance profile), optionally assuming role_arn first. For Amazon Bedrock AgentCore Gateway and other AWS-hosted MCP servers that require IAM."
         },
         "client_credentials": {
           "type": "object",
@@ -15715,7 +15762,7 @@
         },
         "connectors": {
           "type": "array",
-          "description": "Audit log connectors that stream audit events to Splunk, Sumo Logic or Amazon Security Lake. Each entry is synced to the database when it changes in the file.",
+          "description": "Audit log connectors that stream audit events to Splunk, Sumo Logic, Datadog or Amazon Security Lake. Each entry is synced to the database when it changes in the file.",
           "items": {
             "type": "object",
             "properties": {
@@ -15724,6 +15771,7 @@
                 "enum": [
                   "splunk",
                   "sumologic",
+                  "datadog",
                   "securitylake"
                 ],
                 "description": "Connector destination"
@@ -15776,7 +15824,7 @@
                   },
                   "allow_http": {
                     "type": "boolean",
-                    "description": "Splunk: allow a plain http endpoint. The token and events then travel unencrypted. Default: false",
+                    "description": "Splunk and Datadog: allow a plain http endpoint. Credentials and events then travel unencrypted. Default: false",
                     "default": false
                   },
                   "indexer_ack": {
@@ -15799,6 +15847,43 @@
                   "source_host": {
                     "type": "string",
                     "description": "Sumo Logic: X-Sumo-Host header. Empty lets Sumo Logic set it."
+                  },
+                  "site": {
+                    "type": "string",
+                    "enum": [
+                      "datadoghq.com",
+                      "us3.datadoghq.com",
+                      "us5.datadoghq.com",
+                      "datadoghq.eu",
+                      "ap1.datadoghq.com",
+                      "ap2.datadoghq.com",
+                      "uk1.datadoghq.com",
+                      "ddog-gov.com",
+                      "us2.ddog-gov.com"
+                    ],
+                    "description": "Datadog: site domain that determines the Logs intake endpoint (https://http-intake.logs.<site>/api/v2/logs). Default: datadoghq.com",
+                    "default": "datadoghq.com"
+                  },
+                  "api_key": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Datadog: API key sent in the DD-API-KEY header. Supports the env. prefix and vault references."
+                  },
+                  "intake_url": {
+                    "type": "string",
+                    "description": "Datadog: optional full Logs intake URL that replaces the site URL (proxy, PrivateLink or Observability Pipelines Worker). Must be https unless allow_http is true."
+                  },
+                  "service": {
+                    "type": "string",
+                    "description": "Datadog: service field on every log entry. Default: bifrost",
+                    "default": "bifrost"
+                  },
+                  "ddtags": {
+                    "type": "string",
+                    "description": "Datadog: comma-separated key:value tags attached to every log entry."
+                  },
+                  "hostname": {
+                    "type": "string",
+                    "description": "Datadog: optional hostname attribute on every log entry."
                   },
                   "location": {
                     "type": "string",
@@ -15886,6 +15971,27 @@
                     "config": {
                       "required": [
                         "url"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "datadog"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "config": {
+                      "required": [
+                        "api_key"
                       ]
                     }
                   }
@@ -16377,7 +16483,7 @@
         },
         "connectors": {
           "type": "array",
-          "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in this file, so a change made in the dashboard is kept until the file entry itself changes. When config.json is the source of truth, the file entries always win and connectors the file does not list are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. An enabled entry that fails validation is skipped and logged; startup continues.",
+          "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, Datadog Logs, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in this file, so a change made in the dashboard is kept until the file entry itself changes. When config.json is the source of truth, the file entries always win and connectors the file does not list are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. An enabled entry that fails validation is skipped and logged; startup continues.",
           "items": {
             "$ref": "#/$defs/audit_log_connector"
           }
@@ -16401,6 +16507,7 @@
           "enum": [
             "splunk",
             "sumologic",
+            "datadog",
             "securitylake"
           ],
           "description": "Destination type."
@@ -16506,6 +16613,51 @@
             "properties": {
               "config": {
                 "$ref": "#/$defs/audit_log_connector_sumologic_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "datadog"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_datadog_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "datadog"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_datadog_delivery"
               }
             }
           }
@@ -16640,6 +16792,60 @@
       },
       "additionalProperties": false
     },
+    "audit_log_connector_datadog_config": {
+      "type": "object",
+      "description": "Datadog Logs HTTP intake settings.",
+      "properties": {
+        "site": {
+          "type": "string",
+          "enum": [
+            "datadoghq.com",
+            "us3.datadoghq.com",
+            "us5.datadoghq.com",
+            "datadoghq.eu",
+            "ap1.datadoghq.com",
+            "ap2.datadoghq.com",
+            "uk1.datadoghq.com",
+            "ddog-gov.com",
+            "us2.ddog-gov.com"
+          ],
+          "description": "Datadog: site domain that determines the Logs intake endpoint (https://http-intake.logs.<site>/api/v2/logs). Default: datadoghq.com",
+          "default": "datadoghq.com"
+        },
+        "api_key": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Datadog: API key. Sent in the DD-API-KEY header."
+        },
+        "intake_url": {
+          "type": "string",
+          "description": "Datadog: optional full Logs intake URL that replaces the site URL, for a proxy, PrivateLink or Observability Pipelines Worker. Must use https unless allow_http is true."
+        },
+        "service": {
+          "type": "string",
+          "description": "Datadog: service field on every log entry. Default: bifrost",
+          "default": "bifrost"
+        },
+        "ddtags": {
+          "type": "string",
+          "description": "Datadog: comma-separated key:value tags attached to every log entry."
+        },
+        "hostname": {
+          "type": "string",
+          "description": "Datadog: optional hostname attribute on every log entry."
+        },
+        "allow_http": {
+          "type": "boolean",
+          "description": "Datadog: allow a plain http:// intake_url. The API key and every audit event then travel unencrypted. Default: false",
+          "default": false
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
     "audit_log_connector_securitylake_config": {
       "type": "object",
       "description": "Amazon Security Lake custom source settings. Events are written as OCSF API Activity records in Parquet.",
@@ -16728,6 +16934,40 @@
         "url": {
           "$ref": "#/$defs/audit_log_connector_https_secret"
         }
+      }
+    },
+    "audit_log_connector_datadog_delivery": {
+      "description": "Rules a Datadog entry must meet when enabled.",
+      "required": [
+        "api_key"
+      ],
+      "properties": {
+        "api_key": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        "intake_url": {
+          "pattern": "^($|[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+)"
+        }
+      },
+      "if": {
+        "properties": {
+          "intake_url": {
+            "pattern": "^[Hh][Tt][Tt][Pp]://"
+          }
+        },
+        "required": [
+          "intake_url"
+        ]
+      },
+      "then": {
+        "properties": {
+          "allow_http": {
+            "const": true
+          }
+        },
+        "required": [
+          "allow_http"
+        ]
       }
     },
     "audit_log_connector_securitylake_delivery": {

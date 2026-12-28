@@ -152,7 +152,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		&tables.TableOauthConfig{ID: "oauth-1", RedirectURI: "https://gateway.example/callback", Status: "authorized"},
 	)
 	insert(t, db, &tables.TableMCPClient{
-		ClientID: "mcp-full", Name: "mcp_full", EndpointSlug: "mcp-full", IsCodeModeClient: true,
+		ClientID: "mcp-full", Name: "mcp_full", Description: "Searches the handbook", EndpointSlug: "mcp-full", IsCodeModeClient: true,
 		ServerTypeOnSlug: schemas.MCPServerTypeOnSlugEnabled, ConnectionType: string(schemas.MCPConnectionTypeHTTP),
 		ConnectionString: schemas.NewSecretVar("https://mcp.example/mcp"),
 		StdioConfig:      &schemas.MCPStdioConfig{Command: "server", Args: []string{"--stdio"}},

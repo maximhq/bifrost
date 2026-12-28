@@ -580,6 +580,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
 		return
 	}
+	if err := h.config.ValidateProviderSafeguardModels(payload.Provider, config.CustomProviderConfig, payload.SafeguardsClassifier); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	if err := lib.ValidatePromptCache(config.PromptCache); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid prompt cache config: %v", err))
 		return
@@ -757,6 +761,10 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	}
 	if !payload.SafeguardsClassifier.Valid() {
 		SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+		return
+	}
+	if err := h.config.ValidateProviderSafeguardModels(provider, prospective.CustomProviderConfig, payload.SafeguardsClassifier); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 	if err := lib.ValidatePromptCache(payload.PromptCache); err != nil {

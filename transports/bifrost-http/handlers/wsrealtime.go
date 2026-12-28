@@ -242,7 +242,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// Third admission question, on the routed target: a key not granted this provider or model is
 	// refused on the HTTP request, before the upgrade and before an upstream session opens on the
 	// operator's key that every turn would then refuse.
-	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, h.config, providerKey, model); modelErr != nil {
 		preReqCancel()
 		SendBifrostError(ctx, modelErr)
 		return
@@ -392,7 +392,7 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	}
 	// Third admission question, on the routed target, still before the session slot and the
 	// upstream connection: a key not granted this provider or model spends nothing beyond the socket.
-	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, h.config, providerKey, model); modelErr != nil {
 		clientConn.writeRealtimeError(modelErr)
 		preReqCancel()
 		return
@@ -509,9 +509,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	// routing engine logs, raw-storage header overrides, and other values set by
 	// HTTPTransportPreHook plugins (governance, prompts, etc.).
 	applyRealtimeMiddlewareValues(bifrostCtx, middlewareValues)
-	// The middleware values are where the user the upgrade authenticated arrives, after the
-	// session context settled its identity from the headers alone, so it is settled again now
-	// that everything the connection presented is on it.
+	// The middleware values may replace identity values the session context settled from the
+	// captured setup, so the identity is settled again from what is on it now.
 	lib.SettleIdentity(bifrostCtx)
 
 	token := extractRealtimeTokenFromAuth(setupHeaders)

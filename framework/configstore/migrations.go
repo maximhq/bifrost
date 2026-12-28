@@ -651,6 +651,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"add_rapidmlx_key_config_column"}, run: migrationAddRapidMLXKeyConfigColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
+	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -19659,4 +19660,40 @@ func migrationAddRapidMLXKeyConfigColumn(ctx context.Context, db *gorm.DB, logge
 		return fmt.Errorf("error while running rapidmlx key config column migration: %s", err.Error())
 	}
 	return nil
+}
+
+const safeguardThresholdsMigrationID = "add_safeguard_threshold_columns"
+
+// migrateSafeguardThresholdColumns adds config_client.safeguards_classifier_threshold and
+// safeguards_reviewer_threshold. Existing rows take NULL, which reviews at the default of 50.
+func migrateSafeguardThresholdColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, safeguardThresholdColumnsMigration(logger))
+}
+
+// safeguardThresholdColumnsMigration returns the migration that adds the two safeguard threshold
+// columns. They are columns of their own, not fields of the classifier pair, because released
+// versions refuse unknown pair fields but ignore unknown columns.
+func safeguardThresholdColumnsMigration(logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: safeguardThresholdsMigrationID,
+		Migrate: func(tx *gorm.DB) error {
+			// Bound the ACCESS EXCLUSIVE wait so a long transaction cannot stall config reads at boot.
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold"); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_reviewer_threshold")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_reviewer_threshold"); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold")
+		},
+	}
 }

@@ -1,6 +1,7 @@
 import { validatePatternAlias } from "@/components/modelAccess/utils";
 import { KnownProvidersNames } from "@/lib/constants/logs";
-import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
+import { AWS_SIGV4_SERVICES } from "@/lib/constants/awsSigV4";
+import { MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
 import i18n from "@/lib/i18n";
 import { msg } from "@/lib/i18n/validationMessage";
 import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
@@ -1376,6 +1377,7 @@ export const proxyFormConfigSchema = z
 // OpenAI Config tab
 export const openaiConfigFormSchema = z.object({
 	disable_store: z.boolean(),
+	exclude_chatgpt_passthrough_from_limits: z.boolean(),
 });
 
 export type OpenAIConfigFormSchema = z.infer<typeof openaiConfigFormSchema>;
@@ -1821,6 +1823,8 @@ export const openAPIUrlSchema = z.string().superRefine((value, ctx) => {
 	if (error) ctx.addIssue({ code: "custom", message: error });
 });
 
+const safeguardThresholdSchema = z.number().int().min(1).max(100);
+
 const safeguardModelSchema = z.object({
 	provider: z.string().regex(/^[^/\s]+$/),
 	model: z.string().regex(/^\S+$/),
@@ -1840,6 +1844,8 @@ export const coreConfigSchema = z.object({
 	skip_access_profile_user_virtual_key_deletion: z.boolean().default(false),
 	entity_access_profile_mode: z.enum(["union", "intersect"]).default("union"),
 	safeguards_classifier: z.object({ classifier: safeguardModelSchema, reviewer: safeguardModelSchema }).nullish(),
+	safeguards_classifier_threshold: safeguardThresholdSchema.nullish(),
+	safeguards_reviewer_threshold: safeguardThresholdSchema.nullish(),
 	extra_fields_placement: z.enum(["body", "headers"]).default("body"),
 	hidden_request_types: z.array(z.string()).default([]),
 	allowed_origins: z.array(z.string()).default(["*"]),
@@ -1995,6 +2001,8 @@ export const otelConfigSchema = z
 		user_labels_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
+		// Data points per metrics export request; 0 sets no profile limit.
+		metrics_max_export_batch_size: z.number().int().min(0).default(0),
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
 		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),
@@ -2474,7 +2482,7 @@ export const mcpClientUpdateSchema = z
 		aws_sigv4: z
 			.object({
 				region: secretVarSchema.optional(),
-				service: z.enum(MCP_AWS_SIGV4_SERVICES).optional(),
+				service: z.enum(AWS_SIGV4_SERVICES).optional(),
 				role_arn: secretVarSchema.optional(),
 				external_id: secretVarSchema.optional(),
 				session_name: secretVarSchema.optional(),

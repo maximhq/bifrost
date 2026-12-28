@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math/rand"
 	"net"
 	"net/url"
@@ -87,10 +88,10 @@ func CanProviderKeyValueBeEmpty(providerKey schemas.ModelProvider) bool {
 	return providerKey == schemas.Vertex || providerKey == schemas.Bedrock || providerKey == schemas.BedrockMantle || providerKey == schemas.SageMaker || providerKey == schemas.VLLM || providerKey == schemas.Azure || providerKey == schemas.RapidMLX || providerKey == schemas.Ollama || providerKey == schemas.SGL || providerKey == schemas.Databricks
 }
 
-// isKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
+// IsKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
 // is set where the caller's OAuth token is the upstream credential: Claude Code on Anthropic, and
 // ChatGPT/Codex tokens on OpenAI passthrough, which pins its provider so no fallback inherits it.
-func isKeySkippingAllowed(baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
+func IsKeySkippingAllowed(baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
 	if baseProvider == schemas.Anthropic {
 		return true
 	}
@@ -1000,7 +1001,7 @@ func isPromptOptionalVideoEditType(t *string) bool {
 func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, targetType schemas.RequestType) schemas.PostHookRunner {
 	roleSent := false
 	var identity chatStreamIdentity
-	var streamedInput map[string]struct{}     // custom calls whose input arrived as deltas
+	var streamedInput map[string]*streamedCustomInput
 	var toolIndexes map[int]uint16            // chat tool call index by Responses output index
 	var commentary *commentaryHold            // phase "commentary" text awaiting the next item
 	var heldOutputMark map[string]interface{} // created once, lazily, and shared by every held delta of this stream
@@ -1484,29 +1485,56 @@ func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHol
 	}
 }
 
-// customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
-// carried that call's input, which is how a restored custom call arrives.
-func customInputAsDelta(event *schemas.BifrostResponsesStreamResponse, streamed map[string]struct{}) (*schemas.BifrostResponsesStreamResponse, map[string]struct{}) {
+// Responses can finish an input with a snapshot containing more text than
+// its deltas. Track a fingerprint so Chat can recover a matching suffix
+// without retaining a second copy of the entire input.
+type streamedCustomInput struct {
+	hash maphash.Hash
+	size int
+}
+
+// A nil entry marks a finished item. Keep only its ID to suppress repeated snapshots.
+func customInputAsDelta(event *schemas.BifrostResponsesStreamResponse, streamed map[string]*streamedCustomInput) (*schemas.BifrostResponsesStreamResponse, map[string]*streamedCustomInput) {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta:
-		if event.ItemID != nil {
+		if event.ItemID == nil || event.Delta == nil || *event.Delta == "" {
+			break
+		}
+		id := *event.ItemID
+		state, exists := streamed[id]
+		if !exists {
 			if streamed == nil {
-				streamed = make(map[string]struct{})
+				streamed = make(map[string]*streamedCustomInput)
 			}
-			streamed[*event.ItemID] = struct{}{}
+			state = &streamedCustomInput{}
+			streamed[id] = state
+		}
+		if state != nil {
+			state.hash.WriteString(*event.Delta)
+			state.size += len(*event.Delta)
 		}
 	case schemas.ResponsesStreamResponseTypeCustomToolCallInputDone:
 		if event.Input == nil {
 			break
 		}
+		input := *event.Input
 		if event.ItemID != nil {
-			if _, ok := streamed[*event.ItemID]; ok {
-				break
+			id := *event.ItemID
+			state, exists := streamed[id]
+			if streamed == nil {
+				streamed = make(map[string]*streamedCustomInput)
+			}
+			streamed[id] = nil
+			if exists {
+				if state == nil || len(input) <= state.size || maphash.String(state.hash.Seed(), input[:state.size]) != state.hash.Sum64() {
+					break
+				}
+				input = input[state.size:]
 			}
 		}
 		delta := *event
 		delta.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
-		delta.Delta = event.Input
+		delta.Delta = &input
 		return &delta, streamed
 	}
 	return event, streamed
