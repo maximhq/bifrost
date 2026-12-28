@@ -36,10 +36,15 @@ func (u *CounterUsage) add(v CounterUsage) {
 // and never changes a stored state: every change stores a new one with a compare-and-swap, so a reader
 // sees the usage and the period it belongs to together.
 type CounterState struct {
-	// TotalUsage is what this node knows was used in the period. Other nodes' usage is added at the check.
+	// TotalUsage is what this node knows was used in the period, the shared part included. Other nodes' own
+	// usage is added at the check.
 	TotalUsage CounterUsage
-	Start      int64 // when the period began, in Unix nanoseconds
-	ResetAt    int64 // when the usage was last cleared, by its period's end or a Reset Usage, in Unix nanoseconds; 0 when it never was
+	// LastDBUsage is the part of TotalUsage that came from the counter's saved row, 0 once a clear has dropped
+	// it. Nodes that share the row each hold it, so only what a node counted beyond it is that node's own.
+	// Saving the counter does not move it.
+	LastDBUsage CounterUsage
+	Start       int64 // when the period began, in Unix nanoseconds
+	ResetAt     int64 // when the usage was last cleared, by its period's end or a Reset Usage, in Unix nanoseconds; 0 when it never was
 	// PeriodsFrom is when the rolling periods are counted from, in Unix nanoseconds: 0 for the window's creation,
 	// set for a consumer that brought its own schedule. It comes from the saved row and nothing here changes it.
 	PeriodsFrom int64
@@ -55,7 +60,12 @@ func (st *CounterState) anchor(w *registry.LimitWindow) time.Time {
 
 // begin starts a new period at start with no usage.
 func (st *CounterState) begin(start int64) {
-	st.TotalUsage, st.Start, st.ResetAt = CounterUsage{}, start, max(st.ResetAt, start)
+	st.TotalUsage, st.LastDBUsage, st.Start, st.ResetAt = CounterUsage{}, CounterUsage{}, start, max(st.ResetAt, start)
+}
+
+// OwnUsage is what this node counted itself: the usage beyond what the saved row held.
+func (st *CounterState) OwnUsage() CounterUsage {
+	return CounterUsage{Cost: st.TotalUsage.Cost - st.LastDBUsage.Cost, Tokens: st.TotalUsage.Tokens - st.LastDBUsage.Tokens, Requests: st.TotalUsage.Requests - st.LastDBUsage.Requests}
 }
 
 // chargeCutoff is when a request must have started, at the earliest, to count here: the period's start
@@ -64,9 +74,71 @@ func (st *CounterState) begin(start int64) {
 // moving the period onto the calendar, which clears nothing.
 func (st *CounterState) chargeCutoff() int64 { return min(st.ResetAt, st.Start) }
 
-// RemoteUsage returns the usage other nodes counted under key. Nil means this store counts every use
-// itself.
-type RemoteUsage func(key CounterKey) CounterUsage
+// RemoteUsage returns the usage other nodes counted under key since clearedAt, when this node's own
+// counter was last cleared (CounterState.ResetAt). Nil means this store counts every use itself.
+type RemoteUsage func(key CounterKey, clearedAt int64) CounterUsage
+
+// ObserveLimitCounters makes fn hear the key of every counter this store changes or drops, after the
+// write. It is called once, before the store serves requests, and fn must return at once.
+func (gs *LocalGovernanceStore) ObserveLimitCounters(fn func(key CounterKey)) {
+	gs.limitCounters.OnSet(func(key CounterKey, _ *CounterState, _, _ int64) { fn(key) })
+	gs.limitCounters.OnDelete(func(key CounterKey, _ int64) { fn(key) })
+}
+
+// LimitCounter returns the counter held under key as it reads now, a Reset Usage applied, and false when
+// this node holds none.
+func (gs *LocalGovernanceStore) LimitCounter(key CounterKey) (CounterState, bool) {
+	st, ok := gs.limitCounters.Get(key)
+	if !ok {
+		return CounterState{}, false
+	}
+	return gs.currentCounter(key, st, time.Now()), true
+}
+
+// EachLimitCounter calls fn with every counter this node holds, as LimitCounter returns it.
+func (gs *LocalGovernanceStore) EachLimitCounter(fn func(key CounterKey, st CounterState)) {
+	now := time.Now()
+	gs.limitCounters.Range(func(key CounterKey, st *CounterState) bool {
+		fn(key, gs.currentCounter(key, st, now))
+		return true
+	})
+}
+
+// UpdateLimitCounter stores what fn makes of the counter under key as it counts now, zero usage when this
+// node holds none, and reports whether that changed it. fn may run more than once. A key whose window or
+// consumer is gone is left alone.
+func (gs *LocalGovernanceStore) UpdateLimitCounter(key CounterKey, fn func(st CounterState) CounterState) bool {
+	limit, w, ok := gs.limitOfWindow(key.WindowID)
+	if !ok {
+		return false
+	}
+	began, ok := gs.consumerBegan(w, key)
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	return gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {
+		cur := counterAt(limit, w, began, st, now)
+		if start, over := periodOver(limit, w, &cur, now); over {
+			cur.begin(start)
+		}
+		next := fn(cur)
+		return next, next != cur
+	})
+}
+
+// currentCounter is counterAt for a stored counter, or st as it is when its window or consumer is gone.
+func (gs *LocalGovernanceStore) currentCounter(key CounterKey, st *CounterState, now time.Time) CounterState {
+	limit, w, ok := gs.limitOfWindow(key.WindowID)
+	if !ok {
+		return *st
+	}
+	began, ok := gs.consumerBegan(w, key)
+	if !ok {
+		return *st
+	}
+	return counterAt(limit, w, began, st, now)
+}
 
 // ConsumerStart returns when a consumer was given what it counts on, and false when the consumer no
 // longer exists.
@@ -160,7 +232,7 @@ func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, 
 	}
 	if w.UsageResetAt != nil {
 		if reset := unixNanos(*w.UsageResetAt); reset > cur.ResetAt {
-			cur.TotalUsage, cur.ResetAt = CounterUsage{}, reset
+			cur.TotalUsage, cur.LastDBUsage, cur.ResetAt = CounterUsage{}, CounterUsage{}, reset
 		}
 	}
 	return cur
@@ -239,7 +311,7 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 				continue
 			}
 			if remote != nil {
-				used.TotalUsage.add(remote(key))
+				used.TotalUsage.add(remote(key, used.ResetAt))
 			}
 			if limitTo, ok := costCap(limit, w, key, used.Start); ok && used.TotalUsage.Cost >= limitTo && costSpent == nil {
 				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, limitTo)
@@ -333,7 +405,7 @@ func (gs *LocalGovernanceStore) AddLimitStatus(status *BudgetAndRateLimitStatus,
 			cur := counterAt(limit, w, began, st, now)
 			used := cur.TotalUsage
 			if remote != nil {
-				used.add(remote(key))
+				used.add(remote(key, cur.ResetAt))
 			}
 			if limitTo, ok := costCap(limit, w, key, cur.Start); ok && limitTo > 0 {
 				status.BudgetPercentUsed = max(status.BudgetPercentUsed, used.Cost/limitTo*100)

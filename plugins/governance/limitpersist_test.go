@@ -59,7 +59,7 @@ func onCounterDatabases(t *testing.T, test func(t *testing.T, store *LocalGovern
 // saveCounters runs one save of every counter, as the tracker does.
 func saveCounters(t *testing.T, store *LocalGovernanceStore, remote RemoteUsage) {
 	t.Helper()
-	require.NoError(t, store.GetLimitCounterDumper(t.Context(), remote)(t.Context()))
+	require.NoError(t, store.GetLimitCounterDumper(t.Context(), remote, nil)(t.Context()))
 }
 
 // restart forgets every counter and loads the saved ones, as a node that starts again does.
@@ -80,6 +80,8 @@ func TestSavedCountersSurviveARestart(t *testing.T) {
 		store.ChargeLimits(t.Context(), []schemas.Limit{owner}, CounterUsage{Cost: 1.25, Tokens: 10, Requests: 1})
 		store.ChargeLimits(t.Context(), []schemas.Limit{held}, CounterUsage{Cost: 5, Tokens: 1 << 60, Requests: 2})
 		ownerState, heldState := counterOf(t, store, "w", owner.Ref()), counterOf(t, store, "w", held.Ref())
+		// Everything loaded came from the row, so none of it is the node's own.
+		ownerState.LastDBUsage, heldState.LastDBUsage = ownerState.TotalUsage, heldState.TotalUsage
 		saveCounters(t, store, nil)
 		restart(t, store)
 
@@ -95,7 +97,7 @@ func TestSavedCountersSurviveARestart(t *testing.T) {
 
 		// What other nodes counted is saved with this node's usage, and is not added to what it holds.
 		store.ChargeLimits(t.Context(), []schemas.Limit{owner}, CounterUsage{Cost: 1})
-		saveCounters(t, store, func(key CounterKey) CounterUsage {
+		saveCounters(t, store, func(key CounterKey, _ int64) CounterUsage {
 			if !schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
 				return CounterUsage{}
 			}
@@ -370,7 +372,7 @@ func TestASaveLocksOnlyTheCountersItChangesOnPostgres(t *testing.T) {
 			changed: []string{"b"},
 		},
 		"only another node charged a consumer": {
-			remote: func(key CounterKey) CounterUsage {
+			remote: func(key CounterKey, _ int64) CounterUsage {
 				if key.ConsumerID == "c" {
 					return CounterUsage{Cost: 1}
 				}
@@ -411,7 +413,7 @@ func TestASaveLocksOnlyTheCountersItChangesOnPostgres(t *testing.T) {
 				for _, row := range rows {
 					want := counterOf(t, store, "w", schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: row.ConsumerID}).TotalUsage.Cost
 					if tc.remote != nil {
-						want += tc.remote(key(row.ConsumerID)).Cost
+						want += tc.remote(key(row.ConsumerID), 0).Cost
 					}
 					require.Equal(t, want, row.Cost, "the saved usage of %s", row.ConsumerID)
 				}
@@ -437,7 +439,7 @@ func TestWritersOfTheSameCountersDoNotDeadlockOnPostgres(t *testing.T) {
 			for _, id := range ids {
 				holdCounter(store, key(id), CounterState{TotalUsage: CounterUsage{Cost: 3}, Start: unixNanos(time.Now()), ResetAt: unixNanos(time.Now())})
 			}
-			return store.GetLimitCounterDumper(t.Context(), nil)
+			return store.GetLimitCounterDumper(t.Context(), nil, nil)
 		},
 		"the clean-up of a removed window": func(t *testing.T, store *LocalGovernanceStore) func(context.Context) error {
 			putLimit(t, store, configstoreTables.TableLimit{ID: "l"})
@@ -461,7 +463,7 @@ func TestWritersOfTheSameCountersDoNotDeadlockOnPostgres(t *testing.T) {
 			// writeLimitCounters skips a deadlock it met, so the transaction's own result is what tells.
 			results := &txResults{counterDB: counterDB{db: db}}
 			saver.configStore = results
-			save, write := saver.GetLimitCounterDumper(t.Context(), nil), second(t, other)
+			save, write := saver.GetLimitCounterDumper(t.Context(), nil, nil), second(t, other)
 
 			blocker := db.Begin()
 			require.NoError(t, blocker.Error)
@@ -532,7 +534,7 @@ func TestASaveThatFailedIsRepeatedByTheNext(t *testing.T) {
 					failed = true
 					return tc.fail
 				}}
-				err := store.GetLimitCounterDumper(t.Context(), nil)(t.Context())
+				err := store.GetLimitCounterDumper(t.Context(), nil, nil)(t.Context())
 				if tc.saved > 0 {
 					require.NoError(t, err)
 				} else {

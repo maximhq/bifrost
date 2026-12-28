@@ -220,7 +220,7 @@ func TestStatusReadsTheFullestWindow(t *testing.T) {
 	store.AddLimitStatus(status, limits, nil)
 	require.Equal(t, BudgetAndRateLimitStatus{BudgetPercentUsed: 50, RateLimitTokenPercentUsed: 40, RateLimitRequestPercentUsed: 20}, *status)
 
-	store.AddLimitStatus(status, limits, func(key CounterKey) CounterUsage {
+	store.AddLimitStatus(status, limits, func(key CounterKey, _ int64) CounterUsage {
 		if key.WindowID != "wide" {
 			return CounterUsage{}
 		}

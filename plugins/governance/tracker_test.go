@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"fmt"
+	"iter"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -565,7 +566,7 @@ func (s *cleanupOrderingStore) ResetExpiredBudgetsInMemory(context.Context, bool
 func (s *cleanupOrderingStore) ResetExpiredCounters() []CounterKey { return nil }
 
 // GetLimitCounterDumper returns a writer that saves nothing, so the cleanup ordering is all the test observes.
-func (s *cleanupOrderingStore) GetLimitCounterDumper(context.Context, RemoteUsage) func(context.Context) error {
+func (s *cleanupOrderingStore) GetLimitCounterDumper(context.Context, RemoteUsage, iter.Seq[CounterKey]) func(context.Context) error {
 	return func(context.Context) error { return nil }
 }
 

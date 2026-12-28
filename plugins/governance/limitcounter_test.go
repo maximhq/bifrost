@@ -247,8 +247,7 @@ func TestAPeriodChangeKeepsUsageAsABudgetDoes(t *testing.T) {
 					store.ResetExpiredCounters()
 					want, _ := store.budgetUsage.Get(tc.id)
 					held := counterOf(t, store, tc.id, schemas.LimitRef{})
-					limit, w, _ := store.limitOfWindow(tc.id)
-					got := counterAt(limit, w, w.CreatedAt, &held, now)
+					got := store.currentCounter(CounterKey{WindowID: tc.id}, &held, now)
 					require.Equal(t, want.Usage[BudgetSlot].Dollars(), got.TotalUsage.Cost, what)
 					require.Equal(t, want.LastReset[BudgetSlot], got.Start, what)
 				}
@@ -423,7 +422,7 @@ func TestConsumersOfOneLimitCountApart(t *testing.T) {
 		require.Equal(t, tc.want, decision, tc.consumer.ConsumerID)
 	}
 	for want, others := range map[Decision]CounterUsage{DecisionTokenLimited: {Cost: 9, Tokens: 99}, DecisionBudgetExceeded: {Cost: 9}} {
-		decision, _ := store.CheckLimits(ctx, limitsFor(ben), func(key CounterKey) CounterUsage {
+		decision, _ := store.CheckLimits(ctx, limitsFor(ben), func(key CounterKey, _ int64) CounterUsage {
 			if key != counterKey(key.WindowID, ben) {
 				return CounterUsage{}
 			}
@@ -563,6 +562,53 @@ func TestConcurrentChargesAndResetsLoseNoUsage(t *testing.T) {
 	for _, consumer := range consumers {
 		require.Equal(t, CounterUsage{Cost: 3200, Tokens: 6400, Requests: 3200}, counterOf(t, store, "w", consumer).TotalUsage, "the ended period's usage is gone and no charge is lost")
 	}
+}
+
+// Once a new period or a Reset Usage clears a counter loaded from its saved row, all it counts is the
+// node's own.
+func TestAClearedCounterHoldsNothingOfItsSavedRow(t *testing.T) {
+	now := time.Now()
+	saved := CounterUsage{Cost: 9, Tokens: 90, Requests: 3}
+	for name, tc := range map[string]struct {
+		start   time.Time
+		resetAt *time.Time
+	}{
+		"new period":  {now.Add(-48 * time.Hour), nil},
+		"reset usage": {now.Add(-time.Hour), &now},
+	} {
+		store := newStandaloneStore(t)
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{
+			ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0), CreatedAt: now.Add(-time.Hour), UsageResetAt: tc.resetAt,
+		})
+		holdCounter(store, CounterKey{WindowID: "w"}, CounterState{TotalUsage: saved, LastDBUsage: saved, Start: tc.start.UnixNano(), ResetAt: tc.start.UnixNano()})
+		charged := CounterUsage{Cost: 1, Tokens: 10, Requests: 1}
+		store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, charged)
+		st := counterOf(t, store, "w", schemas.LimitRef{})
+		require.Equal(t, charged, st.TotalUsage, name)
+		require.Equal(t, charged, st.OwnUsage(), name)
+	}
+}
+
+// A change made in one step starts from the counter as it counts now: usage of an ended period is gone, a
+// counter nobody charged is zero, and a window or consumer that is gone gets none.
+func TestUpdateLimitCounterStartsFromWhatCountsNow(t *testing.T) {
+	now := time.Now()
+	store := newStandaloneStore(t)
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0), CreatedAt: now.Add(-time.Hour)})
+	addOne := func(st CounterState) CounterState { st.TotalUsage.Cost++; return st }
+	key := CounterKey{WindowID: "w"}
+	require.True(t, store.UpdateLimitCounter(key, addOne))
+	require.Equal(t, 1.0, counterOf(t, store, "w", schemas.LimitRef{}).TotalUsage.Cost, "no counter yet")
+
+	holdCounter(store, key, CounterState{TotalUsage: CounterUsage{Cost: 9}, Start: now.Add(-48 * time.Hour).UnixNano()})
+	require.True(t, store.UpdateLimitCounter(key, addOne))
+	st := counterOf(t, store, "w", schemas.LimitRef{})
+	require.Equal(t, 1.0, st.TotalUsage.Cost, "the ended period's usage")
+	require.Greater(t, st.Start, now.Add(-25*time.Hour).UnixNano())
+
+	require.False(t, store.UpdateLimitCounter(key, func(st CounterState) CounterState { return st }), "nothing changed")
+	require.False(t, store.UpdateLimitCounter(CounterKey{WindowID: "gone"}, addOne))
+	require.False(t, store.UpdateLimitCounter(CounterKey{WindowID: "w", ConsumerType: "assignment", ConsumerID: "gone"}, addOne))
 }
 
 // BenchmarkLimitWindows compares a check and a charge of one monthly limit capping all three units with
