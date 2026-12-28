@@ -1,0 +1,2 @@
+- fix: Gemini Decision models on Vertex are no longer emulated now that Vertex serves them natively
+- chore: upgraded core to v1.22.0 and framework to v1.19.0

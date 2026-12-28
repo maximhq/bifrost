@@ -1,1 +1,4 @@
 - feat: a log row of a request left out of budgets and rate limits carries `usage_not_charged: true` in its metadata; a caller-supplied key of that name is dropped
+- feat: safeguard review scores are written to the generation's log row
+- fix: error-path billing prices partial usage with the attempt's resolved alias
+- chore: upgraded core to v1.22.0 and framework to v1.19.0
