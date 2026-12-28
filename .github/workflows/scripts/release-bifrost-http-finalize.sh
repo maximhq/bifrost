@@ -88,7 +88,7 @@ echo "🏷️ Creating tag: $TAG_NAME"
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 git tag "$TAG_NAME" -m "Release transports v$VERSION" -m "$CHANGELOG_BODY"
-bash .github/workflows/scripts/publish-tag.sh "$TAG_NAME"
+git push origin "$TAG_NAME"
 
 # Create GitHub release
 TITLE="Bifrost HTTP v$VERSION"

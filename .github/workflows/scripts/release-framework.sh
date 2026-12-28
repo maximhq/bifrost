@@ -138,7 +138,7 @@ if git rev-parse --verify "$TAG_NAME" >/dev/null 2>&1; then
   echo "Tag $TAG_NAME already exists; skipping tag creation."
 else
   git tag "$TAG_NAME" -m "Release framework $VERSION" -m "$CHANGELOG_BODY"
-  bash .github/workflows/scripts/publish-tag.sh "$TAG_NAME"
+  git push origin "$TAG_NAME"
 fi
 
 # Create GitHub release
