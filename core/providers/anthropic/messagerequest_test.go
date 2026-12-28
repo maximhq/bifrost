@@ -235,3 +235,51 @@ func TestAnthropicMessageRequestBenchmarkPayloadsAreValid(t *testing.T) {
 		}
 	}
 }
+
+// An explicit max_tokens of 0 is a prompt-cache pre-warm and must reach the provider as 0,
+// while an omitted or null max_tokens still falls back to the model's output budget.
+// MaxTokens is a plain int, so the decoder records whether a non-null max_tokens was sent
+// (matching the key case-insensitively, as the decoder does, and across duplicate keys).
+func TestAnthropicMessageRequestMaxTokensSent(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		wantSent    bool
+		wantMax     int
+		wantOutputs *int
+	}{
+		{name: "omitted", body: `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "null", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "zero", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantOutputs: ptrInt(0)},
+		{name: "positive", body: `{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantMax: 64, wantOutputs: ptrInt(64)},
+		{name: "uppercase_key", body: `{"model":"claude-sonnet-4-5","MAX_TOKENS":0,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantOutputs: ptrInt(0)},
+		{name: "null_then_value_duplicate", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantMax: 32, wantOutputs: ptrInt(32)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var req AnthropicMessageRequest
+			if err := sonic.Unmarshal([]byte(tc.body), &req); err != nil {
+				t.Fatalf("unmarshal request: %v", err)
+			}
+			if req.maxTokensSent != tc.wantSent {
+				t.Errorf("maxTokensSent = %v, want %v", req.maxTokensSent, tc.wantSent)
+			}
+			if req.MaxTokens != tc.wantMax {
+				t.Errorf("MaxTokens = %d, want %d", req.MaxTokens, tc.wantMax)
+			}
+			bifrostReq := req.ToBifrostResponsesRequest(nil)
+			var got *int
+			if bifrostReq.Params != nil {
+				got = bifrostReq.Params.MaxOutputTokens
+			}
+			switch {
+			case tc.wantOutputs == nil && got != nil:
+				t.Errorf("MaxOutputTokens = %d, want unset", *got)
+			case tc.wantOutputs != nil && (got == nil || *got != *tc.wantOutputs):
+				t.Errorf("MaxOutputTokens = %v, want %d", got, *tc.wantOutputs)
+			}
+		})
+	}
+}
+
+func ptrInt(v int) *int { return &v }

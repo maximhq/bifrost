@@ -334,6 +334,19 @@ if (initial.content?.length > 0) {
 
 The Anthropic integration supports all features that are available in both the Anthropic SDK and Bifrost core functionality. If the Anthropic SDK supports a feature and Bifrost supports it, the integration will work seamlessly.
 
+### `max_tokens` and request validation
+
+On `/anthropic/v1/messages`:
+
+| Request | Result |
+|---|---|
+| `max_tokens` omitted or `null` | Accepted. Bifrost fills in the model's default output budget. |
+| `max_tokens: 0` | Sent to Anthropic as `0`. This is Anthropic's prompt-cache pre-warm: the response has empty `content` and `usage.output_tokens` of `0`. Anthropic itself refuses `0` together with `stream: true` or thinking, and Bifrost relays that error. |
+| `max_tokens` below `0` | Refused by Bifrost with a `400` `invalid_request_error`. |
+| `messages` empty or missing | Refused by Bifrost with a `400` `invalid_request_error`. |
+
+Bifrost does not check message roles. The provider rejects roles it does not accept.
+
 ---
 
 ## Next Steps

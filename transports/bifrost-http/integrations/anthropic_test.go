@@ -1192,33 +1192,37 @@ func TestAnthropicMessagesStreamDeclaresItsCleanup(t *testing.T) {
 	require.NotZero(t, streaming, "expected at least one streaming Anthropic messages route")
 }
 
-// TestAnthropicMessagesShortCircuit_Validation verifies that malformed
-// /v1/messages requests are rejected with a 400 invalid_request_error instead of
-// being defaulted (max_tokens), surfacing as an untyped server error (empty
-// messages), or having their role coerced downstream.
+// TestAnthropicMessagesShortCircuit_Validation verifies that /v1/messages requests
+// that never reach Anthropic as sent are rejected with a 400 invalid_request_error: a
+// negative max_tokens (otherwise replaced by the model's full output budget) and an
+// empty messages array (otherwise an untyped server error). max_tokens 0 is a valid
+// cache pre-warm and passes through, thread-continue requests keep their own error
+// code, and message roles are left to the provider.
 func TestAnthropicMessagesShortCircuit_Validation(t *testing.T) {
 	cases := []struct {
 		name         string
 		path         string
 		body         string
 		largePayload bool
-		wantMessage  string // empty means the request must pass through
+		wantMessage  string // empty means the request must pass through, unless wantCode is set
+		wantCode     string // a handled request must carry this error.details.error_code
 	}{
 		{name: "valid_request", body: `{"model":"claude-sonnet-4-5","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`},
 		{name: "max_tokens_omitted_is_allowed", body: `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`},
 		{name: "max_tokens_null_is_treated_as_omitted", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}`},
-		{name: "max_tokens_null_then_negative_duplicate_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 1"},
+		{name: "max_tokens_null_then_negative_duplicate_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 0"},
 		{name: "max_tokens_one_is_allowed", body: `{"model":"claude-sonnet-4-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`},
-		{name: "max_tokens_zero_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 1"},
-		{name: "max_tokens_negative_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 1"},
+		{name: "max_tokens_zero_is_a_cache_prewarm", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "max_tokens_negative_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 0"},
+		{name: "max_tokens_negative_uppercase_key_rejected", body: `{"model":"claude-sonnet-4-5","MAX_TOKENS":-5,"messages":[{"role":"user","content":"hi"}]}`, wantMessage: "max_tokens: Input should be greater than or equal to 0"},
 		{name: "empty_messages_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[]}`, wantMessage: "messages: at least one message is required"},
 		{name: "missing_messages_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":16}`, wantMessage: "messages: at least one message is required"},
 		{name: "empty_messages_with_system_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":16,"system":"be brief","messages":[]}`, wantMessage: "messages: at least one message is required"},
-		{name: "unknown_role_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"x"}]}`, wantMessage: "messages.1.role: Input should be 'user' or 'assistant'"},
-		{name: "developer_role_rejected", body: `{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"developer","content":"x"}]}`, wantMessage: "messages.0.role: Input should be 'user' or 'assistant'"},
+		{name: "thread_continue_with_empty_messages_keeps_thread_error_code", body: `{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[],"thread":{"type":"continue"}}`, wantCode: "thread_unsupported_request"},
+		{name: "unknown_role_is_left_to_the_provider", body: `{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"x"}]}`},
 		{name: "mid_conversation_system_role_allowed", body: `{"model":"claude-opus-4-8","max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"system","content":"be brief"},{"role":"user","content":"again"}]}`},
-		{name: "large_payload_not_validated", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[]}`, largePayload: true},
-		{name: "count_tokens_path_not_validated", path: "/anthropic/v1/messages/count_tokens", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[]}`},
+		{name: "large_payload_not_validated", body: `{"model":"claude-sonnet-4-5","max_tokens":-5,"messages":[]}`, largePayload: true},
+		{name: "count_tokens_path_not_validated", path: "/anthropic/v1/messages/count_tokens", body: `{"model":"claude-sonnet-4-5","max_tokens":-5,"messages":[]}`},
 	}
 
 	for _, tc := range cases {
@@ -1245,14 +1249,14 @@ func TestAnthropicMessagesShortCircuit_Validation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if tc.wantMessage == "" {
+			if tc.wantMessage == "" && tc.wantCode == "" {
 				if handled {
 					t.Fatalf("expected request to pass through, got %d: %s", reqCtx.Response.StatusCode(), reqCtx.Response.Body())
 				}
 				return
 			}
 			if !handled {
-				t.Fatalf("expected request to be rejected with %q", tc.wantMessage)
+				t.Fatalf("expected request to be rejected with %q%s", tc.wantMessage, tc.wantCode)
 			}
 			if got := reqCtx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
 				t.Errorf("expected 400, got %d", got)
@@ -1264,16 +1268,80 @@ func TestAnthropicMessagesShortCircuit_Validation(t *testing.T) {
 			if got := gjson.GetBytes(body, "error.type").String(); got != "invalid_request_error" {
 				t.Errorf("expected error.type invalid_request_error, got %q", got)
 			}
-			if got := gjson.GetBytes(body, "error.message").String(); got != tc.wantMessage {
-				t.Errorf("expected message %q, got %q", tc.wantMessage, got)
+			if tc.wantMessage != "" {
+				if got := gjson.GetBytes(body, "error.message").String(); got != tc.wantMessage {
+					t.Errorf("expected message %q, got %q", tc.wantMessage, got)
+				}
+			}
+			if tc.wantCode != "" {
+				if got := gjson.GetBytes(body, "error.details.error_code").String(); got != tc.wantCode {
+					t.Errorf("expected error_code %q, got %q (body %s)", tc.wantCode, got, body)
+				}
 			}
 		})
 	}
 }
 
+// TestAnthropicMessagesMaxTokensZeroReachesUpstream verifies that an explicit
+// max_tokens of 0 (a prompt-cache pre-warm) is carried through the conversion to
+// the upstream Anthropic body instead of being replaced by the model's output
+// budget, for a Claude Code client and a plain SDK client alike, while an omitted
+// max_tokens is still defaulted.
+func TestAnthropicMessagesMaxTokensZeroReachesUpstream(t *testing.T) {
+	var convert func(*schemas.BifrostContext, interface{}) (*schemas.BifrostRequest, error)
+	for _, route := range createAnthropicMessagesRouteConfig("", nil) {
+		if route.Path == "/v1/messages" {
+			convert = route.RequestConverter
+		}
+	}
+	if convert == nil {
+		t.Fatal("no /v1/messages request converter")
+	}
+	const system = `"system":[{"type":"text","text":"You are a helpful assistant.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"}]`
+	for _, ua := range []struct{ name, value string }{
+		{"claude_code", "claude-cli/2.1.0 (external, cli)"},
+		{"plain_sdk", "Anthropic/Python 0.40.0"},
+	} {
+		for _, tc := range []struct {
+			name string
+			body string
+			want func(maxTokens gjson.Result) bool
+		}{
+			{"zero", `{"model":"anthropic/claude-sonnet-4-5","max_tokens":0,` + system + `}`, func(r gjson.Result) bool { return r.Exists() && r.Int() == 0 }},
+			{"zero_uppercase_key", `{"model":"anthropic/claude-sonnet-4-5","MAX_TOKENS":0,` + system + `}`, func(r gjson.Result) bool { return r.Exists() && r.Int() == 0 }},
+			{"omitted_is_defaulted", `{"model":"anthropic/claude-sonnet-4-5",` + system + `}`, func(r gjson.Result) bool { return r.Int() > 0 }},
+			{"null_is_defaulted", `{"model":"anthropic/claude-sonnet-4-5","max_tokens":null,` + system + `}`, func(r gjson.Result) bool { return r.Int() > 0 }},
+		} {
+			t.Run(ua.name+"/"+tc.name, func(t *testing.T) {
+				req := &anthropic.AnthropicMessageRequest{}
+				if err := sonic.Unmarshal([]byte(tc.body), req); err != nil {
+					t.Fatalf("failed to parse request body: %v", err)
+				}
+				bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				bifrostCtx.SetValue(schemas.BifrostContextKeyUserAgent, ua.value)
+				bifrostReq, err := convert(bifrostCtx, req)
+				if err != nil {
+					t.Fatalf("conversion failed: %v", err)
+				}
+				upstream, err := anthropic.ToAnthropicResponsesRequest(bifrostCtx, bifrostReq.ResponsesRequest)
+				if err != nil {
+					t.Fatalf("upstream conversion failed: %v", err)
+				}
+				body, err := sonic.Marshal(upstream)
+				if err != nil {
+					t.Fatalf("marshal failed: %v", err)
+				}
+				if got := gjson.GetBytes(body, "max_tokens"); !tc.want(got) {
+					t.Errorf("unexpected upstream max_tokens %q in %s", got.Raw, body)
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkAnthropicMessagesShortCircuit measures the /v1/messages validation
 // short circuit on a valid request (positive and omitted max_tokens) over a short
-// and a long conversation. A positive max_tokens must not touch the raw body.
+// and a long conversation. No case reads the raw body.
 func BenchmarkAnthropicMessagesShortCircuit(b *testing.B) {
 	build := func(messages int, maxTokens string) string {
 		var sb strings.Builder

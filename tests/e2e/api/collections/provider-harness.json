@@ -405382,7 +405382,7 @@
       "description": "Pins how /anthropic/v1/messages handles the request shapes Anthropic's Messages API treats specially.\n\nBug (#7917): a sent max_tokens of 0 was dropped on conversion and replaced on egress with the model's full output budget (a cache pre-warm became the most expensive generation, returned 200 with content), a negative max_tokens was replaced the same way, and an empty messages array surfaced as an untyped api_error (which SDKs retry). Anthropic accepts max_tokens 0 as a prompt-cache pre-warm, so 0 now reaches Anthropic as sent, while a negative max_tokens and an empty messages array are refused at the integration edge with 400 invalid_request_error.\n\nCases: max_tokens 0 with cache_control on the system block (200, empty content, usage.output_tokens 0), max_tokens -5 with stream true (must be a JSON 400, not an SSE stream), and an empty messages array (400). The first case is red before the fix (content is generated) and the other two are red before the fix too (200 or a non-invalid_request_error type); all are green after. The pre-warm case sends no generation tokens.",
       "item": [
         {
-          "name": "anthropic/claude-haiku-4-5 /anthropic/v1/messages max_tokens 0 cache pre-warm passes through and returns no output - #7917",
+          "name": "[NO-CONTENT] anthropic/claude-haiku-4-5 /anthropic/v1/messages max_tokens 0 cache pre-warm passes through and returns no output - #7917",
           "event": [
             {
               "listen": "test",

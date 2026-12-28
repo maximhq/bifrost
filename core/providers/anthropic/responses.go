@@ -5056,7 +5056,9 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 		params.ExtraParams["fallback_credit_token"] = *req.FallbackCreditToken
 	}
 
-	if req.MaxTokens > 0 {
+	// An explicit max_tokens of 0 is a prompt-cache pre-warm and must reach the provider
+	// as 0; only an omitted max_tokens falls back to the model's output budget on egress.
+	if req.MaxTokens > 0 || (req.MaxTokens == 0 && req.maxTokensSent) {
 		params.MaxOutputTokens = &req.MaxTokens
 	}
 	if req.Temperature != nil {
