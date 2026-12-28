@@ -708,6 +708,52 @@ func TestToBifrostResponsesResponseThinkingOrderByModelID(t *testing.T) {
 	}
 }
 
+// chatAssistantTurn is what one assistant Chat message carries, in a comparable form.
+type chatAssistantTurn struct {
+	text       string
+	callIDs    []string
+	signatures []string
+}
+
+// chatAssistantTurns lists every assistant message with its text, tool call ids and
+// reasoning detail signatures.
+func chatAssistantTurns(t *testing.T, messages []schemas.ChatMessage) []chatAssistantTurn {
+	t.Helper()
+	var turns []chatAssistantTurn
+	for _, m := range messages {
+		if m.Role != schemas.ChatMessageRoleAssistant {
+			continue
+		}
+		if m.ChatAssistantMessage == nil {
+			t.Fatalf("assistant message without an assistant body: %+v", m)
+		}
+		var turn chatAssistantTurn
+		if m.Content != nil {
+			if m.Content.ContentStr != nil {
+				turn.text = *m.Content.ContentStr
+			}
+			for _, block := range m.Content.ContentBlocks {
+				if block.Text != nil {
+					turn.text += *block.Text
+				}
+			}
+		}
+		for _, call := range m.ChatAssistantMessage.ToolCalls {
+			if call.ID == nil {
+				t.Fatalf("tool call without an id: %+v", call)
+			}
+			turn.callIDs = append(turn.callIDs, *call.ID)
+		}
+		for _, d := range m.ChatAssistantMessage.ReasoningDetails {
+			if d.Signature != nil {
+				turn.signatures = append(turn.signatures, *d.Signature)
+			}
+		}
+		turns = append(turns, turn)
+	}
+	return turns
+}
+
 // The Responses->Chat fallback buffers each reasoning item and attaches it to the next
 // assistant message it flushes. Placement is per Chat message, not per run: the tool call
 // that precedes a run is still buffered when the run arrives, so the run rides on the
@@ -716,22 +762,12 @@ func TestInterleavedThinkingOutputToChatMessagesAttachesRunsToFlushingMessage(t 
 	resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-opus-5-5", Content: interleavedThinkingTurn()}
 	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output, nil)
 
-	var sigs [][]string
-	for _, m := range chat {
-		if m.Role != schemas.ChatMessageRoleAssistant || m.ChatAssistantMessage == nil {
-			continue
-		}
-		var run []string
-		for _, d := range m.ChatAssistantMessage.ReasoningDetails {
-			if d.Signature != nil {
-				run = append(run, *d.Signature)
-			}
-		}
-		sigs = append(sigs, run)
+	want := []chatAssistantTurn{
+		{text: "x0", callIDs: []string{"toolu_0"}, signatures: []string{"sig-1"}},
+		{text: "x1", callIDs: []string{"toolu_1", "toolu_2"}, signatures: []string{"sig-2"}},
 	}
-	want := [][]string{{"sig-1"}, {"sig-2"}}
-	if !reflect.DeepEqual(sigs, want) {
-		t.Fatalf("signatures per assistant message = %v, want %v", sigs, want)
+	if got := chatAssistantTurns(t, chat); !reflect.DeepEqual(got, want) {
+		t.Fatalf("assistant messages:\n got  %+v\n want %+v", got, want)
 	}
 }
 
