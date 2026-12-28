@@ -59,11 +59,8 @@ Store credentials securely. Never commit them to version control or expose them 
 ### Step 1: Login to Registry
 
 ```bash
-# Using the JSON key file
+# The key goes in on stdin, so it reaches no command line
 cat bifrost-credentials.json | docker login -u _json_key --password-stdin https://REGION-docker.pkg.dev
-
-# Or using the password directly
-docker login -u _json_key -p "$(cat bifrost-credentials.json)" https://REGION-docker.pkg.dev
 ```
 
 ### Step 2: Pull the Image
@@ -96,21 +93,55 @@ kubectl create namespace bifrost
 <Tabs>
 <Tab title="From JSON Key File">
 ```bash
-kubectl create secret docker-registry bifrost-pull-secret \
-  --docker-server=REGION-docker.pkg.dev \
-  --docker-username=_json_key \
-  --docker-password="$(cat bifrost-credentials.json)" \
-  --namespace=bifrost
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='REGION-docker.pkg.dev'
+  auth="$( { printf '%s:' '_json_key'; cat bifrost-credentials.json; } | base64 | tr -d '\n' )"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  # The auth must hold more than the user name, or the key was empty.
+  [ "$auth" != "$(printf '%s:' '_json_key' | base64 | tr -d '\n')" ] \
+    || { echo "no registry key was read for $server" >&2; exit 1; }
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic bifrost-pull-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson \
+    --namespace=bifrost
+)
 ```
 </Tab>
 <Tab title="From Base64 Key">
 ```bash
-# If you received a base64-encoded key
-kubectl create secret docker-registry bifrost-pull-secret \
-  --docker-server=REGION-docker.pkg.dev \
-  --docker-username=_json_key \
-  --docker-password="$(echo 'BASE64_ENCODED_KEY' | base64 -d)" \
-  --namespace=bifrost
+# If you received a base64-encoded key, save it to bifrost-credentials.b64 first
+# Writes the pull Secret's .dockerconfigjson in a private directory: the
+# key goes to base64 on stdin, so it reaches no command line, and no docker
+# login or credential helper is involved. The directory is removed on exit.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='REGION-docker.pkg.dev'
+  auth="$( { printf '%s:' '_json_key'; base64 -d < bifrost-credentials.b64; } | base64 | tr -d '\n' )"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  # The auth must hold more than the user name, or the key was empty.
+  [ "$auth" != "$(printf '%s:' '_json_key' | base64 | tr -d '\n')" ] \
+    || { echo "no registry key was read for $server" >&2; exit 1; }
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic bifrost-pull-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson \
+    --namespace=bifrost
+)
 ```
 </Tab>
 <Tab title="Using YAML">
@@ -450,15 +481,28 @@ cat new-credentials.json | docker login -u _json_key --password-stdin https://RE
 ### Update Kubernetes Secret
 
 ```bash
-# Delete old secret
-kubectl delete secret bifrost-pull-secret -n bifrost
-
-# Create new secret
-kubectl create secret docker-registry bifrost-pull-secret \
-  --docker-server=REGION-docker.pkg.dev \
-  --docker-username=_json_key \
-  --docker-password="$(cat new-credentials.json)" \
-  --namespace=bifrost
+# Replace the Secret in place: the new one is built and checked first, and
+# kubectl apply swaps it, so a failed step leaves the working Secret serving
+# pulls.
+(
+  set -euo pipefail
+  umask 077
+  workdir="$(mktemp -d)" || exit 1
+  [ -d "$workdir" ] || exit 1
+  trap 'rm -rf "$workdir"' EXIT
+  server='REGION-docker.pkg.dev'
+  auth="$( { printf '%s:' '_json_key'; cat new-credentials.json; } | base64 | tr -d '\n' )"
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$server" "$auth" >"$workdir/config.json"
+  # The auth must hold more than the user name, or the key was empty.
+  [ "$auth" != "$(printf '%s:' '_json_key' | base64 | tr -d '\n')" ] \
+    || { echo "no registry key was read for $server" >&2; exit 1; }
+  grep -q "\"$server\":{\"auth\":\"[^\"]" "$workdir/config.json" \
+    || { echo "the pull Secret file holds no auth for $server" >&2; exit 1; }
+  kubectl create secret generic bifrost-pull-secret \
+    --from-file=.dockerconfigjson="$workdir/config.json" \
+    --type=kubernetes.io/dockerconfigjson \
+    --namespace=bifrost --dry-run=client -o yaml | kubectl apply -f -
+)
 
 # Restart deployment to pick up new secret
 kubectl rollout restart deployment/bifrost -n bifrost
@@ -469,8 +513,8 @@ kubectl rollout restart deployment/bifrost -n bifrost
 ### Test Docker Authentication
 
 ```bash
-# Verify login
-docker login -u _json_key -p "$(cat bifrost-credentials.json)" https://REGION-docker.pkg.dev
+# Verify login (the key goes in on stdin)
+cat bifrost-credentials.json | docker login -u _json_key --password-stdin https://REGION-docker.pkg.dev
 
 # Test pull
 docker pull REGION-docker.pkg.dev/BIFROST_PROJECT/YOUR_HUB_SLUG/bifrost:latest

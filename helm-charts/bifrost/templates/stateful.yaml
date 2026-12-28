@@ -31,6 +31,10 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if or (eq (include "bifrost.postgresql.chartSecret" .) "true") (eq (include "bifrost.redis.chartSecret" .) "true") }}
+        {{- /* The passwords are not in the ConfigMap, so the chart's Secrets roll the pods. */}}
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -124,6 +128,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.postgresql.auth.existingSecret }}
                   key: {{ .Values.postgresql.auth.passwordKey | default "password" }}
+            {{- else if eq (include "bifrost.postgresql.chartSecret" .) "true" }}
+            - name: BIFROST_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bifrost.fullname" . }}-postgresql
+                  key: password
             {{- end }}
             {{- /* Separate logs-store PostgreSQL password from existing secret. Only inject when the logs store is enabled and resolves to postgres, mirroring the config block. */ -}}
             {{- $logsStoreType := .Values.storage.logsStore.type | default .Values.storage.mode }}
@@ -141,6 +151,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.vectorStore.redis.external.existingSecret }}
                   key: {{ .Values.vectorStore.redis.external.passwordKey | default "password" }}
+            {{- else if eq (include "bifrost.redis.bundledAuth" .) "true" }}
+            - name: BIFROST_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bifrost.redis.secretName" . }}
+                  key: {{ include "bifrost.redis.secretKey" . }}
             {{- end }}
             {{- /* pgvector password from existing secret, for its external database */ -}}
             {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") (dig "pgvector" "external" "enabled" false .Values.vectorStore) (dig "pgvector" "external" "existingSecret" "" .Values.vectorStore) }}
