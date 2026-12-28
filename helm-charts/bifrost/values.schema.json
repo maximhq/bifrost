@@ -6359,7 +6359,7 @@
                   "type": "string",
                   "enum": ["json", "parquet"],
                   "default": "json",
-                  "description": "Encoding of offloaded log payload objects; parquet is supported on s3 and azure"
+                  "description": "Encoding of offloaded log payload objects; parquet is supported on s3, r2 and azure"
                 },
                 "compression": {
                   "type": "string",
