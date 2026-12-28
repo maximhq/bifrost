@@ -571,9 +571,8 @@ func (l *passthroughTestLogger) LogHTTPRequest(level schemas.LogLevel, msg strin
 }
 
 // AWS SDK clients pointed at the /bedrock integration call the read-only control-plane listings on the
-// same base URL as the runtime APIs (Claude Code calls ListInferenceProfiles at startup). They are
-// forwarded to the control-plane host and no other (the key's runtime endpoints are closed), query
-// string included, and AWS's JSON comes back untouched.
+// same base URL as the runtime APIs. They are forwarded to the control-plane host and no other (the
+// key's runtime endpoints are closed), query string included, and AWS's JSON comes back untouched.
 func TestBedrockPassthroughForwardsControlPlaneListings(t *testing.T) {
 	cases := []struct {
 		name, path, query string

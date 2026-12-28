@@ -12797,6 +12797,39 @@ func TestAttemptAliasSkipsLiteralModels(t *testing.T) {
 	}
 }
 
+// BenchmarkAttemptAlias measures the alias lookup each attempt makes. "resolve config" is the lookup
+// alone, what an attempt did before the literal check: a key with no alias for the model reads no
+// context value and allocates nothing more, since the context is read only when an alias matches.
+func BenchmarkAttemptAlias(b *testing.B) {
+	key := schemas.Key{ID: "k1", Aliases: schemas.KeyAliases{"us.fixture.alias-profile": {ModelID: "us.anthropic.claude-sonnet-4-6"}}}
+	plain := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	literal := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	literal.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+	cases := []struct {
+		name  string
+		ctx   *schemas.BifrostContext
+		model string
+	}{
+		{"no alias", plain, "us.anthropic.claude-sonnet-4-6"},
+		{"ordinary alias", plain, "us.fixture.alias-profile"},
+		{"literal alias", literal, "us.fixture.alias-profile"},
+	}
+	for _, tc := range cases {
+		b.Run("resolve config/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = key.Aliases.ResolveConfig(tc.model)
+			}
+		})
+		b.Run("attempt alias/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = attemptAlias(tc.ctx, key, tc.model)
+			}
+		})
+	}
+}
+
 // regionalProvider reports a fixed processing region, as an OpenAI provider pointed
 // at a data residency endpoint does, while serving through the wrapped provider.
 type regionalProvider struct {
