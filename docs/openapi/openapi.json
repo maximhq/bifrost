@@ -59852,20 +59852,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/MoveSessionVirtualKeyResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/MoveSessionVirtualKeyResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/BifrostError"
+                    }
+                  ]
                 }
               }
             }
           },
           "500": {
-            "description": "The move failed. When `error.code` is `saved_not_applied`, the logs already moved and the\n`virtual_key.session_moved` audit event was recorded, but the budget and rate-limit usage\ncould not be adjusted. Replaying the move returns 404, because no rows are left under the\nsource key, so it does not repair the usage. Any other 500 means nothing was moved.\n",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BifrostError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/SavedNotApplied",
+            "description": "The move failed. When `error.code` is `saved_not_applied`, the logs already moved and the\n`virtual_key.session_moved` audit event was recorded, but the budget and rate-limit usage\ncould not be adjusted. Replaying the move does not repair the usage for the rows that\nalready moved: it returns 404 if no new rows have reached the source key since, and\notherwise moves only the rows that arrived after the first attempt. Any other 500 means\nnothing was moved.\n"
           },
           "501": {
             "description": "The configured log store cannot move a session between virtual keys",

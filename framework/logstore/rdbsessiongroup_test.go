@@ -557,6 +557,56 @@ func TestMoveSessionVirtualKeyRewritesLimitListsWhenTheMoveLeavesTheScope(t *tes
 	require.JSONEq(t, `["b-global","b-vk-b"]`, *m1.BudgetIDs, "the stored list follows the move even though the row left the caller's scope")
 }
 
+// conflictAfter returns a query scope that lets the first n statements through untouched and then
+// hides row m2 from every later one. The move reads its rows with the first statement, so the
+// later writes match fewer rows than were read, as they would if another move had taken that row
+// in between.
+func conflictAfter(n int) func(*gorm.DB) *gorm.DB {
+	calls := 0
+	return func(db *gorm.DB) *gorm.DB {
+		calls++
+		if calls <= n {
+			return db
+		}
+		return db.Where("id <> ?", "m2")
+	}
+}
+
+// A row that leaves the source key between the read and a limit-list write refuses the move with
+// ErrSessionMoveConflict and rolls back the list rewrites that already ran.
+func TestMoveSessionVirtualKeyRollsBackWhenAListWriteMatchesNoRow(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	// Statement 1 reads the rows and statement 2 rewrites m1's lists; m2's list write is the third.
+	ctx := queryscope.WithQueryScope(context.Background(), conflictAfter(2))
+	_, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"},
+		LimitsFor: func(provider, model string) (SessionMoveLimits, error) {
+			return SessionMoveLimits{RemoveBudgetIDs: []string{"b-vk-a"}, AddBudgetIDs: []string{"b-vk-b"}}, nil
+		},
+	})
+	require.ErrorIs(t, err, ErrSessionMoveConflict)
+	var m1, m2 Log
+	require.NoError(t, store.db.First(&m1, "id = ?", "m1").Error)
+	require.NoError(t, store.db.First(&m2, "id = ?", "m2").Error)
+	require.Equal(t, "vk-a", *m1.VirtualKeyID, "nothing moved")
+	require.Equal(t, "vk-a", *m2.VirtualKeyID, "nothing moved")
+	require.JSONEq(t, `["b-vk-a","b-team-a","b-global"]`, *m1.BudgetIDs, "m1's list rewrite is rolled back with the failed move")
+}
+
+// With no limit list to rewrite, only the attribution write can notice a row that left the source
+// key: it matches fewer rows than were read, refuses the move and moves nothing.
+func TestMoveSessionVirtualKeyRefusesWhenTheAttributionWriteMatchesFewerRows(t *testing.T) {
+	store, _ := newSessionMoveStore(t)
+	ctx := queryscope.WithQueryScope(context.Background(), conflictAfter(1))
+	_, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
+		SessionID: "sess-move", SourceVirtualKeyID: "vk-a", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"},
+	})
+	require.ErrorIs(t, err, ErrSessionMoveConflict)
+	var count int64
+	require.NoError(t, store.db.Model(&Log{}).Where("parent_request_id = ? AND virtual_key_id = ?", "sess-move", "vk-a").Count(&count).Error)
+	require.Equal(t, int64(2), count, "both rows are still on the source key")
+}
+
 // The cached-read tokens of each moved row are reported, so a rate limit that excludes cached reads
 // can be charged the net figure.
 func TestMoveSessionVirtualKeyReportsCachedReadTokens(t *testing.T) {

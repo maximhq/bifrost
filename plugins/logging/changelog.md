@@ -1,2 +1,2 @@
 - fix: batch jobs created through a key alias are retrieved under the alias and settled under its target
-- [feat]: LogManager.MoveSessionVirtualKey re-attributes a session's logs to another virtual key (#8320) [@jimseiwert](https://github.com/jimseiwert)
+- feat: LogManager.MoveSessionVirtualKey re-attributes a session's logs to another virtual key (#8320) [@jimseiwert](https://github.com/jimseiwert)

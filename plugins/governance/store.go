@@ -1950,7 +1950,7 @@ func (gs *LocalGovernanceStore) VirtualKeyLimitIDs(ctx context.Context, virtualK
 	if !ok {
 		return nil, nil, false
 	}
-	permit := grant.NewPermit(grant.PermitVirtualKey, vk.ID, vk.Name, vk.Active, false, nil, nil)
+	permit := grant.NewPermit(grant.PermitVirtualKey, vk.ID, vk.Name, vk.Active, false)
 	budgets, rateLimits := gs.HolderLimits(ctx, permit)
 	providerBudgets, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
 	modelBudgets, modelRateLimits := gs.PermitModelLimits(ctx, permit, provider, model)

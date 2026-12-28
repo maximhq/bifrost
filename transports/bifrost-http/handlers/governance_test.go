@@ -7726,6 +7726,38 @@ func TestMoveSessionVirtualKey_UsesTheUsageResetEpochNotLastReset(t *testing.T) 
 	assert.Equal(t, 3.0, gov.budgetDeltas["b-vk-b"])
 }
 
+// A limit whose usage reset epoch is zero (rows from before epochs were recorded) has no known cutoff
+// beyond LastReset, so LastReset stands in for it on all three counters: the budget, the token counter
+// and the request counter. A row after it moves, and a row before it was already cleared and stays out.
+func TestMoveSessionVirtualKey_ZeroResetEpochFallsBackToLastResetOnEveryCounter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rowAge     time.Duration
+		wantBudget float64
+		wantRate   RateLimitUsageDelta
+	}{
+		{"row after LastReset moves", 30 * time.Minute, -3, RateLimitUsageDelta{Tokens: -100, Requests: -1}},
+		{"row before LastReset stays out", 12 * time.Hour, 0, RateLimitUsageDelta{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, gov := newSessionMoveFixture([]logstore.SessionMoveRow{openaiRow(time.Now().Add(-tc.rowAge), 3, 100)}, 1)
+			store := h.configStore.(*sessionMoveConfigStore)
+			lastReset := time.Now().Add(-time.Hour)
+			store.budgets["b-vk-a"].LastReset = lastReset
+			store.budgets["b-vk-a"].UsageResetEpoch = 0
+			store.rateLimits["rl-a"].TokenLastReset = lastReset
+			store.rateLimits["rl-a"].TokenUsageResetEpoch = 0
+			store.rateLimits["rl-a"].RequestLastReset = lastReset
+			store.rateLimits["rl-a"].RequestUsageResetEpoch = 0
+
+			ctx := callMoveSession(h, "sess-1", moveBody)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Equal(t, tc.wantBudget, gov.budgetDeltas["b-vk-a"])
+			assert.Equal(t, tc.wantRate, gov.rateLimitDeltas["rl-a"])
+		})
+	}
+}
+
 // A rate limit that excludes cached reads was charged tokens less the cached reads, so that is what
 // leaves it and what joins another such limit; a limit that counts them moves the gross figure.
 func TestMoveSessionVirtualKey_AppliesEachRateLimitsCachedReadPolicy(t *testing.T) {
