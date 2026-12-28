@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -524,7 +525,7 @@ func (m *MCPManager) runPingWithHooks(ctx context.Context, conn *client.Client, 
 		// Use gateCtx so a PreMCPHook's context writes (e.g. BifrostContextKeyMCPExtraHeaders)
 		// reach the transport headerFunc on this ping. See runListToolsWithHooks for details.
 		if pingErr := conn.Ping(gateCtx); pingErr != nil {
-			return nil, pingErr
+			return nil, network.WithoutURL(pingErr)
 		}
 		return &schemas.BifrostMCPResponse{
 			BifrostMCPPingResponse: &schemas.BifrostMCPPingResponse{},
