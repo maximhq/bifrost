@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -703,4 +704,52 @@ func TestAnIdleCounterIsNotWrittenAgain(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A window that starts with the cost of a shorter one is enforced with it: on a node that loads its counter
+// before it holds the window, which counts none of it as its own usage, and after a restart.
+func TestANewWindowCountsOnFromTheCostItStartsWith(t *testing.T) {
+	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	store.configStore = h.configStore
+	id := ""
+	save := func(caps ...configstoreTables.LimitWindowConfig) []string {
+		t.Helper()
+		require.NoError(t, h.configStore.ExecuteTransaction(t.Context(), func(tx *gorm.DB) (err error) {
+			id, err = h.configStore.SaveLimit(t.Context(), tx, "global", "", id, configstore.PlacedLimit{
+				Config: configstoreTables.LimitConfig{Windows: caps}, NewWindowTakesShorterCost: true})
+			return err
+		}))
+		placed, err := h.configStore.GetPlacedLimits(t.Context(), "global", []string{""})
+		require.NoError(t, err)
+		require.Len(t, placed[""], 1)
+		var windows []string
+		for _, w := range placed[""][0].Config.Windows {
+			windows = append(windows, w.ID)
+		}
+		require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", windows))
+		require.NoError(t, store.live.Refresh(t.Context(), []livestore.Ref{{Kind: livestore.KindLimit, ID: id}}))
+		return windows
+	}
+	day := configstoreTables.LimitWindowConfig{Reset: "1d", Cost: schemas.Ptr(10.0)}
+	save(day)
+	limits := []schemas.Limit{{ID: id}}
+	store.ChargeLimits(t.Context(), limits, CounterUsage{Cost: 4, Tokens: 100, Requests: 1})
+	saveCounters(t, store, nil)
+
+	month := save(day, configstoreTables.LimitWindowConfig{Reset: "1M", Cost: schemas.Ptr(5.0)})[1]
+	st := counterOf(t, store, month, schemas.LimitRef{})
+	require.Equal(t, CounterUsage{Cost: 4}, st.TotalUsage)
+	require.Zero(t, st.OwnUsage(), "every node loads it, so none counts it as its own")
+	_, err := store.CheckLimits(t.Context(), limits, nil)
+	require.NoError(t, err)
+
+	store.ChargeLimits(t.Context(), limits, CounterUsage{Cost: 1})
+	require.Empty(t, store.ResetExpiredCounters(), "its first period has only begun")
+	saveCounters(t, store, nil)
+	restart(t, store)
+	require.Equal(t, CounterUsage{Cost: 5}, counterOf(t, store, month, schemas.LimitRef{}).TotalUsage)
+	decision, err := store.CheckLimits(t.Context(), limits, nil)
+	require.Error(t, err)
+	require.Equal(t, DecisionBudgetExceeded, decision)
 }

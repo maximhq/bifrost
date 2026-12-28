@@ -179,3 +179,26 @@ func TestFieldsThatSetLimitsBeforeWindowsAreRefused(t *testing.T) {
 	require.NoError(t, RefuseV2LimitFields([]byte(`{"name":"p","limit":{"calendar_aligned":true}}`), "an access profile"))
 	require.Error(t, RefuseV2LimitFields([]byte(`[]`), "an access profile"), "what is not an object")
 }
+
+// TestACounterCountsSince checks since when a counter's usage counts, which is not always when its period began.
+func TestACounterCountsSince(t *testing.T) {
+	made := time.Date(2026, 5, 20, 10, 0, 0, 0, time.UTC)
+	before, after, never := made.Add(-72*time.Hour), made.Add(48*time.Hour), time.Time{}
+	for _, tc := range []struct {
+		name                 string
+		start, cleared, want time.Time
+	}{
+		{"a window made inside a calendar period", before, never, made},
+		{"a window whose first period began with it", made, never, made},
+		{"a later period", after, after, after},
+		{"a later period of a window never cleared", after, never, after},
+		{"usage taken over in a period that began with the window", made, before, before},
+		{"usage taken over in a calendar period", before.Add(-time.Hour), before, before},
+		{"usage that began before the calendar period it was put in", before.Add(time.Hour), before, before},
+		{"a reset by hand", made, after, after},
+		{"a period moved onto the calendar", after.Add(time.Hour), after, after.Add(time.Hour)},
+	} {
+		w := &TableLimitWindow{CreatedAt: made}
+		require.True(t, tc.want.Equal(w.CountsSince(tc.start, tc.cleared)), "%s: %s", tc.name, w.CountsSince(tc.start, tc.cleared))
+	}
+}

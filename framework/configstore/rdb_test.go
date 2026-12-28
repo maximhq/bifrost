@@ -38,6 +38,7 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 		&tables.TableBudget{},
 		&tables.TableLimit{},
 		&tables.TableLimitWindow{},
+		&tables.TableLimitCounter{},
 		&tables.TableLimitOverride{},
 		&tables.TableRateLimit{},
 		&tables.TableModelConfig{},

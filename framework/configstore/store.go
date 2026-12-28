@@ -591,7 +591,10 @@ type ConfigStore interface {
 	// Limits with windows. Each runs in the transaction of the write it belongs to.
 	// SaveOwnerLimits makes an owner's limits the given ones, keeping the ID, usage and overrides of
 	// every window that stays. The caller holds a lock on the owner's row.
-	SaveOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string, limits []PlacedLimit, resetUsage bool) error
+	SaveOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string, limits []PlacedLimit) error
+	// SaveLimit saves one limit of an owner the same way and returns its ID: a new one when limitID is empty,
+	// ErrLimitPlaceTaken when another limit has its place.
+	SaveLimit(ctx context.Context, tx *gorm.DB, scope, scopeID, limitID string, limit PlacedLimit) (string, error)
 	// GetOwnerLimits returns an owner's limits without their windows, locked for the rest of tx.
 	GetOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) ([]tables.TableLimit, error)
 	// GetPlacedLimits returns the limits of owners of one scope with their windows, by scope ID.
