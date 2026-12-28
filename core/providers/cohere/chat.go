@@ -12,12 +12,18 @@ import (
 // applyCohereToolChoice sets the tool choice of a converted request and, when the
 // caller's choice names tools, narrows the request to them. Cohere's tool_choice
 // cannot name a tool, so leaving a tool out is the only way to keep the model from
-// calling it. When tools were declared (declared counts the caller's) and names
-// matches none of them, the choice becomes NONE and the tools stay. The narrowed list
-// is a new slice.
+// calling it. Nil names means no restriction; empty names means the caller allowed
+// nothing Cohere can take. When names matches none of the function tools sent to
+// Cohere, the choice becomes NONE and the tools stay. When the caller declared tools
+// (declared counts them) but none is sent, the choice is left unset, since there is
+// nothing to call. The narrowed list is a new slice.
 func applyCohereToolChoice(req *CohereChatRequest, choice *CohereToolChoice, names map[string]struct{}, declared int) {
 	req.ToolChoice = choice
-	if len(names) == 0 || declared == 0 || (choice != nil && *choice == ToolChoiceNone) {
+	if names == nil || declared == 0 || (choice != nil && *choice == ToolChoiceNone) {
+		return
+	}
+	if len(req.Tools) == 0 {
+		req.ToolChoice = nil
 		return
 	}
 	kept := make([]CohereChatRequestTool, 0, min(len(names), len(req.Tools)))
@@ -86,6 +92,9 @@ func chatToolChoiceNames(toolChoice *schemas.ChatToolChoice) map[string]struct{}
 			} else if tool.Custom != nil && tool.Custom.Name != "" {
 				names[tool.Custom.Name] = struct{}{}
 			}
+		}
+		if len(names) == 0 {
+			return nil
 		}
 		return names
 	}

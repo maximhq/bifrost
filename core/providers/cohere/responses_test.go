@@ -117,7 +117,10 @@ func TestToCohereResponsesRequestToolChoiceNarrowsTools(t *testing.T) {
 		{name: "allowed tools none", toolChoice: `{"type":"allowed_tools","mode":"none","tools":[{"type":"function","name":"get_weather"}]}`, wantTools: both, want: &none},
 		{name: "allowed tools not declared", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"missing"}]}`, wantTools: both, want: &none},
 		{name: "allowed tools beside a server tool", toolChoice: `{"type":"allowed_tools","mode":"auto","tools":[{"type":"mcp","server_label":"docs","name":"get_time"},{"type":"function","name":"get_weather"}]}`, wantTools: weather},
-		{name: "allowed tools without function names", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search_preview"}]}`, wantTools: both, want: &required},
+		{name: "allowed tools only server tools required", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search_preview"}]}`, wantTools: both, want: &none},
+		{name: "allowed tools only server tools auto", toolChoice: `{"type":"allowed_tools","mode":"auto","tools":[{"type":"mcp","server_label":"docs","name":"get_weather"}]}`, wantTools: both, want: &none},
+		{name: "allowed tools empty list", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[]}`, wantTools: both, want: &required},
+		{name: "allowed tools nameless function", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function"}]}`, wantTools: both, want: &required},
 		{name: "web search pinned", toolChoice: `{"type":"web_search_preview"}`, wantTools: both},
 		{name: "mcp pinned", toolChoice: `{"type":"mcp","server_label":"docs","name":"get_weather"}`, wantTools: both},
 		{name: "file search pinned", toolChoice: `{"type":"file_search"}`, wantTools: both},
@@ -131,6 +134,29 @@ func TestToCohereResponsesRequestToolChoiceNarrowsTools(t *testing.T) {
 			assert.Equal(t, tt.wantTools, cohereToolNames(out))
 			assert.Equal(t, tt.want, out.ToolChoice)
 			assert.Equal(t, responsesToolChoiceTools(2), req.Params.Tools, "the caller's tools are not written")
+		})
+	}
+}
+
+// TestToCohereResponsesRequestToolChoiceWithoutFunctionTools pins that a restricting
+// choice leaves tool_choice unset when every declared tool is a server tool, since no
+// tool is sent to Cohere and there is nothing to call.
+func TestToCohereResponsesRequestToolChoiceWithoutFunctionTools(t *testing.T) {
+	tests := []struct {
+		name       string
+		toolChoice string
+	}{
+		{name: "named function", toolChoice: `{"type":"function","name":"get_weather"}`},
+		{name: "allowed tools function", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"get_weather"}]}`},
+		{name: "allowed tools only server tools", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search_preview"}]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tools := []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearchPreview}}
+			out, err := ToCohereResponsesRequest(responsesToolChoiceRequest(t, tools, tt.toolChoice))
+			require.NoError(t, err)
+			assert.Empty(t, out.Tools)
+			assert.Nil(t, out.ToolChoice)
 		})
 	}
 }

@@ -1633,8 +1633,10 @@ func pinsResponsesServerTool(toolChoice schemas.ResponsesToolChoice) bool {
 }
 
 // responsesToolChoiceNames returns the function and custom tool names a Responses tool
-// choice limits the model to, or nil when it names none. Server tool entries of an
-// allowed_tools list are skipped, since those tools are not sent to Cohere.
+// choice limits the model to, or nil when it sets no limit. Server tool entries of an
+// allowed_tools list carry no name, since those tools are not sent to Cohere; a list
+// that holds them and names no function or custom tool returns an empty, non-nil set,
+// so the function tools it leaves out stay uncallable.
 func responsesToolChoiceNames(toolChoice schemas.ResponsesToolChoice) map[string]struct{} {
 	s := toolChoice.ResponsesToolChoiceStruct
 	if s == nil {
@@ -1647,13 +1649,19 @@ func responsesToolChoiceNames(toolChoice schemas.ResponsesToolChoice) map[string
 		}
 	case schemas.ResponsesToolChoiceTypeAllowedTools:
 		names := make(map[string]struct{}, len(s.Tools))
+		allowsServerTool := false
 		for _, tool := range s.Tools {
 			switch tool.Type {
 			case "", string(schemas.ResponsesToolTypeFunction), string(schemas.ResponsesToolTypeCustom):
 				if tool.Name != nil && *tool.Name != "" {
 					names[*tool.Name] = struct{}{}
 				}
+			default:
+				allowsServerTool = true
 			}
+		}
+		if len(names) == 0 && !allowsServerTool {
+			return nil
 		}
 		return names
 	}
