@@ -231,8 +231,9 @@ func (s *Server) ReleaseCheckpoint() { s.once.Do(func() { close(s.gate) }) }
 
 // Start serves the lifecycle fixture on bind (for example "127.0.0.1:0") and
 // advertises host in its Agent Card so a gateway that cannot reach loopback can
-// still dial it. Close shuts the listener down.
-func Start(bind, host string) (*Server, error) {
+// still dial it. A non-nil wrap goes around every route, so a test can check what
+// the gateway sends. Close shuts the listener down.
+func Start(bind, host string, wrap func(http.Handler) http.Handler) (*Server, error) {
 	listener, err := net.Listen("tcp", bind)
 	if err != nil {
 		return nil, fmt.Errorf("listen for lifecycle fixture: %w", err)
@@ -258,6 +259,9 @@ func Start(bind, host string) (*Server, error) {
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(publicCard))
 	mux.Handle("/jsonrpc", a2asrv.NewJSONRPCHandler(handler))
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	if wrap != nil {
+		srv.Handler = wrap(mux)
+	}
 	go func() { _ = srv.Serve(listener) }()
 	return &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, server: srv, gate: gate}, nil
 }

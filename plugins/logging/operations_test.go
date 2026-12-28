@@ -1473,7 +1473,7 @@ func TestApplyErrorBillingFromBilledUsage_RecordsInferenceGeo(t *testing.T) {
 	billed := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, InferenceGeo: new(schemas.InferenceGeoUS)}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
 		t.Fatalf("expected inference_geo us on the log entry, got %v", entry.InferenceGeo)
@@ -1503,7 +1503,7 @@ func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t 
 	billed := entry.TokenUsageParsed
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.Cost == nil {
 		t.Fatal("expected cost to be computed even though token usage was already parsed")
@@ -1561,7 +1561,7 @@ func TestApplyErrorBillingFromBilledUsage_PricesEstimatedUsage(t *testing.T) {
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	// gpt-4o testdata rates: input 2.5e-6/token, output 1e-5/token.
 	wantIn, wantOut := float64(promptTokens)*2.5e-6, float64(completionTokens)*1e-5
@@ -1644,13 +1644,45 @@ func TestApplyErrorBillingFromBilledUsage_FillsTokensAndCostWhenUnparsed(t *test
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.TokenUsageParsed == nil || entry.TotalTokens != promptTokens+completionTokens {
 		t.Fatalf("expected tokens backfilled, got %+v", entry.TokenUsageParsed)
 	}
 	if entry.Cost == nil {
 		t.Fatal("expected cost computed on the unparsed path")
+	}
+}
+
+func TestApplyErrorBillingFromBilledUsage_ResolvesAliasViaRoutingInfo(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const promptTokens, completionTokens = 100, 50
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o-unpriced-deploy"}
+	billed := &schemas.BifrostLLMUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
+	}
+	routingInfo := schemas.RoutingInfo{
+		Provider:         schemas.OpenAI,
+		Model:            "gpt-4o",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-4o-unpriced-deploy"},
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, routingInfo)
+
+	if entry.Cost == nil {
+		t.Fatal("expected cost computed via RoutingInfo alias fallback")
+	}
+	want := float64(promptTokens)*2.5e-6 + float64(completionTokens)*1e-5
+	if diff := *entry.Cost - want; diff < -1e-9 || diff > 1e-9 {
+		t.Fatalf("cost %v does not match datasheet-computed %v", *entry.Cost, want)
 	}
 }
 
@@ -6800,6 +6832,68 @@ func TestRelayLogMetadataAndMatchedHeaders(t *testing.T) {
 	bare := (<-plugin.writeQueue).endpointLog
 	require.Nil(t, bare.MetadataParsed, "with nothing configured and no label or dimension, no metadata")
 	require.Nil(t, bare.RequestHeadersParsed, "and with no matcher, no header")
+}
+
+// MCP and relay rows never come from a call the transport left out of limits, so a
+// usage_not_charged value a caller sends as a logging header, or a virtual key carries in its
+// metadata, is dropped from them as it is from LLM rows: on the pending entry an early write or
+// the UI sees, and on the row the post hook queues.
+func TestMCPAndRelayRowsDropForgedUsageNotCharged(t *testing.T) {
+	forged := map[string]string{"x-bf-lh-usage_not_charged": "true", "x-bf-lh-team": "core"}
+
+	t.Run("mcp", func(t *testing.T) {
+		store := newTestStore(t)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-mcp-unc")
+		ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-unc")
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, forged)
+		toolName := "docs-search"
+		_, _, err = plugin.PreMCPHook(ctx, &schemas.BifrostMCPRequest{
+			RequestType: schemas.MCPRequestTypeChatToolCall,
+			ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: `{}`},
+			},
+		})
+		require.NoError(t, err)
+		pendingValue, ok := plugin.pendingMCPLogsToInject.Load("mcp-unc")
+		require.True(t, ok)
+		require.NotContains(t, pendingValue.(*logstore.MCPToolLog).MetadataParsed, logstore.MetadataUsageNotCharged, "the pending entry drops the header value")
+
+		ctx.SetValue(virtualKeyMetadataContextKey, map[string]string{"usage_not_charged": "true"})
+		result := `{}`
+		_, _, err = plugin.PostMCPHook(ctx, &schemas.BifrostMCPResponse{
+			ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+			ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "docs", ToolName: "search"},
+		}, nil)
+		require.NoError(t, err)
+		require.NoError(t, plugin.Cleanup())
+		row, err := store.FindMCPToolLog(context.Background(), "mcp-unc")
+		require.NoError(t, err)
+		require.Equal(t, "core", row.MetadataParsed["team"], "other labels stay")
+		require.NotContains(t, row.MetadataParsed, logstore.MetadataUsageNotCharged, "the stored row drops the header and virtual key values")
+	})
+
+	t.Run("relay", func(t *testing.T) {
+		plugin := policyTestPlugin(t, nil, nil, true)
+		plugin.writeQueue = make(chan *writeQueueEntry, 1)
+		ctx := policyCtx(false, nil)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-relay-unc")
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, forged)
+		_, _, err := plugin.PreRelayHook(ctx, &schemas.BifrostRelayRequest{RelayName: "tavily", Method: "POST", Path: "/search"})
+		require.NoError(t, err)
+		pendingValue, ok := plugin.pendingEndpointLogs.Load("req-relay-unc")
+		require.True(t, ok)
+		require.NotContains(t, pendingValue.(*pendingRelayLog).entry.MetadataParsed, logstore.MetadataUsageNotCharged, "the pending entry an idle sweep writes drops the header value")
+
+		ctx.SetValue(virtualKeyMetadataContextKey, map[string]string{"usage_not_charged": "true"})
+		_, _, err = plugin.PostRelayHook(ctx, &schemas.BifrostRelayResponse{RelayName: "tavily", StatusCode: 200}, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).endpointLog
+		require.Equal(t, "core", entry.MetadataParsed["team"], "other labels stay")
+		require.NotContains(t, entry.MetadataParsed, logstore.MetadataUsageNotCharged, "the queued row drops the header and virtual key values")
+	})
 }
 
 func TestRelayLogRefusalRecordsLatency(t *testing.T) {

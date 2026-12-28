@@ -695,6 +695,9 @@ type quietGovernance struct {
 func (quietGovernance) ResolveAccess(*schemas.BifrostContext) (schemas.Access, error) {
 	return nil, nil
 }
+func (quietGovernance) ResolveFallbackAccess(*schemas.BifrostContext, schemas.ModelProvider, schemas.RequestType) (schemas.Access, error) {
+	return nil, nil
+}
 func (quietGovernance) PublishRoutingAllowlist(*schemas.BifrostContext, string) {}
 func (quietGovernance) LoadBalanceProvider(*schemas.BifrostContext, *schemas.BifrostRequest) error {
 	return nil

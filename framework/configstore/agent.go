@@ -36,6 +36,14 @@ func cloneUpstreamAuth(auth *schemas.UpstreamAuth) *schemas.UpstreamAuth {
 		oauth.Scopes = slices.Clone(auth.OAuth.Scopes)
 		clone.OAuth = &oauth
 	}
+	if auth.AWSSigV4 != nil {
+		awsSigV4 := *auth.AWSSigV4
+		awsSigV4.Region = auth.AWSSigV4.Region.Clone()
+		awsSigV4.RoleARN = auth.AWSSigV4.RoleARN.Clone()
+		awsSigV4.ExternalID = auth.AWSSigV4.ExternalID.Clone()
+		awsSigV4.SessionName = auth.AWSSigV4.SessionName.Clone()
+		clone.AWSSigV4 = &awsSigV4
+	}
 	if auth.TLS != nil {
 		tlsConfig := *auth.TLS
 		tlsConfig.CACertPEM = auth.TLS.CACertPEM.Clone()

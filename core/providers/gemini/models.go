@@ -18,6 +18,18 @@ func toGeminiModelResourceName(modelID string) string {
 	return "models/" + modelID
 }
 
+// modelSupportsThinking prefers the provider's own reasoning flag (Gemini's "thinking"), then the catalog's supports_reasoning, then the name fallback.
+func modelSupportsThinking(model *schemas.Model) bool {
+	if model.Reasoning != nil && model.Reasoning.Supported != nil {
+		return *model.Reasoning.Supported
+	}
+	provider, bare := schemas.ParseModelString(strings.TrimPrefix(model.ID, "models/"), schemas.Gemini)
+	if supported, ok := schemas.ListedModelReasoning(provider, bare); ok {
+		return supported
+	}
+	return defaultSupportsReasoning(bare)
+}
+
 func (response *GeminiListModelsResponse) ToBifrostListModelsResponse(providerKey schemas.ModelProvider, allowedModels schemas.WhiteList, blacklistedModels schemas.BlackList, aliases schemas.KeyAliases, unfiltered bool) *schemas.BifrostListModelsResponse {
 	if response == nil {
 		return nil
@@ -56,6 +68,7 @@ func (response *GeminiListModelsResponse) ToBifrostListModelsResponse(providerKe
 				MaxInputTokens:   schemas.Ptr(model.InputTokenLimit),
 				MaxOutputTokens:  schemas.Ptr(model.OutputTokenLimit),
 				SupportedMethods: model.SupportedGenerationMethods,
+				Reasoning:        &schemas.ModelReasoning{Supported: schemas.Ptr(model.Thinking)},
 			}
 			if result.AliasValue != "" {
 				entry.Alias = schemas.Ptr(result.AliasValue)
@@ -86,6 +99,7 @@ func (model *GeminiModel) ToBifrostModelRetrieveResponse(providerKey schemas.Mod
 			MaxInputTokens:   schemas.Ptr(model.InputTokenLimit),
 			MaxOutputTokens:  schemas.Ptr(model.OutputTokenLimit),
 			SupportedMethods: model.SupportedGenerationMethods,
+			Reasoning:        &schemas.ModelReasoning{Supported: schemas.Ptr(model.Thinking)},
 		},
 	}
 }
@@ -104,6 +118,7 @@ func ToGeminiListModelsResponse(resp *schemas.BifrostListModelsResponse) *Gemini
 		geminiModel := GeminiModel{
 			Name:                       toGeminiModelResourceName(model.ID),
 			SupportedGenerationMethods: toGeminiGenerationMethods(model.SupportedMethods),
+			Thinking:                   modelSupportsThinking(&model),
 		}
 		if model.Name != nil {
 			geminiModel.DisplayName = *model.Name

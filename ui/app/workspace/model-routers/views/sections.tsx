@@ -22,6 +22,7 @@ import {
 } from "@/lib/types/modelRouters";
 import type { ModelProvider } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
+import { useDecisionModelListing } from "@/hooks/useDecisionModelListing";
 import { clefModelFromProvider, isDecisionProvider } from "@/lib/utils/decisionModelProviders";
 import { Link } from "@tanstack/react-router";
 import type { ParseKeys } from "i18next";
@@ -322,6 +323,9 @@ export function DecisionFields({ control, register, setValue, errors, canUpdate,
 	);
 	const provider = providers.find((candidate) => candidate.name === providerName);
 	const servesClef = clefModelFromProvider(provider) !== undefined;
+	// Known only once the listing arrives, so the hint does not show while it loads or when it fails.
+	const { listing, ready: listingReady } = useDecisionModelListing();
+	const noDecisionProvider = listingReady && !providers.some((candidate) => isDecisionProvider(candidate, listing));
 
 	return (
 		<div className="grid gap-4 sm:grid-cols-2" data-testid="complexity-router-decision-fields">
@@ -346,7 +350,7 @@ export function DecisionFields({ control, register, setValue, errors, canUpdate,
 						/>
 					)}
 				/>
-				{!providers.some(isDecisionProvider) && (
+				{noDecisionProvider && (
 					<p className="text-muted-foreground text-xs" data-testid="complexity-router-decision-no-provider">
 						<Trans
 							t={tcpx}

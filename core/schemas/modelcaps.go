@@ -6,21 +6,30 @@ import (
 	"sync/atomic"
 )
 
-// capabilityResolver answers capability lookups. The catalog that owns the
-// datasheet lives above core and installs it at startup, so core holds a
-// function pointer rather than a cache: everything about how records are keyed,
-// loaded, cached and invalidated belongs next to the data.
-var capabilityResolver atomic.Pointer[func(ModelProvider, string) *ModelCapabilities]
+// The catalog lives above core. Publish both lookups together so a reload or
+// teardown never leaves one pointing at a discarded catalog.
+type capabilityLookups struct {
+	record        func(ModelProvider, string) *ModelCapabilities
+	listReasoning func(ModelProvider, string) (bool, bool)
+}
+
+var capabilityResolver atomic.Pointer[capabilityLookups]
 
 // SetCapabilityResolver installs the lookup backing CapabilitiesFor. Passing nil
 // clears it, after which every capability check falls back to the hardcoded
 // per-provider helpers.
 func SetCapabilityResolver(fn func(provider ModelProvider, model string) *ModelCapabilities) {
+	SetCapabilityResolvers(fn, nil)
+}
+
+// SetCapabilityResolvers also supplies an optional in-memory lookup for model
+// lists. The second result distinguishes an explicit false from a missing flag.
+func SetCapabilityResolvers(fn func(ModelProvider, string) *ModelCapabilities, listReasoning func(ModelProvider, string) (bool, bool)) {
 	if fn == nil {
 		capabilityResolver.Store(nil)
 		return
 	}
-	capabilityResolver.Store(&fn)
+	capabilityResolver.Store(&capabilityLookups{record: fn, listReasoning: listReasoning})
 }
 
 // CapabilitiesFor returns the capability record for a (provider, model) pair, or
@@ -35,7 +44,7 @@ func CapabilitiesFor(provider ModelProvider, model string) *ModelCapabilities {
 	if resolve == nil {
 		return nil
 	}
-	return (*resolve)(provider, normalizeCapabilityModel(provider, model))
+	return resolve.record(provider, normalizeCapabilityModel(provider, model))
 }
 
 // normalizeCapabilityModel drops a provider prefix that just repeats the
