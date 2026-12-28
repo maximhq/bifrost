@@ -1,4 +1,4 @@
-package utils
+package awsauth
 
 import (
 	"bytes"
@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/smithy-go"
-	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -235,11 +235,11 @@ func classifyAWSSigV4Rejection(status int, body []byte) AWSSigV4RejectionReason 
 
 // AWSSigV4Credentials maps an aws_sigv4 block onto the credential source it signs with:
 // the default chain, assuming the configured role on top when there is one.
-func AWSSigV4Credentials(cfg *schemas.MCPAWSSigV4Config) awsauth.Config {
+func AWSSigV4Credentials(cfg *schemas.AWSSigV4Config) Config {
 	if cfg == nil {
-		return awsauth.Config{}
+		return Config{}
 	}
-	return awsauth.Config{
+	return Config{
 		RoleARN:     strings.TrimSpace(cfg.RoleARN.GetValue()),
 		ExternalID:  strings.TrimSpace(cfg.ExternalID.GetValue()),
 		SessionName: strings.TrimSpace(cfg.SessionName.GetValue()),
@@ -288,7 +288,10 @@ func effectivePort(u *url.URL) string {
 // 403 on initialize as a legacy SSE server and drop the body. An OpenAPI upstream's
 // 403 is the API's own answer, so it is passed through. MCP connections use
 // NewAWSSigV4MCPClient, which also pins the server's origin.
-func NewAWSSigV4Client(base *http.Client, cfg *schemas.MCPAWSSigV4Config, refuseAuthStatus bool) *http.Client {
+//
+// Signing drops every x-bf-* header. unsignedHeaders names the ones to put back after
+// signing, for a caller that has already decided they may reach the server.
+func NewAWSSigV4Client(base *http.Client, cfg *schemas.AWSSigV4Config, refuseAuthStatus bool, unsignedHeaders ...string) *http.Client {
 	next := base.Transport
 	if next == nil {
 		next = http.DefaultTransport
@@ -300,6 +303,7 @@ func NewAWSSigV4Client(base *http.Client, cfg *schemas.MCPAWSSigV4Config, refuse
 		region:           strings.TrimSpace(cfg.Region.GetValue()),
 		service:          cfg.SigningService(),
 		refuseAuthStatus: refuseAuthStatus,
+		unsignedHeaders:  unsignedHeaders,
 	}
 	// The transport answers a redirect with ErrAWSSigV4Redirect before net/http reads its
 	// Location; this refusal is the backstop and names no URL either.
@@ -309,16 +313,29 @@ func NewAWSSigV4Client(base *http.Client, cfg *schemas.MCPAWSSigV4Config, refuse
 	return &client
 }
 
+// NewAWSSigV4Transport returns a transport that SigV4-signs every request with cfg, as
+// NewAWSSigV4Client's does, and hands a redirect answer back to its client instead of
+// refusing it. It is for a client that keeps its own redirect rules: a redirect that
+// client follows is a new request through this transport, signed again for its own host.
+// unsignedHeaders is as in NewAWSSigV4Client. A nil next uses http.DefaultTransport.
+func NewAWSSigV4Transport(next http.RoundTripper, cfg *schemas.AWSSigV4Config, unsignedHeaders ...string) http.RoundTripper {
+	transport := NewAWSSigV4Client(&http.Client{Transport: next}, cfg, false, unsignedHeaders...).Transport.(*awsSigV4Transport)
+	transport.passRedirects = true
+	return transport
+}
+
 // awsSigV4Transport signs each request with SigV4 before handing it to next.
 type awsSigV4Transport struct {
 	next             http.RoundTripper
-	creds            awsauth.Config
+	creds            Config
 	region           string
 	service          string
 	refuseAuthStatus bool
+	passRedirects    bool   // a redirect answer goes back to the client, which decides whether to follow it
 	originScheme     string // with originHost and originPort, the only origin signed for; "" signs for any
 	originHost       string
 	originPort       string
+	unsignedHeaders  []string                                // put back after signing
 	provider         atomic.Pointer[aws.CredentialsProvider] // resolved on first use
 }
 
@@ -336,7 +353,7 @@ func (t *awsSigV4Transport) RoundTrip(req *http.Request) (*http.Response, error)
 			delete(signed.Header, name)
 		}
 	}
-	payloadHash, err := awsauth.HashBody(signed)
+	payloadHash, err := HashBody(signed)
 	if req.Body != nil && signed.Body != req.Body {
 		// HashBody handed the clone a fresh body; the caller's is spent.
 		_ = req.Body.Close()
@@ -352,12 +369,17 @@ func (t *awsSigV4Transport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	// Sent and signed: Lambda function URLs refuse a POST or PUT without the body hash.
 	signed.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if err := awsauth.Sign(req.Context(), signed, creds, payloadHash, t.service, t.region); err != nil {
+	if err := Sign(req.Context(), signed, creds, payloadHash, t.service, t.region); err != nil {
 		closeBody(signed.Body)
 		return nil, fmt.Errorf("aws_sigv4: signing failed: %w", err)
 	}
+	for _, name := range t.unsignedHeaders {
+		if values := req.Header.Values(name); len(values) > 0 {
+			signed.Header[http.CanonicalHeaderKey(name)] = slices.Clone(values)
+		}
+	}
 	resp, err := t.next.RoundTrip(signed)
-	if err == nil && isRedirect(resp) {
+	if err == nil && !t.passRedirects && isRedirect(resp) {
 		closeBody(resp.Body)
 		return nil, ErrAWSSigV4Redirect
 	}
@@ -652,7 +674,7 @@ func (t *awsSigV4Transport) CloseIdleConnections() {
 func (t *awsSigV4Transport) credentials(req *http.Request) (aws.Credentials, error) {
 	held := t.provider.Load()
 	if held == nil {
-		provider, err := awsauth.CredentialsProvider(req.Context(), t.creds, t.region)
+		provider, err := CredentialsProvider(req.Context(), t.creds, t.region)
 		if err != nil {
 			return aws.Credentials{}, credentialLoadError(err)
 		}

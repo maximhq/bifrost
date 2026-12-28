@@ -58,6 +58,8 @@ type mockHandlerStore struct {
 	mcpHeaderCombinedAllowlist schemas.WhiteList
 	modelCatalog               *modelcatalog.ModelCatalog
 	customProviders            map[schemas.ModelProvider]mockCustomProvider
+	// chatGPTPassthroughExcludedFromLimits is what IsChatGPTPassthroughExcludedFromLimits reports.
+	chatGPTPassthroughExcludedFromLimits bool
 }
 
 // mockCustomProvider is what GetCustomProviderPassthrough reports for one custom provider.
@@ -122,6 +124,10 @@ func (m *mockHandlerStore) IsProviderConfigured(provider schemas.ModelProvider) 
 func (m *mockHandlerStore) GetCustomProviderPassthrough(provider schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
 	custom, ok := m.customProviders[provider]
 	return custom.base, custom.passthrough, ok
+}
+
+func (m *mockHandlerStore) IsChatGPTPassthroughExcludedFromLimits() bool {
+	return m.chatGPTPassthroughExcludedFromLimits
 }
 
 func (m *mockHandlerStore) GetMCPExternalServerURL() string {
