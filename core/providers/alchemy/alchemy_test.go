@@ -3,6 +3,7 @@ package alchemy_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/alchemy"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -1027,6 +1029,40 @@ func TestAlchemyErrorMapping402And429RetryAfter(t *testing.T) {
 			t.Errorf("RetryAfter = %d ms, want 17000", err.ExtraFields.RetryAfter)
 		}
 	})
+}
+
+// TestAlchemyUnaryRejectionIdleTimeout checks that a stalled unary error body ends at the stream idle timeout, before the request deadline.
+func TestAlchemyUnaryRejectionIdleTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusBadRequest)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer server.Close()
+	provider, err := alchemy.NewAlchemyProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                    server.URL,
+			AllowPrivateNetwork:        true,
+			StreamIdleTimeoutInSeconds: 1,
+		},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream the unary body without a context override. The provider's idle timeout
+	// must interrupt the stalled read before the request deadline.
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(16))
+	_, got := provider.ChatCompletion(ctx, testKey(), chatRequest())
+	if got == nil || got.Error == nil || !errors.Is(got.Error.Error, providerUtils.ErrStreamIdleTimeout) || got.EffectiveHTTPStatus() != http.StatusGatewayTimeout {
+		t.Fatalf("error = %v, want HTTP 504 with a stream idle timeout", got)
+	}
 }
 
 func TestAlchemyUnsupportedOperations(t *testing.T) {
