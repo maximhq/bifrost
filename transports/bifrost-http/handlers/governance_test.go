@@ -877,8 +877,9 @@ func TestVirtualKeyRefusesRemovedSingularBudget(t *testing.T) {
 
 // TestRemovedSingularBudgetRefusedOnEveryRequestShape pins that the removed "budget" is refused wherever a
 // request struct would otherwise drop it: a duplicate key whose last value is null, provider_configs entries
-// (also under a duplicate provider_configs key that ends null) on VK create and update, and team create
-// and update.
+// (also under a duplicate provider_configs key that ends null) on VK create and update, team create and
+// update, and model config create and update. A refused model config create stores nothing, and a refused
+// update leaves the stored config as it was.
 func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
@@ -893,6 +894,15 @@ func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 		} `json:"virtual_key"`
 	}
 	require.NoError(t, json.Unmarshal(createVK.Response.Body(), &seeded))
+
+	modelConfigs := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+	createMC := newTestRequestCtx(`{"model_name":"mc-seed","budgets":[{"max_limit":5,"reset_duration":"1M"}]}`)
+	modelConfigs.createModelConfig(createMC)
+	require.Equal(t, fasthttp.StatusOK, createMC.Response.StatusCode(), "resp=%s", createMC.Response.Body())
+	modelConfigsBefore, err := store.GetModelConfigs(context.Background())
+	require.NoError(t, err)
+	require.Len(t, modelConfigsBefore, 1)
+	require.Len(t, modelConfigsBefore[0].Budgets, 1)
 
 	budget := `{"max_limit":1,"reset_duration":"1M"}`
 	cases := []struct {
@@ -944,12 +954,26 @@ func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 			handler.updateTeam(c)
 			return c
 		}},
+		{"model config create budget", `{"model_name":"mc-singular","budget":` + budget + `}`, func(b string) *fasthttp.RequestCtx {
+			c := newTestRequestCtx(b)
+			modelConfigs.createModelConfig(c)
+			return c
+		}},
+		{"model config update budget", `{"model_name":"mc-renamed","budget":` + budget + `}`, func(b string) *fasthttp.RequestCtx {
+			c := newTestRequestCtx(b)
+			c.SetUserValue("mc_id", modelConfigsBefore[0].ID)
+			modelConfigs.updateModelConfig(c)
+			return c
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := tc.run(tc.body)
 			assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "resp=%s", ctx.Response.Body())
-			assert.Contains(t, string(ctx.Response.Body()), "budgets", "the error must point at the replacement")
+			assert.Contains(t, string(ctx.Response.Body()), errBudgetRemoved.Error(), "the error must point at the replacement")
+			modelConfigsAfter, err := store.GetModelConfigs(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, modelConfigsBefore, modelConfigsAfter, "a refused request must leave the stored model configs as they were")
 		})
 	}
 }
