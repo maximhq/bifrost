@@ -1,3 +1,4 @@
+- fix: logstore, migrator - on SQLite, a column added by a migration also gets its declared indexes, and `logs_ensure_declared_indexes` builds the ones missing from `logs` and `mcp_tool_logs` on the first start after upgrading, which can take a few seconds on a large table; Postgres is unchanged (thanks [@basil-k-aji-dev](https://github.com/basil-k-aji-dev)!)
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
 - feat: configstore - nullable `coreweave_forge_project` column on `config_keys` (`add_coreweave_forge_key_config_column`) for optional per-key CoreWeave Forge billing project
