@@ -35,6 +35,19 @@ type TableLimit struct {
 // TableName sets the table name.
 func (TableLimit) TableName() string { return "governance_limits" }
 
+// PeriodGoesOn reports whether what was used since start on one window of l still counts at now on another of the given
+// period, when a save moves the cap it was used on there. switched is whether that save turned the calendar alignment of
+// l on or off: a switch to the calendar lets the open period go on, whenever it began, in a period that follows the
+// calendar.
+func (l *TableLimit) PeriodGoesOn(start time.Time, period string, resetConfig *BudgetResetConfig, switched bool, now time.Time) bool {
+	switch {
+	case l.CalendarAligned && IsCalendarAlignableDuration(period):
+		return switched || !start.Before(GetCalendarPeriodStart(period, now, resetConfig.QuarterStart()))
+	default:
+		return now.Sub(start) < PeriodLength(period)
+	}
+}
+
 // TableLimitWindow is one reset period of a limit and its caps on cost, tokens and requests, at
 // least one of them. A limit has at most one window per period. The window's ID stays the same when
 // an edit changes its period, so its counters and whatever else names the window follow it; its
@@ -154,7 +167,7 @@ type TableLimitOverride struct {
 func (TableLimitOverride) TableName() string { return "governance_limit_overrides" }
 
 // TableLimitV2Row keeps what a downgrade to v2 cannot work out from the limit tables alone: a v2
-// row's ID and kind (Kind is "budget", "rate_limit" or "model_config"; a budget and a rate limit may
+// row's ID and kind (V2KindBudget and the others; a budget and a rate limit may
 // share an ID), the limit and consumer it became, the window a budget became and the windows
 // a rate limit's token and request caps became, a rate limit's creation time, which v2 column or
 // table held it (Link) and the config hash of a row config.json declared. The upgrade writes it and
@@ -335,6 +348,13 @@ func DerivedWindowID(limitID, period string) string {
 	return uuid.UUID(md5.Sum([]byte("w/" + limitID + "/" + period))).String()
 }
 
+// What a v2 row was, as TableLimitV2Row.Kind records it.
+const (
+	V2KindBudget      = "budget"
+	V2KindRateLimit   = "rate_limit"
+	V2KindModelConfig = "model_config"
+)
+
 // The v2 table or column that held a budget or rate limit, as TableLimitV2Row.Link records it.
 const (
 	V2LinkModelConfig        = "mc"
@@ -454,6 +474,122 @@ func LimitFromV2(sources ...V2LimitSource) LimitConfig {
 		}
 	}
 	return limit
+}
+
+// LimitWindowUse is a window with what its limit's owner used of it in the period it counts, and the owner's raised
+// cap on it. ClearedAt is when that usage was last cleared, in Unix nanoseconds, 0 when it is not known.
+type LimitWindowUse struct {
+	TableLimitWindow
+	Cost             float64
+	Tokens, Requests int64
+	Start            time.Time
+	ClearedAt        int64
+	Override         *TableLimitOverride
+}
+
+// periodCleared is when the period u belongs to began with its usage cleared, in Unix nanoseconds, 0 when that is not
+// known. A Reset Usage inside the period does not move it.
+func (u *LimitWindowUse) periodCleared() int64 {
+	return min(u.ClearedAt, u.Start.UnixNano())
+}
+
+// V2FromLimit is LimitFromV2 the other way: the budgets and the rate limit that show limit to a caller that knows
+// limits as those. Each window that caps cost is a budget with the window's ID. The token and request caps are one
+// rate limit with the limit's ID. That has one period for each of the two, so of several windows that cap tokens, or
+// requests, it shows the shortest; an edit that leaves the rate limit out keeps the others (EditV2). A unit no window caps
+// is shown without a cap and a period, with what was used of it in the period of the one that is capped.
+func V2FromLimit(limit *TableLimit, windows []LimitWindowUse) V2LimitSource {
+	out := V2LimitSource{CalendarAligned: limit.CalendarAligned}
+	var tokens, requests *LimitWindowUse
+	shorter := func(w, than *LimitWindowUse) bool {
+		return than == nil || PeriodLength(w.ResetPeriod) < PeriodLength(than.ResetPeriod)
+	}
+	for i := range windows {
+		w := &windows[i]
+		if w.MaxTokens != nil && shorter(w, tokens) {
+			tokens = w
+		}
+		if w.MaxRequests != nil && shorter(w, requests) {
+			requests = w
+		}
+		if w.MaxCost == nil {
+			continue
+		}
+		b := TableBudget{ID: w.ID, MaxLimit: *w.MaxCost, ResetDuration: w.ResetPeriod, ResetConfig: w.ResetConfig, CurrentUsage: w.Cost,
+			LastReset: w.Start, UsageResetEpoch: w.periodCleared(), IsCalendarAligned: limit.CalendarAligned, CreatedAt: w.CreatedAt, UpdatedAt: limit.UpdatedAt}
+		if o := w.Override; o != nil {
+			b.OverrideAmount, b.OverrideMode, b.OverrideCyclesTotal, b.OverrideCyclesRemaining = o.Amount, o.Mode, o.CyclesTotal, o.CyclesTotal
+			b.OverrideAnchorReset = o.AnchorReset
+			b.RefreshOverrideCyclesRemaining()
+		}
+		out.Budgets = append(out.Budgets, b)
+	}
+	if tokens == nil && requests == nil {
+		return out
+	}
+	r := &TableRateLimit{ID: limit.ID, ExcludeCachedReadTokens: limit.ExcludeCachedReadTokens, IsCalendarAligned: limit.CalendarAligned,
+		CreatedAt: limit.CreatedAt, UpdatedAt: limit.UpdatedAt}
+	if tokens != nil {
+		r.TokenMaxLimit, r.TokenResetDuration = tokens.MaxTokens, &tokens.ResetPeriod
+	} else {
+		tokens = requests
+	}
+	if requests != nil {
+		r.RequestMaxLimit, r.RequestResetDuration = requests.MaxRequests, &requests.ResetPeriod
+	} else {
+		requests = tokens
+	}
+	r.TokenCurrentUsage, r.TokenLastReset, r.TokenUsageResetEpoch = tokens.Tokens, tokens.Start, tokens.periodCleared()
+	r.RequestCurrentUsage, r.RequestLastReset, r.RequestUsageResetEpoch = requests.Requests, requests.Start, requests.periodCleared()
+	out.RateLimit = r
+	return out
+}
+
+// PeriodLength is the length of a reset period to order windows by, one that never ends or cannot be read being the
+// longest.
+func PeriodLength(period string) time.Duration {
+	if d := ResetLength(period); d > 0 && !IsNeverResetDuration(period) {
+		return d
+	}
+	return math.MaxInt64
+}
+
+// V2LimitEdit is a change of a limit by a caller that knows it as budgets and a rate limit. A nil CalendarAligned,
+// Budgets or RateLimit leaves that part as it is stored. Budgets are all the limit is to have: one with an ID is the
+// window of that ID, one without is new. A RateLimit without a cap takes the token and request caps off, and one with
+// KeepStoredExcludeCachedReadTokens leaves what the limit does with cached reads as it is.
+type V2LimitEdit struct {
+	CalendarAligned *bool
+	Budgets         *[]TableBudget
+	RateLimit       *TableRateLimit
+}
+
+// EditV2 returns the limit that c, as it is stored, becomes by edit. The token and request caps no edit names keep
+// their periods, whatever becomes of a budget that shared a window with them.
+func (c LimitConfig) EditV2(edit V2LimitEdit) LimitConfig {
+	first := V2LimitSource{CalendarAligned: c.CalendarAligned}
+	if edit.CalendarAligned != nil {
+		first.CalendarAligned = *edit.CalendarAligned
+	}
+	var rest []V2LimitSource
+	for _, w := range c.Windows {
+		if edit.Budgets == nil && w.Cost != nil {
+			first.Budgets = append(first.Budgets, TableBudget{ID: w.ID, MaxLimit: *w.Cost, ResetDuration: w.Reset, ResetConfig: w.ResetConfig})
+		}
+		if edit.RateLimit == nil && (w.Tokens != nil || w.Requests != nil) {
+			rest = append(rest, V2LimitSource{RateLimit: &TableRateLimit{TokenMaxLimit: w.Tokens, TokenResetDuration: &w.Reset,
+				RequestMaxLimit: w.Requests, RequestResetDuration: &w.Reset, ExcludeCachedReadTokens: c.ExcludeCachedReadTokens}})
+		}
+	}
+	if edit.Budgets != nil {
+		first.Budgets = *edit.Budgets
+	}
+	if first.RateLimit = edit.RateLimit; first.RateLimit != nil && first.RateLimit.KeepStoredExcludeCachedReadTokens {
+		r := *first.RateLimit
+		r.ExcludeCachedReadTokens = c.ExcludeCachedReadTokens
+		first.RateLimit = &r
+	}
+	return LimitFromV2(append([]V2LimitSource{first}, rest...)...)
 }
 
 // periodOrNone returns the reset period of a rate limit's cap, "" when it has none.

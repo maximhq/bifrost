@@ -203,6 +203,7 @@ func (c *limitConversion) placesOf(configs []tables.TableModelConfig) []*v2Place
 		}
 		if mc.Provider != nil && !c.configured(*mc.Provider) {
 			c.ownerless++
+			c.logger.Warn("[configstore] model config %s (%s) is not converted to a limit, because provider %s is not configured. Create it again once the provider is", mc.ID, place, *mc.Provider)
 			continue
 		}
 		p := at[place]
@@ -337,7 +338,7 @@ func (c *limitConversion) readBudgets(places []*v2Placed) error {
 		return err
 	}
 	var merged []string
-	if err := c.tx.Model(&tables.TableLimitV2Row{}).Where("kind = ?", "budget").Where(queryscope.InStrings(c.tx, "v2_id", ids)).Pluck("v2_id", &merged).Error; err != nil {
+	if err := c.tx.Model(&tables.TableLimitV2Row{}).Where("kind = ?", tables.V2KindBudget).Where(queryscope.InStrings(c.tx, "v2_id", ids)).Pluck("v2_id", &merged).Error; err != nil {
 		return err
 	}
 	seen := make(map[string]bool, len(ids))
@@ -400,7 +401,7 @@ func (c *limitConversion) readRateLimits(places []*v2Placed) error {
 		return err
 	}
 	var taken []string
-	if err := c.tx.Model(&tables.TableLimitV2Row{}).Where("kind = ?", "rate_limit").Where(queryscope.InStrings(c.tx, "v2_id", ids)).Pluck("v2_id", &taken).Error; err != nil {
+	if err := c.tx.Model(&tables.TableLimitV2Row{}).Where("kind = ?", tables.V2KindRateLimit).Where(queryscope.InStrings(c.tx, "v2_id", ids)).Pluck("v2_id", &taken).Error; err != nil {
 		return err
 	}
 	for _, id := range taken {
@@ -630,7 +631,7 @@ func (c *limitConversion) convertPlace(p *v2Placed, out *convertedRows) {
 			w.usage = append(w.usage, v2Usage{budgetID: b.ID, cost: b.CurrentUsage, last: b.LastReset, created: b.CreatedAt, aligned: h.aligned, quarter: b.ResetConfig.QuarterStart()})
 			// A model config's budget that has its window to itself, and no hash of config.json, is the window's ID.
 			if on[w] > 1 || b.ConfigHash != "" || h.link != tables.V2LinkModelConfig {
-				v2Rows = append(v2Rows, tables.TableLimitV2Row{Kind: "budget", V2ID: b.ID, LimitID: limit.ID, WindowID: &w.ID, Link: h.link, ConfigHash: notEmpty(b.ConfigHash)})
+				v2Rows = append(v2Rows, tables.TableLimitV2Row{Kind: tables.V2KindBudget, V2ID: b.ID, LimitID: limit.ID, WindowID: &w.ID, Link: h.link, ConfigHash: notEmpty(b.ConfigHash)})
 			}
 		}
 	}
@@ -639,7 +640,7 @@ func (c *limitConversion) convertPlace(p *v2Placed, out *convertedRows) {
 		if r == nil {
 			continue
 		}
-		row := tables.TableLimitV2Row{Kind: "rate_limit", V2ID: r.ID, LimitID: limit.ID, Link: h.link, ConfigHash: notEmpty(r.ConfigHash)}
+		row := tables.TableLimitV2Row{Kind: tables.V2KindRateLimit, V2ID: r.ID, LimitID: limit.ID, Link: h.link, ConfigHash: notEmpty(r.ConfigHash)}
 		if !r.CreatedAt.IsZero() {
 			row.CreatedAt = &r.CreatedAt
 		}
@@ -674,7 +675,7 @@ func (c *limitConversion) convertPlace(p *v2Placed, out *convertedRows) {
 		return
 	}
 	if mc.link == tables.V2LinkModelConfig && mc.configHash != "" {
-		v2Rows = append(v2Rows, tables.TableLimitV2Row{Kind: "model_config", V2ID: mc.id, LimitID: limit.ID, Link: mc.link, ConfigHash: &mc.configHash})
+		v2Rows = append(v2Rows, tables.TableLimitV2Row{Kind: tables.V2KindModelConfig, V2ID: mc.id, LimitID: limit.ID, Link: mc.link, ConfigHash: &mc.configHash})
 	}
 	limit.CreatedAt = firstTime(limit.CreatedAt, windows[0].CreatedAt)
 	out.limits, out.v2Rows = append(out.limits, limit), append(out.v2Rows, v2Rows...)
@@ -799,11 +800,11 @@ func (c *limitConversion) moveProviderJobs() error {
 		for i := range jobs {
 			budgetIDs, rateLimitIDs = append(budgetIDs, idsIn(jobs[i].BudgetIDs)...), append(rateLimitIDs, idsIn(jobs[i].RateLimitIDs)...)
 		}
-		budgets, err := c.limitsMadeFrom("budget", budgetIDs)
+		budgets, err := c.limitsMadeFrom(tables.V2KindBudget, budgetIDs)
 		if err != nil {
 			return err
 		}
-		rateLimits, err := c.limitsMadeFrom("rate_limit", rateLimitIDs)
+		rateLimits, err := c.limitsMadeFrom(tables.V2KindRateLimit, rateLimitIDs)
 		if err != nil {
 			return err
 		}
@@ -855,7 +856,7 @@ func (c *limitConversion) limitsMadeFrom(kind string, ids []string) (map[string]
 	}
 	scope := c.tx.Model(&tables.TableLimit{}).Select("id").Where("scope = ?", c.scope)
 	var rows []struct{ ID, LimitID string }
-	if kind == "budget" {
+	if kind == tables.V2KindBudget {
 		if err := c.tx.Model(&tables.TableLimitWindow{}).Select("id, limit_id").Where(queryscope.InStrings(c.tx, "id", ids)).Where("limit_id IN (?)", scope).Find(&rows).Error; err != nil {
 			return nil, err
 		}

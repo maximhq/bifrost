@@ -1,6 +1,7 @@
 package configstore
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -631,7 +632,8 @@ func testAMovedCapTakesItsUsageAlong(t *testing.T, s *RDBConfigStore) {
 
 // TestACapMovedToAStoredWindowTakesTheHigherCount checks a token or request cap that moves to a window the limit has
 // takes the owner's usage of its kind along when the window counted less, as one whose counter was made for another
-// kind of cap alone has, and leaves the window's period and its other counts as they are.
+// kind of cap alone has, and leaves the window's period and its other counts as they are, unless the save makes that
+// period shorter and it is over: the usage then counts in the current one, alone.
 func TestACapMovedToAStoredWindowTakesTheHigherCount(t *testing.T) {
 	onEachLimitStore(t, testACapMovedToAStoredWindowTakesTheHigherCount)
 }
@@ -642,14 +644,16 @@ func testACapMovedToAStoredWindowTakesTheHigherCount(t *testing.T, s *RDBConfigS
 	dayBegan, made := now.Add(-3*time.Hour), now.Add(-51*time.Hour)
 	for _, tc := range []struct {
 		name          string
+		was           string                    // the day window's period before the save, a day when empty
 		held          *tables.TableLimitCounter // the owner's counter of the day window before the save
-		reset         bool
 		want          tables.TableLimitCounter
 		wantDayStarts time.Time
 	}{
 		{name: "it counted requests only", held: &tables.TableLimitCounter{Cost: 2, Requests: 3, WindowStart: &dayBegan, UsageResetAt: &dayBegan, V2BudgetID: new("b")}, want: tables.TableLimitCounter{Cost: 2, Tokens: 20, Requests: 3, UsageResetAt: &dayBegan, V2BudgetID: new("b")}, wantDayStarts: dayBegan},
 		{name: "it counted more", held: &tables.TableLimitCounter{Tokens: 50, Requests: 3, WindowStart: &dayBegan}, want: tables.TableLimitCounter{Tokens: 50, Requests: 3}, wantDayStarts: dayBegan},
 		{name: "it counted nothing", want: tables.TableLimitCounter{Tokens: 20}, wantDayStarts: made.Add(48 * time.Hour)},
+		{name: "its period is made shorter and is over", was: "1M", held: &tables.TableLimitCounter{Cost: 2, Tokens: 50, Requests: 7, WindowStart: &made, V2BudgetID: new("b")}, want: tables.TableLimitCounter{Tokens: 20, UsageResetAt: &dayBegan, V2BudgetID: new("b")}, wantDayStarts: dayBegan},
+		{name: "its period is made shorter and goes on", was: "1M", held: &tables.TableLimitCounter{Cost: 2, Requests: 7, WindowStart: &dayBegan, UsageResetAt: &dayBegan, V2BudgetID: new("b")}, want: tables.TableLimitCounter{Cost: 2, Tokens: 20, Requests: 7, UsageResetAt: &dayBegan, V2BudgetID: new("b")}, wantDayStarts: dayBegan},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(func() {
@@ -659,7 +663,7 @@ func testACapMovedToAStoredWindowTakesTheHigherCount(t *testing.T, s *RDBConfigS
 			require.NoError(t, db.Create(&tables.TableLimit{ID: "l", Scope: "global", Model: tables.ModelConfigAllModels, CreatedAt: made, UpdatedAt: now}).Error)
 			require.NoError(t, db.Create([]tables.TableLimitWindow{
 				{ID: "hour", LimitID: "l", ResetPeriod: "1h", MaxTokens: &n, CreatedAt: made},
-				{ID: "day", LimitID: "l", ResetPeriod: "1d", MaxRequests: &n, CreatedAt: made},
+				{ID: "day", LimitID: "l", ResetPeriod: cmp.Or(tc.was, "1d"), MaxRequests: &n, CreatedAt: made},
 			}).Error)
 			require.NoError(t, db.Create(&tables.TableLimitCounter{WindowID: "hour", Tokens: 20, WindowStart: &now}).Error)
 			if tc.held != nil {
