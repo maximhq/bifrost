@@ -98,7 +98,7 @@ help: ## Show this help message
 	@$(ECHO) "  LOG_LEVEL         Logger level: debug|info|warn|error (default: info)"
 	@$(ECHO) "  APP_DIR           App data directory inside container (default: /app/data)"
 	@$(ECHO) "  LOCAL             Use local go.work for builds (e.g., make build LOCAL=1)"
-	@$(ECHO) "  DEBUG             Enable delve debugger on port 2345 (e.g., make dev DEBUG=1, make test-core DEBUG=1, make test-governance DEBUG=1)"
+	@$(ECHO) "  DEBUG             Enable delve debugger on 127.0.0.1:2345, this machine only (e.g., make dev DEBUG=1, make test-core DEBUG=1, make test-governance DEBUG=1); from another machine, tunnel it: ssh -L 2345:127.0.0.1:2345 <host>"
 	@$(ECHO) ""
 	@$(ECHO) "$(YELLOW)Test Configuration:$(NC)"
 	@$(ECHO) "  TEST_REPORTS_DIR  Directory for HTML test reports (default: test-reports)"
@@ -509,7 +509,8 @@ docs: ## Prepare local docs (bundles OpenAPI spec then starts Mintlify dev serve
 	@$(ECHO) "$(GREEN)Bundling OpenAPI spec...$(NC)"
 	@cd docs/openapi && python3 bundle.py
 	@$(ECHO) "$(GREEN)Preparing local docs...$(NC)"
-	@cd docs && npx --yes mintlify@latest dev
+	@: "Mintlify is pinned to one reviewed release; bump it here on purpose, never with @latest."
+	@cd docs && npx --yes mintlify@4.3.204 dev
 
 run: build ## Build and run bifrost-http (no hot reload)
 	@$(ECHO) "$(GREEN)Running bifrost-http...$(NC)"
@@ -642,7 +643,7 @@ test-core: install-gotestsum $(if $(DEBUG),install-delve) ## Run core tests (Usa
 			$(ECHO) "$(CYAN)Running Test$${PROVIDER_TEST_NAME}/$${PROVIDER_TEST_NAME}Tests/$$CLEAN_TESTCASE...$(NC)"; \
 			REPORT_FILE="$(TEST_REPORTS_DIR)/core-$(PROVIDER)-$$(echo $$CLEAN_TESTCASE | sed 's|/|_|g').xml"; \
 			if [ -n "$(DEBUG)" ]; then \
-				cd core/providers/$(PROVIDER) && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 -- -test.v -test.run "^Test$${PROVIDER_TEST_NAME}$$/.*Tests/$$CLEAN_TESTCASE$$" || TEST_FAILED=1; \
+				cd core/providers/$(PROVIDER) && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 -- -test.v -test.run "^Test$${PROVIDER_TEST_NAME}$$/.*Tests/$$CLEAN_TESTCASE$$" || TEST_FAILED=1; \
 			else \
 				cd core/providers/$(PROVIDER) && GOWORK=off gotestsum \
 					--format=$(GOTESTSUM_FORMAT) \
@@ -670,7 +671,7 @@ test-core: install-gotestsum $(if $(DEBUG),install-delve) ## Run core tests (Usa
 			$(ECHO) "$(CYAN)Running tests matching '$(PATTERN)' for $${PROVIDER_TEST_NAME}...$(NC)"; \
 			REPORT_FILE="$(TEST_REPORTS_DIR)/core-$(PROVIDER)-$(PATTERN).xml"; \
 			if [ -n "$(DEBUG)" ]; then \
-				cd core/providers/$(PROVIDER) && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 -- -test.v -test.run ".*$(PATTERN).*" || TEST_FAILED=1; \
+				cd core/providers/$(PROVIDER) && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 -- -test.v -test.run ".*$(PATTERN).*" || TEST_FAILED=1; \
 			else \
 				cd core/providers/$(PROVIDER) && GOWORK=off gotestsum \
 					--format=$(GOTESTSUM_FORMAT) \
@@ -698,7 +699,7 @@ test-core: install-gotestsum $(if $(DEBUG),install-delve) ## Run core tests (Usa
 			$(ECHO) "$(CYAN)Running Test$${PROVIDER_TEST_NAME}...$(NC)"; \
 			REPORT_FILE="$(TEST_REPORTS_DIR)/core-$(PROVIDER).xml"; \
 			if [ -n "$(DEBUG)" ]; then \
-				cd core/providers/$(PROVIDER) && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 -- -test.v -test.run "^Test$${PROVIDER_TEST_NAME}$$" || TEST_FAILED=1; \
+				cd core/providers/$(PROVIDER) && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 -- -test.v -test.run "^Test$${PROVIDER_TEST_NAME}$$" || TEST_FAILED=1; \
 			else \
 				cd core/providers/$(PROVIDER) && GOWORK=off gotestsum \
 					--format=$(GOTESTSUM_FORMAT) \
@@ -733,7 +734,7 @@ test-core: install-gotestsum $(if $(DEBUG),install-delve) ## Run core tests (Usa
 			$(ECHO) "$(CYAN)Running tests matching '$(PATTERN)' across core and all providers...$(NC)"; \
 			REPORT_FILE="$(TEST_REPORTS_DIR)/core-all-$(PATTERN).xml"; \
 			if [ -n "$(DEBUG)" ]; then \
-				cd core && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 . ./providers/... -- -test.v -test.run ".*$(PATTERN).*" || TEST_FAILED=1; \
+				cd core && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 . ./providers/... -- -test.v -test.run ".*$(PATTERN).*" || TEST_FAILED=1; \
 			else \
 				cd core && GOWORK=off gotestsum \
 					--format=$(GOTESTSUM_FORMAT) \
@@ -743,7 +744,7 @@ test-core: install-gotestsum $(if $(DEBUG),install-delve) ## Run core tests (Usa
 		else \
 			REPORT_FILE="$(TEST_REPORTS_DIR)/core-all.xml"; \
 			if [ -n "$(DEBUG)" ]; then \
-				cd core && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 ./providers/... -- -test.v || TEST_FAILED=1; \
+				cd core && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 ./providers/... -- -test.v || TEST_FAILED=1; \
 			else \
 				cd core && GOWORK=off gotestsum \
 					--format=$(GOTESTSUM_FORMAT) \
@@ -1019,7 +1020,7 @@ test-governance: install-gotestsum $(if $(DEBUG),install-delve) ## Run governanc
 		$(ECHO) "$(CYAN)Running test case: $(TESTCASE)$(NC)"; \
 		REPORT_FILE="$(TEST_REPORTS_DIR)/governance-$$(echo $(TESTCASE) | sed 's|/|_|g').xml"; \
 		if [ -n "$(DEBUG)" ]; then \
-			cd tests/governance && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 -- -test.v -test.run "^$(TESTCASE)$$" || TEST_FAILED=1; \
+			cd tests/governance && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 -- -test.v -test.run "^$(TESTCASE)$$" || TEST_FAILED=1; \
 		else \
 			cd tests/governance && GOWORK=off gotestsum \
 				--format=$(GOTESTSUM_FORMAT) \
@@ -1047,7 +1048,7 @@ test-governance: install-gotestsum $(if $(DEBUG),install-delve) ## Run governanc
 		$(ECHO) "$(CYAN)Running tests matching '$(PATTERN)'...$(NC)"; \
 		REPORT_FILE="$(TEST_REPORTS_DIR)/governance-$(PATTERN).xml"; \
 		if [ -n "$(DEBUG)" ]; then \
-			cd tests/governance && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 -- -test.v -test.run ".*$(PATTERN).*" || TEST_FAILED=1; \
+			cd tests/governance && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 -- -test.v -test.run ".*$(PATTERN).*" || TEST_FAILED=1; \
 		else \
 			cd tests/governance && GOWORK=off gotestsum \
 				--format=$(GOTESTSUM_FORMAT) \
@@ -1075,7 +1076,7 @@ test-governance: install-gotestsum $(if $(DEBUG),install-delve) ## Run governanc
 		$(ECHO) "$(CYAN)Running all governance tests...$(NC)"; \
 		REPORT_FILE="$(TEST_REPORTS_DIR)/governance-all.xml"; \
 		if [ -n "$(DEBUG)" ]; then \
-			cd tests/governance && GOWORK=off dlv test --headless --listen=:2345 --api-version=2 -- -test.v || TEST_FAILED=1; \
+			cd tests/governance && GOWORK=off dlv test --headless --listen=127.0.0.1:2345 --api-version=2 -- -test.v || TEST_FAILED=1; \
 		else \
 			cd tests/governance && GOWORK=off gotestsum \
 				--format=$(GOTESTSUM_FORMAT) \
@@ -1414,6 +1415,26 @@ test-integrations-py: ## Run Python integration tests (Usage: make test-integrat
 	BIFROST_STARTED=0; \
 	BIFROST_PID=""; \
 	TAIL_PID=""; \
+	BIFROST_TEST_LOG=""; \
+	KEEP_TEST_LOG=0; \
+	: "One trap, set before anything starts: on every exit, a signal included, it stops the"; \
+	: "gateway and log reader this recipe started, waits for them, and only then removes the"; \
+	: "run's private log, except after a test failure, when the log stays (0600) and its path"; \
+	: "is printed. It removes only a log this invocation created. A signal handler only exits,"; \
+	: "so the EXIT trap does the cleanup once and the recipe never resumes."; \
+	stop_test_processes() { \
+		if [ -n "$$BIFROST_PID" ]; then kill $$BIFROST_PID 2>/dev/null; wait $$BIFROST_PID 2>/dev/null; BIFROST_PID=""; fi; \
+		if [ -n "$$TAIL_PID" ]; then pkill -P $$TAIL_PID 2>/dev/null; kill $$TAIL_PID 2>/dev/null; wait $$TAIL_PID 2>/dev/null; TAIL_PID=""; fi; \
+		return 0; \
+	}; \
+	on_test_exit() { \
+		rc=$$?; \
+		stop_test_processes; \
+		if [ -n "$$BIFROST_TEST_LOG" ] && [ "$$KEEP_TEST_LOG" != 1 ]; then rm -f "$$BIFROST_TEST_LOG"; fi; \
+		exit $$rc; \
+	}; \
+	trap on_test_exit EXIT; \
+	trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
 	TEST_PORT=$${PORT:-8080}; \
 	TEST_HOST=$${HOST:-localhost}; \
 	$(ECHO) "$(CYAN)Checking if Bifrost is running on $$TEST_HOST:$$TEST_PORT...$(NC)"; \
@@ -1421,12 +1442,16 @@ test-integrations-py: ## Run Python integration tests (Usage: make test-integrat
 		$(ECHO) "$(GREEN)✓ Bifrost is already running$(NC)"; \
 	else \
 		$(ECHO) "$(YELLOW)Bifrost not running, starting it...$(NC)"; \
-		./tmp/bifrost-http -host "$$TEST_HOST" -port "$$TEST_PORT" -log-style "$(LOG_STYLE)" -log-level "$(LOG_LEVEL)" -app-dir tests/integrations/python > /tmp/bifrost-test.log 2>&1 & \
+		: "One private log per run (0600, made under umask 077), so runs never share or clobber"; \
+		: "a fixed file and other users cannot read it. Removed once the gateway and the log"; \
+		: "reader stop, unless the tests failed, when its path is printed."; \
+		BIFROST_TEST_LOG="$$(umask 077; mktemp "$${TMPDIR:-/tmp}/bifrost-test.XXXXXX")" || { BIFROST_TEST_LOG=""; $(ECHO) "$(RED)Could not create a private log file$(NC)"; exit 1; }; \
+		./tmp/bifrost-http -host "$$TEST_HOST" -port "$$TEST_PORT" -log-style "$(LOG_STYLE)" -log-level "$(LOG_LEVEL)" -app-dir tests/integrations/python > "$$BIFROST_TEST_LOG" 2>&1 & \
 		BIFROST_PID=$$!; \
 		BIFROST_STARTED=1; \
 		$(ECHO) "$(YELLOW)Waiting for Bifrost to be ready...$(NC)"; \
-		$(ECHO) "$(CYAN)Bifrost logs: /tmp/bifrost-test.log$(NC)"; \
-		(tail -f /tmp/bifrost-test.log 2>/dev/null | grep -E "error|panic|Error|ERRO|fatal|Fatal|FATAL" --line-buffered &) & \
+		$(ECHO) "$(CYAN)Bifrost logs: $$BIFROST_TEST_LOG$(NC)"; \
+		(tail -f "$$BIFROST_TEST_LOG" 2>/dev/null | grep -E "error|panic|Error|ERRO|fatal|Fatal|FATAL" --line-buffered) & \
 		TAIL_PID=$$!; \
 		for i in $$(seq 1 30); do \
 			if curl -s -o /dev/null http://$$TEST_HOST:$$TEST_PORT/health 2>/dev/null; then \
@@ -1436,9 +1461,7 @@ test-integrations-py: ## Run Python integration tests (Usage: make test-integrat
 			if [ $$i -eq 10 ]; then \
 				$(ECHO) "$(RED)Failed to start Bifrost$(NC)"; \
 				$(ECHO) "$(YELLOW)Bifrost logs:$(NC)"; \
-				cat /tmp/bifrost-test.log 2>/dev/null || $(ECHO) "No log file found"; \
-				[ -n "$$BIFROST_PID" ] && kill $$BIFROST_PID 2>/dev/null; \
-				[ -n "$$TAIL_PID" ] && kill $$TAIL_PID 2>/dev/null; \
+				cat "$$BIFROST_TEST_LOG" 2>/dev/null || $(ECHO) "No log file found"; \
 				exit 1; \
 			fi; \
 			sleep 1; \
@@ -1511,20 +1534,19 @@ test-integrations-py: ## Run Python integration tests (Usage: make test-integrat
 	fi; \
 	if [ $$BIFROST_STARTED -eq 1 ] && [ -n "$$BIFROST_PID" ]; then \
 		$(ECHO) "$(YELLOW)Stopping Bifrost (PID: $$BIFROST_PID)...$(NC)"; \
-		kill $$BIFROST_PID 2>/dev/null || true; \
-		[ -n "$$TAIL_PID" ] && kill $$TAIL_PID 2>/dev/null || true; \
-		wait $$BIFROST_PID 2>/dev/null || true; \
+		stop_test_processes; \
 		$(ECHO) "$(GREEN)✓ Bifrost stopped$(NC)"; \
 		if [ $$TEST_FAILED -eq 1 ]; then \
 			$(ECHO) ""; \
 			$(ECHO) "$(YELLOW)Last 50 lines of Bifrost logs:$(NC)"; \
-			tail -50 /tmp/bifrost-test.log 2>/dev/null || $(ECHO) "No log file found"; \
+			tail -50 "$$BIFROST_TEST_LOG" 2>/dev/null || $(ECHO) "No log file found"; \
+			$(ECHO) "$(CYAN)Full Bifrost logs: $$BIFROST_TEST_LOG$(NC)"; \
+			KEEP_TEST_LOG=1; \
 		fi; \
 	fi; \
 	$(ECHO) ""; \
 	if [ $$TEST_FAILED -eq 1 ]; then \
 		$(ECHO) "$(RED)✗ Integration tests failed$(NC)"; \
-		$(ECHO) "$(CYAN)Full Bifrost logs: /tmp/bifrost-test.log$(NC)"; \
 		exit 1; \
 	else \
 		$(ECHO) "$(GREEN)✓ Integration tests complete$(NC)"; \
@@ -1550,6 +1572,26 @@ test-integrations-ts: ## Run TypeScript integration tests (Usage: make test-inte
 	BIFROST_STARTED=0; \
 	BIFROST_PID=""; \
 	TAIL_PID=""; \
+	BIFROST_TEST_LOG=""; \
+	KEEP_TEST_LOG=0; \
+	: "One trap, set before anything starts: on every exit, a signal included, it stops the"; \
+	: "gateway and log reader this recipe started, waits for them, and only then removes the"; \
+	: "run's private log, except after a test failure, when the log stays (0600) and its path"; \
+	: "is printed. It removes only a log this invocation created. A signal handler only exits,"; \
+	: "so the EXIT trap does the cleanup once and the recipe never resumes."; \
+	stop_test_processes() { \
+		if [ -n "$$BIFROST_PID" ]; then kill $$BIFROST_PID 2>/dev/null; wait $$BIFROST_PID 2>/dev/null; BIFROST_PID=""; fi; \
+		if [ -n "$$TAIL_PID" ]; then pkill -P $$TAIL_PID 2>/dev/null; kill $$TAIL_PID 2>/dev/null; wait $$TAIL_PID 2>/dev/null; TAIL_PID=""; fi; \
+		return 0; \
+	}; \
+	on_test_exit() { \
+		rc=$$?; \
+		stop_test_processes; \
+		if [ -n "$$BIFROST_TEST_LOG" ] && [ "$$KEEP_TEST_LOG" != 1 ]; then rm -f "$$BIFROST_TEST_LOG"; fi; \
+		exit $$rc; \
+	}; \
+	trap on_test_exit EXIT; \
+	trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
 	TEST_PORT=$${PORT:-8080}; \
 	TEST_HOST=$${HOST:-localhost}; \
 	$(ECHO) "$(CYAN)Checking if Bifrost is running on $$TEST_HOST:$$TEST_PORT...$(NC)"; \
@@ -1557,12 +1599,16 @@ test-integrations-ts: ## Run TypeScript integration tests (Usage: make test-inte
 		$(ECHO) "$(GREEN)✓ Bifrost is already running$(NC)"; \
 	else \
 		$(ECHO) "$(YELLOW)Bifrost not running, starting it...$(NC)"; \
-		./tmp/bifrost-http -host "$$TEST_HOST" -port "$$TEST_PORT" -log-style "$(LOG_STYLE)" -log-level "$(LOG_LEVEL)" -app-dir tests/integrations/typescript > /tmp/bifrost-test.log 2>&1 & \
+		: "One private log per run (0600, made under umask 077), so runs never share or clobber"; \
+		: "a fixed file and other users cannot read it. Removed once the gateway and the log"; \
+		: "reader stop, unless the tests failed, when its path is printed."; \
+		BIFROST_TEST_LOG="$$(umask 077; mktemp "$${TMPDIR:-/tmp}/bifrost-test.XXXXXX")" || { BIFROST_TEST_LOG=""; $(ECHO) "$(RED)Could not create a private log file$(NC)"; exit 1; }; \
+		./tmp/bifrost-http -host "$$TEST_HOST" -port "$$TEST_PORT" -log-style "$(LOG_STYLE)" -log-level "$(LOG_LEVEL)" -app-dir tests/integrations/typescript > "$$BIFROST_TEST_LOG" 2>&1 & \
 		BIFROST_PID=$$!; \
 		BIFROST_STARTED=1; \
 		$(ECHO) "$(YELLOW)Waiting for Bifrost to be ready...$(NC)"; \
-		$(ECHO) "$(CYAN)Bifrost logs: /tmp/bifrost-test.log$(NC)"; \
-		(tail -f /tmp/bifrost-test.log 2>/dev/null | grep -E "error|panic|Error|ERRO|fatal|Fatal|FATAL" --line-buffered &) & \
+		$(ECHO) "$(CYAN)Bifrost logs: $$BIFROST_TEST_LOG$(NC)"; \
+		(tail -f "$$BIFROST_TEST_LOG" 2>/dev/null | grep -E "error|panic|Error|ERRO|fatal|Fatal|FATAL" --line-buffered) & \
 		TAIL_PID=$$!; \
 		for i in $$(seq 1 30); do \
 			if curl -s -o /dev/null http://$$TEST_HOST:$$TEST_PORT/health 2>/dev/null; then \
@@ -1572,9 +1618,7 @@ test-integrations-ts: ## Run TypeScript integration tests (Usage: make test-inte
 			if [ $$i -eq 10 ]; then \
 				$(ECHO) "$(RED)Failed to start Bifrost$(NC)"; \
 				$(ECHO) "$(YELLOW)Bifrost logs:$(NC)"; \
-				cat /tmp/bifrost-test.log 2>/dev/null || $(ECHO) "No log file found"; \
-				[ -n "$$BIFROST_PID" ] && kill $$BIFROST_PID 2>/dev/null; \
-				[ -n "$$TAIL_PID" ] && kill $$TAIL_PID 2>/dev/null; \
+				cat "$$BIFROST_TEST_LOG" 2>/dev/null || $(ECHO) "No log file found"; \
 				exit 1; \
 			fi; \
 			sleep 1; \
@@ -1617,20 +1661,19 @@ test-integrations-ts: ## Run TypeScript integration tests (Usage: make test-inte
 	fi; \
 	if [ $$BIFROST_STARTED -eq 1 ] && [ -n "$$BIFROST_PID" ]; then \
 		$(ECHO) "$(YELLOW)Stopping Bifrost (PID: $$BIFROST_PID)...$(NC)"; \
-		kill $$BIFROST_PID 2>/dev/null || true; \
-		[ -n "$$TAIL_PID" ] && kill $$TAIL_PID 2>/dev/null || true; \
-		wait $$BIFROST_PID 2>/dev/null || true; \
+		stop_test_processes; \
 		$(ECHO) "$(GREEN)✓ Bifrost stopped$(NC)"; \
 		if [ $$TEST_FAILED -eq 1 ]; then \
 			$(ECHO) ""; \
 			$(ECHO) "$(YELLOW)Last 50 lines of Bifrost logs:$(NC)"; \
-			tail -50 /tmp/bifrost-test.log 2>/dev/null || $(ECHO) "No log file found"; \
+			tail -50 "$$BIFROST_TEST_LOG" 2>/dev/null || $(ECHO) "No log file found"; \
+			$(ECHO) "$(CYAN)Full Bifrost logs: $$BIFROST_TEST_LOG$(NC)"; \
+			KEEP_TEST_LOG=1; \
 		fi; \
 	fi; \
 	$(ECHO) ""; \
 	if [ $$TEST_FAILED -eq 1 ]; then \
 		$(ECHO) "$(RED)✗ TypeScript integration tests failed$(NC)"; \
-		$(ECHO) "$(CYAN)Full Bifrost logs: /tmp/bifrost-test.log$(NC)"; \
 		exit 1; \
 	else \
 		$(ECHO) "$(GREEN)✓ TypeScript integration tests complete$(NC)"; \
@@ -1857,7 +1900,7 @@ run-relay-harness-test: install-newman ## Run the relay harness (generated by te
 	$(USE_NODE); ./tests/e2e/api/runners/individual/run-newman-relay-harness-tests.sh --binary "$$BINARY" \
 		$(if $(FOLDER),--folder "$(FOLDER)") $(if $(HARNESS_PORT),--port "$(HARNESS_PORT)") $(if $(FIXTURE_PORT),--fixture-port "$(FIXTURE_PORT)")
 
-run-log-store-matrix: ## Relay and LLM log permutation matrix on every log store: sqlite, postgres, and hybrid over a local fake S3 (with and without offload exclusions), plus a two-gateway multi-region cell (postgres+s3-multi-region) that logs in one region and reads and deletes from the other. Hermetic: local upstreams, no API keys, no paid calls. Postgres cells need POSTGRES_URL. Builds tmp/bifrost-http unless BINARY is given (Usage: make run-log-store-matrix [BINARY=path/to/bifrost-http] [CELLS=sqlite,sqlite+s3] [SUITES=pricing,proxy] [PARALLEL=3] [POSTGRES_URL=postgresql://bifrost:bifrost_password@localhost:5432/postgres] [SKIP_CONTENT_MATRIX=1])
+run-log-store-matrix: ## Relay and LLM log permutation matrix on every log store: sqlite, postgres, and hybrid over a local fake S3 (with and without offload exclusions), plus a two-gateway multi-region cell (postgres+s3-multi-region) that logs in one region and reads and deletes from the other. Hermetic: local upstreams, no API keys, no paid calls. Postgres cells need POSTGRES_URL, read from the environment so the URL and its password stay off the command line. Builds tmp/bifrost-http unless BINARY is given (Usage: [POSTGRES_URL=postgresql://user:pass@localhost:5432/postgres] make run-log-store-matrix [BINARY=path/to/bifrost-http] [CELLS=sqlite,sqlite+s3] [SUITES=pricing,proxy] [PARALLEL=3] [SKIP_CONTENT_MATRIX=1])
 	@$(USE_NODE); BINARY="$(BINARY)"; \
 	if [ -z "$$BINARY" ]; then \
 		$(MAKE) build LOCAL=1 || exit 1; \
@@ -1870,23 +1913,7 @@ run-log-store-matrix: ## Relay and LLM log permutation matrix on every log store
 	if ! npm --prefix tests/e2e/api ls --depth=0 >/dev/null 2>&1; then \
 		(cd tests/e2e/api && npm install --silent) || exit 1; \
 	fi; \
-	BIFROST_E2E_POSTGRES_URL="$(POSTGRES_URL)" node tests/e2e/api/runners/run-log-store-matrix.mjs --binary "$$BINARY" \
-		$(if $(CELLS),--cells "$(CELLS)") $(if $(SUITES),--suites "$(SUITES)") $(if $(PARALLEL),--parallel "$(PARALLEL)") $(if $(SKIP_CONTENT_MATRIX),--skip-content-matrix)
-
-run-log-store-matrix: ## Relay and LLM log permutation matrix on every log store: sqlite, postgres, and hybrid over a local fake S3 (with and without offload exclusions). Hermetic: local upstreams, no API keys, no paid calls. Postgres cells need POSTGRES_URL. Builds tmp/bifrost-http unless BINARY is given (Usage: make run-log-store-matrix [BINARY=path/to/bifrost-http] [CELLS=sqlite,sqlite+s3] [SUITES=pricing,proxy] [PARALLEL=3] [POSTGRES_URL=postgresql://bifrost:bifrost_password@localhost:5432/postgres] [SKIP_CONTENT_MATRIX=1])
-	@$(USE_NODE); BINARY="$(BINARY)"; \
-	if [ -z "$$BINARY" ]; then \
-		$(MAKE) build LOCAL=1 || exit 1; \
-		BINARY=tmp/bifrost-http; \
-	fi; \
-	if [ ! -x "$$BINARY" ]; then \
-		$(ECHO) "$(RED)Error: bifrost-http binary not found or not executable: $$BINARY$(NC)"; \
-		exit 1; \
-	fi; \
-	if ! npm --prefix tests/e2e/api ls --depth=0 >/dev/null 2>&1; then \
-		(cd tests/e2e/api && npm install --silent) || exit 1; \
-	fi; \
-	BIFROST_E2E_POSTGRES_URL="$(POSTGRES_URL)" node tests/e2e/api/runners/run-log-store-matrix.mjs --binary "$$BINARY" \
+	BIFROST_E2E_POSTGRES_URL="$${POSTGRES_URL:-}" node tests/e2e/api/runners/run-log-store-matrix.mjs --binary "$$BINARY" \
 		$(if $(CELLS),--cells "$(CELLS)") $(if $(SUITES),--suites "$(SUITES)") $(if $(PARALLEL),--parallel "$(PARALLEL)") $(if $(SKIP_CONTENT_MATRIX),--skip-content-matrix)
 
 run-warp-test: install-newman ## Run the Warp E2E suite: boots Bifrost on a throwaway Postgres DB, seeds it (tests/cmd/seed/warpseed) and asks Warp questions with a live model. Needs OPENAI_API_KEY (or WARP_UPSTREAM_BIFROST=<url> to use a running Bifrost's key), Postgres and Weaviate (tests/docker-compose.yml). Builds tmp/bifrost-http unless BINARY is given (Usage: make run-warp-test [BINARY=path/to/bifrost-http] [FOLDER="Guardrails"] [WARP_UPSTREAM_BIFROST=http://localhost:8080] [WEAVIATE_HOST=localhost:9000] [POSTGRES_PORT=5432] [USE_INFISICAL=1])
@@ -2122,7 +2149,7 @@ test-realtime-long: install-gotestsum ## Run the long Gemini and Vertex Live ses
 	$(MAKE) cleanup-junit-xml REPORT_FILE=$$REPORT_FILE; \
 	exit $$STATUS
 
-run-cli-harness-test: ## Run the Claude Code + Codex + OpenCode E2E harness (non-interactive, multi-turn JSON streams). Prints one line per cell plus a progress table; MIRROR=1 adds the raw CLI stream, VERBOSE=1 adds go test -v. Usage: make run-cli-harness-test [TESTCASE='TestCLIs/...'] [CLI=claude|codex|opencode] [PROVIDER=openai|anthropic|azure|gemini|bedrock|vertex] [MODEL=<id-substring>] [SCENARIO=simple-chat|conversation-memory|...] [PARALLEL=4] [BASE_URL=http://localhost:8080] [API_KEY=...] [TIMEOUT=60m] [MIRROR=1] [VERBOSE=1] [QUIET=1]
+run-cli-harness-test: ## Run the Claude Code + Codex + OpenCode E2E harness (non-interactive, multi-turn JSON streams). Prints one line per cell plus a progress table; MIRROR=1 adds the raw CLI stream, VERBOSE=1 adds go test -v. Usage: [API_KEY=...] make run-cli-harness-test [TESTCASE='TestCLIs/...'] [CLI=claude|codex|opencode] [PROVIDER=openai|anthropic|azure|gemini|bedrock|vertex] [MODEL=<id-substring>] [SCENARIO=simple-chat|conversation-memory|...] [PARALLEL=4] [BASE_URL=http://localhost:8080] [TIMEOUT=60m] [MIRROR=1] [VERBOSE=1] [QUIET=1]. API_KEY is read from the environment so the key stays off the command line
 	@$(EXPOSE_ENV); \
 	$(ECHO) "$(GREEN)Running CLI harness E2E tests...$(NC)"; \
 	BASE_URL_VAL="$${BASE_URL:-$(BASE_URL)}"; BASE_URL_VAL="$${BASE_URL_VAL:-http://localhost:8080}"; \
@@ -2162,7 +2189,7 @@ run-cli-harness-test: ## Run the Claude Code + Codex + OpenCode E2E harness (non
 	set -o pipefail; \
 	cd tests/e2e/clis && \
 		BIFROST_BASE_URL="$$BASE_URL_VAL" \
-		BIFROST_API_KEY="$${API_KEY:-$(API_KEY)}" \
+		BIFROST_API_KEY="$${API_KEY:-}" \
 		BIFROST_E2E_CLIS_QUIET="$(QUIET)" \
 		BIFROST_E2E_CLIS_MIRROR="$(MIRROR)" \
 		MODEL="$(MODEL)" \
@@ -2325,12 +2352,12 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		printf '  %-18s %s\n' ""                "  \"cross-cut\" is a structural keyword - matches any row routed through unified /v1/chat/completions with a provider/model body, regardless of name."; \
 		printf '  %-18s %s\n' "RERUN_FAILED=1"  "Re-run only requests that failed in the prior run (reads tmp/newman-report.json)."; \
 		printf '  %-18s %s\n' ""                "  Composes with PROVIDER and FEATURE (predicates AND together)."; \
-		printf '  %-18s %s\n' "BASE_URL=<url>"  "Bifrost gateway URL (default: http://localhost:8080). Skips auto-start if /health responds."; \
+		printf '  %-18s %s\n' "BASE_URL=<url>"  "Bifrost gateway URL (default: http://localhost:8080). Skips auto-start if /health responds. The gateway must have client_config.allow_per_request_raw_override on; the harness checks it and never changes a config."; \
 		printf '  %-18s %s\n' "APP_DIR=<dir>"   "Config dir passed to 'make dev' if Bifrost isn't already running (default: tests/integrations/python)."; \
 		printf '  %-18s %s\n' "FOLDER=\"<name>\"" "Scope to a single Postman folder (substring match, e.g. \"8. Cross-Model\"). Pre-filters (like PROVIDER/FEATURE) AND is"; \
 		printf '  %-18s %s\n' ""                "  passed to newman's own --folder as the final scope. In parallel mode (default), provider forks with zero items"; \
 		printf '  %-18s %s\n' ""                "  in that folder are skipped cleanly instead of forked-then-failed - use with PROVIDER=<one> to run a single fork."; \
-		printf '  %-18s %s\n' "ENV_FILE=<path>" "Postman environment JSON with real keys (kept out of git)."; \
+		printf '  %-18s %s\n' "ENV_FILE=<path>" "Postman environment JSON with real keys (kept out of git). Merged with the env-sourced credentials into a private file (0600, removed at exit); a credential set in the environment replaces the same key."; \
 		printf '  %-18s %s\n' "VIEWER_PORT=N"   "Port for the interactive HTML viewer (default: 8090). Ignored if CI=1."; \
 		printf '  %-18s %s\n' "CI=1"            "CI mode: skip the interactive viewer, emit artifacts only. Prints a one-line heartbeat every"; \
 		printf '  %-18s %s\n' ""                "  MONITOR_INTERVAL seconds and the provider status table (provider x total/pass/failed) exactly ONCE,"; \
@@ -2406,7 +2433,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		printf '  %s\n' "  vertex:   VERTEX_PROJECT_ID / GOOGLE_LOCATION for project/region, plus gcloud CLI on PATH + authenticated ('gcloud auth login') -"; \
 		printf '  %s\n' "            the Makefile mints a fresh OAuth access token per run (VERTEX_CREDENTIALS in config.json is a service-account key,"; \
 		printf '  %s\n' "            not a bearer token Postman can use directly, so this is the one leg that still needs its own auth step)."; \
-		printf '  %s\n' "  ENV_FILE still overrides any of the above if set - these are just sane defaults from what's already injected."; \
+		printf '  %s\n' "  ENV_FILE supplies any of these the environment does not set; a value set in the environment replaces it. Credentials reach newman in a private file (0600), never on its command line."; \
 		printf '  %s\n' "  Skipped cells (provider genuinely can't do it, e.g. OpenAI+PDF, Anthropic+audio/video) are listed in the folder description."; \
 		printf '\n%s\n' "$(CYAN)Cache Parity Matrices$(NC) ('Cross-Cut Rounds 34 + 35', generated - pick 'cache-parity' in the menu or FEATURE=\"cache\")"; \
 		printf '  %s\n' "Round 34 (Mid-Conversation System Cache-Anchor Parity) runs the same conversation on three legs - direct Bedrock Converse"; \
@@ -2640,6 +2667,9 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		say "$(YELLOW)gcloud not found - Vertex direct-provider parity cells will 401 (install the gcloud CLI and auth to enable them).$(NC)"; \
 	fi; \
 	STARTED_BY_US=0; \
+	: "Set before the trap below: cleanup removes only the directory this run created, never a"; \
+	: "value inherited from the environment."; \
+	NEWMAN_ENV_DIR=""; \
 	cleanup() { \
 		if [ -f tmp/harness-monitor.pid ]; then \
 			MPID=$$(cat tmp/harness-monitor.pid); \
@@ -2662,6 +2692,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			kill $$(cat tmp/harness-mcp-fixture.pid) 2>/dev/null; \
 			rm -f tmp/harness-mcp-fixture.pid; \
 		fi; \
+		if [ -n "$${NEWMAN_ENV_DIR:-}" ]; then rm -rf "$$NEWMAN_ENV_DIR"; fi; \
 	}; \
 	preempt_viewer_port() { \
 		if [ -f tmp/harness-viewer.pid ]; then \
@@ -2679,7 +2710,9 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			sleep 1; \
 		fi; \
 	}; \
-	trap cleanup EXIT INT TERM HUP; \
+	: "The EXIT trap runs cleanup once; a signal handler only exits with the signal's status, so"; \
+	: "the recipe never resumes after cleanup removed its private directory."; \
+	trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
 	PICKED_FEATURES=""; \
 	if [ -t 0 ] && [ -t 1 ] && [ -z "$$CI" ] && [ -z "$(CI)" ] \
 	   && [ -z "$(PROVIDER)" ] && [ -z "$(FEATURE)" ] && [ -z "$(FOLDER)" ] \
@@ -2751,9 +2784,12 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 	: "Rows that assert on extra_fields.raw_request send x-bf-send-back-raw-*; core ignores those"; \
 	: "headers unless client_config.allow_per_request_raw_override is on. The harness config.json"; \
 	: "already enables it for a gateway we start ourselves; an already-running one may not have it."; \
-	say "$(CYAN)Ensuring allow_per_request_raw_override is on (x-bf-send-back-raw-* headers)...$(NC)"; \
-	BIFROST_BASE_URL="$$BASE_URL_VAL" node tests/e2e/api/runners/set-raw-override-config.mjs enable || { \
-		say "$(RED)Could not enable allow_per_request_raw_override; raw_request assertions would fail. Set BIFROST_E2E_AUTH_HEADER if auth is on.$(NC)"; \
+	: "The harness never writes a gateway's config: a gateway it starts gets the setting from its"; \
+	: "config.json, and the gateway at BASE_URL_VAL, the URL newman uses, is only read. The run stops"; \
+	: "with the setting's name and how to turn it on when it is off."; \
+	say "$(CYAN)Checking allow_per_request_raw_override on the gateway (x-bf-send-back-raw-* headers)...$(NC)"; \
+	BIFROST_BASE_URL="$$BASE_URL_VAL" node tests/e2e/api/runners/set-raw-override-config.mjs check || { \
+		say "$(RED)The gateway does not allow per-request raw override; raw_request assertions would fail. Turn on client_config.allow_per_request_raw_override, or set BIFROST_E2E_AUTH_HEADER if auth is on.$(NC)"; \
 		exit 1; \
 	}; \
 	say "$(CYAN)Augmenting provider harness with generated streaming/thinking cases...$(NC)"; \
@@ -2761,6 +2797,40 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 	: "direct legs when gcloud could not mint a token, instead of emitting cells that post an"; \
 	: "unresolved {{vertexAccessToken}} placeholder and 401 en masse."; \
 	export VERTEX_ACCESS_TOKEN_VAL; \
+	: "Provider credentials reach newman in a private environment file (mode 0600, inside a"; \
+	: "mktemp -d directory the cleanup trap removes), never as --env-var arguments, which any"; \
+	: "local user can read from the process table. A credential set in the environment replaces"; \
+	: "the same key from ENV_FILE. The serial pass gets only the OpenAI, ChatGPT, Anthropic and"; \
+	: "Gemini keys."; \
+	NEWMAN_ENV_DIR="$$(mktemp -d "$${TMPDIR:-/tmp}/bifrost-newman-env.XXXXXX")" || { NEWMAN_ENV_DIR=""; say "$(RED)Could not create a private directory for the newman environment$(NC)"; exit 1; }; \
+	NEWMAN_ENV_FILE="$$(node tests/e2e/api/runners/lib/newman-env.mjs write "$$NEWMAN_ENV_DIR" $(if $(ENV_FILE),--base "$(ENV_FILE)",))" || { say "$(RED)Could not write the newman environment file$(NC)"; exit 1; }; \
+	NEWMAN_ENV_SERIAL="$$(node tests/e2e/api/runners/lib/newman-env.mjs write "$$NEWMAN_ENV_DIR" --file newman-env-serial.json --only openaiKey,chatgptAccessToken,anthropicKey,genaiKey $(if $(ENV_FILE),--base "$(ENV_FILE)",))" || { say "$(RED)Could not write the newman environment file$(NC)"; exit 1; }; \
+	: "Newman copies the environment and the resolved requests into its exports. From here on"; \
+	: "every file the run creates is private (umask 077), each export is created 0600 before"; \
+	: "newman writes it, and after the pass it is cleaned on its parsed document: environment and"; \
+	: "globals removed, credentials replaced inside its values and bodies (newman-env.mjs strip,"; \
+	: "streamed for a large export). Only the cleaned file is slimmed: a JSON export still over"; \
+	: "20MB then goes through the merge program (it drops the stored copies of large bodies),"; \
+	: "serialized with flock because slimming takes several GB and shards finish together. A report"; \
+	: "that cannot be cleaned (unreadable, empty, missing) is deleted and fails the run, so nothing"; \
+	: "later slims, serves or combines it uncleaned."; \
+	umask 077; \
+	private_report() { for f in "$$@"; do ( umask 077; rm -f "$$f" && : > "$$f" ); done; }; \
+	slim_report() { \
+		command -v jq >/dev/null 2>&1 && [ -f tmp/newman-merge.jq ] || return 0; \
+		[ "$$(wc -c < "$$1" 2>/dev/null | tr -d ' ' || echo 0)" -gt 20971520 ] 2>/dev/null || return 0; \
+		SLIM_CMD='jq -c -s -f tmp/newman-merge.jq "$$1" > "$$1.slim" && [ -s "$$1.slim" ] && mv -f "$$1.slim" "$$1" || rm -f "$$1.slim"'; \
+		if command -v flock >/dev/null 2>&1; then flock tmp/.slim.lock sh -c "$$SLIM_CMD" _ "$$1"; else sh -c "$$SLIM_CMD" _ "$$1"; fi; \
+	}; \
+	strip_report() { \
+		if node tests/e2e/api/runners/lib/newman-env.mjs strip --environment "$$NEWMAN_ENV_FILE" "$$@"; then \
+			for SR_FILE in "$$@"; do case "$$SR_FILE" in *.json) slim_report "$$SR_FILE" ;; esac; done; \
+			return 0; \
+		fi; \
+		rm -f "$$@"; \
+		say "$(RED)Could not remove credentials from $$*; the report was deleted$(NC)"; \
+		return 1; \
+	}; \
 	$(USE_NODE); run_quiet node tests/e2e/api/runners/augment-provider-harness.mjs \
 		--source tests/e2e/api/collections/provider-harness.json \
 		--out tmp/harness-augmented.json || { say "$(RED)Harness augmentation failed$(NC)"; exit 1; }; \
@@ -2962,6 +3032,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		}; \
 		newman_shard() { \
 			NS_SHARD="$$1"; NS_COLLECTION="$$2"; NS_REPORT="$$3"; NS_PROV="$$4"; \
+			private_report "$$NS_REPORT"; \
 			newman run "$$NS_COLLECTION" \
 				--env-var "baseUrl=$$BASE_URL_VAL" \
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
@@ -2973,17 +3044,10 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
 				$${VERTEX_GCS_PREFIX:+--env-var "vertexGcsPrefix=$$VERTEX_GCS_PREFIX"} \
 				$${AWS_S3_BUCKET:+--env-var "awsS3Bucket=$$AWS_S3_BUCKET"} \
-				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
-				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
-				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
-				$${GEMINI_API_KEY:+--env-var "genaiKey=$$GEMINI_API_KEY"} \
-				$${AWS_ACCESS_KEY_ID:+--env-var "bedrockDirectAccessKeyId=$$AWS_ACCESS_KEY_ID"} \
-				$${AWS_SECRET_ACCESS_KEY:+--env-var "bedrockDirectSecretAccessKey=$$AWS_SECRET_ACCESS_KEY"} \
 				$${AWS_REGION:+--env-var "bedrockDirectRegion=$$AWS_REGION"} \
 				$${VERTEX_PROJECT_ID:+--env-var "vertexProject=$$VERTEX_PROJECT_ID"} \
 				$${GOOGLE_LOCATION:+--env-var "vertexLocation=$$GOOGLE_LOCATION"} \
-				$${VERTEX_ACCESS_TOKEN_VAL:+--env-var "vertexAccessToken=$$VERTEX_ACCESS_TOKEN_VAL"} \
-				$(if $(ENV_FILE),--environment $(ENV_FILE),) \
+				--environment "$$NEWMAN_ENV_FILE" \
 				$(if $(FOLDER),--folder "$(FOLDER)",) \
 				--reporters cli,json$$DBVERIFY_REPORTER$$TOKEN_PARITY_REPORTER $$DBVERIFY_ARGS \
 				$${TOKEN_PARITY_REPORTER:+--reporter-token-parity-out "tmp/harness-token-parity-$$NS_SHARD.json"} \
@@ -2991,12 +3055,8 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			NS_RC=$$?; \
 			: "Assertions have already run against the full response, so the stored copy of large bodies"; \
 			: "(image/audio Buffers, ~4 JSON chars per byte) is dead weight: image-gen shards alone were 1.3GB."; \
-			: "Slim the report in place with the merge program (idempotent; same trimming the final merge did)."; \
-			: "Serialized with flock because slimming a big report takes several GB and shards finish together."; \
-			: "Only reports over 20MB are touched, and a failed slim leaves the original untouched."; \
-			if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1 && [ -f tmp/newman-merge.jq ] && [ "$$(stat -c %s "$$NS_REPORT" 2>/dev/null || echo 0)" -gt 20971520 ]; then \
-				flock tmp/.slim.lock sh -c 'jq -c -s -f tmp/newman-merge.jq "$$1" > "$$1.slim" && [ -s "$$1.slim" ] && mv -f "$$1.slim" "$$1" || rm -f "$$1.slim"' _ "$$NS_REPORT"; \
-			fi; \
+			: "strip_report cleans the report, then slims it with the merge program when still over 20MB."; \
+			strip_report "$$NS_REPORT" || NS_RC=1; \
 			return $$NS_RC; \
 		}; \
 		LAUNCHED=0; \
@@ -3236,6 +3296,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		SEQ_COUNT="$$(grep -c '"request":' "$$COLLECTION_FILE" 2>/dev/null || true)"; SEQ_COUNT="$${SEQ_COUNT:-0}"; \
 		if budget_ok "$$SEQ_COUNT" main; then \
 		add_pass "$$(printf '{"t":"pass","id":"main","mode":"sequential","log":"tmp/newman-cli.log","collection":"%s"}' "$$COLLECTION_FILE")"; \
+		private_report tmp/newman-report.json tmp/newman-report.html; \
 		newman run "$$COLLECTION_FILE" \
 				--env-var "baseUrl=$$BASE_URL_VAL" \
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
@@ -3247,17 +3308,10 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				$${VERTEX_GCS_BUCKET:+--env-var "vertexGcsBucket=$$VERTEX_GCS_BUCKET"} \
 				$${VERTEX_GCS_PREFIX:+--env-var "vertexGcsPrefix=$$VERTEX_GCS_PREFIX"} \
 				$${AWS_S3_BUCKET:+--env-var "awsS3Bucket=$$AWS_S3_BUCKET"} \
-				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
-				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
-				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
-				$${GEMINI_API_KEY:+--env-var "genaiKey=$$GEMINI_API_KEY"} \
-				$${AWS_ACCESS_KEY_ID:+--env-var "bedrockDirectAccessKeyId=$$AWS_ACCESS_KEY_ID"} \
-				$${AWS_SECRET_ACCESS_KEY:+--env-var "bedrockDirectSecretAccessKey=$$AWS_SECRET_ACCESS_KEY"} \
 				$${AWS_REGION:+--env-var "bedrockDirectRegion=$$AWS_REGION"} \
 				$${VERTEX_PROJECT_ID:+--env-var "vertexProject=$$VERTEX_PROJECT_ID"} \
 				$${GOOGLE_LOCATION:+--env-var "vertexLocation=$$GOOGLE_LOCATION"} \
-				$${VERTEX_ACCESS_TOKEN_VAL:+--env-var "vertexAccessToken=$$VERTEX_ACCESS_TOKEN_VAL"} \
-				$(if $(ENV_FILE),--environment $(ENV_FILE),) \
+				--environment "$$NEWMAN_ENV_FILE" \
 				$(if $(FOLDER),--folder "$(FOLDER)",) \
 				--reporters cli,json,htmlextra$$DBVERIFY_REPORTER$$TOKEN_PARITY_REPORTER $$DBVERIFY_ARGS \
 				$${TOKEN_PARITY_REPORTER:+--reporter-token-parity-out "tmp/harness-token-parity-sequential.json"} \
@@ -3266,6 +3320,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 				--reporter-htmlextra-title "Bifrost Provider Harness" \
 				--reporter-htmlextra-darkTheme > tmp/newman-cli.log 2>&1; \
 		NEWMAN_EXIT=$$?; \
+		strip_report tmp/newman-report.json tmp/newman-report.html || exit 1; \
 		end_pass main; \
 		else NEWMAN_EXIT=0; fi; \
 		if [ "$$HARNESS_MONITORED" != "1" ] && [ "$$HARNESS_QUIET" != "1" ]; then cat tmp/newman-cli.log; fi; \
@@ -3302,27 +3357,22 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			CACHE_PROVIDERS="$(or $(PROVIDER),$(HARNESS_PROVIDERS))"; \
 			: > tmp/newman-cli-cache-parity.log; \
 			add_pass '{"t":"pass","id":"cache-parity","mode":"sequential","log":"tmp/newman-cli-cache-parity.log","collection":"tmp/harness-cache-filtered.json"}'; \
+			private_report tmp/newman-report-cache-parity.json; \
 			newman run tmp/harness-cache-filtered.json \
 				--env-var "baseUrl=$$BASE_URL_VAL" \
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
-				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
-				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
-				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
-				$${GEMINI_API_KEY:+--env-var "genaiKey=$$GEMINI_API_KEY"} \
-				$${AWS_ACCESS_KEY_ID:+--env-var "bedrockDirectAccessKeyId=$$AWS_ACCESS_KEY_ID"} \
-				$${AWS_SECRET_ACCESS_KEY:+--env-var "bedrockDirectSecretAccessKey=$$AWS_SECRET_ACCESS_KEY"} \
 				$${AWS_REGION:+--env-var "bedrockDirectRegion=$$AWS_REGION"} \
 				$${VERTEX_PROJECT_ID:+--env-var "vertexProject=$$VERTEX_PROJECT_ID"} \
 				$${GOOGLE_LOCATION:+--env-var "vertexLocation=$$GOOGLE_LOCATION"} \
-				$${VERTEX_ACCESS_TOKEN_VAL:+--env-var "vertexAccessToken=$$VERTEX_ACCESS_TOKEN_VAL"} \
-				$(if $(ENV_FILE),--environment $(ENV_FILE),) \
+				--environment "$$NEWMAN_ENV_FILE" \
 				--reporters cli,json$$CACHE_PARITY_REPORTER \
 				$${CACHE_PARITY_REPORTER:+--reporter-cache-parity-out "tmp/harness-cache-parity-pass.json"} \
 				--reporter-json-export tmp/newman-report-cache-parity.json > tmp/newman-cli-cache-parity.log 2>&1; \
 			CACHE_EXIT=$$?; \
+			strip_report tmp/newman-report-cache-parity.json || exit 1; \
 			end_pass cache-parity; \
 			: "end_pass above is load-bearing, not tidiness: under PARALLEL=0 the main"; \
 			: "pass tails tmp/newman-cli.log, and the append below would otherwise be"; \
@@ -3359,20 +3409,18 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		elif [ -f tmp/harness-serial-filtered.json ] && budget_ok "$$SERIAL_COUNT" serial; then \
 			: > tmp/newman-cli-serial.log; \
 			add_pass '{"t":"pass","id":"serial","mode":"sequential","log":"tmp/newman-cli-serial.log","collection":"tmp/harness-serial-filtered.json"}'; \
+			private_report tmp/newman-report-serial.json; \
 			newman run tmp/harness-serial-filtered.json \
 				--env-var "baseUrl=$$BASE_URL_VAL" \
 				$(if $(filter on true 1 yes YES y Y,$(COMPAT)),--env-var "compat=true",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_PREVIEW)),--env-var "include_preview=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(INCLUDE_SKIP)),--env-var "include_skip=1",) \
 				$(if $(filter 1 true TRUE yes YES y Y,$(PROVIDER_ERROR_FIXTURE) $(providerErrorFixture)),--env-var "providerErrorFixture=1",) \
-				$${OPENAI_API_KEY:+--env-var "openaiKey=$$OPENAI_API_KEY"} \
-				$${CHATGPT_ACCESS_TOKEN:+--env-var "chatgptAccessToken=$$CHATGPT_ACCESS_TOKEN"} \
-				$${ANTHROPIC_API_KEY:+--env-var "anthropicKey=$$ANTHROPIC_API_KEY"} \
-				$${GEMINI_API_KEY:+--env-var "genaiKey=$$GEMINI_API_KEY"} \
-				$(if $(ENV_FILE),--environment $(ENV_FILE),) \
+				--environment "$$NEWMAN_ENV_SERIAL" \
 				--reporters cli,json \
 				--reporter-json-export tmp/newman-report-serial.json > tmp/newman-cli-serial.log 2>&1; \
 			SERIAL_EXIT=$$?; \
+			strip_report tmp/newman-report-serial.json || exit 1; \
 			SERIAL_RAN=1; \
 			end_pass serial; \
 			cat tmp/newman-cli-serial.log >> tmp/newman-cli.log 2>/dev/null || true; \

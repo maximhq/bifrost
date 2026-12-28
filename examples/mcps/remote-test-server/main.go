@@ -15,14 +15,25 @@
 // connection SUCCEEDS.
 //
 // Ports default to 3011 (HTTP) and 3012 (SSE) and are overridable so a test
-// harness facing a port conflict can bind elsewhere.
+// harness facing a port conflict can bind elsewhere. A port of 0 lets the system
+// pick a free one; each listener logs the address it actually bound
+// ("... listening on http://127.0.0.1:<port>/sse"), so a caller reads the port
+// from there instead of reserving one and hoping it stays free.
+//
+// MCP_SSE_REQUIRED_HEADER ("Name: value") makes the SSE listener answer 401 to
+// any request without that exact header, so a test can prove its client sends
+// the headers it was configured with. Unset, the listener accepts every request.
 package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -71,18 +82,40 @@ func main() {
 		server.WithSSEEndpoint(sseEndpointPath),
 		server.WithMessageEndpoint(messageEndpointPath))
 
+	requiredName, requiredValue, err := parseRequiredHeader(os.Getenv("MCP_SSE_REQUIRED_HEADER"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Both listeners are bound before anything is served, so the logged
+	// addresses are the ones in use.
+	httpLn, err := net.Listen("tcp", "localhost:"+httpPort)
+	if err != nil {
+		log.Fatalf("http transport: %v", err)
+	}
+	sseLn, err := net.Listen("tcp", "localhost:"+ssePort)
+	if err != nil {
+		log.Fatalf("sse transport: %v", err)
+	}
+
+	var sseHandler http.Handler = sseSrv
+	if requiredName != "" {
+		log.Printf("SSE MCP server requires the %s header", requiredName)
+		sseHandler = requireHeader(requiredName, requiredValue, sseSrv)
+	}
+
 	errCh := make(chan error, 2)
 
 	go func() {
-		addr := "localhost:" + httpPort
-		log.Printf("streamable HTTP MCP server listening on http://%s%s", addr, httpEndpointPath)
-		errCh <- fmt.Errorf("http transport: %w", httpSrv.Start(addr))
+		log.Printf("streamable HTTP MCP server listening on http://%s%s", httpLn.Addr(), httpEndpointPath)
+		srv := &http.Server{Handler: newHTTPHandler(httpSrv), ReadHeaderTimeout: 10 * time.Second}
+		errCh <- fmt.Errorf("http transport: %w", srv.Serve(httpLn))
 	}()
 
 	go func() {
-		addr := "localhost:" + ssePort
-		log.Printf("SSE MCP server listening on http://%s%s", addr, sseEndpointPath)
-		errCh <- fmt.Errorf("sse transport: %w", sseSrv.Start(addr))
+		log.Printf("SSE MCP server listening on http://%s%s", sseLn.Addr(), sseEndpointPath)
+		srv := &http.Server{Handler: sseHandler, ReadHeaderTimeout: 10 * time.Second}
+		errCh <- fmt.Errorf("sse transport: %w", srv.Serve(sseLn))
 	}()
 
 	// Either listener dying makes the process useless to the tests, so fail
@@ -348,6 +381,43 @@ func jsonResult(v map[string]any) (*mcp.CallToolResult, error) {
 	return mcp.NewToolResultText(string(encoded)), nil
 }
 
+// newHTTPHandler serves the streamable HTTP transport at httpEndpointPath only;
+// every other path answers 404, as the SDK's own Start does.
+func newHTTPHandler(srv http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(httpEndpointPath, srv)
+	return mux
+}
+
+// parseRequiredHeader splits a "Name: value" setting. An empty setting returns
+// an empty name; a setting without a name or a value is an error.
+func parseRequiredHeader(setting string) (string, string, error) {
+	if strings.TrimSpace(setting) == "" {
+		return "", "", nil
+	}
+	name, value, ok := strings.Cut(setting, ":")
+	name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+	if !ok || name == "" || value == "" {
+		return "", "", errors.New(`invalid MCP_SSE_REQUIRED_HEADER: expected "Name: value"`)
+	}
+	return name, value, nil
+}
+
+// requireHeader answers 401 to a request whose header name does not carry
+// exactly value, and passes every other request to next. The values are
+// compared in constant time.
+func requireHeader(name, value string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get(name)), []byte(value)) != 1 {
+			http.Error(w, "missing or wrong "+name+" header", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// envOr returns the value of the environment variable key, or fallback when it
+// is unset or empty.
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v

@@ -61,7 +61,7 @@ func vectorStoreTestBackends() []upsertBackend {
 				}
 				setup := NewQdrantTestSetup(t)
 				t.Cleanup(func() { setup.Cleanup(t) })
-				return setup.Store, setup.ctx, QdrantTestCollection
+				return setup.Store, setup.ctx, setup.Collection
 			},
 		},
 		{
@@ -244,7 +244,7 @@ func TestVectorStoreListNamespaces(t *testing.T) {
 				}
 				setup := NewQdrantTestSetup(t)
 				t.Cleanup(func() { setup.Cleanup(t) })
-				return setup.Store, setup.ctx, QdrantTestCollection
+				return setup.Store, setup.ctx, setup.Collection
 			},
 		},
 		{

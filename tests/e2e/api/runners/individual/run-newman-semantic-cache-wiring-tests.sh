@@ -182,9 +182,14 @@ with_deadline() {
 
 # pg_admin runs one statement against the admin database, giving up after 5s to connect and 15s
 # overall, so an unresponsive Postgres cannot hang the runner on start or exit.
+# The password reaches psql through its environment, exported in a subshell, never on
+# a command line.
 pg_admin() {
-    with_deadline 15 env PGPASSWORD="$PGVECTOR_PASSWORD" PGCONNECT_TIMEOUT=5 psql -h "$PGVECTOR_HOST" \
-        -p "$PGVECTOR_PORT" -U "$PGVECTOR_USER" -d "$PGVECTOR_ADMIN_DB" -v ON_ERROR_STOP=1 -qAtc "$1"
+    (
+        export PGPASSWORD="$PGVECTOR_PASSWORD" PGCONNECT_TIMEOUT=5
+        with_deadline 15 psql -h "$PGVECTOR_HOST" \
+            -p "$PGVECTOR_PORT" -U "$PGVECTOR_USER" -d "$PGVECTOR_ADMIN_DB" -v ON_ERROR_STOP=1 -qAtc "$1"
+    )
 }
 
 cleanup() {
@@ -311,9 +316,12 @@ run_newman() {
     local store="$1" port="$2"
     local report_dir="$REPORT_ROOT/semantic-cache-wiring-$store"
     mkdir -p "$report_dir"
+    # The setup token goes to newman on stdin (newman-env.mjs exec, which also cleans
+    # the exports); exec keeps the PID this run records on the helper, which passes a
+    # signal on to newman.
+    local private_pairs=("secret:setup_token=$SETUP_TOKEN")
     local cmd=(newman run "$COLLECTION"
         --env-var "base_url=http://localhost:$port"
-        --env-var "setup_token=$SETUP_TOKEN"
         --env-var "e2e_seed_prefix=$RUN_SEED-$store"
         --timeout-script 120000 --timeout-request 600000
         -r "$REPORTERS")
@@ -332,8 +340,9 @@ run_newman() {
     [[ "$REPORTERS" == *"htmlextra"* ]] && cmd+=(--reporter-htmlextra-export "$report_dir/report.html" --reporter-htmlextra-title "Bifrost Semantic Cache Wiring ($store)")
     [[ "$REPORTERS" == *"json"* ]] && cmd+=(--reporter-json-export "$report_dir/report.json")
     [ -n "$VERBOSE" ] && cmd+=("$VERBOSE")
-    # exec, so the PID the runner records for this run is newman's own and cleanup can stop it.
-    exec "${cmd[@]}" > "$report_dir/newman.log" 2>&1
+    # exec, so the PID the runner records for this run is the helper's, which passes cleanup's
+    # signal on to newman.
+    exec node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}" < <(printf '%s\0' "${private_pairs[@]}") > "$report_dir/newman.log" 2>&1
 }
 
 for i in "${!STORES[@]}"; do

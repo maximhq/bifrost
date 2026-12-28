@@ -188,12 +188,14 @@ run_combo() {
         OVERALL_EXIT=1
     else
         local report_prefix="${REPORT_DIR}/${label}"
+        # The admin header and the virtual key go to newman on stdin (newman-env.mjs
+        # exec), never on its command line, and its exports are cleaned before they
+        # are published 0600.
+        local private_pairs=("secret:admin_auth_header=$admin_header" "secret:vk_value=$VK_VALUE")
         local cmd=(newman run "$COLLECTION"
             --env-var "base_url=http://localhost:$PORT"
             --env-var "enforce_auth=$enforce_flag"
             --env-var "admin_auth=$admin_flag"
-            --env-var "admin_auth_header=$admin_header"
-            --env-var "vk_value=$VK_VALUE"
             --timeout-script 60000 --timeout 120000
             -r "$REPORTERS")
         [[ "$REPORTERS" == *"html"* ]] && cmd+=(--reporter-html-export "${report_prefix}.html")
@@ -202,7 +204,7 @@ run_combo() {
         [ -n "$BAIL" ] && cmd+=("$BAIL")
 
         set +e
-        "${cmd[@]}"
+        printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
         local code=$?
         set -e
         [ $code -ne 0 ] && OVERALL_EXIT=1

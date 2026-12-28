@@ -396,7 +396,11 @@ fi
 # Build shared Newman arguments. The collection and reporter export paths are
 # supplied per pass so the unauthenticated and authenticated runs keep separate
 # reports while using identical environment/config inputs.
-newman_args=(--timeout-script 120000 --timeout 900000 -r "$REPORTERS" --env-var "base_url=$BASE_URL" --env-var "setup_token=$SETUP_TOKEN")
+newman_args=(--timeout-script 120000 --timeout 900000 -r "$REPORTERS" --env-var "base_url=$BASE_URL")
+# Credentials and seeded values reach newman through lib/newman-env.mjs exec, which
+# reads them on stdin and hands them over in a private environment file, never on
+# a command line any local user can read.
+private_pairs=("secret:setup_token=$SETUP_TOKEN")
 
 # Parsed seed env entries live here, not in the runner's shell namespace.
 # Decoupling the data keyspace from the script's own variables (PATH, COLLECTION,
@@ -437,7 +441,7 @@ add_env_var_if_set() {
     local name="$1"
     local value="${seed_env_values[$name]:-}"
     if [ -n "$value" ]; then
-        newman_args+=(--env-var "$name=$value")
+        private_pairs+=("$name=$value")
     fi
 }
 
@@ -468,7 +472,7 @@ if [ -n "$EXPECTED_PATH" ]; then
         exit 1
     fi
     EXPECTED_JSON="$(node -e 'const fs=require("fs"); const p=process.argv[1]; process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(p,"utf8"))));' "$EXPECTED_PATH")"
-    newman_args+=(--env-var "e2e_seed_expected=$EXPECTED_JSON")
+    private_pairs+=("e2e_seed_expected=$EXPECTED_JSON")
 fi
 
 # Override plugin_path with resolved absolute path so Create Plugin / Get Plugin use the built .so
@@ -477,9 +481,10 @@ if [ -n "$PLUGIN_PATH_ABS" ]; then
     newman_args+=(--env-var "plugin_path=$PLUGIN_PATH_ABS")
 fi
 
+# The database URLs can carry credentials, so the dbverify reporter reads them from
+# BIFROST_DB_URL and BIFROST_LOGS_DB_URL, exported for the newman passes only
+# (run_newman_pass), never from its command line.
 if [ -n "$DB_VERIFY" ]; then
-    [ -n "$DB_URL" ]      && newman_args+=(--reporter-dbverify-db-url "$DB_URL")
-    [ -n "$LOGS_DB_URL" ] && newman_args+=(--reporter-dbverify-logs-db-url "$LOGS_DB_URL")
     [ -n "$DB_CONFIG_PATH" ] && newman_args+=(--reporter-dbverify-config "$DB_CONFIG_PATH")
 fi
 
@@ -522,14 +527,19 @@ run_newman_pass() {
     echo -e "${GREEN}${label}${NC}" | tee -a "$LOG_FILE"
 
     build_newman_cmd "$collection_path" "$report_suffix"
+    local pairs=("${private_pairs[@]}")
     if [ "$with_auth" = "1" ]; then
-        cmd+=(--env-var "admin_auth_header=$ADMIN_AUTH_HEADER")
-        cmd+=(--env-var "admin_username=$ADMIN_USERNAME")
-        cmd+=(--env-var "admin_password=$ADMIN_PASSWORD")
+        pairs+=("secret:admin_auth_header=$ADMIN_AUTH_HEADER" "admin_username=$ADMIN_USERNAME" "secret:admin_password=$ADMIN_PASSWORD")
     fi
 
     set +e
-    "${cmd[@]}" 2>&1 | tee -a "$LOG_FILE"
+    (
+        if [ -n "$DB_VERIFY" ]; then
+            [ -n "$DB_URL" ] && export BIFROST_DB_URL="$DB_URL"
+            [ -n "$LOGS_DB_URL" ] && export BIFROST_LOGS_DB_URL="$LOGS_DB_URL"
+        fi
+        printf '%s\0' "${pairs[@]}" | node "$SCRIPT_DIR/lib/newman-env.mjs" exec -- "${cmd[@]}"
+    ) 2>&1 | tee -a "$LOG_FILE"
     local pass_exit=${PIPESTATUS[0]}
     set -e
     return $pass_exit
@@ -623,11 +633,14 @@ if [ $EXIT_CODE -eq 0 ] && [ "${BIFROST_E2E_SKIP_CONTENT_LOGGING_MATRIX:-0}" != 
     # The matrix reads raw log rows, so it must look at the same logs database this run was pointed
     # at: --logs-db-url and --config-path are plain shell variables here, not exported, so pass them
     # on explicitly. Unset values are left out so a caller's exported BIFROST_LOGS_DB_URL still wins.
-    matrix_env=(BIFROST_E2E_BASE_URL="$BASE_URL" BIFROST_E2E_SETUP_TOKEN="$SETUP_TOKEN")
-    [ -n "$LOGS_DB_URL" ] && matrix_env+=(BIFROST_LOGS_DB_URL="$LOGS_DB_URL")
-    [ -n "$DB_CONFIG_PATH" ] && matrix_env+=(BIFROST_E2E_CONFIG_PATH="$DB_CONFIG_PATH")
+    # Exported in a subshell for the matrix only, never on a command line.
     set +e
-    env "${matrix_env[@]}" node "$SCRIPT_DIR/run-content-logging-matrix.mjs" 2>&1 | tee -a "$LOG_FILE"
+    (
+        export BIFROST_E2E_BASE_URL="$BASE_URL" BIFROST_E2E_SETUP_TOKEN="$SETUP_TOKEN"
+        [ -n "$LOGS_DB_URL" ] && export BIFROST_LOGS_DB_URL="$LOGS_DB_URL"
+        [ -n "$DB_CONFIG_PATH" ] && export BIFROST_E2E_CONFIG_PATH="$DB_CONFIG_PATH"
+        node "$SCRIPT_DIR/run-content-logging-matrix.mjs"
+    ) 2>&1 | tee -a "$LOG_FILE"
     MATRIX_EXIT_CODE=${PIPESTATUS[0]}
     set -e
     if [ $MATRIX_EXIT_CODE -ne 0 ]; then

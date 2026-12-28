@@ -50,7 +50,9 @@ newman run tests/e2e/api/collections/bifrost-api-management.postman_collection.j
   --timeout-script 120000
 ```
 
-For an authenticated gateway, also pass `--env-var "admin_auth_header=$ADMIN_AUTH_HEADER"`.
+For an authenticated gateway, hand the header over without putting it on the command line:
+prefix the command with `printf 'admin_auth_header=%s\0' "$ADMIN_AUTH_HEADER" | node
+tests/e2e/api/runners/lib/newman-env.mjs exec --`.
 The folder forwards this header to its setup, assertion, and cleanup requests.
 The normal API runner runs both auth modes; the release API integration job and
 its local wrapper supply the canary before starting the gateway.
@@ -193,7 +195,9 @@ make dev PORT=8790 APP_DIR="$TASK_CONTENT_LENGTH_APP_DIR"
 ```
 
 The isolated profile obtains pricing metadata from the fixture and uses dummy provider
-keys. It does not require the backing services used by the normal integration profile.
+keys. It also turns on `client_config.allow_per_request_raw_override`: the harness only reads
+that setting, on any gateway, and stops with its name when it is off. Provider credentials
+reach newman through a private environment file, never `--env-var` arguments. It does not require the backing services used by the normal integration profile.
 After `/health` responds, run the three cases in a third terminal:
 
 ```bash
@@ -522,13 +526,16 @@ and need the management API, governance, the logs and the gateway's OpenAI key, 
 an ordinary gateway rather than the isolated one, for example the python integration profile on
 port 8080, with the fixture running next to it:
 
+The key goes to newman through `lib/newman-env.mjs exec`, which reads it on stdin and hands it
+over in a private environment file, so it never appears on a command line:
+
 ```bash
-newman run tests/e2e/api/collections/provider-harness.json \
+printf 'openaiKey=%s\0' "$OPENAI_API_KEY" | node tests/e2e/api/runners/lib/newman-env.mjs exec -- \
+  newman run tests/e2e/api/collections/provider-harness.json \
   --folder "185. Routing retries, first-token cutoffs and refused keys against the provider error fixture (routing-error-fixture)" \
   --env-var baseUrl=http://127.0.0.1:8080 \
   --env-var providerErrorFixture=1 \
-  --env-var providerErrorFixtureUrl=http://127.0.0.1:8791 \
-  --env-var openaiKey="$OPENAI_API_KEY"
+  --env-var providerErrorFixtureUrl=http://127.0.0.1:8791
 ```
 
 When the gateway needs a setup token for its management API, run the folder through

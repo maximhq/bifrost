@@ -21,7 +21,7 @@ services:
             - AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true
             - LOG_LEVEL=info
         ports:
-            - "9000:8080"
+            - "127.0.0.1:9000:8080"
             - "127.0.0.1:50051:50051"  # gRPC, used by the harness config's grpc_config
         volumes:
             - weaviate_data:/var/lib/weaviate
@@ -34,8 +34,8 @@ services:
         image: redis/redis-stack:7.4.0-v6
         command: redis-stack-server --protected-mode no
         ports:
-            - "6379:6379"
-            - "8001:8001"  # RedisInsight web UI
+            - "127.0.0.1:6379:6379"
+            - "127.0.0.1:8001:8001"  # RedisInsight web UI
         volumes:
             - redis_data:/data
         networks:
@@ -87,7 +87,7 @@ services:
             --tls-auth-clients no
             --protected-mode no
         ports:
-            - "6380:6380"
+            - "127.0.0.1:6380:6380"
         networks:
             bifrost_network:
                 ipv4_address: 172.28.0.17
@@ -112,8 +112,8 @@ services:
                 redis-cli -p 7000 cluster addslotsrange 0 16383 || true
                 wait $$SERVER_PID
         ports:
-            - "7000:7000"
-            - "17000:17000"
+            - "127.0.0.1:7000:7000"
+            - "127.0.0.1:17000:17000"
         healthcheck:
             test: ["CMD-SHELL", "redis-cli -p 7000 cluster info | grep -q cluster_state:ok"]
             interval: 5s
@@ -155,8 +155,8 @@ services:
                 redis-cli --tls --cacert /tls/ca.crt -p 7100 cluster addslotsrange 0 16383 || true
                 wait $$SERVER_PID
         ports:
-            - "7100:7100"
-            - "17100:17100"
+            - "127.0.0.1:7100:7100"
+            - "127.0.0.1:17100:17100"
         healthcheck:
             test: ["CMD-SHELL", "redis-cli --tls --cacert /tls/ca.crt -p 7100 cluster info | grep -q cluster_state:ok"]
             interval: 5s
@@ -171,7 +171,7 @@ services:
     qdrant:
         image: qdrant/qdrant:v1.16.0
         ports:
-            - "6334:6334"  # gRPC API
+            - "127.0.0.1:6334:6334"  # gRPC API
         volumes:
             - qdrant_data:/qdrant/storage
         networks:
@@ -188,7 +188,7 @@ services:
             DIMENSION: 1536
             METRIC: cosine
         ports:
-            - "5081:5081"
+            - "127.0.0.1:5081:5081"
         platform: linux/amd64
         networks:
             bifrost_network:
@@ -203,7 +203,7 @@ services:
             POSTGRES_PASSWORD: bifrost_password
             POSTGRES_DB: bifrost
         ports:
-            - "5432:5432"
+            - "127.0.0.1:5432:5432"
         networks:
             bifrost_network:
                 # PINNED IP - this IP is referenced in TWO other places that
@@ -231,8 +231,8 @@ services:
             CLICKHOUSE_USER: bifrost
             CLICKHOUSE_PASSWORD: bifrost_password
         ports:
-            - "9001:9000"
-            - "8123:8123"
+            - "127.0.0.1:9001:9000"
+            - "127.0.0.1:8123:8123"
         volumes:
             - clickhouse_data:/var/lib/clickhouse
         ulimits:

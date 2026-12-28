@@ -2,7 +2,10 @@
  * Single global setup for all E2E tests.
  * 1. Builds the test plugin into tmp/bifrost-test-plugin.so.
  * 2. Builds and starts the MCP test servers (HTTP/SSE on 3001, auth on 3002,
- *    OAuth on 3003, STDIO test-tools-server), reusing any already listening.
+ *    OAuth on 3003, STDIO test-tools-server), reusing any already listening,
+ *    and remote-test-server on free ports for the SSE registry specs, with a
+ *    header made for this run that the server requires (MCP_SSE_URL and
+ *    MCP_SSE_HEADERS are set for the workers).
  * Bifrost state (providers, TestClient001, auth) comes from env/config.json and
  * log seeding from scripts/run-e2e.mjs. Returns a teardown that stops the servers.
  */
@@ -12,6 +15,7 @@ import {
   spawn,
   type ChildProcess,
 } from "child_process";
+import { randomBytes } from "crypto";
 import { existsSync, statSync } from "fs";
 import * as http from "http";
 import * as net from "net";
@@ -202,6 +206,100 @@ async function startHttpServer(
   console.log("✓ HTTP/SSE server is ready on http://localhost:3001/");
 }
 
+// waitForSSE polls the SSE endpoint with the required header until it answers 200.
+async function waitForSSE(url: string, header: [string, string], maxAttempts = 20): Promise<boolean> {
+  for (let i = 0; i < maxAttempts; i++) {
+    const ok = await new Promise<boolean>((res) => {
+      const req = http.get(url, { headers: { [header[0]]: header[1] } }, (response) => {
+        res(response.statusCode === 200);
+        response.destroy();
+      });
+      req.on("error", () => res(false));
+      req.setTimeout(1000, () => {
+        req.destroy();
+        res(false);
+      });
+    });
+    if (ok) return true;
+    await setTimeout(500);
+  }
+  return false;
+}
+
+// startSSEServer builds and starts remote-test-server with a header value made
+// for this run and hands the URL and header to the specs. The server binds ports
+// the system picks (port 0) and logs the address it bound, which is read back
+// here, so no other process can take the port in between. Any failure throws and
+// fails the setup.
+async function startSSEServer(): Promise<void> {
+  const dir = join(REPO_ROOT, "examples", "mcps", "remote-test-server");
+  const binaryName = isWindows ? "remote-test-server.exe" : "remote-test-server";
+  const binary = join(dir, "bin", binaryName);
+  const stale =
+    !existsSync(binary) || statSync(join(dir, "main.go")).mtimeMs > statSync(binary).mtimeMs;
+  if (stale) {
+    console.log("Building remote-test-server...");
+    runCommand(goCommand, ["build", "-o", join("bin", binaryName), "."], {
+      cwd: dir,
+      env: { ...process.env, CGO_ENABLED: "0", GOWORK: "off" },
+    });
+  }
+  const header: [string, string] = ["X-E2E-SSE-Token", randomBytes(16).toString("hex")];
+  const server = spawn(binary, [], {
+    cwd: dir,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      MCP_HTTP_PORT: "0",
+      MCP_SSE_PORT: "0",
+      MCP_SSE_REQUIRED_HEADER: `${header[0]}: ${header[1]}`,
+    },
+  });
+  // The startup output is kept (its last 64 KiB) only until the server reports its
+  // address; after that the server's lines are only logged.
+  let output = "";
+  let started = false;
+  const bound = new Promise<string>((res, rej) => {
+    const onData = (d: Buffer) => {
+      console.log(`[SSE Server] ${d.toString().trim()}`);
+      if (started) return;
+      output = (output + d.toString()).slice(-65536);
+      const match = /SSE MCP server listening on (http:\/\/\S+\/sse)/.exec(output);
+      if (match) {
+        started = true;
+        output = "";
+        res(match[1]);
+      }
+    };
+    server.stdout?.on("data", onData);
+    server.stderr?.on("data", onData);
+    server.once("exit", (code) => rej(new Error(`remote-test-server exited with code ${code}: ${output.trim()}`)));
+    server.once("error", rej);
+  });
+  if (!server.pid) throw new Error("Failed to start remote-test-server - no PID assigned");
+  server.unref();
+  MCP_SERVERS.push(server);
+  const timer = new AbortController();
+  let url: string;
+  try {
+    url = await Promise.race([
+      bound,
+      setTimeout(20000, undefined, { signal: timer.signal }).then(() => {
+        throw new Error(`remote-test-server did not report its address: ${output.trim()}`);
+      }),
+    ]);
+  } finally {
+    timer.abort();
+  }
+  if (!(await waitForSSE(url, header))) {
+    throw new Error(`remote-test-server did not answer on ${url}`);
+  }
+  process.env.MCP_SSE_URL = url;
+  process.env.MCP_SSE_HEADERS = JSON.stringify({ [header[0]]: header[1] });
+  console.log(`✓ SSE server ready on ${url} (requires ${header[0]})`);
+}
+
 async function runMCPSetup(): Promise<void> {
   console.log("Setting up MCP test servers...");
 
@@ -373,6 +471,9 @@ async function runMCPSetup(): Promise<void> {
       `⚠️  Failed to start oauth-demo-server (OAuth tests may fail): ${(err as Error).message}`,
     );
   }
+
+  // The SSE registry specs depend on this server: a failed start fails the setup.
+  await startSSEServer();
 
   console.log("✓ MCP servers ready");
   console.log("  - HTTP/SSE server: http://localhost:3001/");

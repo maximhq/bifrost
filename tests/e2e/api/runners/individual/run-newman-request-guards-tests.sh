@@ -113,31 +113,12 @@ admin_username="${BIFROST_E2E_ADMIN_USERNAME:-admin}"
 admin_password="${BIFROST_E2E_ADMIN_PASSWORD:-Bifrost-E2E-Admin-Pass1!}"
 admin_auth_header="Bearer $(printf '%s:%s' "$admin_username" "$admin_password" | base64 | tr -d '\n')"
 
-# The admin password and the derived Authorization header are secrets: they go to Newman
-# through a 0600 temporary environment file, never as command-line arguments, which any
-# local user could read from /proc/<pid>/cmdline while Newman runs. The file is removed by
-# the exit trap below.
-if ! command -v jq &>/dev/null; then
-    echo -e "${RED}Error: jq is required to write the Newman environment file${NC}"
-    exit 1
-fi
-SECRET_ENV_FILE="$(mktemp "${TMPDIR:-/tmp}/request-guards-secrets.XXXXXX")"
-chmod 600 "$SECRET_ENV_FILE"
-jq -n --arg password "$admin_password" --arg header "$admin_auth_header" '{
-  id: "request-guards-secrets",
-  name: "request-guards-secrets",
-  values: [
-    {key: "admin_password", value: $password, type: "secret", enabled: true},
-    {key: "admin_auth_header", value: $header, type: "secret", enabled: true}
-  ]
-}' > "$SECRET_ENV_FILE"
 
 # The Dashboard auth folder re-enables auth and disables it again in its last request. A run
 # that stops in between (--bail, a crash, Ctrl-C) would leave the gateway with auth enabled, so
 # unless the run completed, best-effort restore the disabled state the suite started from.
 RUN_COMPLETED=0
 restore_dashboard_auth() {
-    rm -f "$SECRET_ENV_FILE"
     if [ "$RUN_COMPLETED" = "1" ] || [ "$admin_exists" != "1" ]; then
         return
     fi
@@ -159,12 +140,17 @@ SETUP_TOKEN="${BIFROST_E2E_SETUP_TOKEN:-${BIFROST_SETUP_TOKEN:-bifrost-e2e-setup
 SETUP_COLLECTION="$REPORT_DIR/$(basename "$COLLECTION" .postman_collection.json)-setup-token.postman_collection.json"
 node "$SCRIPT_DIR/../add-setup-token-header.mjs" "$COLLECTION" "$SETUP_COLLECTION"
 
+# Credentials reach newman through ../lib/newman-env.mjs exec, which reads them on
+# stdin and hands them over in a private environment file (merged over any -e
+# file), never on a command line any local user can read, and cleans every report
+# newman exports before publishing it 0600.
+private_pairs=()
 cmd=(newman run "$SETUP_COLLECTION")
 cmd+=(--env-var "base_url=$base_url")
-cmd+=(--env-var "setup_token=$SETUP_TOKEN")
+private_pairs+=("secret:setup_token=$SETUP_TOKEN")
+private_pairs+=("secret:admin_password=$admin_password" "secret:admin_auth_header=$admin_auth_header")
 cmd+=(--env-var "admin_exists=$admin_exists")
 cmd+=(--env-var "admin_username=$admin_username")
-cmd+=(--environment "$SECRET_ENV_FILE")
 
 cmd+=(--timeout-script 60000 --timeout 300000)
 cmd+=(-r "$REPORTERS")
@@ -188,7 +174,7 @@ echo -e "${GREEN}Running tests...${NC}"
 echo ""
 
 set +e
-"${cmd[@]}"
+printf '%s\0' "${private_pairs[@]}" | node "$SCRIPT_DIR/../lib/newman-env.mjs" exec -- "${cmd[@]}"
 EXIT_CODE=$?
 set -e
 if [ $EXIT_CODE -eq 0 ]; then

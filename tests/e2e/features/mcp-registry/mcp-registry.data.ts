@@ -88,11 +88,12 @@ function normalizeHeaders(parsed: Record<string, string | EnvVarLike>): Record<s
 
 /**
  * Create SSE MCP client data.
- * URL and headers are injected via workflow env: MCP_SSE_URL, MCP_SSE_HEADERS (JSON).
- * Supports: {"Authorization":"Bearer ...","K":"V"} or {"Authorization":{"value":"...","env_var":"","from_env":false}}.
+ * The global setup starts examples/mcps/remote-test-server on a free port and sets
+ * MCP_SSE_URL and MCP_SSE_HEADERS (JSON) to its SSE endpoint and the header it requires.
+ * Headers support: {"K":"V"} or {"K":{"value":"...","env_var":"","from_env":false}}.
  */
 export function createSSEClientData(overrides: Partial<MCPClientConfig> = {}): MCPClientConfig {
-  const connectionUrl = "https://ts-mcp-sse-proxy.fly.dev/npx%20-y%20exa-mcp-server/sse"
+  const connectionUrl = process.env.MCP_SSE_URL || 'http://localhost:3012/sse'
   const raw = process.env.MCP_SSE_HEADERS
   const parsed = raw ? parseSSEHeadersRaw(raw) : {}
   const headers = normalizeHeaders(parsed)
