@@ -718,11 +718,12 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	t.Cleanup(pool.Close)
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)

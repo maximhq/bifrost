@@ -35,24 +35,28 @@ type wsWriter interface {
 // Each event is routed through the standard Bifrost inference pipeline (PreLLMHook, key selection,
 // provider call, PostLLMHook) via the HTTP bridge, with native WS upstream as an optimization.
 type WSResponsesHandler struct {
-	client       *bifrost.Bifrost
-	config       *lib.Config
-	handlerStore lib.HandlerStore
-	pool         *bfws.Pool
-	sessions     *bfws.SessionManager
-	upgrader     ws.FastHTTPUpgrader
+	client        *bifrost.Bifrost
+	config        *lib.Config
+	handlerStore  lib.HandlerStore
+	pool          *bfws.Pool
+	sessions      *bfws.SessionManager
+	upgrader      ws.FastHTTPUpgrader
+	resolveAccess func(*schemas.BifrostContext) (schemas.Access, error)
 }
 
-// NewWSResponsesHandler creates a new WebSocket Responses handler.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSResponsesHandler {
+// NewWSResponsesHandler creates a new WebSocket Responses handler. resolveAccess records on a
+// context's grant what its caller may reach. It asks governance alone, so checking a caller runs no
+// other plugin.
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool, resolveAccess func(*schemas.BifrostContext) (schemas.Access, error)) *WSResponsesHandler {
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSResponsesHandler{
-		client:       client,
-		config:       config,
-		handlerStore: config,
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(maxConns),
+		client:        client,
+		config:        config,
+		handlerStore:  config,
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(maxConns),
+		resolveAccess: resolveAccess,
 		upgrader: ws.FastHTTPUpgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -104,8 +108,16 @@ func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 	h.sessions.Remove(conn)
 }
 
-// handleUpgrade upgrades the HTTP connection to WebSocket and starts the event loop.
+// handleUpgrade upgrades the HTTP connection to WebSocket and starts the event loop. While auth is
+// enforced on inference, a caller holding no usable credential is refused with a plain 401 first, so
+// it never takes a connection slot.
 func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
+	// Captured once, for the check below and for each event's context.
+	sessionHeaders := captureSessionHeaders(ctx)
+	if refusal := h.refuseUnusableCredential(sessionHeaders); refusal != nil {
+		SendBifrostError(ctx, refusal)
+		return
+	}
 	err := h.upgrader.Upgrade(ctx, func(conn *ws.Conn) {
 		defer conn.Close()
 		defer recoverWebSocketSession(conn)
@@ -117,14 +129,55 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		}
 		defer h.endSession(conn)
 
-		// Capture session headers from the upgrade request for per-event context creation
-		sessionHeaders := captureSessionHeaders(ctx)
-
 		h.eventLoop(conn, session, sessionHeaders)
 	})
 	if err != nil {
 		logger.Warn("websocket upgrade failed for /v1/responses: %v", err)
 	}
+}
+
+// enforceAuthOnInference reads the setting under the config lock, because saving client settings
+// overwrites the live struct while connections are being served.
+func (h *WSResponsesHandler) enforceAuthOnInference() bool {
+	h.config.Mu.RLock()
+	defer h.config.Mu.RUnlock()
+	return h.config.ClientConfig.EnforceAuthOnInference
+}
+
+// refuseUnusableCredential returns the 401 for a handshake that presented no credential, or one that
+// does not exist or may no longer be used, while auth is enforced on inference. It returns nil when
+// the connection may be accepted. The model arrives with each event, so what the credential may
+// reach is asked per turn (see grantReaches).
+func (h *WSResponsesHandler) refuseUnusableCredential(setupHeaders *sessionHeaders) *schemas.BifrostError {
+	if !h.enforceAuthOnInference() {
+		return nil
+	}
+	ctx, cancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
+	defer cancel()
+	if !governance.PresentedAnyCredential(ctx) {
+		return newBifrostError(fasthttp.StatusUnauthorized, "invalid_request_error", "authentication is required: provide a virtual key (x-bf-vk), API key, or user token")
+	}
+	if _, err := h.resolveAccess(ctx); err != nil || !governance.PresentedCredentialResolved(ctx) {
+		return newBifrostError(fasthttp.StatusUnauthorized, "invalid_request_error", realtimeUnresolvedCredentialMessage)
+	}
+	return nil
+}
+
+// grantReaches reports whether the connection's caller may use provider and model. A turn asks it
+// before selecting a provider key and opening an upstream socket. It settles no limits, and works on
+// a context of its own so that nothing it records reaches the turn, which runs the full pipeline.
+func (h *WSResponsesHandler) grantReaches(setupHeaders *sessionHeaders, provider schemas.ModelProvider, model string) bool {
+	ctx, cancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
+	defer cancel()
+	if _, err := h.resolveAccess(ctx); err != nil {
+		return false
+	}
+	// The credential is asked again because a key can be revoked while its connection stays open.
+	if h.enforceAuthOnInference() && !governance.PresentedCredentialResolved(ctx) {
+		return false
+	}
+	providerAllowed, modelAllowed := governance.RecordedAccessReaches(ctx, provider, model)
+	return providerAllowed && modelAllowed
 }
 
 // sessionHeaders holds request headers and credentials captured during session setup.
@@ -277,7 +330,7 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 	}
 
 	// Try native WS upstream first
-	if h.tryNativeWSUpstream(session, bifrostCtx, bifrostReq, upstreamEvent) {
+	if h.tryNativeWSUpstream(session, setupHeaders, bifrostCtx, bifrostReq, upstreamEvent) {
 		cancel()
 		return
 	}
@@ -325,6 +378,7 @@ func isEncryptedReasoningRefusalEvent(data []byte) bool {
 // Returns false if the provider doesn't support WS and we should fall back to HTTP bridge.
 func (h *WSResponsesHandler) tryNativeWSUpstream(
 	session *bfws.Session,
+	setupHeaders *sessionHeaders,
 	ctx *schemas.BifrostContext,
 	req *schemas.BifrostResponsesRequest,
 	rawEvent []byte,
@@ -337,6 +391,42 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	wsProvider, ok := provider.(schemas.WebSocketCapableProvider)
 	if !ok || !wsProvider.SupportsWebSocketMode() {
 		return false
+	}
+
+	bifrostReq := &schemas.BifrostRequest{
+		RequestType:      schemas.WebSocketResponsesRequest,
+		ResponsesRequest: req,
+	}
+	var hooks *bifrost.WSStreamHooks
+	defer func() {
+		if hooks != nil {
+			hooks.Cleanup()
+		}
+	}()
+	// runPreHooks runs the plugin pre-hooks and reports whether they ended the turn, with a refusal
+	// or a cached response already written to the client.
+	runPreHooks := func() bool {
+		// The upstream is dialed to the URL wsProvider builds.
+		recordUpstreamProcessingRegion(ctx, wsProvider)
+		var preErr *schemas.BifrostError
+		hooks, preErr = h.client.RunStreamPreHooks(ctx, bifrostReq)
+		if preErr != nil {
+			writeWSBifrostError(session, preErr)
+			return true
+		}
+		if hooks.ShortCircuitResponse != nil {
+			writeWSShortCircuitResponse(session, hooks.ShortCircuitResponse)
+			return true
+		}
+		return false
+	}
+
+	// The pre-hooks normally run once the upstream is open, because a failed dial hands the turn to
+	// the HTTP bridge, which runs them itself. A caller not granted this target is the exception:
+	// they run now, so governance refuses and logs the turn before a key is selected or a socket
+	// opened for it.
+	if !h.grantReaches(setupHeaders, req.Provider, req.Model) && runPreHooks() {
+		return true
 	}
 
 	key, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model)
@@ -402,23 +492,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	}
 
 	// Run plugin pre-hooks before forwarding to upstream
-	bifrostReq := &schemas.BifrostRequest{
-		RequestType:      schemas.WebSocketResponsesRequest,
-		ResponsesRequest: req,
-	}
-
-	// The upstream was dialed to wsURL, which wsProvider built.
-	recordUpstreamProcessingRegion(ctx, wsProvider)
-	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
-	if preErr != nil {
-		writeWSBifrostError(session, preErr)
-		return true
-	}
-	defer hooks.Cleanup()
-
-	// If a plugin short-circuited with a cached response, write it and skip upstream
-	if hooks.ShortCircuitResponse != nil {
-		writeWSShortCircuitResponse(session, hooks.ShortCircuitResponse)
+	if hooks == nil && runPreHooks() {
 		return true
 	}
 
