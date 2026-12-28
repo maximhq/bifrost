@@ -487,6 +487,9 @@ func TestOpenAISearchRouterRegistersOnlySearchPost(t *testing.T) {
 		{fasthttp.MethodGet, "/v1/alpha/search", fasthttp.StatusMethodNotAllowed},
 		{fasthttp.MethodPost, "/v1/alpha/other", fasthttp.StatusNotFound},
 		{fasthttp.MethodPost, "/v1/alpha/search/x", fasthttp.StatusNotFound},
+		// The router shares the root and /openai, so it claims no other path under them.
+		{fasthttp.MethodPost, "/openai/v1/chat/completions", fasthttp.StatusNotFound},
+		{fasthttp.MethodGet, "/v1/models", fasthttp.StatusNotFound},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.uri, func(t *testing.T) {

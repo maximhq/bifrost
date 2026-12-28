@@ -189,6 +189,8 @@ func NewOpenAISearchPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.
 			{Method: fasthttp.MethodPost, Path: OpenAISearchPath},
 			{Method: fasthttp.MethodPost, Path: "/openai" + OpenAISearchPath},
 		},
+		// The root and /openai belong to the other integrations; this router claims only the search.
+		SharesPrefix: true,
 	})
 }
 

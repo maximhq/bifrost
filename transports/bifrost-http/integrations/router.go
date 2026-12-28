@@ -576,6 +576,10 @@ type PassthroughConfig struct {
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
 	AllowedRoutes []PassthroughRoute
+	// SharesPrefix marks a restricted router whose StripPrefix other routers serve too (the root,
+	// /openai). It registers only its AllowedRoutes and leaves every other path under the prefix to
+	// those routers instead of answering it with the unmatched-route 404.
+	SharesPrefix bool
 	// ExternalRoutes are method+path pairs under StripPrefix that another handler registers (a
 	// WebSocket upgrade). They are never forwarded here; they only complete the Allow header a
 	// restricted router answers a wrong method with.
@@ -783,10 +787,13 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 			// Without this, a path outside the list falls through to the dashboard's GET catch-all,
 			// which answers a GET with the HTML shell and any other method with a plain-text 405.
 			// Exact routes, including ones registered elsewhere under the prefix, take precedence.
-			for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodPut, fasthttp.MethodDelete, fasthttp.MethodPatch, fasthttp.MethodHead} {
-				for _, prefix := range g.passthroughCfg.StripPrefix {
-					r.Handle(method, prefix, g.handleUnmatchedPassthroughRoute)
-					r.Handle(method, prefix+"/{path:*}", g.handleUnmatchedPassthroughRoute)
+			// A router that shares its prefix leaves the rest of it to the routers that own it.
+			if !g.passthroughCfg.SharesPrefix {
+				for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodPut, fasthttp.MethodDelete, fasthttp.MethodPatch, fasthttp.MethodHead} {
+					for _, prefix := range g.passthroughCfg.StripPrefix {
+						r.Handle(method, prefix, g.handleUnmatchedPassthroughRoute)
+						r.Handle(method, prefix+"/{path:*}", g.handleUnmatchedPassthroughRoute)
+					}
 				}
 			}
 		} else {
