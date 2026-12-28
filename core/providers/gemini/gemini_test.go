@@ -856,6 +856,160 @@ func TestGenAIToolSchemaConstraintsRoundTripAsNumbers(t *testing.T) {
 	}
 }
 
+// TestGeminiFunctionDeclarationAcceptsSnakeCaseJSONSchemas pins the snake_case spellings of
+// parametersJsonSchema and responseJsonSchema that the google-genai Python SDK sends. Google's API
+// accepts both, so a /genai request carrying only the snake_case field used to reach the model with
+// no tool schema at all. camelCase wins when both are present.
+func TestGeminiFunctionDeclarationAcceptsSnakeCaseJSONSchemas(t *testing.T) {
+	var fd gemini.FunctionDeclaration
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"name": "record_ticket",
+		"parameters_json_schema": {"type": "object", "properties": {"zq_ticket_code": {"type": "string"}}, "required": ["zq_ticket_code"]},
+		"response_json_schema": {"type": "string"}
+	}`), &fd))
+	params := parseToolParams(t, &fd)
+	assert.Equal(t, []interface{}{"zq_ticket_code"}, params["required"])
+	require.NotNil(t, fd.ResponseJSONSchema, "response_json_schema dropped")
+	assert.Equal(t, map[string]interface{}{"type": "string"}, fd.ResponseJSONSchema)
+
+	var both gemini.FunctionDeclaration
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"name": "f",
+		"parametersJsonSchema": {"type": "object", "properties": {"camel": {"type": "string"}}},
+		"parameters_json_schema": {"type": "object", "properties": {"snake": {"type": "string"}}},
+		"responseJsonSchema": {"type": "integer"},
+		"response_json_schema": {"type": "string"}
+	}`), &both))
+	getSchemaProperty(t, parseToolParams(t, &both), "camel")
+	assert.Equal(t, map[string]interface{}{"type": "integer"}, both.ResponseJSONSchema)
+}
+
+// TestGeminiSchemaAcceptsSnakeCaseKeywords pins the snake_case schema keywords Google ADK and the
+// google-genai SDK send in tool parameters and generationConfig.responseSchema, at every nesting
+// level. camelCase wins when both are present, and an explicit camelCase null still counts as present.
+func TestGeminiSchemaAcceptsSnakeCaseKeywords(t *testing.T) {
+	var s gemini.Schema
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"type": "OBJECT",
+		"min_properties": 1,
+		"max_properties": 3,
+		"property_ordering": ["tags", "name"],
+		"properties": {
+			"tags": {"type": "ARRAY", "min_items": 4, "max_items": 6, "items": {"type": "STRING", "min_length": 2, "max_length": 8}},
+			"name": {"any_of": [{"type": "STRING", "min_length": "3"}, {"type": "NULL"}]}
+		}
+	}`), &s))
+	require.NotNil(t, s.MinProperties)
+	require.NotNil(t, s.MaxProperties)
+	assert.Equal(t, int64(1), *s.MinProperties)
+	assert.Equal(t, int64(3), *s.MaxProperties)
+	assert.Equal(t, []string{"tags", "name"}, s.PropertyOrdering)
+	tags := s.Properties["tags"]
+	require.NotNil(t, tags.MinItems)
+	require.NotNil(t, tags.MaxItems)
+	assert.Equal(t, int64(4), *tags.MinItems)
+	assert.Equal(t, int64(6), *tags.MaxItems)
+	require.NotNil(t, tags.Items.MinLength)
+	require.NotNil(t, tags.Items.MaxLength)
+	assert.Equal(t, int64(2), *tags.Items.MinLength)
+	assert.Equal(t, int64(8), *tags.Items.MaxLength)
+	name := s.Properties["name"]
+	require.Len(t, name.AnyOf, 2)
+	require.NotNil(t, name.AnyOf[0].MinLength)
+	assert.Equal(t, int64(3), *name.AnyOf[0].MinLength)
+
+	var both gemini.Schema
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"type": "ARRAY",
+		"minItems": 2, "min_items": 4,
+		"maxItems": null, "max_items": 9,
+		"anyOf": [{"type": "STRING"}], "any_of": [{"type": "INTEGER"}, {"type": "NULL"}],
+		"propertyOrdering": ["a"], "property_ordering": ["b"]
+	}`), &both))
+	require.NotNil(t, both.MinItems)
+	assert.Equal(t, int64(2), *both.MinItems)
+	assert.Nil(t, both.MaxItems, "an explicit camelCase null must not be overwritten by the snake_case sibling")
+	require.Len(t, both.AnyOf, 1)
+	assert.Equal(t, gemini.TypeString, both.AnyOf[0].Type)
+	assert.Equal(t, []string{"a"}, both.PropertyOrdering)
+}
+
+// TestGenAISnakeCaseSchemaFieldsSurviveRoundTrip drives a /genai body written the way the
+// google-genai Python SDK and Google ADK write it (snake_case schema field names and keywords, topK
+// as a float) through genai -> Bifrost -> Gemini, the path a Vertex-bound /genai request takes.
+// Before the fix the tool reached the model with no schema, the constraints were gone, and the
+// float topK failed the decode.
+func TestGenAISnakeCaseSchemaFieldsSurviveRoundTrip(t *testing.T) {
+	body := `{
+		"contents": [{"role": "user", "parts": [{"text": "Record ticket ZQ-4471."}]}],
+		"tools": [{"function_declarations": [
+			{
+				"name": "record_ticket",
+				"description": "Record a support ticket.",
+				"parameters_json_schema": {
+					"type": "object",
+					"properties": {"zq_ticket_code": {"type": "string", "minLength": 3}},
+					"required": ["zq_ticket_code"]
+				}
+			},
+			{
+				"name": "tag_items",
+				"parameters": {
+					"type": "OBJECT",
+					"properties": {
+						"tags": {"type": "ARRAY", "min_items": 4, "max_items": 6, "items": {"type": "STRING", "min_length": 2}}
+					},
+					"required": ["tags"]
+				}
+			}
+		]}],
+		"generationConfig": {
+			"topK": 5.0,
+			"responseMimeType": "application/json",
+			"responseSchema": {
+				"type": "OBJECT",
+				"properties": {"colors": {"type": "ARRAY", "min_items": 4, "items": {"type": "STRING"}}},
+				"required": ["colors"]
+			}
+		}
+	}`
+
+	var req gemini.GeminiGenerationRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostReq := req.ToBifrostResponsesRequest(ctx)
+	require.NotNil(t, bifrostReq)
+	bifrostReq.Model = "gemini-3.7-flash" // tools beside a JSON response format need Gemini 3+
+
+	out, err := gemini.ToGeminiResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	require.Len(t, out.Tools, 1)
+	require.Len(t, out.Tools[0].FunctionDeclarations, 2)
+
+	ticket := parseToolParams(t, out.Tools[0].FunctionDeclarations[0])
+	assert.Equal(t, []interface{}{"zq_ticket_code"}, ticket["required"], "parameters_json_schema must reach the model")
+	assert.Equal(t, float64(3), getSchemaProperty(t, ticket, "zq_ticket_code")["minLength"])
+
+	tags := getSchemaProperty(t, parseToolParams(t, out.Tools[0].FunctionDeclarations[1]), "tags")
+	assert.Equal(t, float64(4), tags["minItems"], "min_items must reach the model")
+	assert.Equal(t, float64(6), tags["maxItems"], "max_items must reach the model")
+	items, ok := tags["items"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, float64(2), items["minLength"], "nested min_length must reach the model")
+
+	require.NotNil(t, out.GenerationConfig.TopK)
+	assert.Equal(t, 5, *out.GenerationConfig.TopK)
+
+	raw, err := sonic.Marshal(out.GenerationConfig)
+	require.NoError(t, err)
+	var cfg map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	responseSchema, ok := cfg["responseJsonSchema"].(map[string]interface{})
+	require.True(t, ok, "response schema must reach the model, got %s", raw)
+	assert.Equal(t, float64(4), getSchemaProperty(t, responseSchema, "colors")["minItems"], "responseSchema min_items must reach the model")
+}
+
 // parseToolParams parses fd.ParametersJSONSchema (raw JSON Schema passthrough) into a
 // map for assertions. All tool conversion paths now use ParametersJSONSchema; fd.Parameters
 // is always nil.

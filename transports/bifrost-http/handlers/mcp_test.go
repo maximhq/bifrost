@@ -20,8 +20,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
-	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -843,14 +843,46 @@ func TestUpdateMCPClient_VKConfigsReloadTheAffectedKeysOnce(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusInternalServerError, status, respBody)
 	assert.Contains(t, respBody, "failed to reload in-memory state")
 
-	// When the assignments cannot be saved, the keys still assigned the client reload to see its
-	// saved row before the 500, as after an update without vk_configs.
+	// When the assignments cannot be saved, no key reloads: the transaction left every assignment
+	// as it was, and a key's record holds nothing of the client's own row.
 	governance.batchErr, governance.reloadedBatches = nil, nil
 	h.store.ConfigStore = vkAssignmentFailingStore{h.store.ConfigStore}
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"vk_configs":[{"virtual_key_id":"vk-keep","tools_to_execute":["*"]},{"virtual_key_id":"vk-drop","tools_to_execute":["*"]}]}`, existing.ID, false)
 	assert.Equal(t, fasthttp.StatusInternalServerError, status, respBody)
 	assert.Contains(t, respBody, "VK assignment update failed")
-	assert.Equal(t, [][]string{{"vk-keep"}}, governance.reloadedBatches, "the keys still assigned the client reload once")
+	assert.Empty(t, governance.reloadedBatches, "no key reloads")
+	assert.Empty(t, governance.reloaded, "no key reloads")
+}
+
+// TestUpdateMCPClient_ARenameReloadsNoKey pins that an update without vk_configs reloads none of
+// the keys granting the client: a key's record holds the client's ID, not its name, and a permit
+// names the client from the MCP clients the live store holds.
+func TestUpdateMCPClient_ARenameReloadsNoKey(t *testing.T) {
+	ctx := context.Background()
+	h, mgr := newOpenAPITestHandler(t)
+	createBody, _ := json.Marshal(map[string]any{
+		"name": "petstore", "connection_type": "openapi", "auth_type": "none",
+		"tools_to_execute": []string{"listPets"},
+		"openapi_config":   map[string]any{"spec": petstoreSpecJSON, "base_url": "https://petstore.example.com/v1/"},
+	})
+	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	existing := mgr.added[0]
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, existing.ID)
+	require.NoError(t, err)
+	active := true
+	for _, id := range []string{"vk-a", "vk-b"} {
+		require.NoError(t, h.store.ConfigStore.CreateVirtualKey(ctx, &configtables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: &active}))
+		require.NoError(t, h.store.ConfigStore.CreateVirtualKeyMCPConfig(ctx, &configtables.TableVirtualKeyMCPConfig{VirtualKeyID: id, MCPClientID: row.ID, ToolsToExecute: []string{"*"}}))
+	}
+	governance := &reloadCountingGovernanceManager{}
+	h.governanceManager = governance
+	h.manager = withEvictions(h.manager, &evictionLog{})
+
+	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"name":"petstore_renamed"}`, existing.ID, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	assert.Empty(t, governance.reloadedBatches, "no key reloads")
+	assert.Empty(t, governance.reloaded, "no key reloads")
 }
 
 // vkAssignmentFailingStore is a config store that cannot create a virtual key's MCP assignment.
@@ -2158,8 +2190,8 @@ func TestAddMCPClient_SignerRefusalIs400(t *testing.T) {
 		err  error
 		want int
 	}{
-		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: mcputils.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
-		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", mcputils.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
+		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: awsauth.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
+		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", awsauth.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
 		{"other failure", errors.New("failed to initialize MCP client: transport error: connection refused"), fasthttp.StatusUnprocessableEntity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2410,7 +2442,7 @@ func TestUpdateMCPClient_AWSSigV4(t *testing.T) {
 	id, otherID := mgr.added[0].ID, mgr.added[1].ID
 	loadMCPClient(t, h, id)
 	loadMCPClient(t, h, otherID)
-	stored := func() *schemas.MCPAWSSigV4Config {
+	stored := func() *schemas.AWSSigV4Config {
 		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 		require.NoError(t, err)
 		return row.AWSSigV4

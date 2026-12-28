@@ -296,11 +296,10 @@ type ConfigStore interface {
 	UpdateFrameworkConfig(ctx context.Context, config *tables.TableFrameworkConfig) error
 	GetFrameworkConfig(ctx context.Context) (*tables.TableFrameworkConfig, error)
 
-	// Feature flag overrides: list + upsert. Flags themselves are
-	// code-declared (via featureflags.Register); only the toggle state
-	// lives here. There is intentionally no Delete: removing a flag means
-	// removing its Register() call in code.
-	ListFeatureFlags(ctx context.Context) ([]tables.TableFeatureFlag, error)
+	// Feature flag overrides. Flags themselves are code-declared (via
+	// featureflags.Register); only the toggle state lives here, read as
+	// live store records. There is intentionally no Delete: removing a
+	// flag means removing its Register() call in code.
 	UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error
 
 	// Provider config CRUD
@@ -835,6 +834,9 @@ type ConfigStore interface {
 	// RecordOAuthFlowBrowserBinding writes only the hash that ties a per-user flow to the browser
 	// that started it, while the flow is still pending with state; it reports whether the row matched.
 	RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error)
+	// RecordOAuthFlowDestination writes only where a flow's callback returns to, while the flow is
+	// still pending with state; it reports whether the row matched.
+	RecordOAuthFlowDestination(ctx context.Context, id, state, origin, returnURL string) (bool, error)
 
 	// Per-user OAuth token CRUD. These operate on the same TableMCPOauthToken /
 	// oauth_tokens rows as the shared-token methods above, scoped to

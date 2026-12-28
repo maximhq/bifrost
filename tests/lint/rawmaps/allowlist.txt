@@ -127,7 +127,7 @@ lockedmap	framework/vectorstore	ChromemStore.namespaceDimensions	backend: the ve
 lockedmap	framework/vectorstore	ChromemStore.snapshots	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	PgVectorStore.namespaces	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	PineconeStore.namespaces	backend: the vector store backends' own bookkeeping
-lockedmap	framework/vectorstore	RedisStore.namespaceFieldTypes	backend: the vector store backends' own bookkeeping
+lockedmap	framework/vectorstore	RedisStore.namespaceSchemas	backend: the vector store backends' own bookkeeping
 lockedmap	framework/warp	ManagementCatalog.byName	config: built once from the management spec, then only read
 lockedmap	framework/warp	ManagementCatalog.narrowed	config: built once from the management spec, then only read
 lockedmap	framework/warp	chartRegistry.charts	registry: chart specs registered at boot
@@ -161,6 +161,7 @@ lockedmap	plugins/routing	complexitySuggestions.cancelled	inflight: suggestion r
 lockedmap	plugins/routing	complexitySuggestions.inline	inflight: suggestion runs in flight
 lockedmap	plugins/routing	complexitySuggestions.inlineCancels	handle: cancel funcs of suggestion runs in flight
 lockedmap	plugins/routing	decisionTierDecider.criteria	inflight: one suggestion run's immutable criteria, built per run
+lockedmap	plugins/routing/complexity	DecisionSuggestionSpace.tiers	inflight: one suggestion run's logged tiers for its window, on the space built per run
 lockedmap	plugins/routing/complexity	RequestCapture.forgottenIDs	inflight: captured requests being forgotten
 lockedmap	plugins/routing/complexity	RequestCapture.pending	inflight: captures pending a write
 lockedmap	plugins/routing/complexity	SemanticClassifier.deleting	inflight: namespace deletes in flight
@@ -199,7 +200,6 @@ lockedmap	transports/bifrost-http/handlers	webrtcRelayRegistry.relays	handle: op
 pkgsyncmap	transports/bifrost-http/handlers	wildcardRegexpCache	handle: compiled origin patterns
 pkgsyncmap	transports/bifrost-http/integrations	genAIInteractionsStreams	inflight: per-request GenAI interactions stream state, removed when the stream ends
 pkgsyncmap	transports/bifrost-http/integrations	genAIStreams	inflight: per-request generateContent stream state, removed when the stream ends
-lockedmap	transports/bifrost-http/integrations	safeguardLog.outcomes	inflight: safeguard outcomes of one request's log, dropped with the request
 atomicmaps	transports/bifrost-http/lib	Config.ConfigMarshallers	decided: derived plugin marshaller index, rebuilt on plugin change
 atomicmaps	transports/bifrost-http/lib	Config.headerMatcher	decided: compiled header matcher, a memo once client config is a store singleton
 lockedmap	transports/bifrost-http/lib	Config.pluginOrderMap	decided: plugin ordering metadata, kept as a map
