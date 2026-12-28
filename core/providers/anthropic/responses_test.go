@@ -5859,6 +5859,97 @@ func TestUnstreamedToolUseEvents_StreamedFunctionCallAllocatesNothing(t *testing
 	}
 }
 
+// toolCallStreamBenchmarkFrames returns an OpenAI-shaped Responses stream carrying the
+// given number of function calls. Streamed calls arrive as output_item.added, an arguments
+// delta and output_item.done, and are repeated on response.completed; otherwise they appear
+// only on response.completed. With no calls the turn is a single text message.
+func toolCallStreamBenchmarkFrames(calls int, streamed bool) []*schemas.BifrostResponsesStreamResponse {
+	extra := schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI}
+	var frames []*schemas.BifrostResponsesStreamResponse
+	var output []schemas.ResponsesMessage
+	// addItem appends one output item's added, delta and done frames.
+	addItem := func(index int, deltaType schemas.ResponsesStreamResponseType, delta string, added, done schemas.ResponsesMessage) {
+		frames = append(frames,
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(index), Item: &added, ExtraFields: extra},
+			&schemas.BifrostResponsesStreamResponse{Type: deltaType, OutputIndex: schemas.Ptr(index), ItemID: added.ID, Delta: &delta, ExtraFields: extra},
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(index), Item: &done, ExtraFields: extra},
+		)
+	}
+
+	if calls == 0 {
+		text := "It is sunny in Paris."
+		added := schemas.ResponsesMessage{
+			ID:   schemas.Ptr("msg_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		}
+		done := added
+		done.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeText,
+			Text: &text,
+		}}}
+		addItem(0, schemas.ResponsesStreamResponseTypeOutputTextDelta, text, added, done)
+		output = append(output, done)
+	}
+	for i := range calls {
+		arguments := `{"city":"Paris"}`
+		// newCall returns the call's item with the given arguments.
+		newCall := func(arguments *string) schemas.ResponsesMessage {
+			return schemas.ResponsesMessage{
+				ID:   schemas.Ptr(fmt.Sprintf("fc_%d", i)),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:    schemas.Ptr(fmt.Sprintf("call_%d", i)),
+					Name:      schemas.Ptr("get_weather"),
+					Arguments: arguments,
+				},
+			}
+		}
+		if streamed {
+			addItem(i, schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, arguments, newCall(nil), newCall(&arguments))
+		}
+		output = append(output, newCall(&arguments))
+	}
+	return append(frames, &schemas.BifrostResponsesStreamResponse{
+		Type:        schemas.ResponsesStreamResponseTypeCompleted,
+		Response:    &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Output: output},
+		ExtraFields: extra,
+	})
+}
+
+// BenchmarkToAnthropicResponsesStreamResponse_ToolCalls measures converting one whole
+// Responses stream to Anthropic events: a text-only turn, and turns whose function calls
+// are streamed or appear only on response.completed. The frames are shared by every
+// iteration, so it also checks that converting them leaves them unchanged.
+func BenchmarkToAnthropicResponsesStreamResponse_ToolCalls(b *testing.B) {
+	for _, bm := range []struct {
+		name     string
+		calls    int
+		streamed bool
+	}{
+		{name: "text_only"},
+		{name: "streamed_calls=1", calls: 1, streamed: true},
+		{name: "streamed_calls=10", calls: 10, streamed: true},
+		{name: "completed_only_calls=1", calls: 1},
+		{name: "completed_only_calls=10", calls: 10},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			frames := toolCallStreamBenchmarkFrames(bm.calls, bm.streamed)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				for _, frame := range frames {
+					ToAnthropicResponsesStreamResponse(ctx, frame)
+				}
+				cancel()
+			}
+			if !reflect.DeepEqual(frames, toolCallStreamBenchmarkFrames(bm.calls, bm.streamed)) {
+				b.Fatal("converting the stream changed its input frames")
+			}
+		})
+	}
+}
+
 // TestToAnthropicResponsesStreamResponse_CompletedStopSequenceIsNull guards the
 // message_delta wire shape: with no stop sequence matched, Anthropic sends
 // "stop_sequence": null, never an empty string.
