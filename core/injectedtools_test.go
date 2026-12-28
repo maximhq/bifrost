@@ -12,6 +12,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/providers/gemini"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/toolsearch"
 	"github.com/stretchr/testify/assert"
@@ -1591,6 +1592,14 @@ func TestConverseNovaGroundingPin_WithGatewayWebSearch(t *testing.T) {
 		require.NoError(t, err)
 
 		rewritten := applyInjectedToolsResponses(bifrostReq, set)
+		injectedFunctions := 0
+		for _, tool := range rewritten.Params.Tools {
+			assert.NotEqual(t, schemas.ResponsesToolTypeWebSearch, tool.Type, "the hosted web_search declaration must be replaced")
+			if tool.Type == schemas.ResponsesToolTypeFunction && tool.Name != nil && *tool.Name == "web_search" {
+				injectedFunctions++
+			}
+		}
+		assert.Equal(t, 1, injectedFunctions, "the injected web_search function must be declared once")
 		bedrockReq, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
 		require.NoError(t, err, "valid Converse nova_grounding + pin must not 400 when gateway web search replaces web_search")
 		require.NotNil(t, bedrockReq.ToolConfig)
@@ -1622,6 +1631,10 @@ func TestConverseNovaGroundingPin_WithGatewayWebSearch(t *testing.T) {
 		rewritten := applyInjectedToolsResponses(bifrostReq, set)
 		_, err = bedrock.ToBedrockResponsesRequest(ctx, rewritten)
 		require.Error(t, err)
+		badRequest, ok := providerUtils.AsBifrostBadRequestError(err)
+		require.True(t, ok, "an undeclared pin must be a bad request, got: %v", err)
+		require.NotNil(t, badRequest.StatusCode)
+		assert.Equal(t, 400, *badRequest.StatusCode)
 		assert.Contains(t, err.Error(), "never_submitted")
 	})
 
@@ -1650,6 +1663,10 @@ func TestConverseNovaGroundingPin_WithGatewayWebSearch(t *testing.T) {
 		rewritten := applyInjectedToolsResponses(directReq, set)
 		_, err := bedrock.ToBedrockResponsesRequest(ctx, rewritten)
 		require.Error(t, err)
+		badRequest, ok := providerUtils.AsBifrostBadRequestError(err)
+		require.True(t, ok, "an undeclared pin must be a bad request, got: %v", err)
+		require.NotNil(t, badRequest.StatusCode)
+		assert.Equal(t, 400, *badRequest.StatusCode)
 		assert.Contains(t, err.Error(), string(bedrock.BedrockSystemToolNovaGrounding))
 	})
 }
@@ -2438,6 +2455,127 @@ func TestDirectResponsesPinValidation_AdditionalToolsWithGatewayInjectedTools(t 
 		prov, bifrostErr := runResponses([]schemas.ResponsesTool{lookupTool}, nil)
 		require.Nil(t, bifrostErr)
 		assert.False(t, prov.seenResponsesSnapshot)
+	})
+}
+
+// TestDirectResponsesPinValidation_ClientToolSearchOutputWithGatewayInjectedTools checks
+// that a tool_choice pin on a tool the client's own search loaded is validated against
+// the loaded tools when the gateway injects tools too.
+func TestDirectResponsesPinValidation_ClientToolSearchOutputWithGatewayInjectedTools(t *testing.T) {
+	set := resolveInjectedTools(context.Background(), fakeInjectedToolSource{
+		tools: map[string]schemas.ChatTool{"tavily-search": tavilySearchTool()},
+	}, &schemas.ProviderConfig{
+		InjectedTools: []schemas.InjectedTool{
+			{Name: "gateway_search", MCPClientName: "tavily", ToolName: "search"},
+		},
+	}, schemas.ResponsesRequest, nil)
+	require.NotNil(t, set)
+
+	const (
+		lookupTool  = `{"type":"function","name":"lookup","description":"Lookup item","parameters":{"type":"object","properties":{}}}`
+		lookupTools = `[` + lookupTool + `]`
+		lookupInNS  = `[{"type":"namespace","name":"ns","description":"Namespace tools","tools":[` + lookupTool + `]}]`
+	)
+
+	makeReq := func(t *testing.T, loaded, pin string) *schemas.BifrostResponsesRequest {
+		t.Helper()
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-sonnet-4-6",
+			Params:   &schemas.ResponsesParameters{},
+		}
+		require.NoError(t, schemas.Unmarshal([]byte(`[
+			{"type":"tool_search","execution":"client"},
+			{"type":"function","name":"other","description":"Other tool","parameters":{"type":"object","properties":{}}}
+		]`), &req.Params.Tools))
+		require.NoError(t, schemas.Unmarshal([]byte(`[
+			{"type":"message","role":"user","content":"hello"},
+			{"type":"tool_search_call","execution":"client","call_id":"c1","status":"completed","arguments":{"query":"lookup"}},
+			{"type":"tool_search_output","execution":"client","call_id":"c1","status":"completed","tools":`+loaded+`}
+		]`), &req.Input))
+		if pin != "" {
+			req.Params.ToolChoice = &schemas.ResponsesToolChoice{
+				ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+					Type: schemas.ResponsesToolChoiceTypeFunction,
+					Name: schemas.Ptr(pin),
+				},
+			}
+		}
+		return req
+	}
+
+	runResponses := func(t *testing.T, loaded, pin string) (*bedrockPinValidationProvider, *schemas.BifrostError) {
+		t.Helper()
+		prov := &bedrockPinValidationProvider{stubProvider: stubProvider{key: schemas.Bedrock}}
+		_, bifrostErr := (&Bifrost{}).runInjectedTools(prov, &schemas.ProviderConfig{}, &ChannelMessage{
+			BifrostRequest: schemas.BifrostRequest{
+				RequestType:      schemas.ResponsesRequest,
+				ResponsesRequest: makeReq(t, loaded, pin),
+			},
+			Context: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		}, schemas.Key{}, set)
+		return prov, bifrostErr
+	}
+
+	runResponsesStream := func(t *testing.T, loaded, pin string) (*bedrockPinValidationProvider, *schemas.BifrostError) {
+		t.Helper()
+		prov := &bedrockPinValidationProvider{stubProvider: stubProvider{key: schemas.Bedrock}}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ch, bifrostErr := (&Bifrost{}).startInjectedResponsesStream(ctx, prov, &schemas.ProviderConfig{}, schemas.Key{}, makeReq(t, loaded, pin), set, nil, nil)
+		if bifrostErr == nil {
+			for range ch {
+			}
+		}
+		return prov, bifrostErr
+	}
+
+	for _, mode := range []struct {
+		name string
+		run  func(*testing.T, string, string) (*bedrockPinValidationProvider, *schemas.BifrostError)
+	}{
+		{"non_streaming", runResponses},
+		{"streaming", runResponsesStream},
+	} {
+		for _, tc := range []struct{ name, loaded, sentName string }{
+			{"function_pin_honoured", lookupTools, "lookup"},
+			{"namespace_member_pin_honoured", lookupInNS, "ns__lookup"},
+		} {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				prov, bifrostErr := mode.run(t, tc.loaded, "lookup")
+				if bifrostErr != nil {
+					t.Fatalf("a pin on a loaded tool must be accepted, got: %s", bifrostErr.Error.Message)
+				}
+				require.NotNil(t, prov.lastResponsesReq)
+				require.NotNil(t, prov.lastResponsesReq.ToolConfig)
+				require.NotNil(t, prov.lastResponsesReq.ToolConfig.ToolChoice)
+				require.NotNil(t, prov.lastResponsesReq.ToolConfig.ToolChoice.Tool)
+				assert.Equal(t, tc.sentName, prov.lastResponsesReq.ToolConfig.ToolChoice.Tool.Name)
+			})
+		}
+
+		t.Run(mode.name+"/undeclared_pin_400s", func(t *testing.T) {
+			_, bifrostErr := mode.run(t, lookupTools, "bogus")
+			require.NotNil(t, bifrostErr)
+			require.NotNil(t, bifrostErr.StatusCode)
+			assert.Equal(t, 400, *bifrostErr.StatusCode)
+			assert.Contains(t, bifrostErr.Error.Message, "bogus")
+		})
+
+		t.Run(mode.name+"/unpinned_skips_snapshot", func(t *testing.T) {
+			prov, bifrostErr := mode.run(t, lookupTools, "")
+			require.Nil(t, bifrostErr)
+			assert.False(t, prov.seenResponsesSnapshot)
+		})
+	}
+
+	t.Run("undecodable_item_is_skipped", func(t *testing.T) {
+		req := makeReq(t, lookupTools, "other")
+		req.Input[2].ToolSearchOutputTools = []byte(`{"not":"a list"}`)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		recordPreInjectionResponsesSnapshot(ctx, req)
+		snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionResponsesSnapshot).(schemas.PreInjectionResponsesSnapshot)
+		require.True(t, ok)
+		assert.Equal(t, []string{"other"}, snap.ToolNames)
 	})
 }
 

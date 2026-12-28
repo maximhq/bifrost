@@ -639,13 +639,6 @@ func bedrockRestoreToolName(ctx context.Context, name string) string {
 	return name
 }
 
-// bedrockServerToolNameForType returns the canonical client-facing name for
-// a built-in server tool whose converted struct has no Name field, or "" for
-// unknown tool types.
-func bedrockServerToolNameForType(toolType string) string {
-	return providerUtils.ServerToolNameForType(toolType)
-}
-
 // validateToolChoicePin checks if a tool_choice pin names a tool that was sent by the
 // client. It returns an error if the pin is unknown AND all sent tools have usable
 // names (either explicit or derived from a known server-tool type). Only an unknown

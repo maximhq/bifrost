@@ -985,10 +985,10 @@ func recordPreInjectionChatSnapshot(ctx *schemas.BifrostContext, req *schemas.Bi
 }
 
 // recordPreInjectionResponsesSnapshot stores the client's original Responses tool
-// names (with namespace members and embedded additional_tools declarations resolved)
-// and tool_choice pin on ctx before gateway tool injection or request preparation
-// appends or rewrites entries. Unpinned requests skip recording so no context value
-// or slice is allocated.
+// names (with namespace members, embedded additional_tools declarations and the tools
+// client tool_search_output items loaded resolved) and tool_choice pin on ctx before
+// gateway tool injection or request preparation appends or rewrites entries. Unpinned
+// requests skip recording so no context value or slice is allocated.
 func recordPreInjectionResponsesSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) {
 	if ctx == nil || req == nil || req.Params == nil {
 		return
@@ -999,12 +999,25 @@ func recordPreInjectionResponsesSnapshot(ctx *schemas.BifrostContext, req *schem
 	}
 	tools := req.Params.Tools
 	var additional []schemas.ResponsesTool
-	for _, message := range req.Input {
-		if message.Type == nil || *message.Type != schemas.ResponsesMessageTypeAdditionalTools {
+	for i := range req.Input {
+		message := &req.Input[i]
+		if message.Type == nil {
+			continue
+		}
+		var raw []byte
+		switch *message.Type {
+		case schemas.ResponsesMessageTypeAdditionalTools:
+			raw = message.AdditionalTools
+		case schemas.ResponsesMessageTypeToolSearchOutput:
+			if message.IsClientToolSearchItem() {
+				raw = message.ToolSearchOutputTools
+			}
+		}
+		if len(raw) == 0 {
 			continue
 		}
 		var declared []schemas.ResponsesTool
-		if err := schemas.Unmarshal(message.AdditionalTools, &declared); err != nil {
+		if err := schemas.Unmarshal(raw, &declared); err != nil {
 			continue
 		}
 		additional = append(additional, declared...)
