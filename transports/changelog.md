@@ -1,7 +1,5 @@
-[fix]: later turns on a WebSocket Responses connection refresh the session's key binding when they are served and drop it when they fail, so an active session no longer expires mid-conversation and a reconnect does not land on a key that just failed (thanks [@Xytronix](https://github.com/Xytronix)!)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
-[fix]: a WebSocket Responses turn served on the native WebSocket upstream now binds the session to its key the way an HTTP request does, so a second WebSocket connection with the same `x-bf-session-id` lands on the same key; `x-bf-session-affinity: off` still records nothing (thanks [@Xytronix](https://github.com/Xytronix)!)
 
 ## 🔒 Security
 
@@ -86,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **Session affinity for WebSocket Responses** - A turn served on the native WebSocket upstream now binds the session to its key as an HTTP request does, so a second connection with the same `x-bf-session-id` lands on the same key. Later turns refresh the binding when they are served and drop it when they fail, so an active session no longer expires mid-conversation and a reconnect does not land on a key that just failed. `x-bf-session-affinity: off` still records nothing (thanks [@Xytronix](https://github.com/Xytronix)!)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
