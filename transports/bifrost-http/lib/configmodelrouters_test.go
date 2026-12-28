@@ -444,7 +444,7 @@ func (l *syncLogger) Error(format string, args ...any) {
 // targets and routing, and no save of the other mode's targets is tried and refused.
 func TestModelRouterConfigSkipsAnotherMode(t *testing.T) {
 	initTestLogger()
-	t.Cleanup(initTestLogger)
+	t.Cleanup(func() { initTestLogger() })
 	store := createTestSQLiteConfigStore(t, t.TempDir())
 	ctx := context.Background()
 
