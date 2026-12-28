@@ -89,7 +89,7 @@ func ToTypesafeDecisionRequest(request *schemas.BifrostDecisionRequest) (*Typesa
 // ToTypesafeDecisionRequestWithLocate is ToTypesafeDecisionRequest for a
 // systemone-shaped endpoint that also serves locate questions (Perplexity's
 // v1.3 deciders). A locate question is sent as {"type":"locate","instructions":...};
-// the caller enforces the endpoint's other locate rules (text-only state).
+// the endpoint enforces its other locate rules (a plain-string state).
 func ToTypesafeDecisionRequestWithLocate(request *schemas.BifrostDecisionRequest) (*TypesafeDecisionRequest, error) {
 	return toTypesafeDecisionRequest(request, true)
 }

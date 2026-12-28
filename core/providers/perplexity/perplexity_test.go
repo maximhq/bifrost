@@ -951,44 +951,30 @@ func TestToPerplexityDecisionRequest_LocateKeepsStateByteForByte(t *testing.T) {
 	}
 }
 
-func TestToPerplexityDecisionRequest_LocateRejections(t *testing.T) {
-	image := schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("O2: 2L"), decisionImagePart(testImageURL))}}
-	textMessages := schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("O2: 2L"))}}
-	grounding := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("https://example.com")})
-	grounding.ExtraParams = map[string]interface{}{"mode": json.RawMessage(`"web_grounding"`)}
-	groundingString := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("https://example.com")})
-	groundingString.ExtraParams = map[string]interface{}{"mode": "web_grounding"}
-	for name, request := range map[string]*schemas.BifrostDecisionRequest{
-		"images":                  locateDecisionRequest(image),
-		"messages":                locateDecisionRequest(textMessages),
-		"structured":              locateDecisionRequest(schemas.DecisionInput{Structured: map[string]any{"note": "O2: 2L"}}),
-		"null":                    locateDecisionRequest(schemas.DecisionInput{}),
-		"web_grounding raw":       grounding,
-		"web_grounding as string": groundingString,
+// TestToPerplexityDecisionRequest_LocateLeavesInputRulesToPerplexity pins that a locate
+// request whose input is not plain text is converted like any other: the state keeps its
+// JSON shape, so Perplexity rejects it instead of answering on a flattened string.
+func TestToPerplexityDecisionRequest_LocateLeavesInputRulesToPerplexity(t *testing.T) {
+	for name, tc := range map[string]struct {
+		input schemas.DecisionInput
+		state string
+	}{
+		"images": {
+			schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("O2: 2L"), decisionImagePart(testImageURL))}},
+			`["O2: 2L",{"type":"image_url","image_url":{"url":"` + testImageURL + `"}}]`,
+		},
+		"messages": {
+			schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("O2: 2L"))}},
+			`[{"role":"user","content":[{"type":"input_text","text":"O2: 2L"}]}]`,
+		},
+		"structured": {schemas.DecisionInput{Structured: map[string]any{"note": "O2: 2L"}}, `{"note":"O2: 2L"}`},
+		"null":       {schemas.DecisionInput{}, `null`},
 	} {
-		_, err := perplexity.ToPerplexityDecisionRequest(request)
-		bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
-		if !ok {
-			t.Errorf("%s: err = %v, want a 400", name, err)
-			continue
+		body := encodePerplexityDecision(t, locateDecisionRequest(tc.input))
+		want := `{"state":` + tc.state + `,"model":"pplx-decider-v1.3","questions":{"value":{"type":"locate","instructions":"The oxygen text."}}}`
+		if body != want {
+			t.Errorf("%s: body =\n%s\nwant\n%s", name, body, want)
 		}
-		if !strings.Contains(bifrostErr.Error.Message, "locate") {
-			t.Errorf("%s: message = %q", name, bifrostErr.Error.Message)
-		}
-	}
-	if _, err := perplexity.ToPerplexityDecisionRequest(locateDecisionRequest(image)); err == nil || !strings.Contains(err.Error(), "images") {
-		t.Errorf("images: err = %v, want it to name images", err)
-	}
-}
-
-// TestToPerplexityDecisionRequest_ImagesStillWorkWithoutLocate pins that the locate
-// rules apply only to requests that ask a locate question.
-func TestToPerplexityDecisionRequest_ImagesStillWorkWithoutLocate(t *testing.T) {
-	body := encodePerplexityDecision(t, newDecisionRequest(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{
-		decisionUserMessage(decisionTextPart("Look at this"), decisionImagePart(testImageURL)),
-	}}))
-	if !strings.Contains(body, `"image_url"`) {
-		t.Errorf("body = %s", body)
 	}
 }
 
@@ -1046,10 +1032,8 @@ func TestDecision_LocateRoundTrip(t *testing.T) {
 	}
 }
 
-// BenchmarkToPerplexityDecisionRequest measures the request conversion. The non-locate
-// case pins that requests without a locate question pay only the locate scan (no
-// allocations from the locate rules); the locate case measures a text input with two
-// locate questions.
+// BenchmarkToPerplexityDecisionRequest measures the request conversion for a text input
+// with one predicate question, and with two locate questions.
 func BenchmarkToPerplexityDecisionRequest(b *testing.B) {
 	predicate := newDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("The sky is blue.")})
 	locate := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr(trickyLocateInput)},

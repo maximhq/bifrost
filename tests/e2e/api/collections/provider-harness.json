@@ -247623,16 +247623,16 @@
           }
         },
         {
-          "name": "[EXPECT-400] /v1/decisions - locate on a structured input is rejected by the gateway - perplexity/pplx-decider-v1.3",
+          "name": "[EXPECT-400] /v1/decisions - locate on a structured input rejected by Perplexity - perplexity/pplx-decider-v1.3",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('locate needs a plain text input; a JSON object input is a 400 before any provider call', function () {",
+                  "pm.test('locate needs a plain string state; a JSON object input comes back as the Perplexity 400', function () {",
                   "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400);",
-                  "  pm.expect(pm.response.text()).to.include('plain text string');",
+                  "  pm.expect(pm.response.json().is_bifrost_error, 'the 400 must come from Perplexity, not Bifrost: ' + pm.response.text()).to.eql(false);",
                   "});"
                 ]
               }
