@@ -5779,6 +5779,86 @@ func TestUnstreamedToolUseEvents_PassthroughSendsNothing(t *testing.T) {
 	}
 }
 
+// TestToAnthropicResponsesStreamResponse_TruncatedCompletedOnlyCallIsSkipped checks that
+// a function call present only on the terminal event is sent as a tool_use block only when
+// its arguments are complete: arguments cut off by the output cap are not, while complete
+// and empty arguments are, and one skipped call does not hide the others.
+func TestToAnthropicResponsesStreamResponse_TruncatedCompletedOnlyCallIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	truncated := stopReasonTestFunctionCall()
+	truncated.ResponsesToolMessage.Arguments = schemas.Ptr(`{"city":"Par`)
+	empty := stopReasonTestSecondFunctionCall()
+	empty.ResponsesToolMessage.Arguments = schemas.Ptr("")
+
+	for _, tt := range []struct {
+		name    string
+		output  []schemas.ResponsesMessage
+		wantIDs []string
+	}{
+		{name: "truncated call only", output: []schemas.ResponsesMessage{truncated}},
+		{
+			name:    "truncated call before a complete one",
+			output:  []schemas.ResponsesMessage{truncated, stopReasonTestSecondFunctionCall()},
+			wantIDs: []string{"call_2"},
+		},
+		{
+			name:    "truncated call before one with empty arguments",
+			output:  []schemas.ResponsesMessage{truncated, empty},
+			wantIDs: []string{"call_2"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var ids []string
+			var stopReason AnthropicStopReason
+			for _, event := range driveAnthropicEgress(t, []*schemas.BifrostResponsesStreamResponse{{
+				Type: schemas.ResponsesStreamResponseTypeIncomplete,
+				Response: &schemas.BifrostResponsesResponse{
+					ID:                schemas.Ptr("resp_1"),
+					IncompleteDetails: maxOutputTokensDetails(),
+					Output:            tt.output,
+				},
+				ExtraFields: schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI},
+			}}) {
+				if event == nil {
+					continue
+				}
+				if event.Type == AnthropicStreamEventTypeContentBlockStart && event.ContentBlock != nil &&
+					event.ContentBlock.Type == AnthropicContentBlockTypeToolUse && event.ContentBlock.ID != nil {
+					ids = append(ids, *event.ContentBlock.ID)
+				}
+				if event.Type == AnthropicStreamEventTypeMessageDelta && event.Delta != nil && event.Delta.StopReason != nil {
+					stopReason = *event.Delta.StopReason
+				}
+			}
+			if !slices.Equal(ids, tt.wantIDs) {
+				t.Errorf("tool_use block ids = %v, want %v", ids, tt.wantIDs)
+			}
+			if stopReason != AnthropicStopReasonMaxTokens {
+				t.Errorf("stop_reason = %q, want %q", stopReason, AnthropicStopReasonMaxTokens)
+			}
+		})
+	}
+}
+
+// TestUnstreamedToolUseEvents_StreamedFunctionCallAllocatesNothing checks that a function
+// call already sent on the stream is skipped without any allocation. It is not parallel
+// because testing.AllocsPerRun measures the whole process.
+func TestUnstreamedToolUseEvents_StreamedFunctionCallAllocatesNothing(t *testing.T) {
+	state := &anthropicToResponsesStreamState{streamedToolUseIDs: map[string]bool{"call_1": true}}
+	output := []schemas.ResponsesMessage{stopReasonTestFunctionCall()}
+	allocs := testing.AllocsPerRun(100, func() {
+		if events := unstreamedToolUseEvents(state, output); events != nil {
+			t.Fatalf("events = %d, want none for an already streamed call", len(events))
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("allocations = %v, want 0", allocs)
+	}
+}
+
 // TestToAnthropicResponsesStreamResponse_CompletedStopSequenceIsNull guards the
 // message_delta wire shape: with no stop sequence matched, Anthropic sends
 // "stop_sequence": null, never an empty string.
