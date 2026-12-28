@@ -395357,6 +395357,154 @@
               ]
             }
           }
+        },
+        {
+          "name": "deepseek/deepseek-v4-pro /v1/responses reasoning turn served from chat completions replays with a follow-up - #9156 [PROVIDER:deepseek]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('first turn is 200', function () { pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 500)).to.equal(200); });",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var out = body.output || [];",
+                  "var reasoning = out.filter(function (o) { return o.type === 'reasoning'; });",
+                  "pm.test('first turn returns a reasoning item', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item: ' + txt.slice(0, 500)).to.be.above(0);",
+                  "});",
+                  "function upstreamMessages(j) {",
+                  "  var rr = ((j || {}).extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  return (rr || {}).messages;",
+                  "}",
+                  "function emptyAssistants(messages) {",
+                  "  return messages.filter(function (m) {",
+                  "    var empty = m.content === undefined || m.content === null || m.content === '' || (Array.isArray(m.content) && m.content.length === 0);",
+                  "    return m.role === 'assistant' && empty && !(m.tool_calls || []).length;",
+                  "  });",
+                  "}",
+                  "// The whole output is the ordinary replay; its reasoning items alone are a turn that stopped while thinking.",
+                  "// Chat Completions has no reasoning-only turn, so that one must not go upstream as an empty assistant message.",
+                  "var first = JSON.parse(pm.request.body.raw);",
+                  "[['the whole output', out], ['only the reasoning items', reasoning]].forEach(function (c) {",
+                  "  if (c[1].length === 0) { return; }",
+                  "  var replay = {",
+                  "    model: first.model, max_output_tokens: first.max_output_tokens, reasoning: first.reasoning,",
+                  "    input: [{ role: 'user', content: first.input }].concat(c[1]).concat([{ role: 'user', content: 'Now add 1 to your answer.' }])",
+                  "  };",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/v1/responses', method: 'POST', header: { 'Content-Type': 'application/json', 'x-bf-send-back-raw-request': 'true' }, body: { mode: 'raw', raw: JSON.stringify(replay) } }, function (err, r) {",
+                  "    pm.test('replaying ' + c[0] + ' with a follow-up is accepted', function () {",
+                  "      pm.expect(err).to.equal(null);",
+                  "      pm.expect(r.code, 'replay failed: ' + r.text()).to.equal(200);",
+                  "    });",
+                  "    pm.test('replaying ' + c[0] + ' sends no empty assistant message upstream', function () {",
+                  "      var messages = upstreamMessages(r.json());",
+                  "      pm.expect(messages, 'raw_request has no chat messages: ' + r.text().slice(0, 500)).to.be.an('array');",
+                  "      pm.expect(emptyAssistants(messages).length, 'empty assistant message sent: ' + JSON.stringify(messages).slice(0, 600)).to.equal(0);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-pro\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": \"A train leaves at 09:40 and arrives at 13:05. How many minutes does the trip take? Answer with the number.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock_mantle/deepseek.v3.2 /v1/responses reasoning that closes a turn stays on that turn in chat completions - #9156 [PROVIDER:bedrock_mantle]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('status is 200', function () { pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 500)).to.equal(200); });",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "function upstreamMessages(j) {",
+                  "  var rr = ((j || {}).extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  return (rr || {}).messages;",
+                  "}",
+                  "function emptyAssistants(messages) {",
+                  "  return messages.filter(function (m) {",
+                  "    var empty = m.content === undefined || m.content === null || m.content === '' || (Array.isArray(m.content) && m.content.length === 0);",
+                  "    return m.role === 'assistant' && empty && !(m.tool_calls || []).length;",
+                  "  });",
+                  "}",
+                  "var messages = upstreamMessages(body);",
+                  "pm.test('the request went upstream as chat messages', function () {",
+                  "  pm.expect(messages, 'raw_request has no chat messages: ' + txt.slice(0, 500)).to.be.an('array');",
+                  "});",
+                  "messages = messages || [];",
+                  "var dump = JSON.stringify(messages).slice(0, 800);",
+                  "pm.test('the reasoning-only turn is not sent as an empty assistant message', function () {",
+                  "  pm.expect(emptyAssistants(messages).length, dump).to.equal(0);",
+                  "  pm.expect(messages.map(function (m) { return m.role; }), dump).to.eql(['user', 'user', 'assistant', 'user']);",
+                  "});",
+                  "pm.test('the closing reasoning is on the assistant message it closes', function () {",
+                  "  var a = messages.filter(function (m) { return m.role === 'assistant'; })[0] || {};",
+                  "  pm.expect(String(a.reasoning_content || ''), dump).to.include('closing-thought-7319');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock_mantle/deepseek.v3.2\",\n  \"max_output_tokens\": 200,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"I will ask two short sums.\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_only\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"The user will ask two sums.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 2 + 2?\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"4\"\n        }\n      ]\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_harness_closing\",\n      \"summary\": [],\n      \"content\": [\n        {\n          \"type\": \"reasoning_text\",\n          \"text\": \"closing-thought-7319: 2 + 2 is 4.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 3 + 3?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
         }
       ]
     }
