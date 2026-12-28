@@ -22,6 +22,12 @@ concurrency:
   group: release-pipeline
   cancel-in-progress: false
 
+# The reviewed commit of maximhq/bifrost-benchmarking (main, 2026-12-10) that the
+# cost accuracy and load tests check out and run. Updating it is a reviewed
+# change to this file, never a pull at run time.
+env:
+  BENCHMARK_SHA: 73e08b3d117807be10b6a825da53f9fe987ec3dc
+
 permissions:
   contents: read
 
@@ -85,14 +91,18 @@ jobs:
         id: skip_tests
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_TESTS_INPUT: ${{ inputs.skip_tests }}
+          REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.skip_tests }}" == "true" ]]; then
-            PERMISSION=$(gh api repos/${{ github.repository }}/collaborators/${{ github.actor }}/permission --jq '.permission')
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$SKIP_TESTS_INPUT" == "true" ]]; then
+            PERMISSION=$(gh api "repos/${REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission')
             if [[ "$PERMISSION" != "admin" ]]; then
-              echo "::error::Only repository admins can use skip_tests=true. ${{ github.actor }} has permission: $PERMISSION"
+              echo "::error::Only repository admins can use skip_tests=true. ${ACTOR} has permission: $PERMISSION"
               exit 1
             fi
-            echo "Admin verified: ${{ github.actor }} ($PERMISSION)"
+            echo "Admin verified: ${ACTOR} ($PERMISSION)"
             echo "skip-tests=true" >> $GITHUB_OUTPUT
           else
             echo "skip-tests=false" >> $GITHUB_OUTPUT
@@ -102,9 +112,13 @@ jobs:
       # and gates off every release, publish and notify job.
       - name: Resolve tests_only
         id: tests_only
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TESTS_ONLY_INPUT: ${{ inputs.tests_only }}
+          SKIP_TESTS_INPUT: ${{ inputs.skip_tests }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.tests_only }}" == "true" ]]; then
-            if [[ "${{ inputs.skip_tests }}" == "true" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$TESTS_ONLY_INPUT" == "true" ]]; then
+            if [[ "$SKIP_TESTS_INPUT" == "true" ]]; then
               echo "::error::tests_only and skip_tests cannot both be set"
               exit 1
             fi
@@ -130,6 +144,10 @@ jobs:
       name: release-run-approval
       url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     permissions: {}
+    # The commit this approval covers. Every release writer chains its commits
+    # onto it, and nothing pushed to the branch after it is released.
+    outputs:
+      sha: ${{ github.sha }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -1459,6 +1477,19 @@ jobs:
       - name: Make bifrost-http executable
         run: chmod +x tmp/bifrost-http
 
+      # The CLIs come from npm with code nobody here reviewed, so they are
+      # installed in a step whose environment holds no provider or cloud secret;
+      # the next step only runs them.
+      - name: Install the coding CLIs
+        env:
+          CLAUDE_CODE_VERSION: ${{ matrix.claude }}
+          CODEX_VERSION: ${{ matrix.codex }}
+          OPENCODE_VERSION: ${{ matrix.opencode }}
+          CLI_HARNESS_PHASE: install
+        run: |
+          chmod +x ./.github/workflows/scripts/test-cli-harness.sh
+          ./.github/workflows/scripts/test-cli-harness.sh
+
       - name: Run CLI harness
         env:
           # Tells harness_build_gateway to use tmp/bifrost-http as-is.
@@ -1516,6 +1547,7 @@ jobs:
           OPENCODE_VERSION: ${{ matrix.opencode }}
           # Distinguishes this leg's section of the shared job summary.
           CLI_VERSION_LABEL: ${{ matrix.label }}
+          CLI_HARNESS_PHASE: run
         run: |
           chmod +x ./.github/workflows/scripts/test-cli-harness.sh
           ./.github/workflows/scripts/test-cli-harness.sh
@@ -1579,6 +1611,7 @@ jobs:
             release-assets.githubusercontent.com:443
             api.runpod.io:443
             *.proxy.runpod.net:443
+            huggingface.co:443
             proxy.golang.org:443
             storage.googleapis.com:443
             sum.golang.org:443
@@ -2579,6 +2612,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: maximhq/bifrost-benchmarking
+          ref: ${{ env.BENCHMARK_SHA }}
           path: bifrost-benchmarking
           persist-credentials: false
 
@@ -2602,6 +2636,7 @@ jobs:
         env:
           SKIP_GATEWAY_BUILD: "1"
           BENCHMARK_DIR: ${{ github.workspace }}/bifrost-benchmarking
+          BENCHMARK_SHA: ${{ env.BENCHMARK_SHA }}
         run: |
           chmod +x ./.github/workflows/scripts/cost-accuracy-test.sh
           ./.github/workflows/scripts/cost-accuracy-test.sh
@@ -2680,6 +2715,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: maximhq/bifrost-benchmarking
+          ref: ${{ env.BENCHMARK_SHA }}
           path: bifrost-benchmarking
           persist-credentials: false
 
@@ -2702,6 +2738,7 @@ jobs:
       - name: Run load performance test
         env:
           BENCHMARK_DIR: ${{ github.workspace }}/bifrost-benchmarking
+          BENCHMARK_SHA: ${{ env.BENCHMARK_SHA }}
           BIFROST_LOG_LEVEL: "warn"
           RATE: "1000"
           STREAMING_RATE: "1000"
@@ -3064,6 +3101,7 @@ jobs:
     needs:
       [
         check-skip,
+        approve-run,
         detect-changes,
         test-core,
         test-core-integrations,
@@ -3093,6 +3131,7 @@ jobs:
       contents: write
     outputs:
       success: ${{ steps.release.outputs.success }}
+      sha: ${{ steps.release.outputs.sha }}
       version: ${{ needs.detect-changes.outputs.core-version }}
     steps:
       - name: Harden Runner
@@ -3111,6 +3150,18 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
+
+      # Starts from the release commit of the latest earlier writer that ran, or
+      # from the approved commit, never from the branch tip. The job's commits go
+      # on top of it and are published only on top of it (release-push-commit.sh).
+      - name: Check out the release start commit
+        env:
+          BRANCH: ${{ github.ref_name }}
+          APPROVED_SHA: ${{ needs.approve-run.outputs.sha }}
+        run: |
+          start="$(./.github/workflows/scripts/release-start-commit.sh "$APPROVED_SHA")"
+          ./.github/workflows/scripts/checkout-release-commit.sh "$start" "$BRANCH" >/dev/null
+          echo "RELEASE_START_SHA=$start" >> "$GITHUB_ENV"
 
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
@@ -3188,6 +3239,7 @@ jobs:
     needs:
       [
         check-skip,
+        approve-run,
         detect-changes,
         test-core,
         test-core-integrations,
@@ -3216,6 +3268,7 @@ jobs:
       contents: write
     outputs:
       success: ${{ steps.release.outputs.success }}
+      sha: ${{ steps.release.outputs.sha }}
       version: ${{ needs.detect-changes.outputs.framework-version }}
     steps:
       - name: Harden Runner
@@ -3236,6 +3289,19 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
+
+      # Starts from the release commit of the latest earlier writer that ran, or
+      # from the approved commit, never from the branch tip. The job's commits go
+      # on top of it and are published only on top of it (release-push-commit.sh).
+      - name: Check out the release start commit
+        env:
+          BRANCH: ${{ github.ref_name }}
+          CORE_SHA: ${{ needs.core-release.result }}:${{ needs.core-release.outputs.sha }}
+          APPROVED_SHA: ${{ needs.approve-run.outputs.sha }}
+        run: |
+          start="$(./.github/workflows/scripts/release-start-commit.sh "$CORE_SHA" "$APPROVED_SHA")"
+          ./.github/workflows/scripts/checkout-release-commit.sh "$start" "$BRANCH" >/dev/null
+          echo "RELEASE_START_SHA=$start" >> "$GITHUB_ENV"
 
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
@@ -3320,6 +3386,7 @@ jobs:
     needs:
       [
         check-skip,
+        approve-run,
         detect-changes,
         test-core,
         test-core-integrations,
@@ -3349,6 +3416,7 @@ jobs:
       contents: write
     outputs:
       success: ${{ steps.release.outputs.success }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -3376,6 +3444,20 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
+
+      # Starts from the release commit of the latest earlier writer that ran, or
+      # from the approved commit, never from the branch tip. The job's commits go
+      # on top of it and are published only on top of it (release-push-commit.sh).
+      - name: Check out the release start commit
+        env:
+          BRANCH: ${{ github.ref_name }}
+          FRAMEWORK_SHA: ${{ needs.framework-release.result }}:${{ needs.framework-release.outputs.sha }}
+          CORE_SHA: ${{ needs.core-release.result }}:${{ needs.core-release.outputs.sha }}
+          APPROVED_SHA: ${{ needs.approve-run.outputs.sha }}
+        run: |
+          start="$(./.github/workflows/scripts/release-start-commit.sh "$FRAMEWORK_SHA" "$CORE_SHA" "$APPROVED_SHA")"
+          ./.github/workflows/scripts/checkout-release-commit.sh "$start" "$BRANCH" >/dev/null
+          echo "RELEASE_START_SHA=$start" >> "$GITHUB_ENV"
 
       - name: Install jq
         run: |
@@ -3472,6 +3554,7 @@ jobs:
     needs:
       [
         check-skip,
+        approve-run,
         detect-changes,
         test-core,
         test-core-integrations,
@@ -3504,6 +3587,7 @@ jobs:
       contents: write
     outputs:
       success: ${{ steps.prep.outputs.success }}
+      sha: ${{ steps.prep.outputs.sha }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -3528,6 +3612,21 @@ jobs:
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
 
+      # Starts from the release commit of the latest earlier writer that ran, or
+      # from the approved commit, never from the branch tip. The job's commits go
+      # on top of it and are published only on top of it (release-push-commit.sh).
+      - name: Check out the release start commit
+        env:
+          BRANCH: ${{ github.ref_name }}
+          PLUGINS_SHA: ${{ needs.plugins-release.result }}:${{ needs.plugins-release.outputs.sha }}
+          FRAMEWORK_SHA: ${{ needs.framework-release.result }}:${{ needs.framework-release.outputs.sha }}
+          CORE_SHA: ${{ needs.core-release.result }}:${{ needs.core-release.outputs.sha }}
+          APPROVED_SHA: ${{ needs.approve-run.outputs.sha }}
+        run: |
+          start="$(./.github/workflows/scripts/release-start-commit.sh "$PLUGINS_SHA" "$FRAMEWORK_SHA" "$CORE_SHA" "$APPROVED_SHA")"
+          ./.github/workflows/scripts/checkout-release-commit.sh "$start" "$BRANCH" >/dev/null
+          echo "RELEASE_START_SHA=$start" >> "$GITHUB_ENV"
+
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
@@ -3551,8 +3650,8 @@ jobs:
 
   # Build darwin, windows, linux/amd64 binaries and upload to R2
   build-binaries-x86:
-    needs: [bifrost-http-prep, detect-changes]
-    if: "always() && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
+    needs: [bifrost-http-prep, detect-changes, release-commit]
+    if: "always() && needs.release-commit.result == 'success' && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
     runs-on: builder-8-32
     permissions:
       contents: read
@@ -3589,8 +3688,13 @@ jobs:
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
 
-      - name: Pull latest changes
-        run: git pull origin ${{ github.ref_name }}
+      # The commit the release writers left the branch at (release-commit), not
+      # the branch tip: a push after the approval is never built or tagged.
+      - name: Check out the release commit
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH"
 
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
@@ -3641,8 +3745,8 @@ jobs:
 
   # Build linux/arm64 natively on ARM runner and upload to R2
   build-binaries-arm64:
-    needs: [bifrost-http-prep, detect-changes]
-    if: "always() && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
+    needs: [bifrost-http-prep, detect-changes, release-commit]
+    if: "always() && needs.release-commit.result == 'success' && needs.bifrost-http-prep.result == 'success' && needs.bifrost-http-prep.outputs.success == 'true'"
     runs-on: arm-64-2cpu-8gb
     permissions:
       contents: read
@@ -3674,8 +3778,13 @@ jobs:
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
 
-      - name: Pull latest changes
-        run: git pull origin ${{ github.ref_name }}
+      # The commit the release writers left the branch at (release-commit), not
+      # the branch tip: a push after the approval is never built or tagged.
+      - name: Check out the release commit
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH"
 
       # The arm-64-2cpu-8gb image ships without Docker, libatomic (needed by the
       # linux-arm64 Node binary) or build tools; see the script for details.
@@ -3733,7 +3842,7 @@ jobs:
   # release, unless vars.REQUIRE_SIGNATURES is "true". vars.SKIP_SIGNING (a
   # reason) skips signing.
   sign-gateway-binaries:
-    needs: [detect-changes, build-binaries-x86, build-binaries-arm64]
+    needs: [detect-changes, build-binaries-x86, build-binaries-arm64, release-commit]
     if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
     timeout-minutes: 15
@@ -3761,6 +3870,14 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      # The signing scripts and provenance checks come from the commit the builds
+      # used (release-commit), not from the commit that started the run.
+      - name: Check out the release commit
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH"
 
       - name: Download the build checksums
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -3830,8 +3947,8 @@ jobs:
   # vars.REQUIRE_SIGNATURES "true" does its first step fail on a missing
   # signature; SKIP_SIGNING then holds the release as well.
   bifrost-http-release:
-    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep, sign-gateway-binaries]
-    if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
+    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep, sign-gateway-binaries, release-commit]
+    if: "always() && needs.release-commit.result == 'success' && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:
       contents: write
@@ -3868,8 +3985,13 @@ jobs:
           fetch-tags: true
           token: ${{ secrets.GH_TOKEN }}
 
-      - name: Pull latest changes
-        run: git pull origin ${{ github.ref_name }}
+      # The commit the release writers left the branch at (release-commit), not
+      # the branch tip: a push after the approval is never built or tagged.
+      - name: Check out the release commit
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH"
 
       - name: Configure R2
         env:
@@ -3886,16 +4008,18 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: ./.github/workflows/scripts/release-bifrost-http-finalize.sh "${{ needs.detect-changes.outputs.transport-version }}"
 
-  # Resolves, once per run, the commit every image of this release is built
-  # from: the branch tip after the release jobs pushed their commits. All four
-  # image builds check out exactly this commit, and a rerun of one of them
-  # reuses it, so both architectures of both flavors carry the same source
-  # commit in their provenance. The signers bind the index to the commit the
-  # amd64 build reports it checked out, which a re-run of this job cannot change. When this job fails the builds use the branch
-  # tip, as they would without it.
+  # The commit the gateway binaries and images are built, signed and tagged from:
+  # the release commit of the last writer that ran (bifrost-http-prep,
+  # plugins-release, framework-release, core-release), or the approved commit when
+  # none did. It waits for the writers only, never for a job that builds from its
+  # output. It fails when a writer failed, or succeeded without recording its
+  # commit, and every consumer then fails too (checkout-release-commit.sh refuses
+  # an empty commit), so nothing is built from a half-written release. A rerun of
+  # one build reuses this commit, so every architecture and flavor carries the
+  # same source commit in its provenance.
   release-commit:
-    needs: [detect-changes, core-release, framework-release, plugins-release, bifrost-http-release]
-    if: "always() && needs.detect-changes.outputs.docker-needs-release == 'true'"
+    needs: [detect-changes, approve-run, core-release, framework-release, plugins-release, bifrost-http-prep]
+    if: "always() && needs.detect-changes.result == 'success' && (needs.detect-changes.outputs.docker-needs-release == 'true' || needs.detect-changes.outputs.bifrost-http-needs-release == 'true')"
     runs-on: builder-8-32
     timeout-minutes: 5
     permissions:
@@ -3910,17 +4034,33 @@ jobs:
           allowed-endpoints: >
             github.com:443
 
+      - name: Checkout release scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+          sparse-checkout-cone-mode: true
+
       - name: Resolve the release commit
         id: resolve
         env:
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
+          WRITER_RESULTS: ${{ needs.core-release.result }} ${{ needs.framework-release.result }} ${{ needs.plugins-release.result }} ${{ needs.bifrost-http-prep.result }}
+          HTTP_SHA: ${{ needs.bifrost-http-prep.result }}:${{ needs.bifrost-http-prep.outputs.sha }}
+          PLUGINS_SHA: ${{ needs.plugins-release.result }}:${{ needs.plugins-release.outputs.sha }}
+          FRAMEWORK_SHA: ${{ needs.framework-release.result }}:${{ needs.framework-release.outputs.sha }}
+          CORE_SHA: ${{ needs.core-release.result }}:${{ needs.core-release.outputs.sha }}
+          APPROVED_SHA: ${{ needs.approve-run.outputs.sha }}
         run: |
-          sha="$(git ls-remote "$REPO_URL" "refs/heads/$BRANCH" | cut -f1)"
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve refs/heads/$BRANCH"; exit 1; }
+          for result in $WRITER_RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::a release writer ended with '$result'; nothing is built"; exit 1 ;;
+            esac
+          done
+          sha="$(./.github/workflows/scripts/release-start-commit.sh "$HTTP_SHA" "$PLUGINS_SHA" "$FRAMEWORK_SHA" "$CORE_SHA" "$APPROVED_SHA")"
+          echo "Building from ${sha}"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  # Docker build amd64
   docker-build-amd64:
     needs:
       [
@@ -4018,11 +4158,14 @@ jobs:
 
       - name: Determine Docker tags
         id: tags
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
+          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "$BRANCH"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-amd64"
-          GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_REPO=$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
           GHCR_TAG="ghcr.io/${GHCR_REPO}:v${VERSION}-amd64"
           echo "tags=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "dockerhub-tag=${BASE_TAG}" >> $GITHUB_OUTPUT
@@ -4159,11 +4302,14 @@ jobs:
 
       - name: Determine Docker tags
         id: tags
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
+          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "$BRANCH"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-arm64"
-          GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_REPO=$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
           GHCR_TAG="ghcr.io/${GHCR_REPO}:v${VERSION}-arm64"
           echo "tags=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "dockerhub-tag=${BASE_TAG}" >> $GITHUB_OUTPUT
@@ -4348,11 +4494,14 @@ jobs:
 
       - name: Determine Docker tags
         id: tags
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
+          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "$BRANCH"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-ubi9-amd64"
-          GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_REPO=$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
           GHCR_TAG="ghcr.io/${GHCR_REPO}:v${VERSION}-ubi9-amd64"
           echo "tags=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "dockerhub-tag=${BASE_TAG}" >> $GITHUB_OUTPUT
@@ -4493,11 +4642,14 @@ jobs:
 
       - name: Determine Docker tags
         id: tags
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "${{ github.ref_name }}"
+          ./.github/workflows/scripts/checkout-release-commit.sh "${{ needs.release-commit.outputs.sha }}" "$BRANCH"
           VERSION="${{ needs.detect-changes.outputs.transport-version }}"
           BASE_TAG="${{ env.REGISTRY }}/${{ env.ACCOUNT }}/${{ env.IMAGE_NAME }}:v${VERSION}-ubi9-arm64"
-          GHCR_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_REPO=$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
           GHCR_TAG="ghcr.io/${GHCR_REPO}:v${VERSION}-ubi9-arm64"
           echo "tags=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "dockerhub-tag=${BASE_TAG}" >> $GITHUB_OUTPUT
@@ -4627,6 +4779,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The signing scripts and provenance checks come from the commit the builds
+      # used (release-commit), not from the commit that started the run.
+      - name: Check out the release commit
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH"
+
       # What this release published, for docker-image-repair.yml: it signs only
       # the digest and commit recorded here. Best effort: without the record a
       # failed signature is repaired by re-running this job.
@@ -4721,6 +4881,14 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      # The signing scripts and provenance checks come from the commit the builds
+      # used (release-commit), not from the commit that started the run.
+      - name: Check out the release commit
+        env:
+          RELEASE_SHA: ${{ needs.release-commit.outputs.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: ./.github/workflows/scripts/checkout-release-commit.sh "$RELEASE_SHA" "$BRANCH"
 
       # What this release published, for docker-image-repair.yml: it signs only
       # the digest and commit recorded here. Best effort: without the record a
@@ -4980,13 +5148,9 @@ jobs:
           token: ${{ secrets.GH_TOKEN }}
 
       # This job can run long after its release (a re-run once the signature
-      # was repaired). The pins are decided from the branch as it is now, not
-      # from the commit that started the run, so a newer pin is never rolled back.
-      - name: Move to the branch tip
-        env:
-          BRANCH: ${{ github.ref_name }}
-        run: git pull --ff-only origin "$BRANCH"
-
+      # was repaired). The script runs from this checkout, but reads and
+      # commits the pins on the destination branch as it is now, so a newer pin
+      # is never rolled back.
       - name: Pin deploy templates and examples to this release
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
@@ -5141,6 +5305,12 @@ jobs:
           GATEWAY_SIGNATURE: "${{ needs.sign-gateway-binaries.result }}:${{ needs.sign-gateway-binaries.outputs.signature }}"
           ALPINE_SIGNATURE: "${{ needs.docker-sign.result }}:${{ needs.docker-sign.outputs.signature }}"
           UBI9_SIGNATURE: "${{ needs.docker-sign-ubi9.result }}:${{ needs.docker-sign-ubi9.outputs.signature }}"
+          BRANCH: ${{ github.ref_name }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
         run: |
           SIGNATURES="$(./.github/workflows/scripts/release-signature-summary.sh "gateway binaries=$GATEWAY_SIGNATURE" "Alpine image=$ALPINE_SIGNATURE" "UBI9 image=$UBI9_SIGNATURE")"
           # Build status summary
@@ -5187,7 +5357,7 @@ jobs:
           fi
 
           # Build the message with proper formatting
-          MESSAGE=$(printf "🚀 **Release Pipeline Complete**\n\n**Components:**\n• Core: %s\n• Framework: %s\n• Plugins: %s\n• Bifrost HTTP: %s%b\n\n**Details:**\n• Branch: \`${{ github.ref_name }}\`\n• Commit: \`%.8s\`\n• Author: %s\n\n[View Workflow Run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" "$CORE_STATUS" "$FRAMEWORK_STATUS" "$PLUGINS_STATUS" "$BIFROST_STATUS" "$DEV_PINS" "${{ github.sha }}" "${{ github.actor }}")
+          MESSAGE=$(printf "🚀 **Release Pipeline Complete**\n\n**Components:**\n• Core: %s\n• Framework: %s\n• Plugins: %s\n• Bifrost HTTP: %s%b\n\n**Details:**\n• Branch: \`%s\`\n• Commit: \`%.8s\`\n• Author: %s\n\n[View Workflow Run](${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID})" "$CORE_STATUS" "$FRAMEWORK_STATUS" "$PLUGINS_STATUS" "$BIFROST_STATUS" "$DEV_PINS" "$BRANCH" "$COMMIT_SHA" "$ACTOR")
 
           MESSAGE="$(printf '%s\n\n**Signatures:** %s' "$MESSAGE" "$SIGNATURES")"
           payload="$(jq -n --arg content "$MESSAGE" '{content:$content}')"

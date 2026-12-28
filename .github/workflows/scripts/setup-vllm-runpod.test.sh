@@ -25,7 +25,7 @@ config="" url=""
 while [ \$# -gt 0 ]; do
   case "\$1" in
     -K) config="\$2"; shift 2 ;;
-    -H|-o|--max-time|--data-binary|-d) shift 2 ;;
+    -H|-o|-w|--max-time|--data-binary|-d) shift 2 ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
   esac
@@ -36,6 +36,16 @@ case "\$url" in
     jq -c . >> "$WORK/requests.log"
     head -n 1 "$WORK/responses"
     tail -n +2 "$WORK/responses" > "$WORK/responses.next"; mv "$WORK/responses.next" "$WORK/responses"
+    ;;
+  */raw/*/*.json)
+    # A model file at a revision, followed by its HTTP status on the last line (the
+    # script asks for it with -w): \$WORK/hf-<file> when present, {} for config.json,
+    # 404 for any other file.
+    printf '%s\n' "\$url" >> "$WORK/hf.log"
+    name="\${url##*/}"
+    if [ -f "$WORK/hf-\$name" ]; then cat "$WORK/hf-\$name"; printf '\n200'
+    elif [ "\$name" = config.json ]; then printf '{}\n200'
+    else printf 'Entry not found\n404'; fi
     ;;
   *) exit 22 ;;
 esac
@@ -60,7 +70,7 @@ check() {
 # Inherited RUNPOD_* / VLLM_* settings are cleared first so only the case's own overrides apply.
 run() {
   local script="$1"; shift
-  : > "$WORK/argv.log"; : > "$WORK/config.log"; : > "$WORK/requests.log"; : > "$WORK/github_env"
+  : > "$WORK/argv.log"; : > "$WORK/config.log"; : > "$WORK/requests.log"; : > "$WORK/github_env"; : > "$WORK/hf.log"
   printf '%s\n' "${RESPONSES[@]}" > "$WORK/responses"
   local unset_args=() name
   for name in $(compgen -e | grep -E '^(RUNPOD_|VLLM_)'); do unset_args+=(-u "$name"); done
@@ -102,6 +112,97 @@ echo "setup: capacity exhausted on every attempt"
 RESPONSES=('{"errors":[{"message":"no instances available"}]}' '{"errors":[{"message":"no instances available"}]}')
 run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_CREATE_ATTEMPTS=2
 check "gives up after CREATE_ATTEMPTS" '[ "$RC" -ne 0 ] && [ "$(wc -l < "$WORK/requests.log" | tr -d " ")" = 2 ] && grep -q "after 2 attempts" <<<"$OUT"'
+
+# Remote code: vLLM runs the model repository's Python when --trust-remote-code is set, so
+# it is off unless asked for, and asking for it needs the model pinned to one commit
+# (VLLM_MODEL_REVISION / VLLM_REASONING_MODEL_REVISION, a 40-hex Hugging Face commit),
+# which pins the weights and the code shipped with them.
+docker_args() { request "$1" | jq -r .variables.input.dockerArgs; }
+SHA40="0123456789abcdef0123456789abcdef01234567"
+
+echo "setup: remote code is off by default on both pods"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40"
+check "the default pod does not trust remote code" '! docker_args 1 | grep -q -- --trust-remote-code'
+check "the reasoning pod does not trust remote code" '[ -n "$(docker_args 2)" ] && ! docker_args 2 | grep -q -- --trust-remote-code'
+check "both pods are still created" '[ "$(wc -l < "$WORK/requests.log" | tr -d " ")" = 2 ]'
+
+echo "setup: remote code without a pinned revision is refused"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true
+check "exits non-zero" '[ "$RC" -ne 0 ]'
+check "no pod is created trusting remote code" '! grep -q -- --trust-remote-code "$WORK/requests.log"'
+check "names the missing revision" 'grep -q VLLM_REASONING_MODEL_REVISION <<<"$OUT"'
+
+echo "setup: remote code with a branch name as the revision is refused"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_TRUST_REMOTE_CODE=true VLLM_MODEL_REVISION=main
+check "exits non-zero" '[ "$RC" -ne 0 ]'
+check "no pod is created trusting remote code" '! grep -q -- --trust-remote-code "$WORK/requests.log"'
+
+echo "setup: remote code with a pinned revision passes the revision to vLLM"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true VLLM_REASONING_MODEL_REVISION="$SHA40"
+check "the reasoning pod trusts remote code" 'docker_args 2 | grep -q -- --trust-remote-code'
+check "the reasoning pod pins the model revision" 'docker_args 2 | grep -q -- "--revision $SHA40"'
+check "the reasoning pod pins the code revision" 'docker_args 2 | grep -q -- "--code-revision $SHA40"'
+check "the default pod is unchanged" '! docker_args 1 | grep -q -- --trust-remote-code'
+check "the model config is read at the pinned revision" 'grep -q "QuantTrio/GLM-4.7-Flash-AWQ/raw/$SHA40/config.json" "$WORK/hf.log"'
+check "every loader configuration is read" 'grep -q "/tokenizer_config.json$" "$WORK/hf.log" && grep -q "/preprocessor_config.json$" "$WORK/hf.log" && grep -q "/processor_config.json$" "$WORK/hf.log"'
+
+echo "setup: remote code from another repository is refused"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+printf '%s\n' '{"auto_map":{"AutoModelForCausalLM":"other-org/other-repo--modeling.Model"}}' > "$WORK/hf-config.json"
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true VLLM_REASONING_MODEL_REVISION="$SHA40"
+rm -f "$WORK/hf-config.json"
+check "exits non-zero" '[ "$RC" -ne 0 ]'
+check "no pod is created" '[ ! -s "$WORK/requests.log" ]'
+check "names the foreign repository" 'grep -q "other-org/other-repo" <<<"$OUT"'
+
+echo "setup: a reference qualified with the selected model's own repository is accepted"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+printf '%s\n' '{"auto_map":{"AutoConfig":"QuantTrio/GLM-4.7-Flash-AWQ--configuration.ModelConfig","AutoModelForCausalLM":["QuantTrio/GLM-4.7-Flash-AWQ--modeling.Model",null]}}' > "$WORK/hf-config.json"
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true VLLM_REASONING_MODEL_REVISION="$SHA40"
+rm -f "$WORK/hf-config.json"
+check "both pods are created" '[ "$(wc -l < "$WORK/requests.log" | tr -d " ")" = 2 ]'
+check "the reasoning pod trusts remote code" 'docker_args 2 | grep -q -- --trust-remote-code'
+
+echo "setup: a repository whose name only starts with the selected model's is refused"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+printf '%s\n' '{"auto_map":{"AutoModelForCausalLM":"QuantTrio/GLM-4.7-Flash-AWQ-copy--modeling.Model"}}' > "$WORK/hf-config.json"
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true VLLM_REASONING_MODEL_REVISION="$SHA40"
+rm -f "$WORK/hf-config.json"
+check "exits non-zero" '[ "$RC" -ne 0 ]'
+check "no pod is created" '[ ! -s "$WORK/requests.log" ]'
+check "names the other repository" 'grep -q "QuantTrio/GLM-4.7-Flash-AWQ-copy" <<<"$OUT"'
+
+echo "setup: a config that hands loading to a versioned configuration file is refused"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+printf '%s\n' '{"model_type":"glm","configuration_files":["config.4.0.0.json"]}' > "$WORK/hf-config.json"
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true VLLM_REASONING_MODEL_REVISION="$SHA40"
+rm -f "$WORK/hf-config.json"
+check "exits non-zero" '[ "$RC" -ne 0 ]'
+check "no pod is created" '[ ! -s "$WORK/requests.log" ]'
+check "names configuration_files" 'grep -q "configuration_files" <<<"$OUT"'
+
+echo "setup: a tokenizer that loads code from another repository is refused"
+RESPONSES=('{"data":{"podFindAndDeployOnDemand":{"id":"pod-default"}}}'
+  '{"data":{"podFindAndDeployOnDemand":{"id":"pod-reasoning"}}}')
+printf '%s\n' '{"auto_map":{"AutoTokenizer":["other-org/tok--tokenization.Tok",null]}}' > "$WORK/hf-tokenizer_config.json"
+run setup-vllm-runpod.sh VLLM_GPU_TYPE_IDS="NVIDIA A40" VLLM_REASONING_TRUST_REMOTE_CODE=true VLLM_REASONING_MODEL_REVISION="$SHA40" VLLM_HF_ENDPOINT=http://127.0.0.1:9
+rm -f "$WORK/hf-tokenizer_config.json"
+check "exits non-zero" '[ "$RC" -ne 0 ]'
+check "no pod is created" '[ ! -s "$WORK/requests.log" ]'
+check "names the tokenizer's foreign repository" 'grep -q "other-org/tok" <<<"$OUT"'
+check "reads from huggingface.co, whatever the environment says" '[ -s "$WORK/hf.log" ] && ! grep -qv "^https://huggingface.co/" "$WORK/hf.log"'
 
 echo "teardown: both pods terminated"
 RESPONSES=('{"data":{"podTerminate":null}}' '{"data":{"podTerminate":null}}')
