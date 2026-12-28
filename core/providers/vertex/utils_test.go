@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -2475,6 +2476,53 @@ func TestVertexPassthroughStreamGzip(t *testing.T) {
 		body = append(body, chunk.Body...)
 	}
 	require.Equal(t, wire, body)
+}
+
+// TestVertexPassthroughStreamIgnoresCallerEncoding sends an extra Accept-Encoding: gzip header to an
+// upstream that compresses only when asked to: the upstream must be asked for identity alone, so the
+// events stay plain and the stream's usage is recorded.
+func TestVertexPassthroughStreamIgnoresCallerEncoding(t *testing.T) {
+	const sse = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n"
+	acceptEncoding := make(chan []string, 1)
+	provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received := r.Header.Values("Accept-Encoding")
+		acceptEncoding <- received
+		wire := []byte(sse)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(strings.Join(received, ","), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			wire = fasthttp.AppendGzipBytes(nil, wire)
+		}
+		_, _ = w.Write(wire)
+	}))
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"accept-encoding": {"gzip"}})
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	stream, bifrostErr := provider.PassthroughStream(ctx, noHooks, nil, key, &schemas.BifrostPassthroughRequest{
+		Method: http.MethodPost, Path: "/publishers/google/models/gemini:streamGenerateContent", RawQuery: "alt=sse",
+	})
+	require.Nil(t, bifrostErr)
+	var body []byte
+	var usage *schemas.BifrostPassthroughUsage
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError)
+		require.NotNil(t, chunk.BifrostPassthroughResponse)
+		assert.NotContains(t, chunk.Headers, "Content-Encoding")
+		body = append(body, chunk.Body...)
+		if chunk.PassthroughUsage != nil {
+			usage = chunk.PassthroughUsage
+		}
+	}
+	assert.Equal(t, []string{"identity"}, <-acceptEncoding, "Accept-Encoding the upstream received")
+	assert.Equal(t, sse, string(body))
+	require.NotNil(t, usage, "the final chunk carries no usage")
+	require.NotNil(t, usage.LLMUsage)
+	assert.Equal(t, 2, usage.LLMUsage.PromptTokens)
+	assert.Equal(t, 1, usage.LLMUsage.CompletionTokens)
+	assert.Equal(t, 3, usage.LLMUsage.TotalTokens)
 }
 
 // TestVertexPassthroughInteractionsReportsRun pins the Vertex route for stored interactions: a

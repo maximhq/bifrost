@@ -395547,6 +395547,42 @@
             },
             "url": "{{baseUrl}}/openai_passthrough/v1/responses"
           }
+        },
+        {
+          "name": "[PREVIEW] OpenAI passthrough-encoding Responses caller requests gzip (gzip-negotiated-fixture) - #9764",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough-encoding: HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "pm.test('passthrough-encoding: no Content-Encoding', function () { pm.expect(pm.response.headers.has('Content-Encoding'), pm.response.text()).to.eql(false); });",
+                  "pm.test('passthrough-encoding: complete decoded body', function () { pm.expect(pm.response.text()).to.eql(\"event: response.completed\\ndata: {\\\"type\\\":\\\"response.completed\\\",\\\"response\\\":{\\\"status\\\":\\\"completed\\\",\\\"output\\\":[],\\\"usage\\\":{\\\"input_tokens\\\":2,\\\"output_tokens\\\":1,\\\"total_tokens\\\":3}}}\\n\\n\"); });",
+                  "pm.test('passthrough-encoding: safe header survives', function () { pm.expect(pm.response.headers.get('X-Request-ID')).to.eql('encoding-fixture'); });",
+                  "pm.test('passthrough-encoding: sensitive header filtered', function () { pm.expect(pm.response.headers.has('Set-Cookie')).to.eql(false); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-accept-encoding",
+                "value": "gzip"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gzip-negotiated-fixture\",\n  \"stream\": true,\n  \"input\": \"hello\"\n}"
+            },
+            "url": "{{baseUrl}}/openai_passthrough/v1/responses"
+          }
         }
       ]
     }

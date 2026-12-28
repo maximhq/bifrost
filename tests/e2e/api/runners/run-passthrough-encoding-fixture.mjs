@@ -13,7 +13,7 @@ const profile = path.resolve(appDir);
 fs.mkdirSync(profile);
 const chat = { model: "gzip-fixture", choices: [{ message: { role: "assistant", content: "gzip fixture" }, finish_reason: "stop" }], usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } };
 const terminal = 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}\n\n';
-const models = ["gzip-fixture", "identity-fixture", "gzip-error-fixture", "gzip-short-fixture"];
+const models = ["gzip-fixture", "identity-fixture", "gzip-error-fixture", "gzip-short-fixture", "gzip-negotiated-fixture"];
 const streams = new Map([
   ["/v1/messages", { key: "x-api-key", data: 'event: message_stop\ndata: {"type":"message_stop"}\n\n' }],
   ["/openai/v1/responses", { key: "api-key", data: terminal }],
@@ -60,7 +60,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   const streaming = !!stream || (req.url === "/v1/responses" && body.stream);
-  const encoded = !!stream || body.model === "gzip-fixture";
+  // The negotiated model compresses only when the received Accept-Encoding allows gzip.
+  const encoded = !!stream || body.model === "gzip-fixture"
+    || (body.model === "gzip-negotiated-fixture" && (req.headers["accept-encoding"] ?? "").includes("gzip"));
   const plain = Buffer.from(stream?.data ?? (streaming ? terminal : JSON.stringify(chat)));
   const wire = encoded ? gzipSync(plain) : plain;
   res.writeHead(200, {

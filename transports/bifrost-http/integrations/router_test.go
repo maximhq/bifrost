@@ -4320,6 +4320,108 @@ func TestPassthroughGzipWireBody(t *testing.T) {
 	}
 }
 
+// passthroughUsagePlugin sends the usage of the final passthrough chunk to the test, as the
+// logging and governance plugins would read it.
+type passthroughUsagePlugin struct {
+	holdUntilFinalPlugin
+	usage chan *schemas.BifrostPassthroughUsage
+}
+
+// GetName identifies the plugin in the client's pipeline.
+func (p *passthroughUsagePlugin) GetName() string { return "passthrough-usage" }
+
+// PostLLMHook reports the usage carried by the chunk that ends the stream and never holds a chunk back.
+func (p *passthroughUsagePlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if final, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); final && resp != nil && resp.PassthroughResponse != nil {
+		p.usage <- resp.PassthroughResponse.PassthroughUsage
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestPassthroughMeteredStreamIgnoresCallerEncoding sends x-bf-eh-accept-encoding: gzip through each
+// passthrough route to an upstream that compresses only when asked to: the upstream must be asked for
+// identity alone, so the client gets plain events and the stream's usage is recorded.
+func TestPassthroughMeteredStreamIgnoresCallerEncoding(t *testing.T) {
+	const responsesSSE = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n"
+	type newRouter func(*bifrost.Bifrost, lib.HandlerStore, AccessResolver, schemas.Logger) *PassthroughRouter
+	for _, tc := range []struct {
+		provider  schemas.ModelProvider
+		newRouter newRouter
+		path      string
+		sse       string
+	}{
+		{schemas.OpenAI, NewOpenAIPassthroughRouter, "/openai_passthrough/v1/responses", responsesSSE},
+		{schemas.Anthropic, NewAnthropicPassthroughRouter, "/anthropic_passthrough/v1/messages",
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
+		{schemas.Azure, NewAzurePassthroughRouter, "/azure_passthrough/openai/v1/responses", responsesSSE},
+		{schemas.Gemini, NewGenAIPassthroughRouter, "/genai_passthrough/v1beta/models/test-model:streamGenerateContent?alt=sse",
+			"data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			acceptEncoding := make(chan []string, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received := r.Header.Values("Accept-Encoding")
+				acceptEncoding <- received
+				wire := []byte(tc.sse)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if strings.Contains(strings.Join(received, ","), "gzip") {
+					w.Header().Set("Content-Encoding", "gzip")
+					wire = fasthttp.AppendGzipBytes(nil, wire)
+				}
+				if _, err := w.Write(wire); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer upstream.Close()
+			plugin := &passthroughUsagePlugin{usage: make(chan *schemas.BifrostPassthroughUsage, 1)}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account:    wirePassthroughAccount{passthroughRewriteAccount{baseURL: upstream.URL}, tc.provider},
+				LLMPlugins: []schemas.LLMPlugin{plugin},
+				Logger:     bifrost.NewNoOpLogger(),
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			routes := router.New()
+			tc.newRouter(client, &mockHandlerStore{}, nil, bifrost.NewNoOpLogger()).RegisterRoutes(routes, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := &fasthttp.Server{Handler: routes.Handler}
+			stopped := make(chan error, 1)
+			go func() { stopped <- server.Serve(listener) }()
+			defer func() { require.NoError(t, server.Shutdown()); require.NoError(t, <-stopped) }()
+
+			req, err := http.NewRequest(http.MethodPost, "http://"+listener.Addr().String()+tc.path, strings.NewReader(`{"model":"test-model","stream":true}`))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-bf-eh-accept-encoding", "gzip")
+			transport := &http.Transport{DisableCompression: true}
+			defer transport.CloseIdleConnections()
+			response, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Do(req)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode, "body=%s", body)
+
+			assert.Equal(t, []string{"identity"}, <-acceptEncoding, "Accept-Encoding the upstream received")
+			assert.Empty(t, response.Header.Values("Content-Encoding"))
+			assert.Equal(t, tc.sse, string(body))
+			select {
+			case usage := <-plugin.usage:
+				if assert.NotNil(t, usage, "the final chunk carries no usage") && assert.NotNil(t, usage.LLMUsage) {
+					assert.Equal(t, 2, usage.LLMUsage.PromptTokens)
+					assert.Equal(t, 1, usage.LLMUsage.CompletionTokens)
+					assert.Equal(t, 3, usage.LLMUsage.TotalTokens)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the plugin never saw the final chunk")
+			}
+		})
+	}
+}
+
 // BenchmarkPassthroughWireEncoding measures plain and encoded streams through the HTTP router.
 func BenchmarkPassthroughWireEncoding(b *testing.B) {
 	for _, encoding := range []string{"", "identity", "gzip"} {
