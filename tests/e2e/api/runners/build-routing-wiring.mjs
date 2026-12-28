@@ -1595,7 +1595,7 @@ const SCENARIOS = [
       { type: "route", endpoint: "decisions", model: "catwiring-dgc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions: the gated provider does not make the model ambiguous; A serves" },
       { type: "addProvider", ref: "c", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kc", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "d", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kd", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (", "): their allowed_requests forbid decisions or they have no decisions endpoint"], expectCandidateRefs: ["c", "d"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (", "): they do not support this model for decisions or their allowed_requests block a required operation"], expectCandidateRefs: ["c", "d"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
       { type: "cleanup" },
     ],
   },

@@ -66,7 +66,7 @@ func ToBifrostDecisionResponse(resp *DatabricksDecisionResponse, request *schema
 // Responses API.
 func (provider *DatabricksProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 	capModel := schemas.ResolveCanonicalModel(ctx, request.Model)
-	if !schemas.ResolveModelCaps(request.Provider, capModel).SupportsDecisions(schemas.IsDatabricksDecisionModel(capModel)) {
+	if !schemas.DecisionModelAllowed(schemas.Databricks, request.Provider, capModel) {
 		return nil, providerUtils.NewUnsupportedOperationError(schemas.DecisionRequest, provider.GetProviderKey())
 	}
 	if !strings.EqualFold(capModel, "ai_decide") {

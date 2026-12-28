@@ -176,6 +176,30 @@ func ProviderServesDecisions(provider ModelProvider) bool {
 	return ok
 }
 
+// DecisionModelAllowed applies the model check inside a native Decision handler.
+// The base selects the handler, but capabilities belong to the requested provider.
+// Custom OpenAI providers bypass this check; custom Gemini providers do not.
+func DecisionModelAllowed(base, provider ModelProvider, model string) bool {
+	var fallback bool
+	switch base {
+	case OpenAI:
+		fallback = DefaultSupportsDecisions(model)
+	case Gemini:
+		fallback = IsGeminiDecisionModel(model)
+	case Databricks:
+		fallback = IsDatabricksDecisionModel(model)
+	default:
+		return true
+	}
+	return ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+}
+
+// OpenAIResponsesViaChat reports whether the OpenAI handler translates a disabled
+// Responses operation to an allowed Chat Completions operation.
+func (c *CustomProviderConfig) OpenAIResponsesViaChat(responsesOp, chatOp RequestType) bool {
+	return !c.IsOperationAllowed(responsesOp) && c.IsOperationAllowed(chatOp)
+}
+
 // noResponsesProviders are the built-in providers whose Responses call returns unsupported_operation
 // for every model, so decision emulation cannot answer through them. Keep it in step with the
 // providers' Responses methods (TestProviderServesResponsesMatchesProviders).

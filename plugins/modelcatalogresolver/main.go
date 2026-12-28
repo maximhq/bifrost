@@ -96,11 +96,8 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	}
 
 	// A provider that cannot serve the decision is refused by core on every attempt, so it is not a
-	// candidate: it neither makes the model ambiguous nor becomes the pick. That is a custom provider
-	// whose allowed_requests forbid decisions, or a provider with no decisions endpoint (Anthropic,
-	// Vertex, ...). With decision emulation on (compat convert_decision_to_responses), core answers
-	// a model the provider does not serve natively through its Responses API instead, so such a
-	// provider counts when it may serve responses (see allowedForDecision).
+	// candidate: it neither makes the model ambiguous nor becomes the pick. Check the model
+	// and the operations the provider would actually run, including decision emulation.
 	// When no candidate can serve the request none is recommended or picked, not even by the
 	// route's own provider: the 400 says why instead.
 	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 {
@@ -111,7 +108,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 				gated[i] = string(prov)
 			}
 			req.ProviderResolutionError = fmt.Sprintf(
-				"decision model %s is served only by providers that cannot serve decisions (%s): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
+				"decision model %s is served only by providers that cannot serve decisions (%s): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision",
 				model, strings.Join(gated, ", "),
 			)
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelWarn, fmt.Sprintf(
@@ -236,18 +233,8 @@ func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatal
 	return selected, candidates
 }
 
-// allowedForDecision returns the providers that can serve the decision: the gate core applies on
-// each attempt, and the provider's own Decision support. Without decision emulation a provider
-// must serve decisions natively: a custom provider whose allowed_requests leave decisions out, or a
-// built-in provider (or custom provider base) whose Decision always returns unsupported_operation
-// (schemas.ProviderServesDecisions), is left out. When the request may be emulated through the
-// Responses API (the caller's override BifrostContextKeyCompatConvertDecisionToResponses, or the
-// compat plugin's convert_decision_to_responses setting, which it writes for each decision request
-// to BifrostContextKeyCompatConfiguredDecisionEmulation), compat sends a Responses request for a
-// model it does not treat as native on that provider, so that provider is checked for responses
-// instead: its base must serve Responses (schemas.ProviderServesResponses) and a custom provider's
-// allowed_requests must allow them. A model compat treats as native stays a decision request and is
-// checked as above. providers is not changed.
+// allowedForDecision checks the operation compat will dispatch on each provider.
+// The rule for choosing emulation is separate from the provider's own model gate.
 func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider, model string) []schemas.ModelProvider {
 	override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
 	configured, _ := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
@@ -264,17 +251,42 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 				}
 			}
 		}
-		var servable bool
 		if emulated && schemas.DecisionEmulated(prov, model) {
-			servable = schemas.ProviderServesResponses(base) && custom.IsOperationAllowed(schemas.ResponsesRequest)
+			if !canEmulateDecision(base, custom) {
+				continue
+			}
 		} else {
-			servable = schemas.ProviderServesDecisions(base) && custom.IsOperationAllowed(schemas.DecisionRequest)
+			if !schemas.ProviderServesDecisions(base) || !custom.IsOperationAllowed(schemas.DecisionRequest) {
+				continue
+			}
+			// Only these handlers gate Decision on model capabilities. Core does not
+			// put the selected key's alias on the context until after selection.
+			if (base == schemas.OpenAI && custom == nil) || base == schemas.Gemini || base == schemas.Databricks {
+				canonical := model
+				if alias, ok := p.catalog.ResolveAlias(prov, model); ok {
+					canonical = alias.Config.CanonicalModel(model)
+				}
+				if !schemas.DecisionModelAllowed(base, prov, canonical) {
+					continue
+				}
+			}
 		}
-		if servable {
-			allowed = append(allowed, prov)
-		}
+		allowed = append(allowed, prov)
 	}
 	return allowed
+}
+
+func canEmulateDecision(base schemas.ModelProvider, custom *schemas.CustomProviderConfig) bool {
+	if !schemas.ProviderServesResponses(base) {
+		return false
+	}
+	// Hugging Face always calls ChatCompletion from Responses. OpenAI only
+	// does so as a fallback when a custom provider disables Responses.
+	if base == schemas.HuggingFace && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+		return false
+	}
+	return custom.IsOperationAllowed(schemas.ResponsesRequest) ||
+		(base == schemas.OpenAI && custom.OpenAIResponsesViaChat(schemas.ResponsesRequest, schemas.ChatCompletionRequest))
 }
 
 // resolveProvider is ResolveProviderFromCatalog plus whether the selection was pinned by the

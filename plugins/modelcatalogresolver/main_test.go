@@ -406,7 +406,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "bbb_gated": false},
 			allowed:    []schemas.ModelProvider{"aaa_gated", "bbb_gated"},
-			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, bbb_gated): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
+			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, bbb_gated): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision",
 		},
 		{
 			name:         "a built-in provider with no decisions endpoint is not a second candidate",
@@ -434,11 +434,15 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false},
 			allowed:    []schemas.ModelProvider{schemas.Anthropic, "aaa_gated"},
-			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, anthropic): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
+			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, anthropic): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := testCatalog(t)
+			// The OpenAI integration harness serves its shared name as a decision model alias.
+			catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Aliases: schemas.KeyAliases{
+				"shared-model": {ModelID: "gpt-6-luna"},
+			}}})
 			if tc.alsoServedBy != "" {
 				catalog.UpsertLive(tc.alsoServedBy, string(tc.alsoServedBy)+"-key", false, []string{tc.model})
 			}
@@ -485,6 +489,82 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 				if allowsDecisions, custom := tc.custom[fb.Provider]; custom && !allowsDecisions && !tc.emulated {
 					t.Fatalf("fallback %q is gated off decisions: %v", fb.Provider, fallbacks)
 				}
+			}
+		})
+	}
+}
+
+func TestDecisionCandidateAliases(t *testing.T) {
+	catalog := catalogForTest(t, nil)
+	catalog.ReplaceKeyConfig(map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "openai-key", Aliases: schemas.KeyAliases{
+			"wire":       {ModelID: "gpt-6-luna"},
+			"deployment": {ModelID: "opaque", ModelName: schemas.Ptr("gpt-6-luna")},
+			"chat":       {ModelID: "gpt-6-luna", ModelName: schemas.Ptr("gpt-4o")},
+		}}},
+	})
+	plugin, err := Init(catalog, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for model, want := range map[string]bool{"wire": true, "deployment": true, "chat": false} {
+		got := plugin.allowedForDecision(newTestContext(), []schemas.ModelProvider{schemas.OpenAI}, model)
+		if slices.Contains(got, schemas.OpenAI) != want {
+			t.Errorf("alias %s: got candidates %v, want OpenAI eligible: %t", model, got, want)
+		}
+	}
+}
+
+func TestDecisionCandidateGates(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provider    schemas.ModelProvider
+		model       string
+		customBase  schemas.ModelProvider
+		operations  *schemas.AllowedRequests
+		emulate     bool
+		integration string
+		eligible    bool
+	}{
+		{name: "OpenAI chat model", provider: schemas.OpenAI, model: "gpt-4o"},
+		{name: "custom OpenAI unrestricted", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", eligible: true},
+		{name: "OpenAI route cannot force a chat model", provider: schemas.OpenAI, model: "gpt-4o", integration: "openai"},
+		{name: "OpenAI native", provider: schemas.OpenAI, model: "gpt-6-luna", eligible: true},
+		{name: "Gemini chat model", provider: schemas.Gemini, model: "gemini-3-flash"},
+		{name: "Gemini native", provider: schemas.Gemini, model: "gemini-decision-1", eligible: true},
+		{name: "custom Gemini chat model", provider: "custom", customBase: schemas.Gemini, model: "gemini-3-flash"},
+		{name: "Databricks chat model", provider: schemas.Databricks, model: "databricks-claude-sonnet-4"},
+		{name: "Databricks native", provider: schemas.Databricks, model: "ai_decide", eligible: true},
+		{name: "Hugging Face needs chat", provider: "custom", customBase: schemas.HuggingFace, model: "llama", emulate: true, operations: &schemas.AllowedRequests{Responses: true}},
+		{name: "Hugging Face with both operations", provider: "custom", customBase: schemas.HuggingFace, model: "llama", emulate: true, operations: &schemas.AllowedRequests{Responses: true, ChatCompletion: true}, eligible: true},
+		{name: "OpenAI chat fallback", provider: "custom", customBase: schemas.OpenAI, model: "llama", emulate: true, operations: &schemas.AllowedRequests{ChatCompletion: true}, eligible: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := catalogForTest(t, nil)
+			catalog.UpsertLive(tc.provider, "candidate-key", false, []string{tc.model})
+			catalog.UpsertLive("alternative", "alternative-key", false, []string{tc.model})
+			configs := map[schemas.ModelProvider]*schemas.CustomProviderConfig{"alternative": {BaseProviderType: schemas.OpenAI}}
+			if tc.customBase != "" {
+				configs[tc.provider] = &schemas.CustomProviderConfig{BaseProviderType: tc.customBase, AllowedRequests: tc.operations}
+			}
+			plugin, err := Init(catalog, providerConfigsForTest(t, configs), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := newTestContext()
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, tc.emulate)
+			req := &schemas.BifrostRequest{RequestType: schemas.DecisionRequest, DecisionRequest: &schemas.BifrostDecisionRequest{Model: tc.model}}
+			if err := plugin.PreRequestHook(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			provider, _, fallbacks := req.GetRequestFields()
+			if tc.eligible {
+				if provider != "" || !strings.Contains(req.ProviderResolutionError, "more than one provider") {
+					t.Fatalf("expected ambiguous model, got provider %q, reason %q", provider, req.ProviderResolutionError)
+				}
+			} else if provider != "alternative" || len(fallbacks) != 0 || req.ProviderResolutionError != "" {
+				t.Fatalf("expected only alternative, got provider %q, fallbacks %v, reason %q", provider, fallbacks, req.ProviderResolutionError)
 			}
 		})
 	}
@@ -541,19 +621,28 @@ func TestPreRequestHookDecisionEmulationOnReusedContext(t *testing.T) {
 // and responses when the provider is listed in responses.
 func customProvidersForTest(t *testing.T, custom map[schemas.ModelProvider]bool, responses ...schemas.ModelProvider) *livestore.Store {
 	t.Helper()
+	configs := make(map[schemas.ModelProvider]*schemas.CustomProviderConfig, len(custom))
+	for name, decisions := range custom {
+		configs[name] = &schemas.CustomProviderConfig{
+			BaseProviderType: schemas.OpenAI,
+			AllowedRequests:  &schemas.AllowedRequests{ListModels: true, Decision: decisions, Responses: slices.Contains(responses, name)},
+		}
+	}
+	return providerConfigsForTest(t, configs)
+}
+
+func providerConfigsForTest(t *testing.T, custom map[schemas.ModelProvider]*schemas.CustomProviderConfig) *livestore.Store {
+	t.Helper()
 	store, err := livestore.New()
 	if err != nil {
 		t.Fatalf("livestore: %v", err)
 	}
 	t.Cleanup(store.Close)
 	recs := make([]livestore.Record, 0, len(custom))
-	for name, decisions := range custom {
+	for name, cfg := range custom {
 		recs = append(recs, livestore.Rec(store.Collections.Providers, &registry.Provider{
-			Name: name,
-			Config: configstore.ProviderConfig{CustomProviderConfig: &schemas.CustomProviderConfig{
-				BaseProviderType: schemas.OpenAI,
-				AllowedRequests:  &schemas.AllowedRequests{ListModels: true, Decision: decisions, Responses: slices.Contains(responses, name)},
-			}},
+			Name:   name,
+			Config: configstore.ProviderConfig{CustomProviderConfig: cfg},
 		}))
 	}
 	if err := store.LoadRecords(context.Background(), recs); err != nil {

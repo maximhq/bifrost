@@ -1346,7 +1346,7 @@ const decisionStep = (title, label) => {
   return item;
 };
 // The resolver's two refusals (plugins/modelcatalogresolver/main.go), for run7's resources.
-const allIneligibleMessage = (model, list) => `decision model ${model} is served only by providers that cannot serve decisions (${list}): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions`;
+const allIneligibleMessage = (model, list) => `decision model ${model} is served only by providers that cannot serve decisions (${list}): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision`;
 const ambiguousMessage = (model, list) => `decision model ${model} is served by more than one provider (${list}); send it as provider/model, for example ${list.split(", ")[0]}/${model}, or add a router that sets the provider`;
 
 // The all-ineligible refusal is accepted as the resolver writes it (its list ends with ':', not

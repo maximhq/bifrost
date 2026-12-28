@@ -30568,7 +30568,7 @@
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
-                  "  [\"decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (\",\"): their allowed_requests forbid decisions or they have no decisions endpoint\"].forEach(function (part) {",
+                  "  [\"decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (\",\"): they do not support this model for decisions or their allowed_requests block a required operation\"].forEach(function (part) {",
                   "    var expectedSubstr = pm.variables.replaceIn(part);",
                   "    if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  });",
