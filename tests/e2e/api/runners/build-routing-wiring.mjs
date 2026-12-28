@@ -107,8 +107,10 @@ const CLAUDE_CODE_OAUTH = { Authorization: "Bearer sk-ant-oat01-not-a-token", "U
 // Back-compat aliases for the openai-based scenarios.
 const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
 const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
-const CLAUDE_A = PROVIDERS.anthropic.altModel; // claude-sonnet-4-5
-const CLAUDE_B = PROVIDERS.anthropic.model; // claude-haiku-4-5
+
+// Models of the caller-credential scenario.
+const CLAUDE_A = "claude-sonnet-5-5";
+const CLAUDE_B = "claude-haiku-5-5";
 
 // --------------------------------------------------------------------------- //
 // Spec helpers
@@ -450,7 +452,8 @@ function expandScenario(sc) {
         }
       }
       const name = uniq(`wait for the catalog to list ${ref === "self" ? "the provider" : ref}'s models`);
-      const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }];
+      // The endpoint hides deprecated models by default; a key can still name and serve one.
+      const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }, { key: "include_deprecated", value: "true" }];
       items.push(item(nextId("await-catalog"), name, request("GET", url(["api", "models"], query), null),
         events(pollPrerequest(0), pollTest(name, catalogReadyAssertLines(jsNameOf(ref), models), cleanupTarget))));
     }
@@ -1295,15 +1298,15 @@ const SCENARIOS = [
     description: "A VK allowed_models=[\"*\"] is matched against what the configured keys serve only when one of them serves the request. The provider's one key gates a single model; a request for another model is refused by governance on that key, and reaches the provider with a direct key or a Claude Code OAuth token. Both credentials are made up, so the provider's own 401 is the proof that the request reached it and nothing is billed. A model the VK blacklists stays refused whatever the credential.",
     steps: [
       { type: "addProvider", providerType: "anthropic", providerKind: "standard", keys: [key({ id: "k1", models: [CLAUDE_A] })] },
-      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"], blacklistedModels: ["claude-opus-4-5"] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"], blacklistedModels: ["claude-opus-5-5"] })] },
       { type: "directKeys" },
       { type: "route", model: CLAUDE_B, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: `Model '${CLAUDE_B}' is not allowed for virtual key`, label: "/v1: on the configured key a model it does not gate is blocked (403)" },
       { type: "route", model: CLAUDE_B, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/v1: with a direct key the same model reaches Anthropic (its 401)" },
       { type: "route", endpoint: "anthropic", model: CLAUDE_B, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/anthropic: with a direct key the same model reaches Anthropic (its 401)" },
       { type: "route", endpoint: "anthropic", model: CLAUDE_B, bareModel: true, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/anthropic: a direct key with a bare model the catalog cannot resolve goes to Anthropic (its 401)" },
       { type: "route", endpoint: "anthropic", model: CLAUDE_B, bareModel: true, headers: CLAUDE_CODE_OAUTH, expectStatus: 401, expectErrorSubstr: "OAuth access token is invalid", label: "/anthropic: a Claude Code OAuth token reaches Anthropic with a bare model (its 401)" },
-      { type: "route", model: "claude-opus-4-5", headers: DIRECT_KEY, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "/v1: a blacklisted model stays blocked with a direct key (403)" },
-      { type: "route", endpoint: "anthropic", model: "claude-opus-4-5", headers: CLAUDE_CODE_OAUTH, expectStatus: 403, expectErrorSubstr: "Model 'claude-opus-4-5' is not allowed for virtual key", label: "/anthropic: a blacklisted model stays blocked with an OAuth token (403)" },
+      { type: "route", model: "claude-opus-5-5", headers: DIRECT_KEY, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "/v1: a blacklisted model stays blocked with a direct key (403)" },
+      { type: "route", endpoint: "anthropic", model: "claude-opus-5-5", headers: CLAUDE_CODE_OAUTH, expectStatus: 403, expectErrorSubstr: "Model 'claude-opus-5-5' is not allowed for virtual key", label: "/anthropic: a blacklisted model stays blocked with an OAuth token (403)" },
       { type: "cleanup" },
     ],
   },
