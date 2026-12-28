@@ -201152,6 +201152,48 @@
             },
             "url": "{{baseUrl}}/v1/chat/completions"
           }
+        },
+        {
+          "name": "154.14 [EXPECT-504] alchemy unary chat uses the configured idle timeout (Alchemy unary rejection) - #8283",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1' || pm.variables.get('largePayloadOptimization') !== '1') { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the unary error body hits the provider idle timeout before the fixture responds', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, body).to.equal(504);",
+                  "  pm.expect(body, body).to.include('stream idle timeout');",
+                  "  pm.expect(pm.response.responseTime, body).to.be.below(4000);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alchemy/body-lifecycle-error\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"hi\" }],\n  \"stream\": false\n}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          }
         }
       ]
     },
