@@ -638,7 +638,10 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	// The turn runs outside the request pipeline, so it tells the session affinity how it ended
 	// the way a pipeline request does: a served turn binds the session to this key, so a second
 	// connection of the same session lands on it too, and a failed one drops a binding it
-	// followed. A turn the client walked away from says nothing about the key and is not reported.
+	// followed. A turn that ends because an event cannot be written to the client says nothing about
+	// the key and is not reported. A client that leaves while the upstream is silent goes unnoticed,
+	// since nothing reads its connection during a turn: if the upstream then fails, the turn is
+	// reported, and rightly, as the client leaving did not cause that failure.
 	observeTurn := func(bifrostErr *schemas.BifrostError) {
 		h.client.ObserveSessionTurn(ctx, req.Provider, req.Model, key.ID, bifrostErr)
 	}
