@@ -1362,7 +1362,8 @@ func ToCohereResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*Coh
 
 	// Convert tool choice
 	if bifrostReq.Params != nil && bifrostReq.Params.ToolChoice != nil {
-		cohereReq.ToolChoice = convertBifrostToolChoiceToCohereToolChoice(*bifrostReq.Params.ToolChoice)
+		toolChoice := *bifrostReq.Params.ToolChoice
+		applyCohereToolChoice(cohereReq, convertBifrostToolChoiceToCohereToolChoice(toolChoice), responsesToolChoiceNames(toolChoice), len(bifrostReq.Params.Tools))
 	}
 
 	// Process ResponsesInput (which contains the Responses items)
@@ -1578,27 +1579,92 @@ func ConvertCohereMessagesToBifrostMessages(cohereMessages []CohereMessage, isOu
 	return bifrostMessages
 }
 
-// convertBifrostToolChoiceToCohere converts schemas.ToolChoice to CohereToolChoice
+// convertBifrostToolChoiceToCohereToolChoice converts a Responses tool choice
+// to Cohere's. Cohere only accepts REQUIRED and NONE; leaving tool_choice unset
+// lets the model decide, which is what "auto" means. Both the string form and
+// the struct form (for example {"type":"function","name":"get_weather"}) are
+// handled, matching the chat converter. A struct pinning a server tool leaves
+// tool_choice unset: that tool is not sent to Cohere, and REQUIRED would force one of
+// the others.
 func convertBifrostToolChoiceToCohereToolChoice(toolChoice schemas.ResponsesToolChoice) *CohereToolChoice {
-	toolChoiceString := toolChoice.ResponsesToolChoiceStr
+	if isResponsesToolChoiceNone(toolChoice) {
+		choice := ToolChoiceNone
+		return &choice
+	}
+	if toolChoice.IsForced() && !pinsResponsesServerTool(toolChoice) {
+		choice := ToolChoiceRequired
+		return &choice
+	}
+	return nil
+}
 
-	if toolChoiceString != nil {
-		switch *toolChoiceString {
-		case "none":
-			choice := ToolChoiceNone
-			return &choice
-		case "required", "function":
-			choice := ToolChoiceRequired
-			return &choice
-		case "auto":
-			choice := ToolChoiceAuto
-			return &choice
-		default:
-			choice := ToolChoiceRequired
-			return &choice
+// isResponsesToolChoiceNone reports whether the choice is "none", as a bare
+// string, a {"type":"none"} struct, or an allowed_tools or mode-only struct with
+// mode "none".
+func isResponsesToolChoiceNone(toolChoice schemas.ResponsesToolChoice) bool {
+	if toolChoice.ResponsesToolChoiceStr != nil {
+		return schemas.ResponsesToolChoiceType(*toolChoice.ResponsesToolChoiceStr) == schemas.ResponsesToolChoiceTypeNone
+	}
+	if s := toolChoice.ResponsesToolChoiceStruct; s != nil {
+		switch s.Type {
+		case schemas.ResponsesToolChoiceTypeNone:
+			return true
+		case schemas.ResponsesToolChoiceTypeAllowedTools, "":
+			return s.Mode != nil && schemas.ResponsesToolChoiceType(*s.Mode) == schemas.ResponsesToolChoiceTypeNone
 		}
 	}
+	return false
+}
 
+// pinsResponsesServerTool reports whether the choice is a struct pinning a tool other
+// than a function or custom one, such as {"type":"web_search_preview"}.
+func pinsResponsesServerTool(toolChoice schemas.ResponsesToolChoice) bool {
+	if toolChoice.ResponsesToolChoiceStr != nil || toolChoice.ResponsesToolChoiceStruct == nil {
+		return false
+	}
+	switch toolChoice.ResponsesToolChoiceStruct.Type {
+	case "", schemas.ResponsesToolChoiceTypeNone, schemas.ResponsesToolChoiceTypeAuto,
+		schemas.ResponsesToolChoiceTypeAny, schemas.ResponsesToolChoiceTypeRequired,
+		schemas.ResponsesToolChoiceTypeFunction, schemas.ResponsesToolChoiceTypeCustom,
+		schemas.ResponsesToolChoiceTypeAllowedTools:
+		return false
+	}
+	return true
+}
+
+// responsesToolChoiceNames returns the function and custom tool names a Responses tool
+// choice limits the model to, or nil when it sets no limit. Server tool entries of an
+// allowed_tools list carry no name, since those tools are not sent to Cohere; a list
+// that holds them and names no function or custom tool returns an empty, non-nil set,
+// so the function tools it leaves out stay uncallable.
+func responsesToolChoiceNames(toolChoice schemas.ResponsesToolChoice) map[string]struct{} {
+	s := toolChoice.ResponsesToolChoiceStruct
+	if s == nil {
+		return nil
+	}
+	switch s.Type {
+	case schemas.ResponsesToolChoiceTypeFunction, schemas.ResponsesToolChoiceTypeCustom:
+		if s.Name != nil && *s.Name != "" {
+			return map[string]struct{}{*s.Name: {}}
+		}
+	case schemas.ResponsesToolChoiceTypeAllowedTools:
+		names := make(map[string]struct{}, len(s.Tools))
+		allowsServerTool := false
+		for _, tool := range s.Tools {
+			switch tool.Type {
+			case "", string(schemas.ResponsesToolTypeFunction), string(schemas.ResponsesToolTypeCustom):
+				if tool.Name != nil && *tool.Name != "" {
+					names[*tool.Name] = struct{}{}
+				}
+			default:
+				allowsServerTool = true
+			}
+		}
+		if len(names) == 0 && !allowsServerTool {
+			return nil
+		}
+		return names
+	}
 	return nil
 }
 
