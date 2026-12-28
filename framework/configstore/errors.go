@@ -9,6 +9,10 @@ import (
 var ErrNotFound = errors.New("not found")
 var ErrAlreadyExists = errors.New("already exists")
 
+// ErrVirtualKeyValueChanged is returned when a write made on the strength of a virtual key value
+// finds the key no longer has that value, because the key was rotated in between.
+var ErrVirtualKeyValueChanged = errors.New("virtual key value has changed")
+
 // ErrFolderHasHiddenPrompts is returned when a folder delete would cascade to prompts the caller's
 // row-visibility scope hides.
 var ErrFolderHasHiddenPrompts = errors.New("folder contains prompts you cannot access")

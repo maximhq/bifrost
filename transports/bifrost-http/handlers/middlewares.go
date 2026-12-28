@@ -1745,7 +1745,13 @@ func fasthttpResponseToHTTPResponse(ctx *fasthttp.RequestCtx, resp *schemas.HTTP
 
 // validateSession checks if a session token is valid
 func validateSession(_ *fasthttp.RequestCtx, store configstore.ConfigStore, token string) bool {
-	session, err := store.GetSession(context.Background(), token)
+	return sessionActive(context.Background(), store, token)
+}
+
+// sessionActive reports whether the session under token exists and has not expired, reading it
+// within ctx. A failed read, a timed-out one included, counts as no session.
+func sessionActive(ctx context.Context, store configstore.ConfigStore, token string) bool {
+	session, err := store.GetSession(ctx, token)
 	if err != nil || session == nil {
 		return false
 	}

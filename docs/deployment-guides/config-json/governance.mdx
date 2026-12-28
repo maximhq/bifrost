@@ -40,6 +40,11 @@ Protect the Bifrost dashboard and management API with username/password auth:
 | `admin_password` | - | Admin password (supports `env.` prefix) |
 | `disable_auth_on_inference` | `false` | Skip auth check on `/v1/*` inference routes |
 
+The dashboard's live updates arrive over a WebSocket that is authenticated once, when it opens. Signing out closes the sockets opened under that session, and changing the admin credentials closes every socket, so neither keeps receiving events after the session ends. Two limits apply:
+
+- Sockets close only on the node that receives the sign-out or the credential change. In a cluster, a socket held open on another node stays open until it reconnects, when it must authenticate again.
+- A session that ends by expiry closes no sockets. A socket opened under it keeps receiving events until it reconnects.
+
 ---
 
 ## Virtual Keys
