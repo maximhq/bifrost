@@ -135,6 +135,18 @@ const responsesFor = (body, count) => {
 	};
 };
 
+// vLLM splits long audio into chunks and ends each one with finish_reason "stop". It sends a usage frame
+// before [DONE] only when the request asks for one.
+const transcriptionFrame = (fields) => `data: ${JSON.stringify({ object: "transcription.chunk", ...fields })}\n\n`;
+const transcriptionDelta = (content, end = {}) => transcriptionFrame({ choices: [{ delta: { content }, ...end }] });
+const audioChunks = ["first", "second"]
+	.map((word, i) => transcriptionDelta(`${i ? " " : ""}${word}`) + transcriptionDelta(" chunk.", { finish_reason: "stop", stop_reason: null }))
+	.join("");
+const chunkedTranscripts = {
+	"upstream-transcribe-chunks": `${audioChunks}data: [DONE]\n\n`,
+	"upstream-transcribe-chunks-usage": `${audioChunks}${transcriptionFrame({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 } })}data: [DONE]\n\n`,
+};
+
 // Hit counters are keyed by the request body's model, so they must not inherit Object.prototype names.
 const hits = Object.create(null);
 
@@ -166,6 +178,7 @@ const server = http.createServer((req, res) => {
 	// Audio with no speech makes OpenAI answer a text, srt or vtt transcription with 200 and an empty or
 	// newline-only body. upstream-transcribe-empty answers "" and upstream-transcribe-newline answers "\n"; a
 	// JSON format gets the same empty body, which the gateway must still reject as there is nothing to decode.
+	// upstream-transcribe-chunks and upstream-transcribe-chunks-usage stream two audio chunks as vLLM does.
 	if (req.method === "POST" && path === "/v1/audio/transcriptions") {
 		const chunks = [];
 		req.on("data", (c) => chunks.push(c));
@@ -179,6 +192,10 @@ const server = http.createServer((req, res) => {
 			hits[model] = (hits[model] || 0) + 1;
 			if (req.headers.authorization !== "Bearer test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+			}
+			if (Object.hasOwn(chunkedTranscripts, model)) {
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(chunkedTranscripts[model]);
 			}
 			const transcripts = { "upstream-transcribe-empty": "", "upstream-transcribe-newline": "\n" };
 			if (!Object.hasOwn(transcripts, model)) {
