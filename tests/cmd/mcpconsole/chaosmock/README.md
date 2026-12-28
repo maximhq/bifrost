@@ -510,6 +510,9 @@ as a JSON-RPC response), the JSON-RPC error of `err_kind` protocol,
 `init_fail`, `ping_fail` and `list_fail`, and the text of an `err_kind` tool
 result. `err_kind` needs `err_rate` above 0 to fire.
 
+An unscoped `hang` also holds a legacy SSE stream before its response headers,
+so the client has a connection and no answer, until the hang or the client ends.
+
 `redirect_to` answers every request in scope with a redirect to that URL
 (`Location`), using `redirect_status` (a 3xx, 307 when unset, so a POST keeps
 its method and body). It is checked before `status`. Point it at another fleet

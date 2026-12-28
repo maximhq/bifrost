@@ -12,7 +12,7 @@ replace (
 replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336
 
 require (
-	github.com/maximhq/bifrost/core v1.20.0
+	github.com/maximhq/bifrost/core v1.21.0
 	github.com/maximhq/bifrost/framework v1.15.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	github.com/stretchr/testify v1.12.1

@@ -1314,11 +1314,11 @@ func TestBudgetResolver_evaluateAccessWithoutAKey(t *testing.T) {
 	require.NoError(t, err)
 	resolver := budgetResolverForTest(t, store, nil, logger)
 
-	granted := grant.NewPermit("other", "h1", "Holder", true, false, []schemas.ProviderPermit{{
+	granted := grant.NewPermit("other", "h1", "Holder", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 		Provider:      "openai",
 		AllowedModels: []string{"gpt-4o"},
 		KeyIDs:        []string{"key-a"},
-	}}, nil)
+	}}))
 
 	t.Run("a granted provider and model is allowed", func(t *testing.T) {
 		ctx := keylessAccessCtx(granted)
@@ -1785,12 +1785,12 @@ func TestAliasRequestIsChargedOnlyAgainstTheTargetThatRan(t *testing.T) {
 // matcher changed. A request capped by a higher level stays capped: rebuilding the access from Bases,
 // which returns only the granting level, would drop the cap and admit what the access refuses.
 func TestLiteralAccessKeepsTheLevelsThatCapTheAccess(t *testing.T) {
-	caller := grant.NewPermit(grant.PermitVirtualKey, "vk1", "Key", true, false, []schemas.ProviderPermit{{
+	caller := grant.NewPermit(grant.PermitVirtualKey, "vk1", "Key", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 		Provider: "openai", AllowedModels: []string{"gpt-4o", "gpt-4o-mini"}, KeyIDs: []string{"*"},
-	}}, nil)
-	team := grant.NewPermit(grant.PermitTeamAccessProfile, "t1", "Team", true, false, []schemas.ProviderPermit{{
+	}}))
+	team := grant.NewPermit(grant.PermitTeamAccessProfile, "t1", "Team", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 		Provider: "openai", AllowedModels: []string{"gpt-4o-mini"}, KeyIDs: []string{"*"},
-	}}, nil, grant.WithLevel(1))
+	}}), grant.WithLevel(1))
 	store := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}}
 	access := grant.NewAccess([]schemas.Permit{caller, team}, grant.Intersect, nil, "", nil)
 	require.False(t, access.IsModelAllowed("openai", "gpt-4o"), "the team level caps gpt-4o")

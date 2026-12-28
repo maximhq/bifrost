@@ -51,6 +51,7 @@ import {
 	stagedPhraseCount,
 	stillStaged,
 } from "./suggestions.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Embedding-capable providers gate the semantic classifier: built-ins are listed
 // in EmbeddingSupportedProviders, and a custom provider qualifies when its base
@@ -240,7 +241,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 				!isDecisionInUse &&
 				!savedRouter?.suggestions &&
 				!liveSuggestions?.enabled),
-		pollingInterval: statusPollInterval,
+		...pollWhileVisible(statusPollInterval),
 	});
 	useEffect(() => {
 		setStatusPollInterval(semanticStatus?.state === "warming" ? 2000 : semanticStatus?.state === "failed" ? 10000 : 0);

@@ -3,7 +3,9 @@ package livestore
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -71,6 +73,9 @@ const KindPricingOverride Kind = "pricing_override"
 // KindWebhookEndpoint names the webhook endpoint collection.
 const KindWebhookEndpoint Kind = "webhook_endpoint"
 
+// KindFeatureFlag names the feature flag override collection.
+const KindFeatureFlag Kind = "feature_flag"
+
 // KindFolder, KindPrompt and KindPromptVersion name the prompt collections: folders, prompts, and
 // their versions with their messages.
 const (
@@ -121,6 +126,9 @@ type Collections struct {
 	// WebhookEndpoints holds every webhook endpoint, by ID and by name, for async job submissions
 	// and the delivery worker.
 	WebhookEndpoints *Collection[registry.WebhookEndpoint]
+	// FeatureFlags holds every saved feature flag override. The flag store (framework/featureflags)
+	// lays config.json's pins over them and the code defaults under them; read a flag through it.
+	FeatureFlags *Collection[registry.FeatureFlag]
 	// PromptVersions holds every prompt version, by prompt and number and as each prompt's latest;
 	// a prompt's refresh re-reads its versions and its removal removes them.
 	PromptVersions *Collection[registry.PromptVersion]
@@ -214,13 +222,20 @@ type Singletons struct {
 // singletons from the database, or LoadRecords from config.json when there is none, and the views
 // follow every publish, the load included. A build that adds kinds registers them on the returned
 // store before either runs.
+// It fails when WithHooks was given a nil hook.
 func New(opts ...StoreOption) (*Store, error) {
 	var o storeOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
+	for i, h := range o.hooks {
+		if h == nil {
+			return nil, fmt.Errorf("livestore: WithHooks was given a nil hook (hook %d of %d)", i+1, len(o.hooks))
+		}
+	}
 	s := newStore()
 	s.kindOptions = o.kinds
+	s.hooks = o.hooks
 	cols, err := registerCollections(s, &o)
 	if err != nil {
 		return nil, err
@@ -263,6 +278,14 @@ func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
 	}
 }
 
+// rowIDString is a row ID as a record's RowID names it: "" for 0, a record with no row.
+func rowIDString(id uint) string {
+	if id == 0 {
+		return ""
+	}
+	return strconv.FormatUint(uint64(id), 10)
+}
+
 // ModelConfigScope makes the model configs of scope children of parent's records, which the
 // configs' scope IDs name: refreshing a record re-reads the configs of its scope, and removing it
 // removes them (Cascade). toParent turns a scope ID into the record ID of its parent and toScope
@@ -294,10 +317,23 @@ func ModelConfigScope(parent Kind, scope string, toParent, toScope func(string) 
 }
 
 // storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
-// (LimitOwners) and the options it adds to kinds (KindOptions).
+// (LimitOwners), the options it adds to kinds (KindOptions) and the hooks the store calls as its
+// memory changes (WithHooks).
 type storeOptions struct {
 	limits registry.LimitReads
 	kinds  map[Kind][]any
+	hooks  []Hook
+}
+
+// WithHooks gives the store hooks, which it calls as Hook says for as long as it lives; they cannot
+// be changed or removed afterwards. Each call adds its hooks after those of the calls before it, so
+// WithHooks(a), WithHooks(b) and WithHooks(a, b) both give a then b, and the store calls them in
+// that order. New fails on a nil hook. New sets the store's hooks before it returns and nothing
+// changes them after, so the store reads them without a lock.
+func WithHooks(hooks ...Hook) StoreOption {
+	return func(o *storeOptions) {
+		o.hooks = append(o.hooks, hooks...)
+	}
 }
 
 // KindOptions adds opts to the registration of kind, for a build that links its own kinds to a kind
@@ -343,14 +379,17 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.ProviderName,
 		Page: registry.ProvidersPage,
 		ByID: registry.ProvidersByName,
-	}); err != nil {
+	}, RowID(func(p *registry.Provider) string { return rowIDString(p.RowID) })); err != nil {
 		return nil, err
 	}
 	if c.ProviderKeys, err = s.Register(KindProviderKey, []Kind{KindProvider}, Loader[registry.ProviderKey]{
 		ID:   registry.ProviderKeyID,
 		Page: registry.ProviderKeysPage,
 		ByID: registry.ProviderKeysByID,
-	}, ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade)); err != nil {
+	},
+		ChildOf(KindProvider, registry.ProviderKeyProvider, registry.ProviderKeysByProviders, Cascade),
+		RowID(func(k *registry.ProviderKey) string { return rowIDString(k.RowID) }),
+	); err != nil {
 		return nil, err
 	}
 	if c.MCPClients, err = s.Register(KindMCPClient, nil, Loader[registry.MCPClient]{
@@ -360,6 +399,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	},
 		UniqueIndex(registry.MCPClientByName, registry.MCPClientName),
 		UniqueIndex(registry.MCPClientBySlug, registry.MCPClientSlug),
+		RowID(func(c *registry.MCPClient) string { return rowIDString(c.RowID) }),
 	); err != nil {
 		return nil, err
 	}
@@ -416,6 +456,13 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.WebhookEndpointsPage,
 		ByID: registry.WebhookEndpointsByID,
 	}, UniqueIndex(registry.WebhookEndpointByName, registry.WebhookEndpointName)); err != nil {
+		return nil, err
+	}
+	if c.FeatureFlags, err = s.Register(KindFeatureFlag, nil, Loader[registry.FeatureFlag]{
+		ID:   registry.FeatureFlagID,
+		Page: registry.FeatureFlagsPage,
+		ByID: registry.FeatureFlagsByID,
+	}); err != nil {
 		return nil, err
 	}
 	if c.Folders, err = s.Register(KindFolder, nil, Loader[registry.Folder]{
