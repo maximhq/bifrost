@@ -268,16 +268,16 @@ func TestCheckJSONStringsVisitsEveryStringValue(t *testing.T) {
 		return nil
 	}
 	body := `{"a":"x","b":[["y",1,{"c":"gs:\/\/z"}]],"d":{"e":true,"f":null}}`
-	require.Nil(t, CheckJSONStrings([]byte(body), collect))
+	require.Nil(t, CheckJSONStrings([]byte(body), nil, collect))
 	assert.Equal(t, []string{"a=x", "b=y", "c=gs://z"}, seen)
 
 	seen = nil
-	require.Nil(t, CheckJSONStrings([]byte(` "gs://root" `), collect))
+	require.Nil(t, CheckJSONStrings([]byte(` "gs://root" `), nil, collect))
 	assert.Equal(t, []string{"=gs://root"}, seen)
 
 	refusal := storageLocationRefusal("stop")
 	calls := 0
-	got := CheckJSONStrings([]byte(`["a","b","c"]`), func(string, string) *schemas.BifrostError {
+	got := CheckJSONStrings([]byte(`["a","b","c"]`), nil, func(string, string) *schemas.BifrostError {
 		calls++
 		return refusal
 	})
@@ -305,13 +305,13 @@ func TestCheckJSONStringsRefusesWhatItCannotRead(t *testing.T) {
 		"two values":         `{} {"fileUri":"gs://other/x"}`,
 		"empty":              ``,
 	} {
-		bifrostErr := CheckJSONStrings([]byte(body), never)
+		bifrostErr := CheckJSONStrings([]byte(body), nil, never)
 		require.NotNil(t, bifrostErr, name)
 		assert.Equal(t, http.StatusForbidden, *bifrostErr.StatusCode, name)
 		assert.Contains(t, bifrostErr.Error.Message, "cannot be checked", name)
 	}
 	var seen int
-	require.Nil(t, CheckJSONStrings([]byte(nest(maxStorageWalkDepth-1)), func(string, string) *schemas.BifrostError {
+	require.Nil(t, CheckJSONStrings([]byte(nest(maxStorageWalkDepth-1)), nil, func(string, string) *schemas.BifrostError {
 		seen++
 		return nil
 	}))
@@ -334,7 +334,7 @@ func BenchmarkCheckJSONStrings(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(tc.body)))
 			for b.Loop() {
-				_ = CheckJSONStrings(tc.body, check)
+				_ = CheckJSONStrings(tc.body, nil, check)
 			}
 		})
 	}

@@ -80,7 +80,7 @@ func (provider *VertexProvider) openAIChatCompletion(ctx *schemas.BifrostContext
 		ctx, provider.client, url, request, headers, provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-		provider.GetProviderKey(), nil, provider.openAIEndpointError(key), nil, provider.logger,
+		provider.GetProviderKey(), nil, provider.openAIEndpointError(key), gcsBodyCheck(key), provider.logger,
 	)
 }
 
@@ -98,7 +98,7 @@ func (provider *VertexProvider) openAIChatCompletionStream(ctx *schemas.BifrostC
 		provider.networkConfig.StreamIdleTimeoutInSeconds,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-		provider.GetProviderKey(), postHookRunner, nil, nil, provider.openAIEndpointError(key), nil, nil, nil,
+		provider.GetProviderKey(), postHookRunner, nil, nil, provider.openAIEndpointError(key), nil, nil, gcsBodyCheck(key),
 		provider.logger, postHookSpanFinalizer,
 	)
 }
@@ -159,7 +159,7 @@ func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostCon
 		ctx, provider.client, url, request, headers, provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-		provider.GetProviderKey(), nil, provider.openAIEndpointError(key), nil, provider.logger,
+		provider.GetProviderKey(), nil, provider.openAIEndpointError(key), gcsBodyCheck(key), provider.logger,
 	)
 	// Report the hosted tools the converter left out, which Vertex does not run.
 	if response != nil {
@@ -187,7 +187,7 @@ func (provider *VertexProvider) openAIPublisherResponsesStream(ctx *schemas.Bifr
 		provider.networkConfig.StreamIdleTimeoutInSeconds,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
-		provider.GetProviderKey(), postHookRunner, nil, provider.openAIEndpointError(key), nil, nil, nil,
+		provider.GetProviderKey(), postHookRunner, nil, provider.openAIEndpointError(key), nil, nil, gcsBodyCheck(key),
 		provider.logger, postHookSpanFinalizer,
 	)
 }

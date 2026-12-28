@@ -69,12 +69,13 @@ func CheckJSONStorageLocations(body []byte, fields StorageLocationFields, caller
 }
 
 // CheckJSONStrings calls check with every string value in body and the member that holds it (an
-// array element is held by its array's member, the root by ""), and returns the first refusal. A
-// value views body like a uri of CheckJSONStorageLocations. A body nested past maxStorageWalkDepth,
-// or not valid JSON, is refused. Cost: an O(n) depth scan, validation and walk, no allocation for
-// values without escapes, at most maxStorageWalkDepth frames.
-func CheckJSONStrings(body []byte, check func(member, value string) *schemas.BifrostError) *schemas.BifrostError {
-	w := storageWalker{body: body, every: check}
+// array element is held by its array's member, the root by ""), outside the opaque members
+// (named as StorageLocationFields.Opaque names them), and returns the first refusal. A value views
+// body like a uri of CheckJSONStorageLocations. A body nested past maxStorageWalkDepth, or not
+// valid JSON, is refused. Cost: an O(n) depth scan, validation and walk, no allocation for values
+// without escapes, at most maxStorageWalkDepth frames.
+func CheckJSONStrings(body []byte, opaque []string, check func(member, value string) *schemas.BifrostError) *schemas.BifrostError {
+	w := storageWalker{body: body, every: check, fields: StorageLocationFields{Opaque: opaque}}
 	if refusal := w.readable(); refusal != nil {
 		return refusal
 	}
@@ -200,15 +201,24 @@ func (w *storageWalker) next(end byte) bool {
 	return true
 }
 
-// opaque reports whether member name, held by holder, is one the provider never reads from.
+// opaque reports whether member name, held by holder, is one the provider never reads from. An
+// entry is name itself, or "parent.name" with holder as parent; lengths are compared before any
+// byte, so a member that matches no entry costs one length check per entry. A member name holding
+// a dot matches no entry. O(entries) per member, no allocation.
 func (w *storageWalker) opaque(holder, name string) bool {
+	if strings.IndexByte(name, '.') >= 0 {
+		return false
+	}
 	for _, entry := range w.fields.Opaque {
-		if dot := strings.IndexByte(entry, '.'); dot >= 0 {
-			if sameFold(holder, entry[:dot]) && sameFold(name, entry[dot+1:]) {
+		switch n := len(entry) - len(name); {
+		case n == 0:
+			if sameFold(name, entry) {
 				return true
 			}
-		} else if sameFold(name, entry) {
-			return true
+		case n > 0 && n-1 == len(holder) && entry[n-1] == '.':
+			if sameFold(name, entry[n:]) && sameFold(holder, entry[:n-1]) {
+				return true
+			}
 		}
 	}
 	return false

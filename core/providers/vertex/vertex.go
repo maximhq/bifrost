@@ -842,9 +842,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		if gt != nil {
 			gt.EndSpan(gh, schemas.SpanStatusOk, "")
 		}
-		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
-			return nil, refusal
-		}
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -1150,6 +1150,9 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			}
 		}
 
+		if refusal := sentBodyGCSRefusal(key, jsonData); refusal != nil {
+			return nil, refusal
+		}
 		completeURL := getVertexModelAwarePublisherModelURL(region, "v1", projectID, "anthropic", request.Model, ":streamRawPredict", resolveVertexForceSingleRegion(ctx, key), provider.logger)
 
 		// Prepare headers for Vertex Anthropic
@@ -1356,7 +1359,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			nil,
 			nil,
 			nil,
-			nil,
+			gcsBodyCheck(key),
 			provider.logger,
 			postHookSpanFinalizer,
 		)
@@ -1395,6 +1398,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
+		}
+		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+			return nil, refusal
 		}
 		projectID := resolveVertexProjectID(ctx, key)
 		if projectID == "" {
@@ -1725,6 +1731,10 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		})
 		if bifrostErr != nil {
 			return nil, bifrostErr
+		}
+
+		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+			return nil, refusal
 		}
 
 		url := getVertexModelAwarePublisherModelURL(region, "v1", projectID, "anthropic", request.Model, ":streamRawPredict", resolveVertexForceSingleRegion(ctx, key), provider.logger)
@@ -3541,7 +3551,7 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 					File:        jsonlData,
 					Filename:    inputFilename,
 					Purpose:     schemas.FilePurposeBatch,
-					ContentType: schemas.Ptr("application/jsonl"),
+					ContentType: new("application/jsonl"),
 					StorageConfig: &schemas.FileStorageConfig{
 						GCS: &schemas.GCSStorageConfig{Bucket: outBucket, Prefix: inputPrefix},
 					},
@@ -4502,22 +4512,38 @@ func vertexGCSURIValue(value string) (string, bool) {
 	return scheme + value[len(scheme):], true
 }
 
+// vertexGCSOpaqueMembers are the members of a Vertex request body (Gemini, Imagen, Veo and
+// Anthropic on Vertex) that hold caller data Vertex never reads a Cloud Storage location from:
+// text, a tool call's arguments and result, tool and response schemas, an image or video prompt
+// and caller-keyed labels. A gs:// value inside them is data, so the body check skips them;
+// "parent.name" matches only inside parent (see providerUtils.StorageLocationFields.Opaque), which
+// keeps an Imagen or Veo parameters.storageUri checked.
+var vertexGCSOpaqueMembers = []string{
+	"text", "labels", "input_schema", "content.input", "instances.prompt",
+	"functionCall.args", "functionResponse.response",
+	"functionDeclarations.parameters", "functionDeclarations.parametersJsonSchema",
+	"functionDeclarations.response", "functionDeclarations.responseJsonSchema",
+	"generationConfig.responseSchema", "generationConfig.responseJsonSchema",
+}
+
 // refuseRawBodyGCSReferences holds a request body to the key's bucket list. Vertex reads or
 // writes every gs:// URI in the body with this key's credentials, so every string value that
 // is a gs:// URI is checked, at any depth and whatever field carries it: a fileUri, a gcsUri,
 // a Veo or Imagen output folder, or a field only extra_params name. A folder field (see
 // vertexGCSFolderFields) is checked as a folder, anything else as an object. A value that is
-// not a gs:// URI is left to the provider. A key that lists no buckets is not limited, so its
-// body is not read at all.
+// not a gs:// URI is left to the provider, and so are the members Vertex never reads a location
+// from (vertexGCSOpaqueMembers). A body that can spell "gs:" but is not one JSON value,
+// or nests deeper than the shared walker reads, cannot be checked and is refused. A key that
+// lists no buckets, and a body that cannot spell "gs:", are not read at all. O(body) time and
+// bounded depth (providerUtils.CheckJSONStrings) when the key lists buckets.
 func refuseRawBodyGCSReferences(key schemas.Key, body []byte) error {
-	if !keyListsGCSBuckets(key) || len(body) == 0 {
+	if !keyListsGCSBuckets(key) || !mayNameGCSLocation(body) {
 		return nil
 	}
-	var refused error
-	check := func(field, value string) {
+	refusal := providerUtils.CheckJSONStrings(body, vertexGCSOpaqueMembers, func(field, value string) *schemas.BifrostError {
 		uri, ok := vertexGCSURIValue(value)
 		if !ok {
-			return
+			return nil
 		}
 		var refusal *schemas.BifrostError
 		if _, folder := vertexGCSFolderFields[strings.ToLower(strings.ReplaceAll(field, "_", ""))]; folder {
@@ -4525,35 +4551,38 @@ func refuseRawBodyGCSReferences(key schemas.Key, body []byte) error {
 		} else {
 			_, refusal = keysAllowingGCSURI([]schemas.Key{key}, uri)
 		}
-		if refusal != nil {
-			refused = &gcsLocationRefusedError{refusal: refusal}
+		return refusal
+	})
+	if refusal != nil {
+		return &gcsLocationRefusedError{refusal: refusal}
+	}
+	return nil
+}
+
+// mayNameGCSLocation reports whether body could spell a gs:// URI: it holds "gs:" in any ASCII
+// case, or a \u escape that could spell one of those bytes. O(n), no allocation.
+func mayNameGCSLocation(body []byte) bool {
+	if bytes.Contains(body, []byte(`\u`)) {
+		return true
+	}
+	for i := 2; i < len(body); i++ {
+		at := bytes.IndexByte(body[i:], ':')
+		if at < 0 {
+			return false
+		}
+		i += at
+		if body[i-1]|0x20 == 's' && body[i-2]|0x20 == 'g' {
+			return true
 		}
 	}
-	// field is the name of the object member value sits under; array items keep their array's name.
-	var walk func(value gjson.Result, field string)
-	walk = func(value gjson.Result, field string) {
-		isArray := value.IsArray()
-		value.ForEach(func(name, child gjson.Result) bool {
-			childField := field
-			if !isArray {
-				childField = name.String()
-			}
-			switch {
-			case child.Type == gjson.String:
-				check(childField, child.String())
-			case child.IsObject() || child.IsArray():
-				walk(child, childField)
-			}
-			return refused == nil
-		})
+	return false
+}
+
+// gcsBodyCheck is a signer that adds no header and runs sentBodyGCSRefusal on a shared handler's final body.
+func gcsBodyCheck(key schemas.Key) providerUtils.BodySigner {
+	return func(body []byte) (map[string]string, *schemas.BifrostError) {
+		return nil, sentBodyGCSRefusal(key, body)
 	}
-	root := gjson.ParseBytes(body)
-	if root.Type == gjson.String {
-		check("", root.String())
-	} else {
-		walk(root, "")
-	}
-	return refused
 }
 
 // sentBodyGCSRefusal holds the body Bifrost is about to send to the key's bucket list. It runs
@@ -5465,9 +5494,9 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		if jsonBody != nil {
 			jsonBody = stripVertexCountTokensUnsupportedFields(jsonBody)
 		}
-		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
-			return nil, refusal
-		}
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)

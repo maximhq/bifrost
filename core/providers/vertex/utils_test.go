@@ -4703,3 +4703,494 @@ func BenchmarkVertexPassthroughStreamBody(b *testing.B) {
 		})
 	}
 }
+
+// A gs:// value Bifrost sends to Vertex in a request body (a fileUri merged from extra_params,
+// an embedding or Veo input, a Veo or Imagen output folder, a field only extra_params name) is read
+// or written by Vertex with the key's credentials, so it follows the key's bucket list: outside
+// the list it is refused with a 403 before the request is sent; inside it, and on a key with no
+// list, the body goes out unchanged.
+func TestVertexSentBodyGCSReferencesFollowTheKeyBucketList(t *testing.T) {
+	listed := schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+		{BucketName: "team-files", Prefix: "uploads/"},
+	}}}}
+
+	// extra_params are merged into the body after the inliners have run, so the body that is
+	// sent is checked again: a fileUri the merge adds is refused before Vertex is called, on
+	// every path whose body is a Gemini request.
+	t.Run("a fileUri added by extra_params is refused before the request is sent", func(t *testing.T) {
+		const model = "gemini-2.5-flash"
+		contents := []any{map[string]any{"role": "user", "parts": []any{
+			map[string]any{"fileData": map[string]any{"mimeType": "application/pdf", "fileUri": "gs://other-bucket/secret.pdf"}},
+		}}}
+		text := "hi"
+		role := schemas.ResponsesInputMessageRoleUser
+		chatRequest := func(extra map[string]any) *schemas.BifrostChatRequest {
+			return &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: model,
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}},
+				Params: &schemas.ChatParameters{ExtraParams: extra}}
+		}
+		responsesRequest := func(extra map[string]any) *schemas.BifrostResponsesRequest {
+			return &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: model,
+				Input:  []schemas.ResponsesMessage{{Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: &text}}},
+				Params: &schemas.ResponsesParameters{ExtraParams: extra}}
+		}
+		embeddingRequest := func(extra map[string]any) *schemas.BifrostEmbeddingRequest {
+			return &schemas.BifrostEmbeddingRequest{Provider: schemas.Vertex, Model: "gemini-embedding-2-preview",
+				Input:  []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &text}}}},
+				Params: &schemas.EmbeddingParameters{ExtraParams: extra}}
+		}
+		noopPostHook := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			return result, err
+		}
+		drain := func(stream chan *schemas.BifrostStreamChunk) {
+			for range stream {
+			}
+		}
+		calls := map[string]func(*VertexProvider, *schemas.BifrostContext, schemas.Key, map[string]any) *schemas.BifrostError{
+			"chat": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key, extra map[string]any) *schemas.BifrostError {
+				_, bifrostErr := p.ChatCompletion(ctx, key, chatRequest(extra))
+				return bifrostErr
+			},
+			"chat stream": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key, extra map[string]any) *schemas.BifrostError {
+				stream, bifrostErr := p.ChatCompletionStream(ctx, noopPostHook, nil, key, chatRequest(extra))
+				if stream != nil {
+					drain(stream)
+				}
+				return bifrostErr
+			},
+			"responses": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key, extra map[string]any) *schemas.BifrostError {
+				_, bifrostErr := p.Responses(ctx, key, responsesRequest(extra))
+				return bifrostErr
+			},
+			"responses stream": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key, extra map[string]any) *schemas.BifrostError {
+				stream, bifrostErr := p.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest(extra))
+				if stream != nil {
+					drain(stream)
+				}
+				return bifrostErr
+			},
+			"count tokens": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key, extra map[string]any) *schemas.BifrostError {
+				_, bifrostErr := p.CountTokens(ctx, key, responsesRequest(extra))
+				return bifrostErr
+			},
+			"embedding": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key, extra map[string]any) *schemas.BifrostError {
+				_, bifrostErr := p.Embedding(ctx, key, embeddingRequest(extra))
+				return bifrostErr
+			},
+		}
+		for name, call := range calls {
+			t.Run(name, func(t *testing.T) {
+				var upstreamCalls atomic.Int32
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					upstreamCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				key.ID = "listed"
+				key.VertexKeyConfig.BatchGCSConfig = listed.VertexKeyConfig.BatchGCSConfig
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+
+				extra := map[string]any{"contents": contents}
+				if name == "embedding" {
+					extra = map[string]any{"content": map[string]any{"parts": contents[0].(map[string]any)["parts"]}}
+				}
+				bifrostErr := call(provider, ctx, key, extra)
+				if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected the bucket list 403 for a fileUri merged from extra_params, got %+v", bifrostErr)
+				}
+				if got := upstreamCalls.Load(); got != 0 {
+					t.Fatalf("the request was sent to Vertex %d times, want 0", got)
+				}
+			})
+		}
+	})
+
+	// A gs:// media URL on a Gemini embedding is forwarded as fileData.fileUri, so it follows the
+	// key's bucket list like a chat file block does.
+	t.Run("a gs embedding input outside the bucket list is refused", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		key.ID = "listed"
+		key.VertexKeyConfig.BatchGCSConfig = listed.VertexKeyConfig.BatchGCSConfig
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+		_, bifrostErr := provider.Embedding(ctx, key, &schemas.BifrostEmbeddingRequest{Provider: schemas.Vertex, Model: "gemini-embedding-2-preview",
+			Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{
+				{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: new("gs://other-bucket/secret.png")}},
+			}}}})
+		if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected the bucket list 403, got %+v", bifrostErr)
+		}
+		if got := upstreamCalls.Load(); got != 0 {
+			t.Fatalf("the request was sent to Vertex %d times, want 0", got)
+		}
+	})
+
+	// Every value that starts with gs:// in the body Bifrost sends is held to the bucket list,
+	// whatever field carries it, because Vertex reads or writes such values with the key's
+	// credentials: media inputs on multimodal embeddings and Veo, the output folder of a Veo or
+	// Imagen job, an Interactions input, or a field only extra_params name.
+	t.Run("every gs value in the sent body follows the bucket list", func(t *testing.T) {
+		const veo, imagen = "veo-3.1-generate-preview", "imagen-4.0-generate-001"
+		text := "hi"
+		role := schemas.ResponsesInputMessageRoleUser
+		nested := map[string]any{"x_custom": map[string]any{"deep": []any{map[string]any{"anything": "gs://other-bucket/a.bin"}}}}
+		chatRequest := func(extra map[string]any) *schemas.BifrostChatRequest {
+			return &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "gemini-2.5-flash",
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &text}}},
+				Params: &schemas.ChatParameters{ExtraParams: extra}}
+		}
+		videoRequest := func(input *schemas.VideoGenerationInput, extra map[string]any) *schemas.BifrostVideoGenerationRequest {
+			return &schemas.BifrostVideoGenerationRequest{Provider: schemas.Vertex, Model: veo, Input: input,
+				Params: &schemas.VideoGenerationParameters{ExtraParams: extra}}
+		}
+		type call func(*VertexProvider, *schemas.BifrostContext, schemas.Key) *schemas.BifrostError
+		embed := func(url string) call {
+			return func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+				_, bifrostErr := p.Embedding(ctx, key, &schemas.BifrostEmbeddingRequest{Provider: schemas.Vertex, Model: "multimodalembedding@001",
+					Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{
+						{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: new(url)}},
+					}}}})
+				return bifrostErr
+			}
+		}
+		video := func(input *schemas.VideoGenerationInput, extra map[string]any) call {
+			return func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+				_, bifrostErr := p.VideoGeneration(ctx, key, videoRequest(input, extra))
+				return bifrostErr
+			}
+		}
+		chat := func(extra map[string]any) call {
+			return func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+				_, bifrostErr := p.ChatCompletion(ctx, key, chatRequest(extra))
+				return bifrostErr
+			}
+		}
+		refused := map[string]call{
+			"multimodalembedding image gcsUri": embed("gs://other-bucket/x.png"),
+			"veo lastFrame gcsUri": video(&schemas.VideoGenerationInput{Prompt: "a cat"},
+				map[string]any{"lastFrame": map[string]any{"gcsUri": "gs://other-bucket/x.png", "mimeType": "image/png"}}),
+			"veo input video uri":         video(&schemas.VideoGenerationInput{Prompt: "a cat", VideoURI: new("gs://other-bucket/in.mp4")}, nil),
+			"veo storageURI output":       video(&schemas.VideoGenerationInput{Prompt: "a cat"}, map[string]any{"storageURI": "gs://other-bucket/out/"}),
+			"veo output inside a sibling": video(&schemas.VideoGenerationInput{Prompt: "a cat"}, map[string]any{"storageURI": "gs://team-files/uploads-archive"}),
+			"imagen storageUri output": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+				_, bifrostErr := p.ImageGeneration(ctx, key, &schemas.BifrostImageGenerationRequest{Provider: schemas.Vertex, Model: imagen,
+					Input: &schemas.ImageGenerationInput{Prompt: "a cat"}, Params: &schemas.ImageGenerationParameters{ExtraParams: map[string]any{"storageUri": "gs://other-bucket/out/"}}})
+				return bifrostErr
+			},
+			"interactions nested extra_params": func(p *VertexProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+				ctx.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
+				_, bifrostErr := p.Responses(ctx, key, &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-3.8-flash",
+					Input:  []schemas.ResponsesMessage{{Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: &text}}},
+					Params: &schemas.ResponsesParameters{ExtraParams: nested}})
+				return bifrostErr
+			},
+			"chat nested unknown field": chat(nested),
+			"chat upper-case scheme":    chat(map[string]any{"x_custom": "GS://other-bucket/a.bin"}),
+		}
+		for name, run := range refused {
+			t.Run(name, func(t *testing.T) {
+				var upstreamCalls atomic.Int32
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					upstreamCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				key.ID = "listed"
+				key.VertexKeyConfig.BatchGCSConfig = listed.VertexKeyConfig.BatchGCSConfig
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+				bifrostErr := run(provider, ctx, key)
+				if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected the bucket list 403, got %+v", bifrostErr)
+				}
+				if got := upstreamCalls.Load(); got != 0 {
+					t.Fatalf("the request was sent to Vertex %d times, want 0", got)
+				}
+			})
+		}
+
+		// paths names where a value must land in the sent body, unchanged. The Veo output folder
+		// "uploads" sits inside the prefix "uploads/" only under the folder rule, so its arrival
+		// shows the folder rule, not the object rule, was applied to it.
+		sent := map[string]struct {
+			listed bool
+			run    call
+			want   string
+			paths  map[string]string
+		}{
+			"veo inputs and output inside the list": {true, video(&schemas.VideoGenerationInput{Prompt: "a cat"},
+				map[string]any{"lastFrame": map[string]any{"gcsUri": "gs://team-files/uploads/frame.png", "mimeType": "image/png"}, "storageURI": "gs://team-files/uploads"}),
+				"gs://team-files/uploads/frame.png", map[string]string{
+					"instances.0.lastFrame.gcsUri": "gs://team-files/uploads/frame.png",
+					"parameters.storageURI":        "gs://team-files/uploads",
+				}},
+			"multimodalembedding inside the list": {true, embed("gs://team-files/uploads/x.png"), "gs://team-files/uploads/x.png", nil},
+			"a key with no bucket list":           {false, chat(nested), "gs://other-bucket/a.bin", nil},
+		}
+		for name, tc := range sent {
+			t.Run(name, func(t *testing.T) {
+				bodies := make(chan string, 1)
+				provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					data, _ := io.ReadAll(r.Body)
+					select {
+					case bodies <- string(data):
+					default:
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				if tc.listed {
+					key.ID = "listed"
+					key.VertexKeyConfig.BatchGCSConfig = listed.VertexKeyConfig.BatchGCSConfig
+				}
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+				if bifrostErr := tc.run(provider, ctx, key); bifrostErr != nil && bifrostErr.StatusCode != nil && *bifrostErr.StatusCode == http.StatusForbidden {
+					t.Fatalf("refused, want sent: %+v", bifrostErr.Error)
+				}
+				select {
+				case body := <-bodies:
+					if !strings.Contains(body, tc.want) {
+						t.Fatalf("sent body %s does not carry %s unchanged", body, tc.want)
+					}
+					for path, want := range tc.paths {
+						if got := gjson.Get(body, path).String(); got != want {
+							t.Errorf("sent body %s = %q, want %q; body: %s", path, got, want, body)
+						}
+					}
+				default:
+					t.Fatal("the request never reached Vertex")
+				}
+			})
+		}
+	})
+}
+
+// A body sent as the caller wrote it that can spell a location but is not one JSON value (a byte
+// order mark, binary, leading text) cannot be checked, so a key that checks locations refuses it
+// with a 403 and a key that does not leaves it to Vertex. These are the rows Bedrock runs
+// (TestBedrockRestrictedCallerBodiesThatAreNotJSON).
+func TestVertexRestrictedCallerBodiesThatAreNotJSON(t *testing.T) {
+	t.Parallel()
+	listed := schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}}
+	const location = `{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://caller-bucket/img.png"}}]}]}`
+	for name, body := range map[string]string{
+		"byte order mark": "\xef\xbb\xbf" + location,
+		"binary":          "\x00\x01gs://caller-bucket/img.png\xff",
+		"leading text":    "x" + location,
+	} {
+		refusal := sentBodyGCSRefusal(listed, []byte(body))
+		if refusal == nil || refusal.StatusCode == nil || *refusal.StatusCode != http.StatusForbidden || !strings.Contains(refusal.Error.Message, "cannot be checked") {
+			t.Errorf("%s: want a 403 that says the body cannot be checked, got %+v", name, refusal)
+		}
+		if refusal := sentBodyGCSRefusal(schemas.Key{}, []byte(body)); refusal != nil {
+			t.Errorf("%s: a key with no list refused: %+v", name, refusal)
+		}
+	}
+	if refusal := sentBodyGCSRefusal(listed, []byte("x{\"text\":\"no location\"}")); refusal != nil {
+		t.Errorf("a body that cannot spell a location was refused: %+v", refusal)
+	}
+}
+
+// The body walk is bounded: one level under the walker's depth limit still has every gs:// value
+// checked, and one level over it is refused as unreadable rather than walked, for a body of any
+// size. The old walk recursed once per level and took seconds on an 80 KB body.
+func TestVertexBodyWalkIsBounded(t *testing.T) {
+	t.Parallel()
+	listed := schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}}
+	nest := func(depth int, uri string) []byte {
+		return []byte(strings.Repeat("[", depth-1) + `{"fileUri":"` + uri + `"}` + strings.Repeat("]", depth-1))
+	}
+	if err := refuseRawBodyGCSReferences(listed, nest(127, "gs://team-files/a")); err != nil {
+		t.Errorf("a listed location under the depth limit was refused: %v", err)
+	}
+	if err := refuseRawBodyGCSReferences(listed, nest(127, "gs://other/a")); err == nil {
+		t.Error("an unlisted location under the depth limit was not refused")
+	}
+	for _, depth := range []int{129, 40000} {
+		err := refuseRawBodyGCSReferences(listed, nest(depth, "gs://team-files/a"))
+		if err == nil || !strings.Contains(err.Error(), "deeper than") {
+			t.Errorf("depth %d: want refused as too deep, got %v", depth, err)
+		}
+	}
+}
+
+// Vertex reads a gs:// URI from the fields that name files, sources and output folders, never
+// from text, a tool's arguments, result or schema, a response schema or caller-keyed labels, so
+// a gs:// value in those is data and is not checked; the same unlisted URI in a field Vertex
+// reads, or in a field only extra_params name, is still refused.
+func TestVertexBodyCheckLeavesTextAndToolDataAlone(t *testing.T) {
+	listed := schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files", Prefix: "uploads/"}}}}}
+	const other = "gs://other-bucket/report.pdf"
+	data := map[string]string{
+		"a text part":                 `{"contents":[{"role":"user","parts":[{"text":"` + other + `"}]}]}`,
+		"a function call's arguments": `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"` + other + `"}}}]}]}`,
+		"a function response":         `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"source":"` + other + `"}}}]}]}`,
+		"a tool's parameter schema":   `{"tools":[{"functionDeclarations":[{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string","default":"` + other + `"}}}}]}]}`,
+		"a tool's JSON schema":        `{"tools":[{"functionDeclarations":[{"name":"read","parametersJsonSchema":{"examples":["` + other + `"]}}]}]}`,
+		"a response schema":           `{"generationConfig":{"responseSchema":{"type":"string","enum":["` + other + `"]}}}`,
+		"a response JSON schema":      `{"generationConfig":{"responseJsonSchema":{"const":"` + other + `"}}}`,
+		"labels":                      `{"labels":{"source":"` + other + `"},"contents":[]}`,
+		"an Anthropic text block":     `{"anthropic_version":"vertex-2023-10-16","messages":[{"role":"user","content":[{"type":"text","text":"` + other + `"}]}]}`,
+		"an Anthropic tool input":     `{"anthropic_version":"vertex-2023-10-16","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"read","input":{"path":"` + other + `"}}]}]}`,
+		"an Anthropic tool schema":    `{"anthropic_version":"vertex-2023-10-16","tools":[{"name":"read","input_schema":{"type":"object","default":"` + other + `"}}],"messages":[]}`,
+		"an Imagen or Veo prompt":     `{"instances":[{"prompt":"` + other + `"}]}`,
+	}
+	for name, body := range data {
+		if err := refuseRawBodyGCSReferences(listed, []byte(body)); err != nil {
+			t.Errorf("%s: refused a gs:// value Vertex never reads: %v", name, err)
+		}
+	}
+	read := map[string]string{
+		"a fileUri":                       `{"contents":[{"role":"user","parts":[{"text":"hi"},{"fileData":{"mimeType":"application/pdf","fileUri":"` + other + `"}}]}]}`,
+		"an Imagen or Veo output folder":  `{"instances":[{"prompt":"a cat"}],"parameters":{"storageUri":"gs://other-bucket/out/"}}`,
+		"a Veo input image":               `{"instances":[{"prompt":"a cat","image":{"gcsUri":"` + other + `","mimeType":"image/png"}}]}`,
+		"a field only extra_params name":  `{"contents":[],"my_output":"` + other + `"}`,
+		"a file part next to tool data":   `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true}}},{"fileData":{"fileUri":"` + other + `"}}]}]}`,
+		"an Anthropic image URL source":   `{"anthropic_version":"vertex-2023-10-16","messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"` + other + `"}}]}]}`,
+		"a document inside a tool result": `{"anthropic_version":"vertex-2023-10-16","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"document","source":{"type":"url","url":"` + other + `"}}]}]}]}`,
+	}
+	for name, body := range read {
+		if err := refuseRawBodyGCSReferences(listed, []byte(body)); err == nil {
+			t.Errorf("%s: an unlisted gs:// location Vertex reads was not refused", name)
+		}
+	}
+}
+
+// BenchmarkVertexBodyGCSCheck measures the body check on a key that lists buckets: a flat body
+// with gs:// parts, one at the depth limit, and an 80 KB body nested past it (refused).
+func BenchmarkVertexBodyGCSCheck(b *testing.B) {
+	listed := schemas.Key{ID: "listed", VertexKeyConfig: &schemas.VertexKeyConfig{BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}}}
+	parts := strings.Repeat(`{"fileData":{"mimeType":"image/png","fileUri":"gs://team-files/a.png"}},{"text":"words words words"},`, 100)
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"flat, 100 gs parts", []byte(`{"contents":[{"role":"user","parts":[` + parts + `{"text":"end"}]}]}`)},
+		{"at the depth limit", []byte(strings.Repeat("[", 127) + `{"fileUri":"gs://team-files/a"}` + strings.Repeat("]", 127))},
+		{"80 KB nested past the limit", []byte(strings.Repeat("[", 40000) + `"gs://team-files/a"` + strings.Repeat("]", 40000))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = refuseRawBodyGCSReferences(listed, tc.body)
+			}
+		})
+	}
+}
+
+// TestVertexSentBodyIsCheckedForEveryModelFamily: the body Bifrost builds is checked against the
+// key's bucket list whatever the model family, so a gs:// value merged from extra_params into a
+// Claude or OpenAI-shaped body is refused on a key that does not list its bucket, and a chat gets
+// the same answer unary and streamed, on a publisher model and on an endpoint alike.
+func TestVertexSentBodyIsCheckedForEveryModelFamily(t *testing.T) {
+	t.Parallel()
+	extra := map[string]any{"metadata": map[string]any{"source": "gs://other/x.png"}}
+	passCtx := func() *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		return ctx
+	}
+	sends := map[string]func(p *VertexProvider, key schemas.Key) *schemas.BifrostError{
+		"responses, claude": func(p *VertexProvider, key schemas.Key) *schemas.BifrostError {
+			_, err := p.Responses(passCtx(), key, &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "claude-sonnet-4-5",
+				Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ResponsesParameters{ExtraParams: extra}})
+			return err
+		},
+		"count tokens, claude": func(p *VertexProvider, key schemas.Key) *schemas.BifrostError {
+			_, err := p.CountTokens(passCtx(), key, &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "claude-sonnet-4-5",
+				Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ResponsesParameters{ExtraParams: extra}})
+			return err
+		},
+	}
+	for _, model := range []string{"mistral-large-2411", "claude-sonnet-4-5", "endpoint"} {
+		chat := func() (*schemas.BifrostContext, *schemas.BifrostChatRequest) {
+			ctx := passCtx()
+			if model == "endpoint" {
+				ctx = withVertexEndpoint(ctx)
+			}
+			return ctx, &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: model,
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ChatParameters{ExtraParams: extra}}
+		}
+		sends["chat, "+model] = func(p *VertexProvider, key schemas.Key) *schemas.BifrostError {
+			ctx, req := chat()
+			_, err := p.ChatCompletion(ctx, key, req)
+			return err
+		}
+		sends["chat stream, "+model] = func(p *VertexProvider, key schemas.Key) *schemas.BifrostError {
+			ctx, req := chat()
+			_, err := p.ChatCompletionStream(ctx, func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return r, e
+			}, nil, key, req)
+			return err
+		}
+	}
+	for name, send := range sends {
+		t.Run(name, func(t *testing.T) {
+			provider, key, calls := newVertexRecordingTestProvider(t, "us-central1", http.StatusOK, `{}`)
+			provider.streamingClient = provider.client
+			key.VertexKeyConfig.BatchGCSConfig = &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files"}}}
+			if bifrostErr := send(provider, key); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden {
+				t.Errorf("want a 403 for a merged gs:// value outside the list, got %+v", bifrostErr)
+			}
+			select {
+			case call := <-calls:
+				t.Errorf("the body reached Vertex: %s", call.body)
+			default:
+			}
+		})
+	}
+}
+
+// withVertexEndpoint routes ctx to an OpenAI-chat Vertex endpoint, as an alias that names one does.
+func withVertexEndpoint(ctx *schemas.BifrostContext) *schemas.BifrostContext {
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{VertexAliasCfg: &schemas.VertexAliasCfg{
+		VertexEndpoint: &schemas.VertexEndpoint{EndpointID: "2222", Format: schemas.VertexEndpointOpenAIChat}}}})
+	return ctx
+}
+
+// vertexRecordedCall is what one request carried to Vertex.
+type vertexRecordedCall struct{ host, path, query, auth, userProject, body string }
+
+// newVertexRecordingTestProvider returns a provider whose requests reach handler
+// whatever host they name, and a key in region carrying both an API key and
+// credentials whose token source is a fixed token. Each request is recorded on
+// the returned channel.
+func newVertexRecordingTestProvider(t *testing.T, region string, status int, answer string) (*VertexProvider, schemas.Key, chan vertexRecordedCall) {
+	t.Helper()
+	calls := make(chan vertexRecordedCall, 4)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		calls <- vertexRecordedCall{r.Host, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("X-Goog-User-Project"), string(raw)}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-request-id", "vertex-request-1")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, answer)
+	}))
+	t.Cleanup(server.Close)
+
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(string) (net.Conn, error) { return net.Dial("tcp", server.Listener.Addr().String()) }
+	provider.client = &fasthttp.Client{Dial: dial, TLSConfig: &tls.Config{InsecureSkipVerify: true}}
+
+	key := schemas.Key{Value: *schemas.NewSecretVar("must-not-send-api-key"), VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID:       *schemas.NewSecretVar("test-project"),
+		Region:          *schemas.NewSecretVar(region),
+		AuthCredentials: *schemas.NewSecretVar(`{"type":"service_account"}`),
+	}}
+	provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+	return provider, key, calls
+}
