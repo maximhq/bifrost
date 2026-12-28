@@ -955,3 +955,180 @@ func TestReadDBRowWithRetriesFollowsItsOptions(t *testing.T) {
 		t.Fatalf("a failed read, then a missing row: %q, %v after %d reads; want the row on the third read", row, err, calls)
 	}
 }
+
+// signInFamilyStore answers the grant family read with active and counts the reads.
+type signInFamilyStore struct {
+	configstore.ConfigStore
+	reads  atomic.Int32
+	active func(ctx context.Context, familyID string) (bool, error)
+}
+
+// OAuth2RefreshTokenFamilyActive counts the read and answers with s.active.
+func (s *signInFamilyStore) OAuth2RefreshTokenFamilyActive(ctx context.Context, familyID string) (bool, error) {
+	s.reads.Add(1)
+	return s.active(ctx, familyID)
+}
+
+// signInConfig returns a config on a new live store whose config store answers family reads with
+// active.
+func signInConfig(t testing.TB, active func(context.Context, string) (bool, error)) (*Config, *signInFamilyStore) {
+	t.Helper()
+	store := &signInFamilyStore{active: active}
+	c := withProviders(t, &Config{}, nil, nil)
+	c.ConfigStore = store
+	return c, store
+}
+
+// TestGatewaySignInLive pins the gateway sign-in cache: a confirmed or ended sign-in is answered from
+// memory, a live one for GatewaySignInConfirmTTL and an ended one for the access token lifetime, a
+// sign-out's eviction sends the next check to the store and stops a read in flight from being stored,
+// a failed read is not stored, concurrent misses share reads, a removal of the caller drops its
+// sign-ins, and a store that cannot say leaves tokens unchecked.
+func TestGatewaySignInLive(t *testing.T) {
+	ctx := context.Background()
+	t.Run("live and ended sign-ins are answered from memory for their windows", func(t *testing.T) {
+		c, store := signInConfig(t, func(_ context.Context, id string) (bool, error) { return id == "live", nil })
+		for range 3 {
+			live, checked, err := c.GatewaySignInLive(ctx, "live", schemas.MCPAuthModeVK, "vk-1")
+			require.NoError(t, err)
+			require.True(t, live)
+			require.True(t, checked)
+			live, _, err = c.GatewaySignInLive(ctx, "ended", schemas.MCPAuthModeVK, "vk-1")
+			require.NoError(t, err)
+			require.False(t, live)
+		}
+		require.Equal(t, int32(2), store.reads.Load(), "one read per family")
+		liveUntil, ok := c.gatewaySignIns.Expiry("live")
+		require.True(t, ok)
+		require.WithinDuration(t, time.Now().Add(GatewaySignInConfirmTTL), liveUntil, 5*time.Second)
+		endedUntil, ok := c.gatewaySignIns.Expiry("ended")
+		require.True(t, ok)
+		require.WithinDuration(t, time.Now().Add(configstoreTables.DefaultAccessTokenTTL*time.Second), endedUntil, 5*time.Second)
+	})
+	t.Run("a live sign-in's window counts from the start of its read", func(t *testing.T) {
+		c, _ := signInConfig(t, func(context.Context, string) (bool, error) {
+			time.Sleep(300 * time.Millisecond)
+			return true, nil
+		})
+		start := time.Now()
+		live, _, err := c.GatewaySignInLive(ctx, "slow", schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(t, err)
+		require.True(t, live)
+		until, ok := c.gatewaySignIns.Expiry("slow")
+		require.True(t, ok)
+		require.False(t, until.After(start.Add(GatewaySignInConfirmTTL).Add(50*time.Millisecond)),
+			"a sign-out that lands during the read must still be seen within %s of it: expiry %s is %s past the read's start", GatewaySignInConfirmTTL, until, until.Sub(start))
+		// A read that took the whole window leaves nothing to trust, and is not stored.
+		require.Negative(t, c.gatewaySignInTTL(gatewaySignIn{readStart: time.Now().Add(-GatewaySignInConfirmTTL - time.Second)}))
+		require.Negative(t, c.gatewaySignInTTL(gatewaySignIn{readStart: time.Now().Add(-GatewaySignInConfirmTTL)}))
+		require.Equal(t, configstoreTables.DefaultAccessTokenTTL*time.Second, c.gatewaySignInTTL(gatewaySignIn{ended: true, readStart: time.Now().Add(-time.Hour)}), "an ended sign-in is kept for the access token lifetime")
+	})
+	t.Run("a sign-out's eviction sends the next check to the store", func(t *testing.T) {
+		active := true
+		c, store := signInConfig(t, func(context.Context, string) (bool, error) { return active, nil })
+		live, _, err := c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(t, err)
+		require.True(t, live)
+		active = false
+		c.EvictGatewaySignIn("fam")
+		live, _, err = c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(t, err)
+		require.False(t, live)
+		require.Equal(t, int32(2), store.reads.Load())
+	})
+	t.Run("a read in flight during a sign-out is not stored", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var first atomic.Bool
+		c, _ := signInConfig(t, func(context.Context, string) (bool, error) {
+			if first.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+			return true, nil
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _, _ = c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+		}()
+		<-entered
+		c.EvictGatewaySignIn("fam")
+		close(release)
+		<-done
+		_, held := c.gatewaySignIns.Peek("fam")
+		require.False(t, held, "the live answer read before the sign-out is not kept")
+	})
+	t.Run("a failed read is not stored and the next check reads again", func(t *testing.T) {
+		fail := true
+		c, store := signInConfig(t, func(context.Context, string) (bool, error) {
+			if fail {
+				return false, errors.New("store unavailable")
+			}
+			return true, nil
+		})
+		_, checked, err := c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+		require.Error(t, err)
+		require.True(t, checked)
+		fail = false
+		live, _, err := c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(t, err)
+		require.True(t, live)
+		require.Equal(t, int32(2), store.reads.Load())
+	})
+	t.Run("concurrent misses share reads", func(t *testing.T) {
+		release := make(chan struct{})
+		c, store := signInConfig(t, func(context.Context, string) (bool, error) { <-release; return true, nil })
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Go(func() {
+				live, _, err := c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+				require.NoError(t, err)
+				require.True(t, live)
+			})
+		}
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		require.LessOrEqual(t, store.reads.Load(), int32(2), "a burst costs at most two reads")
+	})
+	t.Run("removing the caller drops its sign-ins", func(t *testing.T) {
+		c, store := signInConfig(t, func(context.Context, string) (bool, error) { return true, nil })
+		_, _, err := c.GatewaySignInLive(ctx, "fam-vk", schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(t, err)
+		_, _, err = c.GatewaySignInLive(ctx, "fam-user", schemas.MCPAuthModeUser, "alice")
+		require.NoError(t, err)
+		c.LiveStore.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk-1"))
+		_, vkHeld := c.gatewaySignIns.Peek("fam-vk")
+		require.False(t, vkHeld)
+		_, userHeld := c.gatewaySignIns.Peek("fam-user")
+		require.True(t, userHeld, "another caller's sign-in stays")
+		require.Equal(t, int32(2), store.reads.Load())
+	})
+	t.Run("a store that cannot say leaves tokens unchecked", func(t *testing.T) {
+		c := withProviders(t, &Config{}, nil, nil)
+		c.ConfigStore = struct{ configstore.ConfigStore }{}
+		live, checked, err := c.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(t, err)
+		require.True(t, live)
+		require.False(t, checked)
+	})
+}
+
+// BenchmarkGatewaySignInLive measures the per-request sign-in check on a hit: a sign-in confirmed
+// live a moment ago, and one found ended. Neither reads the store.
+func BenchmarkGatewaySignInLive(b *testing.B) {
+	c, store := signInConfig(b, func(_ context.Context, id string) (bool, error) { return id == "live", nil })
+	ctx := context.Background()
+	for _, family := range []string{"live", "ended"} {
+		_, _, err := c.GatewaySignInLive(ctx, family, schemas.MCPAuthModeVK, "vk-1")
+		require.NoError(b, err)
+		b.Run(family, func(b *testing.B) {
+			store.reads.Store(0)
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _, _ = c.GatewaySignInLive(ctx, family, schemas.MCPAuthModeVK, "vk-1")
+			}
+			b.ReportMetric(float64(store.reads.Load())/float64(b.N), "reads/op")
+		})
+	}
+}

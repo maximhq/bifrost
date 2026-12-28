@@ -67,6 +67,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 	logManager := struct{ logging.LogManager }{}
 	toolExecutor := struct{ MCPToolExecutor }{}
 	relayManager := struct{ RelayManager }{}
+	gatewayManager := struct{ ClientGatewayManager }{}
 
 	for _, tc := range []struct {
 		handler, param string
@@ -81,8 +82,9 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"async", "config", constructorErr(NewAsyncHandler(client, nil))},
 		{"bifrost mcp", "m", constructorErr(NewBifrostMCPHandler(nil))},
 		{"cache", "resolve", constructorErr(NewCacheHandler(nil))},
-		{"client gateway", "store", constructorErr(NewClientGatewayHandler(nil, nil, nil))},
-		{"client gateway", "store.LiveStore", constructorErr(NewClientGatewayHandler(config, nil, nil))},
+		{"client gateway", "manager", constructorErr(NewClientGatewayHandler(nil, nil, nil, nil))},
+		{"client gateway", "store", constructorErr(NewClientGatewayHandler(gatewayManager, nil, nil, nil))},
+		{"client gateway", "store.LiveStore", constructorErr(NewClientGatewayHandler(gatewayManager, config, nil, nil))},
 		{"config", "manager", constructorErr(NewConfigHandler(nil, config))},
 		{"config", "store", constructorErr(NewConfigHandler(configManager, nil))},
 		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, config))},

@@ -541,6 +541,31 @@ func TestRevokeOAuth2RefreshTokensByFamilyID(t *testing.T) {
 	assert.Equal(t, "fam-2", survivor.FamilyID)
 }
 
+// TestOAuth2RefreshTokenFamilyActive pins the sign-in read: a family is active while one of its
+// refresh tokens is not revoked, and has ended once all are revoked or when it has no rows.
+func TestOAuth2RefreshTokenFamilyActive(t *testing.T) {
+	s := setupOAuth2TestStore(t)
+	ctx := context.Background()
+	require.NoError(t, s.DB().Create(makeRefreshToken("a", "fam-1", "c", "ha")).Error)
+	require.NoError(t, s.DB().Create(makeRefreshToken("b", "fam-1", "c", "hb")).Error)
+
+	active, err := s.OAuth2RefreshTokenFamilyActive(ctx, "fam-1")
+	require.NoError(t, err)
+	assert.True(t, active)
+	active, err = s.OAuth2RefreshTokenFamilyActive(ctx, "fam-missing")
+	require.NoError(t, err)
+	assert.False(t, active, "a family with no rows has ended")
+
+	_, err = s.RevokeOAuth2RefreshTokensByFamilyID(ctx, "fam-1")
+	require.NoError(t, err)
+	active, err = s.OAuth2RefreshTokenFamilyActive(ctx, "fam-1")
+	require.NoError(t, err)
+	assert.False(t, active)
+	n, err := s.RevokeOAuth2RefreshTokensByFamilyID(ctx, "fam-missing")
+	require.NoError(t, err)
+	assert.Zero(t, n, "revoking a family with no rows revokes nothing")
+}
+
 func TestSweepOAuth2RefreshTokens(t *testing.T) {
 	s := setupOAuth2TestStore(t)
 	ctx := context.Background()

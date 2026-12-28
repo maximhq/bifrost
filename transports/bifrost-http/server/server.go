@@ -1487,6 +1487,16 @@ func (s *BifrostHTTPServer) EvictOauthTokenCacheByID(ctx context.Context, tokenI
 	s.Config.OAuthProvider.EvictUserTokenByID(tokenID)
 }
 
+// EvictGatewaySignIn drops what this process holds for one gateway sign-in after a sign-out revoked
+// its grant family, so the access tokens it issued are checked against the config store again. A
+// clustered deployment overrides this to also notify peers.
+func (s *BifrostHTTPServer) EvictGatewaySignIn(ctx context.Context, familyID string) {
+	if s.Config == nil || s.Config.LiveStore == nil {
+		return
+	}
+	s.Config.EvictGatewaySignIn(familyID)
+}
+
 // EvictOauthTokenCacheByMCPClient drops every cached per-user MCP OAuth
 // access token bound to the given MCP client from the in-memory cache. A
 // clustered deployment overrides this to also notify peers.
@@ -3222,7 +3232,7 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	// and every bearer check resolves its virtual key from the live store. The sign-in,
 	// settings and telemetry routes are public by protocol or bearer-authenticated
 	// by the handler itself, so they take no middleware.
-	if h, ok := CreateHandler(handlers.NewClientGatewayHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)); ok {
+	if h, ok := CreateHandler(handlers.NewClientGatewayHandler(s, s.Config, s.TempTokens, s.OAuth2IdentityResolver)); ok {
 		s.ClientGatewayHandler = h
 		h.RegisterRoutes(s.Router)
 		h.RegisterInferenceRoutes(s.Router, s.Client, s, s.InferenceAuthStart, middlewares...)

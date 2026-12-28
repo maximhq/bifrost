@@ -830,6 +830,7 @@ type Config struct {
 	// decrypt per request, through one invalidation point. It is a live-store
 	// cache with one entry, created by AttachLiveStore. See GetOAuth2SigningKey.
 	oauth2SigningKey *livestore.Cache[string, *configstoreTables.OAuth2SigningKey]
+	gatewaySignIns   *livestore.Cache[gatewaySignInRequest, gatewaySignIn] // sign-ins a gateway confirmed or found ended, by grant family; see GatewaySignInLive
 
 	// boot holds the configuration LoadConfig assembles, until loadLiveStore has loaded the live
 	// store and drops it.

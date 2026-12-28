@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -44,8 +45,9 @@ func mcpJWTPublicKey(signingKey *configtables.OAuth2SigningKey) (*rsa.PublicKey,
 // jwtMCPClaims are the custom claims embedded in Bifrost-issued /mcp JWTs.
 type jwtMCPClaims struct {
 	jwt.RegisteredClaims
-	BfMode string `json:"bf_mode"` // user | vk | session
-	Scope  string `json:"scope"`
+	BfMode   string `json:"bf_mode"` // user | vk | session
+	Scope    string `json:"scope"`
+	FamilyID string `json:"bf_fid,omitempty"` // refresh-token family of a grant's access token; empty for extension grants and older tokens
 }
 
 // public returns the claims an MCPTokenValidator or VerifyBifrostToken caller
@@ -73,7 +75,7 @@ func extraClaims(rawToken string) map[string]any {
 	if dec.Decode(&all) != nil {
 		return nil
 	}
-	for _, name := range []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "bf_mode", "scope"} {
+	for _, name := range []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "bf_mode", "scope", "bf_fid"} {
 		delete(all, name)
 	}
 	if len(all) == 0 {
@@ -127,6 +129,21 @@ func (e oauth2TokenRejection) Unwrap() []error { return []error{e.err, errOAuth2
 // signing key (typically from a process-lifetime cache) so verification need
 // not read it per request.
 func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string) (*jwtMCPClaims, error) {
+	return verifyBifrostJWTFor(ctx, rawToken, store, signingKey, resource, false)
+}
+
+// verifyBifrostJWTIgnoringExpiry is verifyBifrostJWT with the time claims (exp,
+// iat, nbf) not checked: signature, algorithm, key id, issuer and audience still
+// are. Only sign-out uses it, so an access token that has expired still names the
+// sign-in to end; it must never authorize a request.
+func verifyBifrostJWTIgnoringExpiry(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string) (*jwtMCPClaims, error) {
+	return verifyBifrostJWTFor(ctx, rawToken, store, signingKey, resource, true)
+}
+
+// verifyBifrostJWTFor is the shared body of verifyBifrostJWT and
+// verifyBifrostJWTIgnoringExpiry; ignoreExpiry permits a past exp and checks every
+// other time claim as usual.
+func verifyBifrostJWTFor(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Config, signingKey *configtables.OAuth2SigningKey, resource string, ignoreExpiry bool) (*jwtMCPClaims, error) {
 	if signingKey == nil {
 		return nil, fmt.Errorf("signing key unavailable")
 	}
@@ -142,6 +159,17 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 	// token from any of them is honoured on every hostname.
 	selected := oauth2IssuerURL(ctx, store)
 
+	// Accept exactly the algorithm we issue. The SigningMethodRSA type assertion
+	// below admits the whole RS family (RS256/384/512); pin to RS256 so
+	// verification matches issuance.
+	options := []jwt.ParserOption{jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()})}
+	if ignoreExpiry {
+		// The parser cannot skip exp alone, so its time checks are off here and
+		// checkTimeClaimsExceptExpiry runs them below, past exp permitted.
+		options = append(options, jwt.WithoutClaimsValidation())
+	} else {
+		options = append(options, jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+	}
 	claims := &jwtMCPClaims{}
 	tok, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
@@ -151,11 +179,7 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 			return nil, fmt.Errorf("unknown key id %q", kid)
 		}
 		return pubKey, nil
-	}, jwt.WithExpirationRequired(), jwt.WithIssuedAt(),
-		// Accept exactly the algorithm we issue. The SigningMethodRSA type
-		// assertion above admits the whole RS family (RS256/384/512); pin to
-		// RS256 so verification matches issuance.
-		jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
+	}, options...)
 	if err != nil {
 		return nil, oauth2TokenRejection{fmt.Errorf("invalid token: %w", err)}
 	}
@@ -166,6 +190,11 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 	// token we issue stamps one.
 	if claims.IssuedAt == nil {
 		return nil, oauth2TokenRejection{fmt.Errorf("token missing iat claim")}
+	}
+	if ignoreExpiry {
+		if err := checkTimeClaimsExceptExpiry(claims, time.Now()); err != nil {
+			return nil, oauth2TokenRejection{fmt.Errorf("invalid token: %w", err)}
+		}
 	}
 
 	if !oauth2IssuerAccepted(store, selected, claims.Issuer) {
@@ -185,6 +214,23 @@ func verifyBifrostJWT(ctx *fasthttp.RequestCtx, rawToken string, store *lib.Conf
 	}
 
 	return claims, nil
+}
+
+// checkTimeClaimsExceptExpiry runs the time checks the parser runs on a normal
+// verification, except that a past exp is permitted: exp must be present, and the
+// token must not be used before nbf or carry an iat later than now. iat presence
+// is checked by the caller.
+func checkTimeClaimsExceptExpiry(claims *jwtMCPClaims, now time.Time) error {
+	if claims.ExpiresAt == nil {
+		return fmt.Errorf("token missing exp claim")
+	}
+	if claims.NotBefore != nil && now.Before(claims.NotBefore.Time) {
+		return fmt.Errorf("token is not valid yet")
+	}
+	if claims.IssuedAt != nil && now.Before(claims.IssuedAt.Time) {
+		return fmt.Errorf("token used before issued")
+	}
+	return nil
 }
 
 // injectJWTContext sets the identity context keys from verified JWT claims,

@@ -47,6 +47,7 @@ const (
 	// guessing negligible (20^8 codes, each valid for 10 minutes).
 	clientGatewayDeviceAuthorizationLimit = 120
 	clientGatewayDeviceVerifyLimit        = 120
+	clientGatewayRevokeLimit              = 120
 	clientGatewayRateLimitWindow          = time.Minute
 )
 
@@ -140,6 +141,7 @@ func clientGatewayDeviceApprovedURL(issuer string) string {
 // The rate limiters, poll tracker and verified-token cache are shared by every
 // client gateway; token cache entries are keyed by audience, so they never cross.
 type ClientGatewayHandler struct {
+	manager          ClientGatewayManager
 	store            *lib.Config
 	live             *livestore.Store
 	issuance         *OAuth2IssuanceHandler
@@ -148,6 +150,7 @@ type ClientGatewayHandler struct {
 
 	deviceAuthLimiter *ipRateLimiter
 	verifyLimiter     *ipRateLimiter
+	revokeLimiter     *ipRateLimiter
 	polls             *devicePollTracker
 	tokens            *gatewayTokenCache
 	telemetry         *telemetryForwarder
@@ -158,6 +161,16 @@ type ClientGatewayHandler struct {
 	endpoints []*clientGatewayEndpoint
 }
 
+// ClientGatewayManager is what the client gateway handler needs from its server: making memory follow
+// a sign-out the handler wrote.
+type ClientGatewayManager interface {
+	// EvictGatewaySignIn drops what memory holds for the sign-in whose grant family is familyID,
+	// after a sign-out revoked its refresh tokens, so the access tokens it issued are checked against
+	// the config store again on their next use. A clustered deployment overrides it to also notify
+	// peers.
+	EvictGatewaySignIn(ctx context.Context, familyID string)
+}
+
 // clientGatewayEndpoint is one profile mounted on the shared handler.
 type clientGatewayEndpoint struct {
 	*ClientGatewayHandler
@@ -165,11 +178,14 @@ type clientGatewayEndpoint struct {
 }
 
 // NewClientGatewayHandler creates the client gateway handler for profiles, or
-// for every built-in profile when none are given. tempTokens and identityResolver
-// may each be nil. The sign-in limiters, the poll tracker and the verified-token
+// for every built-in profile when none are given. manager makes memory follow a
+// sign-out and is required; tempTokens and identityResolver may each be nil. The sign-in limiters, the poll tracker and the verified-token
 // cache keep their entries in tables of store's live store, which is required;
 // Close drops them, so a later handler on the same store can create them again.
-func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver, profiles ...ClientGatewayProfile) (*ClientGatewayHandler, error) {
+func NewClientGatewayHandler(manager ClientGatewayManager, store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver, profiles ...ClientGatewayProfile) (*ClientGatewayHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("client gateway", "manager")
+	}
 	if store == nil {
 		return nil, MissingDependency("client gateway", "store")
 	}
@@ -185,6 +201,7 @@ func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, i
 		return nil, fmt.Errorf("client gateway: %w", err)
 	}
 	h := &ClientGatewayHandler{
+		manager:          manager,
 		store:            store,
 		live:             live,
 		issuance:         issuance,
@@ -199,6 +216,10 @@ func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, i
 		return nil, h.failed(err)
 	}
 	h.tables = append(h.tables, clientGatewayDeviceVerifyWindowsTable)
+	if h.revokeLimiter, err = newIPRateLimiter(live, clientGatewayRevokeWindowsTable, clientGatewayRevokeLimit, clientGatewayRateLimitWindow); err != nil {
+		return nil, h.failed(err)
+	}
+	h.tables = append(h.tables, clientGatewayRevokeWindowsTable)
 	if h.polls, err = newDevicePollTracker(live); err != nil {
 		return nil, h.failed(err)
 	}
@@ -224,6 +245,7 @@ func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, i
 const (
 	clientGatewayDeviceAuthWindowsTable   = "client_gateway_device_authorization_windows"
 	clientGatewayDeviceVerifyWindowsTable = "client_gateway_device_verify_windows"
+	clientGatewayRevokeWindowsTable       = "client_gateway_revoke_windows"
 	clientGatewayTelemetryWindowsTable    = "client_gateway_telemetry_identity_windows"
 	clientGatewayDevicePollsTable         = "client_gateway_device_polls"
 	clientGatewayVerifiedTokensTable      = "client_gateway_verified_tokens"
@@ -579,10 +601,17 @@ func (ep *clientGatewayEndpoint) handleDeviceCodeGrant(ctx *fasthttp.RequestCtx,
 
 // --- POST {prefix}/oauth/revoke (RFC 7009) ---
 
-// handleRevoke runs on sign-out. A refresh token revokes its whole grant
-// family, which also stops the next refresh; access tokens are stateless JWTs
-// and simply expire. Per RFC 7009 §2.2 an unknown token is not an error, and a
-// token of another client is left alone.
+// handleRevoke runs on sign-out. Either token of a sign-in ends it: a refresh
+// token of this gateway's client, or an access token this gateway issued
+// (signature, issuer and audience verified, expiry not). The whole grant family
+// is revoked, which stops the next refresh and, through authenticate's sign-in
+// check, the access tokens already issued. The manager then drops the sign-in
+// from memory, deferred so it runs however the request ends; a process that does
+// not hear of it reads the family again within lib.GatewaySignInConfirmTTL. Per
+// RFC 7009 §2.2 an unknown token is not an error, and a token of another client
+// is left alone. Like the device endpoints, it answers clientGatewayRevokeLimit
+// requests per address per window, checked before the token lookup and the
+// signature check an unknown token costs.
 func (ep *clientGatewayEndpoint) handleRevoke(ctx *fasthttp.RequestCtx) {
 	if !ep.enabled() {
 		sendOAuthError(ctx, fasthttp.StatusNotFound, "not_found", ep.notEnabledMessage())
@@ -592,27 +621,62 @@ func (ep *clientGatewayEndpoint) handleRevoke(ctx *fasthttp.RequestCtx) {
 		sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "server_error", "config store unavailable")
 		return
 	}
+	if !ep.revokeLimiter.allow(ctx.RemoteIP().String(), time.Now()) {
+		ctx.Response.Header.Set("Retry-After", "60")
+		sendOAuthError(ctx, fasthttp.StatusTooManyRequests, "slow_down", "too many sign-out requests from this address; wait a minute and try again")
+		return
+	}
 	token := string(ctx.FormValue("token"))
 	if token == "" {
 		sendOAuthError(ctx, fasthttp.StatusBadRequest, "invalid_request", "token is required")
 		return
 	}
+	var familyID string
 	rt, err := ep.store.ConfigStore.GetOAuth2RefreshTokenByHash(ctx, hashSHA256Hex(token))
 	switch {
 	case errors.Is(err, configstore.ErrNotFound):
-		// An access token or an already-revoked refresh token: nothing to do.
+		// An access token, an already-revoked refresh token, or neither.
+		if familyID, err = ep.accessTokenFamily(ctx, token); err != nil {
+			sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "temporarily_unavailable", "failed to verify token")
+			return
+		}
 	case err != nil:
 		sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "temporarily_unavailable", "failed to look up token")
 		return
 	case rt.ClientID == ep.profile.ClientID():
-		revokedRows, err := ep.store.ConfigStore.RevokeOAuth2RefreshTokensByFamilyID(ctx, rt.FamilyID)
+		familyID = rt.FamilyID
+	}
+	if familyID != "" {
+		defer ep.manager.EvictGatewaySignIn(ctx, familyID)
+		revokedRows, err := ep.store.ConfigStore.RevokeOAuth2RefreshTokensByFamilyID(ctx, familyID)
 		if err != nil {
 			sendOAuthError(ctx, fasthttp.StatusServiceUnavailable, "temporarily_unavailable", "failed to revoke token")
 			return
 		}
-		logTokenEvent(ctx, "family.revoked", "reason=client_revoked family_id=%s refresh_token_id=%s revoked_rows=%d", rt.FamilyID, rt.ID, revokedRows)
+		logTokenEvent(ctx, "family.revoked", "reason=client_revoked family_id=%s revoked_rows=%d", familyID, revokedRows)
 	}
 	ctx.SetStatusCode(fasthttp.StatusOK)
+}
+
+// accessTokenFamily returns the grant family named by token when it is an
+// access token this gateway issued, expired or not; "" for any other token,
+// including one issued for another client's resource. Expiry is not checked
+// because a client signs out with whatever access token it last held, and an
+// expired one still names the sign-in to end. The error is set only when the
+// token could not be checked at all.
+func (ep *clientGatewayEndpoint) accessTokenFamily(ctx *fasthttp.RequestCtx, token string) (string, error) {
+	signingKey, err := ep.store.GetOAuth2SigningKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	claims, err := verifyBifrostJWTIgnoringExpiry(ctx, token, ep.store, signingKey, ep.resourceURL(ctx))
+	if errors.Is(err, errOAuth2TokenRejected) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return claims.FamilyID, nil
 }
 
 // --- POST /oauth2/device/verify ---
@@ -772,6 +836,19 @@ func (ep *clientGatewayEndpoint) authenticate(ctx *fasthttp.RequestCtx) (int, st
 	}
 	if claims.Subject == "" {
 		return fasthttp.StatusUnauthorized, "the gateway session is invalid; " + hint
+	}
+	// A sign-in's access token ends with its sign-in: the grant family it names must still hold a
+	// refresh token that is not revoked. Tokens with no family (extension grants, tokens issued
+	// before the claim existed) and stores that cannot say keep working until they expire.
+	if claims.FamilyID != "" {
+		live, _, err := ep.store.GatewaySignInLive(ctx, claims.FamilyID, schemas.MCPAuthMode(claims.BfMode), claims.Subject)
+		if err != nil {
+			logger.Error("%s gateway: failed to check the sign-in behind a token: %v", ep.profile.Name(), err)
+			return fasthttp.StatusServiceUnavailable, "failed to verify the gateway session"
+		}
+		if !live {
+			return fasthttp.StatusUnauthorized, "this gateway session has been signed out; " + hint
+		}
 	}
 
 	switch schemas.MCPAuthMode(claims.BfMode) {

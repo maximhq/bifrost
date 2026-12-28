@@ -158,7 +158,7 @@ func TestDropStaleMCPOAuthState(t *testing.T) {
 // TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker pins that shutdown drains the
 // client gateways even without a config store, where no OAuth2 sweep worker is started.
 func TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker(t *testing.T) {
-	gateways, err := handlers.NewClientGatewayHandler(libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
+	gateways, err := handlers.NewClientGatewayHandler(&BifrostHTTPServer{}, libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	require.NoError(t, err)
 	s := &BifrostHTTPServer{ClientGatewayHandler: gateways}
 	s.stopOAuth2Background()
@@ -174,4 +174,40 @@ func TestBifrostHTTPServer_IsMCPCredentialActionAllowedOnOthers(t *testing.T) {
 	for _, action := range []handlers.MCPCredentialAction{handlers.MCPCredentialActionRefresh, handlers.MCPCredentialActionRevoke} {
 		assert.True(t, s.IsMCPCredentialActionAllowedOnOthers(nil, action), "OSS base must allow action %s", action)
 	}
+}
+
+// signInReadStore answers the grant family read with live and counts the reads.
+type signInReadStore struct {
+	configstore.ConfigStore
+	reads int
+	live  bool
+}
+
+// OAuth2RefreshTokenFamilyActive counts the read and answers with s.live.
+func (s *signInReadStore) OAuth2RefreshTokenFamilyActive(context.Context, string) (bool, error) {
+	s.reads++
+	return s.live, nil
+}
+
+// TestEvictGatewaySignInDropsTheSignIn pins the server side of a gateway sign-out: the manager call
+// drops the sign-in from this process, so its next check reads the store, and a server without a
+// config does nothing.
+func TestEvictGatewaySignInDropsTheSignIn(t *testing.T) {
+	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	store := &signInReadStore{live: true}
+	cfg.ConfigStore = store
+	s := &BifrostHTTPServer{Config: cfg}
+	ctx := context.Background()
+	live, _, err := cfg.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+	require.NoError(t, err)
+	require.True(t, live)
+
+	store.live = false
+	s.EvictGatewaySignIn(ctx, "fam")
+	live, _, err = cfg.GatewaySignInLive(ctx, "fam", schemas.MCPAuthModeVK, "vk-1")
+	require.NoError(t, err)
+	assert.False(t, live, "the signed-out sign-in is read again")
+	assert.Equal(t, 2, store.reads)
+
+	(&BifrostHTTPServer{}).EvictGatewaySignIn(ctx, "fam")
 }
