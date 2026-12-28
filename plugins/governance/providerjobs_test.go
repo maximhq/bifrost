@@ -968,6 +968,24 @@ func TestPreLLMHookBindsObjectsReferencedInsideRequests(t *testing.T) {
 		allowed(t, presentCtx(mcpTestVKValue), withTool(map[string]interface{}{"type": "auto"}), "an empty automatic container names nothing")
 		allowed(t, emptyCtx(), withTool("container-other"), "a request that presented no key is unrestricted")
 	})
+	// A Responses shell tool runs in the same containers: an existing one named by container_id, or
+	// an automatic one seeded with file_ids.
+	t.Run("shell tool environment", func(t *testing.T) {
+		withShell := func(environment schemas.ResponsesToolShellEnvironment) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m", Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeShell, ResponsesToolShell: &schemas.ResponsesToolShell{Environment: &environment}}},
+			}}}
+		}
+		reference := func(id string) schemas.ResponsesToolShellEnvironment {
+			return schemas.ResponsesToolShellEnvironment{Type: "container_reference", ContainerID: new(id)}
+		}
+		refused(t, withShell(reference("container-other")), "container-other")
+		refused(t, withShell(schemas.ResponsesToolShellEnvironment{Type: "container_auto", FileIDs: []string{"file-own", "file-other"}}), "file-other")
+		allowed(t, presentCtx(mcpTestVKValue), withShell(reference("container-own")), "the creating key runs commands in its own container")
+		allowed(t, presentCtx(mcpTestVKValue), withShell(schemas.ResponsesToolShellEnvironment{Type: "container_auto", FileIDs: []string{"file-own"}}), "an automatic container seeded with own files")
+		allowed(t, presentCtx(mcpTestVKValue), withShell(schemas.ResponsesToolShellEnvironment{Type: "local"}), "a local environment names nothing")
+		allowed(t, emptyCtx(), withShell(reference("container-other")), "a request that presented no key is unrestricted")
+	})
 	// Gemini names an uploaded file by its URI (https://generativelanguage.googleapis.com/v1beta/files/<id>),
 	// which the GenAI route turns into a file or image URL. That URI is the file recorded as
 	// files/<id>, so it is checked like a file_id, and so are the URIs a cached content is created on.
@@ -1017,12 +1035,18 @@ func TestPreLLMHookBindsObjectsReferencedInsideRequests(t *testing.T) {
 		codeIn := func(container string) string {
 			return `{"model":"gpt-4o-mini","input":"x","tools":[{"type":"code_interpreter","container":` + container + `}]}`
 		}
+		shellIn := func(environment string) string {
+			return `{"model":"gpt-4o-mini","input":"x","tools":[{"type":"shell","environment":` + environment + `}]}`
+		}
 		geminiBody := func(uri string) string {
 			return `{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"` + uri + `","mimeType":"application/pdf"}}]}]}`
 		}
 		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", inputFile("file-other")), "file-other")
 		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", codeIn(`"container-other"`)), "container-other")
 		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", codeIn(`{"type":"auto","file_ids":["file-other"]}`)), "file-other")
+		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", shellIn(`{"type":"container_reference","container_id":"container-other"}`)), "container-other")
+		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", shellIn(`{"type":"container_auto","file_ids":["file-other"]}`)), "file-other")
+		allowed(t, presentCtx(mcpTestVKValue), pass(schemas.OpenAI, "POST", "/v1/responses", shellIn(`{"type":"container_reference","container_id":"container-own"}`)), "the creating key runs commands in its own container")
 		refused(t, pass(schemas.OpenAI, "GET", "/v1/files/file-other/content", ""), "file-other")
 		refused(t, pass(schemas.OpenAI, "GET", "/v1/containers/container-other/files", ""), "container-other")
 		refused(t, pass(schemas.Gemini, "POST", "/v1beta/models/gemini-2.5-flash:generateContent", geminiBody(geminiFiles+"g-other")), "files/g-other")
@@ -1043,6 +1067,7 @@ func TestPreLLMHookBindsObjectsReferencedInsideRequests(t *testing.T) {
 		// same name, so an escaped body is checked like the plain one.
 		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", `{"input":[{"content":[{"type":"input_file","file\u005fid":"file-other"}]}]}`), "file-other")
 		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", `{"input":"x","tools":[{"type":"code\u005finterpreter","container":"container-other"}]}`), "container-other")
+		refused(t, pass(schemas.OpenAI, "POST", "/v1/responses", `{"input":"x","tools":[{"type":"shell","environment":{"type":"container_reference","container\u005fid":"container-other"}}]}`), "container-other")
 		refused(t, pass(schemas.Gemini, "POST", "/v1beta/models/gemini-2.5-flash:generateContent", `{"contents":[{"parts":[{"fileData":{"file\u0055ri":"`+geminiFiles+`g-other"}}]}]}`), "files/g-other")
 		allowed(t, presentCtx(mcpTestVKValue), pass(schemas.OpenAI, "POST", "/v1/responses", inputFile("file-own")), "the creating key reads its own file")
 		allowed(t, presentCtx(mcpTestVKValue), pass(schemas.OpenAI, "GET", "/v1/files/file-own/content", ""), "the creating key downloads its own file")
@@ -1077,6 +1102,7 @@ func TestPreLLMHookBindsObjectsReferencedInsideRequests(t *testing.T) {
 		refused(t, inline(schemas.Gemini, map[string]any{"model": "m", "contents": []any{map[string]any{"parts": []any{map[string]any{"fileData": map[string]any{"fileUri": geminiFiles + "g-other"}}}}}}), "files/g-other")
 		refused(t, inline(schemas.OpenAI, map[string]any{"model": "m", "cached_content": "cachedContents/other"}), "cachedContents/other")
 		refused(t, inline(schemas.OpenAI, map[string]any{"model": "m", "input": []any{map[string]any{"content": []any{map[string]any{"type": "input_file", "file_id": "file-other"}}}}}), "file-other")
+		refused(t, inline(schemas.OpenAI, map[string]any{"model": "m", "tools": []any{map[string]any{"type": "shell", "environment": map[string]any{"type": "container_reference", "container_id": "container-other"}}}}), "container-other")
 		allowed(t, presentCtx(mcpTestVKValue), inline(schemas.OpenAI, map[string]any{"model": "m", "input": []any{map[string]any{"content": []any{map[string]any{"type": "input_file", "file_id": "file-own"}}}}}), "own files in inline items")
 	})
 	t.Run("container file addressed by its own id", func(t *testing.T) {
@@ -1185,6 +1211,40 @@ func TestPostLLMHookRecordsAutomaticContainers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "vk-mcp-stamp", owner("cntr_auto_second"), "the automatic container is recorded")
 	assert.Empty(t, owner("cntr_named_shared"), "the container the request named by id is not claimed")
+
+	// A shell tool asks for an automatic container with container_auto, and each shell_call in the
+	// response names the container it ran in.
+	shellTool := func(environment schemas.ResponsesToolShellEnvironment) schemas.ResponsesTool {
+		return schemas.ResponsesTool{Type: schemas.ResponsesToolTypeShell, ResponsesToolShell: &schemas.ResponsesToolShell{Environment: &environment}}
+	}
+	shellCallType := schemas.ResponsesMessageTypeShellCall
+	shellCall := func(container string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: &shellCallType, ResponsesToolMessage: &schemas.ResponsesToolMessage{ResponsesShellCall: &schemas.ResponsesShellCall{
+			Environment: &schemas.ResponsesShellCallEnvironment{Type: "container_reference", ContainerID: new(container)}}}}
+	}
+	runTools := func(t *testing.T, tools []schemas.ResponsesTool, output ...schemas.ResponsesMessage) {
+		t.Helper()
+		ctx := presentCtx(mcpTestVKValue)
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "m", Params: &schemas.ResponsesParameters{Tools: tools}}})
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit)
+		_, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Output:      output,
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesRequest, Provider: schemas.OpenAI}}}, nil)
+		require.NoError(t, err)
+	}
+	runTools(t, []schemas.ResponsesTool{shellTool(schemas.ResponsesToolShellEnvironment{Type: "container_auto"})}, shellCall("cntr_shell_auto"))
+	assert.Equal(t, "vk-mcp-stamp", owner("cntr_shell_auto"), "the automatic shell container belongs to the key that asked for it")
+
+	runTools(t, []schemas.ResponsesTool{shellTool(schemas.ResponsesToolShellEnvironment{Type: "container_reference", ContainerID: new("cntr_shell_existing")})}, shellCall("cntr_shell_existing"))
+	assert.Empty(t, owner("cntr_shell_existing"), "a container named by container_id is not claimed by using it")
+
+	runTools(t, []schemas.ResponsesTool{
+		{Type: schemas.ResponsesToolTypeCodeInterpreter, ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Container: map[string]interface{}{"type": "auto"}}},
+		shellTool(schemas.ResponsesToolShellEnvironment{Type: "container_reference", ContainerID: new("cntr_shell_named")}),
+	}, call("cntr_auto_third"), shellCall("cntr_shell_named"))
+	assert.Equal(t, "vk-mcp-stamp", owner("cntr_auto_third"), "the automatic container is recorded")
+	assert.Empty(t, owner("cntr_shell_named"), "the container the shell tool named by container_id is not claimed")
 }
 
 // A custom provider built on the same upstream as a standard one addresses the same objects: an
@@ -1434,10 +1494,15 @@ func BenchmarkPreLLMHookProviderObjectChecks(b *testing.B) {
 			return &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Method: "POST", Path: "/v1/responses",
 				Body: []byte(`{"model":"gpt-4o","input":[{"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_file","file_id":"file-bench"}]}]}`)}}
 		},
+		"responses_shell_container": func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeShell, ResponsesToolShell: &schemas.ResponsesToolShell{Environment: &schemas.ResponsesToolShellEnvironment{Type: "container_reference", ContainerID: new("cntr_bench")}}}},
+			}}}
+		},
 	}
 	// "on" is the default and runs every check; "off" is client.enforce_vk_object_ownership: false.
 	for _, mode := range []string{"off", "on"} {
-		for _, name := range []string{"chat_no_references", "file_retrieve", "passthrough_no_references", "passthrough_responses_body"} {
+		for _, name := range []string{"chat_no_references", "file_retrieve", "passthrough_no_references", "passthrough_responses_body", "responses_shell_container"} {
 			build := cases[name]
 			b.Run(mode+"/"+name, func(b *testing.B) {
 				enforced = mode == "on"
