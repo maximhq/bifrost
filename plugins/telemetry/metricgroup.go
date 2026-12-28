@@ -487,3 +487,98 @@ func (s *groupSeries) Write(out *dto.Metric) error {
 	out.Histogram = hist
 	return nil
 }
+
+// DeletePartialMatch removes every series of the group whose labels hold the given values, and
+// returns how many records went. A group keeps one record per label combination for all its
+// metrics, so the whole record goes, not only this metric's series; a caller deleting by a
+// label every metric of the group has gets what it asks for from any one of them.
+func (c *groupCounter) DeletePartialMatch(match prometheus.Labels) int {
+	return c.m.group.deleteMatching(match)
+}
+
+// DeletePartialMatch is groupCounter.DeletePartialMatch for a histogram.
+func (h *groupHistogram) DeletePartialMatch(match prometheus.Labels) int {
+	return h.m.group.deleteMatching(match)
+}
+
+// deleteMatching drops every record whose label values equal match. A label the group does not
+// have matches nothing. A writer that already holds a removed record's slots keeps writing into
+// them unseen, as with a client_golang vector.
+func (g *metricGroup) deleteMatching(match prometheus.Labels) int {
+	type want struct {
+		index int
+		value string
+	}
+	var wants []want
+	for name, value := range match {
+		i := slices.Index(g.labels, name)
+		if i < 0 {
+			return 0
+		}
+		wants = append(wants, want{i, value})
+	}
+	if len(wants) == 0 {
+		return 0
+	}
+	return g.deleteWhere(func(values []string) bool {
+		for _, w := range wants {
+			if values[w.index] != w.value {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// deleteLabelValues drops every record whose value of the named label is in set, in one walk of
+// the group however many values the set holds.
+func (g *metricGroup) deleteLabelValues(name string, set map[string]struct{}) int {
+	i := slices.Index(g.labels, name)
+	if i < 0 || len(set) == 0 {
+		return 0
+	}
+	return g.deleteWhere(func(values []string) bool {
+		_, ok := set[values[i]]
+		return ok
+	})
+}
+
+// deleteWhere drops every record whose label values match reports true for, and returns how many
+// went. The slice match receives is reused between calls.
+func (g *metricGroup) deleteWhere(match func(values []string) bool) int {
+	deleted := 0
+	dst := make([]string, len(g.labels))
+	matches := func(r *groupRecord) bool {
+		r.values(g, dst)
+		return match(dst)
+	}
+	for i := range g.shards {
+		shard := &g.shards[i]
+		shard.mu.Lock()
+		for h, head := range shard.records {
+			var kept, tail *groupRecord
+			for r := head; r != nil; r = r.next {
+				if matches(r) {
+					deleted++
+					continue
+				}
+				if tail == nil {
+					kept = r
+				} else {
+					tail.next = r
+				}
+				tail = r
+			}
+			if tail != nil {
+				tail.next = nil
+			}
+			if kept == nil {
+				delete(shard.records, h)
+			} else if kept != head {
+				shard.records[h] = kept
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return deleted
+}

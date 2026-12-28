@@ -201,6 +201,63 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "and its budget went with it")
 }
 
+func TestVirtualKeyMetricRemovedWithGovernanceKey(t *testing.T) {
+	server, _ := governedServer(t)
+	ctx := context.Background()
+	const keyID = "temporary"
+	storeTestVirtualKey(t, server, keyID, "short-lived", "sk-bf-temporary")
+	require.NoError(t, server.ReloadVirtualKey(ctx, keyID))
+
+	plugin, err := loadBuiltinPlugin(ctx, telemetry.PluginName, map[string]any{"virtual_key_labels_enabled": true}, server.Config)
+	require.NoError(t, err)
+	metrics := plugin.(*telemetry.PrometheusPlugin)
+	t.Cleanup(func() { require.NoError(t, metrics.Cleanup()) })
+	// The metric's declared label order: the bounded enrichment dimensions, key labels included.
+	var values []string
+	for _, name := range schemas.MetricSafeEnrichmentDimNames() {
+		switch name {
+		case "virtual_key_id":
+			values = append(values, keyID)
+		case "virtual_key_name":
+			values = append(values, "short-lived")
+		default:
+			values = append(values, "")
+		}
+	}
+	metrics.UpstreamRequestsTotal.WithLabelValues(values...).Inc()
+	require.True(t, hasKeySeries(t, metrics, keyID), "the registry holds the key's series before it is deleted")
+
+	require.NoError(t, server.Config.ConfigStore.DeleteVirtualKey(ctx, keyID))
+	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
+	// The plugin is still running, so only the delete worker can have removed the series; the
+	// shutdown sweep registered with t.Cleanup above runs after this assertion.
+	deadline := time.Now().Add(5 * time.Second)
+	for hasKeySeries(t, metrics, keyID) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.False(t, hasKeySeries(t, metrics, keyID), "deleted virtual key still has a metric series")
+}
+
+// hasKeySeries reports whether the plugin's registry holds a series labelled with this key.
+func hasKeySeries(t *testing.T, metrics *telemetry.PrometheusPlugin, keyID string) bool {
+	t.Helper()
+	families, err := metrics.GetRegistry().Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "bifrost_upstream_requests_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "virtual_key_id" && label.GetValue() == keyID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
 // value resolves to the key's ID, a rotated key's previous value still resolves during its grace
 // period, an unknown value does not, and nothing resolves once the governance plugin is not loaded.

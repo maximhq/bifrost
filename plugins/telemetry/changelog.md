@@ -1,0 +1,1 @@
+- fix: drop a virtual key's Prometheus series when the key is deleted (thanks [@ngallodev](https://github.com/ngallodev)!)
