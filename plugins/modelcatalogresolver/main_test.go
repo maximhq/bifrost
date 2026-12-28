@@ -824,7 +824,7 @@ func customProvidersForTest(t *testing.T, custom map[schemas.ModelProvider]bool,
 	return providerConfigsForTest(t, configs)
 }
 
-func providerConfigsForTest(t *testing.T, custom map[schemas.ModelProvider]*schemas.CustomProviderConfig) *livestore.Store {
+func providerConfigsForTest(t testing.TB, custom map[schemas.ModelProvider]*schemas.CustomProviderConfig) *livestore.Store {
 	t.Helper()
 	store, err := livestore.New()
 	if err != nil {
@@ -1004,6 +1004,49 @@ func TestKeySelectionBypass(t *testing.T) {
 			}
 		}
 	})
+}
+
+// BenchmarkPreRequestHookDecisionCandidates measures the hook on a bare model two providers list:
+// a decision request checks both providers' keys, the chat request is the control that skips it.
+// Each iteration includes building the request and its context, which the hook writes to.
+func BenchmarkPreRequestHookDecisionCandidates(b *testing.B) {
+	const model = "shared-model"
+	decision := func() *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.DecisionRequest, DecisionRequest: &schemas.BifrostDecisionRequest{Model: model}}
+	}
+	chat := func() *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Model: model}}
+	}
+	for _, bc := range []struct {
+		name       string
+		betaValue  string
+		newRequest func() *schemas.BifrostRequest
+	}{
+		{"decision/usable keys", "sk-test", decision},
+		{"decision/one blank key", "  ", decision},
+		{"chat/usable keys", "sk-test", chat},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			catalog := catalogForTest(b, nil)
+			configs := make(map[schemas.ModelProvider]*schemas.CustomProviderConfig, 2)
+			for prov, value := range map[schemas.ModelProvider]string{"alpha": "sk-test", "beta": bc.betaValue} {
+				keyID := string(prov) + "-key"
+				catalog.SetKeyConfigForProvider(prov, []schemas.Key{{ID: keyID, Value: schemas.SecretVar{Val: value}, Models: schemas.WhiteList{"*"}}})
+				catalog.UpsertLive(prov, keyID, false, []string{model})
+				configs[prov] = &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}
+			}
+			plugin, err := Init(catalog, providerConfigsForTest(b, configs), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := plugin.PreRequestHook(newTestContext(), bc.newRequest()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // withCredentials returns keys with a value set on each one that leaves it out.

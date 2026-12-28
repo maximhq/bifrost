@@ -42013,6 +42013,2165 @@
       ]
     },
     {
+      "name": "A provider whose only key has a blank credential is not a bare decision model's candidate",
+      "description": "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna, and B's only key has a whitespace-only value, which key selection skips. The bare alias is not ambiguous: A serves it on every decision route. Once B's key gets a usable value the same request is refused with a 400 naming both on every route, since neither is a route's own provider, and with the value blank again A serves (#10268).",
+      "item": [
+        {
+          "id": "rt-decisions-blank-key-candidate-01-add-provider",
+          "name": "01. add provider [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "pm.test(\"01. add provider [decisions-blank-key-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-decisions-blank-key-candidate-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-02-add-key",
+          "name": "02. add key ka [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "pm.test(\"02. add key ka [decisions-blank-key-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-blank-key-candidate-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-blank-key-candidate-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"ka-{{run_id}}\",\"name\":\"catwiring-rt-decisions-blank-key-candidate-ka-{{run_id}}\",\"models\":[\"catwiring-dbk-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-dbk-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-03-add-provider",
+          "name": "03. add provider (b) [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "pm.test(\"03. add provider (b) [decisions-blank-key-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-04-add-key",
+          "name": "04. add key kb (b) [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "pm.test(\"04. add key kb (b) [decisions-blank-key-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-decisions-blank-key-candidate-kb-{{run_id}}\",\"models\":[\"catwiring-dbk-{{run_id}}\"],\"enabled\":true,\"value\":\"   \",\"aliases\":{\"catwiring-dbk-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id');",
+                  "  var expected = [\"catwiring-dbk-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [decisions-blank-key-candidate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [decisions-blank-key-candidate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-decisions-blank-key-candidate-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-decisions-blank-key-candidate-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-06-await-catalog",
+          "name": "06. wait for the catalog to list b's models [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id');",
+                  "  var expected = [\"catwiring-dbk-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list b's models [decisions-blank-key-candidate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list b's models [decisions-blank-key-candidate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-07-route",
+          "name": "07. /v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. /v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-08-route",
+          "name": "08. /openai/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. /openai/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-09-route",
+          "name": "09. /typesafe/v1/systemone with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number' || body.answers.is_frustrated.noul < 0 || body.answers.is_frustrated.noul > 1) { throw new Error('not one noul answer with a noul in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. /typesafe/v1/systemone with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/typesafe/v1/systemone",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"state\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":{\"is_frustrated\":{\"type\":\"noul\",\"instructions\":\"Is the customer frustrated?\"}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-10-route",
+          "name": "10. /openai/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. /openai/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-11-route",
+          "name": "11. /langchain/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /langchain/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-12-route",
+          "name": "12. /langchain/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. /langchain/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-13-route",
+          "name": "13. /litellm/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. /litellm/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-14-route",
+          "name": "14. /litellm/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"14. /litellm/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-15-route",
+          "name": "15. /pydanticai/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"15. /pydanticai/v1/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-16-route",
+          "name": "16. /pydanticai/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"16. /pydanticai/decisions with B's key blank: B is not a candidate, A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-17-update-key",
+          "name": "17. give B's key a usable value [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "pm.test(\"17. give B's key a usable value [decisions-blank-key-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}/keys/kb-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}",
+                "keys",
+                "kb-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-decisions-blank-key-candidate-kb-{{run_id}}\",\"models\":[\"catwiring-dbk-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-dbk-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-18-route",
+          "name": "18. /v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"18. /v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-19-route",
+          "name": "19. /openai/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"19. /openai/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-20-route",
+          "name": "20. /typesafe/v1/systemone with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.detail && body.detail.message) || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "  var errorType = body.detail && body.detail.error_type;",
+                  "  if (errorType !== \"api_error\") { throw new Error('detail.error_type=' + errorType + ' expected api_error'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"20. /typesafe/v1/systemone with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/typesafe/v1/systemone",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"state\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":{\"is_frustrated\":{\"type\":\"noul\",\"instructions\":\"Is the customer frustrated?\"}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-21-route",
+          "name": "21. /openai/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"21. /openai/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-22-route",
+          "name": "22. /langchain/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"22. /langchain/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-23-route",
+          "name": "23. /langchain/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"23. /langchain/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-24-route",
+          "name": "24. /litellm/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"24. /litellm/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-25-route",
+          "name": "25. /litellm/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"25. /litellm/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-26-route",
+          "name": "26. /pydanticai/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"26. /pydanticai/v1/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-27-route",
+          "name": "27. /pydanticai/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dbk-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-blank-key-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"27. /pydanticai/decisions with B's key usable: refused with 400 naming both [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-28-update-key",
+          "name": "28. blank B's key again [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "pm.test(\"28. blank B's key again [decisions-blank-key-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}/keys/kb-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}",
+                "keys",
+                "kb-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-decisions-blank-key-candidate-kb-{{run_id}}\",\"models\":[\"catwiring-dbk-{{run_id}}\"],\"enabled\":true,\"value\":\"   \",\"aliases\":{\"catwiring-dbk-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-29-route",
+          "name": "29. /v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"29. /v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-30-route",
+          "name": "30. /openai/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"30. /openai/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-31-route",
+          "name": "31. /typesafe/v1/systemone with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number' || body.answers.is_frustrated.noul < 0 || body.answers.is_frustrated.noul > 1) { throw new Error('not one noul answer with a noul in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"31. /typesafe/v1/systemone with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/typesafe/v1/systemone",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"state\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":{\"is_frustrated\":{\"type\":\"noul\",\"instructions\":\"Is the customer frustrated?\"}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-32-route",
+          "name": "32. /openai/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"32. /openai/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-33-route",
+          "name": "33. /langchain/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"33. /langchain/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-34-route",
+          "name": "34. /langchain/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"34. /langchain/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-35-route",
+          "name": "35. /litellm/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"35. /litellm/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-36-route",
+          "name": "36. /litellm/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"36. /litellm/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-37-route",
+          "name": "37. /pydanticai/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"37. /pydanticai/v1/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-blank-key-candidate-38-route",
+          "name": "38. /pydanticai/decisions with B's key blank again: A serves [decisions-blank-key-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-blank-key-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-blank-key-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-blank-key-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"38. /pydanticai/decisions with B's key blank again: A serves [decisions-blank-key-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dbk-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-decisions-blank-key-candidate-cleanup-provider-self",
+              "name": "cleanup: delete provider [decisions-blank-key-candidate]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [decisions-blank-key-candidate]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-blank-key-candidate-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-decisions-blank-key-candidate-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-decisions-blank-key-candidate-cleanup-provider-b",
+              "name": "cleanup: delete provider b [decisions-blank-key-candidate]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider b [decisions-blank-key-candidate]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-decisions-blank-key-candidate-b-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "/typesafe/v1/systemone serves a bare decision model by typesafe when typesafe is a candidate",
       "description": "The standard typesafe provider maps a run-scoped alias to jev-1.13.0 and a run-scoped OpenAI-backed provider B maps it to gpt-6-luna. On /typesafe/v1/systemone the route's own provider is a candidate, so typesafe's key serves the bare alias as the primary attempt; on /v1/decisions, which names no provider, the same request is refused with a 400 naming both. Serial-only (global provider) (#10009).",
       "item": [

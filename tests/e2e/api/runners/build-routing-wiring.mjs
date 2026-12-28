@@ -126,9 +126,9 @@ const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 // --------------------------------------------------------------------------- //
 
 // batchS3Config is a Bedrock key's batch_s3_config (bucket list, allow_any_bucket), merged into the
-// provider's bedrock_key_config.
-function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier, batchS3Config } = {}) {
-  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier, batchS3Config };
+// provider's bedrock_key_config. blankValue stores a whitespace-only credential.
+function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, blankValue = false, serviceTier, batchS3Config } = {}) {
+  return { id, models, blacklisted, enabled, aliases, weight, badKey, blankValue, serviceTier, batchS3Config };
 }
 
 // Key names must be unique across all providers, so namespace by scenario + key
@@ -142,6 +142,9 @@ function keyBody(k, name, prov) {
     // (e.g. a 401), exercising the fallback path. The provider itself is real
     // and capable of the model — only the credential is broken.
     out.value = "sk-deadbeef-invalid-000";
+  } else if (k.blankValue) {
+    // The key API refuses an empty value but stores whitespace, which key selection treats as no credential.
+    out.value = "   ";
   } else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
   else out.value = `env.${prov.env}`;
   if (k.batchS3Config) {
@@ -1721,6 +1724,24 @@ const SCENARIOS = [
       ...decisionKeyRoutes({}, "kd", "kd", "virtual key ruling out B's key for the alias"),
       { type: "updateVK", providerConfigs: [vkProvider({ keyIds: ["kd"], weight: null }), vkProvider({ providerRef: "b", keyIds: ["kb"], weight: null })], expectStatus: 200, label: "grant each provider its decision key" },
       ...decisionKeyRoutes({}, "ambiguous", "kd", "virtual key granting both decision keys"),
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-blank-key-candidate",
+    title: "A provider whose only key has a blank credential is not a bare decision model's candidate",
+    description: "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna, and B's only key has a whitespace-only value, which key selection skips. The bare alias is not ambiguous: A serves it on every decision route. Once B's key gets a usable value the same request is refused with a 400 naming both on every route, since neither is a route's own provider, and with the value blank again A serves (#10268).",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dbk-{{run_id}}"], aliases: { "catwiring-dbk-{{run_id}}": "gpt-6-luna" } })] },
+      { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-dbk-{{run_id}}"], aliases: { "catwiring-dbk-{{run_id}}": "gpt-6-luna" }, blankValue: true })] },
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dbk-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with B's key blank: B is not a candidate, A serves` })),
+      { type: "updateKey", ref: "b", key: key({ id: "kb", models: ["catwiring-dbk-{{run_id}}"], aliases: { "catwiring-dbk-{{run_id}}": "gpt-6-luna" } }), label: "give B's key a usable value" },
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dbk-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dbk-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: `${DECISION_ROUTE_PATHS[endpoint]} with B's key usable: refused with 400 naming both` })),
+      { type: "updateKey", ref: "b", key: key({ id: "kb", models: ["catwiring-dbk-{{run_id}}"], aliases: { "catwiring-dbk-{{run_id}}": "gpt-6-luna" }, blankValue: true }), label: "blank B's key again" },
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dbk-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with B's key blank again: A serves` })),
       { type: "cleanup" },
     ],
   },
