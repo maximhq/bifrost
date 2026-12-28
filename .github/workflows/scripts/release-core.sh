@@ -64,7 +64,7 @@ fi
 # Create and push tag
 echo "🏷️ Creating tag: $TAG_NAME"
 git tag "$TAG_NAME" -m "Release core v$VERSION" -m "$CHANGELOG_BODY"
-git push origin "$TAG_NAME"
+bash .github/workflows/scripts/publish-tag.sh "$TAG_NAME"
 
 # Create GitHub release
 TITLE="Core v$VERSION"
