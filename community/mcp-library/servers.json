@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "GridRocket Relay",
+      "description": "Connect AI coding assistants to paired local Windows Delphi or Free Pascal compilers over a remote relay. List paired relays, inspect compiler versions and target platforms, upload source archives, trigger builds, inspect diagnostics, and retrieve build artifacts. Hosted remotely by Peacekeeper Enterprises, LLC; supports OAuth 2.1 or a Bearer relay tool token and requires a paired local connector.",
+      "category": "Developer Tools",
+      "connection_type": "http",
+      "connection_url": "https://gridrocket.dev/mcp/relay",
+      "auth_type": "oauth",
+      "docs_url": "https://gridrocket.dev/relay",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "gridrocket-relay",
+        "delphi",
+        "pascal",
+        "compiler",
+        "developer-tools"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/gridrocket-relay-mcp/main/assets/icon.png"
     }
   ]
 }
