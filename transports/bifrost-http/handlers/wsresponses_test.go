@@ -710,6 +710,49 @@ func sessionTurnKey(t testing.TB, h *WSResponsesHandler, fake *fakeOpenAIRespons
 	return fake.wsAuth[len(fake.wsAuth)-1]
 }
 
+func TestResponsesWSSessionWithGovernance(t *testing.T) {
+	virtualKey := func(name string, active bool) configstoreTables.TableVirtualKey {
+		return configstoreTables.TableVirtualKey{
+			ID: name, Name: name, Value: *schemas.NewSecretVar("sk-bf-" + name), IsActive: &active,
+			ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+		}
+	}
+	keys, err := (wsTwoKeyAccount{}).GetKeysForProvider(t.Context(), schemas.OpenAI)
+	require.NoError(t, err)
+	config := libtest.FileOnlyGovernance(t, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: keys}, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{virtualKey("alice", true), virtualKey("bob", true), virtualKey("disabled", false)},
+	})
+	plugin, err := governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
+	require.NoError(t, err)
+	fake := &fakeOpenAIResponses{}
+	sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
+	h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
+		LLMPlugins:      []schemas.LLMPlugin{plugin},
+		KeySelector:     alternatingKeySelector(),
+		SessionAffinity: bifrost.NewSessionAffinity(sessions, bifrost.NewNoOpLogger()),
+	})
+	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"shared-session"}}, virtualKey: "sk-bf-disabled"}
+	denied, messages := connect()
+	h.handleResponseCreate(denied, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, messages), `"type":"error"`)
+	require.Zero(t, sessions.Len(), "a denied turn must not bind a key")
+
+	turn := func(vk string) string {
+		t.Helper()
+		headers.virtualKey = vk
+		session, relayed := connect()
+		return sessionTurnKey(t, h, fake, session, relayed, headers)
+	}
+	alice := turn("sk-bf-alice")
+	assert.Equal(t, alice, turn("sk-bf-alice"), "a reconnect must reuse the bound key")
+	bob := turn("sk-bf-bob")
+	assert.NotEqual(t, alice, bob, "another virtual key must make its own pick")
+	assert.Equal(t, bob, turn("sk-bf-bob"))
+	assert.Equal(t, 2, sessions.Len())
+}
+
 // TestResponsesWSSessionSticksAcrossConnections: Codex opens a new WebSocket for a new process or
 // after a reconnect, and its replayed reasoning only decrypts on the key that minted it, so a
 // second connection carrying the same x-bf-session-id must land on the key the first one served
