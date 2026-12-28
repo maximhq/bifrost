@@ -210,7 +210,6 @@ var resourceRegistry = map[string]resourceDescriptor{
 	"access-profiles": {Description: "manage Enterprise access profiles", Actions: withActions(crudActions("/api/governance/access-profiles", "profile_id", client.AuthManagement), map[string]resourceAction{
 		"attach-roles": {Method: http.MethodPost, Path: "/api/governance/access-profiles/{profile_id}/roles", Arguments: []string{"profile-id"}, Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
 		"detach-role":  {Method: http.MethodDelete, Path: "/api/governance/access-profiles/{profile_id}/roles/{role_id}", Arguments: []string{"profile-id", "role-id"}, Auth: client.AuthManagement, Destructive: true},
-		"propagate":    {Method: http.MethodPost, Path: "/api/governance/access-profiles/{profile_id}/propagate", Arguments: []string{"profile-id"}, Auth: client.AuthManagement, AcceptsBody: true},
 		"clone":        {Method: http.MethodPost, Path: "/api/governance/access-profiles/{profile_id}/clone", Arguments: []string{"profile-id"}, Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
 		"activate":     {Method: http.MethodPut, Path: "/api/governance/access-profiles/{profile_id}/activate", Arguments: []string{"profile-id"}, Auth: client.AuthManagement},
 		"deactivate":   {Method: http.MethodPut, Path: "/api/governance/access-profiles/{profile_id}/deactivate", Arguments: []string{"profile-id"}, Auth: client.AuthManagement},

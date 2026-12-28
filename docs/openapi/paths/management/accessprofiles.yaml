@@ -391,60 +391,6 @@ access-profiles-clone:
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
-access-profiles-propagate:
-  post:
-    operationId: propagateAccessProfile
-    x-bifrost-destructive: true
-    x-mint:
-      metadata:
-        tag: Enterprise
-      content: |
-        <Note>
-          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
-        </Note>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `AccessProfiles:Create` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Propagate template changes to user copies
-    description: |
-      Pushes selected fields from the template to every user that holds a copy.
-      Use `dry_run: true` to preview the impact. By default, accumulated usage is preserved.
-    tags:
-      - Access Profiles
-    parameters:
-      - name: profile_id
-        in: path
-        required: true
-        schema:
-          type: integer
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '../../schemas/management/accessprofiles.yaml#/PropagateRequest'
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Propagation result.
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/accessprofiles.yaml#/PropagateResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
-        description: Profile not found
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
-
 access-profiles-roles:
   post:
     operationId: attachRolesToAccessProfile

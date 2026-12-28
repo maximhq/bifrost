@@ -786,8 +786,6 @@ var Catalog = []Operation{
 	{ID: "performOCR", Method: "POST", Path: "/v1/ocr", Summary: "Perform OCR", Tags: []string{"OCR"}, Deprecated: false},
 	{ID: "previewOpenAPISpec", Method: "POST", Path: "/api/mcp/openapi/preview", Summary: "Preview an OpenAPI spec as MCP tools", Tags: []string{"MCP"}, Deprecated: false},
 	{ID: "previewRelayUsage", Method: "POST", Path: "/api/relays/usage-preview", Summary: "Preview relay usage", Tags: []string{"Relays"}, Deprecated: false},
-	{ID: "propagateAccessProfile", Method: "POST", Path: "/api/governance/access-profiles/{profile_id}/propagate", Summary: "Propagate template changes to user copies", Tags: []string{"Access Profiles"}, Deprecated: false},
-	{ID: "propagateAccessProfileLegacy", Method: "POST", Path: "/api/access-profiles/{profile_id}/propagate", Summary: "Propagate template changes to user copies (deprecated path)", Tags: []string{"Access Profiles"}, Deprecated: true},
 	{ID: "pydanticaiAnthropicMessages", Method: "POST", Path: "/pydanticai/anthropic/v1/messages", Summary: "Create message (PydanticAI - Anthropic format)", Tags: []string{"PydanticAI Integration"}, Deprecated: false},
 	{ID: "pydanticaiBedrockConverse", Method: "POST", Path: "/pydanticai/bedrock/model/{modelId}/converse", Summary: "Converse with model (PydanticAI - Bedrock format)", Tags: []string{"PydanticAI Integration"}, Deprecated: false},
 	{ID: "pydanticaiBedrockConverseStream", Method: "POST", Path: "/pydanticai/bedrock/model/{modelId}/converse-stream", Summary: "Stream converse with model (PydanticAI - Bedrock format)", Tags: []string{"PydanticAI Integration"}, Deprecated: false},
