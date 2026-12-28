@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 
 const port = Number(process.env.PROVIDER_ERROR_FIXTURE_PORT || "8791");
@@ -57,6 +58,13 @@ const tierVector = (text) => {
 
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
+// upstream-marked is scripted by the request's text, so requests of one session on one model can end
+// differently: "FAIL" answers as upstream-503 does, anything else as upstream-ok. "HOLD=<name>" first
+// keeps the request waiting until the client <name> below is finished.
+behaviours["upstream-marked"] = (text) => ({
+	...behaviours[/\bFAIL\b/.test(text) ? "upstream-503" : "upstream-ok"](),
+	hold: /\bHOLD=([\w-]+)/.exec(text)?.[1],
+});
 // upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,
 // the content and a usage frame, then the body ends with no finish_reason and no [DONE]: a provider that
 // reported usage and then failed the turn. The datasheet below prices this model, so the cost the gateway
@@ -138,6 +146,78 @@ const responsesFor = (body, count) => {
 // Hit counters are keyed by the request body's model, so they must not inherit Object.prototype names.
 const hits = Object.create(null);
 
+// Clients the fixture runs for a collection, by name. Newman sends one request at a time and speaks no
+// WebSocket, so a case that needs a second request in flight, or a WebSocket to the gateway, has the
+// fixture send it:
+//   POST /__clients/<name>/start  {url, headers, body}: sends a request whose text carries "HOLD=<name>"
+//                                 and answers once it has reached upstream-marked, which holds it.
+//   POST /__clients/<name>/finish lets it go and answers with the response it got.
+//   POST /__clients/<name>/turn   {url, headers, event}: sends a Responses event on the client's WebSocket,
+//                                 opened by its first turn, and answers with the event that ended the turn.
+//   DELETE /__clients/<name>      lets the request go, or closes the WebSocket.
+const clients = new Map();
+
+const startClient = async (name, { url, headers, body }) => {
+	const arrived = Promise.withResolvers();
+	const released = Promise.withResolvers();
+	const response = fetch(url, { method: "POST", headers, body }).then(
+		async (res) => ({ status: res.status, headers: Object.fromEntries([...res.headers].filter(([name]) => name.startsWith("x-"))), body: await res.text() }),
+		(err) => ({ status: 502, body: errorBody(`the request failed: ${err.cause?.message || err.message}`, "fixture_error", "request_failed") }),
+	);
+	clients.set(name, { arrived: arrived.resolve, released: released.promise, close: released.resolve, response });
+	const early = await Promise.race([arrived.promise, response]);
+	if (early) return { status: 409, body: errorBody(`the request ended before it was held: ${early.status} ${early.body}`, "fixture_error", "not_held") };
+	return { status: 200, body: JSON.stringify({ data: [{ held: true }] }) };
+};
+
+const finishClient = (name) => {
+	const client = clients.get(name);
+	client.close();
+	clients.delete(name);
+	return client.response;
+};
+
+// exchange sends one message and resolves with the first event isEnd takes.
+const exchange = (ws, message, isEnd) =>
+	new Promise((resolve, reject) => {
+		const done = (settle, value) => {
+			clearTimeout(timer);
+			ws.removeEventListener("message", onMessage);
+			ws.removeEventListener("close", onClose);
+			settle(value);
+		};
+		const onMessage = ({ data }) => {
+			const event = JSON.parse(data);
+			if (isEnd(event)) done(resolve, event);
+		};
+		const onClose = () => done(reject, new Error("the WebSocket closed"));
+		const timer = setTimeout(() => done(reject, new Error("no answer within 15s")), 15000);
+		ws.addEventListener("message", onMessage);
+		ws.addEventListener("close", onClose);
+		ws.send(JSON.stringify(message));
+	});
+
+const clientTurn = async (name, { url, headers, event }) => {
+	try {
+		let ws = clients.get(name)?.ws;
+		if (!ws) {
+			ws = new WebSocket(url.replace(/^http/, "ws"), { headers });
+			await new Promise((resolve, reject) => {
+				ws.addEventListener("open", resolve, { once: true });
+				ws.addEventListener("error", (e) => reject(new Error(`the WebSocket did not open: ${e.message}`)), { once: true });
+			});
+			clients.set(name, { ws, close: () => ws.close() });
+		}
+		const end = await exchange(ws, event, (e) => e.type === "error" || /^response\.(completed|failed|incomplete)$/.test(e.type));
+		// The gateway relays a turn's last event before it records the turn, and reads the next message only
+		// after that. Its refusal of an unknown event is therefore the sign that the turn is recorded.
+		await exchange(ws, { type: "fixture.sync" }, (e) => e.type === "error" && JSON.stringify(e).includes("fixture.sync"));
+		return { status: 200, body: JSON.stringify(end) };
+	} catch (err) {
+		return { status: 502, body: errorBody(err.message, "fixture_error", "turn_failed") };
+	}
+};
+
 const server = http.createServer((req, res) => {
 	const path = new URL(req.url, "http://localhost").pathname;
 	const send = (status, headers, body) => {
@@ -162,6 +242,24 @@ const server = http.createServer((req, res) => {
 	}
 	if (req.method === "GET" && path === "/__hits") {
 		return send(200, {}, JSON.stringify({ data: [{ hits: { ...hits } }] }));
+	}
+	const [, clientName, action] = /^\/__clients\/([\w-]+)(?:\/(start|finish|turn))?$/.exec(path) || [];
+	if (clientName) {
+		if (req.method === "DELETE" && !action) {
+			clients.get(clientName)?.close();
+			return send(clients.delete(clientName) ? 200 : 404, {}, "{}");
+		}
+		if (req.method !== "POST" || !action || (action === "finish" && !clients.has(clientName))) {
+			return send(404, {}, errorBody(`no client ${clientName} to ${action}`, "fixture_error", "not_found"));
+		}
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", async () => {
+			const spec = action === "finish" ? null : JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			const answer = await { start: startClient, finish: finishClient, turn: clientTurn }[action](clientName, spec);
+			send(answer.status, answer.headers, answer.body);
+		});
+		return;
 	}
 	// Audio with no speech makes OpenAI answer a text, srt or vtt transcription with 200 and an empty or
 	// newline-only body. upstream-transcribe-empty answers "" and upstream-transcribe-newline answers "\n"; a
@@ -280,10 +378,11 @@ const server = http.createServer((req, res) => {
 				error: { type: "rate_limit_error", message: "slow down", code: "quota_exceeded" },
 			}));
 		}
-		// test-key is the only credential the fixture accepts. A request bearing any other key is refused
+		// test-key is the only credential the fixture accepts, with an optional "~<name>" that tells keys
+		// of one provider apart. A request bearing any other key is refused
 		// with 401 before its model is looked at, which is how a provider refuses a caller's direct key.
 		const auth = req.headers.authorization;
-		if (auth !== undefined && auth !== "Bearer test-key") {
+		if (auth !== undefined && auth.split("~")[0] !== "Bearer test-key") {
 			return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
 		}
 		if (path === "/v1/embeddings") {
@@ -374,7 +473,7 @@ const server = http.createServer((req, res) => {
 		if (!behaviour) {
 			return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
 		}
-		const r = behaviour();
+		const r = behaviour(JSON.stringify(parsed.messages ?? ""));
 		const answer = () => {
 			if (r.cut) {
 				if (parsed.stream !== true) {
@@ -406,8 +505,68 @@ const server = http.createServer((req, res) => {
 		if (r.delayMs) {
 			return setTimeout(answer, r.delayMs);
 		}
+		const holder = r.hold && clients.get(r.hold);
+		if (holder) {
+			holder.arrived();
+			return holder.released.then(answer);
+		}
 		answer();
 	});
+});
+
+// The Responses API's WebSocket mode, for upstream-marked's text: "FAIL" ends a turn in an error and
+// anything else completes it. Both answers name the key of the connection, which no HTTP answer
+// does, so a case can tell the key and that the gateway did not bridge the turn to HTTP. It reads whole text frames, which
+// is what the gateway sends.
+const responsesSocketAnswer = (text, key) => {
+	const event = JSON.parse(text);
+	if (event.type !== "response.create") {
+		return { type: "error", status: 400, error: { type: "invalid_request_error", code: "invalid_event", message: `unsupported event type: ${event.type}` } };
+	}
+	hits[event.model] = (hits[event.model] || 0) + 1;
+	if (/\bFAIL\b/.test(JSON.stringify(event.input))) {
+		return { type: "error", status: 500, error: { type: "server_error", code: "server_error", message: `WebSocket turn failed on ${key}` } };
+	}
+	return {
+		type: "response.completed",
+		sequence_number: 1,
+		response: { id: `resp_ws_${key}_${hits[event.model]}`, object: "response", created_at: 1, model: event.model, status: "completed", output: [], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } },
+	};
+};
+
+const frame = (opcode, payload) => {
+	const header = payload.length < 126 ? Buffer.from([0x80 | opcode, payload.length]) : Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 255]);
+	return Buffer.concat([header, payload]);
+};
+
+server.on("upgrade", (req, socket, head) => {
+	socket.on("error", () => {});
+	const [credential, key = "test-key"] = (req.headers.authorization || "").split("~");
+	if (new URL(req.url, "http://localhost").pathname !== "/v1/responses" || credential !== "Bearer test-key") {
+		return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+	}
+	const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+	let buffered = Buffer.alloc(0);
+	const read = (chunk) => {
+		buffered = Buffer.concat([buffered, chunk]);
+		while (buffered.length >= 2) {
+			const short = buffered[1] & 127;
+			const maskAt = short < 126 ? 2 : short === 126 ? 4 : 10;
+			if (buffered.length < maskAt + 4) return;
+			const length = short < 126 ? short : short === 126 ? buffered.readUInt16BE(2) : Number(buffered.readBigUInt64BE(2));
+			const end = maskAt + 4 + length;
+			if (buffered.length < end) return;
+			const opcode = buffered[0] & 15;
+			const payload = buffered.subarray(maskAt + 4, end).map((byte, i) => byte ^ buffered[maskAt + (i % 4)]);
+			buffered = buffered.subarray(end);
+			if (opcode === 1) socket.write(frame(1, Buffer.from(JSON.stringify(responsesSocketAnswer(Buffer.from(payload).toString("utf8"), key)))));
+			else if (opcode === 9) socket.write(frame(10, payload));
+			else if (opcode === 8) return socket.end(frame(8, payload));
+		}
+	};
+	socket.on("data", read);
+	read(head);
 });
 
 server.listen(port, "127.0.0.1", () => {

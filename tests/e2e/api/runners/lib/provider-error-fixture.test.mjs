@@ -38,6 +38,7 @@ async function startFixture(t) {
       assert.fail(`the fixture stopped answering (${err.cause?.code || err.message}): ${output}`);
     }
   };
+  post.base = `http://127.0.0.1:${port}`;
   return post;
 }
 
@@ -163,4 +164,32 @@ test("a rerank body that is not a JSON object is refused and the fixture keeps s
   const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
   assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
   assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
+});
+
+// A background client answers its start once upstream-marked holds its request and its finish with the
+// response, while other requests on the same model are answered in between.
+test("a background client's request is held until it is finished", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  const chat = (text) => ({ model: "upstream-marked~t", messages: [{ role: "user", content: text }] });
+  const start = (name, text) => post({ url: `${post.base}/v1/chat/completions`, headers: auth, body: JSON.stringify(chat(text)) }, `/__clients/${name}/start`);
+  assert.equal((await start("slow", "HOLD=slow FAIL")).status, 200);
+  assert.equal((await post(chat("hello"), undefined, auth)).status, 200, "another request is answered while one is held");
+  assert.equal((await post({}, "/__clients/slow/finish")).status, 503);
+  assert.equal((await post({}, "/__clients/slow/finish")).status, 404, "a finished client is gone");
+  assert.equal((await start("early", "hello")).status, 409, "a request that is not held is reported");
+});
+
+// The client's WebSocket turns against the fixture's own Responses WebSocket, whose refusal of an
+// unknown event is worded as the gateway's, including a message that needs a 16-bit frame length.
+test("a client's WebSocket turns complete or fail by their text", async (t) => {
+  const post = await startFixture(t);
+  const turn = async (input) => {
+    const res = await post({ url: `${post.base}/v1/responses`, headers: { Authorization: "Bearer test-key~k1" }, event: { type: "response.create", model: "upstream-marked~t", input } }, "/__clients/ws/turn");
+    return res.json();
+  };
+  assert.equal((await turn("hello")).response.id, "resp_ws_k1_1");
+  assert.equal((await turn("x".repeat(3000))).response.id, "resp_ws_k1_2");
+  assert.equal((await turn("FAIL")).error.message, "WebSocket turn failed on k1");
+  assert.equal((await turn("hello")).response.id, "resp_ws_k1_4", "the connection outlives a failed turn");
 });

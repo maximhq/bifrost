@@ -1,4 +1,4 @@
-- feat: livestore - `CompareAndDelete` removes a table entry only while it holds a given value, and `CompareAndSwapWithTTL` swaps with a TTL of its own [@Xytronix](https://github.com/Xytronix)
+- feat: livestore - `CompareAndDelete` removes a table entry only while it holds a given value, and `CompareAndSwapWithTTL` swaps with a TTL of its own (thanks [@Xytronix](https://github.com/Xytronix)!)
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model

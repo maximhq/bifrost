@@ -10,7 +10,9 @@
 //
 // Every upstream is runners/provider-error-fixture.mjs, which the runner starts and passes as
 // {{fixture_url}}: a target model "upstream-ok~<tag>" answers, "upstream-503~<tag>" fails, and
-// "upstream-slow~<tag>" answers after 2s. The classifiers call it too, and a request whose text carries
+// "upstream-slow~<tag>" answers after 2s. "upstream-marked~<tag>" fails a request whose text carries
+// "FAIL". The fixture also sends what Newman cannot: a request held at the upstream while the
+// scenario's next steps run (background, finish) and turns on a WebSocket (wsTurn). The classifiers call it too, and a request whose text carries
 // "TIER=SIMPLE", "TIER=MEDIUM" or "TIER=COMPLEX" is that tier to every classifier, so the suite is
 // deterministic and needs no provider credentials. A fixture provider's catalog lists only the models
 // its key names, so each provider's key names every model its scenario uses.
@@ -65,6 +67,11 @@ const gateValue = (sid) => `${sid}-{{run_id}}`;
 const fixtureModel = (sid, kind, tag) => `upstream-${kind}~${sid}-${tag}`;
 // The collection variable a send's saveAs keeps the provider or key that served it in.
 const saveVar = (sid, name, field) => `mrsave_${sid}_${name}_${field}`;
+// The fixture client that sends a scenario's background request or holds its WebSocket.
+const clientURL = (sid, ref, ...action) => {
+  const path = ["__clients", nameSeg(sid, ref), ...action];
+  return { raw: `{{fixture_url}}/${path.join("/")}`, host: ["{{fixture_url}}"], path };
+};
 
 // --------------------------------------------------------------------------- //
 // Scenario authoring helpers
@@ -242,7 +249,7 @@ function expandScenario(sc) {
     return name;
   };
   // What the scenario created, in creation order, for the generated teardown.
-  const created = { providers: [], keys: [], routers: [], vks: [], teams: [], customers: [], directKeys: false };
+  const created = { providers: [], keys: [], routers: [], vks: [], teams: [], customers: [], clients: [], directKeys: false };
   const cleanupTarget = `cleanup: start [${sid}]`;
   let awaitedCatalog = false;
   let lastRequestVar = `reqid_${sid}`;
@@ -325,6 +332,10 @@ function expandScenario(sc) {
     if (step.fallbacks) body.fallbacks = step.fallbacks.map((f) => fallbackBody(sid, f));
     return request("POST", url(path, step.query), body, headers);
   };
+
+  // What a fixture client needs to send req itself. {{...}} placeholders are resolved in the body that
+  // carries it.
+  const clientSpec = (req) => ({ url: req.url.raw, headers: Object.fromEntries(req.header.map((x) => [x.key, x.value])) });
 
   // The request id prerequest: a fresh x-request-id per request, kept so its log row can be read.
   const requestIdPrerequest = (varName) => [
@@ -467,7 +478,8 @@ function expandScenario(sc) {
           mutation(`add key ${k} to provider ${step.ref}`, "POST", ["api", "providers", nameSeg(sid, step.ref), "keys"], {
             id: nameSeg(sid, `${step.ref}-${k}`),
             name: nameSeg(sid, `${step.ref}-${k}`),
-            value: "test-key",
+            // The fixture reads the credential before "~" and names the rest in a WebSocket turn's answer.
+            value: `test-key~${step.ref}-${k}`,
             models: (step.keyModels || {})[k] || providerModels,
             weight: (step.keyWeights || {})[k] ?? 1,
           });
@@ -606,6 +618,45 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         items.push(item(nextId("send"), name, sendRequest({ ...step, as: varName }),
           events(requestIdPrerequest(varName), singleTest(name, sendAssertLines(step), cleanupTarget))));
+        break;
+      }
+      case "background": {
+        // Sends the request through the fixture and goes on once the upstream holds it. The steps up to
+        // the finish step of the same ref run while it is in flight.
+        awaitCatalog();
+        created.clients.push(step.ref);
+        const varName = `reqid_${sid}_${step.ref}`;
+        const name = uniq(step.label);
+        const req = sendRequest({ ...step, as: varName, text: `HOLD=${nameSeg(sid, step.ref)} ${step.text || "hello"}` });
+        items.push(item(nextId("background"), name, request("POST", clientURL(sid, step.ref, "start"), { ...clientSpec(req), body: req.body.raw }),
+          events(requestIdPrerequest(varName), singleTest(name, ["if (pm.response.code !== 200) { throw new Error('the request is not held: ' + pm.response.text()); }"], cleanupTarget))));
+        break;
+      }
+      case "finish": {
+        // Lets the background request go and judges its response as a send step does.
+        lastRequestVar = `reqid_${sid}_${step.ref}`;
+        const name = uniq(step.label);
+        items.push(item(nextId("finish"), name, request("POST", clientURL(sid, step.ref, "finish"), null), events(null, singleTest(name, sendAssertLines(step), cleanupTarget))));
+        break;
+      }
+      case "wsTurn": {
+        // One turn on the WebSocket conn, which its first turn opens, so only that turn's session and pin
+        // count. The turn must run on the upstream's own WebSocket, not over the HTTP bridge. Its events
+        // carry no routing_info, so the key is the one the upstream names in its answer.
+        awaitCatalog();
+        created.clients.push(step.conn);
+        const name = uniq(step.label);
+        const { failed, keyRef } = step.expect;
+        // The gateway gives every turn a request id of its own.
+        const { "x-request-id": _, ...headers } = clientSpec(sendRequest(step)).headers;
+        const spec = { url: "{{base_url}}/v1/responses", headers, event: { type: "response.create", model: step.model, input: step.text || "hello" } };
+        items.push(item(nextId("ws-turn"), name, request("POST", clientURL(sid, step.conn, "turn"), spec),
+          events(null, singleTest(name, [
+            "var event = JSON.parse(pm.response.text());",
+            `if (event.type !== '${failed ? "error" : "response.completed"}') { throw new Error('the turn ended in ' + pm.response.text()); }`,
+            `var answer = ${failed ? "String(event.error.message)" : "String(event.response.id)"};`,
+            `if (answer.indexOf('${failed ? "WebSocket turn failed on " : "resp_ws_"}${keyRef}') !== 0) { throw new Error('the turn did not run on ${keyRef} over the upstream WebSocket: ' + answer); }`,
+          ], cleanupTarget))));
         break;
       }
       case "distribution": {
@@ -870,10 +921,13 @@ function expandScenario(sc) {
   // Generated teardown: routers, then virtual keys, teams, customers and providers. Each delete
   // accepts 404, so a scenario that deleted something itself, or stopped early, still tears down.
   const teardown = [];
-  const del = (label, path) => {
+  const delAt = (label, target) => {
     const name = teardown.length === 0 ? cleanupTarget : `${label} [${sid}]`;
-    teardown.push(item(nextId("cleanup"), name, request("DELETE", url(path), null), events(null, cleanupTest(name))));
+    teardown.push(item(nextId("cleanup"), name, request("DELETE", target, null), events(null, cleanupTest(name))));
   };
+  const del = (label, path) => delAt(label, url(path));
+  // First, so no request is still held when its provider goes.
+  for (const ref of new Set(created.clients)) delAt(`cleanup: end client ${ref}`, clientURL(sid, ref));
   if (created.directKeys) {
     const name = teardown.length === 0 ? cleanupTarget : `cleanup: restore the client config [${sid}]`;
     teardown.push(item(nextId("cleanup"), name, { method: "PUT", header: [{ key: "Content-Type", value: "application/json" }], url: url(["api", "config"]), body: { mode: "raw", raw: `{{mrdk_restore_${sid}}}` } },
@@ -1654,6 +1708,74 @@ const SCENARIOS = [
         { type: "provider", ref: "a", readd: true },
         { type: "send", session: "s2", model: M, expect: { provider: "b" }, label: "session 2, turn 3: with a back, the session stays on b" },
         { type: "trail", has: [`Session stays on ${h.p("b")}/${M} for ${M}; routing proposed ${h.p("a")}/${M}`], label: "the turn without a bound b in its place" },
+        { type: "cleanup" },
+      ];
+    }),
+
+  // ----- Requests of one session that overlap, and WebSocket turns -------------- //
+  scenario("session-overlap-key", "A slow request leaves the session on the key a newer request bound",
+    "A request is still running on k1, the key its session is bound to, when another request of the session fails on k1 and a third binds k2. Whether the slow request then serves or fails, the session stays on k2. Unbound, the session would get k1, since k2 has weight 0.",
+    (h) => {
+      const M = h.m("marked", "m");
+      const model = h.route("a", M);
+      const overlap = (session, slow) => [
+        { type: "send", session, model, pinKeyRef: "a-k1", expect: { provider: "a", keyRef: "a-k1" }, label: `${session}: a request pinned to k1 binds the session to it` },
+        { type: "background", ref: `${session}-slow`, session, model, text: slow.text, label: `${session}: a slow request reaches the upstream` },
+        { type: "send", session, model, text: "FAIL", expect: { status: 503, errorSubstr: "service unavailable" }, label: `${session}: a second request fails, which drops the binding to k1` },
+        { type: "trail", has: [`Session reused key ${h.p("a-k1")} for ${model}`], label: `${session}: it had followed k1` },
+        { type: "send", session, model, pinKeyRef: "a-k2", expect: { provider: "a", keyRef: "a-k2" }, label: `${session}: a third request binds the session to k2` },
+        { type: "finish", ref: `${session}-slow`, expect: slow.expect, label: `${session}: the slow request ${slow.ends}` },
+        { type: "trail", has: [`Session reused key ${h.p("a-k1")} for ${model}`], label: `${session}: the slow request had followed k1` },
+        { type: "send", session, model, expect: { provider: "a", keyRef: "a-k2" }, label: `${session}: the next request stays on k2` },
+        { type: "trail", has: [`Session reused key ${h.p("a-k2")} for ${model}`], label: `${session}: because the session is still bound to it` },
+      ];
+      return [
+        { type: "provider", ref: "a", keys: ["k1", "k2"], keyWeights: { k2: 0 } },
+        ...overlap("s1", { ends: "serves on k1", expect: { provider: "a", keyRef: "a-k1" } }),
+        ...overlap("s2", { ends: "fails on k1", text: "FAIL", expect: { status: 503, errorSubstr: "service unavailable" } }),
+        { type: "cleanup" },
+      ];
+    }),
+
+  scenario("session-overlap-route", "A slow request leaves the session on the provider a newer request bound",
+    "A request is still running on provider a, which its session is bound to, when the router stops offering a and another request binds the session to b. The router then offers a first again, with b as its fallback. Whether the slow request serves or fails, the session stays on b.",
+    (h) => {
+      const M = h.m("marked", "m");
+      const overlap = (session, slow) => [
+        { type: "send", session, model: M, expect: { provider: "a" }, label: `${session}: a serves and the session binds it` },
+        { type: "background", ref: `${session}-slow`, session, model: M, text: slow.text, label: `${session}: a slow request reaches the upstream` },
+        { type: "targets", ref: "r", targets: [h.target("b", M)], fallbacks: [], label: `${session}: the router offers only b` },
+        { type: "send", session, model: M, expect: { provider: "b" }, label: `${session}: a second request binds the session to b` },
+        { type: "targets", ref: "r", targets: [h.target("a", M)], fallbacks: [`b/${M}`], label: `${session}: the router offers a first again` },
+        { type: "finish", ref: `${session}-slow`, expect: slow.expect, label: `${session}: the slow request ${slow.ends}` },
+        { type: "trail", has: [`Session stays on ${h.p("a")}/${M} for ${M}, which routing also proposed`], label: `${session}: the slow request had followed a` },
+        { type: "send", session, model: M, expect: { provider: "b", fallback: false }, label: `${session}: the next request stays on b` },
+        { type: "trail", has: [`Session stays on ${h.p("b")}/${M} for ${M}; routing proposed ${h.p("a")}/${M}`], label: `${session}: because the session is still bound to it` },
+      ];
+      return [
+        { type: "provider", ref: "a" },
+        { type: "provider", ref: "b" },
+        { type: "router", ref: "r", cel: h.gate(), priority: 10, targets: [h.target("a", M)], fallbacks: [`b/${M}`] },
+        ...overlap("s1", { ends: "serves on a", expect: { provider: "a", fallback: false } }),
+        ...overlap("s2", { ends: "fails on a and on its fallback", text: "FAIL", expect: { status: 503, errorSubstr: "service unavailable", headerProvider: "a" } }),
+        { type: "cleanup" },
+      ];
+    }),
+
+  scenario("websocket-session-key", "Responses turns on a WebSocket bind their session's key, follow it and drop it",
+    "A WebSocket turn pinned to k2 binds its session, so an HTTP request and the turns of a second connection run on k2, which has weight 0 and is never picked otherwise. When a later turn of the second connection fails, the session forgets k2 and the next request gets k1.",
+    (h) => {
+      const M = h.m("marked", "m");
+      const model = h.route("a", M);
+      return [
+        { type: "provider", ref: "a", keys: ["k1", "k2"], keyWeights: { k2: 0 } },
+        { type: "wsTurn", conn: "c1", session: "s1", model, pinKeyRef: "a-k2", expect: { keyRef: "a-k2" }, label: "a turn pinned to k2 is served" },
+        { type: "send", session: "s1", model, expect: { provider: "a", keyRef: "a-k2" }, label: "an HTTP request of the session follows the binding the turn wrote" },
+        { type: "wsTurn", conn: "c2", session: "s1", model, expect: { keyRef: "a-k2" }, label: "the first turn of a second connection follows it too" },
+        { type: "wsTurn", conn: "c2", session: "s1", model, expect: { keyRef: "a-k2" }, label: "its second turn stays on k2" },
+        { type: "send", session: "s1", model, expect: { provider: "a", keyRef: "a-k2" }, label: "the session is still bound to k2" },
+        { type: "wsTurn", conn: "c2", session: "s1", model, text: "FAIL", expect: { failed: true, keyRef: "a-k2" }, label: "its third turn fails on k2" },
+        { type: "send", session: "s1", model, expect: { provider: "a", keyRef: "a-k1" }, label: "the session forgot k2, so the next request gets k1" },
         { type: "cleanup" },
       ];
     }),

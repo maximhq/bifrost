@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1090,12 +1091,15 @@ func TestResponsesWSStaleTurnLeavesANewerBinding(t *testing.T) {
 		// a later one, which ran on the connection's own key.
 		for _, laterTurn := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/later turn %v", tc.name, laterTurn), func(t *testing.T) {
-				fake := &fakeOpenAIResponses{held: make(chan struct{}), release: make(chan struct{})}
+				fake := &fakeOpenAIResponses{held: make(chan struct{}, 1), release: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(fake.release) })
 				sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
 				h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
 					KeySelector:     alternatingKeySelector(),
 					SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewNoOpLogger()),
 				})
+				// Registered last, so it runs before the servers close.
+				t.Cleanup(release)
 				headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}}}
 				first, firstRelayed := connect()
 				require.Equal(t, "Bearer sk-a", sessionTurnKey(t, h, fake, first, firstRelayed, headers))
@@ -1108,7 +1112,13 @@ func TestResponsesWSStaleTurnLeavesANewerBinding(t *testing.T) {
 					defer close(done)
 					h.handleResponseCreate(first, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"`+tc.input+`"}`))
 				}()
-				<-fake.held
+				select {
+				case <-fake.held:
+				case <-done:
+					t.Fatal("the held turn ended before it reached the upstream WebSocket")
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for the held turn to reach the upstream WebSocket")
+				}
 
 				second, secondRelayed := connect()
 				h.handleResponseCreate(second, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"fail"}`))
@@ -1118,7 +1128,7 @@ func TestResponsesWSStaleTurnLeavesANewerBinding(t *testing.T) {
 				_, bound, before := sessionBinding(t, sessions)
 				require.Equal(t, "key-b", bound)
 
-				close(fake.release)
+				release()
 				awaitTerminalWSMessage(t, firstRelayed)
 				<-done
 
@@ -1151,8 +1161,19 @@ func TestResponsesWSCallerPinOnlyCreatesABinding(t *testing.T) {
 				sessions.PutWithTTL(storeKey, existing, time.Minute)
 				_, _, before := sessionBinding(t, sessions)
 				for _, input := range []string{"hello", "fail"} {
-					h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"`+input+`"}`))
-					awaitTerminalWSMessage(t, relayed)
+					if input == "hello" {
+						require.Equal(t, "Bearer sk-b", sessionTurnKey(t, h, fake, session, relayed, headers))
+					} else {
+						fake.mu.Lock()
+						seen := len(fake.wsAuth)
+						fake.mu.Unlock()
+						h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"fail"}`))
+						require.Contains(t, awaitTerminalWSMessage(t, relayed), "The server had an error")
+						fake.mu.Lock()
+						keys := slices.Clone(fake.wsAuth[seen:])
+						fake.mu.Unlock()
+						require.Equal(t, []string{"Bearer sk-b"}, keys, "the failing turn should take the native WS path on the pinned key")
+					}
 					_, value, after := sessionBinding(t, sessions)
 					assert.Equal(t, existing, value, "input %q", input)
 					assert.Equal(t, before, after, "input %q must keep the expiry", input)
