@@ -264,6 +264,73 @@ func TestToChatMessages_MergesClosingReasoningIntoExistingReasoning(t *testing.T
 	}
 }
 
+// Two reasoning runs can join one chat message: one before its text and one after its tool
+// call, or one that closes the turn. Reasoning is all that chat upstreams receive, so it must
+// hold each run's text exactly once.
+func TestToChatMessages_KeepsEveryReasoningRunTextOnce(t *testing.T) {
+	reasoning := func(text string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: Ptr(ResponsesMessageTypeReasoning),
+			Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+				{Type: ResponsesOutputMessageContentTypeReasoning, Text: &text, Signature: Ptr("sig-" + text)},
+			}},
+		}
+	}
+	message := func(role ResponsesMessageRoleType, text string) ResponsesMessage {
+		return ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: &role, Content: &ResponsesMessageContent{ContentStr: &text}}
+	}
+	user := message(ResponsesInputMessageRoleUser, "go")
+	text := message(ResponsesInputMessageRoleAssistant, "X")
+	call := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{
+		CallID: Ptr("c1"), Name: Ptr("get_weather"), Arguments: Ptr("{}"),
+	}}
+	output := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{
+		CallID: Ptr("c1"), Output: &ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: Ptr("ok")},
+	}}
+
+	for _, tc := range []struct {
+		name      string
+		input     []ResponsesMessage
+		wantRoles []ChatMessageRole
+		wantCalls int
+	}{
+		{"run after the tool call", []ResponsesMessage{user, reasoning("AAA"), text, call, reasoning("BBB"), output},
+			[]ChatMessageRole{ChatMessageRoleUser, ChatMessageRoleAssistant, ChatMessageRoleTool}, 1},
+		{"run that closes the turn", []ResponsesMessage{user, reasoning("AAA"), text, reasoning("BBB"), user},
+			[]ChatMessageRole{ChatMessageRoleUser, ChatMessageRoleAssistant, ChatMessageRoleUser}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ToChatMessages(tc.input, nil)
+			var roles []ChatMessageRole
+			for _, m := range got {
+				roles = append(roles, m.Role)
+			}
+			if !slices.Equal(roles, tc.wantRoles) {
+				t.Fatalf("roles = %v, want %v", roles, tc.wantRoles)
+			}
+			assistant := got[1].ChatAssistantMessage
+			if assistant == nil || len(assistant.ToolCalls) != tc.wantCalls {
+				t.Fatalf("assistant message = %#v, want %d tool calls", assistant, tc.wantCalls)
+			}
+			if len(assistant.ReasoningDetails) != 2 {
+				t.Fatalf("got %d reasoning details, want 2: %#v", len(assistant.ReasoningDetails), assistant.ReasoningDetails)
+			}
+			for i, want := range []string{"AAA", "BBB"} {
+				d := assistant.ReasoningDetails[i]
+				if d.Index != i || d.Text == nil || *d.Text != want || d.Signature == nil || *d.Signature != "sig-"+want {
+					t.Fatalf("reasoning detail %d = %#v, want text %s at index %d", i, d, want, i)
+				}
+			}
+			if assistant.Reasoning == nil {
+				t.Fatal("assistant message has no reasoning text")
+			}
+			if want := "AAA\nBBB"; *assistant.Reasoning != want {
+				t.Fatalf("Reasoning = %q, want %q", *assistant.Reasoning, want)
+			}
+		})
+	}
+}
+
 func TestToChatMessages_AttachesReasoningToToolCallAssistantMessage(t *testing.T) {
 	reasoningText := "I need to call the search tool."
 

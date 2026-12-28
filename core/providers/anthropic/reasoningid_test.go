@@ -875,6 +875,44 @@ func TestThirdPartyAssistantTurnKeepsOrderThroughAnthropicFormatEgress(t *testin
 	}
 }
 
+// A model without the Anthropic wire shape is served over Chat Completions, which carries one
+// reasoning text per assistant message. A replayed turn keeps its thinking runs apart up to that
+// conversion, and the message they join must hold the text of each.
+func TestReplayedThinkingRunsReachChatReasoningText(t *testing.T) {
+	th := func(text, sig string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr(text), Signature: schemas.Ptr(sig)}
+	}
+	req := &AnthropicMessageRequest{Model: "deepseek/deepseek-reasoner", Messages: []AnthropicMessage{
+		{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: schemas.Ptr("go")}},
+		{Role: AnthropicMessageRoleAssistant, Content: AnthropicContent{ContentBlocks: []AnthropicContentBlock{
+			th("AAA", "sig-A"),
+			{Type: AnthropicContentBlockTypeText, Text: schemas.Ptr("X")},
+			{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr("toolu_0"), Name: schemas.Ptr("get_weather"), Input: []byte(`{}`)},
+			th("BBB", "sig-B"),
+		}}},
+		{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentBlocks: []AnthropicContentBlock{
+			{Type: AnthropicContentBlockTypeToolResult, ToolUseID: schemas.Ptr("toolu_0"), Content: &AnthropicContent{ContentStr: schemas.Ptr("ok")}},
+		}}},
+	}}
+	chat := schemas.ToChatMessages(req.ToBifrostResponsesRequest(&schemas.BifrostContext{}).Input, nil)
+
+	want := []chatAssistantTurn{{text: "X", callIDs: []string{"toolu_0"}, signatures: []string{"sig-A", "sig-B"}}}
+	if got := chatAssistantTurns(t, chat); !reflect.DeepEqual(got, want) {
+		t.Fatalf("assistant messages:\n got  %+v\n want %+v", got, want)
+	}
+	for _, m := range chat {
+		if m.Role != schemas.ChatMessageRoleAssistant {
+			continue
+		}
+		if m.ChatAssistantMessage.Reasoning == nil {
+			t.Fatal("assistant message has no reasoning text")
+		}
+		if got := *m.ChatAssistantMessage.Reasoning; got != "AAA\nBBB" {
+			t.Fatalf("Reasoning = %q, want both thinking runs", got)
+		}
+	}
+}
+
 // A thinking run can close the turn. The Responses->Chat fallback has no later assistant
 // message to attach it to, so it must stay on the last one rather than disappear.
 func TestInterleavedThinkingOutputToChatMessagesKeepsClosingRun(t *testing.T) {

@@ -874,12 +874,16 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 	var pendingReasoningDetails []ChatReasoningDetails
 
 	// attachPendingReasoning carries the buffered reasoning onto the next assistant turn so multi-turn flows via the Responses→Chat fallback don't 400 on DeepSeek thinking mode.
+	// A message that already carries reasoning keeps it and gains the buffered text after it, since the text is all most chat upstreams receive.
 	attachPendingReasoning := func(msg *ChatAssistantMessage) {
 		if pendingReasoning.Len() == 0 && len(pendingReasoningDetails) == 0 {
 			return
 		}
-		if msg.Reasoning == nil && pendingReasoning.Len() > 0 {
+		if pendingReasoning.Len() > 0 {
 			text := pendingReasoning.String()
+			if msg.Reasoning != nil {
+				text = *msg.Reasoning + "\n" + text
+			}
 			msg.Reasoning = &text
 		}
 		if len(pendingReasoningDetails) > 0 {
@@ -918,10 +922,6 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 		last := &chatMessages[len(chatMessages)-1]
 		if last.ChatAssistantMessage == nil {
 			last.ChatAssistantMessage = &ChatAssistantMessage{}
-		}
-		if last.ChatAssistantMessage.Reasoning != nil && pendingReasoning.Len() > 0 {
-			merged := *last.ChatAssistantMessage.Reasoning + "\n" + pendingReasoning.String()
-			last.ChatAssistantMessage.Reasoning = &merged
 		}
 		attachPendingReasoning(last.ChatAssistantMessage)
 	}
