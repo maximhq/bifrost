@@ -1769,6 +1769,28 @@ func validateHeaderFilterConfig(config *configstoreTables.GlobalHeaderFilterConf
 	return nil
 }
 
+// newURLAccessibilityClient builds the client checkURLAccessibility checks a URL
+// with, routed by proxy: the global proxy when it is enabled for API traffic,
+// else the environment's (the sync that follows a successful check uses the
+// same). A direct dial keeps the public-only check; a proxied request dials only
+// the proxy, which may be on a private address, and goes to the host
+// ValidateExternalURL just checked. The operator validated this URL, not
+// wherever it redirects: a redirect is returned as is and fails the 200 check
+// instead of being followed.
+func newURLAccessibilityClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	return &http.Client{
+		Timeout: 60 * time.Second,
+		Transport: &network.ProxyAwareTransport{
+			Proxy:    proxy,
+			Direct:   &http.Transport{DialContext: checkURLAccessibilityDialContext},
+			ViaProxy: &http.Transport{Proxy: proxy, DialContext: network.PrivateNetworkDialContext(10 * time.Second)},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // checkURLAccessibilityDialContext is the dial function checkURLAccessibility's
 // HTTP client uses. Overridable in tests that need to reach a loopback-bound
 // httptest.Server; production code must never reassign it.
@@ -1821,23 +1843,7 @@ func checkURLAccessibility(rawURL string) error {
 	if err := bifrost.ValidateExternalURL(rawURL, false); err != nil {
 		return fmt.Errorf("URL validation failed: %w", err)
 	}
-	client := &http.Client{
-		Timeout: 60 * time.Second,
-		// The global proxy when it is enabled for API traffic, else the environment's:
-		// the sync that follows a successful check uses the same. A direct dial keeps
-		// the public-only check; a proxied request dials only the proxy, which may be
-		// on a private address, and goes to the host ValidateExternalURL just checked.
-		Transport: &network.ProxyAwareTransport{
-			Proxy:    network.DefaultProxyFunc(network.ClientPurposeAPI),
-			Direct:   &http.Transport{DialContext: checkURLAccessibilityDialContext},
-			ViaProxy: &http.Transport{Proxy: network.DefaultProxyFunc(network.ClientPurposeAPI), DialContext: network.PrivateNetworkDialContext(10 * time.Second)},
-		},
-		// The operator validated this URL, not wherever it redirects: a redirect
-		// is returned as-is and fails the 200 check below instead of being followed.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newURLAccessibilityClient(network.DefaultProxyFunc(network.ClientPurposeAPI))
 	reqCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
