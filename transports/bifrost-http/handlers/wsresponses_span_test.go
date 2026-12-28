@@ -164,11 +164,12 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	defer pool.Close()
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	// Pre-pin the upstream to the session so the native path reuses it (matching
@@ -197,7 +198,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, nil, ctx, req, rawEvent)
 	require.True(t, handled, "native WS path should have handled the turn")
 
 	select {
@@ -273,11 +274,12 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	defer pool.Close()
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
@@ -304,7 +306,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, nil, ctx, req, rawEvent)
 	require.True(t, handled, "native WS path should have handled the failed turn")
 
 	select {
@@ -380,12 +382,13 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	h := &WSResponsesHandler{
 		client: client,
 		// 1s idle timeout so the stalled upstream trips the read deadline quickly.
-		config: &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		config: &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{StreamIdleTimeoutInSeconds: 1}},
 		}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
@@ -412,7 +415,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, nil, ctx, req, rawEvent)
 	require.True(t, handled, "native WS path should have handled the stalled turn")
 
 	select {
