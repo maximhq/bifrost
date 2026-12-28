@@ -3,7 +3,6 @@ package configstore
 import (
 	"cmp"
 	"context"
-	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/migrator"
@@ -21,46 +19,6 @@ import (
 
 // v2LimitsPage is how many owners, places or provider jobs the conversion to limits handles at a time. Tests lower it.
 var v2LimitsPage = 2000
-
-// The v2 table or column that held a budget or rate limit, as governance_limit_v2_rows records it. They are in the
-// order the rows of one place are read, so the first to hold a budget for a period names the period's window.
-const (
-	v2LinkModelConfig        = "mc"
-	v2LinkConfigProvider     = "config_provider"      // config_providers.budget_id and rate_limit_id
-	v2LinkVirtualKey         = "virtual_key"          // governance_budgets.virtual_key_id, governance_virtual_keys.rate_limit_id
-	v2LinkVirtualKeyProvider = "virtual_key_provider" // the same through governance_virtual_key_provider_configs
-)
-
-// v2LimitScopeOrder is the order the scopes are converted in, which decides who keeps a rate limit that several
-// owners name. A scope it does not list comes after these.
-var v2LimitScopeOrder = []string{tables.ModelConfigScopeGlobal, tables.ModelConfigScopeVirtualKey, "team", "customer"}
-
-// v2Place is one place of an owner: a provider ("" for every provider) and a model of the owner (scope, scopeID).
-type v2Place struct{ scope, scopeID, provider, model string }
-
-// String names the place in a log line.
-func (p v2Place) String() string {
-	name := p.scope
-	for _, part := range []struct{ label, value string }{{"", p.scopeID}, {"provider ", p.provider}, {"model ", strings.TrimPrefix(p.model, tables.ModelConfigAllModels)}} {
-		if part.value != "" {
-			name += " " + part.label + part.value
-		}
-	}
-	return name
-}
-
-// limitID is the ID of the limit at a place no model config named: the MD5 of the place's parts written as a UUID,
-// so a place gets one ID wherever it is worked out. A provider's is the MD5 of "provider/<name>".
-func (p v2Place) limitID() string {
-	name := p.scope + "/" + p.scopeID
-	switch {
-	case p.scope == tables.ModelConfigScopeGlobal:
-		name = "provider/" + p.provider
-	case p.provider != "":
-		name += "/" + p.provider
-	}
-	return uuid.UUID(md5.Sum([]byte(name))).String()
-}
 
 // v2Holder is one row that held limits at a place: a model config, or a provider, key or provider config with a
 // budget or rate limit of its own.
@@ -74,7 +32,7 @@ type v2Holder struct {
 
 // v2Placed is a place with the rows that held its limits, a model config first, and what its limit takes from them.
 type v2Placed struct {
-	v2Place
+	tables.LimitPlace
 	limitID string
 	created time.Time
 	holders []v2Holder
@@ -100,7 +58,7 @@ type limitConversion struct {
 // It reads v2's rows and changes none of them, whatever they hold, so a cap or period a save would refuse is
 // converted too and cannot stop a start. A model config whose owner or provider is gone, or that another one at its place
 // shadows, limited nobody and is left out, as is one without a cap. A rate limit several owners name goes to the first
-// by scope (v2LimitScopeOrder), scope ID, provider, model and ID, and a budget to its model config, else to the first
+// by scope (tables.LimitPlace.Compare), scope ID, provider, model and ID, and a budget to its model config, else to the first
 // owner converted. Provider jobs not settled yet name the new limits instead of the rows those were made from.
 //
 // Everything is one transaction, read and written in pages. The scopes "access_profile" and "entity_access_profile"
@@ -179,13 +137,13 @@ func (c *limitConversion) convertGlobal() error {
 		return err
 	}
 	for _, row := range rows {
-		holder := v2Holder{link: v2LinkConfigProvider, id: row.Name, rateLimitID: row.RateLimitID}
+		holder := v2Holder{link: tables.V2LinkConfigProvider, id: row.Name, rateLimitID: row.RateLimitID}
 		if row.BudgetID != "" {
 			if err := c.tx.Where("id = ?", row.BudgetID).Find(&holder.budgets).Error; err != nil {
 				return err
 			}
 		}
-		places = c.addHolder(places, v2Place{scope: c.scope, provider: row.Name, model: tables.ModelConfigAllModels}, holder)
+		places = c.addHolder(places, tables.LimitPlace{Scope: c.scope, Provider: row.Name, Model: tables.ModelConfigAllModels}, holder)
 	}
 	for page := range slices.Chunk(places, v2LimitsPage) {
 		if err := c.convert(page); err != nil {
@@ -236,12 +194,12 @@ func (c *limitConversion) convertOwners() error {
 // later answers for the place, as it does in memory.
 func (c *limitConversion) placesOf(configs []tables.TableModelConfig) []*v2Placed {
 	places := make([]*v2Placed, 0, len(configs))
-	at := make(map[v2Place]*v2Placed, len(configs))
+	at := make(map[tables.LimitPlace]*v2Placed, len(configs))
 	for i := range configs {
 		mc := &configs[i]
-		place := v2Place{scope: c.scope, provider: derefStr(mc.Provider), model: mc.ModelName}
+		place := tables.LimitPlace{Scope: c.scope, Provider: derefStr(mc.Provider), Model: mc.ModelName}
 		if c.scope != tables.ModelConfigScopeGlobal {
-			place.scopeID = derefStr(mc.ScopeID)
+			place.ScopeID = derefStr(mc.ScopeID)
 		}
 		if mc.Provider != nil && !c.configured(*mc.Provider) {
 			c.ownerless++
@@ -249,14 +207,14 @@ func (c *limitConversion) placesOf(configs []tables.TableModelConfig) []*v2Place
 		}
 		p := at[place]
 		if p == nil {
-			p = &v2Placed{v2Place: place}
+			p = &v2Placed{LimitPlace: place}
 			at[place], places = p, append(places, p)
 		} else {
 			c.shadowed++
 			c.logger.Warn("[configstore] model config %s limits nothing and is not converted: %s has model config %s", p.limitID, place, mc.ID)
 		}
 		p.limitID, p.created = mc.ID, mc.CreatedAt
-		p.holders = []v2Holder{{link: v2LinkModelConfig, id: mc.ID, configHash: mc.ConfigHash, aligned: mc.CalendarAligned, rateLimitID: derefStr(mc.RateLimitID)}}
+		p.holders = []v2Holder{{link: tables.V2LinkModelConfig, id: mc.ID, configHash: mc.ConfigHash, aligned: mc.CalendarAligned, rateLimitID: derefStr(mc.RateLimitID)}}
 	}
 	return places
 }
@@ -268,11 +226,11 @@ func (c *limitConversion) configured(provider string) bool {
 }
 
 // addHolder adds a row that is no model config to the place whose limits it held.
-func (c *limitConversion) addHolder(places []*v2Placed, place v2Place, holder v2Holder) []*v2Placed {
+func (c *limitConversion) addHolder(places []*v2Placed, place tables.LimitPlace, holder v2Holder) []*v2Placed {
 	c.logger.Info("[configstore] %s has a budget or rate limit outside its model configs (%s %s), which joins its limit", place, holder.link, holder.id)
-	i := slices.IndexFunc(places, func(p *v2Placed) bool { return p.v2Place == place })
+	i := slices.IndexFunc(places, func(p *v2Placed) bool { return p.LimitPlace == place })
 	if i < 0 {
-		places, i = append(places, &v2Placed{v2Place: place, limitID: place.limitID()}), len(places)
+		places, i = append(places, &v2Placed{LimitPlace: place, limitID: place.DerivedLimitID()}), len(places)
 	}
 	places[i].holders = append(places[i].holders, holder)
 	return places
@@ -301,8 +259,8 @@ func (c *limitConversion) addKeyHolders(places []*v2Placed, keyIDs []string) ([]
 	for _, key := range keys {
 		aligned[key.ID] = key.CalendarAligned
 		if key.RateLimitID != "" || len(budgetsOfKey[key.ID]) > 0 {
-			places = c.addHolder(places, v2Place{scope: c.scope, scopeID: key.ID, model: tables.ModelConfigAllModels},
-				v2Holder{link: v2LinkVirtualKey, id: key.ID, aligned: key.CalendarAligned, rateLimitID: key.RateLimitID, budgets: budgetsOfKey[key.ID]})
+			places = c.addHolder(places, tables.LimitPlace{Scope: c.scope, ScopeID: key.ID, Model: tables.ModelConfigAllModels},
+				v2Holder{link: tables.V2LinkVirtualKey, id: key.ID, aligned: key.CalendarAligned, rateLimitID: key.RateLimitID, budgets: budgetsOfKey[key.ID]})
 		}
 	}
 	var configs []struct {
@@ -319,11 +277,11 @@ func (c *limitConversion) addKeyHolders(places []*v2Placed, keyIDs []string) ([]
 			c.logger.Warn("[configstore] the limits on provider config %d of virtual key %s are not converted: provider %s is gone", pc.ID, pc.VirtualKeyID, pc.Provider)
 			continue
 		}
-		holder := v2Holder{link: v2LinkVirtualKeyProvider, id: strconv.FormatUint(uint64(pc.ID), 10), aligned: aligned[pc.VirtualKeyID], rateLimitID: pc.RateLimitID}
+		holder := v2Holder{link: tables.V2LinkVirtualKeyProvider, id: strconv.FormatUint(uint64(pc.ID), 10), aligned: aligned[pc.VirtualKeyID], rateLimitID: pc.RateLimitID}
 		if err := c.tx.Where("provider_config_id = ?", pc.ID).Where(noModelConfig).Order("id").Find(&holder.budgets).Error; err != nil {
 			return nil, err
 		}
-		places = c.addHolder(places, v2Place{scope: c.scope, scopeID: pc.VirtualKeyID, provider: pc.Provider, model: tables.ModelConfigAllModels}, holder)
+		places = c.addHolder(places, tables.LimitPlace{Scope: c.scope, ScopeID: pc.VirtualKeyID, Provider: pc.Provider, Model: tables.ModelConfigAllModels}, holder)
 	}
 	return places, nil
 }
@@ -349,7 +307,7 @@ func (c *limitConversion) readBudgets(places []*v2Placed) error {
 	at := make(map[string]*v2Holder, len(places))
 	configIDs := make([]string, 0, len(places))
 	for _, p := range places {
-		if p.holders[0].link == v2LinkModelConfig {
+		if p.holders[0].link == tables.V2LinkModelConfig {
 			at[p.holders[0].id] = &p.holders[0]
 			configIDs = append(configIDs, p.holders[0].id)
 		}
@@ -390,7 +348,7 @@ func (c *limitConversion) readBudgets(places []*v2Placed) error {
 		for i := range p.holders {
 			h := &p.holders[i]
 			h.budgets = slices.DeleteFunc(h.budgets, func(b tables.TableBudget) bool {
-				if h.link != v2LinkModelConfig && b.ModelConfigID != nil {
+				if h.link != tables.V2LinkModelConfig && b.ModelConfigID != nil {
 					if *b.ModelConfigID != p.limitID {
 						c.logger.Warn("[configstore] budget %s is named by more than one owner: model config %s keeps it; no budget from it for %s", b.ID, *b.ModelConfigID, p)
 					}
@@ -412,7 +370,9 @@ func (c *limitConversion) readBudgets(places []*v2Placed) error {
 type rateLimitClaim struct{ RateLimitID, Scope, ScopeID, Provider, Model, ID string }
 
 // place is the place the claim is for.
-func (r rateLimitClaim) place() v2Place { return v2Place{r.Scope, r.ScopeID, r.Provider, r.Model} }
+func (r rateLimitClaim) place() tables.LimitPlace {
+	return tables.LimitPlace{Scope: r.Scope, ScopeID: r.ScopeID, Provider: r.Provider, Model: r.Model}
+}
 
 // readRateLimits reads the rate limits the places' holders name, each for the one place that keeps it.
 func (c *limitConversion) readRateLimits(places []*v2Placed) error {
@@ -450,7 +410,7 @@ func (c *limitConversion) readRateLimits(places []*v2Placed) error {
 		for i := range p.holders {
 			h := &p.holders[i]
 			named, row := owners[h.rateLimitID], byID[h.rateLimitID]
-			if row == nil || len(named) == 0 || named[0] != p.v2Place {
+			if row == nil || len(named) == 0 || named[0] != p.LimitPlace {
 				continue
 			}
 			h.rateLimit = row
@@ -468,7 +428,7 @@ func (c *limitConversion) readRateLimits(places []*v2Placed) error {
 }
 
 // rateLimitOwners returns the places that name each of the rate limits ids. The first keeps it.
-func (c *limitConversion) rateLimitOwners(ids []string) (map[string][]v2Place, error) {
+func (c *limitConversion) rateLimitOwners(ids []string) (map[string][]tables.LimitPlace, error) {
 	claims := make(map[string][]rateLimitClaim, len(ids))
 	const everyModel = ", '" + tables.ModelConfigAllModels + "' AS model"
 	for _, source := range []struct {
@@ -499,11 +459,10 @@ func (c *limitConversion) rateLimitOwners(ids []string) (map[string][]v2Place, e
 			claims[r.RateLimitID] = append(claims[r.RateLimitID], r)
 		}
 	}
-	owners := make(map[string][]v2Place, len(claims))
+	owners := make(map[string][]tables.LimitPlace, len(claims))
 	for id, rows := range claims {
 		slices.SortFunc(rows, func(a, b rateLimitClaim) int {
-			return cmp.Or(cmp.Compare(scopeRank(a.Scope), scopeRank(b.Scope)), strings.Compare(a.Scope, b.Scope), strings.Compare(a.ScopeID, b.ScopeID),
-				strings.Compare(a.Provider, b.Provider), strings.Compare(a.Model, b.Model), strings.Compare(a.ID, b.ID))
+			return cmp.Or(a.place().Compare(b.place()), strings.Compare(a.ID, b.ID))
 		})
 		if len(rows) > 1 {
 			var err error
@@ -567,14 +526,6 @@ func (c *limitConversion) living(claims []rateLimitClaim) ([]rateLimitClaim, err
 	return out, nil
 }
 
-// scopeRank is a scope's place in v2LimitScopeOrder.
-func scopeRank(scope string) int {
-	if i := slices.Index(v2LimitScopeOrder, scope); i >= 0 {
-		return i
-	}
-	return len(v2LimitScopeOrder)
-}
-
 // convertedRows are the rows a page of places became.
 type convertedRows struct {
 	limits    []tables.TableLimit
@@ -621,56 +572,64 @@ type convertingWindow struct {
 // gets an ID made from the limit's and counts its periods from its rate limit's creation. Nothing is added for a
 // place without a cap.
 func (c *limitConversion) convertPlace(p *v2Placed, out *convertedRows) {
-	limit := tables.TableLimit{ID: p.limitID, Scope: p.scope, Model: p.model, CalendarAligned: p.holders[0].aligned, CreatedAt: p.created, UpdatedAt: c.now}
-	if p.scopeID != "" {
-		limit.ScopeID = &p.scopeID
+	limit := tables.TableLimit{ID: p.limitID, Scope: p.Scope, Model: p.Model, CalendarAligned: p.holders[0].aligned, CreatedAt: p.created, UpdatedAt: c.now}
+	if p.ScopeID != "" {
+		limit.ScopeID = &p.ScopeID
 	}
-	if p.provider != "" {
-		limit.Provider = &p.provider
+	if p.Provider != "" {
+		limit.Provider = &p.Provider
 	}
-	var windows []*convertingWindow
+	sources := make([]tables.V2LimitSource, len(p.holders))
+	for i := range p.holders {
+		h := &p.holders[i]
+		for j := range h.budgets {
+			b := &h.budgets[j]
+			var err error
+			if b.ResetConfig, err = decodeResetConfig(b.ResetConfigJSON); err != nil {
+				c.unread++
+				c.logger.Warn("[configstore] the reset config of budget %s does not decode and is left out: %v", b.ID, err)
+			}
+		}
+		sources[i] = tables.V2LimitSource{CalendarAligned: h.aligned, Budgets: h.budgets, RateLimit: h.rateLimit}
+	}
+	config := tables.LimitFromV2(sources...)
+	limit.CalendarAligned, limit.ExcludeCachedReadTokens = config.CalendarAligned, config.ExcludeCachedReadTokens
+	windows := make([]*convertingWindow, len(config.Windows))
+	for i, w := range config.Windows {
+		windows[i] = &convertingWindow{TableLimitWindow: tables.TableLimitWindow{ID: cmp.Or(w.ID, tables.DerivedWindowID(limit.ID, w.Reset)), LimitID: limit.ID,
+			ResetPeriod: w.Reset, ResetConfig: w.ResetConfig, MaxCost: w.Cost, MaxTokens: w.Tokens, MaxRequests: w.Requests}}
+	}
 	find := func(period string) *convertingWindow {
 		if i := slices.IndexFunc(windows, func(w *convertingWindow) bool { return w.ResetPeriod == period }); i >= 0 {
 			return windows[i]
 		}
 		return nil
 	}
-	add := func(id, period string, created, lastReset time.Time) *convertingWindow {
-		w := &convertingWindow{TableLimitWindow: tables.TableLimitWindow{ID: id, LimitID: limit.ID, ResetPeriod: period, CreatedAt: firstTime(created, lastReset, c.now)}}
-		windows = append(windows, w)
-		return w
+	// began gives a window its creation time, from the first row to have a cap on it.
+	began := func(w *convertingWindow, created, lastReset time.Time) {
+		if w.CreatedAt.IsZero() {
+			w.CreatedAt = firstTime(created, lastReset, c.now)
+		}
 	}
 	var v2Rows []tables.TableLimitV2Row
-	on := map[string]int{} // how many budgets are on the window of each period
-	for i := range p.holders {
-		for j := range p.holders[i].budgets {
-			on[periodOf(&p.holders[i].budgets[j].ResetDuration)]++
+	on := map[*convertingWindow]int{} // how many budgets are on each window
+	for _, source := range sources {
+		for i := range source.Budgets {
+			on[find(periodOf(&source.Budgets[i].ResetDuration))]++
 		}
 	}
 	for i := range p.holders {
 		h := &p.holders[i]
 		for j := range h.budgets {
 			b := &h.budgets[j]
-			config, err := decodeResetConfig(b.ResetConfigJSON)
-			if err != nil {
-				c.unread++
-				c.logger.Warn("[configstore] the reset config of budget %s does not decode and is left out: %v", b.ID, err)
-			}
-			period := periodOf(&b.ResetDuration)
-			w := find(period)
-			if w == nil {
-				w = add(b.ID, period, b.CreatedAt, b.LastReset)
-				w.ResetConfig = config
-			}
-			if w.MaxCost == nil || b.MaxLimit < *w.MaxCost {
-				w.MaxCost = &b.MaxLimit
-			}
+			w := find(periodOf(&b.ResetDuration))
+			began(w, b.CreatedAt, b.LastReset)
 			if b.OverrideMode != tables.BudgetOverrideModeNone && (w.raised == nil || b.UpdatedAt.After(w.raised.UpdatedAt)) {
 				w.raised = b
 			}
-			w.usage = append(w.usage, v2Usage{budgetID: b.ID, cost: b.CurrentUsage, last: b.LastReset, created: b.CreatedAt, aligned: h.aligned, quarter: config.QuarterStart()})
+			w.usage = append(w.usage, v2Usage{budgetID: b.ID, cost: b.CurrentUsage, last: b.LastReset, created: b.CreatedAt, aligned: h.aligned, quarter: b.ResetConfig.QuarterStart()})
 			// A model config's budget that has its window to itself, and no hash of config.json, is the window's ID.
-			if on[period] > 1 || b.ConfigHash != "" || h.link != v2LinkModelConfig {
+			if on[w] > 1 || b.ConfigHash != "" || h.link != tables.V2LinkModelConfig {
 				v2Rows = append(v2Rows, tables.TableLimitV2Row{Kind: "budget", V2ID: b.ID, LimitID: limit.ID, WindowID: &w.ID, Link: h.link, ConfigHash: notEmpty(b.ConfigHash)})
 			}
 		}
@@ -680,29 +639,19 @@ func (c *limitConversion) convertPlace(p *v2Placed, out *convertedRows) {
 		if r == nil {
 			continue
 		}
-		limit.ExcludeCachedReadTokens = limit.ExcludeCachedReadTokens || r.ExcludeCachedReadTokens
 		row := tables.TableLimitV2Row{Kind: "rate_limit", V2ID: r.ID, LimitID: limit.ID, Link: h.link, ConfigHash: notEmpty(r.ConfigHash)}
 		if !r.CreatedAt.IsZero() {
 			row.CreatedAt = &r.CreatedAt
 		}
-		// capped finds or adds the window of a cap.
-		capped := func(period *string, lastReset time.Time) *convertingWindow {
-			if w := find(periodOf(period)); w != nil {
-				return w
-			}
-			return add(tables.DerivedWindowID(limit.ID, periodOf(period)), periodOf(period), r.CreatedAt, lastReset)
-		}
 		if r.TokenMaxLimit != nil {
-			w := capped(r.TokenResetDuration, r.TokenLastReset)
-			if row.TokenWindowID = &w.ID; w.MaxTokens == nil || *r.TokenMaxLimit < *w.MaxTokens {
-				w.MaxTokens = r.TokenMaxLimit
-			}
+			w := find(periodOf(r.TokenResetDuration))
+			began(w, r.CreatedAt, r.TokenLastReset)
+			row.TokenWindowID = &w.ID
 		}
 		if r.RequestMaxLimit != nil {
-			w := capped(r.RequestResetDuration, r.RequestLastReset)
-			if row.RequestWindowID = &w.ID; w.MaxRequests == nil || *r.RequestMaxLimit < *w.MaxRequests {
-				w.MaxRequests = r.RequestMaxLimit
-			}
+			w := find(periodOf(r.RequestResetDuration))
+			began(w, r.CreatedAt, r.RequestLastReset)
+			row.RequestWindowID = &w.ID
 		}
 		side := v2Usage{rateLimitID: r.ID, created: r.CreatedAt, aligned: h.aligned, quarter: tables.QuarterStartNotApplicable}
 		if w := find(periodOf(r.TokenResetDuration)); w != nil && (r.TokenMaxLimit != nil || r.TokenResetDuration != nil) {
@@ -719,12 +668,12 @@ func (c *limitConversion) convertPlace(p *v2Placed, out *convertedRows) {
 	}
 	mc := &p.holders[0]
 	if len(windows) == 0 {
-		if mc.link == v2LinkModelConfig {
+		if mc.link == tables.V2LinkModelConfig {
 			c.capless++
 		}
 		return
 	}
-	if mc.link == v2LinkModelConfig && mc.configHash != "" {
+	if mc.link == tables.V2LinkModelConfig && mc.configHash != "" {
 		v2Rows = append(v2Rows, tables.TableLimitV2Row{Kind: "model_config", V2ID: mc.id, LimitID: limit.ID, Link: mc.link, ConfigHash: &mc.configHash})
 	}
 	limit.CreatedAt = firstTime(limit.CreatedAt, windows[0].CreatedAt)

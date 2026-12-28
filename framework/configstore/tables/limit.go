@@ -1,11 +1,13 @@
 package tables
 
 import (
+	"cmp"
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -331,4 +333,133 @@ func validateLimitWindow(period string, resetConfig *BudgetResetConfig, cost *fl
 // SQL are the same.
 func DerivedWindowID(limitID, period string) string {
 	return uuid.UUID(md5.Sum([]byte("w/" + limitID + "/" + period))).String()
+}
+
+// The v2 table or column that held a budget or rate limit, as TableLimitV2Row.Link records it.
+const (
+	V2LinkModelConfig        = "mc"
+	V2LinkConfigProvider     = "config_provider"      // config_providers.budget_id and rate_limit_id
+	V2LinkVirtualKey         = "virtual_key"          // governance_budgets.virtual_key_id, governance_virtual_keys.rate_limit_id
+	V2LinkVirtualKeyProvider = "virtual_key_provider" // the same through governance_virtual_key_provider_configs
+	V2LinkTeam               = "team"
+	V2LinkCustomer           = "customer"
+)
+
+// The scopes of the limits a team and a customer own.
+const (
+	LimitScopeTeam     = "team"
+	LimitScopeCustomer = "customer"
+)
+
+// v2LimitScopeOrder is the order in which the scopes keep a rate limit that several places name. A scope it does
+// not list comes after these.
+var v2LimitScopeOrder = []string{ModelConfigScopeGlobal, ModelConfigScopeVirtualKey, LimitScopeTeam, LimitScopeCustomer}
+
+// LimitPlace is where a limit holds: a provider ("" for every provider) and a model (ModelConfigAllModels for every
+// model) of the owner (Scope, ScopeID), whose ID is empty for the global scope.
+type LimitPlace struct{ Scope, ScopeID, Provider, Model string }
+
+// String names the place in a log line.
+func (p LimitPlace) String() string {
+	name := p.Scope
+	if p.ScopeID != "" {
+		name += " " + p.ScopeID
+	}
+	if p.Provider != "" {
+		name += " provider " + p.Provider
+	}
+	if p.Model != "" && p.Model != ModelConfigAllModels {
+		name += " model " + p.Model
+	}
+	return name
+}
+
+// Compare orders places by which keeps a rate limit both name: by scope (v2LimitScopeOrder, then by name), scope
+// ID, provider and model. The first keeps it. The upgrade and the config.json sync both ask it, since a file
+// and the database it was converted from would otherwise disagree at every start.
+func (p LimitPlace) Compare(o LimitPlace) int {
+	rank := func(scope string) int {
+		if i := slices.Index(v2LimitScopeOrder, scope); i >= 0 {
+			return i
+		}
+		return len(v2LimitScopeOrder)
+	}
+	return cmp.Or(cmp.Compare(rank(p.Scope), rank(o.Scope)), strings.Compare(p.Scope, o.Scope), strings.Compare(p.ScopeID, o.ScopeID),
+		strings.Compare(p.Provider, o.Provider), strings.Compare(p.Model, o.Model))
+}
+
+// DerivedLimitID is the ID of the limit on every model at p when no model config gives it one: the MD5 of the
+// place's parts written as a UUID, so a place gets one ID wherever it is worked out. A provider's is the MD5 of
+// "provider/<name>", any other owner's of "<scope>/<scope ID>" or "<scope>/<scope ID>/<provider>".
+func (p LimitPlace) DerivedLimitID() string {
+	name := p.Scope + "/" + p.ScopeID
+	switch {
+	case p.Scope == ModelConfigScopeGlobal:
+		name = "provider/" + p.Provider
+	case p.Provider != "":
+		name += "/" + p.Provider
+	}
+	return uuid.UUID(md5.Sum([]byte(name))).String()
+}
+
+// V2LimitSource is what one v2 row held at a place: its budgets, its rate limit and whether they reset on the
+// calendar. The row is a model config, or a provider, key, team or customer with limits of its own.
+type V2LimitSource struct {
+	CalendarAligned bool
+	Budgets         []TableBudget
+	RateLimit       *TableRateLimit
+}
+
+// LimitFromV2 returns the limit that the v2 rows at one place make, the model config's first: a window per reset
+// period, which the cost, token and request caps on that period share, the lowest of each. A window takes the ID
+// and quarter of its first budget, by source and then by ID. One no budget names has no ID: a save matches it to
+// the stored window on its period, and a new one is DerivedWindowID. The limit is calendar aligned as its first
+// source is, and leaves cached reads out when any rate limit does. A cap without a reset period was enforced and never reset,
+// so it is on a "never" window. The limit has no window when no source has a cap.
+//
+// It checks no cap or period, so that the upgrade can convert a row a save would refuse.
+func LimitFromV2(sources ...V2LimitSource) LimitConfig {
+	var limit LimitConfig
+	window := func(period string, first LimitWindowConfig) *LimitWindowConfig {
+		if period == "" {
+			period = ResetDurationNever
+		}
+		i := slices.IndexFunc(limit.Windows, func(w LimitWindowConfig) bool { return w.Reset == period })
+		if i < 0 {
+			first.Reset = period
+			i, limit.Windows = len(limit.Windows), append(limit.Windows, first)
+		}
+		return &limit.Windows[i]
+	}
+	for i, source := range sources {
+		limit.CalendarAligned = limit.CalendarAligned || i == 0 && source.CalendarAligned
+		for _, b := range slices.SortedStableFunc(slices.Values(source.Budgets), func(a, b TableBudget) int { return strings.Compare(a.ID, b.ID) }) {
+			w := window(b.ResetDuration, LimitWindowConfig{ID: b.ID, ResetConfig: b.ResetConfig})
+			w.Cost = lowerCap(w.Cost, &b.MaxLimit)
+		}
+	}
+	for _, source := range sources {
+		r := source.RateLimit
+		if r == nil {
+			continue
+		}
+		limit.ExcludeCachedReadTokens = limit.ExcludeCachedReadTokens || r.ExcludeCachedReadTokens
+		if r.TokenMaxLimit != nil {
+			w := window(periodOrNone(r.TokenResetDuration), LimitWindowConfig{})
+			w.Tokens = lowerCap(w.Tokens, r.TokenMaxLimit)
+		}
+		if r.RequestMaxLimit != nil {
+			w := window(periodOrNone(r.RequestResetDuration), LimitWindowConfig{})
+			w.Requests = lowerCap(w.Requests, r.RequestMaxLimit)
+		}
+	}
+	return limit
+}
+
+// periodOrNone returns the reset period of a rate limit's cap, "" when it has none.
+func periodOrNone(period *string) string {
+	if period == nil {
+		return ""
+	}
+	return *period
 }

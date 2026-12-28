@@ -1,10 +1,12 @@
 package tables
 
 import (
+	"crypto/md5"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,5 +202,72 @@ func TestACounterCountsSince(t *testing.T) {
 	} {
 		w := &TableLimitWindow{CreatedAt: made}
 		require.True(t, tc.want.Equal(w.CountsSince(tc.start, tc.cleared)), "%s: %s", tc.name, w.CountsSince(tc.start, tc.cleared))
+	}
+}
+
+// TestV2RowsOfOnePlaceMakeOneLimit checks the windows, IDs and switches of the limit that the budgets and rate limits
+// at one place make: one window per period with the lowest cap of each kind.
+func TestV2RowsOfOnePlaceMakeOneLimit(t *testing.T) {
+	budget := func(id, period string, cap float64) TableBudget {
+		return TableBudget{ID: id, MaxLimit: cap, ResetDuration: period}
+	}
+	tokens := func(period string, cap int64) *TableRateLimit {
+		return &TableRateLimit{ID: "r", TokenMaxLimit: &cap, TokenResetDuration: &period}
+	}
+	april := &BudgetResetConfig{QuarterStartMonth: 4}
+	for _, c := range []struct {
+		name    string
+		sources []V2LimitSource
+		want    LimitConfig
+	}{
+		{"no rows", nil, LimitConfig{}},
+		{"a row without caps", []V2LimitSource{{RateLimit: &TableRateLimit{ID: "r"}}}, LimitConfig{}},
+		{"budgets of one period, the lower cap on the first ID", []V2LimitSource{{Budgets: []TableBudget{budget("b", "1d", 4), budget("a", "1d", 10)}}},
+			LimitConfig{Windows: []LimitWindowConfig{{ID: "a", Reset: "1d", Cost: bifrost.Ptr(4.0)}}}},
+		{"a rate limit on the budget's period and one on another", []V2LimitSource{{Budgets: []TableBudget{budget("b", "1d", 4)}, RateLimit: &TableRateLimit{
+			TokenMaxLimit: bifrost.Ptr(int64(5)), TokenResetDuration: bifrost.Ptr("1d"), RequestMaxLimit: bifrost.Ptr(int64(2)), RequestResetDuration: bifrost.Ptr("1h")}}},
+			LimitConfig{Windows: []LimitWindowConfig{{ID: "b", Reset: "1d", Cost: bifrost.Ptr(4.0), Tokens: bifrost.Ptr(int64(5))}, {Reset: "1h", Requests: bifrost.Ptr(int64(2))}}}},
+		{"the first source's ID over a lower one", []V2LimitSource{{Budgets: []TableBudget{budget("z", "1d", 4)}}, {Budgets: []TableBudget{budget("a", "1d", 3)}}},
+			LimitConfig{Windows: []LimitWindowConfig{{ID: "z", Reset: "1d", Cost: bifrost.Ptr(3.0)}}}},
+		{"the lower of two rate limits", []V2LimitSource{{RateLimit: tokens("1h", 9)}, {RateLimit: tokens("1h", 3)}},
+			LimitConfig{Windows: []LimitWindowConfig{{Reset: "1h", Tokens: bifrost.Ptr(int64(3))}}}},
+		{"the first source's calendar", []V2LimitSource{{Budgets: []TableBudget{budget("a", "1d", 1)}}, {CalendarAligned: true}},
+			LimitConfig{Windows: []LimitWindowConfig{{ID: "a", Reset: "1d", Cost: bifrost.Ptr(1.0)}}}},
+		{"cached reads left out by any", []V2LimitSource{{CalendarAligned: true, Budgets: []TableBudget{budget("a", "1d", 1)}}, {RateLimit: &TableRateLimit{ExcludeCachedReadTokens: true}}},
+			LimitConfig{CalendarAligned: true, ExcludeCachedReadTokens: true, Windows: []LimitWindowConfig{{ID: "a", Reset: "1d", Cost: bifrost.Ptr(1.0)}}}},
+		{"the first budget's quarter, set or not", []V2LimitSource{{Budgets: []TableBudget{budget("a", "1Q", 1), {ID: "b", MaxLimit: 2, ResetDuration: "1Q", ResetConfig: april}}}},
+			LimitConfig{Windows: []LimitWindowConfig{{ID: "a", Reset: "1Q", Cost: bifrost.Ptr(1.0)}}}},
+		{"no period", []V2LimitSource{{RateLimit: &TableRateLimit{TokenMaxLimit: bifrost.Ptr(int64(0))}}},
+			LimitConfig{Windows: []LimitWindowConfig{{Reset: ResetDurationNever, Tokens: bifrost.Ptr(int64(0))}}}},
+	} {
+		t.Run(c.name, func(t *testing.T) { assert.Equal(t, c.want, LimitFromV2(c.sources...)) })
+	}
+
+	held := []TableBudget{budget("b", "1d", 4), budget("a", "1d", 10)}
+	*LimitFromV2(V2LimitSource{Budgets: held}).Windows[0].Cost = 1
+	assert.Equal(t, []TableBudget{budget("b", "1d", 4), budget("a", "1d", 10)}, held, "the rows are neither sorted nor shared")
+}
+
+// TestPlacesOfV2LimitsHaveAnOrderAndAnID checks which place keeps a rate limit that several name, and the ID of a
+// limit no model config names. The IDs are what Postgres gives for md5(text)::uuid::text.
+func TestPlacesOfV2LimitsHaveAnOrderAndAnID(t *testing.T) {
+	inOrder := []LimitPlace{
+		{ModelConfigScopeGlobal, "", "", "*"}, {ModelConfigScopeGlobal, "", "openai", "*"}, {ModelConfigScopeGlobal, "", "openai", "gpt-4o"},
+		{ModelConfigScopeVirtualKey, "a", "openai", "*"}, {ModelConfigScopeVirtualKey, "b", "", "*"},
+		{LimitScopeTeam, "a", "", "*"}, {LimitScopeCustomer, "a", "", "*"}, {"another", "a", "", "*"},
+	}
+	for i := range inOrder {
+		for j := range inOrder {
+			assert.Equal(t, i < j, inOrder[i].Compare(inOrder[j]) < 0, "%v and %v", inOrder[i], inOrder[j])
+		}
+	}
+	for text, place := range map[string]LimitPlace{
+		"provider/openai":      {ModelConfigScopeGlobal, "", "openai", "*"},
+		"virtual_key/k":        {ModelConfigScopeVirtualKey, "k", "", "*"},
+		"virtual_key/k/openai": {ModelConfigScopeVirtualKey, "k", "openai", "*"},
+		"team/k":               {LimitScopeTeam, "k", "", "*"},
+		"customer/k":           {LimitScopeCustomer, "k", "", "*"},
+	} {
+		assert.Equal(t, uuid.UUID(md5.Sum([]byte(text))).String(), place.DerivedLimitID(), text)
 	}
 }
