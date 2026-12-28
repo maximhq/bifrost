@@ -457,7 +457,7 @@ curl http://localhost:8080/v1/decisions \
 
 - **The input must be a plain string.** Perplexity returns a `400` for images, messages, and structured data in a request with a `locate` question.
 - `start` and `end` are Unicode character offsets into the input, `end` exclusive. `spans` is `[]` when nothing matches.
-- A `locate` question takes only `instructions`. Bifrost rejects one with `criteria`, `choices`, or `levels`.
+- A `locate` question takes only `instructions`. In the list form, Bifrost rejects one with `criteria`, `choices`, or `levels`. In the map form, `criteria` on a `locate` question is ignored.
 
 ### Web Grounding
 

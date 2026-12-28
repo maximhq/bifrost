@@ -247644,9 +247644,10 @@
                   "  var input = JSON.parse(pm.request.body.raw).input;",
                   "  spans.forEach(function (s) {",
                   "    var source = s.search_result === undefined ? input : body.search_results[s.search_result].snippet;",
+                  "    pm.expect(s.text, 'empty span: ' + pm.response.text()).to.be.a('string').and.not.empty;",
                   "    pm.expect(Array.from(source).slice(s.start, s.end).join(''), 'offsets ' + s.start + '-' + s.end + ' do not index their text').to.eql(s.text);",
                   "  });",
-                  "  pm.expect(spans.filter(function (s) { return s.search_result !== undefined; }), 'the year is only in the evidence: ' + pm.response.text()).to.not.be.empty;",
+                  "  pm.expect(spans.filter(function (s) { return s.search_result !== undefined && s.text.includes('1889'); }), 'the year is only in the evidence: ' + pm.response.text()).to.not.be.empty;",
                   "});"
                 ]
               }

@@ -278,7 +278,7 @@ Provider-only fields, such as Laya's `min_confidence`, go at the top level of th
 }
 ```
 
-There is one answer per question, in question order, with the question's `type`. A box answer carries `box`: its `top`, `bottom`, `left`, and `right` edges, each a fraction from 0 to 1 of the image measured from its top-left. A locate answer carries `spans`: each match's `text`, its `start` and `end` in the input (Unicode character offsets, `end` exclusive), and its `score`. `spans` is `[]` when nothing matches. `confidence`, `probabilities`, and `legend` appear when the model supplies them. A model that declines a question answers it with `"type": "refusal"`.
+There is one answer per question, in question order, with the question's `type`. A box answer carries `box`: its `top`, `bottom`, `left`, and `right` edges, each a fraction from 0 to 1 of the image measured from its top-left. A locate answer carries `spans`: each match's `text`, its `start` and `end` in the input (Unicode character offsets, `end` exclusive), and its `score`. A span with [`search_result`](/providers/supported-providers/perplexity#web-grounding) has offsets into that search result's `snippet` instead of the input. `spans` is `[]` when nothing matches. `confidence`, `probabilities`, and `legend` appear when the model supplies them. A model that declines a question answers it with `"type": "refusal"`.
 
 ### Provider-Specific Fields
 
