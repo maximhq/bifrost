@@ -2537,6 +2537,25 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Thine",
+      "description": "Connect AI tools to Thine to search your recorded conversations and meeting notes, find exact quotes with speaker and time, and review decisions and follow-ups. Read-only. Hosted remotely by Thine.",
+      "category": "Productivity",
+      "connection_type": "http",
+      "connection_url": "https://mcp.thine.com/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://www.thine.com/mcp",
+      "publisher": "Foyer Tech, Inc.",
+      "tags": [
+        "thine",
+        "meetings",
+        "notes",
+        "transcripts",
+        "memory",
+        "productivity"
+      ],
+      "icon_url": "/images/mcp-servers/thine.png"
     }
   ]
 }
