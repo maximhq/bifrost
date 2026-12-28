@@ -1033,6 +1033,8 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 
 // TestAccountingUsesRequestStartAcrossResets checks streaming usage that arrives
 // before and after independent counter resets, including the exact cutoff.
+// Budgets exclude requests started before a reset; rate limits charge them to
+// the open window when they finish so long requests cannot bypass short windows.
 func TestAccountingUsesRequestStartAcrossResets(t *testing.T) {
 	ctx := context.Background()
 	f := newAccountingFixture(t)
@@ -1058,23 +1060,25 @@ func TestAccountingUsesRequestStartAcrossResets(t *testing.T) {
 
 	charge("crossing", startedAt, true)
 	require.Zero(t, f.cost())
-	require.Zero(t, f.tokens())
+	require.Equal(t, int64(3), f.tokens())
 	require.Equal(t, int64(1), f.requests())
 
 	_, ok = store.ResetRateLimitAt(ctx, "rl1", nil, &cutoff)
 	require.True(t, ok)
 	charge("older", startedAt, true)
-	require.Zero(t, f.requests())
+	require.Equal(t, int64(6), f.tokens())
+	require.Equal(t, int64(1), f.requests())
 
 	charge("boundary", cutoff, true)
 	charge("unknown", time.Time{}, true)
 	require.Equal(t, float64(4), f.cost())
-	require.Equal(t, int64(6), f.tokens())
-	require.Equal(t, int64(2), f.requests())
+	require.Equal(t, int64(12), f.tokens())
+	require.Equal(t, int64(3), f.requests())
 }
 
-// TestAccountingUsesLogTimestampPrecision checks that live counters and
-// ClickHouse logs attribute requests to the same side of a sub-millisecond reset.
+// TestAccountingUsesLogTimestampPrecision checks that live budget counters and
+// ClickHouse logs attribute requests to the same side of a sub-millisecond reset,
+// while rate limits charge every completed request to the open window.
 func TestAccountingUsesLogTimestampPrecision(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -1100,10 +1104,11 @@ func TestAccountingUsesLogTimestampPrecision(t *testing.T) {
 				update := acctUpdate("", 0, true, 2, 3)
 				update.RequestStartedAt = startedAt
 				f.tracker.UpdateUsage(ctx, settleLimits(f.store, "sk-bf-acct", schemas.OpenAI, "gpt-4", update))
-				want := tc.first + int64(i)
-				require.Equal(t, 2*float64(want), f.cost())
-				require.Equal(t, 3*want, f.tokens())
-				require.Equal(t, want, f.requests())
+				wantBudget := tc.first + int64(i)
+				wantRateLimit := int64(i + 1)
+				require.Equal(t, 2*float64(wantBudget), f.cost())
+				require.Equal(t, 3*wantRateLimit, f.tokens())
+				require.Equal(t, wantRateLimit, f.requests())
 			}
 		})
 	}
@@ -1165,8 +1170,8 @@ func TestAccountingUsesRequestStartWhenChargeTriggersReset(t *testing.T) {
 	require.NoError(t, store.BumpRateLimitUsage(requestCtx, rate.ID, 3, true, true))
 	require.Zero(t, store.LoadBudget(ctx, budget.ID).CurrentUsage)
 	got := store.LoadRateLimit(ctx, rate.ID)
-	require.Zero(t, got.TokenCurrentUsage)
-	require.Zero(t, got.RequestCurrentUsage)
+	require.Equal(t, int64(3), got.TokenCurrentUsage)
+	require.Equal(t, int64(1), got.RequestCurrentUsage)
 }
 
 // TestPostHookWorkerReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
@@ -1582,11 +1587,11 @@ func TestCachedReadOptOutLeavesBudgetsAndRequestCountsAsTheyWere(t *testing.T) {
 	assert.Nil(t, requests.TokenMaxLimit, "a request-only limit gains no token cap")
 }
 
-// TestUsageResetBeforeAChargeKeepsTheChargeOutOfALimitThatLeavesCachedReadsOut pins how a reset that
-// lands while a request is in flight works on such a limit: a request that started before the reset
-// adds neither tokens nor a request, one that starts at the reset is counted, and reads stay out of
-// what the limit takes after the reset.
-func TestUsageResetBeforeAChargeKeepsTheChargeOutOfALimitThatLeavesCachedReadsOut(t *testing.T) {
+// TestUsageResetBeforeAChargeCountsStraddlingRequestNetOfCachedReads pins how a
+// reset that lands while a request is in flight works on a limit that leaves
+// cached reads out: a straddling request still charges its net tokens and one
+// request to the open window, and subsequent requests keep excluding reads.
+func TestUsageResetBeforeAChargeCountsStraddlingRequestNetOfCachedReads(t *testing.T) {
 	ctx := context.Background()
 	f := newCachedReadBudgetFixture(t)
 	cutoff := time.Now().UTC()
@@ -1595,18 +1600,18 @@ func TestUsageResetBeforeAChargeKeepsTheChargeOutOfALimitThatLeavesCachedReadsOu
 
 	f.charge(t, "started-before", cutoff.Add(-time.Second), 0, 9000)
 	key := f.store.LoadRateLimit(ctx, "rl-key")
-	assert.Zero(t, key.TokenCurrentUsage, "a request from before the reset adds no tokens")
-	assert.Zero(t, key.RequestCurrentUsage, "and no request")
+	assert.Equal(t, int64(1200), key.TokenCurrentUsage, "a straddling request adds its total minus its reads")
+	assert.Equal(t, int64(1), key.RequestCurrentUsage)
 
 	f.charge(t, "started-at", cutoff, 0, 0)
 	key = f.store.LoadRateLimit(ctx, "rl-key")
-	assert.Equal(t, int64(10200), key.TokenCurrentUsage, "a request with no reads is charged its total")
-	assert.Equal(t, int64(1), key.RequestCurrentUsage)
+	assert.Equal(t, int64(11400), key.TokenCurrentUsage, "a request with no reads is charged its total")
+	assert.Equal(t, int64(2), key.RequestCurrentUsage)
 
 	f.charge(t, "started-after", cutoff.Add(time.Second), 0, 9000)
 	key = f.store.LoadRateLimit(ctx, "rl-key")
-	assert.Equal(t, int64(11400), key.TokenCurrentUsage, "a request after the reset adds its total minus its reads")
-	assert.Equal(t, int64(2), key.RequestCurrentUsage)
+	assert.Equal(t, int64(12600), key.TokenCurrentUsage, "a request after the reset adds its total minus its reads")
+	assert.Equal(t, int64(3), key.RequestCurrentUsage)
 }
 
 // TestBumpRateLimitUsageByTakesCarriedDeltasAsGiven pins how usage carried from elsewhere is folded
