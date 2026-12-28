@@ -522,12 +522,15 @@ func TestEnsurePassthroughStreamUsage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			in := []byte(tt.body)
-			got := openai.EnsurePassthroughStreamUsage(tt.method, tt.path, in)
+			got, changed := openai.EnsurePassthroughStreamUsage(tt.method, tt.path, in)
 			if string(got) != tt.want {
 				t.Fatalf("body = %s, want %s", got, tt.want)
 			}
 			if string(in) != tt.body {
 				t.Fatalf("the caller's body was modified in place: %s", in)
+			}
+			if wantChanged := tt.want != tt.body; changed != wantChanged {
+				t.Fatalf("changed = %v, want %v", changed, wantChanged)
 			}
 		})
 	}
@@ -579,7 +582,7 @@ func BenchmarkEnsurePassthroughStreamUsage(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(body)))
 			for b.Loop() {
-				_ = openai.EnsurePassthroughStreamUsage("POST", tc.path, body)
+				_, _ = openai.EnsurePassthroughStreamUsage("POST", tc.path, body)
 			}
 		})
 	}

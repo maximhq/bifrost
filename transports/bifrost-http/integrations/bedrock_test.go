@@ -56,6 +56,7 @@ type mockHandlerStore struct {
 	headerMatcher              *lib.HeaderMatcher
 	availableProviders         []schemas.ModelProvider
 	mcpHeaderCombinedAllowlist schemas.WhiteList
+	asyncJobExecutor           *logstore.AsyncJobExecutor // what GetAsyncJobExecutor returns
 	modelCatalog               *modelcatalog.ModelCatalog
 	customProviders            map[schemas.ModelProvider]mockCustomProvider
 }
@@ -75,7 +76,7 @@ func (m *mockHandlerStore) GetStreamChunkInterceptor() lib.StreamChunkIntercepto
 }
 
 func (m *mockHandlerStore) GetAsyncJobExecutor() *logstore.AsyncJobExecutor {
-	return nil
+	return m.asyncJobExecutor
 }
 
 func (m *mockHandlerStore) GetAsyncJobResultTTL() int {

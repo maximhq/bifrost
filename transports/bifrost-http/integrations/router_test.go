@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/logstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/tracing"
@@ -4177,4 +4179,41 @@ func BenchmarkHandleStreamingSpeech(b *testing.B) {
 			}
 		})
 	}
+}
+
+// asyncTestVirtualKeys accepts only the key values it lists, by ID.
+type asyncTestVirtualKeys map[string]string
+
+// VirtualKeyID returns the ID listed for value.
+func (k asyncTestVirtualKeys) VirtualKeyID(_ context.Context, value string) (string, bool) {
+	id, ok := k[value]
+	return id, ok
+}
+
+// An async create on an SDK route with a virtual key the lookup refuses (unknown, inactive or
+// expired) is a credential problem: it answers 401, never 500, and no job is created.
+func TestHandleAsyncCreate_UnusableVirtualKeyAnswers401(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	store, err := logstore.NewLogStore(context.Background(), &logstore.Config{
+		Enabled: true,
+		Type:    logstore.LogStoreTypeSQLite,
+		Config:  &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "async.db")},
+	}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	executor := logstore.NewAsyncJobExecutor(store, asyncTestVirtualKeys{}, nil, nil, logger)
+	router := NewGenericRouter(nil, &mockHandlerStore{asyncJobExecutor: executor}, nil, nil, nil, nil)
+	config := RouteConfig{
+		GetHTTPRequestType: func(*fasthttp.RequestCtx) schemas.RequestType { return schemas.ChatCompletionRequest },
+		AsyncChatResponseConverter: func(*schemas.BifrostContext, *schemas.AsyncJobResponse, ChatResponseConverter) (any, map[string]string, error) {
+			return nil, nil, nil
+		},
+		ErrorConverter: func(_ *schemas.BifrostContext, err *schemas.BifrostError) any { return err },
+	}
+	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-inactive")
+	ctx := &fasthttp.RequestCtx{}
+	bifrostReq := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}}
+	router.handleAsyncCreate(ctx, config, &struct{}{}, bifrostReq, bifrostCtx)
+	assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 }
