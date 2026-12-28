@@ -204,10 +204,11 @@ type PrometheusPlugin struct {
 	virtualKeyPlain         []interface{ DeletePartialMatch(prometheus.Labels) int }
 	virtualKeyDeleteClosed  bool // guarded by virtualKeyDeleteMu; set by Cleanup's last drain, after which a delete runs inline
 
-	// Shutdown barrier. Subscriber callbacks and detached observations register as in-flight work
-	// while Cleanup has not started; Cleanup closes closing, waits for what registered, and only
-	// then stops the delete worker. closing exists whether or not there is a virtual key store, so
-	// observations are refused after Cleanup either way. See Cleanup.
+	// Shutdown barrier. Subscriber callbacks, detached observations and, with a virtual key store,
+	// the synchronous writers register as in-flight work while Cleanup has not started; Cleanup
+	// closes closing, waits for what registered, and only then stops the delete worker. closing
+	// exists whether or not there is a virtual key store, so detached observations are refused after
+	// Cleanup either way; synchronous ones only with a store. See Cleanup.
 	closingMu sync.Mutex
 	closing   chan struct{} // closed by Cleanup
 	inflight  sync.WaitGroup
@@ -989,10 +990,10 @@ func (p *PrometheusPlugin) closeVirtualKeyDeletes() {
 	p.deleteVirtualKeyMetrics(ids...)
 }
 
-// beginObservation registers one piece of in-flight work, a detached observation or a store
-// callback, and reports whether it was accepted; the caller calls inflight.Done when it finishes.
-// It is refused once Cleanup has begun, so Cleanup's wait never races an Add. The barrier exists
-// with or without a virtual key store.
+// beginObservation registers one piece of in-flight work and reports whether it was accepted; the
+// caller calls inflight.Done when it finishes. Detached observations and store callbacks call it
+// directly, synchronous writers through beginSyncObservation. It is refused once Cleanup has begun,
+// so Cleanup's wait never races an Add. The barrier exists with or without a virtual key store.
 func (p *PrometheusPlugin) beginObservation() bool {
 	p.closingMu.Lock()
 	defer p.closingMu.Unlock()
@@ -1003,6 +1004,22 @@ func (p *PrometheusPlugin) beginObservation() bool {
 	}
 	p.inflight.Add(1)
 	return true
+}
+
+// beginSyncObservation registers a writer that records on its caller's goroutine (the transport
+// overhead, Inject and PostMCPHook) and reports whether it may record. A writer calls it before its
+// virtual key pre-check and defers endSyncObservation before it defers the settlement, so Cleanup
+// waits for the settlement too. Without a virtual key store no series is ever deleted, so there is
+// nothing for Cleanup to wait for: every writer is accepted and no lock is taken.
+func (p *PrometheusPlugin) beginSyncObservation() bool {
+	return p.virtualKeys == nil || p.beginObservation()
+}
+
+// endSyncObservation ends the work an accepted beginSyncObservation registered.
+func (p *PrometheusPlugin) endSyncObservation() {
+	if p.virtualKeys != nil {
+		p.inflight.Done()
+	}
 }
 
 // refuseObservations makes beginObservation refuse from now on.
@@ -1229,8 +1246,13 @@ func (p *PrometheusPlugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, re
 	return nil
 }
 
-// observeOverhead records one overhead sample under the virtual key pre-check and post-check.
+// observeOverhead records one overhead sample under the virtual key pre-check and post-check, or
+// nothing when Cleanup refuses it.
 func (p *PrometheusPlugin) observeOverhead(labels []string, overhead time.Duration) {
+	if !p.beginSyncObservation() {
+		return
+	}
+	defer p.endSyncObservation()
 	labels, pending := p.virtualKeyMetricLabels(labels, p.virtualKeyLabels.bifrost)
 	defer p.settleVirtualKeyMetrics(pending)
 	p.recordOverhead(labels, overhead)
@@ -1253,14 +1275,19 @@ func (p *PrometheusPlugin) Inject(_ context.Context, trace *schemas.Trace) error
 	if trace == nil {
 		return nil
 	}
-	p.recordA2AMetrics(trace)
-	p.recordRelayMetrics(trace)
-	// Always drain the handoff entry so a toggle flip mid-request can't leak it.
+	// Always drain the handoff entry so a toggle flip mid-request or a refusal can't leak it.
 	joinKey := trace.InternalID
 	if joinKey == "" {
 		joinKey = trace.TraceID
 	}
 	labelsVal, ok := p.pendingOverheadLabels.LoadAndDelete(joinKey)
+	// One registration covers everything recorded below, the A2A and relay metrics included.
+	if !p.beginSyncObservation() {
+		return nil
+	}
+	defer p.endSyncObservation()
+	p.recordA2AMetrics(trace)
+	p.recordRelayMetrics(trace)
 	if !ok || !p.overheadBreakdownEnabled.Load() {
 		return nil
 	}
@@ -1489,6 +1516,10 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	}
 	p.applyCustomLabels(ctx, labelValues)
 
+	if !p.beginSyncObservation() {
+		return resp, bifrostErr, nil
+	}
+	defer p.endSyncObservation()
 	promLabelValues := getPrometheusLabelValues(p.mcpLabelNames, labelValues)
 	promLabelValues, pending := p.virtualKeyMetricLabels(promLabelValues, p.virtualKeyLabels.mcp)
 	defer p.settleVirtualKeyMetrics(pending)
@@ -2237,9 +2268,9 @@ func (p *PrometheusPlugin) Cleanup() error {
 	p.cleanupOnce.Do(func() {
 		// Order matters. Observations are refused first, so a settlement that starts later knows it
 		// can no longer trust an unchanged deletion count; then the subscriber goes; then the
-		// callbacks it had already handed out and the accepted observations finish and queue what
-		// they owe; then the worker stops and drains, and a last drain closes the queue. Nothing
-		// queues after that without being deleted inline.
+		// callbacks it had already handed out and the accepted observations, detached and
+		// synchronous, finish and queue what they owe; then the worker stops and drains, and a last
+		// drain closes the queue. Nothing queues after that without being deleted inline.
 		p.refuseObservations()
 		if p.virtualKeyUnsubscribe != nil {
 			p.virtualKeyUnsubscribe()

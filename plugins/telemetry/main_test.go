@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2194,25 +2195,53 @@ func TestQueueWaitHistogramObservesRecordedWait(t *testing.T) {
 }
 
 // BenchmarkTransportOverheadHooks covers the per-request transport work: slot stamp,
-// active-request slot, LLM-hook capture handoff, and the scalar overhead observation.
+// active-request slot, LLM-hook capture handoff, and the scalar overhead observation. It runs with
+// the virtual key labels off, and on with a store holding the key, from one goroutine and from
+// GOMAXPROCS of them.
 func BenchmarkTransportOverheadHooks(b *testing.B) {
-	p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
-	if err != nil {
-		b.Fatalf("Init: %v", err)
+	run := func(b *testing.B, p *PrometheusPlugin, labels []string, parallel bool) {
+		root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		root.ResetUpstreamLatency()
+		req := &schemas.HTTPRequest{}
+		resp := &schemas.HTTPResponse{}
+		request := func() {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			_, _ = p.HTTPTransportPreHook(ctx, req)
+			p.acquireActiveRequest(ctx, schemas.ResponsesStreamRequest)
+			slot := ctx.Value(overheadSlotKey).(*overheadSlot)
+			slot.capture.Store(&overheadCapture{labels: labels, root: root})
+			_ = p.HTTPTransportPostHook(ctx, req, resp)
+		}
+		b.ReportAllocs()
+		if parallel {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					request()
+				}
+			})
+			return
+		}
+		for b.Loop() {
+			request()
+		}
 	}
-	labels := make([]string, len(p.defaultBifrostLabels))
-	root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	root.ResetUpstreamLatency()
-	req := &schemas.HTTPRequest{}
-	resp := &schemas.HTTPResponse{}
-	b.ReportAllocs()
-	for b.Loop() {
-		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		_, _ = p.HTTPTransportPreHook(ctx, req)
-		p.acquireActiveRequest(ctx, schemas.ResponsesStreamRequest)
-		slot := ctx.Value(overheadSlotKey).(*overheadSlot)
-		slot.capture.Store(&overheadCapture{labels: labels, root: root})
-		_ = p.HTTPTransportPostHook(ctx, req, resp)
+	for _, parallel := range []bool{false, true} {
+		b.Run(fmt.Sprintf("labels=off/parallel=%v", parallel), func(b *testing.B) {
+			p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				b.Fatalf("Init: %v", err)
+			}
+			run(b, p, make([]string, len(p.defaultBifrostLabels)), parallel)
+		})
+		b.Run(fmt.Sprintf("labels=on/parallel=%v", parallel), func(b *testing.B) {
+			store := virtualKeyStore(b, "vk-1")
+			p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys, VirtualKeyLabelsEnabled: boolPtr(true)}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				b.Fatalf("Init: %v", err)
+			}
+			defer func() { _ = p.Cleanup() }()
+			run(b, p, virtualKeyLabelValues(p, "vk-1"), parallel)
+		})
 	}
 }
 
@@ -2992,7 +3021,7 @@ func TestEnqueueAfterCleanupDeletesInline(t *testing.T) {
 }
 
 // virtualKeyStore returns a store holding the given keys.
-func virtualKeyStore(t *testing.T, ids ...string) *livestore.Store {
+func virtualKeyStore(t testing.TB, ids ...string) *livestore.Store {
 	t.Helper()
 	store, err := livestore.New()
 	if err != nil {
@@ -3304,6 +3333,224 @@ func TestCleanupSweepsKeysRemovedWithoutNotification(t *testing.T) {
 	}
 	if !strings.Contains(pushed, `virtual_key_id="vk-2"`) {
 		t.Fatalf("the final push is missing the live key's series:\n%s", pushed)
+	}
+}
+
+// synchronousWriter is one path that records metrics labelled with a virtual key on its caller's
+// goroutine. Every write carries the key vk-1.
+type synchronousWriter struct {
+	name   string
+	family string
+	write  func(t *testing.T, p *PrometheusPlugin)
+}
+
+// synchronousWriters lists the transport overhead, Inject and PostMCPHook writers.
+func synchronousWriters() []synchronousWriter {
+	inject := func(t *testing.T, p *PrometheusPlugin, trace *schemas.Trace) {
+		if err := p.Inject(context.Background(), trace); err != nil {
+			t.Error(err)
+		}
+	}
+	spanTrace := func(scenario string) *schemas.Trace {
+		trace := footprintTrace(scenario, 1)
+		trace.Spans[0].Attributes[schemas.AttrBifrostVirtualKeyID] = "vk-1"
+		return trace
+	}
+	return []synchronousWriter{
+		{"transport overhead", "bifrost_overhead_latency_microseconds", func(t *testing.T, p *PrometheusPlugin) {
+			root := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			root.ResetUpstreamLatency()
+			slot := &overheadSlot{start: time.Now()}
+			slot.capture.Store(&overheadCapture{labels: virtualKeyLabelValues(p, "vk-1"), root: root})
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(overheadSlotKey, slot)
+			if err := p.HTTPTransportPostHook(ctx, &schemas.HTTPRequest{}, &schemas.HTTPResponse{}); err != nil {
+				t.Error(err)
+			}
+		}},
+		{"Inject components", "bifrost_overhead_component_microseconds", func(t *testing.T, p *PrometheusPlugin) {
+			p.pendingOverheadLabels.Store("trace-1", &pendingOverheadEntry{labels: virtualKeyLabelValues(p, "vk-1"), createdAt: time.Now()})
+			root := &schemas.Span{Kind: schemas.SpanKindHTTPRequest, Attributes: map[string]any{schemas.AttrBifrostOverheadDurationMs: 5.0}}
+			inject(t, p, &schemas.Trace{InternalID: "trace-1", RootSpan: root, Spans: []*schemas.Span{root}})
+			if _, ok := p.pendingOverheadLabels.Load("trace-1"); ok {
+				t.Error("Inject left its breakdown handoff behind")
+			}
+		}},
+		{"Inject A2A", "bifrost_a2a_client_operation_duration_seconds", func(t *testing.T, p *PrometheusPlugin) {
+			inject(t, p, spanTrace("a2a"))
+		}},
+		{"Inject relay", "bifrost_relay_operation_duration_seconds", func(t *testing.T, p *PrometheusPlugin) {
+			inject(t, p, spanTrace("relay"))
+		}},
+		{"PostMCPHook", "bifrost_mcp_client_operation_duration_seconds", func(t *testing.T, p *PrometheusPlugin) {
+			ctx := footprintContext(schemas.ChatCompletionRequest, 1)
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+			resp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+				MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+			}}
+			bifrostErr := &schemas.BifrostError{}
+			gotResp, gotErr, err := p.PostMCPHook(ctx, resp, bifrostErr)
+			if gotResp != resp || gotErr != bifrostErr || err != nil {
+				t.Errorf("PostMCPHook = (%p, %p, %v), want its arguments unchanged (%p, %p, nil)", gotResp, gotErr, err, resp, bifrostErr)
+			}
+		}},
+	}
+}
+
+// virtualKeyLabelValues returns values for the default labels that name the given key.
+func virtualKeyLabelValues(p *PrometheusPlugin, id string) []string {
+	return getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id, "virtual_key_name": "name-" + id})
+}
+
+// Cleanup waits for every synchronous writer it admitted. The writer is paused after its key check
+// and before its write, by the hash its metric group computes to look the series up, and its key is
+// removed meanwhile, so a Cleanup that did not wait would sweep before the write recreates the key's
+// series and the final push could carry it.
+func TestCleanupJoinsSynchronousWriters(t *testing.T) {
+	for _, writer := range synchronousWriters() {
+		t.Run(writer.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var bodies [][]byte
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				zr, err := gzip.NewReader(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				body, err := io.ReadAll(zr)
+				if err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				bodies = append(bodies, body)
+			}))
+			defer gateway.Close()
+			pushes := func() [][]byte {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(bodies)
+			}
+			waitFor := func(what string, cond func() bool) {
+				t.Helper()
+				for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("timed out waiting for %s", what)
+					}
+				}
+			}
+
+			store := virtualKeyStore(t, "vk-1", "vk-2")
+			p, err := Init(&Config{
+				VirtualKeys: store.Collections.VirtualKeys, VirtualKeyLabelsEnabled: boolPtr(true), OverheadBreakdownEnabled: boolPtr(true),
+			}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Cleanup() })
+			p.UpstreamRequestsTotal.WithLabelValues(virtualKeyLabelValues(p, "vk-2")...).Inc()
+
+			paused, resume := make(chan struct{}), make(chan struct{})
+			var pause, unpause sync.Once
+			release := func() { unpause.Do(func() { close(resume) }) }
+			t.Cleanup(release) // runs before the plugin's Cleanup, which waits for the writer
+			for _, g := range p.virtualKeyGroups {
+				hash := g.hash
+				g.hash = func(seed maphash.Seed, head, tail []string) uint64 {
+					pause.Do(func() { close(paused) })
+					<-resume
+					return hash(seed, head, tail)
+				}
+			}
+			// With an hour's interval the only pushes are the initial one and Cleanup's.
+			if err := p.EnablePushGateway(&PushGatewayConfig{PushGatewayURL: schemas.NewSecretVar(gateway.URL), PushInterval: 3600}); err != nil {
+				t.Fatal(err)
+			}
+			waitFor("the initial push", func() bool { return len(pushes()) == 1 })
+
+			written := make(chan struct{})
+			go func() {
+				defer close(written)
+				writer.write(t, p)
+			}()
+			select {
+			case <-paused:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the writer never reached its write")
+			}
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				if err := p.Cleanup(); err != nil {
+					t.Error(err)
+				}
+			}()
+			waitFor("Cleanup to begin", p.observationsClosed)
+			if err := store.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+				t.Fatal(err)
+			}
+			// A Cleanup that does not wait for the writer stops the delete worker within this time.
+			select {
+			case <-p.virtualKeyDeleteStop:
+				t.Error("Cleanup stopped the delete worker before the admitted writer finished")
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			release()
+			<-written
+			select {
+			case <-returned:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Cleanup did not return after the writer finished")
+			}
+			for _, series := range metricLabels(t, p, writer.family) {
+				if series["virtual_key_id"] == "vk-1" {
+					t.Errorf("the removed key's series survived Cleanup in %s", writer.family)
+				}
+			}
+			got := pushes()
+			if len(got) != 2 {
+				t.Fatalf("pushes = %d, want the initial and the final one", len(got))
+			}
+			if bytes.Contains(got[1], []byte("vk-1")) || !bytes.Contains(got[1], []byte("vk-2")) {
+				t.Error("the final push should carry the live key's series only")
+			}
+		})
+	}
+}
+
+// After Cleanup a synchronous writer records nothing when there is a virtual key store, even for a
+// live key. Without one it records as it did before Cleanup.
+func TestSynchronousWritersRefusedAfterCleanup(t *testing.T) {
+	for _, writer := range synchronousWriters() {
+		for _, withStore := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/store=%v", writer.name, withStore), func(t *testing.T) {
+				cfg := &Config{VirtualKeyLabelsEnabled: boolPtr(true), OverheadBreakdownEnabled: boolPtr(true)}
+				if withStore {
+					cfg.VirtualKeys = virtualKeyStore(t, "vk-1").Collections.VirtualKeys
+				}
+				p, err := Init(cfg, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = p.Cleanup() })
+				writer.write(t, p)
+				if got := histogramSampleCount(t, p.registry, writer.family); got != 1 {
+					t.Fatalf("samples before Cleanup = %d, want 1", got)
+				}
+				if err := p.Cleanup(); err != nil {
+					t.Fatal(err)
+				}
+				writer.write(t, p)
+				want := uint64(2)
+				if withStore {
+					want = 1
+				}
+				if got := histogramSampleCount(t, p.registry, writer.family); got != want {
+					t.Fatalf("samples after Cleanup = %d, want %d", got, want)
+				}
+			})
+		}
 	}
 }
 
