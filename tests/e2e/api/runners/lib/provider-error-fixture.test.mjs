@@ -193,3 +193,46 @@ test("a client's WebSocket turns complete or fail by their text", async (t) => {
   assert.equal((await turn("FAIL")).error.message, "WebSocket turn failed on k1");
   assert.equal((await turn("hello")).response.id, "resp_ws_k1_4", "the connection outlives a failed turn");
 });
+
+// A name stays with its client: replacing a held request would leave it waiting with nothing to release it.
+test("a client's name is not taken over while it is in use", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key~k1" };
+  const start = (name) =>
+    post({ url: `${post.base}/v1/chat/completions`, headers: auth, body: JSON.stringify({ model: "upstream-marked~t", messages: [{ role: "user", content: `HOLD=${name} hello` }] }) }, `/__clients/${name}/start`);
+  const turn = (name) =>
+    post({ url: `${post.base}/v1/responses`, headers: auth, event: { type: "response.create", model: "upstream-marked~t", input: "hello" } }, `/__clients/${name}/turn`);
+  assert.equal((await start("held")).status, 200);
+  assert.equal((await start("held")).status, 409, "a second start");
+  assert.equal((await turn("held")).status, 409, "a turn on a held request");
+  assert.equal((await post({}, "/__clients/held/finish")).status, 200, "the first request is still the one released");
+  assert.equal((await start("held")).status, 200, "a finished client's name is free again");
+  assert.equal((await turn("ws")).status, 200);
+  assert.equal((await start("ws")).status, 409, "a start on a WebSocket");
+  assert.equal((await post({}, "/__clients/ws/finish")).status, 409, "a finish on a WebSocket");
+  assert.equal((await turn("ws")).status, 200, "the WebSocket is still open");
+});
+
+test("a malformed client request or WebSocket message is refused and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const headers = { Authorization: "Bearer test-key~k1" };
+  for (const action of ["start", "turn"]) {
+    for (const body of ["", "{", "null"]) {
+      const res = await fetch(`${post.base}/__clients/bad/${action}`, { method: "POST", body });
+      assert.equal(res.status, 400, `${action} with body ${JSON.stringify(body)}`);
+      assert.equal((await res.json()).error.code, "bad_client_request");
+    }
+  }
+  const ws = new WebSocket(`${post.base.replace("http", "ws")}/v1/responses`, { headers });
+  t.after(() => ws.close());
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true });
+    ws.addEventListener("error", reject, { once: true });
+  });
+  for (const message of ["{", "null"]) {
+    const answer = new Promise((resolve) => ws.addEventListener("message", ({ data }) => resolve(JSON.parse(data)), { once: true }));
+    ws.send(message);
+    assert.equal((await answer).error.code, "invalid_event", `message ${message}`);
+  }
+  assert.equal((await post({}, "/__clients/bad/finish")).status, 404, "no refused request left a client");
+});

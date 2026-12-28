@@ -155,9 +155,13 @@ const hits = Object.create(null);
 //   POST /__clients/<name>/turn   {url, headers, event}: sends a Responses event on the client's WebSocket,
 //                                 opened by its first turn, and answers with the event that ended the turn.
 //   DELETE /__clients/<name>      lets the request go, or closes the WebSocket.
+// A name is one client's until it is finished or deleted: a start or turn that would replace it gets a 409.
 const clients = new Map();
 
+const clientConflict = (name, problem) => ({ status: 409, body: errorBody(`client ${name} ${problem}`, "fixture_error", "client_conflict") });
+
 const startClient = async (name, { url, headers, body }) => {
+	if (clients.has(name)) return clientConflict(name, "already exists");
 	const arrived = Promise.withResolvers();
 	const released = Promise.withResolvers();
 	const response = fetch(url, { method: "POST", headers, body }).then(
@@ -172,6 +176,7 @@ const startClient = async (name, { url, headers, body }) => {
 
 const finishClient = (name) => {
 	const client = clients.get(name);
+	if (client.ws) return clientConflict(name, "is a WebSocket, which has no request to finish");
 	client.close();
 	clients.delete(name);
 	return client.response;
@@ -198,8 +203,10 @@ const exchange = (ws, message, isEnd) =>
 	});
 
 const clientTurn = async (name, { url, headers, event }) => {
+	const client = clients.get(name);
+	if (client && !client.ws) return clientConflict(name, "is a held request, not a WebSocket");
 	try {
-		let ws = clients.get(name)?.ws;
+		let ws = client?.ws;
 		if (!ws) {
 			ws = new WebSocket(url.replace(/^http/, "ws"), { headers });
 			await new Promise((resolve, reject) => {
@@ -255,8 +262,13 @@ const server = http.createServer((req, res) => {
 		const chunks = [];
 		req.on("data", (c) => chunks.push(c));
 		req.on("end", async () => {
-			const spec = action === "finish" ? null : JSON.parse(Buffer.concat(chunks).toString("utf8"));
-			const answer = await { start: startClient, finish: finishClient, turn: clientTurn }[action](clientName, spec);
+			let answer;
+			try {
+				const spec = action === "finish" ? null : JSON.parse(Buffer.concat(chunks).toString("utf8"));
+				answer = await { start: startClient, finish: finishClient, turn: clientTurn }[action](clientName, spec);
+			} catch (err) {
+				answer = { status: 400, body: errorBody(`client ${clientName} could not ${action}: ${err.message}`, "fixture_error", "bad_client_request") };
+			}
 			send(answer.status, answer.headers, answer.body);
 		});
 		return;
@@ -519,9 +531,12 @@ const server = http.createServer((req, res) => {
 // does, so a case can tell the key and that the gateway did not bridge the turn to HTTP. It reads whole text frames, which
 // is what the gateway sends.
 const responsesSocketAnswer = (text, key) => {
-	const event = JSON.parse(text);
-	if (event.type !== "response.create") {
-		return { type: "error", status: 400, error: { type: "invalid_request_error", code: "invalid_event", message: `unsupported event type: ${event.type}` } };
+	let event;
+	try {
+		event = JSON.parse(text);
+	} catch {}
+	if (event?.type !== "response.create") {
+		return { type: "error", status: 400, error: { type: "invalid_request_error", code: "invalid_event", message: `unsupported event type: ${event?.type}` } };
 	}
 	hits[event.model] = (hits[event.model] || 0) + 1;
 	if (/\bFAIL\b/.test(JSON.stringify(event.input))) {
