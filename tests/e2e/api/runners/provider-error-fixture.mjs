@@ -523,6 +523,10 @@ const server = http.createServer((req, res) => {
 			return setTimeout(answer, r.delayMs);
 		}
 		const holder = r.hold && clients.get(r.hold);
+		if (holder?.ws) {
+			const conflict = clientConflict(r.hold, "is a WebSocket, which holds no request");
+			return send(conflict.status, {}, conflict.body);
+		}
 		if (holder) {
 			holder.arrived();
 			return holder.released.then(answer);

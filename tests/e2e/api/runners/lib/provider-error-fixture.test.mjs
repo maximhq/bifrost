@@ -211,6 +211,9 @@ test("a client's name is not taken over while it is in use", async (t) => {
   assert.equal((await turn("ws")).status, 200);
   assert.equal((await start("ws")).status, 409, "a start on a WebSocket");
   assert.equal((await post({}, "/__clients/ws/finish")).status, 409, "a finish on a WebSocket");
+  const held = await post({ model: "upstream-marked", messages: [{ role: "user", content: "HOLD=ws hello" }] }, "/v1/chat/completions", auth);
+  assert.equal(held.status, 409, "a request held by a WebSocket");
+  assert.equal((await held.json()).error.code, "client_conflict");
   assert.equal((await turn("ws")).status, 200, "the WebSocket is still open");
 });
 
