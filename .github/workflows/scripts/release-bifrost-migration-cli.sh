@@ -94,7 +94,7 @@ if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
 else
   echo "🏷️ Creating tag: $TAG_NAME"
   git tag "$TAG_NAME" -m "Release bifrost-migration-cli v$VERSION" -m "$CHANGELOG_BODY"
-  git push origin "$TAG_NAME"
+  bash "$SCRIPT_DIR/publish-tag.sh" "$TAG_NAME"
 fi
 
 # Create GitHub release
