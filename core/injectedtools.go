@@ -935,6 +935,126 @@ func toolItemsInHistory(input []schemas.ResponsesMessage) (additionalTools, sear
 	return additionalTools, searchOutputs
 }
 
+func extractChatToolChoicePin(choice *schemas.ChatToolChoice) string {
+	if choice == nil || choice.ChatToolChoiceStruct == nil {
+		return ""
+	}
+	switch choice.ChatToolChoiceStruct.Type {
+	case schemas.ChatToolChoiceTypeFunction:
+		if choice.ChatToolChoiceStruct.Function != nil {
+			return choice.ChatToolChoiceStruct.Function.Name
+		}
+	case schemas.ChatToolChoiceTypeCustom:
+		if choice.ChatToolChoiceStruct.Custom != nil {
+			return choice.ChatToolChoiceStruct.Custom.Name
+		}
+	}
+	return ""
+}
+
+func extractResponsesToolChoicePin(choice *schemas.ResponsesToolChoice) string {
+	if choice == nil || choice.ResponsesToolChoiceStruct == nil {
+		return ""
+	}
+	switch choice.ResponsesToolChoiceStruct.Type {
+	case schemas.ResponsesToolChoiceTypeFunction, schemas.ResponsesToolChoiceTypeCustom:
+		if choice.ResponsesToolChoiceStruct.Name != nil {
+			return *choice.ResponsesToolChoiceStruct.Name
+		}
+	}
+	return ""
+}
+
+// clearPreInjectionSnapshot drops the pin an earlier attempt or request recorded on ctx.
+// It writes nothing when there is none.
+func clearPreInjectionSnapshot(ctx *schemas.BifrostContext) {
+	if ctx != nil && ctx.Value(schemas.BifrostContextKeyPreInjectionSnapshot) != nil {
+		ctx.ClearValue(schemas.BifrostContextKeyPreInjectionSnapshot)
+	}
+}
+
+// recordPreInjectionChatSnapshot stores the client's original Chat tool names and
+// tool_choice pin on ctx before gateway tool injection appends or rewrites entries.
+// Unpinned requests skip recording so no context value or slice is allocated; they only
+// drop a snapshot left by an earlier request.
+func recordPreInjectionChatSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
+	if ctx == nil {
+		return
+	}
+	pin := ""
+	if req != nil && req.Params != nil {
+		pin = extractChatToolChoicePin(req.Params.ToolChoice)
+	}
+	if pin == "" {
+		clearPreInjectionSnapshot(ctx)
+		return
+	}
+	names, allHaveNames := providerUtils.CollectChatToolNames(req.Params.Tools)
+	ctx.SetValue(schemas.BifrostContextKeyPreInjectionSnapshot, schemas.PreInjectionSnapshot{
+		ToolNames:    names,
+		AllHaveNames: allHaveNames,
+		OriginalPin:  pin,
+	})
+}
+
+// recordPreInjectionResponsesSnapshot stores the client's original Responses tool
+// names (with namespace members, embedded additional_tools declarations and the tools
+// client tool_search_output items loaded resolved) and tool_choice pin on ctx before
+// gateway tool injection or request preparation appends or rewrites entries. Unpinned
+// requests skip recording so no context value or slice is allocated; they only drop a
+// snapshot left by an earlier request.
+func recordPreInjectionResponsesSnapshot(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) {
+	if ctx == nil {
+		return
+	}
+	pin := ""
+	if req != nil && req.Params != nil {
+		pin = extractResponsesToolChoicePin(req.Params.ToolChoice)
+	}
+	if pin == "" {
+		clearPreInjectionSnapshot(ctx)
+		return
+	}
+	tools := req.Params.Tools
+	var additional []schemas.ResponsesTool
+	for i := range req.Input {
+		message := &req.Input[i]
+		if message.Type == nil {
+			continue
+		}
+		var raw []byte
+		switch *message.Type {
+		case schemas.ResponsesMessageTypeAdditionalTools:
+			raw = message.AdditionalTools
+		case schemas.ResponsesMessageTypeToolSearchOutput:
+			if message.IsClientToolSearchItem() {
+				raw = message.ToolSearchOutputTools
+			}
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		var declared []schemas.ResponsesTool
+		if err := schemas.Unmarshal(raw, &declared); err != nil {
+			continue
+		}
+		additional = append(additional, declared...)
+	}
+	if len(additional) > 0 {
+		combined := make([]schemas.ResponsesTool, 0, len(tools)+len(additional))
+		combined = append(combined, tools...)
+		combined = append(combined, additional...)
+		tools = combined
+	}
+	limit := providerUtils.ResolveToolNameLimit(ctx, schemas.ResolveBaseProvider(ctx, req.Provider), req.Model)
+	names, allHaveNames := providerUtils.CollectResponsesToolNames(tools, limit)
+	ctx.SetValue(schemas.BifrostContextKeyPreInjectionSnapshot, schemas.PreInjectionSnapshot{
+		ToolNames:    names,
+		AllHaveNames: allHaveNames,
+		OriginalPin:  pin,
+	})
+}
+
 // runInjectedTools serves one non-streaming attempt whose provider injects tools. Every
 // turn goes to the same provider, model and key; plugins see only the final response.
 func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *schemas.ProviderConfig, req *ChannelMessage, key schemas.Key, set *injectedToolSet) (*schemas.BifrostResponse, *schemas.BifrostError) {
@@ -945,6 +1065,7 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 	switch req.RequestType {
 	case schemas.ChatCompletionRequest:
 		original := req.BifrostRequest.ChatRequest
+		recordPreInjectionChatSnapshot(ctx, original)
 		resp, bifrostErr := runInjectedChatLoop(original, set, func(turn *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 			return bifrost.dispatchChat(ctx, provider, config, key, turn, original)
 		}, exec)
@@ -954,6 +1075,7 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 		return &schemas.BifrostResponse{ChatResponse: resp}, nil
 	case schemas.ResponsesRequest:
 		original := req.BifrostRequest.ResponsesRequest
+		recordPreInjectionResponsesSnapshot(ctx, set.responsesRequest(original))
 		resp, bifrostErr := runInjectedResponsesLoop(original, set, func(turn *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 			return bifrost.dispatchResponses(ctx, provider, config, key, turn, original)
 		}, exec)

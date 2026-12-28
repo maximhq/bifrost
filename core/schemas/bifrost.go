@@ -540,7 +540,17 @@ const (
 	BifrostContextKeyAsyncWebhookEndpoint                BifrostContextKey = "bifrost-async-webhook-endpoint" // string (webhook endpoint name to notify when an async job finishes - carried as-is from the x-bf-async-webhook header; the submit path resolves and validates it before the job is created)
 	BifrostContextKeyUpstreamLatency                     BifrostContextKey = "bifrost-upstream-latency"       // *upstreamAccumulator nanoseconds (set by bifrost - DO NOT SET THIS MANUALLY) - cumulative time blocked on provider sockets across every attempt, plus the current attempt's start mark; subtract from total to get Bifrost overhead
 	BifrostContextKeyStreamOverhead                      BifrostContextKey = "bifrost-stream-overhead"        // *streamOverhead (set by bifrost - DO NOT SET THIS MANUALLY) - per-chunk stream conversion CPU and downstream backpressure, carved out of the overhead breakdown's "core" bucket
+	BifrostContextKeyPreInjectionSnapshot                BifrostContextKey = "bifrost-pre-injection-snapshot" // PreInjectionSnapshot (set by bifrost - DO NOT SET THIS MANUALLY) - client-declared tools and tool_choice recorded before gateway tool injection
 )
+
+// PreInjectionSnapshot records the client-declared tool names and original tool_choice
+// pin of a Chat or Responses request before gateway tool injection appends or rewrites
+// entries. Both share it, since a request can be converted to the other API afterwards.
+type PreInjectionSnapshot struct {
+	ToolNames    []string
+	AllHaveNames bool
+	OriginalPin  string
+}
 
 // Request attribution keys the Grant now carries. They are kept only for readers that have not
 // moved to the Grant yet; new code reads the Grant.

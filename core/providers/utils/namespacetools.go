@@ -747,3 +747,158 @@ func restoreNamespacedItem(item *schemas.ResponsesMessage, aliases map[string]sc
 		item.ResponsesToolMessage.EncryptedFunctionArgs = new([]string{})
 	}
 }
+
+// ServerToolNameForType returns the canonical client-facing name for a built-in server
+// tool whose converted struct has no Name field, or "" for unknown tool types.
+func ServerToolNameForType(toolType string) string {
+	switch {
+	case toolType == string(schemas.ResponsesToolTypeWebSearch),
+		toolType == string(schemas.ResponsesToolTypeWebSearchPreview),
+		strings.HasPrefix(toolType, "web_search_"):
+		return "web_search"
+	case toolType == string(schemas.ResponsesToolTypeWebFetch),
+		strings.HasPrefix(toolType, "web_fetch_"):
+		return "web_fetch"
+	case toolType == string(schemas.ResponsesToolTypeFileSearch),
+		strings.HasPrefix(toolType, "file_search_"):
+		return "file_search"
+	case toolType == string(schemas.ResponsesToolTypeImageGeneration),
+		strings.HasPrefix(toolType, "image_generation_"):
+		return "image_generation"
+	case toolType == string(schemas.ResponsesToolTypeAdvisor),
+		strings.HasPrefix(toolType, "advisor_"):
+		return "advisor"
+	case toolType == string(schemas.ResponsesToolTypeMemory),
+		strings.HasPrefix(toolType, "memory_"):
+		return "memory"
+	case toolType == string(schemas.ResponsesToolTypeLocalShell),
+		toolType == "bash",
+		strings.HasPrefix(toolType, "bash_"):
+		return "bash"
+	case toolType == string(schemas.ResponsesToolTypeShell):
+		return "shell"
+	case toolType == string(schemas.ResponsesToolTypeApplyPatch):
+		return "apply_patch"
+	case toolType == string(schemas.ResponsesToolTypeXSearch):
+		return "x_search"
+	case toolType == string(schemas.ResponsesToolTypeCodeInterpreter),
+		toolType == "code_execution",
+		strings.HasPrefix(toolType, "code_execution_"):
+		return "code_execution"
+	case toolType == string(schemas.ResponsesToolTypeComputer),
+		toolType == string(schemas.ResponsesToolTypeComputerUsePreview),
+		strings.HasPrefix(toolType, "computer_"):
+		return "computer"
+	default:
+		return ""
+	}
+}
+
+// isToolSearchType reports whether toolType is a known tool search: the neutral
+// tool_search or Anthropic's regex or bm25 variant, dated or not. Any other tool_search*
+// type is unknown, so a nameless tool of that type keeps pin validation lenient.
+func isToolSearchType(toolType string) bool {
+	return toolType == string(schemas.ResponsesToolTypeToolSearch) || schemas.ToolSearchVariantName(toolType) != ""
+}
+
+// ChatToolResolvedName returns the client-facing name for a ChatTool, or skip=true for
+// nameless declarations (mcp_toolset and the tool search tools) that do not carry a
+// callable tool name and must not disable pin validation.
+func ChatToolResolvedName(tool schemas.ChatTool) (name string, skip bool) {
+	name = tool.Name
+	if tool.Function != nil && tool.Function.Name != "" {
+		name = tool.Function.Name
+	} else if tool.Custom != nil && tool.Custom.Name != "" {
+		name = tool.Custom.Name
+	}
+	if name == "" {
+		if tool.Type == "mcp_toolset" || isToolSearchType(string(tool.Type)) {
+			return "", true
+		}
+		name = ServerToolNameForType(string(tool.Type))
+	}
+	return name, false
+}
+
+// CollectChatToolNames extracts resolved client-facing tool names and whether every
+// non-skipped tool had a usable name.
+func CollectChatToolNames(tools []schemas.ChatTool) ([]string, bool) {
+	names := make([]string, 0, len(tools))
+	allHaveNames := true
+	for _, tool := range tools {
+		name, skip := ChatToolResolvedName(tool)
+		if skip {
+			continue
+		}
+		if name == "" {
+			allHaveNames = false
+			continue
+		}
+		names = append(names, name)
+	}
+	return names, allHaveNames
+}
+
+// ResponsesToolResolvedName returns the client-facing name for a non-namespace
+// ResponsesTool, or skip=true for nameless mcp/tool_search declarations that must not
+// disable pin validation.
+func ResponsesToolResolvedName(tool schemas.ResponsesTool) (name string, skip bool) {
+	if tool.Name != nil {
+		name = *tool.Name
+	}
+	if name == "" {
+		if tool.Type == schemas.ResponsesToolTypeMCP || isToolSearchType(string(tool.Type)) {
+			return "", true
+		}
+		name = ServerToolNameForType(string(tool.Type))
+	}
+	return name, false
+}
+
+// CollectResponsesToolNames extracts resolved client-facing tool names (unwrapping the
+// default "functions" namespace and resolving named namespace members to both their
+// bare and qualified alias forms when limit.MaxLength > 0) and whether every
+// non-skipped tool had a usable name.
+func CollectResponsesToolNames(tools []schemas.ResponsesTool, limit ToolNameLimit) ([]string, bool) {
+	names := make([]string, 0, len(tools))
+	allHaveNames := true
+	appendSingle := func(tool schemas.ResponsesTool) {
+		name, skip := ResponsesToolResolvedName(tool)
+		if skip {
+			return
+		}
+		if name == "" {
+			allHaveNames = false
+			return
+		}
+		names = append(names, name)
+	}
+	for _, tool := range tools {
+		if tool.Type == schemas.ResponsesToolTypeNamespace {
+			if tool.Name == nil || *tool.Name == "" || tool.ResponsesToolNamespace == nil || len(tool.ResponsesToolNamespace.Tools) == 0 {
+				continue
+			}
+			if *tool.Name == DefaultToolNamespace {
+				for _, nested := range tool.ResponsesToolNamespace.Tools {
+					appendSingle(nested)
+				}
+				continue
+			}
+			namespace := *tool.Name
+			for _, nested := range tool.ResponsesToolNamespace.Tools {
+				if (nested.Type != schemas.ResponsesToolTypeFunction && nested.Type != schemas.ResponsesToolTypeCustom) || nested.Name == nil || *nested.Name == "" {
+					continue
+				}
+				names = append(names, *nested.Name)
+				if limit.MaxLength > 0 {
+					if alias := NamespaceToolAlias(namespace, *nested.Name, limit); alias != *nested.Name {
+						names = append(names, alias)
+					}
+				}
+			}
+			continue
+		}
+		appendSingle(tool)
+	}
+	return names, allHaveNames
+}

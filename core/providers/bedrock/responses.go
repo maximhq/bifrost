@@ -2179,6 +2179,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 	}
 
 	// Convert tool config
+	var novaProvenance bedrockNovaSystemToolMask
 	if request.ToolConfig != nil && len(request.ToolConfig.Tools) > 0 {
 		for _, tool := range request.ToolConfig.Tools {
 			if tool.ToolSpec != nil {
@@ -2222,13 +2223,16 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 				}
 				bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, toolSearch)
 			} else if tool.SystemTool != nil {
-				// Nova system tools: nova_grounding → web_search, nova_code_interpreter → code_interpreter
+				// Nova system tools: nova_grounding → web_search, nova_code_interpreter → code_interpreter.
+				// Keep the neutral tool nameless; validateResponsesToolChoicePin matches the Nova pin aliases.
 				var toolType schemas.ResponsesToolType
 				switch tool.SystemTool.Name {
 				case BedrockSystemToolNovaGrounding:
 					toolType = schemas.ResponsesToolTypeWebSearch
+					novaProvenance |= bedrockNovaSystemToolGrounding
 				case BedrockSystemToolNovaCodeInterpreter:
 					toolType = schemas.ResponsesToolTypeCodeInterpreter
+					novaProvenance |= bedrockNovaSystemToolCodeInterpreter
 				default:
 					continue
 				}
@@ -2243,6 +2247,26 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 				}
 			}
 		}
+	}
+	if ctx != nil && novaProvenance != 0 {
+		// Only system tools convert to these types, and novaProvenance carries their names.
+		clientTools := slices.DeleteFunc(slices.Clone(bifrostReq.Params.Tools), func(tool schemas.ResponsesTool) bool {
+			return tool.Type == schemas.ResponsesToolTypeWebSearch || tool.Type == schemas.ResponsesToolTypeCodeInterpreter
+		})
+		submittedNames, allHaveNames := collectResponsesToolNames(clientTools)
+		submittedPin := ""
+		if request.ToolConfig != nil && request.ToolConfig.ToolChoice != nil && request.ToolConfig.ToolChoice.Tool != nil {
+			submittedPin = request.ToolConfig.ToolChoice.Tool.Name
+		}
+		ctx.SetValue(bedrockNovaSystemToolProvenanceKey, bedrockConverseIngressProvenance{
+			novaTools:      novaProvenance,
+			submittedNames: submittedNames,
+			allHaveNames:   allHaveNames,
+			submittedPin:   submittedPin,
+		})
+	} else if ctx != nil && ctx.Value(bedrockNovaSystemToolProvenanceKey) != nil {
+		// The record belongs to an earlier Converse request on this context.
+		ctx.ClearValue(bedrockNovaSystemToolProvenanceKey)
 	}
 
 	// Convert tool choice
@@ -3005,7 +3029,13 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq.Params != nil && bifrostReq.Params.ToolChoice != nil {
 		bedrockToolChoice := convertResponsesToolChoice(*bifrostReq.Params.ToolChoice)
 		if bedrockToolChoice != nil && bedrockToolChoice.Tool != nil && bedrockToolChoice.Tool.Name != "" {
-			bedrockToolChoice.Tool.Name = bedrockAliasToolName(ctx, bedrockToolChoice.Tool.Name)
+			// Validate BEFORE aliasing, so the error uses the name the client sent.
+			rawPin := bedrockToolChoice.Tool.Name
+			if err := validateSubmittedResponsesPin(ctx, rawPin, bifrostReq.Params.Tools); err != nil {
+				return nil, err
+			}
+			// Validation passed — now alias the pin for downstream reconciliation.
+			bedrockToolChoice.Tool.Name = bedrockAliasToolName(ctx, rawPin)
 			// Reconcile the pinned tool against the converted (filtered) tool set.
 			// Tools dropped by ValidateResponsesToolsForProvider above (e.g. an
 			// unsupported `mcp` server tool) never reach bedrockReq.ToolConfig.Tools,
@@ -3577,8 +3607,8 @@ func convertResponsesToolChoice(toolChoice schemas.ResponsesToolChoice) *Bedrock
 	// Check if it's a struct choice
 	if toolChoice.ResponsesToolChoiceStruct != nil {
 		switch toolChoice.ResponsesToolChoiceStruct.Type {
-		case schemas.ResponsesToolChoiceTypeFunction:
-			// Extract the actual function name from the struct
+		case schemas.ResponsesToolChoiceTypeFunction, schemas.ResponsesToolChoiceTypeCustom:
+			// Extract the actual function/custom tool name from the struct
 			if toolChoice.ResponsesToolChoiceStruct.Name != nil && *toolChoice.ResponsesToolChoiceStruct.Name != "" {
 				return &BedrockToolChoice{
 					Tool: &BedrockToolChoiceTool{
