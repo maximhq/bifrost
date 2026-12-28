@@ -561,6 +561,9 @@ func (s *cleanupOrderingStore) ResetExpiredBudgetsInMemory(context.Context, bool
 	return nil
 }
 
+// ResetExpiredCounters resets nothing, so the cleanup ordering is all the test observes.
+func (s *cleanupOrderingStore) ResetExpiredCounters() []CounterKey { return nil }
+
 func (s *cleanupOrderingStore) ResetExpiredRateLimits(context.Context, []*RateLimitReset) error {
 	return nil
 }

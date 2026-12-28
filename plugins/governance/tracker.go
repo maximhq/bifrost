@@ -35,12 +35,13 @@ type UsageUpdate struct {
 	// internal callers, whose request IDs are core-minted UUIDs.
 	BillingNonce string `json:"billing_nonce,omitempty"`
 
-	// Budgets and RateLimits are the limits this attempt answers to, settled when its provider and
-	// model were known and carried here rather than worked out again at charging time. They travel
-	// on the update because charging is asynchronous: by the time it runs the request may be on a
-	// later attempt, whose limits are not the ones this usage was incurred under.
+	// Budgets, RateLimits and Limits (those with windows) are the limits this attempt answers to,
+	// settled when its provider and model were known and carried here rather than worked out again at
+	// charging time. They travel on the update because charging is asynchronous: by the time it runs
+	// the request may be on a later attempt, whose limits are not the ones this usage was incurred under.
 	Budgets    []schemas.Limit `json:"-"`
 	RateLimits []schemas.Limit `json:"-"`
+	Limits     []schemas.Limit `json:"-"`
 
 	// SkipRequestCount charges cost and tokens without counting a request (GPT Live billing windows).
 	SkipRequestCount bool `json:"skip_request_count,omitempty"`
@@ -246,6 +247,20 @@ func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 			t.logger.Error("failed to bill request %s to its budgets: %v", update.RequestID, err)
 		}
 	}
+
+	if len(update.Limits) > 0 {
+		var usage CounterUsage
+		if shouldUpdateTokens {
+			usage.Tokens = update.TokensUsed
+		}
+		if shouldUpdateRequests {
+			usage.Requests = 1
+		}
+		if shouldUpdateBudget && update.Cost > 0 {
+			usage.Cost = update.Cost
+		}
+		t.store.ChargeLimits(ctx, update.Limits, usage)
+	}
 }
 
 // startWorkers starts all background workers for business logic
@@ -307,6 +322,7 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 	}
 
 	// ==== PART 2: Reset Budgets ====
+	t.store.ResetExpiredCounters() // the counters of limits with windows, cost, tokens and requests at once
 	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx, true)
 	if err := t.store.ResetExpiredBudgets(ctx, resetBudgets); err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
@@ -447,6 +463,7 @@ func (t *UsageTracker) PerformStartupResets(ctx context.Context) error {
 
 	// DB reset is also handled by this function
 	budgetResetStart := time.Now()
+	t.store.ResetExpiredCounters()
 	resetBudgets := t.store.ResetExpiredBudgetsInMemory(ctx, true)
 	t.logger.Info("[startup-timing] PerformStartupResets in-memory reset of %d budgets took %v", len(resetBudgets), time.Since(budgetResetStart))
 	if err := t.store.ResetExpiredBudgets(ctx, resetBudgets); err != nil {

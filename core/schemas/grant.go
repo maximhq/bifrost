@@ -247,14 +247,17 @@ type Access interface {
 	DeniedPermitsForMCPTool(toolPattern string) []Permit
 }
 
-// Limits is what an attempt answers to once its provider and model are settled: every budget and
-// every rate limit, whoever owns them, already selected for that pair. What is checked, what is
+// Limits is what an attempt answers to once its provider and model are settled: every budget, every
+// rate limit and every limit with windows, whoever owns them, already selected for that pair. What is checked, what is
 // named as a co-payer on the log row, and what is charged all read the same list, so they cannot
-// disagree about which limits an attempt was subject to. Either list is nil when nothing of that
-// kind applies.
+// disagree about which limits an attempt was subject to. A list is nil when nothing of that kind
+// applies.
 type Limits interface {
 	Budgets() []Limit
 	RateLimits() []Limit
+	// Limits lists the limits with windows, each capping cost, tokens and requests at once. Each
+	// is held to the counter of its consumer.
+	Limits() []Limit
 }
 
 // ProviderPermit is permission to use one provider, with the model and key restrictions that come

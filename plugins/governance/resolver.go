@@ -221,9 +221,9 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 	// No filtering by owner kind, which is what makes an owner this package has never heard of
 	// enforced by construction rather than by being registered somewhere. Which credential a request
 	// is governed as is settled before governance sees it, by whoever resolves its access.
-	var budgets, rateLimits []schemas.Limit
+	var budgets, rateLimits, windowed []schemas.Limit
 	if limits != nil {
-		budgets, rateLimits = limits.Budgets(), limits.RateLimits()
+		budgets, rateLimits, windowed = limits.Budgets(), limits.RateLimits(), limits.Limits()
 	} else {
 		budgets, rateLimits = r.store.GlobalProviderLimits(ctx, evaluationRequest.Provider)
 		modelBudgets, modelRateLimits := r.store.GlobalModelLimits(ctx, evaluationRequest.Provider, evaluationRequest.Model)
@@ -233,15 +233,29 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 
 	// Rate limits before budgets, as they always have been: a rate limit refuses a request that
 	// would otherwise have been affordable, and reporting the cheaper refusal first keeps the
-	// message stable for a caller that is both throttled and out of money.
-	if decision, err := r.store.CheckRateLimits(ctx, rateLimits, nil, nil); err != nil || isRateLimitViolation(decision) {
+	// message stable for a caller that is both throttled and out of money. The limits with windows
+	// follow the same order, their token and request caps with the rate limits and their cost caps
+	// with the budgets. One check reads both, so a spent cost cap it reports waits for the budgets.
+	decision, err := r.store.CheckRateLimits(ctx, rateLimits, nil, nil)
+	windowDecision, windowErr := DecisionAllow, error(nil)
+	if err == nil && !isRateLimitViolation(decision) {
+		windowDecision, windowErr = r.store.CheckLimits(ctx, windowed, nil)
+		if !isBudgetViolation(windowDecision) {
+			decision, err = windowDecision, windowErr
+		}
+	}
+	if err != nil || isRateLimitViolation(decision) {
 		return &EvaluationResult{
 			Decision: decision,
 			Reason:   fmt.Sprintf("Rate limit exceeded: %s", reasonFromErr(err, decision)),
 		}
 	}
 
-	if decision, err := r.store.CheckBudgets(ctx, budgets, nil); err != nil || isBudgetViolation(decision) {
+	decision, err = r.store.CheckBudgets(ctx, budgets, nil)
+	if err == nil && !isBudgetViolation(decision) {
+		decision, err = windowDecision, windowErr
+	}
+	if err != nil || isBudgetViolation(decision) {
 		return &EvaluationResult{
 			Decision: decision,
 			Reason:   fmt.Sprintf("Budget exceeded: %s", reasonFromErr(err, decision)),

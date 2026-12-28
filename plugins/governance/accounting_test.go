@@ -1021,7 +1021,7 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 	}
 
 	settled := settleLimits(fixture.store, "sk-bf-acct", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
-	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
 
 	// gpt-4o testdata: 2.5e-6 input, 1e-5 output.
 	want := float64(120)*2.5e-6 + float64(40)*1e-5
@@ -1196,7 +1196,7 @@ func TestPostHookWorkerReadOfStoredRunChargesNoTokens(t *testing.T) {
 			fixture := newAccountingFixture(t)
 			plugin := &GovernancePlugin{ctx: context.Background(), tracker: fixture.tracker}
 			settled := settleLimits(fixture.store, "sk-bf-acct", schemas.Gemini, "gemini-3.8-flash", &UsageUpdate{})
-			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
 			assert.EventuallyWithT(t, func(c *assert.CollectT) { assert.Equal(c, int64(1), fixture.requests()) }, time.Second, 10*time.Millisecond)
 			assert.Equal(t, tc.want, fixture.tokens())
 		})
@@ -1256,7 +1256,7 @@ func (f *cachedReadFixture) settle(t *testing.T, requestType schemas.RequestType
 	settled := settleLimits(f.store, "sk-bf-cache", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
 	require.ElementsMatch(t, []string{"rl-net", "rl-gross"}, limitIDs(settled.RateLimits), "the request is charged to both limits")
 	before := f.limit("rl-gross").TokenCurrentUsage
-	f.plugin.postHookWorker(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+	f.plugin.postHookWorker(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Greater(c, f.limit("rl-gross").TokenCurrentUsage, before)
 	}, time.Second, 10*time.Millisecond)
@@ -1776,7 +1776,7 @@ func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				// An empty request ID is never deduplicated, so every iteration charges.
-				plugin.postHookWorker(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+				plugin.postHookWorker(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, settled.Limits, nil)
 			}
 		})
 	}

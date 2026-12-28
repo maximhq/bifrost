@@ -1835,7 +1835,7 @@ func BenchmarkLimitsForKeyThatRan(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_, _ = plugin.limitsForKeyThatRan(ctx, schemas.OpenAI, bc.model, limits.Budgets(), limits.RateLimits())
+				_, _, _ = plugin.limitsForKeyThatRan(ctx, schemas.OpenAI, bc.model, limits.Budgets(), limits.RateLimits(), limits.Limits())
 			}
 		})
 	}

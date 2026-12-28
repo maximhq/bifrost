@@ -187,11 +187,12 @@ type GovernanceStore interface {
 	// funds their use of the provider. Which owners pay is the store's to say: a store that composes
 	// several possible payers settles here on who pays, and everything downstream (the checks, the
 	// co-payers named on the log row, the charge) reads that one settled answer off the grant rather
-	// than assembling its own.
+	// than assembling its own. budgets and rateLimits are held to CheckBudgets and CheckRateLimits;
+	// limits, those with windows, to CheckLimits.
 	//
 	// An error is a request whose payers cannot be settled at all, which the funnel refuses as such;
 	// it is not a limit being exhausted, which the checks report.
-	GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit, err error)
+	GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit, err error)
 	// The gather primitives below are one vocabulary: who owns the money (the deployment, or a
 	// permit's owner) crossed with what scopes it (a provider, or a model on a provider), plus
 	// OwnerLimits for what funds the owner whichever provider serves. GatherLimits composes them;
@@ -234,6 +235,13 @@ type GovernanceStore interface {
 	// the checks were, so a request cannot be checked against one set and billed to another.
 	ChargeBudgets(ctx context.Context, limits []schemas.Limit, cost float64) error
 	ChargeRateLimits(ctx context.Context, limits []schemas.Limit, tokensUsed int64, shouldUpdateTokens bool, shouldUpdateRequests bool) error
+	// CheckLimits, ChargeLimits and ResetExpiredCounters are the same for limits with windows: one check
+	// compares every cap and reports a spent token or request cap before a spent cost cap, a charge counts
+	// cost, tokens and requests at once, and the reset starts the next period of every counter whose period
+	// has ended. A store that knows of usage outside itself adds it to the check whatever remote is.
+	CheckLimits(ctx context.Context, limits []schemas.Limit, remote RemoteUsage) (Decision, error)
+	ChargeLimits(ctx context.Context, limits []schemas.Limit, usage CounterUsage)
+	ResetExpiredCounters() []CounterKey
 	// CheckProviderCandidateExclusion reports whether a load-balancing candidate can serve this
 	// request right now, answering with a Decision like the checks above. What to tell the caller
 	// about a refusal is the caller's to word: it is the one writing a routing log. Only spending
@@ -3807,7 +3815,9 @@ func (gs *LocalGovernanceStore) ScopedModelConfigs(scope, scopeID string) []*reg
 // deployment imposes before what the owner is funded by. Every carried permit is gathered: this
 // store resolves one permit per credential, so there is nothing to pick between, and one limit
 // reached twice is still one limit once the list is settled.
-func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets []schemas.Limit, rateLimits []schemas.Limit, err error) {
+//
+// No owner this store knows holds a limit with windows, so limits is nil.
+func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit, err error) {
 	// A request naming no provider and no model (a relay call, an MCP tool execution) still walks
 	// the model-config scopes: only the all-models, all-providers tier can match then, and that
 	// tier is where a key's own budget and rate limit live since the model-config migration.
@@ -3823,7 +3833,7 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 	budgets = append(budgets, globalModelBudgets...)
 	rateLimits = append(rateLimits, globalModelRateLimits...)
 	if access == nil {
-		return budgets, rateLimits, nil
+		return budgets, rateLimits, nil, nil
 	}
 	carried := access.Bases()
 	if scoping := access.Scoping(); scoping != nil {
@@ -3845,15 +3855,16 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 		budgets = append(budgets, providerBudgets...)
 		rateLimits = append(rateLimits, providerRateLimits...)
 	}
-	return budgets, rateLimits, nil
+	return budgets, rateLimits, nil, nil
 }
 
 // GetBudgetAndRateLimitStatus implements GovernanceStore. It gathers what the request would answer to
 // for the pair, from the store and the access on its grant, and reports the fullest budget and rate
 // limit among them. A request with no access still answers to the deployment's own limits.
 func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
-	budgets, rateLimits, _ := gs.GatherLimits(ctx, ctx.Grant().Access(), provider, model)
+	budgets, rateLimits, limits, _ := gs.GatherLimits(ctx, ctx.Grant().Access(), provider, model)
 	status := &BudgetAndRateLimitStatus{}
+	gs.AddLimitStatus(status, limits, nil)
 
 	for _, limit := range budgets {
 		settings, st, ok := gs.budgetAt(limit.ID)

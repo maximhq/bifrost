@@ -155,14 +155,17 @@ func LimitsFrom(limits []schemas.Limit, kinds ...LimitOwnerKind) []schemas.Limit
 type Limits struct {
 	budgets    []schemas.Limit
 	rateLimits []schemas.Limit
+	limits     []schemas.Limit
 }
 
-// NewLimits holds the limits an attempt answers to. Both lists are copied as well as deduplicated,
-// so a caller that keeps its slice cannot alter what the attempt is held to.
-func NewLimits(budgets, rateLimits []schemas.Limit) *Limits {
+// NewLimits holds the limits an attempt answers to: its budgets, its rate limits and its limits with
+// windows. Every list is copied as well as deduplicated, so a caller that keeps its slice cannot alter
+// what the attempt is held to.
+func NewLimits(budgets, rateLimits []schemas.Limit, limits ...schemas.Limit) *Limits {
 	return &Limits{
 		budgets:    dedupedLimits(budgets),
 		rateLimits: dedupedLimits(rateLimits),
+		limits:     dedupedLimits(limits),
 	}
 }
 
@@ -184,7 +187,16 @@ func (l *Limits) RateLimits() []schemas.Limit {
 	return slices.Clone(l.rateLimits)
 }
 
-// dedupedLimits keeps the first occurrence of each limit, in the order given. First rather than
+// Limits implements schemas.Limits. See Budgets for why this returns a copy.
+func (l *Limits) Limits() []schemas.Limit {
+	if l == nil {
+		return nil
+	}
+	return slices.Clone(l.limits)
+}
+
+// dedupedLimits keeps the first occurrence of each limit and consumer, in the order given: two
+// consumers of one limit each count their own usage, so both are kept. First rather than
 // last because the order is the order refusals report in, what the deployment imposes before what
 // the owner is funded by, and a limit reached again later has already been accounted for.
 //
@@ -196,15 +208,15 @@ func dedupedLimits(limits []schemas.Limit) []schemas.Limit {
 		return nil
 	}
 	deduped := make([]schemas.Limit, 0, len(limits))
-	seen := make(map[string]struct{}, len(limits))
+	seen := make(map[schemas.LimitRef]struct{}, len(limits))
 	for _, limit := range limits {
 		if limit.ID == "" {
 			continue
 		}
-		if _, already := seen[limit.ID]; already {
+		if _, already := seen[limit.Ref()]; already {
 			continue
 		}
-		seen[limit.ID] = struct{}{}
+		seen[limit.Ref()] = struct{}{}
 		deduped = append(deduped, limit)
 	}
 	if len(deduped) == 0 {

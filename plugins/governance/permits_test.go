@@ -1931,8 +1931,8 @@ type settlingErrorStore struct {
 	err error
 }
 
-func (s *settlingErrorStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) ([]schemas.Limit, []schemas.Limit, error) {
-	return nil, nil, s.err
+func (s *settlingErrorStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit, err error) {
+	return nil, nil, nil, s.err
 }
 
 // newSettlingErrorTestPlugin builds a plugin whose store fails to settle limits with err.

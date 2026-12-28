@@ -27,6 +27,11 @@ type CounterUsage struct {
 	Requests int64
 }
 
+// add adds v to u in place. Only call it on a copy: stored counters are shared and never edited.
+func (u *CounterUsage) add(v CounterUsage) {
+	u.Cost, u.Tokens, u.Requests = u.Cost+v.Cost, u.Tokens+v.Tokens, u.Requests+v.Requests
+}
+
 // CounterState is one counter's usage in one period of its window. The store holds it behind a pointer
 // and never changes a stored state: every change stores a new one with a compare-and-swap, so a reader
 // sees the usage and the period it belongs to together.
@@ -194,10 +199,7 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 				continue
 			}
 			if remote != nil {
-				other := remote(key)
-				used.TotalUsage.Cost += other.Cost
-				used.TotalUsage.Tokens += other.Tokens
-				used.TotalUsage.Requests += other.Requests
+				used.TotalUsage.add(remote(key))
 			}
 			if costSpent == nil && w.MaxCost != nil && used.TotalUsage.Cost >= *w.MaxCost {
 				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, *w.MaxCost)
@@ -264,11 +266,43 @@ func (gs *LocalGovernanceStore) ChargeLimits(ctx context.Context, limits []schem
 				if !countsAfterUsageReset(startedAt, next.chargeCutoff()) {
 					return next, over
 				}
-				next.TotalUsage.Cost += charge.Cost
-				next.TotalUsage.Tokens += charge.Tokens
-				next.TotalUsage.Requests += charge.Requests
+				next.TotalUsage.add(charge)
 				return next, over || charge != CounterUsage{}
 			})
+		}
+	}
+}
+
+// AddLimitStatus raises status to the fullest window among limits, for each unit a window caps, with
+// what remote returns for its counter added. A cap of zero has no percentage and is left out.
+func (gs *LocalGovernanceStore) AddLimitStatus(status *BudgetAndRateLimitStatus, limits []schemas.Limit, remote RemoteUsage) {
+	now := time.Now()
+	for _, held := range limits {
+		limit, ok := gs.live.Collections.Limits.Get(held.ID)
+		if !ok {
+			continue
+		}
+		for i := range limit.Windows {
+			w := &limit.Windows[i]
+			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
+			began, ok := gs.consumerBegan(w, key)
+			if !ok {
+				continue
+			}
+			st, _ := gs.limitCounters.Get(key)
+			used := counterAt(limit, w, began, st, now).TotalUsage
+			if remote != nil {
+				used.add(remote(key))
+			}
+			if w.MaxCost != nil && *w.MaxCost > 0 {
+				status.BudgetPercentUsed = max(status.BudgetPercentUsed, used.Cost / *w.MaxCost * 100)
+			}
+			if w.MaxTokens != nil && *w.MaxTokens > 0 {
+				status.RateLimitTokenPercentUsed = max(status.RateLimitTokenPercentUsed, float64(used.Tokens)/float64(*w.MaxTokens)*100)
+			}
+			if w.MaxRequests != nil && *w.MaxRequests > 0 {
+				status.RateLimitRequestPercentUsed = max(status.RateLimitRequestPercentUsed, float64(used.Requests)/float64(*w.MaxRequests)*100)
+			}
 		}
 	}
 }
