@@ -2013,8 +2013,8 @@ func TestResolveLimits(t *testing.T) {
 		require.NotNil(t, access)
 		require.Len(t, access.Bases(), 1)
 
-		openaiBudgets, _ := store.PermitProviderLimits(ctx, access.Bases()[0], schemas.OpenAI)
-		bedrockBudgets, _ := store.PermitProviderLimits(ctx, access.Bases()[0], schemas.Bedrock)
+		openaiBudgets, _, _ := store.PermitProviderLimits(ctx, access.Bases()[0], schemas.OpenAI)
+		bedrockBudgets, _, _ := store.PermitProviderLimits(ctx, access.Bases()[0], schemas.Bedrock)
 		assert.Equal(t, []string{"b-key-openai"}, limitIDsOf(openaiBudgets))
 		assert.Equal(t, []string{"b-key-bedrock"}, limitIDsOf(bedrockBudgets))
 		assert.Nil(t, ctx.Grant().Limits(), "nothing is settled yet, which is not the same as nothing applying")
@@ -2244,15 +2244,8 @@ func TestModelConfigScopesForIgnoresExtraScopedIDsResolvers(t *testing.T) {
 		}
 	})
 
-	scopes := modelConfigScopesFor(nil)
-
-	require.Len(t, scopes, 1, "a nil permit selects the deployment's global scope and nothing else")
-	assert.Equal(t, configstoreTables.ModelConfigScopeGlobal, scopes[0].name)
-	assert.Equal(t, grant.LimitOwnerModelConfig, scopes[0].kind)
-	for _, s := range scopes {
-		assert.NotEqual(t, "batch_only", s.name, "a resolver-supplied scope must not reach request-time enforcement here")
-		assert.NotEqual(t, "with_kind", s.name, "a resolver-supplied scope must not reach request-time enforcement here")
-	}
+	require.Equal(t, limitScope{name: configstoreTables.ModelConfigScopeGlobal, kind: grant.LimitOwnerModelConfig}, modelConfigScopeOf(nil),
+		"a nil permit selects the deployment's global scope, and no resolver-supplied one")
 }
 
 // With no guard registered - every OSS build - nothing is governed and nothing is refused, whatever
@@ -2562,7 +2555,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 
 	t.Run("the real entry point finds the limit through the alias", func(t *testing.T) {
 		store := withKeys(t, schemas.Key{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}})
-		budgets, _ := store.GlobalModelLimits(ctx, schemas.Bedrock, "claude-sonnet")
+		budgets, _, _ := store.GlobalModelLimits(ctx, schemas.Bedrock, "claude-sonnet")
 		require.Len(t, budgets, 1)
 		assert.Equal(t, "b-sonnet-limit", budgets[0].ID)
 	})
@@ -3024,7 +3017,7 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, key, byID, "both lookups serve the same refreshed key")
 		reqCtx := emptyCtx()
-		budgets, _ := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
+		budgets, _, _ := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
 		for _, b := range budgets {
 			if b.ID == "budget-a" || b.ID == "budget-b" {
 				charged = append(charged, b.ID)

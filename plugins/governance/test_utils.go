@@ -521,28 +521,28 @@ func settleTestIdentity(ctx *schemas.BifrostContext) {
 // checkDeploymentBudgets checks the limits that apply to every request regardless of what granted
 // it: the provider's own and the global model configs that cover the pair.
 func checkDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	budgets, _ := gs.GlobalProviderLimits(ctx, provider)
-	modelBudgets, _ := gs.GlobalModelLimits(ctx, provider, model)
+	budgets, _, _ := gs.GlobalProviderLimits(ctx, provider)
+	modelBudgets, _, _ := gs.GlobalModelLimits(ctx, provider, model)
 	return gs.CheckBudgets(ctx, append(budgets, modelBudgets...), baselines)
 }
 
 // checkDeploymentRateLimits is checkDeploymentBudgets for rate limits.
 func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string, tokens, requests map[string]int64) (Decision, error) {
-	_, rateLimits := gs.GlobalProviderLimits(ctx, provider)
-	_, modelRateLimits := gs.GlobalModelLimits(ctx, provider, model)
+	_, rateLimits, _ := gs.GlobalProviderLimits(ctx, provider)
+	_, modelRateLimits, _ := gs.GlobalModelLimits(ctx, provider, model)
 	return gs.CheckRateLimits(ctx, append(rateLimits, modelRateLimits...), tokens, requests)
 }
 
 // checkScopedBudgets checks the model configs a named holder set for its own traffic, which is what
 // a grant of that identity resolves to.
 func checkScopedBudgets(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	budgets, _ := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model)
+	budgets, _, _ := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model)
 	return gs.CheckBudgets(ctx, budgets, baselines)
 }
 
 // checkScopedRateLimits is checkScopedBudgets for rate limits.
 func checkScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string, tokens, requests map[string]int64) (Decision, error) {
-	_, rateLimits := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model)
+	_, rateLimits, _ := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false), provider, model)
 	return gs.CheckRateLimits(ctx, rateLimits, tokens, requests)
 }
 
@@ -553,14 +553,14 @@ func checkScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, permit
 // chargeDeploymentBudgets bills a cost to the limits every request to this provider and model
 // answers to regardless of what granted it, and chargeDeploymentRateLimits counts one against them.
 func chargeDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, cost float64) error {
-	budgets, _ := gs.GlobalProviderLimits(ctx, provider)
-	modelBudgets, _ := gs.GlobalModelLimits(ctx, provider, model)
+	budgets, _, _ := gs.GlobalProviderLimits(ctx, provider)
+	modelBudgets, _, _ := gs.GlobalModelLimits(ctx, provider, model)
 	return gs.ChargeBudgets(ctx, append(budgets, modelBudgets...), cost)
 }
 
 func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	_, rateLimits := gs.GlobalProviderLimits(ctx, provider)
-	_, modelRateLimits := gs.GlobalModelLimits(ctx, provider, model)
+	_, rateLimits, _ := gs.GlobalProviderLimits(ctx, provider)
+	_, modelRateLimits, _ := gs.GlobalModelLimits(ctx, provider, model)
 	return gs.ChargeRateLimits(ctx, append(rateLimits, modelRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
 }
 
@@ -599,16 +599,16 @@ func chargeScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, scope
 // its rate-limit counterpart.
 func chargeGrantBudgets(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, cost float64) error {
 	permit := gs.permitForVirtualKey(ctx, vk)
-	ownedBudgets, _ := gs.OwnerLimits(ctx, permit)
-	providerBudgets, _ := gs.PermitProviderLimits(ctx, permit, provider)
+	ownedBudgets, _, _ := gs.OwnerLimits(ctx, permit)
+	providerBudgets, _, _ := gs.PermitProviderLimits(ctx, permit, provider)
 	return gs.ChargeBudgets(ctx, append(ownedBudgets, providerBudgets...), cost)
 }
 
 // chargeGrantRateLimits counts usage against the rate limits a key's permit is funded by: its own, its provider configs' for this provider, and its team's and customer's.
 func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
 	permit := gs.permitForVirtualKey(ctx, vk)
-	_, ownedRateLimits := gs.OwnerLimits(ctx, permit)
-	_, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
+	_, ownedRateLimits, _ := gs.OwnerLimits(ctx, permit)
+	_, providerRateLimits, _ := gs.PermitProviderLimits(ctx, permit, provider)
 	return gs.ChargeRateLimits(ctx, append(ownedRateLimits, providerRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
 }
 
@@ -617,7 +617,7 @@ func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *re
 // what is per-provider and the rest comes from the store.
 func checkGrantBudgets(gs *LocalGovernanceStore, bifrostCtx *schemas.BifrostContext, vk *registry.VirtualKey, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
 	permit := gs.permitForVirtualKey(bifrostCtx, vk)
-	ownedBudgets, _ := gs.OwnerLimits(bifrostCtx, permit)
-	providerBudgets, _ := gs.PermitProviderLimits(bifrostCtx, permit, provider)
+	ownedBudgets, _, _ := gs.OwnerLimits(bifrostCtx, permit)
+	providerBudgets, _, _ := gs.PermitProviderLimits(bifrostCtx, permit, provider)
 	return gs.CheckBudgets(bifrostCtx, append(ownedBudgets, providerBudgets...), baselines)
 }

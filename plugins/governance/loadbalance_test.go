@@ -536,7 +536,7 @@ func TestProviderScopedModelLimitsInScopeNarrowsANamedScopeToTheProvider(t *test
 	}, nil, nil)
 	require.NoError(t, err)
 
-	budgets, _ := store.ProviderScopedModelLimitsInScope(context.Background(), callerScope, callerID, kind, "openai", "gpt-5")
+	budgets, _, _ := store.ProviderScopedModelLimitsInScope(context.Background(), callerScope, callerID, kind, "openai", "gpt-5")
 	var ids []string
 	for _, limit := range budgets {
 		ids = append(ids, limit.ID)
@@ -545,10 +545,10 @@ func TestProviderScopedModelLimitsInScopeNarrowsANamedScopeToTheProvider(t *test
 	assert.ElementsMatch(t, []string{"pair-b", "all-on-openai-b"}, ids,
 		"the tiers naming the provider are reported; the one covering every provider is the funnel's")
 
-	budgets, rateLimits := store.ProviderScopedModelLimitsInScope(context.Background(), callerScope, "", kind, "openai", "gpt-5")
+	budgets, rateLimits, _ := store.ProviderScopedModelLimitsInScope(context.Background(), callerScope, "", kind, "openai", "gpt-5")
 	assert.Empty(t, budgets, "no owner in the scope selects nothing")
 	assert.Empty(t, rateLimits)
-	budgets, _ = store.ProviderScopedModelLimitsInScope(context.Background(), "", callerID, kind, "openai", "gpt-5")
+	budgets, _, _ = store.ProviderScopedModelLimitsInScope(context.Background(), "", callerID, kind, "openai", "gpt-5")
 	assert.Empty(t, budgets, "no scope selects nothing, not the deployment's rows")
 }
 

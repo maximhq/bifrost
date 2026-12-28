@@ -257,12 +257,14 @@ func TestLimitsAreReadWithTheirWindows(t *testing.T) {
 		&tables.TableLimit{ID: "limit-b", Scope: "virtual_key", ScopeID: ptr("vk-a"), Provider: ptr("openai"), CalendarAligned: true},
 		&tables.TableLimit{ID: "limit-c", Scope: "global"},
 	)
-	// Written out of ID order, so the order the record holds comes from the read.
+	// The month was made first, and the others together. Written out of that order, so the order the record
+	// holds comes from the read.
+	made := time.Now().Add(-time.Hour)
 	insert(t, db,
-		&tables.TableLimitWindow{ID: "w-a-month", LimitID: "limit-a", ResetPeriod: "1M", MaxCost: ptr(200.0)},
 		&tables.TableLimitWindow{ID: "w-b-minute", LimitID: "limit-b", ResetPeriod: "1m", MaxRequests: ptr(int64(60))},
-		&tables.TableLimitWindow{ID: "w-a-hour", LimitID: "limit-a", ResetPeriod: "1h", MaxTokens: ptr(int64(20000))},
-		&tables.TableLimitWindow{ID: "w-a-day", LimitID: "limit-a", ResetPeriod: "1d", MaxCost: ptr(10.0)},
+		&tables.TableLimitWindow{ID: "w-a-hour", LimitID: "limit-a", ResetPeriod: "1h", MaxTokens: ptr(int64(20000)), CreatedAt: made},
+		&tables.TableLimitWindow{ID: "w-a-day", LimitID: "limit-a", ResetPeriod: "1d", MaxCost: ptr(10.0), CreatedAt: made},
+		&tables.TableLimitWindow{ID: "w-a-month", LimitID: "limit-a", ResetPeriod: "1M", MaxCost: ptr(200.0), CreatedAt: made.Add(-time.Hour)},
 	)
 
 	// Only the owner's override belongs to the record; a consumer's does not.
@@ -287,10 +289,10 @@ func TestLimitsAreReadWithTheirWindows(t *testing.T) {
 	}
 	require.Equal(t, 2, pages, "three limits read two at a time take two pages")
 	require.Equal(t, map[string][]string{
-		"limit-a": {"w-a-day", "w-a-hour", "w-a-month"},
+		"limit-a": {"w-a-month", "w-a-day", "w-a-hour"},
 		"limit-b": {"w-b-minute"},
 		"limit-c": {},
-	}, limitWindowIDs(walked), "every limit, each with its own windows in ID order")
+	}, limitWindowIDs(walked), "every limit, each with its own windows, the oldest first and then in ID order")
 	require.Equal(t, []string{"limit-a", "limit-b", "limit-c"}, []string{LimitID(walked[0]), LimitID(walked[1]), LimitID(walked[2])}, "limits in ID order")
 	require.True(t, walked[1].CalendarAligned, "the limit's own columns are read")
 	require.Equal(t, "openai", *walked[1].Provider)
@@ -312,14 +314,14 @@ func TestLimitsAreReadWithTheirWindows(t *testing.T) {
 	recs, err := LimitsByID(ctx, db, []string{"limit-b", "missing", "limit-a"})
 	require.NoError(t, err)
 	require.Equal(t, map[string][]string{
-		"limit-a": {"w-a-day", "w-a-hour", "w-a-month"},
+		"limit-a": {"w-a-month", "w-a-day", "w-a-hour"},
 		"limit-b": {"w-b-minute"},
 	}, limitWindowIDs(recs), "a missing limit is left out")
 
 	require.NoError(t, db.Where("id = ?", "w-a-hour").Delete(&tables.TableLimitWindow{}).Error)
 	recs, err = LimitsByID(ctx, db, []string{"limit-a"})
 	require.NoError(t, err)
-	require.Equal(t, map[string][]string{"limit-a": {"w-a-day", "w-a-month"}}, limitWindowIDs(recs), "a deleted window is gone on the next read")
+	require.Equal(t, map[string][]string{"limit-a": {"w-a-month", "w-a-day"}}, limitWindowIDs(recs), "a deleted window is gone on the next read")
 
 	recs, err = LimitsByID(ctx, db, nil)
 	require.NoError(t, err)
