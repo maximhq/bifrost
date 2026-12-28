@@ -3,6 +3,7 @@ package huggingface
 import (
 	"encoding/base64"
 	"fmt"
+	"maps"
 
 	"github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -64,7 +65,7 @@ func ToHuggingFaceTranscriptionRequest(request *schemas.BifrostTranscriptionRequ
 		}
 
 		if request.Params.ExtraParams != nil {
-			extra := request.Params.ExtraParams
+			extra := maps.Clone(request.Params.ExtraParams)
 			if val, ok := extra["do_sample"].(bool); ok {
 				delete(extra, "do_sample")
 				genParams.DoSample = &val
@@ -124,8 +125,8 @@ func ToHuggingFaceTranscriptionRequest(request *schemas.BifrostTranscriptionRequ
 				delete(extra, "return_timestamps")
 				hfRequest.Parameters.ReturnTimestamps = &val
 			}
+			hfRequest.ExtraParams = extra
 		}
-		hfRequest.ExtraParams = request.Params.ExtraParams
 		hfRequest.Parameters.GenerationParameters = genParams
 	}
 

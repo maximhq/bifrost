@@ -252,3 +252,33 @@ func TestHuggingFaceFalAIImageRequests_PreserveExtraParams(t *testing.T) {
 		require.Equal(t, extra, req.Params.ExtraParams)
 	})
 }
+
+func TestToHuggingFaceTranscriptionRequest_DoesNotMutateCallerExtraParams(t *testing.T) {
+	newExtra := func() map[string]interface{} {
+		return map[string]interface{}{
+			"do_sample":         true,
+			"num_beams":         4,
+			"return_timestamps": true,
+			"custom":            "kept",
+		}
+	}
+	req := &schemas.BifrostTranscriptionRequest{
+		Model:  "hf-inference/openai/whisper-large-v3",
+		Input:  &schemas.TranscriptionInput{File: []byte("audio-bytes")},
+		Params: &schemas.TranscriptionParameters{ExtraParams: newExtra()},
+	}
+
+	out, err := huggingface.ToHuggingFaceTranscriptionRequest(req)
+
+	require.NoError(t, err)
+	assert.True(t, reflect.DeepEqual(newExtra(), req.Params.ExtraParams), "caller's ExtraParams was modified: %v", req.Params.ExtraParams)
+	require.NotNil(t, out.Parameters)
+	require.NotNil(t, out.Parameters.GenerationParameters)
+	require.NotNil(t, out.Parameters.GenerationParameters.DoSample)
+	assert.True(t, *out.Parameters.GenerationParameters.DoSample)
+	require.NotNil(t, out.Parameters.GenerationParameters.NumBeams)
+	assert.Equal(t, 4, *out.Parameters.GenerationParameters.NumBeams)
+	require.NotNil(t, out.Parameters.ReturnTimestamps)
+	assert.True(t, *out.Parameters.ReturnTimestamps)
+	assert.Equal(t, map[string]interface{}{"custom": "kept"}, out.ExtraParams)
+}
