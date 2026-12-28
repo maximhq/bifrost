@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "CyberStory AI",
+      "description": "Connect AI tools to CyberStory AI to browse published interactive fiction and reading adventures, create and revise story drafts, choose cover and scene art styles, and submit stories for review. Hosted remotely by Peacekeeper Enterprises, LLC; requires a CyberStory AI account.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://cyberstory.ai/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://cyberstory.ai/connect",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "cyberstory",
+        "fiction",
+        "storytelling",
+        "creative-writing",
+        "interactive-stories"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/cyberstory-ai-mcp/main/assets/icon.png"
     }
   ]
 }
