@@ -1793,7 +1793,7 @@ A shorter retention deletes older incidents within about an hour. This setting i
 
 ### Self-Healing
 
-Every node checks, on a timer, which records were saved since it last loaded them, and reloads the ones it missed: a lost cluster message, a node that was restarting or cut off during a save, or a reload that failed. It also rebuilds what it runs from those records when a build failed. Each node heals itself, with nothing sent to the other nodes. Some records, access profiles among them, are not covered, and neither is a change missed more than 24 hours ago. See [Self-Healing](/enterprise/self-healing) for what it repairs, what it leaves out and its interval.
+Every node checks, on a timer, which records were saved since it last loaded them, and reloads the ones it missed: a lost cluster message, a node that was restarting or cut off during a save, or a reload that failed. It also rebuilds what it runs from those records when a build failed. Each node heals itself, with nothing sent to the other nodes. Some records, guardrails and alert rules among them, are not covered, and neither is a change missed more than 24 hours ago. See [Self-Healing](/enterprise/self-healing) for what it repairs, what it leaves out and its interval.
 
 ### Mixed-Version Rollouts
 

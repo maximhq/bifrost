@@ -26,6 +26,10 @@
 
 ## ✨ Features
 
+- **Limits per period (breaking)** - A budget and a rate limit on the same thing are now one limit, with one entry per reset period that caps cost, tokens and requests together. `budgets`, `rate_limit` and `calendar_aligned` are still accepted and returned, and files that are not changed keep working. Of two budgets on one period the smaller is kept with its own usage and the bigger is removed, a rate limit's ID changes once at the upgrade, a budget and a rate limit with the same period reset together, a changed period ends its overrides, and a token or request cap added on a new period starts at zero. Logs no longer name the budget or rate limit of a limit deleted since.
+  <Warning>
+  Affects every deployment that has budgets, rate limits or model limits. Stop every v2.x node and back up the database before the first v3.0.0 start: do not use a rolling deploy, and restore the backup to go back. See the [migration guide](/migration-guides/v3.0.0#breaking-change-3-limits-are-counted-per-period).
+  </Warning>
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
@@ -160,11 +164,21 @@
 
 ## 🗄️ Database Migrations
 
+Limits: the first start converts stored budgets, rate limits and model limits, with their usage, reset dates and overrides. The old rows stay and nothing reads them. Do not start v2.x on the database afterwards: to go back, restore the backup.
+
+- **add_governance_limit_tables** - Creates `governance_limits`, `governance_limit_windows`, `governance_limit_counters`, `governance_limit_overrides` and `governance_limit_v2_rows`. Non-reversible: dropping them would delete every limit with its usage and overrides.
+- **add_batch_jobs_limit_refs_column** - Adds the nullable `limit_refs` column to `batch_jobs`, with a bounded lock wait on PostgreSQL. Reversible: rolls back by dropping the column.
+- **convert_global_model_configs_to_limits** - Converts the limits of models and providers. Reads `governance_budgets`, `governance_rate_limits` and `governance_model_configs` and changes no row of theirs. Its rollback deletes the converted limits, with what was used and changed since.
+- **convert_virtual_key_model_configs_to_limits** - The same for virtual keys, their providers and their models. The time it takes grows with the number of keys.
+- **convert_team_limits** - The same for teams.
+- **convert_customer_limits** - The same for customers.
+- **drop_global_model_config_limit_keys**, **drop_virtual_key_limit_keys**, **drop_team_limit_keys**, **drop_customer_limit_keys** - Drop the foreign keys between the old limit rows and what they belong to, and change no row. Non-reversible: a rollback does not add the keys again.
+- **logs_add_limit_refs_column**, **mcp_tool_logs_add_limit_refs_column**, **agent_logs_add_limit_refs_column**, **relay_logs_add_limit_refs_column** - Add the nullable `limit_refs` column to each log table, which names the limits a request was charged to. Reversible: roll back by dropping the column.
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
-This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.
+This release adds columns to the `logs` table (`logs_add_model_routing_columns`, `logs_add_limit_refs_column`), the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`, `agent_logs_add_limit_refs_column`), `mcp_tool_logs` and `relay_logs`, and reads and locks the budget, rate limit and virtual key tables while it converts their limits. Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.
 </Warning>
 
 - **add_usage_estimation_tokenizers_json_column** - Adds the nullable tokenizer settings column to `config_client` for usage estimation. Reversible: rolls back by dropping the column.
@@ -193,7 +207,7 @@ This release adds columns to the `logs` table (`logs_add_model_routing_columns`)
 - **logs_tune_retention_autovacuum** - Sets `autovacuum_vacuum_scale_factor=0.01` and `autovacuum_vacuum_threshold=10000` on the Postgres retention tables. Reversible: rolls back by resetting the options.
 - **MCP client config hash includes tool pricing** (boot-time data update, no schema change) - On the first boot, each config.json MCP client that declares `tool_pricing` and whose config.json entry is unchanged keeps its stored row, including dashboard edits, gets any tool price the row lacks filled from config.json (a stored price wins), and has its stored config hash moved to the new form once. Clients without `tool_pricing` are not touched. Rolling back, or a node on an earlier release booting after an upgraded node has, re-applies those clients from config.json once, because the earlier hash no longer matches, which overwrites dashboard edits to their other fields. From this release, changing a price a config.json MCP client already declares in `tool_pricing` counts as a change to that client, so the next boot applies the client from config.json, as for any other field. Adding `tool_pricing` to a config.json client that declared none only adds the prices the stored client lacks: a price already set from the dashboard or API is kept, as in earlier releases.
 
-All new migrations add tables, nullable columns or indexes and never rewrite existing rows, so they are safe for a rolling deploy. The MCP client hash update above is the one boot-time row write: on the first boot, each such client with a tool price to fill gets one row update, through the normal MCP client update, that carries its stored fields, the filled prices and the new hash; a client with nothing to fill only has its stored hash moved.
+The other new migrations add tables, nullable columns or indexes, and only `normalize_virtual_key_is_active` rewrites existing rows. The limit migrations are not safe for a rolling deploy, so this upgrade needs every v2.x node stopped. The MCP client hash update above is the one boot-time row write: on the first boot, each such client with a tool price to fill gets one row update, through the normal MCP client update, that carries its stored fields, the filled prices and the new hash; a client with nothing to fill only has its stored hash moved.
 
 ## 🐙 Closed GitHub Issues
 

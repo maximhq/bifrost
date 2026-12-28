@@ -1,3 +1,7 @@
+- feat: breaking: usage is counted per limit window; a budget and a rate limit with the same period reset together, and a changed period ends its overrides
+  <Warning>
+  Affects every deployment that has budgets, rate limits or model limits. Before upgrading, check caps that share a period, and set an override again after changing the period of its budget.
+  </Warning>
 - feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
 - feat: the Codex passthrough model list is filtered to the caller's allowed models
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients

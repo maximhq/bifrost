@@ -139,7 +139,6 @@ Background jobs write events too. Their initiator has type `system` and ID `syst
 | ------------------------------------ | --------------------------------------------------------------------------------------------- |
 | `directory.synced`                   | A directory or SCIM sync job finishes.                                                        |
 | `identity.reconciled`                | An identity reconcile job runs.                                                               |
-| `access_profile.propagated`          | An access profile propagation job finishes.                                                   |
 | `role.profile_applied`               | A job applies an access profile to every user with a role.                                    |
 | `role.profile_revoked`               | A job removes an access profile from every user with a role.                                  |
 | `access_profile.vk_rotated`          | Scheduled virtual key rotation runs. The outcome is `failure` if any key failed to rotate.     |
@@ -293,8 +292,6 @@ v3.0.0 replaced routing rules and the Complexity Router with routers, so the `ro
 | `access_profile.cloned`              | A new access profile is created as a copy of an existing one.                                     |
 | `access_profile.role_attached`       | An access profile is linked to a role, so users with that role get it.                            |
 | `access_profile.role_detached`       | An access profile is unlinked from a role.                                                        |
-| `access_profile.propagation_started` | An admin starts pushing access profile changes out to the users who have it.                      |
-| `access_profile.propagated`          | Propagation finishes. Also written as a system event when the propagation job ends.               |
 | `access_profile.vk_rotated`          | System event. Scheduled rotation of the virtual keys an access profile manages runs. The outcome is `failure` if any key failed to rotate. |
 
 ### Identity providers and directory sync

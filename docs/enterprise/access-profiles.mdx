@@ -8,16 +8,16 @@ icon: "id-card"
 
 An **Access Profile** is a reusable policy: which providers and models can be used, how much can be spent, how fast requests can be made, and which MCP tools are available. You write the policy once and apply it wherever you need it: to a person, to everyone in a role, or to a whole team, business unit, or customer.
 
-Bifrost enforces the profile on every request. Editing a profile and propagating the change takes effect straight away; nobody needs a new key.
+Bifrost enforces the profile on every request. Saving an edited profile takes effect for everyone who holds it from their next request; nobody needs a new key.
 
 **Key benefits:**
 
 - **Reusable policy** - Define a profile once (for example, "Engineering") and apply it to every user in a role, or to a whole team, business unit, or customer.
-- **Per-user enforcement** - Each user gets an independent copy with isolated budget and rate-limit counters.
+- **Per-user enforcement** - Each user has the full limits of the profile and their own usage of them.
 - **Shared group budgets** - Attached to a team, business unit, or customer, a profile becomes one shared budget for everyone under it, charged alongside each member's own profile.
 - **Layered access** - A user can hold several profiles at once. What they can reach adds up, and if one profile's budget runs out another can cover their requests.
 - **Role auto-assignment** - Attach profiles to a role and users gaining that role are provisioned automatically.
-- **Safe propagation** - Edit the template, then push selected fields (budgets only, MCP only, and so on) to every user and group holding it in one call.
+- **One place to edit** - Save the profile and every user and group holding it has the change, with their usage kept.
 - **Locked virtual keys** - A key whose owner holds a profile is write-protected, so a user cannot weaken their own policy by editing the key directly.
 - **Govern user-created keys** - Remove the **Create Standalone** permission from a role and every virtual key its members create is owned by them and governed by their profiles, not just the auto-issued key. Members who hold no profile still get keys with no profile governing them.
 - **Audit and versioning** - Every change to a profile is recorded with a full snapshot history.
@@ -35,16 +35,16 @@ A profile can be applied to two kinds of holder, and they behave differently:
 
 | Applied to | How it is applied | What the holder gets |
 | --- | --- | --- |
-| **A user** | By hand, through their role, or from an identity-provider attribute | Their **own copy** of the profile: their own budget, their own rate limit, their own per-model limits. Bifrost also issues them a virtual key if they don't have one. |
-| **A team, business unit, or customer** | From the Dashboard, or `config.json` | **One shared copy for the whole group.** Everyone and every key under the entity draws from the same budget. No per-member copies and no new keys are created. |
+| **A user** | By hand, through their role, or from an identity-provider attribute | The profile's limits **for themselves**: usage of its budgets, rate limits and per-model limits is counted for each user. Bifrost also issues them a virtual key if they don't have one. |
+| **A team, business unit, or customer** | From the Dashboard, or `config.json` | **The profile's limits once, for the whole group.** Everyone and every key under the entity draws from the same budget. No new keys are created. |
 
 The same profile can be applied both ways at once. If "Engineering" is on the Engineer role **and** on the Platform team, every engineer gets their own Engineering budget, and the Platform team also has one Engineering budget that all its members share. These are two separate budgets, each with its own limit and counter, but they are not alternatives: an engineer on Platform is charged against **both** on every request, so their spending counts toward their own Engineering budget and toward Platform's shared one. See [who pays](#multiple-profiles-what-a-user-can-do-and-who-pays) for the full rules.
 
 ```mermaid
 flowchart TD
     P[Access Profile<br/>Engineering]
-    P -->|assigned to a user, role,<br/>or IdP attribute| U[Per-user copy<br/>one budget per person]
-    P -->|attached to a team,<br/>business unit, or customer| E[Shared copy<br/>one budget per group]
+    P -->|assigned to a user, role,<br/>or IdP attribute| U[Counted per user<br/>one budget per person]
+    P -->|attached to a team,<br/>business unit, or customer| E[Counted for the group<br/>one budget per group]
     U --> K[User's virtual key]
     E --> G[All members and all<br/>keys owned by the group]
 ```
@@ -73,7 +73,7 @@ Bifrost remembers where each profile came from. When the same profile comes from
 
 When a user receives a profile:
 
-1. **User copy** - Bifrost copies the profile to the user, with its own budget and rate-limit counters. Each user's usage is tracked separately.
+1. **Usage of their own** - The user is held to the limits of the profile, and their usage is counted apart from every other user's.
 2. **Virtual key** - A user with no virtual key is issued one. A key is never attached to a profile directly: it belongs to the user, and is governed by every profile the user holds. That is why it keeps working as their profiles change.
 3. **Locked key** - Only the name and description of a virtual key can be edited, so the policy can't be worked around. To change what the key allows, edit the profile.
 
@@ -98,9 +98,9 @@ A team, business unit, or customer can hold **one** profile. It acts as the grou
 
 When you attach a profile to a team, business unit, or customer:
 
-1. **Entity copy** - Bifrost copies the profile to the entity once. Its budgets and rate limits form one shared pool, and every member's requests count toward it.
+1. **One pool** - The budgets and rate limits of the profile form one pool for the entity, and every member's requests count toward it.
 2. **Virtual keys** - The entity's keys stay owned by the entity. Because the entity now holds a profile, every key it owns is governed by that profile and locked: the profile's providers, budgets, limits, and MCP access replace the key's own.
-3. **Members** - Members are covered from their next request, and stop being covered as soon as they leave. No copies are made for them and no keys are issued to them.
+3. **Members** - Members are covered from their next request, and stop being covered as soon as they leave. No keys are issued to them.
 
 An entity uses **either** an access profile **or** its own legacy budgets and rate limit, never both. If the entity already has its own limits, Bifrost asks you to [migrate them](#migrate-legacy-budgets-to-a-profile) first.
 
@@ -189,9 +189,9 @@ A key whose owner holds no profile (for example, a team key on a team that has n
 | **A user's role changes** | Profiles from the old role are removed and profiles from the new role are added. Manual and IdP-granted profiles stay. |
 | **A user loses their last profile** | Their virtual keys are removed, unless `skip_access_profile_user_virtual_key_deletion` is on: then they are kept as ordinary keys. |
 | **A profile is detached from a team, business unit, or customer** | You choose: **Delete virtual keys** removes the entity's keys, or **Preserve virtual keys** keeps them stripped of the profile's access, so they only reach what a customer above still allows. Either way, the entity's profile budgets and their usage are removed, and its old legacy limits are not restored. |
-| **The team, business unit, or customer is deleted** | Its profile copy is deleted with it. Its keys are kept but no longer owned by it. |
-| **A profile is edited and propagated** | Every user and every entity holding it is updated. Usage is preserved unless you choose to reset it, and budget overrides are always kept. |
-| **A profile is deleted** | Refused while any team, business unit, or customer holds it, and while any user holds a copy. Detach it first. |
+| **The team, business unit, or customer is deleted** | Its profile is detached and its usage deleted with it. Its keys are kept but no longer owned by it. |
+| **A profile is edited** | Every user and every entity holding it has the change from the next request. Usage is kept unless the save asks to reset it or [changes a reset period](#edit-a-profile). A budget override is kept too, unless the reset period of its budget changes. |
+| **A profile is deleted** | Refused while any team, business unit, or customer holds it, and while any user holds it. Detach it first. |
 
 ---
 
@@ -201,7 +201,7 @@ A virtual key is never attached to a profile directly. Every key has at most one
 
 ### Keys are locked when their owner holds a profile
 
-A key whose owner holds a profile can't be edited directly, except for its name and description. This stops a user who can edit keys from loosening their own policy. To change what the key allows, edit the owner's profile and propagate.
+A key whose owner holds a profile can't be edited directly, except for its name and description. This stops a user who can edit keys from loosening their own policy. To change what the key allows, edit the owner's profile.
 
 ### Keys members create
 
@@ -275,7 +275,7 @@ In the **Allowed Providers** section, add providers. For each provider:
 - **Allowed Models** - Toggle **All Models**, or pick specific models. An empty selection allows no models from that provider.
 - **Provider Budget** - One or more budget lines, each with a **max limit** and a **reset duration** (`1h`, `1d`, `1w`, `1M`, `1Q`, `1Y`). Stack lines with different durations, for example a hard hourly cap plus a softer monthly cap. A quarterly line can follow your fiscal quarters - see [Quarterly budgets](/features/governance/budget-and-limits#quarterly-budgets-and-fiscal-quarters).
 - **Maximum Tokens** / **Maximum Requests** - Per-provider rate limits.
-- **Per-model budgets** - Optionally cap individual models under this provider. Each holder of the profile gets its own copy: one per user, or one shared copy per team, business unit, or customer.
+- **Per-model budgets** - Optionally cap individual models under this provider. Usage is counted per holder: for each user, or once per team, business unit, or customer.
 
 ### Configure global budgets and rate limits
 
@@ -318,7 +318,7 @@ Under **Relays**, pick each [relay](/relays/overview) that holders of the profil
 
 A virtual key governed by the profile takes its relays from here, so the key's own relay grants are not used. A call the profile does not allow is refused with `403`, naming the profile: `Relay 'web-search' is not allowed for access profile 'contractors'`.
 
-Through the API, `relay_configs` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current access, or send `[]` to remove it all. Each entry names a relay and its `routes`, which work as on a [virtual key](/features/governance/virtual-keys#relay-access): `["*"]` for every route, route IDs for only those, and omitted or `[]` for none. To push a change to the users' copies, include `relay_configs` in the propagation fields. See [relay_configs in config.json and Helm](#declaring-profiles-in-config-json-and-helm).
+Through the API, `relay_configs` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current access, or send `[]` to remove it all. Each entry names a relay and its `routes`, which work as on a [virtual key](/features/governance/virtual-keys#relay-access): `["*"]` for every route, route IDs for only those, and omitted or `[]` for none. Every holder of the profile has the change from the next request. See [relay_configs in config.json and Helm](#declaring-profiles-in-config-json-and-helm).
 
 `relay_grants` is deprecated but still accepted: each relay it names is granted on every route, and it is ignored when `relay_configs` is also sent. Responses still list `relay_grants`, with only the relays the profile allows on every route.
 
@@ -358,17 +358,33 @@ Teams, business units, and customers created before access profiles may have bud
 
 Open a user and go to the **Usage** tab. **Team, Business Unit and Customer Limits** lists every group profile and legacy group limit their requests are charged against, alongside their own profiles.
 
-### Propagate changes
+### Edit a profile
 
-When you edit a profile, **Save** changes only the profile itself. **Save and Propagate** also pushes the change to everyone holding it. Choose which fields to push:
+**Save** applies the change to every user, team, business unit and customer holding the profile, from their next request. Usage is kept, except when a reset period gets shorter and the new period began after the open one: then it starts at zero. A token or request cap moved to another period starts at zero too. To start everyone's usage at zero, send `"reset_usage": true` with the save through the API.
 
-<Frame>
-	<img src="/media/access-profiles/access-profiles-save-and-propagate.png" alt="Access Profiles save and propagate dialog" />
-</Frame>
+### See who is near a limit
 
-**Provider Configurations**, **Budgets**, **Rate Limit**, **Virtual MCPs**, **MCP Servers**, **MCP Tool Overrides**. Click **Propagate**. The result reports how many users were updated, failed, or skipped. Teams, business units, and customers holding the profile are always updated too.
+**Models > Model Limits** lists the limits of every profile you can see, once each, with how many people and groups are near the limit (more than 80% used) and how many have used it up. Budget overrides count: a holder with a raised cap is measured against that cap. Only holders you can see are counted, and the row says when there are others. Open the profile from the row to change the limit.
 
-Propagation **preserves usage** by default: where reset durations match, accumulated spend and request counts carry over.
+### Set limits through the API
+
+Each limit can be sent as `budgets` and `rate_limit`, or as `limit`, which holds one entry per reset period. Answers show both. `limit` exists on the profile, on each provider config and on each model of one:
+
+```json
+{
+	"limit": {
+		"exclude_cached_read_tokens": false,
+		"windows": [
+			{ "reset": "1M", "cost": 5000 },
+			{ "reset": "1d", "tokens": 1000000, "requests": 10000 }
+		]
+	}
+}
+```
+
+- Leave a field out to keep the profile's own limit. `provider_configs` replaces the whole list, so an entry in it without a limit has none.
+- If you send both forms and changed only one, that one is used. If they were changed to different values, the request answers `400` and names the field.
+- A budget with `max_limit: 0` means no budget. To allow no spend, set `cost` to `0` in `limit`, and send `limit` without that entry to remove the cap.
 
 ### Extend a budget for one user or one group
 
@@ -379,7 +395,7 @@ Effective limit = Base budget + Override amount
 ```
 
 
-Choose **for a number of reset cycles** (the current cycle counts as the first) or **until removed**. Overrides propagate cluster-wide and survive profile cloning and propagation, and setting one requires the `AccessProfiles.Update` permission. Programmatically:
+Choose **for a number of reset cycles** (the current cycle counts as the first) or **until removed**. Overrides reach every node and survive edits of the profile, unless the reset period of the budget changes. Setting one requires the `AccessProfiles.Update` permission. Programmatically:
 
 ```bash
 # Add or replace an override
@@ -474,7 +490,7 @@ An entity that already holds the declared profile is not re-attached, so its usa
 
 1. Create an "Engineering" profile with the providers, models, and monthly budget each engineer should have.
 2. Attach it to the Engineer role with **Apply to existing users with this role** and **Set as default for new users**.
-3. Every engineer gets their own copy and a virtual key. New engineers are covered the moment they gain the role.
+3. Every engineer has the full budget for themselves and a virtual key. New engineers are covered the moment they gain the role.
 
 ### Cap a team's total spend
 
@@ -497,7 +513,7 @@ Remove **Create Standalone** from the Developer role's **Virtual Keys** permissi
 ### Raise a monthly budget without resetting usage
 
 1. Edit the profile and set the new monthly budget.
-2. Click **Save and Propagate**, check only **Budgets**, and click **Propagate**.
+2. Click **Save**.
 3. Everyone holding the profile, including teams and customers, gets the new limit and keeps their month-to-date spend.
 
 ---

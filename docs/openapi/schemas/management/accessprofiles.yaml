@@ -95,6 +95,57 @@ RateLimit:
       type: number
       readOnly: true
 
+LimitWindow:
+  type: object
+  description: What a limit allows in one reset period. It caps cost, tokens or requests, or several of them.
+  required:
+    - reset
+  properties:
+    id:
+      type: string
+      description: Send it back to keep the window's usage when its period changes. Omit it for a new window.
+    reset:
+      type: string
+      description: How long the period is, such as `30s`, `90m`, `1h`, `1d`, `1w`, `1M`, `1Q` or `1Y`, or `never` for caps that never reset.
+      example: 1M
+    reset_config:
+      $ref: '#/BudgetResetConfig'
+    cost:
+      type: number
+      minimum: 0
+      description: Cap in dollars. `0` allows no spend.
+    tokens:
+      type: integer
+      format: int64
+      minimum: 1
+    requests:
+      type: integer
+      format: int64
+      minimum: 1
+  anyOf:
+    - required: [cost]
+    - required: [tokens]
+    - required: [requests]
+
+Limit:
+  type: object
+  nullable: true
+  description: >-
+    The limit in one object, with one window per reset period. It says the same
+    as `budgets`, `rate_limit` and `calendar_aligned`, and answers show both
+    forms. Send either. When both are sent, the one that differs from what is
+    stored counts; when both do and disagree, the answer is 400 and names the
+    field.
+  properties:
+    calendar_aligned:
+      type: boolean
+    exclude_cached_read_tokens:
+      type: boolean
+    windows:
+      type: array
+      items:
+        $ref: '#/LimitWindow'
+
 ProviderConfig:
   type: object
   required:
@@ -121,6 +172,8 @@ ProviderConfig:
         $ref: '#/Budget'
     rate_limit:
       $ref: '#/RateLimit'
+    limit:
+      $ref: '#/Limit'
 
 AccessProfileVirtualMCPLink:
   type: object
@@ -258,6 +311,8 @@ AccessProfile:
         $ref: '#/Budget'
     rate_limit:
       $ref: '#/RateLimit'
+    limit:
+      $ref: '#/Limit'
     calendar_aligned:
       type: boolean
     allow_all_providers:
@@ -367,6 +422,8 @@ CreateAccessProfileRequest:
         $ref: '#/Budget'
     rate_limit:
       $ref: '#/RateLimit'
+    limit:
+      $ref: '#/Limit'
     calendar_aligned:
       type: boolean
     allow_all_providers:
@@ -454,6 +511,8 @@ UpdateAccessProfileRequest:
       nullable: true
       allOf:
         - $ref: '#/RateLimit'
+    limit:
+      $ref: '#/Limit'
     calendar_aligned:
       type: boolean
       nullable: true
