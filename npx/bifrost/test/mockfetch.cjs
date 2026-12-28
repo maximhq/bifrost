@@ -1,14 +1,19 @@
 // Preload for bin.test.js (node --require, which every supported Node accepts): replaces fetch so
 // bin.js talks to an in-memory download server.
 // BIFROST_TEST_SCENARIO is JSON: { latest, checksum: "match" | "mismatch" | "missing" | "malformed" |
-// "unavailable" | "unreachable" | "body-error", removeCached: "before-read" | "after-read", cachedPath }. removeCached
-// stands in for a second launcher deleting the cached binary while this one is checking it.
+// "unavailable" | "unreachable" | "body-error" | "trailing-record", removeCached: "before-read" | "after-read", cachedPath, echoPath }. removeCached
+// stands in for a second launcher deleting the cached binary while this one is checking it. echoPath makes the
+// served binary also print the path it was started from, so a test can tell where it ran. sleep (seconds) makes it
+// wait after printing, so a test can signal the launcher while the binary runs.
 const { createHash } = require("crypto");
 const fs = require("fs");
 const { syncBuiltinESMExports } = require("module");
 
 const scenario = JSON.parse(process.env.BIFROST_TEST_SCENARIO || "{}");
-const binary = "#!/bin/sh\necho BIFROST_TEST_BINARY_RAN\n";
+const binary =
+	(scenario.echoPath
+		? '#!/bin/sh\necho BIFROST_TEST_BINARY_RAN\necho "BIFROST_TEST_RAN_FROM=$0"\n'
+		: "#!/bin/sh\necho BIFROST_TEST_BINARY_RAN\n") + (scenario.sleep ? `exec sleep ${Number(scenario.sleep)}\n` : "");
 const binaryHash = createHash("sha256").update(binary).digest("hex");
 
 if (scenario.removeCached === "after-read") {
@@ -41,6 +46,8 @@ globalThis.fetch = async (url, init = {}) => {
 				return new Response(`${"0".repeat(64)}  bifrost-http\n`);
 			case "malformed":
 				return new Response("<html>not a checksum</html>");
+			case "trailing-record":
+				return new Response(`${binaryHash}  bifrost-http\n${"1".repeat(64)}  other\n`);
 			case "unavailable":
 				return new Response("unavailable", { status: 503 });
 			case "unreachable":
