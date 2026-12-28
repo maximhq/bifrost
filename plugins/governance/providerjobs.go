@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -76,6 +77,11 @@ const governanceRecordedResponseContextKey schemas.BifrostContextKey = "bf-gover
 // Responses response (POST .../responses), so the post-hook reads the stored response's id from
 // the provider's own body. The answer alone does not say whether it was a create or a read.
 const governancePassthroughResponseCreateContextKey schemas.BifrostContextKey = "bf-governance-passthrough-response-create"
+
+// governanceStoredResponseBaseContextKey holds the base provider of the provider a Responses or raw
+// provider request is served by, read when the request starts, so whether its response is recorded
+// does not depend on a configuration change made while it runs.
+const governanceStoredResponseBaseContextKey schemas.BifrostContextKey = "bf-governance-stored-response-base"
 
 // providerObjectLabel is the noun a kind goes by in client-facing messages.
 func providerObjectLabel(kind string) string {
@@ -403,25 +409,53 @@ func extraParamValue(value any) (reflect.Value, []byte, bool) {
 // extra_params are merged into the body that is sent, over the typed field, only when the request
 // has passthrough extra params on (BifrostContextKeyPassthroughExtraParams), as
 // marshalConvertedRequestBody does. Then a store in extra_params wins either way; otherwise the
-// typed field is what the provider sees. A raw request body may be what is sent, and it stores the
-// response when it says true or says nothing at all: recording a response that was not stored is
-// harmless, while missing one that was leaves it open to every key.
+// typed field is what the provider sees; an extra_params store that is present but not a boolean
+// counts as stored. When the request sends its raw body (BifrostContextKeyUseRawRequestBody, as
+// CheckAndGetRawRequestBody reads it), that body usually goes out, but the typed request can be sent
+// in its place, so a raw store of false counts only when the typed fields agree (or there are none).
 func responsesCreateStore(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *bool {
 	if req == nil || req.ResponsesRequest == nil {
 		return nil
 	}
-	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 && gjson.GetBytes(raw, "store").Type != gjson.False {
-		return new(true)
+	// The raw body is sent when the request asks for it, but the attempt can still send the typed
+	// request instead (it does when it injects tools). So when the request also carries typed
+	// parameters, a raw body that turns storing off leaves the response unstored only when the typed
+	// request does too; when either body stores it, it is stored. A raw-only request has no typed body
+	// to send, and its raw body decides alone.
+	if raw := req.ResponsesRequest.RawRequestBody; len(raw) > 0 {
+		if useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); useRaw {
+			if rawBodyStoresResponse(raw) {
+				return new(true)
+			}
+			if req.ResponsesRequest.Params == nil {
+				return new(false)
+			}
+			if typed := typedResponsesStore(ctx, req.ResponsesRequest); typed != nil && !*typed {
+				return new(false)
+			}
+			return new(true)
+		}
 	}
-	if req.ResponsesRequest.Params == nil {
+	return typedResponsesStore(ctx, req.ResponsesRequest)
+}
+
+// typedResponsesStore returns the store setting the typed Responses request sends: a store in
+// merged extra_params when they are merged into the body, else Params.Store; nil when it sets none.
+func typedResponsesStore(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) *bool {
+	if request.Params == nil {
 		return nil
 	}
 	if merged, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); merged {
-		if stored, ok := extraParamBool(req.ResponsesRequest.Params.ExtraParams["store"]); ok {
-			return &stored
+		if value, present := request.Params.ExtraParams["store"]; present {
+			// A store the provider will not read as false (null, a string, a number) stores the
+			// response: only a literal false turns storing off.
+			if stored, ok := extraParamBool(value); ok {
+				return &stored
+			}
+			return new(true)
 		}
 	}
-	return req.ResponsesRequest.Params.Store
+	return request.Params.Store
 }
 
 // providerObjectReferences returns every provider object a request names. Most requests address
@@ -936,6 +970,35 @@ func inferenceFileIDs(req *schemas.BifrostRequest) []string {
 	return ids
 }
 
+// storedResponseProviders are the base providers whose Responses API keeps a created response at
+// the upstream, reachable afterwards by its id (retrieve, delete, cancel, input_items and
+// previous_response_id) on every request. Every other provider is not recorded.
+var storedResponseProviders = map[schemas.ModelProvider]struct{}{
+	schemas.OpenAI: {},
+	schemas.Azure:  {},
+}
+
+// providerStoresResponses reports whether the response id a create on provider produced names a
+// stored response: provider, or the base a custom provider is built on, is one of
+// storedResponseProviders, or it is Vertex and the id is one its openai publisher stores (resp_,
+// the form Vertex retrieves from that publisher). The base is the one read when the request
+// started; a request that recorded none reads the configuration now. Time O(1): no read for OpenAI
+// or Azure, at most one configuration read otherwise; it runs only when a create produced an id.
+func (p *GovernancePlugin) providerStoresResponses(ctx *schemas.BifrostContext, provider, responseID string) bool {
+	name := schemas.ModelProvider(provider)
+	if _, ok := storedResponseProviders[name]; ok {
+		return true
+	}
+	base, _ := ctx.Value(governanceStoredResponseBaseContextKey).(schemas.ModelProvider)
+	if base == "" {
+		base = configuredBaseProvider(p.live, name)
+	}
+	if _, ok := storedResponseProviders[base]; ok {
+		return true
+	}
+	return base == schemas.Vertex && strings.HasPrefix(responseID, "resp_")
+}
+
 // equivalentProviders returns the provider names under which an object on provider may have been
 // recorded: provider itself, and every configured provider that reaches the same upstream, a
 // custom provider and the base it is built on, or two custom providers on one base, when they
@@ -1290,21 +1353,12 @@ func (p *GovernancePlugin) enforceProviderObjectOwnership(ctx *schemas.BifrostCo
 	if vkID == "" {
 		return nil
 	}
-	// A response the request asked not to store is marked so the post-hook does not record it,
-	// whether or not anything is refused here. Only the request in hand decides: a context reused
-	// from an earlier store: false create must not leave this one unrecorded.
-	ctx.SetValue(governanceUnstoredResponseContextKey, false)
-	if store := responsesCreateStore(ctx, req); store != nil && !*store {
-		ctx.SetValue(governanceUnstoredResponseContextKey, true)
-	}
-	// The same holds for the passthrough create marker: a context reused from an earlier raw
-	// create must not make a later raw read record the response it returns.
-	ctx.SetValue(governancePassthroughResponseCreateContextKey, isPassthroughResponseCreate(req))
-	if isPassthroughResponseCreate(req) {
-		// The raw body carries store where the typed request has a field for it.
-		if store := gjson.GetBytes(req.PassthroughRequest.Body, "store"); store.Type == gjson.False {
-			ctx.SetValue(governanceUnstoredResponseContextKey, true)
-		}
+	// Only Responses and raw provider requests can record a stored response, so only they touch
+	// the markers; every other request (chat, embeddings, ...) writes nothing to the context here.
+	if req.ResponsesRequest != nil || req.PassthroughRequest != nil {
+		resetStoredResponseMarkers(ctx, req)
+		provider, _, _ := req.GetRequestFields()
+		ctx.SetValue(governanceStoredResponseBaseContextKey, configuredBaseProvider(p.live, provider))
 	}
 	// With client.enforce_vk_object_ownership turned off nothing is refused, but an automatic
 	// container still needs its marker so the post-hook records its creator.
@@ -1613,6 +1667,9 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	if storedResponseID == "" {
 		storedResponseID = passthroughCreatedStoredResponseID(ctx, result)
 	}
+	if storedResponseID != "" && !p.providerStoresResponses(ctx, provider, storedResponseID) {
+		storedResponseID = ""
+	}
 	switch {
 	case storedResponseID != "":
 		createdKind, createdID = configstoreTables.ProviderObjectKindResponse, storedResponseID
@@ -1675,6 +1732,46 @@ func (p *GovernancePlugin) recordProviderObjectLifecycle(ctx *schemas.BifrostCon
 	}
 }
 
+// resetStoredResponseMarkers sets the stored-response markers for the request in hand. Only that
+// request decides them: a context reused from an earlier request (a store: false create, a raw
+// create, or a stream that already recorded its response) must not leave this one unrecorded or
+// make a raw read record what it returns. A response the request asked not to store is marked so
+// the post-hook does not record it, whether or not anything is refused.
+func resetStoredResponseMarkers(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+	ctx.SetValue(governanceRecordedResponseContextKey, "")
+	unstored := false
+	if store := responsesCreateStore(ctx, req); store != nil && !*store {
+		unstored = true
+	}
+	passthroughCreate := isPassthroughResponseCreate(req)
+	ctx.SetValue(governancePassthroughResponseCreateContextKey, passthroughCreate)
+	// The raw body carries store where the typed request has a field for it.
+	if passthroughCreate && !rawBodyStoresResponse(req.PassthroughRequest.Body) {
+		unstored = true
+	}
+	ctx.SetValue(governanceUnstoredResponseContextKey, unstored)
+}
+
+// rawBodyStoresResponse reports whether a raw Responses create body stores its response: it does
+// unless its top-level store is the literal false. A body that names store more than once is read
+// as JSON decoders read it, by the last one, and a store of any other value (null, a string) is
+// not false. A key spelled with escapes is the same key, so only a body with neither a literal
+// "store" nor a \u escape returns before it is parsed. Time O(len(body)); no allocation.
+func rawBodyStoresResponse(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"store"`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return true
+	}
+	// gjson.ParseBytes copies the body; a string view of the bytes reads the fields in place.
+	last := gjson.Result{}
+	gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body))).ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "store" {
+			last = value
+		}
+		return true
+	})
+	return last.Type != gjson.False
+}
+
 // createdStoredResponseID returns the id of the stored response a Responses create just produced,
 // or empty when the result is not one that needs recording. A create answers whole, or as a stream
 // whose response.created event (and every later event that carries the response) names it; the
@@ -1726,8 +1823,8 @@ func isPassthroughResponseCreate(req *schemas.BifrostRequest) bool {
 // passthroughCreatedStoredResponseID returns the id of the stored response a raw provider create
 // just produced, read from the provider's own body: the response object of a whole answer, or the
 // response carried by a stream event. The rules match createdStoredResponseID: a failed create, a
-// response the provider says it did not store, one the request asked not to store, and one this
-// request already recorded all return "".
+// response the provider says it did not store, one the request asked not to store, and any chunk
+// after this request recorded its response all return "", the last without parsing the chunk.
 func passthroughCreatedStoredResponseID(ctx *schemas.BifrostContext, result *schemas.BifrostResponse) string {
 	resp := result.PassthroughResponse
 	if resp == nil || len(resp.Body) == 0 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1739,14 +1836,11 @@ func passthroughCreatedStoredResponseID(ctx *schemas.BifrostContext, result *sch
 	if unstored, _ := ctx.Value(governanceUnstoredResponseContextKey).(bool); unstored {
 		return ""
 	}
-	id := storedResponseIDFromBody(resp.Body)
-	if id == "" {
+	// One raw create stores one response: once it is recorded, later stream chunks are not parsed.
+	if recorded, _ := ctx.Value(governanceRecordedResponseContextKey).(string); recorded != "" {
 		return ""
 	}
-	if recorded, _ := ctx.Value(governanceRecordedResponseContextKey).(string); recorded == id {
-		return ""
-	}
-	return id
+	return storedResponseIDFromBody(resp.Body)
 }
 
 // storedResponseIDFromBody reads a stored response's id from a provider body. A whole answer is
