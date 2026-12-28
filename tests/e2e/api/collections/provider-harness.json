@@ -395235,7 +395235,7 @@
                   "  var j = pm.response.json();",
                   "  pm.expect(j.text, 'expected a text field: ' + body.slice(0, 500)).to.be.a('string');",
                   "  // sample.mp3 says \"Hello, this is a sample test.\" Before the fix text was \"\" while usage was billed.",
-                  "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/sample test/i);",
+                  "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "});"
                 ]
               }
@@ -395286,7 +395286,7 @@
                   "  var j = pm.response.json();",
                   "  pm.expect(j.text, 'expected a text field: ' + body.slice(0, 500)).to.be.a('string');",
                   "  // sample.mp3 says \"Hello, this is a sample test.\" Before the fix text was \"\" while usage was billed.",
-                  "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/sample test/i);",
+                  "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "});"
                 ]
               }
@@ -395345,7 +395345,7 @@
                   "    if (ev.type === 'transcript.text.delta') { deltas += ev.delta || ''; }",
                   "    if (ev.type === 'transcript.text.done') { done = ev; }",
                   "  });",
-                  "  pm.expect(deltas, 'no transcript in the deltas: ' + body.slice(0, 800)).to.match(/sample test/i);",
+                  "  pm.expect(deltas, 'no transcript in the deltas: ' + body.slice(0, 800)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "  pm.expect(done, 'no transcript.text.done event: ' + body.slice(0, 800)).to.be.an('object');",
                   "  pm.expect(done.text, 'done event text should be the joined deltas: ' + body.slice(0, 800)).to.equal(deltas);",
                   "});"
@@ -395405,7 +395405,7 @@
                   "  // ToGeminiTranscriptionResponse answers GenAI clients with a text part, which is where GenAI SDK clients read it; an audioTranscription-only reply would fail here.",
                   "  var text = parts.map(function (p) { return p.text || ''; }).join('');",
                   "  // sample.mp3 says \"Hello, this is a sample test.\" Before the fix the text part was \"\".",
-                  "  pm.expect(text, 'transcript missing: ' + body.slice(0, 500)).to.match(/sample test/i);",
+                  "  pm.expect(text, 'transcript missing: ' + body.slice(0, 500)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "});"
                 ]
               }
