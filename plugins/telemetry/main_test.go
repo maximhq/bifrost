@@ -1068,7 +1068,7 @@ func TestPushGatewayFinalPushDrainsVirtualKeyDeletes(t *testing.T) {
 	}
 	// Stage the id without waking the worker, so nothing but Cleanup's drain takes it.
 	p.virtualKeyDeleteMu.Lock()
-	p.virtualKeyDeletePending["removed-key"] = struct{}{}
+	p.virtualKeyDeletePending = append(p.virtualKeyDeletePending, "removed-key")
 	p.virtualKeyDeleteMu.Unlock()
 	if err := p.Cleanup(); err != nil {
 		t.Fatal(err)
@@ -3193,7 +3193,7 @@ func TestCleanupDrainsStagedDeletion(t *testing.T) {
 	p.UpstreamRequestsTotal.WithLabelValues(observed...).Inc() // the observation's write
 	p.settleVirtualKeyMetrics(pending)
 	p.virtualKeyDeleteMu.Lock()
-	p.virtualKeyDeletePending["vk-1"] = struct{}{} // an enqueue the worker has not been woken for
+	p.virtualKeyDeletePending = append(p.virtualKeyDeletePending, "vk-1") // an enqueue the worker has not been woken for
 	p.virtualKeyDeleteMu.Unlock()
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
 		t.Fatalf("series before Cleanup = %d, want the key's series still present", got)
@@ -3204,6 +3204,25 @@ func TestCleanupDrainsStagedDeletion(t *testing.T) {
 	}
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 0 {
 		t.Fatalf("series after Cleanup = %d, want 0", got)
+	}
+}
+
+// A batch that repeats an id deletes the series of every key it names and leaves other keys' alone.
+func TestVirtualKeyDeleteBatchWithRepeatedID(t *testing.T) {
+	_, p, _ := newShutdownBarrierPlugin(t) // holds a series for vk-1
+	for _, id := range []string{"vk-2", "vk-3"} {
+		p.UpstreamRequestsTotal.WithLabelValues(getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id})...).Inc()
+	}
+	// Stage the ids without waking the worker, so one drain takes them all.
+	p.virtualKeyDeleteMu.Lock()
+	p.virtualKeyDeletePending = append(p.virtualKeyDeletePending, "vk-1", "vk-1", "vk-2")
+	p.virtualKeyDeleteMu.Unlock()
+	p.flushVirtualKeyDeletes()
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
+		t.Fatalf("series after the drain = %d, want only the key that was not queued", got)
+	}
+	if got := p.UpstreamRequestsTotal.DeletePartialMatch(prometheus.Labels{"virtual_key_id": "vk-3"}); got != 1 {
+		t.Fatalf("remaining series for vk-3 = %d, want 1", got)
 	}
 }
 

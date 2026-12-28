@@ -409,6 +409,8 @@ Most request-level Bifrost LLM metrics include these labels (the `bifrost_key_ro
 
 `user_id` / `user_name` are **not** included by default — see [User Labels](#user-labels).
 
+When virtual key labels are enabled (`virtual_key_labels_enabled`), deleting a virtual key removes its series from `/metrics` and from later Push Gateway pushes. The series to remove are matched by `virtual_key_id`. If you need a deleted key's history, sum over time with `increase()` in Prometheus rather than reading the raw counters.
+
 Stored-prompt attribution (`prompt_id`, `prompt_name`, `prompt_version`) is not a Prometheus label. A prompt mints a new version on every edit and versions are never pruned, so the label would grow series without bound. It is available on traces and in the Datadog, Splunk and BigQuery connectors.
 
 <Note>

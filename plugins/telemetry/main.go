@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -196,7 +195,7 @@ type PrometheusPlugin struct {
 
 	// Removed keys whose series the background worker has yet to delete.
 	virtualKeyDeleteMu      sync.Mutex
-	virtualKeyDeletePending map[string]struct{}
+	virtualKeyDeletePending []string           // may repeat an id; duplicates collapse when the batch is deleted
 	virtualKeyDeleteWake    chan struct{}      // capacity 1; a send means pending may be non-empty
 	virtualKeyDeleteFlush   chan chan struct{} // tests: the worker drains, then closes the reply
 	virtualKeyDeleteStop    chan struct{}
@@ -836,7 +835,6 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 			relay:   findVirtualKeyLabelIndexes(plugin.relayLabels),
 		}
 		plugin.virtualKeyGroups, plugin.virtualKeyPlain = plugin.virtualKeyVectors()
-		plugin.virtualKeyDeletePending = make(map[string]struct{})
 		plugin.virtualKeyDeleteWake = make(chan struct{}, 1)
 		plugin.virtualKeyDeleteFlush = make(chan chan struct{})
 		plugin.virtualKeyDeleteStop = make(chan struct{})
@@ -934,8 +932,9 @@ func (p *PrometheusPlugin) settleVirtualKeyMetrics(check virtualKeyMetricCheck) 
 	}
 }
 
-// enqueueVirtualKeyDelete queues a key id for the delete worker. It is a map insert and a
+// enqueueVirtualKeyDelete queues a key id for the delete worker. It is a slice append and a
 // non-blocking send, so neither the live store's publish nor a request waits on a series walk.
+// An id queued more than once is collapsed when its batch is deleted.
 //
 // Once Cleanup has run its last drain nothing is left to take the id, so it is deleted inline.
 func (p *PrometheusPlugin) enqueueVirtualKeyDelete(id string) {
@@ -945,7 +944,7 @@ func (p *PrometheusPlugin) enqueueVirtualKeyDelete(id string) {
 		p.deleteVirtualKeyMetrics(id)
 		return
 	}
-	p.virtualKeyDeletePending[id] = struct{}{}
+	p.virtualKeyDeletePending = append(p.virtualKeyDeletePending, id)
 	p.virtualKeyDeleteMu.Unlock()
 	select {
 	case p.virtualKeyDeleteWake <- struct{}{}:
@@ -973,9 +972,9 @@ func (p *PrometheusPlugin) runVirtualKeyDeletes() {
 func (p *PrometheusPlugin) drainVirtualKeyDeletes() {
 	p.virtualKeyDeleteMu.Lock()
 	ids := p.virtualKeyDeletePending
-	p.virtualKeyDeletePending = make(map[string]struct{})
+	p.virtualKeyDeletePending = nil
 	p.virtualKeyDeleteMu.Unlock()
-	p.deleteVirtualKeyMetrics(slices.Collect(maps.Keys(ids))...)
+	p.deleteVirtualKeyMetrics(ids...)
 }
 
 // closeVirtualKeyDeletes is Cleanup's last drain, run after the worker has exited. It marks the
@@ -984,10 +983,10 @@ func (p *PrometheusPlugin) drainVirtualKeyDeletes() {
 func (p *PrometheusPlugin) closeVirtualKeyDeletes() {
 	p.virtualKeyDeleteMu.Lock()
 	ids := p.virtualKeyDeletePending
-	p.virtualKeyDeletePending = make(map[string]struct{})
+	p.virtualKeyDeletePending = nil
 	p.virtualKeyDeleteClosed = true
 	p.virtualKeyDeleteMu.Unlock()
-	p.deleteVirtualKeyMetrics(slices.Collect(maps.Keys(ids))...)
+	p.deleteVirtualKeyMetrics(ids...)
 }
 
 // beginObservation registers one piece of in-flight work, a detached observation or a store
