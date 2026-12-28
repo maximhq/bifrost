@@ -101,6 +101,43 @@ func TestTablePutIfAbsent(t *testing.T) {
 	}
 }
 
+// TestTableConditionalWritesWithTTL checks that a swap and a delete apply only over the live value
+// they name, that the swap takes its own TTL, and that the delete observer hears only a removal.
+func TestTableConditionalWritesWithTTL(t *testing.T) {
+	clock := setClock(t, time.Unix(1_000_000, 0))
+	s := newStore()
+	defer s.Close()
+	tb, err := s.NewTable[string, string](context.Background(), "bindings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletes := 0
+	tb.OnDelete(func(string, int64) { deletes++ })
+
+	tb.PutWithTTL("k", "a", time.Minute)
+	if CompareAndSwapWithTTL(tb, "k", "b", "c", time.Hour) || CompareAndDelete(tb, "k", "b") {
+		t.Fatal("a write naming another value must not apply")
+	}
+	if at, _ := tb.Expiry("k"); !at.Equal(clock.Add(time.Minute)) || deletes != 0 {
+		t.Fatalf("refused writes changed the entry: expiry %v, %d deletes heard", at, deletes)
+	}
+	if !CompareAndSwapWithTTL(tb, "k", "a", "a", time.Hour) {
+		t.Fatal("the live value must swap")
+	}
+	if at, _ := tb.Expiry("k"); !at.Equal(clock.Add(time.Hour)) {
+		t.Fatalf("expiry = %v, want the swap's own TTL from now", at)
+	}
+	if !CompareAndDelete(tb, "k", "a") || CompareAndDelete(tb, "k", "a") || deletes != 1 {
+		t.Fatalf("the live value must be deleted once, %d deletes heard", deletes)
+	}
+
+	tb.PutWithTTL("k", "a", time.Minute)
+	*clock = clock.Add(2 * time.Minute)
+	if CompareAndSwapWithTTL(tb, "k", "a", "b", time.Hour) || CompareAndDelete(tb, "k", "a") {
+		t.Fatal("an expired value must count as missing")
+	}
+}
+
 // TestStateTable checks compare-and-swap on a state table and that removing the entity
 // removes its state.
 func TestStateTable(t *testing.T) {

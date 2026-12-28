@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/maxim"
@@ -720,9 +721,15 @@ func (a wsTwoKeyAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, 
 
 // fakeOpenAIResponses serves both Responses surfaces from one base URL: the WS mode socket and
 // the HTTP stream the bridge uses. With refuseEncrypted set, either surface refuses a turn that
-// replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
+// replays encrypted_content, the way OpenAI refuses ciphertext another organization minted. A WS
+// turn whose input says "fail" ends in a server error, and one that says "hold" first reports on
+// held and waits for release. With discard set, WS turns are not recorded; with refuseWS set, the
+// WS surface refuses connections, so turns take the bridge.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
+	refuseWS        bool
+	discard         bool
+	held, release   chan struct{}
 
 	mu         sync.Mutex
 	wsAuth     []string
@@ -734,6 +741,10 @@ const fakeEncryptedRefusal = `{"type":"error","error":{"message":"The encrypted 
 
 func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if websocket.IsWebSocketUpgrade(r) {
+		if f.refuseWS {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		up := newWSTestUpgrader()
 		c, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -746,10 +757,20 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			if err != nil {
 				return
 			}
-			f.mu.Lock()
-			f.wsAuth = append(f.wsAuth, auth)
-			f.wsEvents = append(f.wsEvents, string(data))
-			f.mu.Unlock()
+			if !f.discard {
+				f.mu.Lock()
+				f.wsAuth = append(f.wsAuth, auth)
+				f.wsEvents = append(f.wsEvents, string(data))
+				f.mu.Unlock()
+			}
+			if f.held != nil && strings.Contains(string(data), "hold") {
+				f.held <- struct{}{}
+				<-f.release
+			}
+			if strings.Contains(string(data), "fail") {
+				_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"message":"The server had an error","type":"server_error","code":"server_error"},"status":500}`))
+				continue
+			}
 			if f.refuseEncrypted && strings.Contains(string(data), "encrypted_content") {
 				_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
 				continue
@@ -902,7 +923,7 @@ func TestResponsesWSSessionWithGovernance(t *testing.T) {
 	h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
 		LLMPlugins:      []schemas.LLMPlugin{plugin},
 		KeySelector:     alternatingKeySelector(),
-		SessionAffinity: bifrost.NewSessionAffinity(sessions, bifrost.NewNoOpLogger()),
+		SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewNoOpLogger()),
 	})
 	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"shared-session"}}, virtualKey: "sk-bf-disabled"}
 	denied, messages := connect()
@@ -943,7 +964,7 @@ func TestResponsesWSSessionSticksAcrossConnections(t *testing.T) {
 			sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
 			h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
 				KeySelector:     alternatingKeySelector(),
-				SessionAffinity: bifrost.NewSessionAffinity(sessions, bifrost.NewDefaultLogger(schemas.LogLevelError)),
+				SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewDefaultLogger(schemas.LogLevelError)),
 			})
 			setupHeaders := &sessionHeaders{headers: tc.headers}
 
@@ -958,6 +979,184 @@ func TestResponsesWSSessionSticksAcrossConnections(t *testing.T) {
 			} else {
 				assert.NotEqual(t, firstKey, secondKey, "with affinity off each connection should pick its own key")
 				assert.Zero(t, sessions.Len(), "with affinity off nothing should be recorded")
+			}
+		})
+	}
+}
+
+// sessionBinding returns the one binding sessions holds, with its store key and expiry.
+func sessionBinding(t *testing.T, sessions *livestore.Table[string, string]) (key, value string, expiry time.Time) {
+	t.Helper()
+	require.Equal(t, 1, sessions.Len(), "the session should hold one key binding")
+	sessions.Range(func(k, v string) bool {
+		key, value = k, v
+		return false
+	})
+	expiry, _ = sessions.Expiry(key)
+	return key, value, expiry
+}
+
+// TestResponsesWSLaterTurnsKeepTheBindingCurrent: from its second turn on a connection runs on the
+// key that served its last one. Such a turn still follows the session's binding, so serving renews
+// it and failing drops it, while a binding that names another key by then is left as it is.
+func TestResponsesWSLaterTurnsKeepTheBindingCurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		bound       string // what the binding names before the second turn, "" for what the first turn bound
+		wantDropped bool
+		wantRenewed bool
+	}{
+		{name: "served", input: "hello", wantRenewed: true},
+		{name: "failed", input: "fail", wantDropped: true},
+		{name: "served after the binding moved", input: "hello", bound: "key-b"},
+		{name: "failed after the binding moved", input: "fail", bound: "key-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{}
+			sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
+			h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
+				KeySelector:     alternatingKeySelector(),
+				SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewNoOpLogger()),
+			})
+			headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}}}
+			session, relayed := connect()
+			require.Equal(t, "Bearer sk-a", sessionTurnKey(t, h, fake, session, relayed, headers))
+
+			storeKey, bound, _ := sessionBinding(t, sessions)
+			require.Equal(t, "key-a", bound)
+			if tc.bound != "" {
+				bound = tc.bound
+			}
+			sessions.PutWithTTL(storeKey, bound, time.Minute)
+			_, _, before := sessionBinding(t, sessions)
+
+			h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"`+tc.input+`"}`))
+			awaitTerminalWSMessage(t, relayed)
+			fake.mu.Lock()
+			auth := fake.wsAuth
+			fake.mu.Unlock()
+			require.Equal(t, []string{"Bearer sk-a", "Bearer sk-a"}, auth, "both turns should run on the connection's key")
+
+			if tc.wantDropped {
+				assert.Zero(t, sessions.Len(), "a failed turn must drop the binding it followed")
+				return
+			}
+			_, value, after := sessionBinding(t, sessions)
+			assert.Equal(t, bound, value)
+			if tc.wantRenewed {
+				assert.Greater(t, after.Sub(before), 30*time.Minute, "a served turn must renew the binding")
+			} else {
+				assert.Equal(t, before, after, "a binding to another key must keep its expiry")
+			}
+		})
+	}
+}
+
+// TestResponsesWSBridgedLaterTurnRenewsTheBinding: a connection whose turns go over the HTTP bridge
+// runs its later turns on its own key too, and they renew the session's binding all the same.
+func TestResponsesWSBridgedLaterTurnRenewsTheBinding(t *testing.T) {
+	fake := &fakeOpenAIResponses{refuseWS: true}
+	sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
+	h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
+		KeySelector:     alternatingKeySelector(),
+		SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewNoOpLogger()),
+	})
+	headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}}}
+	message := []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`)
+	session, relayed := connect()
+	h.handleResponseCreate(session, headers, message)
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	storeKey, bound, _ := sessionBinding(t, sessions)
+	require.NotEmpty(t, session.ResponsesKey(schemas.OpenAI), "the connection should keep the key of its first turn")
+
+	sessions.PutWithTTL(storeKey, bound, time.Minute)
+	_, _, before := sessionBinding(t, sessions)
+	h.handleResponseCreate(session, headers, message)
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	_, value, after := sessionBinding(t, sessions)
+	assert.Equal(t, bound, value)
+	assert.Greater(t, after.Sub(before), 30*time.Minute, "a served turn must renew the binding")
+}
+
+// TestResponsesWSStaleTurnLeavesANewerBinding: a turn on one connection is still running on key A
+// when another connection loses A and binds the session to B. However the first turn then ends, the
+// binding to B stays as it was written.
+func TestResponsesWSStaleTurnLeavesANewerBinding(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{name: "failed", input: "hold and fail"},
+		{name: "served", input: "hold"},
+	} {
+		// The held turn is the connection's first, which followed the binding at key selection, or
+		// a later one, which ran on the connection's own key.
+		for _, laterTurn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/later turn %v", tc.name, laterTurn), func(t *testing.T) {
+				fake := &fakeOpenAIResponses{held: make(chan struct{}), release: make(chan struct{})}
+				sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
+				h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
+					KeySelector:     alternatingKeySelector(),
+					SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewNoOpLogger()),
+				})
+				headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}}}
+				first, firstRelayed := connect()
+				require.Equal(t, "Bearer sk-a", sessionTurnKey(t, h, fake, first, firstRelayed, headers))
+				if !laterTurn {
+					first, firstRelayed = connect()
+				}
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					h.handleResponseCreate(first, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"`+tc.input+`"}`))
+				}()
+				<-fake.held
+
+				second, secondRelayed := connect()
+				h.handleResponseCreate(second, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"fail"}`))
+				require.Contains(t, awaitTerminalWSMessage(t, secondRelayed), `"type":"error"`)
+				require.Zero(t, sessions.Len(), "the second connection should have dropped the binding to key-a")
+				require.Equal(t, "Bearer sk-b", sessionTurnKey(t, h, fake, second, secondRelayed, headers))
+				_, bound, before := sessionBinding(t, sessions)
+				require.Equal(t, "key-b", bound)
+
+				close(fake.release)
+				awaitTerminalWSMessage(t, firstRelayed)
+				<-done
+
+				_, value, after := sessionBinding(t, sessions)
+				assert.Equal(t, "key-b", value, "the stale turn must not replace the newer binding")
+				assert.Equal(t, before, after, "the stale turn must not renew the newer binding")
+			})
+		}
+	}
+}
+
+// TestResponsesWSCallerPinOnlyCreatesABinding: turns on a key the caller pinned bind a session
+// that has no binding, as on HTTP, and neither renew, replace nor drop one it has.
+func TestResponsesWSCallerPinOnlyCreatesABinding(t *testing.T) {
+	for _, pin := range []string{"x-bf-api-key-id", "x-bf-api-key"} {
+		t.Run(pin, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{}
+			sessions := libtest.Config(t, nil, nil).SharedTables.Sessions
+			h, connect := newTwoKeyWSResponsesHandler(t, fake, schemas.BifrostConfig{
+				KeySelector:     alternatingKeySelector(),
+				SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewNoOpLogger()),
+			})
+			headers := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}, pin: {"key-b"}}}
+			session, relayed := connect()
+			require.Equal(t, "Bearer sk-b", sessionTurnKey(t, h, fake, session, relayed, headers))
+			storeKey, bound, _ := sessionBinding(t, sessions)
+			require.Equal(t, "key-b", bound, "a served turn should bind a session that had no binding")
+
+			for _, existing := range []string{"key-a", "key-b"} {
+				sessions.PutWithTTL(storeKey, existing, time.Minute)
+				_, _, before := sessionBinding(t, sessions)
+				for _, input := range []string{"hello", "fail"} {
+					h.handleResponseCreate(session, headers, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"`+input+`"}`))
+					awaitTerminalWSMessage(t, relayed)
+					_, value, after := sessionBinding(t, sessions)
+					assert.Equal(t, existing, value, "input %q", input)
+					assert.Equal(t, before, after, "input %q must keep the expiry", input)
+				}
 			}
 		})
 	}
@@ -983,10 +1182,10 @@ func awaitTerminalWSMessage(t testing.TB, relayed <-chan string) string {
 // x-bf-session-id, with the session affinity installed, from response.create to the relayed
 // response.completed.
 func BenchmarkResponsesWSNativeSessionTurn(b *testing.B) {
-	fake := &fakeOpenAIResponses{}
+	fake := &fakeOpenAIResponses{discard: true}
 	sessions := libtest.Config(b, nil, nil).SharedTables.Sessions
 	h, connect := newTwoKeyWSResponsesHandler(b, fake, schemas.BifrostConfig{
-		SessionAffinity: bifrost.NewSessionAffinity(sessions, bifrost.NewDefaultLogger(schemas.LogLevelError)),
+		SessionAffinity: bifrost.NewSessionAffinity(lib.SessionBindings{Table: sessions}, bifrost.NewDefaultLogger(schemas.LogLevelError)),
 	})
 	session, relayed := connect()
 	setupHeaders := &sessionHeaders{headers: map[string][]string{"x-bf-session-id": {"codex-session"}}}

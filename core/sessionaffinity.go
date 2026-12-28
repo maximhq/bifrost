@@ -30,8 +30,12 @@ type SessionAffinityStore interface {
 	// PutIfAbsent stores value under key only when it holds no live value, and reports whether
 	// it stored it.
 	PutIfAbsent(key, value string, ttl time.Duration) bool
-	// Delete removes key.
-	Delete(key string)
+	// CompareAndSwap stores value under key only when its live value is still old, as one step no
+	// other write can come between, and reports whether it stored it.
+	CompareAndSwap(key, old, value string, ttl time.Duration) bool
+	// CompareAndDelete removes key only when its live value is still old, as one step no other
+	// write can come between, and reports whether it removed it.
+	CompareAndDelete(key, old string) bool
 }
 
 const (
@@ -105,7 +109,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 	if !ok {
 		// Nothing can follow a binding that names no route, and keeping it would refuse the
 		// next served request's first-writer bind until it expired.
-		a.store.Delete(key)
+		a.store.CompareAndDelete(key, bound)
 		return chain
 	}
 	// A binding names a route, provider and model together, and only that route counts as the
@@ -119,7 +123,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		// The chain is what this request may use, so a binding outside it is stale. Dropping it
 		// lets the next served request bind afresh and the session converge there, instead of
 		// scattering across routing's picks until the binding expires.
-		a.store.Delete(key)
+		a.store.CompareAndDelete(key, bound)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Session was last served by %s for %s, which this request cannot use, so the routing decision stands and the session rebinds on its next served request", bound, requested.Model))
 		// Refusing a stale binding, and dropping it, is as much a decision as following one: the
 		// engine is listed so a trail entry is never attributed to an engine the request does not
@@ -128,7 +132,7 @@ func (a *sessionAffinity) ResolveRoute(ctx *schemas.BifrostContext, requested sc
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		return chain
 	}
-	a.remember(ctx, func(r *sessionResolution) { r.route = RouteStateValue(chain[at]) })
+	rememberFollowedRoute(ctx, RouteStateValue(chain[at]))
 	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 	if at == 0 {
 		// The session and routing agree, so the chain is left as it is. Say so anyway: a trail that
@@ -167,15 +171,12 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 		if candidate.ID != boundID {
 			continue
 		}
-		a.remember(ctx, func(r *sessionResolution) {
-			r.keyRoute = schemas.Route{Provider: provider, Model: model}
-			r.keyID = candidate.ID
-		})
+		rememberFollowedKey(ctx, provider, model, candidate.ID)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Session reused key %s for %s/%s", candidate.Name, provider, model))
 		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
 		return candidate, true
 	}
-	a.store.Delete(key)
+	a.store.CompareAndDelete(key, boundID)
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session last used for %s/%s is no longer eligible, so one is being picked", provider, model))
 	return schemas.Key{}, false
 }
@@ -187,12 +188,13 @@ func (a *sessionAffinity) ResolveKey(ctx *schemas.BifrostContext, provider schem
 // without the session. A binding the request followed and did not serve on is dropped, whether
 // the request failed outright or a fallback rescued it: the provider or key it named just
 // failed this session, and keeping it would send every request for the rest of the TTL back
-// there first. A failure writes nothing else, a binding the request did not follow says
-// nothing about the failure and is left alone, and a request the caller cancelled keeps
-// everything, since that failure is not the provider's. A request that carried a direct key
-// and was served by a fallback binds no route: only the first route is tried with the caller's
-// key, so the fallback served on the gateway's keys and says nothing about where the caller's
-// key works.
+// there first. A binding that another request of the session changed meanwhile is no longer the
+// one the request followed, and stays as it is. A failure writes nothing else, a binding the
+// request did not follow says nothing about the failure and is left alone, and a request the
+// caller cancelled keeps everything, since that failure is not the provider's. A request that
+// carried a direct key and was served by a fallback binds no route: only the first route is tried
+// with the caller's key, so the fallback served on the gateway's keys and says nothing about where
+// the caller's key works.
 func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas.Route, outcome schemas.RouteOutcome) {
 	if a == nil || a.store == nil || ctx == nil {
 		return
@@ -206,13 +208,13 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 	if outcome.Served == nil && cancelledByCaller(outcome.Err) {
 		return
 	}
-	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) {
-		a.store.Delete(SessionStateKey(ctx, SessionStateKindKey, string(resolved.keyRoute.Provider), resolved.keyRoute.Model))
+	if resolved.keyID != "" && (outcome.Served == nil || *outcome.Served != resolved.keyRoute) &&
+		a.store.CompareAndDelete(SessionStateKey(ctx, SessionStateKindKey, string(resolved.keyRoute.Provider), resolved.keyRoute.Model), resolved.keyID) {
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The key this session followed for %s/%s failed, so the session forgets it and a key is picked normally next time", resolved.keyRoute.Provider, resolved.keyRoute.Model))
 	}
 	if outcome.Served == nil {
-		if resolved.route != "" && requested.Provider == "" {
-			a.store.Delete(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model))
+		if resolved.route != "" && requested.Provider == "" &&
+			a.store.CompareAndDelete(SessionStateKey(ctx, SessionStateKindRoute, string(requested.Provider), requested.Model), resolved.route) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("The provider this session followed for %s failed, so the session forgets it and the next request follows the routing decision", requested.Model))
 		}
 		return
@@ -228,7 +230,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 			// key to a provider it may not be for. A binding the request followed did not serve,
 			// so it is dropped as for a failure, and the next request follows the routing decision.
 			if resolved.route != "" {
-				a.store.Delete(routeKey)
+				a.store.CompareAndDelete(routeKey, resolved.route)
 			}
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, fmt.Sprintf("Fallback %s served %s without the caller's own key, so the session does not bind to it and the next request follows the routing decision", RouteStateValue(served), requested.Model))
 			schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineSessionAffinity)
@@ -245,7 +247,7 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 		if followed == "" && outcome.Fallback {
 			// A fallback attempt gets no key from the session, so a key its provider already held
 			// for the session is older than the one that just served there, and gives way to it.
-			a.replace(key, outcome.KeyID, ttl)
+			a.store.PutWithTTL(key, outcome.KeyID, ttl)
 		} else {
 			a.settle(key, outcome.KeyID, followed, ttl)
 		}
@@ -255,16 +257,16 @@ func (a *sessionAffinity) Observe(ctx *schemas.BifrostContext, requested schemas
 // settle writes what served under key. A request that followed no binding binds only if
 // nothing has landed first, so parallel first requests of one session converge on whichever
 // finished first. A request that followed a binding refreshes it when it served and moves it
-// to what served instead.
+// to what served instead, as long as the binding is still the one it followed; when it is gone,
+// the request binds like one that followed none.
 func (a *sessionAffinity) settle(key, value, followed string, ttl time.Duration) {
-	if followed == "" {
-		a.store.PutIfAbsent(key, value, ttl)
+	if followed != "" && a.store.CompareAndSwap(key, followed, value, ttl) {
+		if followed != value {
+			a.logger.Debug("session moved from %s to %s", followed, value)
+		}
 		return
 	}
-	if followed != value {
-		a.logger.Debug("session moved from %s to %s", followed, value)
-	}
-	a.replace(key, value, ttl)
+	a.store.PutIfAbsent(key, value, ttl)
 }
 
 // cancelledByCaller reports whether the request ended because the caller abandoned it, which
@@ -273,15 +275,18 @@ func cancelledByCaller(err *schemas.BifrostError) bool {
 	return err != nil && err.Error != nil && err.Error.Type != nil && *err.Error.Type == schemas.RequestCancelled
 }
 
-// replace binds the session to value under key over whatever was there.
-func (a *sessionAffinity) replace(key, value string, ttl time.Duration) {
-	a.store.PutWithTTL(key, value, ttl)
+// rememberFollowedRoute records the route binding this request followed, for Observe.
+func rememberFollowedRoute(ctx *schemas.BifrostContext, route string) {
+	resolution, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
+	resolution.route = route
+	ctx.SetValue(sessionAffinityResolvedKey, resolution)
 }
 
-// remember records part of what this request resolved, for Observe.
-func (a *sessionAffinity) remember(ctx *schemas.BifrostContext, update func(*sessionResolution)) {
+// rememberFollowedKey records that this request runs on keyID because its session does, for Observe.
+func rememberFollowedKey(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model, keyID string) {
 	resolution, _ := ctx.Value(sessionAffinityResolvedKey).(sessionResolution)
-	update(&resolution)
+	resolution.keyRoute = schemas.Route{Provider: provider, Model: model}
+	resolution.keyID = keyID
 	ctx.SetValue(sessionAffinityResolvedKey, resolution)
 }
 

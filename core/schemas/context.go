@@ -74,6 +74,8 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyPassthroughModelListFilter: {},
 
 	BifrostContextKeyRestrictCallerStorageLocations: {},
+
+	BifrostContextKeyConnectionPinnedAPIKeyID: {},
 }
 
 // RestrictsCallerStorageLocations reports whether governance marked the request's caller as one who

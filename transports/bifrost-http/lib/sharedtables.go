@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/gemini"
@@ -19,6 +20,22 @@ const (
 	// RealtimeKeyPrefix starts the key of every realtime client secret mapping.
 	RealtimeKeyPrefix = "realtime:ephemeral-key:"
 )
+
+// SessionBindings is the session state table as the store bifrost.NewSessionAffinity keeps its
+// bindings in.
+type SessionBindings struct {
+	*livestore.Table[string, string]
+}
+
+// CompareAndSwap implements bifrost.SessionAffinityStore.
+func (s SessionBindings) CompareAndSwap(key, old, value string, ttl time.Duration) bool {
+	return livestore.CompareAndSwapWithTTL(s.Table, key, old, value, ttl)
+}
+
+// CompareAndDelete implements bifrost.SessionAffinityStore.
+func (s SessionBindings) CompareAndDelete(key, old string) bool {
+	return livestore.CompareAndDelete(s.Table, key, old)
+}
 
 // SharedTables are the live-store tables that keep state one request leaves for later ones:
 // session bindings, routing's warm coordination, poll leases, pending uploads and realtime client

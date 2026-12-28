@@ -349,8 +349,10 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 // OpenAI binds a reasoning item's encrypted_content to the organization of the key that minted
 // it, and clients such as Codex replay those items on every turn, so a turn that rotates to a key
 // in another organization fails with invalid_encrypted_content. The pin is the explicit key id,
-// which both the native path and the HTTP bridge honor. A caller's own key pin wins, and a pinned
-// key that has left the pool is dropped so the turn selects a key as usual.
+// which both the native path and the HTTP bridge honor. It is marked as the connection's own, so the
+// turn still renews or drops the session's key binding, which a caller's pin does not. A caller's
+// own key pin wins, and a pinned key that has left the pool is dropped so the turn selects a key as
+// usual.
 func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) {
 	keyID := session.ResponsesKey(req.Provider)
 	if keyID == "" {
@@ -365,7 +367,9 @@ func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session 
 	ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, keyID)
 	if _, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model); err != nil {
 		ctx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
+		return
 	}
+	ctx.SetValue(schemas.BifrostContextKeyConnectionPinnedAPIKeyID, keyID)
 }
 
 // isServedResponsesTurn reports whether a terminal event means a key produced the turn's output.

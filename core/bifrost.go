@@ -12576,6 +12576,14 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			if keyID = strings.TrimSpace(keyID); keyID != "" {
 				for _, key := range supportedKeys {
 					if key.ID == keyID {
+						// A connection that keeps its session on the key of its last turn pins that key
+						// itself. Unlike a caller's pin, the turn then follows the session's binding to
+						// it, so its outcome renews or drops that binding. As below, a pool of one key
+						// has nothing to choose and follows none.
+						if own, _ := ctx.Value(schemas.BifrostContextKeyConnectionPinnedAPIKeyID).(string); own == keyID &&
+							len(supportedKeys) > 1 && schemas.IsSessionAffinityActive(ctx) {
+							rememberFollowedKey(ctx, providerKey, model, keyID)
+						}
 						return []schemas.Key{key}, false, nil
 					}
 				}

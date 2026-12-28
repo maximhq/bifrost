@@ -2137,7 +2137,7 @@ func newGateway(t *testing.T, u *gwUpstream, setup gwSetup) *gateway {
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{
 		Account:         NewBaseAccount(config),
 		Logger:          logger,
-		SessionAffinity: bifrost.NewSessionAffinity(kv, logger),
+		SessionAffinity: bifrost.NewSessionAffinity(SessionBindings{Table: kv}, logger),
 		LLMPlugins:      []schemas.LLMPlugin{governancePlugin, routingPlugin},
 	})
 	if err != nil {
@@ -2267,7 +2267,7 @@ func requireFailedWith(t *testing.T, r gwResult, status int) {
 // "") or its key on provider for model. A binding is keyed by the session id and by the virtual key
 // and user the request's grant settled, so it is read through a request of that session.
 func (g *gateway) binding(r gwResult, kind string, provider schemas.ModelProvider, model string) string {
-	value, _ := bifrost.SessionStateString(g.kv, bifrost.SessionStateKey(r.ctx, kind, string(provider), model))
+	value, _ := bifrost.SessionStateString(SessionBindings{Table: g.kv}, bifrost.SessionStateKey(r.ctx, kind, string(provider), model))
 	return value
 }
 

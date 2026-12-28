@@ -1616,7 +1616,32 @@ func (m *mockKVStore) PutIfAbsent(key, value string, ttl time.Duration) bool {
 	return true
 }
 
-// Delete implements SessionAffinityStore.
+// CompareAndSwap implements SessionAffinityStore.
+func (m *mockKVStore) CompareAndSwap(key, old, value string, ttl time.Duration) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.data[key]; !ok || e.value != old {
+		return false
+	}
+	m.data[key] = struct {
+		value string
+		ttl   time.Duration
+	}{value: value, ttl: ttl}
+	return true
+}
+
+// CompareAndDelete implements SessionAffinityStore.
+func (m *mockKVStore) CompareAndDelete(key, old string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.data[key]; !ok || e.value != old {
+		return false
+	}
+	delete(m.data, key)
+	return true
+}
+
+// Delete removes key, as a binding that expired would be gone.
 func (m *mockKVStore) Delete(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
