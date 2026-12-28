@@ -151,10 +151,14 @@ func hydrateOpenAIRequestFromLargePayloadMetadata(ctx *fasthttp.RequestCtx, bifr
 }
 
 // openAILargePayloadPreHook populates model + stream from LargePayloadMetadata
-// when body parsing is skipped under large payload mode.
+// when body parsing is skipped under large payload mode. An Azure SDK's direct key is
+// marked as Azure's, so a bare model goes to Azure when the catalog lists it there or nowhere.
 func openAILargePayloadPreHook(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
 	hydrateOpenAIRequestFromLargePayloadMetadata(ctx, bifrostCtx, req)
 	schemas.ExtractAndSetUserAgentFromHeaders(extractHeadersFromRequest(ctx), bifrostCtx)
+	if _, direct := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct && IsAzureSDKRequest(ctx) {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyIsAzureUserAgent, true)
+	}
 	return nil
 }
 
@@ -316,9 +320,10 @@ func forwardAzureDeploymentChatFields(ctx *fasthttp.RequestCtx, bifrostCtx *sche
 // openAIRawPassthrough reports whether the raw upstream bytes are already the
 // caller's OpenAI wire format. A converted request (chat served through Responses,
 // text through chat, Responses through chat) carries the other API's raw bytes, so
-// the Bifrost response is serialized instead.
+// the Bifrost response is serialized instead. Restored custom tools also
+// change the event shape and may suppress wrapper-only frames.
 func openAIRawPassthrough(extra *schemas.BifrostResponseExtraFields) bool {
-	return extra.Provider == schemas.OpenAI && extra.RawResponse != nil && extra.ConvertedRequestType == ""
+	return extra.Provider == schemas.OpenAI && extra.RawResponse != nil && extra.ConvertedRequestType == "" && !extra.CustomToolsRestored
 }
 
 // openAIResponsesWireConverter maps a Bifrost responses payload to the OpenAI wire JSON shape.

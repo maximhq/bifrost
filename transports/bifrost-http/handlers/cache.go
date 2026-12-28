@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/url"
 
 	"github.com/fasthttp/router"
@@ -83,6 +84,11 @@ func (h *CacheHandler) clearCacheByKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	if err := plugin.ClearCacheForKey(cacheKey); err != nil {
+		// A clear that failed part way still deleted entries, so audit it.
+		var partial interface{ DeletedEntries() int }
+		if errors.As(err, &partial) && partial.DeletedEntries() > 0 {
+			lib.RecordAuditChange(ctx, "cache.cleared", "cache", cacheKey, cacheKey, nil, map[string]any{"cache_key": cacheKey, "partial": true, "deleted_entries": partial.DeletedEntries()})
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to clear cache")
 		return
 	}

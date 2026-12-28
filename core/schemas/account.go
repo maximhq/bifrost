@@ -980,7 +980,7 @@ type VertexKeyConfig struct {
 	ForceSingleRegion bool `json:"force_single_region,omitempty"`
 	// UseSessionRouting sends prompt_cache_key to Gemini models as session_id, so Vertex reuses one replica's implicit cache.
 	UseSessionRouting bool `json:"use_session_routing,omitempty"`
-	// UseNativeStructuredOutput sends Claude response formats as output_config.format instead of the synthetic bf_so_* tool.
+	// UseNativeStructuredOutput sends Claude response formats as output_config.format instead of the synthetic bf_so_* tool, and keeps tool strict.
 	UseNativeStructuredOutput bool `json:"use_native_structured_output,omitempty"`
 	// AWSWorkloadIdentity federates the workload's AWS identity into GCP; see VertexAWSWorkloadIdentityConfig.
 	AWSWorkloadIdentity *VertexAWSWorkloadIdentityConfig `json:"aws_workload_identity,omitempty"`

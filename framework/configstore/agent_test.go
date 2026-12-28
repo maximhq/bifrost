@@ -325,3 +325,77 @@ func TestAgentRegistrationReadsHonorQueryScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, registrations, 2, "an unscoped read sees every agent")
 }
+
+// TestAgentAWSSigV4Persistence stores a signed agent: the settings are encrypted, read
+// back intact with their references, are masked in the API view, and count as a change.
+func TestAgentAWSSigV4Persistence(t *testing.T) {
+	const externalID = "agent-external-secret"
+	t.Setenv("AGENT_SIGV4_ROLE", "arn:aws:iam::123456789012:role/agent")
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	newRegistration := func() *schemas.AgentRegistration {
+		return &schemas.AgentRegistration{
+			Name: "signed", AgentCardURL: "https://example.com/card?qualifier=prod", Enabled: true,
+			RuntimeAuth: &schemas.UpstreamAuth{
+				Type: schemas.MCPAuthTypeAWSSigV4,
+				AWSSigV4: &schemas.AWSSigV4Config{
+					Region:      schemas.NewSecretVar("us-west-2"),
+					Service:     "lambda",
+					RoleARN:     schemas.NewSecretVar("env.AGENT_SIGV4_ROLE"),
+					ExternalID:  schemas.NewSecretVar(externalID),
+					SessionName: schemas.NewSecretVar("agent-session"),
+				},
+			},
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}
+	}
+	reg := newRegistration()
+	require.NoError(t, store.CreateAgentRegistration(ctx, reg))
+	require.Equal(t, externalID, reg.RuntimeAuth.AWSSigV4.ExternalID.GetValue(), "saving must not encrypt the caller's copy")
+
+	var raw struct{ RuntimeAuth string }
+	require.NoError(t, store.DB().Table("config_agent_registrations").Select("runtime_auth").Where("name = ?", "signed").Scan(&raw).Error)
+	require.Contains(t, raw.RuntimeAuth, "aws_sigv4")
+	for _, secret := range []string{externalID, "us-west-2", "agent-session"} {
+		require.NotContains(t, raw.RuntimeAuth, secret)
+	}
+
+	got, err := store.GetAgentRegistration(ctx, "signed")
+	require.NoError(t, err)
+	require.True(t, newRegistration().RuntimeAuth.AWSSigV4.Equal(got.RuntimeAuth.AWSSigV4))
+	view := got.Redacted().RuntimeAuth.AWSSigV4
+	require.Equal(t, "us-west-2", view.Region.GetValue())
+	require.Equal(t, "env.AGENT_SIGV4_ROLE", view.RoleARN.GetRawRef())
+	require.NotContains(t, view.RoleARN.GetValue(), "123456789012")
+	require.NotContains(t, view.ExternalID.GetValue(), externalID)
+
+	base, err := GenerateAgentRegistrationHash(newRegistration())
+	require.NoError(t, err)
+	for name, change := range map[string]func(*schemas.AWSSigV4Config){
+		"region":       func(c *schemas.AWSSigV4Config) { c.Region = schemas.NewSecretVar("us-east-1") },
+		"service":      func(c *schemas.AWSSigV4Config) { c.Service = "" },
+		"role":         func(c *schemas.AWSSigV4Config) { c.RoleARN = nil },
+		"external id":  func(c *schemas.AWSSigV4Config) { c.ExternalID = nil },
+		"session name": func(c *schemas.AWSSigV4Config) { c.SessionName = schemas.NewSecretVar("agents") },
+	} {
+		changed := newRegistration()
+		change(changed.RuntimeAuth.AWSSigV4)
+		hash, err := GenerateAgentRegistrationHash(changed)
+		require.NoError(t, err)
+		require.NotEqual(t, base, hash, name)
+	}
+}
+
+// TestAgentRegistrationHashIsStable pins the hash of an agent without SigV4. If it
+// moved, an upgrade would reapply config.json over agents edited in the dashboard.
+func TestAgentRegistrationHashIsStable(t *testing.T) {
+	hash, err := GenerateAgentRegistrationHash(&schemas.AgentRegistration{
+		Name: "fixture", AgentCardURL: "https://example.com/card", Enabled: true,
+		RuntimeAuth: &schemas.UpstreamAuth{
+			Type:    schemas.MCPAuthTypeHeaders,
+			Headers: map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("token")},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "1df99fb597ffd21221cc273853e36e05771cac3392eee8db1251e2626e783d26", hash)
+}

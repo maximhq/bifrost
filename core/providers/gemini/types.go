@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -463,6 +464,29 @@ type FunctionDeclaration struct {
 	// specified by the schema is the response value of the function. This field is mutually
 	// exclusive with `response`.
 	ResponseJSONSchema any `json:"responseJsonSchema,omitempty"`
+}
+
+// UnmarshalJSON accepts the snake_case spellings the google-genai SDK sends
+// (parameters_json_schema, response_json_schema); camelCase wins when both are present.
+func (f *FunctionDeclaration) UnmarshalJSON(data []byte) error {
+	type Alias FunctionDeclaration
+	aux := &struct {
+		*Alias
+		ParametersJSONSchemaSnake any `json:"parameters_json_schema,omitempty"`
+		ResponseJSONSchemaSnake   any `json:"response_json_schema,omitempty"`
+	}{
+		Alias: (*Alias)(f),
+	}
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	if aux.ParametersJSONSchemaSnake != nil && !hasJSONKey(data, "parametersJsonSchema") {
+		f.ParametersJSONSchema = aux.ParametersJSONSchemaSnake
+	}
+	if aux.ResponseJSONSchemaSnake != nil && !hasJSONKey(data, "responseJsonSchema") {
+		f.ResponseJSONSchema = aux.ResponseJSONSchemaSnake
+	}
+	return nil
 }
 
 // Behavior defines the function behavior. Defaults to `BLOCKING`.
@@ -1295,7 +1319,8 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 		SpeechConfigSnake         *SpeechConfig                   `json:"speech_config,omitempty"`
 		StopSequencesSnake        []string                        `json:"stop_sequences,omitempty"`
 		ThinkingConfigSnake       *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
-		TopKSnake                 *int                            `json:"top_k,omitempty"`
+		TopK                      *flexibleSchemaInt64            `json:"topK,omitempty"` // accepts a whole-number float such as 5.0
+		TopKSnake                 *flexibleSchemaInt64            `json:"top_k,omitempty"`
 		TopPSnake                 *float64                        `json:"top_p,omitempty"`
 	}{
 		Alias: (*Alias)(g),
@@ -1364,8 +1389,12 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	if !hasJSONKey(data, "thinkingConfig") && aux.ThinkingConfigSnake != nil {
 		g.ThinkingConfig = aux.ThinkingConfigSnake
 	}
+	topK := aux.TopK
 	if !hasJSONKey(data, "topK") && aux.TopKSnake != nil {
-		g.TopK = aux.TopKSnake
+		topK = aux.TopKSnake
+	}
+	if topK != nil {
+		g.TopK = new(int(*topK))
 	}
 	if !hasJSONKey(data, "topP") && aux.TopPSnake != nil {
 		g.TopP = aux.TopPSnake
@@ -1488,6 +1517,13 @@ func (i *flexibleSchemaInt64) UnmarshalJSON(data []byte) error {
 	case int64:
 		*i = flexibleSchemaInt64(typedValue)
 		return nil
+	case float64:
+		// JSON encoders that keep every number a float send 4 as 4.0; a fractional value is not an integer.
+		if typedValue != math.Trunc(typedValue) || typedValue < math.MinInt64 || typedValue >= math.MaxInt64 {
+			return fmt.Errorf("invalid schema integer constraint %v", typedValue)
+		}
+		*i = flexibleSchemaInt64(typedValue)
+		return nil
 	case string:
 		parsed, err := strconv.ParseInt(typedValue, 10, 64)
 		if err != nil {
@@ -1509,17 +1545,27 @@ func schemaInt64Ptr(value *flexibleSchemaInt64) *int64 {
 }
 
 // UnmarshalJSON accepts both the quoted integer format emitted by this struct's
-// JSON tags and standard numeric JSON Schema constraints used by SDKs.
+// JSON tags and standard numeric JSON Schema constraints used by SDKs, and the
+// snake_case keyword spellings Google ADK and the google-genai SDK send
+// (min_items, any_of, property_ordering, ...); camelCase wins when both are present.
 func (s *Schema) UnmarshalJSON(data []byte) error {
 	type schemaAlias Schema
 	type schemaWithFlexibleConstraints struct {
 		*schemaAlias
-		MaxItems      *flexibleSchemaInt64 `json:"maxItems,omitempty"`
-		MaxLength     *flexibleSchemaInt64 `json:"maxLength,omitempty"`
-		MaxProperties *flexibleSchemaInt64 `json:"maxProperties,omitempty"`
-		MinItems      *flexibleSchemaInt64 `json:"minItems,omitempty"`
-		MinLength     *flexibleSchemaInt64 `json:"minLength,omitempty"`
-		MinProperties *flexibleSchemaInt64 `json:"minProperties,omitempty"`
+		MaxItems              *flexibleSchemaInt64 `json:"maxItems,omitempty"`
+		MaxLength             *flexibleSchemaInt64 `json:"maxLength,omitempty"`
+		MaxProperties         *flexibleSchemaInt64 `json:"maxProperties,omitempty"`
+		MinItems              *flexibleSchemaInt64 `json:"minItems,omitempty"`
+		MinLength             *flexibleSchemaInt64 `json:"minLength,omitempty"`
+		MinProperties         *flexibleSchemaInt64 `json:"minProperties,omitempty"`
+		MaxItemsSnake         *flexibleSchemaInt64 `json:"max_items,omitempty"`
+		MaxLengthSnake        *flexibleSchemaInt64 `json:"max_length,omitempty"`
+		MaxPropertiesSnake    *flexibleSchemaInt64 `json:"max_properties,omitempty"`
+		MinItemsSnake         *flexibleSchemaInt64 `json:"min_items,omitempty"`
+		MinLengthSnake        *flexibleSchemaInt64 `json:"min_length,omitempty"`
+		MinPropertiesSnake    *flexibleSchemaInt64 `json:"min_properties,omitempty"`
+		AnyOfSnake            []*Schema            `json:"any_of,omitempty"`
+		PropertyOrderingSnake []string             `json:"property_ordering,omitempty"`
 	}
 
 	var aux schemaAlias
@@ -1528,13 +1574,27 @@ func (s *Schema) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	// The presence scan only runs when a snake_case keyword was sent.
+	constraint := func(camelKey string, camel, snake *flexibleSchemaInt64) *int64 {
+		if snake != nil && !hasJSONKey(data, camelKey) {
+			return schemaInt64Ptr(snake)
+		}
+		return schemaInt64Ptr(camel)
+	}
+
 	*s = Schema(aux)
-	s.MaxItems = schemaInt64Ptr(withConstraints.MaxItems)
-	s.MaxLength = schemaInt64Ptr(withConstraints.MaxLength)
-	s.MaxProperties = schemaInt64Ptr(withConstraints.MaxProperties)
-	s.MinItems = schemaInt64Ptr(withConstraints.MinItems)
-	s.MinLength = schemaInt64Ptr(withConstraints.MinLength)
-	s.MinProperties = schemaInt64Ptr(withConstraints.MinProperties)
+	s.MaxItems = constraint("maxItems", withConstraints.MaxItems, withConstraints.MaxItemsSnake)
+	s.MaxLength = constraint("maxLength", withConstraints.MaxLength, withConstraints.MaxLengthSnake)
+	s.MaxProperties = constraint("maxProperties", withConstraints.MaxProperties, withConstraints.MaxPropertiesSnake)
+	s.MinItems = constraint("minItems", withConstraints.MinItems, withConstraints.MinItemsSnake)
+	s.MinLength = constraint("minLength", withConstraints.MinLength, withConstraints.MinLengthSnake)
+	s.MinProperties = constraint("minProperties", withConstraints.MinProperties, withConstraints.MinPropertiesSnake)
+	if withConstraints.AnyOfSnake != nil && !hasJSONKey(data, "anyOf") {
+		s.AnyOf = withConstraints.AnyOfSnake
+	}
+	if withConstraints.PropertyOrderingSnake != nil && !hasJSONKey(data, "propertyOrdering") {
+		s.PropertyOrdering = withConstraints.PropertyOrderingSnake
+	}
 
 	return nil
 }

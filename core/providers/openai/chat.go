@@ -64,7 +64,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 			if slices.ContainsFunc(details, func(d schemas.ChatReasoningDetails) bool {
 				return (d.Signature != nil && *d.Signature != "") || (d.Data != nil && *d.Data != "")
 			}) {
-				assistantMessage.ReasoningDetails = details
+				assistantMessage.ReasoningDetails = utils.ReasoningDetailsWithTokenPayloads(details)
 			}
 		}
 	}

@@ -491,9 +491,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	// routing engine logs, raw-storage header overrides, and other values set by
 	// HTTPTransportPreHook plugins (governance, prompts, etc.).
 	applyRealtimeMiddlewareValues(bifrostCtx, middlewareValues)
-	// The middleware values are where the user the upgrade authenticated arrives, after the
-	// session context settled its identity from the headers alone, so it is settled again now
-	// that everything the connection presented is on it.
+	// The middleware values may replace identity values the session context settled from the
+	// captured setup, so the identity is settled again from what is on it now.
 	lib.SettleIdentity(bifrostCtx)
 
 	token := extractRealtimeTokenFromAuth(setupHeaders)

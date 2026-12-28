@@ -367,6 +367,20 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// applies live mutations (drop-excess flag, MCP tool-manager reload, compat
 	// plugin reload, in-memory MCP config) before persisting, so a late
 	// rejection would leave the process in a partially-updated state.
+	if err := configstore.ValidateSafeguardThresholds(&payload.ClientConfig); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		if !payload.ClientConfig.SafeguardsClassifier.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		if err := h.store.ValidateSafeguardModels(payload.ClientConfig.SafeguardsClassifier); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.MCPExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_external_client_url %v", err))
 		return
@@ -993,12 +1007,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
 	if _, present := clientConfigFields["safeguards_classifier"]; present {
-		model := payload.ClientConfig.SafeguardsClassifier
-		if !model.Valid() {
-			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
-			return
-		}
-		updatedConfig.SafeguardsClassifier = model
+		updatedConfig.SafeguardsClassifier = payload.ClientConfig.SafeguardsClassifier
+	}
+	// Each threshold is copied only when sent, so an omitted one keeps its stored value and null clears it.
+	if _, present := clientConfigFields["safeguards_classifier_threshold"]; present {
+		updatedConfig.SafeguardsClassifierThreshold = payload.ClientConfig.SafeguardsClassifierThreshold
+	}
+	if _, present := clientConfigFields["safeguards_reviewer_threshold"]; present {
+		updatedConfig.SafeguardsReviewerThreshold = payload.ClientConfig.SafeguardsReviewerThreshold
 	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
@@ -1337,7 +1353,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	if shouldReloadFrameworkConfig {
 		var syncSeconds int64
 		if frameworkConfig.PricingSyncInterval != nil {
-			syncSeconds = *frameworkConfig.PricingSyncInterval
+			// A restart or a reload from the store raises a lower stored value to this minimum too.
+			syncSeconds = max(*frameworkConfig.PricingSyncInterval, modelcatalog.MinimumPricingSyncIntervalSec)
 		} else {
 			syncSeconds = int64(modelcatalog.DefaultSyncInterval.Seconds())
 		}
@@ -1353,8 +1370,12 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			},
 		}
 		// Persist first so a failed store write leaves the runtime config
-		// untouched and in step with the database.
+		// untouched and in step with the database. FrameworkConfigMu stays held
+		// until the new config is published, so a concurrent reload cannot put
+		// back the row this save replaces.
+		h.store.FrameworkConfigMu.Lock()
 		if err := h.store.ConfigStore.UpdateFrameworkConfig(ctx, frameworkConfig); err != nil {
+			h.store.FrameworkConfigMu.Unlock()
 			logger.Warn("failed to save framework configuration: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to save framework configuration: %v", err))
 			return
@@ -1368,6 +1389,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		h.store.Mu.Lock()
 		h.store.FrameworkConfig = updatedFrameworkConfig
 		h.store.Mu.Unlock()
+		h.store.FrameworkConfigMu.Unlock()
 		// Reloading pricing manager
 		h.configManager.UpdateSyncConfig(ctx)
 	}

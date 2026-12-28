@@ -1,3 +1,4 @@
+import { awsSigV4Payload } from "@/components/awsSigV4Fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -76,7 +77,7 @@ import { OAuthAdvancedFields } from "./oauthAdvancedFields";
 import { OpenAPIPreviewPanel, type OpenAPIBaseUrlChoice } from "./openApiPreviewPanel";
 import { OpenAPISpecSource } from "./openApiSpecSource";
 import { CodeModeServerLabel, ServerTypeOnSlugLabel } from "./codeModeFields";
-import { AWSSigV4Fields, awsSigV4FormValues, awsSigV4Payload } from "./awsSigV4Fields";
+import { MCPAWSSigV4Fields, awsSigV4FormValues } from "./mcpAwsSigV4Fields";
 import { ClientCredentialsFields, clientCredentialsFormValues, clientCredentialsPayload } from "./clientCredentialsFields";
 import { SectionHeader } from "./sectionHeader";
 import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
@@ -1786,7 +1787,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 																	testId="aws-sigv4-advanced-heading"
 																/>
 																<div className="space-y-4 rounded-md border p-4">
-																	<AWSSigV4Fields control={form.control} disabled={!hasUpdateMCPClientAccess} />
+																	<MCPAWSSigV4Fields control={form.control} disabled={!hasUpdateMCPClientAccess} />
 																</div>
 															</div>
 														</>

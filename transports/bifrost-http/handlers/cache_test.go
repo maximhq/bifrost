@@ -197,6 +197,31 @@ func TestClearCacheByKey_PluginErrorReturns500(t *testing.T) {
 	}
 }
 
+type partialClearError struct{ deleted int }
+
+func (e partialClearError) Error() string       { return "partial clear" }
+func (e partialClearError) DeletedEntries() int { return e.deleted }
+
+// A clear that failed part way still deleted entries, so it is audited even
+// though the request fails.
+func TestClearCacheByKey_AuditsAPartialClear(t *testing.T) {
+	for deleted, wantAudited := range map[int]bool{3: true, 0: false} {
+		h := newCacheHandler(&fakeCacheClearer{
+			clearByKey: func(string) error { return partialClearError{deleted} },
+		})
+		ctx := newCacheCtx("cacheKey", "session-42")
+		h.clearCacheByKey(ctx)
+
+		if got := ctx.Response.StatusCode(); got != fasthttp.StatusInternalServerError {
+			t.Fatalf("expected 500 on a partial clear, got %d", got)
+		}
+		changes := auditChanges(t, ctx)
+		if audited := len(changes) == 1 && changes[0].EventName == "cache.cleared"; audited != wantAudited {
+			t.Fatalf("deleted=%d: expected audited=%v, got %+v", deleted, wantAudited, changes)
+		}
+	}
+}
+
 func TestClearCacheByKey_PluginNotLoaded(t *testing.T) {
 	h := NewCacheHandler(func() CacheClearer { return nil })
 

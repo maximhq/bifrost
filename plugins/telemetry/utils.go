@@ -33,11 +33,12 @@ func getPrometheusLabelValues(expectedLabels []string, headerValues map[string]s
 // - Custom dimension headers (x-bf-dim-*) — the canonical header prefix
 // Returns a map of all label values
 func collectPrometheusKeyValues(ctx *fasthttp.RequestCtx) map[string]string {
-	path := string(ctx.Path())
 	// Prefer the matched route template over the raw path, whose embedded model names
 	// and resource IDs would explode metric cardinality.
-	if route, ok := ctx.UserValue(string(schemas.BifrostContextKeyHTTPRoute)).(string); ok && route != "" {
-		path = route
+	path, _ := ctx.UserValue(string(schemas.BifrostContextKeyHTTPRoute)).(string)
+	if path == "" {
+		// Label values must be valid UTF-8; a decoded path can carry any bytes.
+		path = strings.ToValidUTF8(string(ctx.Path()), "\ufffd")
 	}
 	method := string(ctx.Method())
 
@@ -53,8 +54,10 @@ func collectPrometheusKeyValues(ctx *fasthttp.RequestCtx) map[string]string {
 		// x-bf-dim-* (canonical custom-dimension prefix)
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-dim-"); ok && labelName != "" {
 			if labelName != "path" && labelName != "method" { // it was prepoulated in the context
-				labelValues[labelName] = string(value)
-				ctx.SetUserValue(keyStr, string(value))
+				// Label values must be valid UTF-8; a header can carry any bytes.
+				v := strings.ToValidUTF8(string(value), "\ufffd")
+				labelValues[labelName] = v
+				ctx.SetUserValue(keyStr, v)
 			}
 		}
 		return true

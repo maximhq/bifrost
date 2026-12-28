@@ -79,6 +79,8 @@ func (s testWSHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) 
 	return "", false, false
 }
 
+func (s testWSHandlerStore) IsChatGPTPassthroughExcludedFromLimits() bool { return false }
+
 type timeoutNetError struct{}
 
 func (timeoutNetError) Error() string   { return "i/o timeout" }
@@ -171,6 +173,36 @@ func TestCreateBifrostContextFromHeaders_SettlesIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A connection whose bearer token the auth middleware resolved to a user, such as an
+// identity-provider token, settles that user at upgrade exactly as the HTTP path does, so realtime
+// admission sees the caller instead of refusing it as anonymous.
+func TestCreateBifrostContextFromHeaders_SettlesMiddlewareResolvedUser(t *testing.T) {
+	requestCtx := &fasthttp.RequestCtx{}
+	requestCtx.Request.SetRequestURI("/v1/realtime?model=openai/gpt-realtime")
+	requestCtx.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.user-token")
+	credential := grant.NewCredential(grant.CredentialIdentityToken, "user-42")
+	requestCtx.SetUserValue(schemas.BifrostContextKeyUserID, "user-42")
+	requestCtx.SetUserValue(schemas.BifrostContextKeyUserName, "Ada")
+	requestCtx.SetUserValue(schemas.BifrostContextKeyUserEmail, "ada@example.com")
+	requestCtx.SetUserValue(schemas.BifrostContextKeyAuthCredential, credential)
+
+	httpCtx, httpCancel := lib.ConvertToBifrostContext(requestCtx, testWSHandlerStore{})
+	defer httpCancel()
+	setupHeaders := captureSessionHeaders(requestCtx)
+	wsCtx, wsCancel := createBifrostContextFromHeaders(testWSHandlerStore{}, setupHeaders)
+	defer wsCancel()
+
+	require.NotNil(t, wsCtx.Grant())
+	identity := wsCtx.Grant().Identity()
+	require.NotNil(t, identity)
+	assert.Equal(t, credential, identity.Credential())
+	assert.Equal(t, &schemas.UserRef{ID: "user-42", Name: "Ada", Email: "ada@example.com"}, identity.User())
+	assert.Equal(t, httpCtx.Grant().Identity().Credential(), identity.Credential())
+	assert.Equal(t, httpCtx.Grant().Identity().User(), identity.User())
+
+	assert.Nil(t, refuseUnauthenticatedRealtime(true, wsCtx, setupHeaders.authorization))
 }
 
 // An ElevenLabs client sends its key as xi-api-key: a virtual key there is the connection's identity, and a
@@ -686,11 +718,12 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	t.Cleanup(pool.Close)
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       &lib.Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        &lib.Config{ClientConfig: &configstore.ClientConfig{}, Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}},
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)

@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -1000,4 +1001,78 @@ func TestBuildResponsesMessageSummaryItems(t *testing.T) {
 	got = build(&schemas.BifrostResponsesStreamResponse{Delta: schemas.Ptr("a")}, &schemas.BifrostResponsesStreamResponse{Delta: schemas.Ptr("b")})
 	require.Len(t, got, 1)
 	require.Equal(t, "ab", got[0].Text)
+}
+
+// A Claude thinking block with display "omitted" streams no text, only its signature, and
+// no content part opens it. The accumulated item still holds a reasoning_text block with an
+// empty text beside the signature: replay skips a block without one, and Claude rejects a
+// tool-use follow-up whose thinking block went missing.
+// TestBuildResponsesMessageTakesTheDoneReasoningItem pins that the accumulated reasoning item
+// is the one the client received. The deltas say where the text and signature streamed, not
+// the item's shape: a Claude item carries its signature only in its labelled
+// encrypted_content, which output_item.done holds, so a log built from the deltas alone would
+// show a content signature the client never got.
+func TestBuildResponsesMessageTakesTheDoneReasoningItem(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	label := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "sig-a")
+	added := &schemas.ResponsesMessage{
+		ID: schemas.Ptr("rs_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+	}
+	done := &schemas.ResponsesMessage{
+		ID: schemas.Ptr("rs_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Status: schemas.Ptr("completed"),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("plan")}}},
+		ResponsesReasoning: &schemas.ResponsesReasoning{
+			Summary:          []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "plan"}},
+			EncryptedContent: schemas.Ptr(label),
+		},
+	}
+	events := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), Item: added},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), ItemID: schemas.Ptr("rs_1"), SummaryIndex: schemas.Ptr(0),
+			Part: &schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeSummaryText, Text: schemas.Ptr("")}},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), ItemID: schemas.Ptr("rs_1"), SummaryIndex: schemas.Ptr(0), Delta: schemas.Ptr("plan")},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), ItemID: schemas.Ptr("rs_1"), SummaryIndex: schemas.Ptr(0), Signature: schemas.Ptr("sig-a")},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), Item: done},
+	}
+	var chunks []*ResponsesStreamChunk
+	for i, event := range events {
+		chunks = append(chunks, &ResponsesStreamChunk{ChunkIndex: i, StreamResponse: event})
+	}
+	msgs := acc.buildCompleteMessageFromResponsesStreamChunks(chunks)
+	require.Len(t, msgs, 1)
+	got, err := json.Marshal(msgs[0])
+	require.NoError(t, err)
+	want, err := json.Marshal(done)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(got), "the accumulated item must be the item the client received")
+}
+
+func TestBuildResponsesMessageKeepsTextlessSignedThinking(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	item := &schemas.ResponsesMessage{
+		ID: schemas.Ptr("rs_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+	}
+	events := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), Item: item},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), ItemID: schemas.Ptr("rs_1"), SummaryIndex: schemas.Ptr(0),
+			Part: &schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeSummaryText, Text: schemas.Ptr("")}},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), ItemID: schemas.Ptr("rs_1"), SummaryIndex: schemas.Ptr(0), Signature: schemas.Ptr("sig-a")},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), Item: item},
+	}
+	var chunks []*ResponsesStreamChunk
+	for i, event := range events {
+		chunks = append(chunks, &ResponsesStreamChunk{ChunkIndex: i, StreamResponse: event})
+	}
+	msgs := acc.buildCompleteMessageFromResponsesStreamChunks(chunks)
+	require.Len(t, msgs, 1)
+	require.NotNil(t, msgs[0].Content)
+	require.Len(t, msgs[0].Content.ContentBlocks, 1)
+	block := msgs[0].Content.ContentBlocks[0]
+	require.Equal(t, schemas.ResponsesOutputMessageContentTypeReasoning, block.Type)
+	require.NotNil(t, block.Text, "a signed block keeps an empty text")
+	require.Equal(t, "", *block.Text)
+	require.NotNil(t, block.Signature)
+	require.Equal(t, "sig-a", *block.Signature)
 }

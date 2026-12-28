@@ -2174,6 +2174,85 @@ func TestEvictionPersistsRequestMetadata(t *testing.T) {
 	}
 }
 
+// TestEvictionAppliesUsageNotChargedMarker: a request idle past pendingLogTTL is
+// written early from its start-of-request metadata, and the reconcile leaves that
+// metadata alone. The usage_not_charged marker must already be right at that point:
+// set when the transport marked the request, stripped when only a caller header
+// claims it.
+func TestEvictionAppliesUsageNotChargedMarker(t *testing.T) {
+	cases := []struct {
+		name   string
+		marked bool
+	}{
+		{name: "marked by transport", marked: true},
+		{name: "forged by header", marked: false},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+
+			id := fmt.Sprintf("req-unc-evict-%d", i)
+			ctx := evictionRequestCtx(id)
+			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+				"x-bf-lh-usage_not_charged": "true",
+				"x-bf-lh-team":              "payments",
+			})
+			if tc.marked {
+				ctx.SetValue(schemas.BifrostContextKeyUsageNotCharged, true)
+			}
+			if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o",
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: strPtrLogging("hi")}}},
+					Params:   &schemas.ChatParameters{},
+				},
+			}); err != nil {
+				t.Fatalf("PreLLMHook() error = %v", err)
+			}
+			pendingVal, ok := plugin.pendingLogsEntries.Load(id)
+			if !ok {
+				t.Fatal("expected pending entry after PreLLMHook")
+			}
+			pending := pendingVal.(*PendingLogData)
+			stale := time.Now().Add(-pendingLogTTL - time.Minute)
+			pending.CreatedAt = stale
+			pending.LastActivity.Store(stale.UnixNano())
+			plugin.cleanupStalePendingLogs()
+
+			if _, _, err := plugin.PostLLMHook(ctx, evictionChatResult("late"), nil); err != nil {
+				t.Fatalf("PostLLMHook() error = %v", err)
+			}
+			if err := plugin.Cleanup(); err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
+
+			row, err := store.FindByID(context.Background(), id)
+			if err != nil {
+				t.Fatalf("FindByID() error = %v", err)
+			}
+			if row.Status != "success" {
+				t.Fatalf("expected the evicted row reconciled to success, got %q", row.Status)
+			}
+			if got := row.MetadataParsed["team"]; got != "payments" {
+				t.Fatalf("expected the sibling header label kept, got %v", row.MetadataParsed)
+			}
+			got, present := row.MetadataParsed[logstore.MetadataUsageNotCharged]
+			if tc.marked && got != true {
+				t.Fatalf("expected usage_not_charged=true on a marked request, got %v", row.MetadataParsed)
+			}
+			if !tc.marked && present {
+				t.Fatalf("expected the forged usage_not_charged header stripped, got %v", row.MetadataParsed)
+			}
+		})
+	}
+}
+
 // staleReadStore returns rows without their output, like a hybrid store whose
 // stored object has not yet received the reconcile's merge upload.
 type staleReadStore struct {
@@ -3291,5 +3370,31 @@ func TestFlushWritesFailsWhenTheWriterStops(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("FlushWrites did not return after the batch writer stopped")
+	}
+}
+
+// TestWriterDiagnosticsReadsWithoutConsuming checks the getter reports the queue and counters as they are and
+// leaves them as they were: a diagnostics read must not drain the queue or reset a counter.
+func TestWriterDiagnosticsReadsWithoutConsuming(t *testing.T) {
+	p := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry, 4)}
+	p.writeQueue <- &writeQueueEntry{}
+	p.queuedLogBytes.Store(128)
+	p.writerPaused.Store(true)
+	p.droppedRequests.Store(3)
+	p.droppedDuringMaintenance.Store(2)
+	p.droppedDeferredUsage.Store(1)
+
+	for range 2 {
+		got := p.WriterDiagnostics()
+		want := WriterDiagnostics{
+			WriteQueueLen: 1, WriteQueueCap: 4, QueuedLogBytes: 128, WriterPaused: true,
+			DroppedRequests: 3, DroppedDuringMaintenance: 2, DroppedDeferredUsage: 1,
+		}
+		if got != want {
+			t.Fatalf("WriterDiagnostics() = %+v, want %+v", got, want)
+		}
+	}
+	if len(p.writeQueue) != 1 {
+		t.Fatalf("queue length changed to %d", len(p.writeQueue))
 	}
 }

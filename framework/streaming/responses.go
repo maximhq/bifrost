@@ -801,6 +801,25 @@ func keepStreamedMedia(message *schemas.ResponsesMessage, item *schemas.Response
 	}
 }
 
+// takeDoneReasoning makes a reasoning item built from its deltas the item the client
+// received, when output_item.done carries it whole: the deltas say where text and signature
+// streamed, not the item's shape (a Claude item holds its signature only in its labelled
+// encrypted_content). A done item that is a bare shell leaves the deltas' item as it is.
+func takeDoneReasoning(message *schemas.ResponsesMessage, item *schemas.ResponsesMessage, acc *respMsgAccum) {
+	if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning || item.ResponsesReasoning == nil ||
+		(item.ResponsesReasoning.EncryptedContent == nil && len(item.ResponsesReasoning.Summary) == 0) {
+		return
+	}
+	done := deepCopyResponsesMessage(*item)
+	message.Content = done.Content
+	message.ResponsesReasoning = done.ResponsesReasoning
+	clear(acc.cbText)
+	clear(acc.cbRefusal)
+	clear(acc.cbSignature)
+	acc.summary = nil
+	acc.encrypted = nil
+}
+
 // buildCompleteMessageFromResponsesStreamChunks builds complete messages from accumulated chunks.
 func (a *Accumulator) buildCompleteMessageFromResponsesStreamChunks(chunks []*ResponsesStreamChunk) []schemas.ResponsesMessage {
 	return BuildResponsesMessagesFromChunks(chunks)
@@ -915,6 +934,7 @@ func BuildResponsesMessagesFromChunks(chunks []*ResponsesStreamChunk) []schemas.
 							messages[i].Status = &status
 						}
 						keepStreamedMedia(&messages[i], resp.Item, accums[i])
+						takeDoneReasoning(&messages[i], resp.Item, accums[i])
 					}
 					matched = true
 					break
@@ -1108,6 +1128,11 @@ func BuildResponsesMessagesFromChunks(chunks []*ResponsesStreamChunk) []schemas.
 					if resp.ContentIndex != nil {
 						ensureContentBlock(targetMessage, *resp.ContentIndex, schemas.ResponsesOutputMessageContentTypeReasoning)
 						block := &targetMessage.Content.ContentBlocks[*resp.ContentIndex]
+						// A signed block with no text (thinking display "omitted") keeps an empty one:
+						// replay skips a reasoning block without text.
+						if block.Text == nil {
+							block.Text = schemas.Ptr("")
+						}
 						builderFor(getAccum(targetIdx).cbSignature, *resp.ContentIndex, block.Signature).WriteString(*resp.Signature)
 					} else {
 						if targetMessage.ResponsesReasoning == nil {

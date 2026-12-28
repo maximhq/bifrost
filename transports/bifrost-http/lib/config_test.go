@@ -523,6 +523,52 @@ func TestLoadClientConfig_FileSyncKeepsMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, schemas.MCPProtocolVersion20250618, cfg.ClientConfig.MCPMaxProtocolVersion)
 }
 
+// A changed client section that omits mcp_server_auth_mode and oauth2_server_config keeps the
+// stored ones; a declared value, or source_of_truth config.json, still wins.
+func TestLoadClientConfig_FileSyncKeepsMCPServerAuthMode(t *testing.T) {
+	SetLogger(&testLogger{})
+	setup := func(t *testing.T) (*Config, *MockConfigStore) {
+		store := &MockConfigStore{}
+		cfg := &Config{ConfigStore: store}
+		var first ConfigData
+		require.NoError(t, json.Unmarshal([]byte(`{"client":{"drop_excess_requests":false}}`), &first))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
+		var oc tables.OAuth2ServerConfig
+		require.NoError(t, json.Unmarshal([]byte(`{"issuer_url":"https://issuer.example.com"}`), &oc))
+		cfg.ClientConfig.MCPServerAuthMode = tables.MCPServerAuthModeBoth
+		cfg.ClientConfig.OAuth2ServerConfig = &oc
+		require.NoError(t, store.UpdateClientConfig(context.Background(), cfg.ClientConfig))
+		return cfg, store
+	}
+	load := func(t *testing.T, cfg *Config, file string) {
+		var changed ConfigData
+		require.NoError(t, json.Unmarshal([]byte(file), &changed))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &changed))
+		require.True(t, cfg.ClientConfig.DropExcessRequests, "the file change was synced")
+	}
+
+	t.Run("omitted keeps stored", func(t *testing.T) {
+		cfg, store := setup(t)
+		load(t, cfg, `{"client":{"drop_excess_requests":true}}`)
+		for name, cc := range map[string]*configstore.ClientConfig{"live": cfg.ClientConfig, "stored": store.clientConfig} {
+			assert.Equal(t, tables.MCPServerAuthModeBoth, cc.MCPServerAuthMode, name)
+			require.NotNil(t, cc.OAuth2ServerConfig, name)
+			assert.Equal(t, "https://issuer.example.com", cc.OAuth2ServerConfig.IssuerURL.GetValue(), name)
+		}
+	})
+	t.Run("declared mode wins", func(t *testing.T) {
+		cfg, _ := setup(t)
+		load(t, cfg, `{"client":{"drop_excess_requests":true,"mcp_server_auth_mode":"headers"}}`)
+		assert.Equal(t, tables.MCPServerAuthModeHeaders, cfg.ClientConfig.MCPServerAuthMode)
+	})
+	t.Run("source of truth file wins", func(t *testing.T) {
+		cfg, _ := setup(t)
+		load(t, cfg, `{"source_of_truth":"config.json","client":{"drop_excess_requests":true}}`)
+		assert.Empty(t, cfg.ClientConfig.MCPServerAuthMode)
+		assert.Nil(t, cfg.ClientConfig.OAuth2ServerConfig)
+	})
+}
+
 // A config.json listing a telemetry collector twice still boots: every entry for it is dropped
 // with a warning and never reaches the store, while the other collectors are kept.
 func TestLoadClientConfig_DuplicateTelemetryCollectorIsSkipped(t *testing.T) {
@@ -4310,7 +4356,7 @@ func TestMCPClientConfigToTable_CarriesClientCredentials(t *testing.T) {
 // TestMCPClientConfigToTable_CarriesAWSSigV4: the config.json row keeps the
 // aws_sigv4 block, so it is hashed and stored on sync.
 func TestMCPClientConfigToTable_CarriesAWSSigV4(t *testing.T) {
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
 	row, err := mcpClientConfigToTable(&schemas.MCPClientConfig{Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: cfg})
 	require.NoError(t, err)
 	require.NotNil(t, row.AWSSigV4)
@@ -10529,6 +10575,83 @@ func TestSQLite_VirtualKey_HashMismatch_FileSync(t *testing.T) {
 	if memVK == nil || memVK.Metadata["cost_center"] != "cc-42" {
 		t.Errorf("Expected API-set metadata to survive the sync in memory, got %+v", memVK)
 	}
+}
+
+// loadVirtualKeyFromRef writes a config.json whose one virtual key takes its value from ref, with a
+// rotation grace period, and loads it. It fails the test on a load error or a fatal log.
+func loadVirtualKeyFromRef(t *testing.T, tempDir, ref string) *Config {
+	t.Helper()
+	logger := initTestLogger()
+	// Written by hand: marshaling a SecretVar writes its resolved value, not the plain ref string.
+	configJSON := fmt.Sprintf(`{
+		"client": {"vk_rotation_cooldown": "168h"},
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
+		"governance": {"virtual_keys": [{"id": "vk-1", "name": "ref-key", "value": %q}]}
+	}`, filepath.Join(tempDir, "config.db"), ref)
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(configJSON), 0o644))
+	config, err := LoadConfig(context.Background(), tempDir)
+	require.NoError(t, err)
+	require.Empty(t, logger.Fatals())
+	require.Equal(t, ref, verifyVirtualKeyInDB(t, config.ConfigStore, "vk-1").Value.GetRawRef())
+	return config
+}
+
+// TestSQLite_VirtualKey_RotationFromUnresolvableRefHasNoGracePeriod checks that a key whose stored
+// env ref no longer resolves still loads when config.json moves it to another ref, rotating with
+// no previous value instead of keeping a ref that cannot resolve.
+func TestSQLite_VirtualKey_RotationFromUnresolvableRefHasNoGracePeriod(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+
+	t.Setenv("BIFROST_TEST_VK_OLD", "sk-bf-old-key")
+	config1 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_OLD")
+	config1.Close(ctx)
+
+	// The value moves to another ref and the old variable is gone.
+	require.NoError(t, os.Unsetenv("BIFROST_TEST_VK_OLD"))
+	t.Setenv("BIFROST_TEST_VK_NEW", "sk-bf-new-key")
+	config2 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_NEW")
+	defer config2.Close(ctx)
+
+	stored := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	assert.Equal(t, "env.BIFROST_TEST_VK_NEW", stored.Value.GetRawRef())
+	assert.Equal(t, "sk-bf-new-key", stored.Value.GetValue())
+	assert.False(t, stored.PreviousValue.IsSet(), "no previous value is kept when the old one cannot be resolved")
+	assert.Nil(t, stored.PreviousValueExpiresAt)
+}
+
+// TestSQLite_VirtualKey_RotationKeepsThePreviousValueNotItsRef checks that a rotation from
+// config.json keeps the retired key itself for the grace period, so it still authenticates and the
+// row can still be saved after the variable that held it is removed.
+func TestSQLite_VirtualKey_RotationKeepsThePreviousValueNotItsRef(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+
+	t.Setenv("BIFROST_TEST_VK_OLD", "sk-bf-old-key")
+	config1 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_OLD")
+	config1.Close(ctx)
+
+	t.Setenv("BIFROST_TEST_VK_NEW", "sk-bf-new-key")
+	config2 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_NEW")
+	defer config2.Close(ctx)
+
+	stored := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	assert.Equal(t, "sk-bf-new-key", stored.Value.GetValue())
+	assert.Equal(t, "sk-bf-old-key", stored.PreviousValue.GetValue())
+	assert.False(t, stored.PreviousValue.IsFromSecret(), "the previous value is the key, not a ref")
+	require.NotNil(t, stored.PreviousValueExpiresAt)
+	assert.True(t, stored.HasActivePreviousValue(time.Now()))
+
+	// With the old variable gone, the retired key still authenticates and the row still saves.
+	require.NoError(t, os.Unsetenv("BIFROST_TEST_VK_OLD"))
+	byOld, err := config2.ConfigStore.GetVirtualKeyByValue(ctx, "sk-bf-old-key")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-1", byOld.ID)
+	reread := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	reread.Description = "edited after the variable was removed"
+	require.NoError(t, config2.ConfigStore.UpdateVirtualKey(ctx, reread))
 }
 
 // TestSQLite_VirtualKey_DBOnlyVK_Preserved tests that VK added via DB is preserved on reload
@@ -26179,6 +26302,30 @@ func TestLoadAgentsConfigInvalidDeclarationKeepsRegistration(t *testing.T) {
 	assert.Contains(t, agentNamesInStore(t, store), "keep-me", "an invalid declaration must not prune its existing registration")
 }
 
+// TestLoadAgentsConfigAWSSigV4 loads a signed agent and skips the ones that could not sign.
+func TestLoadAgentsConfigAWSSigV4(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "signed", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "us-west-2"}}},
+			{"name": "no-block", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4"}},
+			{"name": "bad-region", "agent_card_url": "https://example.com/card", "discovery_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "oregon"}}},
+			{"name": "reserved-header", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "us-west-2"}, "headers": {"Authorization": "token"}}}
+		]
+	}`)
+	loadAgentsConfig(context.Background(), config, configData)
+
+	names := agentNamesInStore(t, store)
+	require.Len(t, names, 1)
+	require.Contains(t, names, "signed")
+	registration, err := store.GetAgentRegistration(context.Background(), "signed")
+	require.NoError(t, err)
+	assert.Equal(t, "us-west-2", registration.RuntimeAuth.AWSSigV4.Region.GetValue())
+}
+
 func TestLoadAgentsConfigWithoutSection(t *testing.T) {
 	initTestLogger()
 	store := createTestSQLiteConfigStore(t, t.TempDir())
@@ -26983,11 +27130,11 @@ func TestPinMCPClientImmutableFields_MaxProtocolVersion(t *testing.T) {
 // keeps the stored one, which the client cannot run without; a declared block wins.
 func TestPinMCPClientImmutableFields_AWSSigV4(t *testing.T) {
 	initTestLogger()
-	stored := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
-	declared := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
+	stored := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
+	declared := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
 	for _, tc := range []struct {
 		name       string
-		file, want *schemas.MCPAWSSigV4Config
+		file, want *schemas.AWSSigV4Config
 	}{
 		{"omitted keeps the stored block", nil, stored},
 		{"declared wins", declared, declared},
@@ -27063,7 +27210,7 @@ func TestLoadMCPConfig_FileReloadKeepsSavedExposeLists(t *testing.T) {
 func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
-	fileMCP := func(tools schemas.WhiteList, block *schemas.MCPAWSSigV4Config) *schemas.MCPConfig {
+	fileMCP := func(tools schemas.WhiteList, block *schemas.AWSSigV4Config) *schemas.MCPConfig {
 		return &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{{
 			Name:             "gateway",
 			ConnectionType:   schemas.MCPConnectionTypeHTTP,
@@ -27073,8 +27220,8 @@ func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 			ToolsToExecute:   tools,
 		}}}
 	}
-	region := func(r string) *schemas.MCPAWSSigV4Config {
-		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(r)}
+	region := func(r string) *schemas.AWSSigV4Config {
+		return &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(r)}
 	}
 	storedRegion := func(t *testing.T, store configstore.ConfigStore, id string) string {
 		t.Helper()
@@ -27868,17 +28015,17 @@ func TestReconcileProviderKeys_AnthropicWorkloadIdentity(t *testing.T) {
 	dbKey.ConfigHash = syncedHash
 	t.Setenv("RECONCILE_TEST_ANTHROPIC_TOKEN", "jwt-v2")
 
-	merged := reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{dbKey})
+	merged, _ := reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{dbKey})
 	require.Len(t, merged, 1)
 	require.Equal(t, syncedHash, merged[0].ConfigHash, "a rotated identity token must not read as a config.json edit")
 
 	legacy := dbKey
 	legacy.ConfigHash = ""
-	merged = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{legacy})
+	merged, _ = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{legacy})
 	require.Len(t, merged, 1)
 	require.Empty(t, merged[0].ConfigHash, "a legacy key matching the file keeps the stored version")
 
-	merged = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("wrkspc_01ghi")}, []schemas.Key{dbKey})
+	merged, _ = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("wrkspc_01ghi")}, []schemas.Key{dbKey})
 	require.Len(t, merged, 1)
 	require.NotNil(t, merged[0].AnthropicKeyConfig.WorkloadIdentity.WorkspaceID, "an edited block must replace the stored key")
 	require.NotEqual(t, syncedHash, merged[0].ConfigHash)
@@ -28489,6 +28636,40 @@ func TestGetCustomProviderPassthrough(t *testing.T) {
 		if base != tc.wantBase || enabled != tc.wantEnabled || ok != tc.wantOK {
 			t.Errorf("%s: got (%q, %v, %v), want (%q, %v, %v)", tc.provider, base, enabled, ok, tc.wantBase, tc.wantEnabled, tc.wantOK)
 		}
+	}
+}
+
+// TestIsChatGPTPassthroughExcludedFromLimits pins that only the openai provider's own setting leaves
+// ChatGPT sign-in passthrough calls out of limits, and that an unset or missing config leaves them in.
+func TestIsChatGPTPassthroughExcludedFromLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		providers map[schemas.ModelProvider]configstore.ProviderConfig
+		want      bool
+	}{
+		{"openai opts in", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {OpenAIConfig: &schemas.OpenAIConfig{ExcludeChatGPTPassthroughFromLimits: true}},
+		}, true},
+		{"openai leaves it off", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}},
+		}, false},
+		{"openai has no openai_config", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {},
+		}, false},
+		{"another provider opts in", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI:    {},
+			schemas.Fireworks: {OpenAIConfig: &schemas.OpenAIConfig{ExcludeChatGPTPassthroughFromLimits: true}},
+		}, false},
+		{"no openai provider", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.Anthropic: {},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &Config{Providers: tc.providers}
+			if got := store.IsChatGPTPassthroughExcludedFromLimits(); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -29755,7 +29936,7 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 		dbKey.ID = "key-1"
 		dbKey.Weight = 0.25 // edited through the API after the last sync
 		dbKey.ConfigHash = legacy
-		merged := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{fileKey}, []schemas.Key{dbKey})
+		merged, _ := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{fileKey}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash format change")
 		require.Equal(t, sorted, merged[0].ConfigHash, "the stored hash must be upgraded to the sorted form")
@@ -29768,7 +29949,7 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 		dbKey.ConfigHash = legacy
 		editedFile := fileKey
 		editedFile.Weight = 2
-		merged := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{editedFile}, []schemas.Key{dbKey})
+		merged, _ := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{editedFile}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight, "a changed config.json must still replace the stored key")
 	})
@@ -31047,7 +31228,7 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 				Keys:                 []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1, ServiceTier: schemas.Ptr(tc.tier)}},
 				CustomProviderConfig: tc.custom,
 			}
-			err := processProvider(nil, tc.provider, cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
+			_, err := processProvider(nil, tc.provider, cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -31077,7 +31258,7 @@ func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
 				StoreRawRequestResponse: true,
 				RawRequestResponseMode:  tc.mode,
 			}
-			err := processProvider(nil, "openai", cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
+			_, err := processProvider(nil, "openai", cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
 			}

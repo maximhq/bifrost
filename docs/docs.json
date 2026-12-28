@@ -446,6 +446,7 @@
                   "enterprise/audit-log-connectors/overview",
                   "enterprise/audit-log-connectors/splunk",
                   "enterprise/audit-log-connectors/sumo-logic",
+                  "enterprise/audit-log-connectors/datadog",
                   "enterprise/audit-log-connectors/security-lake"
                 ]
               },
@@ -1949,6 +1950,22 @@
                   "DELETE /api/circuit-breaker/policies/{name}",
                   "GET /api/circuit-breaker/state"
                 ]
+              },
+              {
+                "group": "Cluster",
+                "expanded": false,
+                "pages": [
+                  "GET /api/cluster/governance-usage-sync",
+                  "POST /api/cluster/governance-usage-sync/start",
+                  "POST /api/cluster/governance-usage-sync/abort",
+                  "POST /api/cluster/governance-usage-sync/acknowledge",
+                  "GET /api/cluster/governance-diagnostics",
+                  "GET /api/cluster/governance-diagnostics/preflight",
+                  "POST /api/cluster/governance-diagnostics/start",
+                  "GET /api/cluster/governance-diagnostics/{id}/download",
+                  "POST /api/cluster/governance-diagnostics/{id}/acknowledge",
+                  "POST /api/cluster/governance-diagnostics/{id}/cancel"
+                ]
               }
             ]
           },
@@ -2597,6 +2614,7 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.55",
               "changelogs/helm-v2.1.54",
               "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",

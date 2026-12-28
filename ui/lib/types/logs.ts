@@ -775,6 +775,12 @@ export interface LogSafeguards {
 	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
 	safeguards_sent?: boolean; // The request sent to the provider carried safeguards
 	safeguard_results_received?: boolean; // The provider's response carried safeguard_results
+	scores?: Record<string, SafeguardScores>; // Tool use ID -> the severities each stage that ran gave it
+}
+
+export interface SafeguardScores {
+	classifier?: number; // Stage 1 severity, 0 to 100
+	reviewer?: number; // Stage 2 severity, 0 to 100
 }
 
 export interface LogEntry {

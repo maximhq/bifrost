@@ -1720,13 +1720,25 @@ func generateSecureRandomString(length int) (string, error) {
 
 // ---------- Per-User OAuth Methods ----------
 
+// keepsPendingAttempt reports whether a repeated start hands back the pending attempt as it is,
+// so a sign-in already at the provider's consent page keeps a valid state.
+func keepsPendingAttempt(flow *tables.TableMCPOauthFlow, mode schemas.MCPAuthMode, oauthConfigID, redirectURI string, now time.Time) bool {
+	if flow == nil || mode == schemas.MCPAuthModeAdmin {
+		return false
+	}
+	return flow.Status == "pending" && now.Before(flow.ExpiresAt) &&
+		flow.OauthConfigID == oauthConfigID && flow.RedirectURI == redirectURI
+}
+
 // InitiateUserOAuthFlow creates or refreshes the per-user OAuth flow row for a
 // given (mode, identity, mcp_client) binding and returns the auth landing URL.
 //
-// Determinism: there is exactly one flow row per binding. If one already exists
-// (from a prior auth attempt), it's updated in place — fresh CSRF state, fresh
-// PKCE verifier, status reset to 'pending'. Otherwise a new row is inserted.
-// Reauth never duplicates rows; revoke deletes them.
+// Determinism: there is exactly one flow row per binding. A per-user start that
+// finds an unexpired pending row for the same OAuth config and redirect URI
+// returns it unchanged (same state, PKCE verifier and expiry). Otherwise an
+// existing pending row is updated in place — fresh CSRF state, fresh PKCE
+// verifier, status reset to 'pending' — or a new row is inserted. An admin
+// reauthorize always rotates. Reauth never duplicates rows; revoke deletes them.
 //
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
@@ -1778,18 +1790,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		return nil, "", fmt.Errorf("unknown auth mode for flow: %s", flowMode)
 	}
 
-	// 3. Generate fresh CSRF state + PKCE verifier for this attempt.
-	state, err := generateSecureRandomString(32)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate state token: %w", err)
-	}
-	codeVerifier, _, err := GeneratePKCEChallenge()
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
-	}
-	expiresAt := time.Now().Add(15 * time.Minute)
-
-	// 4. Single canonical lookup: one flow row per (mode, identity, mcp_client).
+	// 3. Single canonical lookup: one flow row per (mode, identity, mcp_client).
 	//
 	//    Only treat a 'pending' hit as reusable. A 'claiming' row means an
 	//    upstream callback is mid-flight for this binding — rotating its
@@ -1805,8 +1806,31 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		existing = found
 	}
 
+	// 4. Fresh CSRF state + PKCE verifier, unless the pending attempt is kept.
+	now := time.Now()
+	keep := keepsPendingAttempt(existing, flowMode, oauthConfigID, redirectURI, now)
+	var state, codeVerifier string
+	expiresAt := now.Add(15 * time.Minute)
+	if !keep {
+		if state, err = generateSecureRandomString(32); err != nil {
+			return nil, "", fmt.Errorf("failed to generate state token: %w", err)
+		}
+		if codeVerifier, _, err = GeneratePKCEChallenge(); err != nil {
+			return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
+		}
+	}
+
 	var rowID string
-	if existing != nil {
+	if keep {
+		// The latest start still decides where the callback returns to. Only those columns are
+		// written, and only while the row is pending: a callback may have claimed it since the lookup.
+		if existing.Origin != origin || existing.ReturnURL != returnURL {
+			if _, err := p.configStore.RecordOAuthFlowDestination(ctx, existing.ID, existing.State, origin, returnURL); err != nil {
+				return nil, "", fmt.Errorf("failed to update flow row destination: %w", err)
+			}
+		}
+		rowID, state, expiresAt = existing.ID, existing.State, existing.ExpiresAt
+	} else if existing != nil {
 		// Reauth path: update the same row in place. Identity columns already
 		// match (we looked them up); only rotate the OAuth-dance fields.
 		existing.OauthConfigID = oauthConfigID

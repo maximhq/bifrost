@@ -556,6 +556,96 @@ func TestNonStreamThoughtTextRendersOnceInGenAIOutput(t *testing.T) {
 	}
 }
 
+// A Claude thinking item carries its text in content and summary and its signature on the
+// content block and, labelled, in encrypted_content. A /genai client served a Claude turn
+// gets the text once, and the signature at most once.
+func TestClaudeThinkingRendersOnceInGenAIOutput(t *testing.T) {
+	const signature = "Y2xhdWRlLXRoaW5raW5nLXNpZ25hdHVyZQ==" // base64, as Claude's signatures are
+	turn := &anthropic.AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-sonnet-5-5",
+		Content: []anthropic.AnthropicContentBlock{
+			{Type: anthropic.AnthropicContentBlockTypeThinking, Thinking: new("thinking"), Signature: new(signature)},
+			{Type: anthropic.AnthropicContentBlockTypeText, Text: new("OK")},
+		}}
+	genai := ToGeminiResponsesResponse(turn.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)))
+	require.NotEmpty(t, genai.Candidates)
+	wire, err := json.Marshal(genai.Candidates[0].Content.Parts)
+	require.NoError(t, err)
+	var thoughts int
+	var signatures [][]byte
+	for _, p := range genai.Candidates[0].Content.Parts {
+		if p.Thought && p.Text == "thinking" {
+			thoughts++
+		}
+		if len(p.ThoughtSignature) > 0 {
+			signatures = append(signatures, p.ThoughtSignature)
+		}
+	}
+	require.Equal(t, 1, thoughts, "thought text must render exactly once: %s", wire)
+	require.Len(t, signatures, 1, "the signature must render exactly once: %s", wire)
+	decoded, err := base64.StdEncoding.DecodeString(signature)
+	require.NoError(t, err, "the fixture must be a signature Gemini can carry")
+	require.Equal(t, decoded, signatures[0], "the rendered signature is Claude's: %s", wire)
+}
+
+// TestGenAIOutputRendersClaudeTextAndSignatureOnce pins the Claude item a client may send back
+// with its text in content and in summary, and its signature on the block and in its label:
+// /genai renders the text as one thought and the signature as one thoughtSignature.
+func TestGenAIOutputRendersClaudeTextAndSignatureOnce(t *testing.T) {
+	const signature = "Y2xhdWRlLXRoaW5raW5nLXNpZ25hdHVyZQ==" // base64, as Claude's signatures are
+	resp := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{
+		{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: new("plan"), Signature: new(signature)}}},
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary:          []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "plan"}},
+				EncryptedContent: new(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)),
+			}},
+		{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("OK")}}}},
+	}}
+	genai := ToGeminiResponsesResponse(resp)
+	require.NotEmpty(t, genai.Candidates)
+	wire, err := json.Marshal(genai.Candidates[0].Content.Parts)
+	require.NoError(t, err)
+	var thoughts []string
+	var signatures [][]byte
+	for _, p := range genai.Candidates[0].Content.Parts {
+		if p.Thought {
+			thoughts = append(thoughts, p.Text)
+		}
+		if len(p.ThoughtSignature) > 0 {
+			signatures = append(signatures, p.ThoughtSignature)
+		}
+	}
+	require.Equal(t, []string{"plan"}, thoughts, "the thought text must render once: %s", wire)
+	require.Len(t, signatures, 1, "the signature must render once: %s", wire)
+	decoded, err := base64.StdEncoding.DecodeString(signature)
+	require.NoError(t, err)
+	require.Equal(t, decoded, signatures[0], "the rendered signature is Claude's: %s", wire)
+}
+
+// TestGenAIOutputKeepsSummaryBesideReasoningText pins that /genai renders a reasoning item's
+// summary as well as its reasoning text when they are different fields (gpt-oss: raw chain
+// of thought in content, a summary beside it). Only a Claude item's summary repeats its text.
+func TestGenAIOutputKeepsSummaryBesideReasoningText(t *testing.T) {
+	resp := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{
+		{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+			Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: new("raw")}}},
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "brief"}}}},
+		{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("OK")}}}},
+	}}
+	genai := ToGeminiResponsesResponse(resp)
+	require.NotEmpty(t, genai.Candidates)
+	var thoughts []string
+	for _, p := range genai.Candidates[0].Content.Parts {
+		if p.Thought {
+			thoughts = append(thoughts, p.Text)
+		}
+	}
+	require.Equal(t, []string{"raw", "brief"}, thoughts)
+}
+
 // markedCallSignature is the encrypted_content of the reasoning item that carries a function
 // call's thoughtSignature: "bfts_<call id>:<base64 signature>".
 func markedCallSignature(callID string, sig []byte) string {

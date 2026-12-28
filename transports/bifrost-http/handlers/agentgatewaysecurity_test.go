@@ -126,3 +126,26 @@ func TestAgentGatewayBypassedRuntimeAndTLSReferences(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentGatewayBypassedAWSSigV4 refuses signing settings from a caller with no
+// credential check: the requests would go out under Bifrost's own AWS identity.
+func TestAgentGatewayBypassedAWSSigV4(t *testing.T) {
+	for _, field := range []string{"discovery_auth", "runtime_auth"} {
+		for _, auth := range []string{`{"type":"aws_sigv4","aws_sigv4":{"region":"us-east-1"}}`, `{"type":"none","aws_sigv4":{"region":"us-east-1"}}`} {
+			for _, operation := range []string{"create", "update", "inspect"} {
+				if operation == "inspect" && field == "runtime_auth" {
+					continue // inspection only fetches the card
+				}
+				t.Run(operation+"/"+field, func(t *testing.T) {
+					h := &AgentGatewayHandler{}
+					ctx := &fasthttp.RequestCtx{}
+					ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+					ctx.Request.SetBodyString(fmt.Sprintf(`{"name":"fixture","agent_card_url":"https://agent.example.com/card",%q:%s}`, field, auth))
+					map[string]func(*fasthttp.RequestCtx){"create": h.create, "update": h.update, "inspect": h.inspect}[operation](ctx)
+					require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+					require.Contains(t, string(ctx.Response.Body()), "aws_sigv4 authentication requires dashboard authentication")
+				})
+			}
+		}
+	}
+}

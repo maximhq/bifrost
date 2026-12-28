@@ -889,7 +889,7 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		c := &schemas.MCPClientConfig{
 			ID: "sigv4", Name: "sigv4_client", ConnectionType: schemas.MCPConnectionTypeHTTP,
 			ConnectionString: schemas.NewSecretVar("https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"),
-			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
+			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
 		}
 		if mutate != nil {
 			mutate(c)

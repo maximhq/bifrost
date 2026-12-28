@@ -220,6 +220,48 @@ func TestGetModelsForProvider_DatabricksUnionsDatasheetWithAliases(t *testing.T)
 	}
 }
 
+// TestGetModelsForProvider_TypesafeUnionsDatasheetVersions verifies that a Jev
+// version the datasheet knows but Typesafe's /v1/models leaves out still reaches
+// the filtered catalog the decision-model picker reads, and that a key's allowed
+// models still narrow it.
+func TestGetModelsForProvider_TypesafeUnionsDatasheetVersions(t *testing.T) {
+	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
+	pricingJSON := []byte(`{
+		"typesafe/jev-1.14.0": {"provider":"typesafe","mode":"decisions","base_model":"jev-1.14.0"},
+		"typesafe/jev-1.16.0": {"provider":"typesafe","mode":"decisions","base_model":"jev-1.16.0"}
+	}`)
+	if err := os.WriteFile(pricingPath, pricingJSON, 0o600); err != nil {
+		t.Fatalf("write pricing testdata: %v", err)
+	}
+	ds := datasheet.New(nil, nil, datasheet.Config{URL: "file://" + pricingPath})
+	if err := ds.LoadFromURLIntoMemory(t.Context()); err != nil {
+		t.Fatalf("load pricing testdata: %v", err)
+	}
+	// api.typesafe.ai lists only the aliases.
+	live := []string{"jev-latest", "jev-preview"}
+
+	for _, tc := range []struct {
+		name    string
+		allowed schemas.WhiteList
+		want    []string
+	}{
+		{"wildcard key gets the unlisted versions", schemas.WhiteList{"*"}, []string{"jev-1.14.0", "jev-1.16.0", "jev-latest", "jev-preview"}},
+		{"restricted key keeps them out", schemas.WhiteList{"jev-latest"}, []string{"jev-latest", "jev-preview"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := NewTestCatalogWithDatasheet(ds)
+			mc.SetKeyConfigForProvider(schemas.Typesafe, []schemas.Key{{ID: "key-1", Models: tc.allowed}})
+			mc.UpsertLive(schemas.Typesafe, "key-1", false, live)
+
+			got := mc.GetModelsForProvider(schemas.Typesafe)
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("GetModelsForProvider(Typesafe) = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestGetUnfilteredModelsForProvider_CloudflareUsesListModelsOnly verifies the
 // unfiltered Cloudflare catalog is its live /models response alone. The datasheet
 // carries the same Workers AI models under other ID shapes, which would otherwise

@@ -696,7 +696,7 @@ func (r *codexRelay) startTurn(frame []byte) error {
 	if !ok {
 		return nil
 	}
-	passthroughReq, err := integrations.NewChatGPTCodexTurn(turnCtx, frame, r.turnHeaders)
+	passthroughReq, err := integrations.NewChatGPTCodexTurn(turnCtx, r.handler.handlerStore, frame, r.turnHeaders)
 	if err != nil {
 		cancel()
 		r.writeTurnError(lane, fasthttp.StatusBadRequest, "invalid_request_error", err.Error())

@@ -3,6 +3,8 @@ package lib
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/valyala/fasthttp"
@@ -72,6 +74,29 @@ var (
 	startupAuditMu      sync.Mutex
 	startupAuditChanges []configstore.AuditChange
 )
+
+// lastConfigFileAppliedNano is the wall clock (unix ns) of the latest markConfigFileApplied call in this
+// process, 0 when LoadConfig has applied no section. It is kept after DrainStartupAuditChanges clears the list.
+var lastConfigFileAppliedNano atomic.Int64
+
+// LastConfigFileAppliedAt returns when LoadConfig last applied config.json over the stored config in this
+// process, and false when it did not. A load without a config store has no stored config and never counts. With
+// source_of_truth "config.json" every other load applies the file. In split mode it covers the client
+// (mcp.tool_manager_config included), providers, mcp and governance sections, and a section whose hash still
+// matches the store does not count.
+func LastConfigFileAppliedAt() (time.Time, bool) {
+	nano := lastConfigFileAppliedNano.Load()
+	if nano == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, nano), true
+}
+
+// markConfigFileApplied records now as the time LoadConfig last applied config.json over the stored config. Call
+// it once the section is stored, so a section that validation or the store refused does not count.
+func markConfigFileApplied() {
+	lastConfigFileAppliedNano.Store(time.Now().UnixNano())
+}
 
 // noteConfigFileApplied records that LoadConfig synced a config.json section
 // over the stored copy. section is e.g. "client", "provider", "mcp_client".

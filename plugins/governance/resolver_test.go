@@ -1817,10 +1817,19 @@ func TestLiteralAccessKeepsTheLevelsThatCapTheAccess(t *testing.T) {
 	access := grant.NewAccess([]schemas.Permit{caller, team}, grant.Intersect, nil, "", nil)
 	require.False(t, access.IsModelAllowed("openai", "gpt-4o"), "the team level caps gpt-4o")
 
-	literal := literalAccessFor(access, modelcatalog.NewTestCatalog(nil), store)
+	literal := literalAccessFor(access, modelcatalog.NewTestCatalog(nil), store, false)
 
 	assert.True(t, literal.IsModelAllowed("openai", "gpt-4o-mini"))
 	assert.False(t, literal.IsModelAllowed("openai", "gpt-4o"), "the literal access must stay capped by the team level")
+
+	open := grant.NewPermit(grant.PermitVirtualKey, "vk1", "Key", true, false, []schemas.ProviderPermit{{
+		Provider: "openai", AllowedModels: []string{"*"}, KeyIDs: []string{"*"},
+	}}, nil)
+	access = grant.NewAccess([]schemas.Permit{open, team}, grant.Intersect, nil, "", nil)
+	callers := literalAccessFor(access, modelcatalog.NewTestCatalog(nil), store, true)
+
+	assert.True(t, callers.IsModelAllowed("openai", "gpt-4o-mini"))
+	assert.False(t, callers.IsModelAllowed("openai", "gpt-4o"), "the team level caps a wildcard on the caller's own credential too")
 }
 
 // BenchmarkLimitsForKeyThatRan is the charge-time step PostLLMHook adds: "no_alias" is every request
@@ -2154,8 +2163,303 @@ func BenchmarkLiteralAccessFor(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = literalAccessFor(access, plugin.modelCatalog, plugin.inMemoryStore)
+		_ = literalAccessFor(access, plugin.modelCatalog, plugin.inMemoryStore, false)
 	}
+}
+
+// BenchmarkCallerCredentialAccess is what every model check pays to choose its access: "stored" is a request
+// served by a configured key, "direct" one that brings its own.
+func BenchmarkCallerCredentialAccess(b *testing.B) {
+	plugin := callerCredentialPlugin(b, schemas.Anthropic, nil, nil, buildProviderConfig("anthropic", []string{"*"}))
+	for _, name := range []string{"stored", "direct"} {
+		b.Run(name, func(b *testing.B) {
+			ctx := presentCtx(mcpTestVKValue)
+			if name == "direct" {
+				ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+			}
+			access, err := plugin.ResolveAccess(ctx)
+			require.NoError(b, err)
+			b.ReportAllocs()
+			for b.Loop() {
+				if runsAsWritten(ctx) {
+					_ = literalAccessFor(access, plugin.modelCatalog, plugin.inMemoryStore, isCallerCredentialUsed(ctx, plugin.inMemoryStore, schemas.Anthropic, schemas.ChatCompletionRequest))
+				}
+			}
+		})
+	}
+}
+
+// callerCredentialPlugin is a gateway with one configured provider holding keys, whose catalog knows
+// only what those keys serve, and one virtual key carrying pc.
+func callerCredentialPlugin(t testing.TB, provider schemas.ModelProvider, custom *schemas.CustomProviderConfig, keys []schemas.Key, pc configstoreTables.TableVirtualKeyProviderConfig) *GovernancePlugin {
+	t.Helper()
+	store := &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{provider: {CustomProviderConfig: custom, Keys: keys}}}
+	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog.SetKeyConfigForProvider(provider, keys)
+	for _, key := range keys {
+		catalog.UpsertLive(provider, key.ID, false, key.Models)
+	}
+	vk := buildVirtualKeyWithProviders("vk-caller", mcpTestVKValue, "caller-vk", []configstoreTables.TableVirtualKeyProviderConfig{withAllKeys(pc)})
+	data := &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}
+	if pc.RateLimit != nil {
+		data.RateLimits = []configstoreTables.TableRateLimit{*pc.RateLimit}
+	}
+	logger := NewMockLogger()
+	local, err := NewLocalGovernanceStore(context.Background(), logger, nil, data, catalog, store)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, catalog, nil, store)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	return plugin
+}
+
+// A request served by the caller's own credential answers to the virtual key alone: an unrestricted
+// allowlist allows a model no configured key serves, while explicit lists, blacklists and the provider
+// gate hold as they do for a configured key. A request a configured key serves stays held to the keys.
+func TestCallerCredentialIsNotHeldToTheConfiguredKeys(t *testing.T) {
+	const model = "claude-haiku-4-5"
+	for _, keys := range []struct {
+		name string
+		keys []schemas.Key
+	}{
+		{"no keys", nil},
+		{"keys for another model", []schemas.Key{{ID: "k1", Models: schemas.WhiteList{"claude-opus-4-5"}}}},
+	} {
+		for _, grants := range []struct {
+			name             string
+			provider         string
+			allowed, blocked []string
+			stored, caller   bool // whether a configured key's request, and the caller's own, is admitted
+		}{
+			{"wildcard", "anthropic", []string{"*"}, nil, false, true},
+			{"wildcard blacklisting another model", "anthropic", []string{"*"}, []string{"claude-opus-4-5"}, false, true},
+			{"wildcard blacklisting the model", "anthropic", []string{"*"}, []string{model}, false, false},
+			{"the model by name", "anthropic", []string{model}, nil, true, true},
+			{"another model by name", "anthropic", []string{"claude-opus-4-5"}, nil, false, false},
+			{"no model", "anthropic", []string{}, nil, false, false},
+			{"another provider", "openai", []string{"*"}, nil, false, false},
+		} {
+			pc := buildProviderConfig(grants.provider, grants.allowed)
+			pc.BlacklistedModels = grants.blocked
+			plugin := callerCredentialPlugin(t, schemas.Anthropic, nil, keys.keys, pc)
+			for _, cred := range []string{"stored", "oauth", "direct"} {
+				t.Run(keys.name+"/"+grants.name+"/"+cred, func(t *testing.T) {
+					ctx := presentCtx(mcpTestVKValue)
+					want := grants.caller
+					switch cred {
+					case "stored":
+						want = grants.stored
+					case "oauth":
+						ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+					case "direct":
+						ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+					}
+					req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: model}}
+					require.NoError(t, plugin.PreRequestHook(ctx, req))
+					_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+					require.NoError(t, err)
+					if want {
+						require.Nil(t, shortCircuit)
+						return
+					}
+					require.NotNil(t, shortCircuit)
+					require.NotNil(t, shortCircuit.Error.StatusCode)
+					assert.Equal(t, 403, *shortCircuit.Error.StatusCode)
+				})
+			}
+		}
+	}
+}
+
+// A blacklist matches the name as sent, on the caller's own credential too: a plain entry blocks that
+// name only, and a regex: entry covers the other spellings a provider could read as the same model.
+func TestCallerCredentialBlacklistRegexCoversOtherSpellings(t *testing.T) {
+	pc := buildProviderConfig("gemini", []string{"*"})
+	pc.BlacklistedModels = []string{"gemini-2.5-pro", "regex:.*[^a-z0-9._:-].*"}
+	plugin := callerCredentialPlugin(t, schemas.Gemini, nil, nil, pc)
+	for model, want := range map[string]bool{
+		"gemini-2.5-flash":           true,
+		"gemini-2.5-pro-preview-tts": true,
+		"gemini-2.5-pro":             false,
+		"gemini-2.5-pro ":            false,
+		"x/../gemini-2.5-pro":        false,
+		"gemini-2.5%2Dpro":           false,
+	} {
+		ctx := presentCtx(mcpTestVKValue)
+		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+		_, refused := plugin.Evaluate(ctx, &EvaluationRequest{Provider: schemas.Gemini, Model: model, RequestType: schemas.ChatCompletionRequest})
+		assert.Equal(t, want, refused == nil, "%q", model)
+	}
+}
+
+// The skip flag outlives the attempt it was set for, so it counts only where core skips key selection:
+// a fallback on another provider runs on a configured key and stays held to what the keys serve.
+func TestSkipKeySelectionCountsOnlyWhereCoreSkips(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provider    schemas.ModelProvider
+		custom      *schemas.CustomProviderConfig
+		requestType schemas.RequestType
+		allowed     bool
+	}{
+		{"anthropic", schemas.Anthropic, nil, schemas.ResponsesRequest, true},
+		{"custom provider on anthropic", "my-claude", &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}, schemas.ResponsesRequest, true},
+		{"bedrock fallback", schemas.Bedrock, nil, schemas.ResponsesRequest, false},
+		{"openai inference", schemas.OpenAI, nil, schemas.ResponsesRequest, false},
+		{"openai passthrough", schemas.OpenAI, nil, schemas.PassthroughRequest, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := callerCredentialPlugin(t, tc.provider, tc.custom, nil, buildProviderConfig(string(tc.provider), []string{"*"}))
+			ctx := presentCtx(mcpTestVKValue)
+			ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+			_, refused := plugin.Evaluate(ctx, &EvaluationRequest{Provider: tc.provider, Model: "some-model", RequestType: tc.requestType})
+			assert.Equal(t, tc.allowed, refused == nil, "%v", refused)
+		})
+	}
+}
+
+// A keyless custom provider is sent no key, so a direct key there is not what serves the request.
+func TestDirectKeyDoesNotServeAKeylessProvider(t *testing.T) {
+	for _, keyless := range []bool{false, true} {
+		custom := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: keyless}
+		plugin := callerCredentialPlugin(t, "my-llm", custom, nil, buildProviderConfig("my-llm", []string{"*"}))
+		ctx := presentCtx(mcpTestVKValue)
+		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+		_, refused := plugin.Evaluate(ctx, &EvaluationRequest{Provider: "my-llm", Model: "some-model", RequestType: schemas.ChatCompletionRequest})
+		assert.Equal(t, keyless, refused != nil)
+	}
+}
+
+// The access a fallback is matched against, asked while the first attempt's credential is still on the
+// request, gives the verdict governance reaches when the fallback runs: core has dropped a direct key
+// by then, and a token that skips key selection serves only where core skips it.
+func TestFallbackAccessGivesTheVerdictTheFallbackGets(t *testing.T) {
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock} {
+		pc := buildProviderConfig(string(provider), []string{"*"})
+		pc.BlacklistedModels = []string{"blocked"}
+		plugin := callerCredentialPlugin(t, provider, nil, nil, pc)
+		for name, cred := range map[string]struct{ oauth, direct bool }{"stored": {}, "oauth": {oauth: true}, "direct": {direct: true}, "both": {true, true}} {
+			for _, model := range []string{"open", "blocked"} {
+				ctx := presentCtx(mcpTestVKValue)
+				if cred.oauth {
+					ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+				}
+				if cred.direct {
+					ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+				}
+				access, err := plugin.ResolveFallbackAccess(ctx, provider, schemas.ResponsesRequest)
+				require.NoError(t, err)
+				predicted := access.IsModelAllowed(string(provider), model)
+
+				ctx.ClearValue(schemas.BifrostContextKeyDirectKey)
+				_, refused := plugin.Evaluate(ctx, &EvaluationRequest{Provider: provider, Model: model, RequestType: schemas.ResponsesRequest})
+				assert.Equal(t, refused == nil, predicted, "%s %s/%s", name, provider, model)
+				assert.Equal(t, cred.oauth && provider == schemas.Anthropic && model == "open", predicted, "%s %s/%s", name, provider, model)
+			}
+		}
+	}
+}
+
+// A fallback's aliases are resolved over the configured keys whatever credential or key pin the first
+// attempt carries: core drops both before the fallback, so an alias of a blacklisted model is refused.
+func TestFallbackAccessResolvesAliasesWithoutTheFirstAttemptsKey(t *testing.T) {
+	alias := func(id, target string) schemas.Key {
+		return schemas.Key{ID: id, Name: id, Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{"best": {ModelID: target}}}
+	}
+	pc := buildProviderConfig("anthropic", []string{"best"})
+	pc.BlacklistedModels = []string{"claude-opus-4-5"}
+	plugin := callerCredentialPlugin(t, schemas.Anthropic, nil, []schemas.Key{alias("k1", "claude-opus-4-5"), alias("k2", "claude-haiku-4-5")}, pc)
+	for name, first := range map[string]struct {
+		key   schemas.BifrostContextKey
+		value any
+	}{
+		"stored":       {},
+		"direct key":   {schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"}},
+		"key id pin":   {schemas.BifrostContextKeyAPIKeyID, "k2"},
+		"key name pin": {schemas.BifrostContextKeyAPIKeyName, "k2"},
+		"router's pin": {schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "k2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			if first.key != "" {
+				ctx.SetValue(first.key, first.value)
+			}
+			access, err := plugin.ResolveFallbackAccess(ctx, schemas.Anthropic, schemas.ResponsesRequest)
+			require.NoError(t, err)
+			assert.False(t, access.IsModelAllowed("anthropic", "best"))
+
+			if first.key != "" {
+				ctx.ClearValue(first.key)
+			}
+			_, refused := plugin.Evaluate(ctx, &EvaluationRequest{Provider: schemas.Anthropic, Model: "best", RequestType: schemas.ResponsesRequest})
+			require.NotNil(t, refused, "governance refuses the fallback itself")
+		})
+	}
+}
+
+// A batch item is matched literally but a configured key runs it, so a wildcard still answers with
+// what the configured keys serve.
+func TestLiteralModelOnAConfiguredKeyStaysHeldToTheKeys(t *testing.T) {
+	plugin := callerCredentialPlugin(t, schemas.Anthropic, nil, nil, buildProviderConfig("anthropic", []string{"*"}))
+	_, refused := plugin.Evaluate(presentCtx(mcpTestVKValue), &EvaluationRequest{Provider: schemas.Anthropic, Model: "claude-haiku-4-5", RequestType: schemas.ResponsesRequest, LiteralModel: true})
+	require.NotNil(t, refused)
+	assert.Equal(t, 403, *refused.StatusCode)
+}
+
+// A request admitted on the caller's credential still answers to the limits of the provider config
+// that admitted it.
+func TestCallerCredentialKeepsTheVirtualKeysProviderLimits(t *testing.T) {
+	exhausted := buildRateLimitWithUsage("rl-caller", 1_000_000, 0, 1, 1)
+	plugin := callerCredentialPlugin(t, schemas.Anthropic, nil, nil, buildProviderConfigWithRateLimit("anthropic", []string{"*"}, exhausted))
+	for key, value := range map[schemas.BifrostContextKey]any{
+		schemas.BifrostContextKeySkipKeySelection: true,
+		schemas.BifrostContextKeyDirectKey:        schemas.Key{ID: "direct"},
+	} {
+		ctx := presentCtx(mcpTestVKValue)
+		ctx.SetValue(key, value)
+		_, refused := plugin.Evaluate(ctx, &EvaluationRequest{Provider: schemas.Anthropic, Model: "claude-haiku-4-5", RequestType: schemas.ResponsesRequest})
+		require.NotNil(t, refused, "%v", key)
+		assert.Equal(t, 429, *refused.StatusCode, "%v", key)
+		status := plugin.store.GetBudgetAndRateLimitStatus(ctx, schemas.Anthropic, "claude-haiku-4-5", nil, nil, nil)
+		assert.GreaterOrEqual(t, status.RateLimitRequestPercentUsed, 100.0, "%v: routing must see the limit that refuses", key)
+	}
+}
+
+// What a caller's own credential may list is what it may use: neither listing drops a model only
+// because no configured key serves it, and both still drop a blacklisted one.
+func TestCallerCredentialListingsMatchWhatItMayUse(t *testing.T) {
+	list := func(t *testing.T, provider schemas.ModelProvider, requestType schemas.RequestType, key schemas.BifrostContextKey, value any) string {
+		pc := buildProviderConfig(string(provider), []string{"*"})
+		pc.BlacklistedModels = []string{"blocked"}
+		plugin := callerCredentialPlugin(t, provider, nil, nil, pc)
+		ctx := presentCtx(mcpTestVKValue)
+		ctx.SetValue(key, value)
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		extra := schemas.BifrostResponseExtraFields{RequestType: requestType, Provider: provider}
+		resp := &schemas.BifrostResponse{}
+		if requestType == schemas.PassthroughRequest {
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, schemas.PassthroughModelListFilter(csvModelListFilter))
+			resp.PassthroughResponse = modelListResponse(200, "open,blocked")
+			resp.PassthroughResponse.ExtraFields = extra
+		} else {
+			resp.ListModelsResponse = &schemas.BifrostListModelsResponse{ExtraFields: extra, Data: []schemas.Model{
+				{ID: string(provider) + "/open"}, {ID: string(provider) + "/blocked"},
+			}}
+		}
+		_, _, err = plugin.PostLLMHook(ctx, resp, nil)
+		require.NoError(t, err)
+		if resp.PassthroughResponse != nil {
+			return string(resp.PassthroughResponse.Body)
+		}
+		var ids []string
+		for _, m := range resp.ListModelsResponse.Data {
+			ids = append(ids, m.ID)
+		}
+		return strings.Join(ids, ",")
+	}
+	assert.Equal(t, "anthropic/open", list(t, schemas.Anthropic, schemas.ListModelsRequest, schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"}))
+	assert.Equal(t, "open", list(t, schemas.OpenAI, schemas.PassthroughRequest, schemas.BifrostContextKeySkipKeySelection, true))
 }
 
 // Inline batch items reach the provider exactly as written: key selection resolves the request's

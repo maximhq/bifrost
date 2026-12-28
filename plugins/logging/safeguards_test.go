@@ -27,9 +27,9 @@ func TestSafeguardNativeVerdictCategories(t *testing.T) {
 // TestSafeguardHeldRowSurvivesCleanup verifies a generation row waiting on gateway
 // review is written when logging shuts down, and exactly once.
 func TestSafeguardHeldRowSurvivesCleanup(t *testing.T) {
-	held := func(plugin *LoggerPlugin) (*logstore.Log, *func(map[string]string)) {
-		var verdict func(map[string]string)
-		entry := &logstore.Log{ID: "generation", SafeguardsParsed: &logstore.LogSafeguards{Requested: true, Await: func(fn func(map[string]string)) { verdict = fn }}}
+	held := func(plugin *LoggerPlugin) (*logstore.Log, *func(schemas.SafeguardReport)) {
+		var verdict func(schemas.SafeguardReport)
+		entry := &logstore.Log{ID: "generation", SafeguardsParsed: &logstore.LogSafeguards{Requested: true, Await: func(fn func(schemas.SafeguardReport)) { verdict = fn }}}
 		plugin.enqueueLogEntry(entry, nil)
 		if len(plugin.writeQueue) != 0 {
 			t.Fatal("row must wait for its verdicts")
@@ -44,7 +44,7 @@ func TestSafeguardHeldRowSurvivesCleanup(t *testing.T) {
 		if len(plugin.writeQueue) != 1 {
 			t.Fatalf("expected shutdown to write the held row, got %d writes", len(plugin.writeQueue))
 		}
-		(*verdict)(map[string]string{"call": "flagged"})
+		(*verdict)(schemas.SafeguardReport{Outcomes: map[string]string{"call": "flagged"}})
 		if len(plugin.writeQueue) != 1 {
 			t.Fatalf("a verdict after release must not write the row again, got %d writes", len(plugin.writeQueue))
 		}
@@ -53,12 +53,13 @@ func TestSafeguardHeldRowSurvivesCleanup(t *testing.T) {
 		plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 		_, verdict := held(plugin)
 		plugin.closed.Store(true)
-		(*verdict)(map[string]string{"call": "flagged"})
+		(*verdict)(schemas.SafeguardReport{Outcomes: map[string]string{"call": "flagged"}, Scores: map[string]schemas.SafeguardScores{"call": {Classifier: schemas.Ptr(30), Reviewer: schemas.Ptr(70)}}})
 		if len(plugin.writeQueue) != 1 {
 			t.Fatalf("expected the row to be written after closing, got %d writes", len(plugin.writeQueue))
 		}
 		row := (<-plugin.writeQueue).log
-		if row.SafeguardsParsed == nil || row.SafeguardsParsed.Outcome != "flagged" || row.SafeguardsParsed.ToolUses["call"] != "flagged" {
+		if row.SafeguardsParsed == nil || row.SafeguardsParsed.Outcome != "flagged" || row.SafeguardsParsed.ToolUses["call"] != "flagged" ||
+			row.SafeguardsParsed.Scores["call"].Reviewer == nil || *row.SafeguardsParsed.Scores["call"].Reviewer != 70 {
 			t.Fatalf("expected the verdict in the safeguards column, got %+v", row.SafeguardsParsed)
 		}
 	})

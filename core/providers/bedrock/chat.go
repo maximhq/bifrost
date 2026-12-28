@@ -68,18 +68,9 @@ func ToBedrockChatCompletionRequest(ctx *schemas.BifrostContext, bifrostReq *sch
 	}
 
 	// Ensure tool config is present when needed
+	hadConfig := bedrockReq.ToolConfig != nil
 	ensureChatToolConfigForConversation(ctx, bifrostReq, bedrockReq)
-
-	// After the history rebuild, so the flag also covers tools rebuilt from it.
-	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
-		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ChatToolChoiceStr != nil && *tc.ChatToolChoiceStr == string(schemas.ChatToolChoiceTypeNone)) ||
-			(tc.ChatToolChoiceStruct != nil && tc.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone))
-		if !none {
-			applyBedrockParallelToolUse(bedrockReq)
-		}
-	}
+	applyConverseToolControls(ctx, bedrockReq, !hadConfig, bifrostReq.Params, nil)
 
 	if !caps.SupportsConverseToolResultImages(schemas.BedrockModelSupportsToolResultImages(capModel)) {
 		hoistToolResultImages(bedrockReq)
@@ -195,7 +186,7 @@ func (response *BedrockConverseResponse) ToBifrostChatResponse(ctx context.Conte
 					reasoningDetails = append(reasoningDetails, schemas.ChatReasoningDetails{
 						Index: len(reasoningDetails),
 						Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-						Data:  contentBlock.ReasoningContent.RedactedContent,
+						Data:  new(converseRedactedThinkingToken(model, *contentBlock.ReasoningContent.RedactedContent)),
 					})
 				}
 			}
@@ -398,6 +389,26 @@ type BedrockStreamState struct {
 	nextToolCallIndex         int
 	contentBlockToToolCallIdx map[int]int
 	ctx                       context.Context
+	model                     string // decides how a redactedContent block is carried (converseLabelsReasoningTokens)
+	reasoningDetailIdxByBlock map[int]int
+	nextReasoningDetailIdx    int
+}
+
+// reasoningDetailIndex returns the reasoning_details index for a content block: the same
+// for every fragment of one block (text, then signature) and distinct between blocks, in the
+// order they arrive. Stream accumulators merge fragments by this index, so blocks sharing
+// one would merge into a single detail. Mirrors AnthropicStreamState.reasoningDetailIndex.
+func (state *BedrockStreamState) reasoningDetailIndex(blockIndex int) int {
+	if idx, ok := state.reasoningDetailIdxByBlock[blockIndex]; ok {
+		return idx
+	}
+	if state.reasoningDetailIdxByBlock == nil {
+		state.reasoningDetailIdxByBlock = make(map[int]int, 4)
+	}
+	idx := state.nextReasoningDetailIdx
+	state.reasoningDetailIdxByBlock[blockIndex] = idx
+	state.nextReasoningDetailIdx++
+	return idx
 }
 
 // NewBedrockStreamState returns initialised stream state for one streaming response.
@@ -542,6 +553,12 @@ func (chunk *BedrockStreamEvent) ToBifrostChatCompletionStream(state *BedrockStr
 				return nil, nil, false
 			}
 
+			blockIndex := 0
+			if chunk.ContentBlockIndex != nil {
+				blockIndex = *chunk.ContentBlockIndex
+			}
+			detailIndex := state.reasoningDetailIndex(blockIndex)
+
 			var streamResponse *schemas.BifrostChatResponse
 			if reasoningContentDelta.Text != nil && *reasoningContentDelta.Text != "" {
 				streamResponse = &schemas.BifrostChatResponse{
@@ -554,7 +571,7 @@ func (chunk *BedrockStreamEvent) ToBifrostChatCompletionStream(state *BedrockStr
 									Reasoning: reasoningContentDelta.Text,
 									ReasoningDetails: []schemas.ChatReasoningDetails{
 										{
-											Index: 0,
+											Index: detailIndex,
 											Type:  schemas.BifrostReasoningDetailsTypeText,
 											Text:  reasoningContentDelta.Text,
 										},
@@ -574,7 +591,7 @@ func (chunk *BedrockStreamEvent) ToBifrostChatCompletionStream(state *BedrockStr
 								Delta: &schemas.ChatStreamResponseChoiceDelta{
 									ReasoningDetails: []schemas.ChatReasoningDetails{
 										{
-											Index:     0,
+											Index:     detailIndex,
 											Type:      schemas.BifrostReasoningDetailsTypeText,
 											Signature: reasoningContentDelta.Signature,
 										},
@@ -595,9 +612,9 @@ func (chunk *BedrockStreamEvent) ToBifrostChatCompletionStream(state *BedrockStr
 								Delta: &schemas.ChatStreamResponseChoiceDelta{
 									ReasoningDetails: []schemas.ChatReasoningDetails{
 										{
-											Index: 0,
+											Index: detailIndex,
 											Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-											Data:  reasoningContentDelta.RedactedContent,
+											Data:  new(converseRedactedThinkingToken(state.model, *reasoningContentDelta.RedactedContent)),
 										},
 									},
 								},

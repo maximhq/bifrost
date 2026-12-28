@@ -67,6 +67,8 @@ type TableClientConfig struct {
 	EnforceSCIMAuth                         bool                           `gorm:"default:false" json:"enforce_scim_auth"`
 	DualCredentialConflictBehavior          DualCredentialConflictBehavior `gorm:"column:dual_credential_conflict_behavior;type:varchar(20);not null;default:'prefer_idp'" json:"dual_credential_conflict_behavior"`
 	SafeguardsClassifier                    *schemas.SafeguardsClassifier  `gorm:"column:safeguards_classifier;type:text;serializer:json" json:"safeguards_classifier"`
+	SafeguardsClassifierThreshold           *int                           `gorm:"column:safeguards_classifier_threshold" json:"safeguards_classifier_threshold"`
+	SafeguardsReviewerThreshold             *int                           `gorm:"column:safeguards_reviewer_threshold" json:"safeguards_reviewer_threshold"`
 	ExtraFieldsPlacement                    ExtraFieldsPlacement           `gorm:"column:extra_fields_placement;type:varchar(20);not null;default:'body'" json:"extra_fields_placement"`
 	EntityAccessProfileMode                 EntityAccessProfileMode        `gorm:"column:entity_access_profile_mode;type:varchar(20);not null;default:'union'" json:"entity_access_profile_mode"`
 	MaxRequestBodySizeMB                    int                            `gorm:"default:100" json:"max_request_body_size_mb"`

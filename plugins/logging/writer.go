@@ -963,12 +963,13 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 		subscribe := s.Await
 		s.Await = nil
 		p.heldGuardrailRows.Store(entry.ID, &writeQueueEntry{log: entry, callback: callback})
-		subscribe(func(outcomes map[string]string) {
+		subscribe(func(report schemas.SafeguardReport) {
 			if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); !held {
 				return // Cleanup already wrote the row.
 			}
-			if outcomes != nil {
-				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
+			if report.Outcomes != nil {
+				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, report.Outcomes)
+				entry.SafeguardsParsed.Scores = report.Scores
 			}
 			// Claimed above, so it is written here even if shutdown starts meanwhile.
 			if deferred := entry.DeferredGuardrail; deferred != nil {
@@ -1756,4 +1757,32 @@ func omitBinaryBody(s string) string {
 		return text
 	}
 	return fmt.Sprintf("<binary content omitted: %d bytes>", len(s))
+}
+
+// WriterDiagnostics is a point-in-time read of the log writer's backlog and drops, for diagnostics.
+// QueuedLogBytes is the serialized size of the log rows waiting in the queue. WriterPaused is set while the
+// writer waits out another node's logstore migration, and DroppedDuringMaintenance is the part of
+// DroppedRequests dropped during such a pause. The drop counts are since start.
+type WriterDiagnostics struct {
+	WriteQueueLen            int   `json:"write_queue_len"`
+	WriteQueueCap            int   `json:"write_queue_cap"`
+	QueuedLogBytes           int64 `json:"queued_log_bytes"`
+	WriterPaused             bool  `json:"writer_paused"`
+	DroppedRequests          int64 `json:"dropped_requests"`
+	DroppedDuringMaintenance int64 `json:"dropped_during_maintenance"`
+	DroppedDeferredUsage     int64 `json:"dropped_deferred_usage"` // deferred usage updates whose semaphore was full
+}
+
+// WriterDiagnostics reads the writer's backlog and drop counters. It only loads atomics and takes the
+// queue's length: it never swaps a counter, flushes, or waits, so it is safe to call at any time.
+func (p *LoggerPlugin) WriterDiagnostics() WriterDiagnostics {
+	return WriterDiagnostics{
+		WriteQueueLen:            len(p.writeQueue),
+		WriteQueueCap:            cap(p.writeQueue),
+		QueuedLogBytes:           p.queuedLogBytes.Load(),
+		WriterPaused:             p.writerPaused.Load(),
+		DroppedRequests:          p.droppedRequests.Load(),
+		DroppedDuringMaintenance: p.droppedDuringMaintenance.Load(),
+		DroppedDeferredUsage:     p.droppedDeferredUsage.Load(),
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -67,7 +68,7 @@ func (m *MCPManager) AcquireClientConn(ctx *schemas.BifrostContext, state *schem
 func (m *MCPManager) acquireClientConn(ctx *schemas.BifrostContext, state *schemas.MCPClientState) (*client.Client, func(), string, error) {
 	conn, release, instructions, err := m.dialClientConn(ctx, state)
 	// An aws_sigv4 signer reports a 401/403 as its own error, which mcp-go never sees.
-	_, sigv4Rejected := errors.AsType[*utils.AWSSigV4RejectedError](err)
+	_, sigv4Rejected := errors.AsType[*awsauth.AWSSigV4RejectedError](err)
 	if err == nil || !(isAuthRequiredError(err) || sigv4Rejected) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
 		return conn, release, instructions, err
 	}
@@ -344,7 +345,7 @@ type perCallConn struct {
 	insecureSkipVerify  bool
 	caCertPEM           string
 	requirePublicTarget bool
-	awsSigV4            *schemas.MCPAWSSigV4Config // the signer's settings; nil when requests are not signed
+	awsSigV4            *schemas.AWSSigV4Config // the signer's settings; nil when requests are not signed
 
 	httpClient *http.Client
 	negotiated atomic.Pointer[negotiatedVersion]
@@ -362,7 +363,7 @@ func newPerCallConn(config *schemas.MCPClientConfig, httpClient *http.Client) *p
 }
 
 // perCallAWSSigV4 is a copy of the aws_sigv4 block config's requests are signed with, or nil.
-func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.AWSSigV4Config {
 	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 || config.AWSSigV4 == nil {
 		return nil
 	}
@@ -3924,7 +3925,7 @@ func (m *MCPManager) failConnectAttempt(entry *schemas.MCPClientState, config *s
 // the name later resolves somewhere else.
 //
 // An aws_sigv4 client's requests are SigV4-signed on top of all of the above
-// (utils.NewAWSSigV4Client); buildUnsignedTLSHTTPClient is the same client
+// (awsauth.NewAWSSigV4Client); buildUnsignedTLSHTTPClient is the same client
 // without signing, for fetches that must not carry Bifrost's AWS identity.
 func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
 	httpClient, err := m.buildUnsignedTLSHTTPClient(config)
@@ -3934,7 +3935,7 @@ func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.
 	if config.AWSSigV4 == nil {
 		return nil, misconfiguredError{fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type in client '%s'", config.Name)}
 	}
-	return utils.NewAWSSigV4Client(httpClient, config.AWSSigV4, config.ConnectionType != schemas.MCPConnectionTypeOpenAPI), nil
+	return awsauth.NewAWSSigV4Client(httpClient, config.AWSSigV4, config.ConnectionType != schemas.MCPConnectionTypeOpenAPI), nil
 }
 
 // buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.

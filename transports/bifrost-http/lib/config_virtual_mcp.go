@@ -123,6 +123,7 @@ vmcpLoop:
 				logger.Warn("skipping virtual MCP %q: failed to create: %v", fileVMCP.Name, err)
 				continue
 			}
+			markConfigFileApplied()
 			reconcileVirtualMCPVirtualKeys(ctx, store, target.ID, fileVMCP.Name, fileVMCP.VirtualKeyIDs)
 			continue
 		}
@@ -143,6 +144,7 @@ vmcpLoop:
 			logger.Warn("skipping virtual MCP %q: failed to update: %v", fileVMCP.Name, err)
 			continue
 		}
+		markConfigFileApplied()
 		reconcileVirtualMCPVirtualKeys(ctx, store, target.ID, fileVMCP.Name, fileVMCP.VirtualKeyIDs)
 	}
 

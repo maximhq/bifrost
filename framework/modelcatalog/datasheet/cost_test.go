@@ -439,11 +439,11 @@ func TestCalculateCostForUsage_AnthropicAdvisorIterations(t *testing.T) {
 	}
 	for _, requestType := range []schemas.RequestType{schemas.ResponsesStreamRequest, schemas.ResponsesRequest} {
 		t.Run(string(requestType)+": advisor pass priced at the advisor rate", func(t *testing.T) {
-			got := store.CalculateCostForUsage(usage(executorPass, advisorPass), schemas.Anthropic, "claude-haiku-4-5", requestType, nil)
+			got := store.CalculateCostForUsage(usage(executorPass, advisorPass), schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"}, requestType, nil)
 			assert.InDelta(t, executorCost+2000*0.000005+1000*0.000025, got, 1e-12)
 		})
 		t.Run(string(requestType)+": executor-only iterations are not counted twice", func(t *testing.T) {
-			got := store.CalculateCostForUsage(usage(executorPass), schemas.Anthropic, "claude-haiku-4-5", requestType, nil)
+			got := store.CalculateCostForUsage(usage(executorPass), schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"}, requestType, nil)
 			assert.InDelta(t, executorCost, got, 1e-12)
 		})
 	}
@@ -468,7 +468,7 @@ func BenchmarkCalculateCostAdvisorIterations(b *testing.B) {
 		b.Run("bare_usage_"+tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = store.CalculateCostForUsage(billed, schemas.Anthropic, "claude-haiku-4-5", schemas.ResponsesStreamRequest, nil)
+				_ = store.CalculateCostForUsage(billed, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"}, schemas.ResponsesStreamRequest, nil)
 			}
 		})
 	}
@@ -1267,17 +1267,17 @@ func TestCalculateCostForUsage_RegionalProcessing(t *testing.T) {
 	const base = 1000*0.000002 + 100*0.000008
 	const batch = 1000*0.000001 + 100*0.000004
 
-	assert.InDelta(t, base*1.1, s.CalculateCostForUsage(usage(bifrost.Ptr("us")), schemas.OpenAI, "gpt-regional", schemas.ChatCompletionStreamRequest, nil), 1e-12)
-	assert.InDelta(t, base, s.CalculateCostForUsage(usage(nil), schemas.OpenAI, "gpt-regional", schemas.ChatCompletionStreamRequest, nil), 1e-12)
-	assert.InDelta(t, batch*1.2, s.CalculateCostForUsage(usage(bifrost.Ptr("eu")), schemas.OpenAI, "gpt-regional", schemas.BatchResultsRequest, nil), 1e-12)
+	assert.InDelta(t, base*1.1, s.CalculateCostForUsage(usage(bifrost.Ptr("us")), schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional"}, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	assert.InDelta(t, base, s.CalculateCostForUsage(usage(nil), schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional"}, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	assert.InDelta(t, batch*1.2, s.CalculateCostForUsage(usage(bifrost.Ptr("eu")), schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional"}, schemas.BatchResultsRequest, nil), 1e-12)
 
 	details := s.CalculateBatchCostDetailsForUsage(usage(bifrost.Ptr("us")), schemas.OpenAI, "gpt-regional", schemas.ChatCompletionRequest, nil)
 	assert.True(t, details.Priced)
 	assert.InDelta(t, batch*1.1, details.Cost, 1e-12)
 
 	const embedding = 1000 * 0.0000001
-	assert.InDelta(t, embedding*1.2, s.CalculateCostForUsage(usage(bifrost.Ptr("eu")), schemas.OpenAI, "embedding-regional", schemas.EmbeddingRequest, nil), 1e-12)
-	assert.InDelta(t, embedding, s.CalculateCostForUsage(usage(nil), schemas.OpenAI, "embedding-regional", schemas.EmbeddingRequest, nil), 1e-12)
+	assert.InDelta(t, embedding*1.2, s.CalculateCostForUsage(usage(bifrost.Ptr("eu")), schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "embedding-regional"}, schemas.EmbeddingRequest, nil), 1e-12)
+	assert.InDelta(t, embedding, s.CalculateCostForUsage(usage(nil), schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "embedding-regional"}, schemas.EmbeddingRequest, nil), 1e-12)
 }
 
 // TestRegionalUpliftReachesEveryUsagePricedModality pins that every modality priced from usage
@@ -6262,7 +6262,7 @@ func TestCalculateCostForUsage_MatchesCalculateCost(t *testing.T) {
 	}
 
 	respCost := s.CalculateCost(resp, nil)
-	usageCost := s.CalculateCostForUsage(usage, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, nil)
+	usageCost := s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"}, schemas.ChatCompletionRequest, nil)
 
 	assert.Greater(t, respCost, 0.0, "response cost should be positive")
 	assert.Equal(t, respCost, usageCost, "bare-usage cost must equal full-response cost")
@@ -6278,14 +6278,14 @@ func TestCalculateCostBreakdownForUsage_CarriesSplit(t *testing.T) {
 
 	usage := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500}
 
-	bd := s.CalculateCostBreakdownForUsage(usage, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, nil)
+	bd := s.CalculateCostBreakdownForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"}, schemas.ChatCompletionRequest, nil)
 	require.NotNil(t, bd)
 	// 1000*0.000005 input, 500*0.000015 output.
 	assert.InDelta(t, 0.005, bd.InputCost, 1e-12)
 	assert.InDelta(t, 0.0075, bd.OutputCost, 1e-12)
 	assert.InDelta(t, bd.TotalCost, bd.InputCost+bd.OutputCost+bd.AdditionalCost, 1e-12)
 	// Total matches the scalar path exactly.
-	assert.Equal(t, s.CalculateCostForUsage(usage, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, nil), bd.TotalCost)
+	assert.Equal(t, s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"}, schemas.ChatCompletionRequest, nil), bd.TotalCost)
 }
 
 // TestCalculateCostForUsage_NilUsageIsZero verifies the helper bills nothing
@@ -6294,7 +6294,7 @@ func TestCalculateCostForUsage_NilUsageIsZero(t *testing.T) {
 	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
 		makeKeyNormalized("gpt-4o", "openai", "chat"): chatPricing(0.000005, 0.000015),
 	})
-	assert.Equal(t, 0.0, s.CalculateCostForUsage(nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, nil))
+	assert.Equal(t, 0.0, s.CalculateCostForUsage(nil, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o"}, schemas.ChatCompletionRequest, nil))
 }
 
 // TestCalculateCostForUsage_AppliesServedTier verifies the cancel/failure billing
@@ -6313,7 +6313,7 @@ func TestCalculateCostForUsage_AppliesServedTier(t *testing.T) {
 		return &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500, Speed: speed, InferenceGeo: geo}
 	}
 	cost := func(u *schemas.BifrostLLMUsage) float64 {
-		return s.CalculateCostForUsage(u, schemas.Anthropic, "claude-x", schemas.ChatCompletionRequest, nil)
+		return s.CalculateCostForUsage(u, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-x"}, schemas.ChatCompletionRequest, nil)
 	}
 	fast, us := "fast", "us"
 
@@ -6323,6 +6323,124 @@ func TestCalculateCostForUsage_AppliesServedTier(t *testing.T) {
 	assert.InDelta(t, 1000*0.00001+500*0.00003, cost(mk(&fast, nil)), 1e-12)
 	// inference_geo:"us" → 1.1x on base.
 	assert.InDelta(t, (1000*0.000005+500*0.000015)*1.1, cost(mk(nil, &us)), 1e-12)
+}
+
+func TestCalculateCostForUsage_ResolvesAliases(t *testing.T) {
+	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("gpt-6-astra-2026-09-03", "azure", "chat"): chatPricing(0.00001, 0.00003),
+		makeKeyNormalized("gpt-4o", "openai", "chat"):                  chatPricing(0.000005, 0.000015),
+		makeKeyNormalized("claude-fallback", "anthropic", "chat"):      chatPricing(0.000004, 0.00002),
+	})
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500}
+
+	t.Run("falls back from unpriced deployment alias to requested model", func(t *testing.T) {
+		ri := schemas.RoutingInfo{
+			Provider:         schemas.Azure,
+			Model:            "gpt-6-astra-2026-09-03",
+			ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-6-astra-2026-09-03-global_standard"},
+		}
+		want := 1000*0.00001 + 500*0.00003
+		assert.InDelta(t, want, s.CalculateCostForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+		bd := s.CalculateCostBreakdownForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil)
+		require.NotNil(t, bd)
+		assert.InDelta(t, want, bd.TotalCost, 1e-12)
+	})
+
+	t.Run("prefers alias ModelName over unpriced ModelID and requested alias", func(t *testing.T) {
+		canonical := "gpt-4o"
+		ri := schemas.RoutingInfo{
+			Provider:         schemas.OpenAI,
+			Model:            "my-gpt",
+			ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "custom-deploy", ModelName: &canonical},
+		}
+		want := 1000*0.000005 + 500*0.000015
+		assert.InDelta(t, want, s.CalculateCostForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	})
+
+	t.Run("uses alias ModelID when requested model is unpriced", func(t *testing.T) {
+		ri := schemas.RoutingInfo{
+			Provider:         schemas.OpenAI,
+			Model:            "my-gpt",
+			ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-4o"},
+		}
+		want := 1000*0.000005 + 500*0.000015
+		assert.InDelta(t, want, s.CalculateCostForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	})
+
+	t.Run("uses usage ServerSideFallbackModel when RoutingInfo does not set one", func(t *testing.T) {
+		fb := "claude-fallback"
+		fbUsage := &schemas.BifrostLLMUsage{
+			PromptTokens:            1000,
+			CompletionTokens:        500,
+			TotalTokens:             1500,
+			ServerSideFallbackModel: &fb,
+		}
+		ri := schemas.RoutingInfo{
+			Provider:         schemas.Anthropic,
+			Model:            "gpt-4o",
+			ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "unpriced-deploy"},
+		}
+		want := 1000*0.000004 + 500*0.00002
+		assert.InDelta(t, want, s.CalculateCostForUsage(fbUsage, ri, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	})
+
+	t.Run("preserves RoutingInfo ServerSideFallbackModel over usage field", func(t *testing.T) {
+		riFB := "claude-fallback"
+		usageFB := "unpriced-fallback"
+		fbUsage := &schemas.BifrostLLMUsage{
+			PromptTokens:            1000,
+			CompletionTokens:        500,
+			TotalTokens:             1500,
+			ServerSideFallbackModel: &usageFB,
+		}
+		ri := schemas.RoutingInfo{
+			Provider:                schemas.Anthropic,
+			Model:                   "unpriced-primary",
+			ServerSideFallbackModel: &riFB,
+		}
+		want := 1000*0.000004 + 500*0.00002
+		assert.InDelta(t, want, s.CalculateCostForUsage(fbUsage, ri, schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	})
+}
+
+func TestCalculateCostBreakdownForUsage_ProcessingRegionFallback(t *testing.T) {
+	s := regionalUpliftStore(t)
+	const base = 1000*0.000002 + 100*0.000008
+
+	t.Run("falls back to RoutingInfo.ProcessingRegion when usage.InferenceGeo is absent", func(t *testing.T) {
+		usage := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100}
+		ri := schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional", ProcessingRegion: schemas.ProcessingRegionUS}
+		bd := s.CalculateCostBreakdownForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil)
+		require.NotNil(t, bd)
+		assert.InDelta(t, base*1.1, bd.TotalCost, 1e-12)
+	})
+
+	t.Run("preserves usage.InferenceGeo over RoutingInfo.ProcessingRegion", func(t *testing.T) {
+		usage := &schemas.BifrostLLMUsage{
+			PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100,
+			InferenceGeo: bifrost.Ptr(schemas.InferenceGeoEU),
+		}
+		ri := schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional", ProcessingRegion: schemas.ProcessingRegionUS}
+		bd := s.CalculateCostBreakdownForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil)
+		require.NotNil(t, bd)
+		assert.InDelta(t, base*1.2, bd.TotalCost, 1e-12)
+	})
+}
+
+func BenchmarkCalculateCostForUsage_AliasFallback(b *testing.B) {
+	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("gpt-6-astra-2026-09-03", "azure", "chat"): chatPricing(0.00001, 0.00003),
+	})
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500}
+	ri := schemas.RoutingInfo{
+		Provider:         schemas.Azure,
+		Model:            "gpt-6-astra-2026-09-03",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-6-astra-2026-09-03-global_standard"},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.CalculateCostForUsage(usage, ri, schemas.ChatCompletionStreamRequest, nil)
+	}
 }
 
 // ===========================================================================
@@ -6877,7 +6995,7 @@ func TestCalculateCostForUsage_ServerSideFallback_PricesServingModel(t *testing.
 		TotalTokens:             383,
 		ServerSideFallbackModel: bifrost.Ptr("claude-opus-4-8"),
 	}
-	got := s.CalculateCostForUsage(usage, schemas.Anthropic, "claude-fable-5", schemas.ResponsesRequest, nil)
+	got := s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-fable-5"}, schemas.ResponsesRequest, nil)
 	assert.InDelta(t, 38*(5.0/1_000_000)+345*(25.0/1_000_000), got, 1e-12,
 		"expected Opus 4.8 rates for a fallback-served stream")
 	assert.InDelta(t, 0.008815, got, 1e-6, "expected the Opus figure, not the $0.01763 Fable one")
@@ -6894,7 +7012,7 @@ func TestCalculateCostForUsage_ServerSideFallback_StickyStream(t *testing.T) {
 		ServerSideFallbackModel: bifrost.Ptr("claude-opus-4-8"),
 	}
 	assert.InDelta(t, 0.00819,
-		s.CalculateCostForUsage(usage, schemas.Anthropic, "claude-fable-5", schemas.ResponsesRequest, nil), 1e-6)
+		s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-fable-5"}, schemas.ResponsesRequest, nil), 1e-6)
 }
 
 // No handoff: the bare-usage path must keep pricing the requested model.
@@ -6904,7 +7022,7 @@ func TestCalculateCostForUsage_NoServerSideFallback_Unchanged(t *testing.T) {
 
 	usage := &schemas.BifrostLLMUsage{PromptTokens: 38, CompletionTokens: 345, TotalTokens: 383}
 	assert.InDelta(t, 38*(10.0/1_000_000)+345*(50.0/1_000_000),
-		s.CalculateCostForUsage(usage, schemas.Anthropic, "claude-fable-5", schemas.ResponsesRequest, nil), 1e-12)
+		s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-fable-5"}, schemas.ResponsesRequest, nil), 1e-12)
 }
 
 func TestCalculateCostForUsage_BatchResultsUsesBatchRates(t *testing.T) {
@@ -6924,7 +7042,7 @@ func TestCalculateCostForUsage_BatchResultsUsesBatchRates(t *testing.T) {
 		PromptTokens:     100,
 		CompletionTokens: 20,
 		TotalTokens:      120,
-	}, schemas.OpenAI, "gpt-4o-mini", schemas.BatchResultsRequest, nil)
+	}, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}, schemas.BatchResultsRequest, nil)
 
 	assert.InDelta(t, 0.0007, cost, 1e-12)
 }
@@ -7060,7 +7178,7 @@ func TestCalculateCostForUsage_BatchResultsDefaultsToHalfStandardRate(t *testing
 		PromptTokens:     100,
 		CompletionTokens: 20,
 		TotalTokens:      120,
-	}, schemas.OpenAI, "gpt-4o-mini", schemas.BatchResultsRequest, nil)
+	}, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}, schemas.BatchResultsRequest, nil)
 
 	assert.InDelta(t, 0.0007, cost, 1e-12)
 }
@@ -7075,7 +7193,7 @@ func TestCalculateCostForUsage_BatchResultsUnpricedWithNoStandardRateEither(t *t
 		PromptTokens:     100,
 		CompletionTokens: 20,
 		TotalTokens:      120,
-	}, schemas.OpenAI, "gpt-4o-mini", schemas.BatchResultsRequest, nil)
+	}, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}, schemas.BatchResultsRequest, nil)
 
 	assert.Equal(t, 0.0, cost)
 }
@@ -7102,7 +7220,7 @@ func TestCalculateCostForUsage_BatchResults_CostPerRequestSurcharge(t *testing.T
 		PromptTokens:     100,
 		CompletionTokens: 20,
 		TotalTokens:      120,
-	}, schemas.OpenAI, "gpt-4o-mini", schemas.BatchResultsRequest, nil)
+	}, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}, schemas.BatchResultsRequest, nil)
 
 	// Token cost matches TestCalculateCostForUsage_BatchResultsUsesBatchRates
 	// (0.0007) plus the flat per-request surcharge.
@@ -7134,14 +7252,14 @@ func TestCalculateCostForUsage_BatchResults_InferenceGeoUSMultiplier(t *testing.
 		CompletionTokens: 100,
 		TotalTokens:      1100,
 		InferenceGeo:     bifrost.Ptr("us"),
-	}, schemas.Anthropic, "claude-batch", schemas.BatchResultsRequest, nil)
+	}, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-batch"}, schemas.BatchResultsRequest, nil)
 	assert.InDelta(t, baseCost*1.1, withUS, 1e-12)
 
 	without := s.CalculateCostForUsage(&schemas.BifrostLLMUsage{
 		PromptTokens:     1000,
 		CompletionTokens: 100,
 		TotalTokens:      1100,
-	}, schemas.Anthropic, "claude-batch", schemas.BatchResultsRequest, nil)
+	}, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-batch"}, schemas.BatchResultsRequest, nil)
 	assert.InDelta(t, baseCost, without, 1e-12)
 }
 
@@ -7175,7 +7293,7 @@ func TestCalculateBatchCostDetailsForUsage_CostPerRequestSurcharge(t *testing.T)
 	details := s.CalculateBatchCostDetailsForUsage(usage, schemas.OpenAI, "gpt-4o-mini", schemas.BatchResultsRequest, nil)
 	require.True(t, details.Priced)
 
-	viaUsage := s.CalculateCostForUsage(usage, schemas.OpenAI, "gpt-4o-mini", schemas.BatchResultsRequest, nil)
+	viaUsage := s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-4o-mini"}, schemas.BatchResultsRequest, nil)
 	assert.InDelta(t, viaUsage, details.Cost, 1e-12)
 	assert.InDelta(t, 0.0007+0.01, details.Cost, 1e-12)
 }
@@ -8246,7 +8364,7 @@ func TestCalculateCostForUsage_LiveVoiceDuration(t *testing.T) {
 	})
 	for _, seconds := range []float64{0, 15, 35} {
 		usage := &schemas.BifrostLLMUsage{AudioSeconds: new(seconds)}
-		cost := s.CalculateCostForUsage(usage, schemas.OpenAI, pricing.Model, schemas.LiveRequest, nil)
+		cost := s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: pricing.Model}, schemas.LiveRequest, nil)
 		assert.InDelta(t, seconds*0.001, cost, 1e-12)
 		assert.InDelta(t, s.CalculateCost(liveVoiceWindow(pricing.Model, seconds), nil), cost, 1e-12,
 			"usage carried on an error is priced the same as successful voice usage")
@@ -8634,7 +8752,7 @@ func TestCalculateCostBreakdownForUsage_ContainerSessions(t *testing.T) {
 		PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12,
 		ToolUsage: &schemas.ToolUsage{ContainerSessions: map[string]int{"1g": 1}},
 	}
-	cost := s.CalculateCostBreakdownForUsage(usage, schemas.OpenAI, "gpt-6.1-sol", schemas.ResponsesRequest, nil)
+	cost := s.CalculateCostBreakdownForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-6.1-sol"}, schemas.ResponsesRequest, nil)
 	require.NotNil(t, cost)
 	assert.InDelta(t, 10*2e-6+2*1e-5+0.0075, cost.TotalCost, 1e-12)
 }
@@ -8766,7 +8884,7 @@ func TestCalculateCostBreakdownForUsage_ImageGenTool(t *testing.T) {
 		PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12,
 		ToolUsage: &schemas.ToolUsage{ImageGen: imageGenToolUsage(), ImageGenModel: "gpt-image-1-mini"},
 	}
-	cost := s.CalculateCostBreakdownForUsage(usage, schemas.OpenAI, "gpt-6.1-sol", schemas.ResponsesRequest, nil)
+	cost := s.CalculateCostBreakdownForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-6.1-sol"}, schemas.ResponsesRequest, nil)
 	require.NotNil(t, cost)
 	assert.InDelta(t, 10*2e-6+2*1e-5+100*2e-6+5000*8e-6, cost.TotalCost, 1e-12)
 }

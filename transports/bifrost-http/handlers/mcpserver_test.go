@@ -412,7 +412,13 @@ func startGateway(t testing.TB, h *MCPServerHandler) string {
 	h.RegisterRoutes(r)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	srv := &fasthttp.Server{Handler: r.Handler}
+	// x-test-user stands in for an upstream auth layer that already named the user.
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if user := ctx.Request.Header.Peek("x-test-user"); len(user) > 0 {
+			ctx.SetUserValue(schemas.BifrostContextKeyUserID, string(user))
+		}
+		r.Handler(ctx)
+	}}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	return "http://" + ln.Addr().String()
@@ -1966,7 +1972,7 @@ func TestMCPGateway_ACallerWhoHasConnectedCanStillCallConnect(t *testing.T) {
 	assert.Equal(t, []string{"notes-connect as alice"}, tm.reachedBifrost())
 
 	store.setTools("notes-id", "export", "search", "sync-connect")
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	_, held := gatewayRequest(t, h, callerContext("alice"), "tools/call", map[string]any{"name": "notes-sync-connect", "arguments": map[string]any{}})
 	_, unknown := gatewayRequest(t, h, callerContext("alice"), "tools/call", map[string]any{"name": "notes-nothing", "arguments": map[string]any{}})
 	require.NotNil(t, held)
@@ -2024,7 +2030,7 @@ func TestMCPGateway_ServesPerCallerPromptsAndResourcesToTheirOwnCallers(t *testi
 func TestMCPGateway_ACallerReadsThroughTheirOwnTemplateWhicheverPlaceholderTheReadLandsOn(t *testing.T) {
 	h, _, store := newPerCallerGatewayHandler(t)
 	store.setTemplates("notes-id", "file:///{name}.md", "file:///{+path}")
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 
 	raw, rpcErr := gatewayRequest(t, h, callerContext("erin"), "resources/read", map[string]any{"uri": "file:///bob.md"})
 	assert.Nil(t, rpcErr, "bob holds file:///bob.md exactly; erin reads it through her own template")
@@ -2048,14 +2054,14 @@ func TestMCPGateway_ACallerReadsThroughTheirOwnTemplateWhicheverPlaceholderTheRe
 func TestMCPGateway_ResyncRegistersPerCallerNamesWrittenSinceTheLastSync(t *testing.T) {
 	h, tm, store := newPerCallerGatewayHandler(t)
 	installed := h.perCaller.Load()
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	assert.Same(t, installed, h.perCaller.Load(), "nothing changed, so nothing is replaced")
 
 	tm.bobArchives.Store(true)
 	store.setTools("notes-id", "archive", "export", "search")
 	assert.NotContains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-archive", "not registered before the resync")
 
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	assert.Contains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-archive")
 	_, rpcErr := gatewayRequest(t, h, callerContext("bob"), "tools/call", map[string]any{"name": "notes-archive", "arguments": map[string]any{}})
 	require.Nil(t, rpcErr)
@@ -2104,12 +2110,195 @@ func TestMCPGateway_AResyncTellsListenersEvenWhenNoPlaceholderChanged(t *testing
 
 			// The stream opens asynchronously, so keep resyncing until the notifications land.
 			assert.Eventually(t, func() bool {
-				return assert.NoError(t, h.ResyncPerCallerEntries(ctx)) &&
+				return assert.NoError(t, h.ResyncPerCallerEntries(ctx, "", "")) &&
 					tools.Load() && prompts.Load() && resources.Load()
 			}, 5*time.Second, 50*time.Millisecond, "tools, prompts and resources list_changed")
 			assert.Same(t, installed, h.perCaller.Load(), "no placeholder changed, so none is replaced")
 		})
 	}
+}
+
+// A discovery written for one caller, with no placeholder added or dropped, changes that caller's
+// lists alone, so only that caller's listening clients are told.
+func TestMCPGateway_AResyncForOneCallerTellsOnlyThatCallersListeners(t *testing.T) {
+	h, _, _ := newPerCallerGatewayHandler(t)
+	baseURL := startGateway(t, h)
+	ctx := context.Background()
+	const ready, marker = "notifications/test/ready", "notifications/test/marker"
+	type heard struct {
+		tools, ready, marker atomic.Int32
+		sessionID            string
+	}
+	var clients []*client.Client
+	listen := func(user string) *heard {
+		tr, err := transport.NewStreamableHTTP(baseURL+"/mcp", transport.WithContinuousListening(),
+			transport.WithHTTPHeaders(map[string]string{"x-test-user": user}))
+		require.NoError(t, err)
+		c := client.NewClient(tr, client.WithProtocolVersion(mcp.ProtocolVersion20251125))
+		var got heard
+		c.OnNotification(func(n mcp.JSONRPCNotification) {
+			switch n.Method {
+			case mcp.MethodNotificationToolsListChanged:
+				got.tools.Add(1)
+			case ready:
+				got.ready.Add(1)
+			case marker:
+				got.marker.Add(1)
+			}
+		})
+		require.NoError(t, c.Start(ctx))
+		t.Cleanup(func() { _ = c.Close() })
+		clients = append(clients, c)
+		init := mcp.InitializeRequest{}
+		init.Params.ProtocolVersion = mcp.ProtocolVersion20251125
+		_, err = c.Initialize(ctx, init)
+		require.NoError(t, err)
+		got.sessionID = tr.GetSessionId()
+		return &got
+	}
+	alice, bob := listen("alice"), listen("bob")
+
+	// A stream opens after its session initializes, and misses what is sent before then, so wait
+	// until both have delivered something.
+	require.Eventually(t, func() bool {
+		h.mcpServer.SendNotificationToAllClients(ready, nil)
+		return alice.ready.Load() > 0 && bob.ready.Load() > 0
+	}, 5*time.Second, 50*time.Millisecond, "both streams are open")
+
+	require.NoError(t, h.ResyncPerCallerEntries(ctx, schemas.MCPAuthModeUser, "alice"))
+	require.Eventually(t, func() bool { return alice.tools.Load() > 0 }, 5*time.Second, 20*time.Millisecond, "alice is told her tools changed")
+
+	// A session's notifications arrive in order, so once one hears the marker it has heard all before it.
+	h.mcpServer.SendNotificationToAllClients(marker, nil)
+	require.Eventually(t, func() bool { return alice.marker.Load() > 0 && bob.marker.Load() > 0 }, 5*time.Second, 20*time.Millisecond)
+	assert.Zero(t, bob.tools.Load(), "bob is not told about alice's discovery")
+	assert.EqualValues(t, 1, alice.tools.Load(), "alice is told once")
+
+	// A session on 2025-11-25 that asks for subscriptions/listen is refused, and is still told.
+	told := alice.tools.Load()
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"subscriptions/listen","params":{}}`))
+	require.NoError(t, err)
+	for k, v := range map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": alice.sessionID, "x-test-user": "alice"} {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	refusal, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+	require.Contains(t, string(refusal), `"error"`)
+	require.NoError(t, h.ResyncPerCallerEntries(ctx, schemas.MCPAuthModeUser, "alice"))
+	assert.Eventually(t, func() bool { return alice.tools.Load() > told }, 5*time.Second, 20*time.Millisecond, "alice is still told after the refused listen")
+
+	ids, _ := h.callerSessions.of(perCallerKey{mode: schemas.MCPAuthModeUser, identity: "alice"})
+	assert.Len(t, ids, 1)
+	for _, c := range clients {
+		require.NoError(t, c.Close())
+	}
+	assert.Eventually(t, func() bool {
+		h.callerSessions.mu.Lock()
+		defer h.callerSessions.mu.Unlock()
+		return len(h.callerSessions.owners) == 0 && len(h.callerSessions.callers) == 0
+	}, 5*time.Second, 20*time.Millisecond, "a closed session leaves no entry")
+}
+
+// fakeClientSession is a session that only has an ID.
+type fakeClientSession struct{ id string }
+
+func (*fakeClientSession) Initialize()                                         {}
+func (*fakeClientSession) Initialized() bool                                   { return true }
+func (*fakeClientSession) NotificationChannel() chan<- mcp.JSONRPCNotification { return nil }
+func (s *fakeClientSession) SessionID() string                                 { return s.id }
+
+func TestPerCallerSessions(t *testing.T) {
+	var sessions perCallerSessions
+	alice := perCallerKey{mode: schemas.MCPAuthModeUser, identity: "alice"}
+	first, second, listen := &fakeClientSession{id: "s1"}, &fakeClientSession{id: "s2"}, &fakeClientSession{}
+
+	sessions.add(callerContext(""), &fakeClientSession{id: "anonymous"}, false)
+	assert.Empty(t, sessions.owners, "a caller that keeps no discovery is not tracked")
+
+	sessions.add(callerContext("alice"), first, false)
+	sessions.add(callerContext("alice"), first, false)
+	sessions.add(callerContext("alice"), second, false)
+	sessions.add(callerContext("alice"), listen, true)
+	vk := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	vk.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "alice")
+	sessions.add(vk, &fakeClientSession{id: "vk"}, false)
+
+	ids, listens := sessions.of(alice)
+	assert.Equal(t, []string{"s1", "s2"}, ids, "a session is held once, and a virtual key of the same ID is another caller")
+	assert.Equal(t, 1, listens)
+
+	sessions.endListen(second)
+	ids, _ = sessions.of(alice)
+	assert.Equal(t, []string{"s1", "s2"}, ids, "a listen ending does not drop a session that is not a listen stream")
+
+	sessions.remove(first)
+	sessions.remove(first)
+	sessions.endListen(listen)
+	ids, listens = sessions.of(alice)
+	assert.Equal(t, []string{"s2"}, ids)
+	assert.Zero(t, listens)
+
+	sessions.remove(second)
+	assert.NotContains(t, sessions.callers, alice, "a caller with no session left is dropped")
+	assert.Len(t, sessions.owners, 1)
+}
+
+// Retained memory and per-operation cost of the caller-session registry, at one and three sessions
+// per caller. B/session is heap growth over the sessions held, session objects excluded.
+func BenchmarkPerCallerSessions(b *testing.B) {
+	build := func(n, perCaller int) (*perCallerSessions, []*fakeClientSession, []*schemas.BifrostContext) {
+		sessions := make([]*fakeClientSession, n)
+		ctxs := make([]*schemas.BifrostContext, n)
+		for i := range sessions {
+			sessions[i] = &fakeClientSession{id: fmt.Sprintf("mcp-session-%08d-0000-4000-8000-000000000000", i)}
+			ctxs[i] = callerContext(fmt.Sprintf("%08d-0000-4000-8000-000000000000", i/perCaller))
+		}
+		return &perCallerSessions{}, sessions, ctxs
+	}
+	for _, perCaller := range []int{1, 3} {
+		for _, n := range []int{1_000, 100_000, 1_000_000} {
+			b.Run(fmt.Sprintf("retained/sessions=%d/per-caller=%d", n, perCaller), func(b *testing.B) {
+				var perSession float64
+				for b.Loop() {
+					registry, sessions, ctxs := build(n, perCaller)
+					var before, after runtime.MemStats
+					runtime.GC()
+					runtime.ReadMemStats(&before)
+					for i, session := range sessions {
+						registry.add(ctxs[i], session, false)
+					}
+					runtime.GC()
+					runtime.ReadMemStats(&after)
+					perSession = float64(after.HeapAlloc-before.HeapAlloc) / float64(n)
+					runtime.KeepAlive(registry)
+					runtime.KeepAlive(sessions)
+					runtime.KeepAlive(ctxs)
+				}
+				b.ReportMetric(perSession, "B/session")
+			})
+		}
+	}
+	registry, sessions, ctxs := build(100_000, 3)
+	for i, session := range sessions {
+		registry.add(ctxs[i], session, false)
+	}
+	caller, _ := perCallerKeyOf(ctxs[0])
+	b.Run("add-remove", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry.remove(sessions[0])
+			registry.add(ctxs[0], sessions[0], false)
+		}
+	})
+	b.Run("of", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry.of(caller)
+		}
+	})
 }
 
 // A failed read of the discovery names keeps the placeholders already installed: a resync reports
@@ -2120,7 +2309,7 @@ func TestMCPGateway_AFailedNamesReadKeepsTheInstalledPlaceholders(t *testing.T) 
 	installed := h.perCaller.Load()
 	store.setErr(errors.New("database is locked"))
 
-	require.Error(t, h.ResyncPerCallerEntries(context.Background()))
+	require.Error(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	assert.Same(t, installed, h.perCaller.Load(), "a failed read replaces nothing")
 	assert.Contains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-export")
 
@@ -2597,7 +2786,7 @@ func TestMCPGateway_MCPAppsForPerCallerClients(t *testing.T) {
 	names.Resources = append(names.Resources, "ui://notes/board")
 	store.names["notes-id"] = names
 	store.mu.Unlock()
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 
 	hostsApps := &mcp.ClientCapabilities{Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{}}}
 	// gateway is gina's request on /mcp/<slug>, or on /mcp when slug is "".
@@ -2849,7 +3038,7 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	names.Tools = append(names.Tools, "board", "refresh")
 	store.names["notes-id"] = names
 	store.mu.Unlock()
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 
 	hostsApps := &mcp.ClientCapabilities{Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{}}}
 	as := func(caller, slug string) *schemas.BifrostContext {

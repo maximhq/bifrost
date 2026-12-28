@@ -2048,7 +2048,7 @@ func TestUpdateMCPClient_AWSSigV4(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	h.store.MCPConfig.ClientConfigs = mgr.added
 	id, otherID := mgr.added[0].ID, mgr.added[1].ID
-	stored := func() *schemas.MCPAWSSigV4Config {
+	stored := func() *schemas.AWSSigV4Config {
 		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 		require.NoError(t, err)
 		return row.AWSSigV4

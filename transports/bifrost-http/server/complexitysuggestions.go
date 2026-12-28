@@ -318,5 +318,5 @@ func (s *BifrostHTTPServer) complexityImpactPrice(provider, model string, prompt
 		return 0, false
 	}
 	usage := &schemas.BifrostLLMUsage{PromptTokens: int(promptTokens), CompletionTokens: int(completionTokens), TotalTokens: int(promptTokens + completionTokens)}
-	return catalog.CalculateCostForUsage(usage, schemas.ModelProvider(provider), model, schemas.ChatCompletionRequest, nil), true
+	return catalog.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.ModelProvider(provider), Model: model}, schemas.ChatCompletionRequest, nil), true
 }

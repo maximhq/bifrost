@@ -19,24 +19,37 @@ import (
 // datasheet listing gpt-4o at a 128000 context window.
 func datasheetOverrideTestConfig(t *testing.T, withStore bool) *Config {
 	t.Helper()
+	dir := t.TempDir()
+	var cs configstore.ConfigStore
+	if withStore {
+		cs = datasheetOverrideTestStore(t, dir)
+	}
+	return datasheetOverrideTestReplica(t, dir, cs)
+}
+
+// datasheetOverrideTestStore opens a sqlite config store in dir.
+func datasheetOverrideTestStore(t *testing.T, dir string) configstore.ConfigStore {
+	t.Helper()
+	ctx := context.Background()
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
+	}, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(ctx) })
+	return cs
+}
+
+// datasheetOverrideTestReplica boots one replica's catalog on cs.
+func datasheetOverrideTestReplica(t *testing.T, dir string, cs configstore.ConfigStore) *Config {
+	t.Helper()
 	SetLogger(&testLogger{})
 	ctx := context.Background()
-	dir := t.TempDir()
 	pricingPath := filepath.Join(dir, "pricing.json")
 	paramsPath := filepath.Join(dir, "params.json")
 	require.NoError(t, os.WriteFile(pricingPath, []byte(`{"gpt-4o":{"provider":"openai","mode":"chat","context_length":128000,"input_cost_per_token":0.0000025}}`), 0o600))
 	require.NoError(t, os.WriteFile(paramsPath, []byte(`{"gpt-4o":{"provider":"openai","mode":"chat","max_output_tokens":16384}}`), 0o600))
-	var cs configstore.ConfigStore
-	if withStore {
-		var err error
-		cs, err = configstore.NewConfigStore(ctx, &configstore.Config{
-			Enabled: true,
-			Type:    configstore.ConfigStoreTypeSQLite,
-			Config:  &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
-		}, bifrost.NewNoOpLogger())
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = cs.Close(ctx) })
-	}
 	pricingURL, paramsURL := "file://"+pricingPath, "file://"+paramsPath
 	disabled := int64(0)
 	mc, err := modelcatalog.Init(ctx, &modelcatalog.Config{PricingURL: &pricingURL, ModelParametersURL: &paramsURL, MCPLibrarySyncInterval: &disabled}, cs, bifrost.NewNoOpLogger())
@@ -98,6 +111,49 @@ func TestLoadDatasheetOverridesFromFile_HashGatedWithStore(t *testing.T) {
 	rows, err := config.ConfigStore.GetDatasheetOverrides(ctx)
 	require.NoError(t, err)
 	assert.Len(t, rows, 1)
+}
+
+// A replica serves an override a peer saved after its catalog loaded.
+func TestLoadDatasheetOverridesFromFile_ReplicaServesAnOverrideAPeerSavedFirst(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cs := datasheetOverrideTestStore(t, dir)
+	file := `{"datasheet_overrides":[{"provider":"openai","model":"gpt-4o","mode":"chat","pricing_patch":{"context_length":64000}}]}`
+
+	replica := datasheetOverrideTestReplica(t, dir, cs)
+	peer := datasheetOverrideTestReplica(t, dir, cs)
+	loadDatasheetOverridesFromFile(ctx, peer, parseDatasheetConfig(t, file))
+	require.Equal(t, 64000, gpt4oContextLength(peer))
+
+	loadDatasheetOverridesFromFile(ctx, replica, parseDatasheetConfig(t, file))
+	assert.Equal(t, 64000, gpt4oContextLength(replica), "the override the peer saved is served")
+	rows, err := cs.GetDatasheetOverrides(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	held := replica.ModelCatalog.FindDatasheetOverride("openai", "gpt-4o", "chat")
+	require.NotNil(t, held)
+	assert.Equal(t, rows[0].ID, held.ID)
+}
+
+// A replica stops serving an override a peer pruned after its catalog loaded.
+func TestLoadDatasheetOverridesFromFile_ReplicaDropsAnOverrideAPeerPruned(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cs := datasheetOverrideTestStore(t, dir)
+	seed := datasheetOverrideTestReplica(t, dir, cs)
+	loadDatasheetOverridesFromFile(ctx, seed, parseDatasheetConfig(t,
+		`{"datasheet_overrides":[{"provider":"openai","model":"gpt-4o","mode":"chat","pricing_patch":{"context_length":64000}}]}`))
+
+	replica := datasheetOverrideTestReplica(t, dir, cs)
+	peer := datasheetOverrideTestReplica(t, dir, cs)
+	require.Equal(t, 64000, gpt4oContextLength(replica))
+	file := `{"source_of_truth":"config.json","datasheet_overrides":[]}`
+	loadDatasheetOverridesFromFile(ctx, peer, parseDatasheetConfig(t, file))
+	require.Equal(t, 128000, gpt4oContextLength(peer))
+
+	loadDatasheetOverridesFromFile(ctx, replica, parseDatasheetConfig(t, file))
+	assert.Equal(t, 128000, gpt4oContextLength(replica), "the override the peer pruned is no longer served")
+	assert.Nil(t, replica.ModelCatalog.FindDatasheetOverride("openai", "gpt-4o", "chat"))
 }
 
 // In config.json source-of-truth mode, a present datasheet_overrides section

@@ -19,17 +19,30 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// Cache the same completion usage fields sent to clients, so explicit zeros
-// survive without a separate metadata format. Encoding stays sonic.Marshal as
-// before the fix; only Chat/Text responses with an explicit zero are wrapped.
+// Cache explicit usage zeros and the restored stream shape. CustomToolsRestored
+// is internal and disappears on replay, so omit the upstream function wrapper
+// from the cached copy only. Other hooks still need the original raw capture.
 func marshalCachedResponse(res *schemas.BifrostResponse) ([]byte, error) {
-	if res.ChatResponse != nil {
-		if view := res.ChatResponse.WithPreservedUsage(); view != res.ChatResponse {
+	if chat := res.ChatResponse; chat != nil {
+		if chat.ExtraFields.CustomToolsRestored && chat.ExtraFields.RawResponse != nil {
+			frame := *chat
+			frame.ExtraFields.RawResponse = nil
+			chat = &frame
+		}
+		if view := chat.WithPreservedUsage(); view != res.ChatResponse {
 			return sonic.Marshal(&struct {
 				*schemas.BifrostResponse
 				ChatResponse any
 			}{res, view})
 		}
+	}
+	if event := res.ResponsesStreamResponse; event != nil && event.ExtraFields.CustomToolsRestored && event.ExtraFields.RawResponse != nil {
+		frame := *event
+		frame.ExtraFields.RawResponse = nil
+		return sonic.Marshal(&struct {
+			*schemas.BifrostResponse
+			ResponsesStreamResponse *schemas.BifrostResponsesStreamResponse
+		}{res, &frame})
 	}
 	if res.TextCompletionResponse != nil {
 		if view := res.TextCompletionResponse.WithPreservedUsage(); view != res.TextCompletionResponse {
@@ -610,10 +623,9 @@ func (plugin *Plugin) extractTextForEmbedding(state *cacheState, req *schemas.Bi
 }
 
 // buildUnifiedMetadata builds the property map written alongside the cache
-// entry: the columns the vector store indexes for filtering (cache_key,
-// provider, model, params_hash, expires_at) plus the from_bifrost marker
-// used by Cleanup and ClearCacheForKey to scope deletes. Caller still adds
-// the response payload (response or stream_chunks) before Add.
+// entry: filter fields (cache_key, provider, model, params_hash and the
+// from_bifrost marker) plus expires_at for expiry checks after retrieval.
+// Caller still adds the response payload (response or stream_chunks) before Add.
 func (plugin *Plugin) buildUnifiedMetadata(provider schemas.ModelProvider, model string, paramsHash string, cacheKey string, ttl time.Duration) map[string]interface{} {
 	unifiedMetadata := make(map[string]interface{})
 	unifiedMetadata["provider"] = string(provider)
@@ -923,8 +935,15 @@ func normalizeChatMessage(msg schemas.ChatMessage) schemas.ChatMessage {
 }
 
 // normalizeResponsesMessage mirrors normalizeChatMessage for the Responses API.
+// The item ID is dropped when the item is identified without it: inbound converters
+// (e.g. Anthropic tool_use / assistant history) mint a fresh random ID per request,
+// so hashing it would make identical requests miss. An ID they recovered is the
+// provider's own and the same on every replay, so it stays.
 func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMessage {
 	out := msg
+	if !msg.RecoveredID && responsesItemIdentifiedWithoutID(msg) {
+		out.ID = nil
+	}
 	if msg.Content == nil {
 		return out
 	}
@@ -945,6 +964,27 @@ func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMe
 	}
 	out.Content = &nc
 	return out
+}
+
+// responsesItemIdentifiedWithoutID reports whether msg carries a payload or call_id
+// that tells it apart from other items. Items sent by ID alone (item_reference, a
+// stored image_generation_call) do not: their ID is what the provider resolves. Nor
+// does a reasoning summary, which only outlines the reasoning stored under the ID.
+func responsesItemIdentifiedWithoutID(msg schemas.ResponsesMessage) bool {
+	if content := msg.Content; content != nil && (content.ContentStr != nil || len(content.ContentBlocks) > 0) {
+		return true
+	}
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
+		return true
+	}
+	tool := msg.ResponsesToolMessage
+	if tool == nil {
+		return false
+	}
+	if tool.CallID != nil {
+		return true
+	}
+	return tool.ResponsesCodeInterpreterToolCall != nil && tool.ResponsesCodeInterpreterToolCall.Code != nil
 }
 
 // extractChatParametersToMetadata extracts Chat API parameters into metadata map.

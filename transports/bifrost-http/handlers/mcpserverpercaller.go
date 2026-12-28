@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -136,10 +137,10 @@ func (h *MCPServerHandler) loadPerCallerEntries(ctx context.Context) (*perCaller
 }
 
 // ResyncPerCallerEntries brings the placeholders up to date after a discovery of a client with
-// per_user_discovery on was written or deleted, by this process or another. The server is replaced
-// only when a placeholder was added or dropped. Listening clients are told the lists changed either
-// way: a write whose names other callers already hold still changes what its own caller lists.
-func (h *MCPServerHandler) ResyncPerCallerEntries(ctx context.Context) error {
+// per_user_discovery on was written or deleted, by this process or another. mode and identity name
+// the caller whose discovery it was; an empty identity means every caller's. The server is replaced
+// only when a placeholder was added or dropped. Otherwise only that caller's lists changed.
+func (h *MCPServerHandler) ResyncPerCallerEntries(ctx context.Context, mode schemas.MCPAuthMode, identity string) error {
 	h.syncMu.Lock()
 	defer h.syncMu.Unlock()
 	next, err := h.loadPerCallerEntries(ctx)
@@ -147,21 +148,171 @@ func (h *MCPServerHandler) ResyncPerCallerEntries(ctx context.Context) error {
 		return err
 	}
 	if next.equal(h.perCaller.Load()) {
-		h.notifyListsChanged()
+		if identity == "" {
+			h.notifyListsChanged()
+		} else {
+			h.notifyCallerListsChanged(perCallerKey{mode: mode, identity: identity})
+		}
 		return nil
 	}
 	h.install(next)
 	return nil
 }
 
-// notifyListsChanged tells every listening client to list its tools, prompts and resources again,
-// for the lists the server declares it announces changes to.
-func (h *MCPServerHandler) notifyListsChanged() {
-	h.mcpServer.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
-	if h.served != nil {
-		h.mcpServer.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
-		h.mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
+// listChangedMethods are the list_changed notifications the server declares it sends.
+func (h *MCPServerHandler) listChangedMethods() []string {
+	if h.served == nil {
+		return []string{mcp.MethodNotificationToolsListChanged}
 	}
+	return []string{mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged}
+}
+
+// notifyListsChanged tells every listening client to list its tools, prompts and resources again.
+func (h *MCPServerHandler) notifyListsChanged() {
+	for _, method := range h.listChangedMethods() {
+		h.mcpServer.SendNotificationToAllClients(method, nil)
+	}
+}
+
+// notifyCallerListsChanged tells caller's listening clients alone to list again. A subscriptions/listen
+// stream cannot be sent to on its own yet, so a caller holding one is told through a broadcast.
+func (h *MCPServerHandler) notifyCallerListsChanged(caller perCallerKey) {
+	sessionIDs, listens := h.callerSessions.of(caller)
+	if listens > 0 {
+		h.notifyListsChanged()
+		return
+	}
+	for _, method := range h.listChangedMethods() {
+		for _, id := range sessionIDs {
+			_ = h.mcpServer.SendNotificationToSpecificClient(id, method, nil)
+		}
+	}
+}
+
+// perCallerKey names the caller a per-user discovery is stored under.
+type perCallerKey struct {
+	mode     schemas.MCPAuthMode
+	identity string
+}
+
+// perCallerKeyOf is the caller a discovery made on ctx is stored under, resolved in the order of
+// BifrostContext.MCPAuthMode. Session-mode and anonymous callers keep no discovery.
+func perCallerKeyOf(ctx context.Context) (perCallerKey, bool) {
+	if id, _ := ctx.Value(schemas.BifrostContextKeyUserID).(string); id != "" {
+		return perCallerKey{mode: schemas.MCPAuthModeUser, identity: id}, true
+	}
+	if id, _ := ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID).(string); id != "" {
+		return perCallerKey{mode: schemas.MCPAuthModeVK, identity: id}, true
+	}
+	return perCallerKey{}, false
+}
+
+// perCallerSessions maps each user or virtual-key caller to the sessions a notification can reach
+// it on. An entry lives exactly as long as mcp-go keeps the session registered.
+type perCallerSessions struct {
+	mu      sync.Mutex
+	callers map[perCallerKey]*perCallerStreams
+	owners  map[server.ClientSession]perCallerOwner
+}
+
+type perCallerStreams struct {
+	sessionIDs []string // registered sessions of clients older than 2026-07-28
+	listens    int      // open subscriptions/listen streams
+}
+
+type perCallerOwner struct {
+	caller perCallerKey
+	listen bool
+}
+
+// add records session under the caller on ctx; listen marks a subscriptions/listen stream.
+func (p *perCallerSessions) add(ctx context.Context, session server.ClientSession, listen bool) {
+	caller, ok := perCallerKeyOf(ctx)
+	if !ok || session == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, held := p.owners[session]; held {
+		return
+	}
+	if p.owners == nil {
+		p.owners = make(map[server.ClientSession]perCallerOwner)
+		p.callers = make(map[perCallerKey]*perCallerStreams)
+	}
+	streams := p.callers[caller]
+	if streams == nil {
+		streams = &perCallerStreams{}
+		p.callers[caller] = streams
+	}
+	if listen {
+		streams.listens++
+	} else {
+		streams.sessionIDs = append(streams.sessionIDs, session.SessionID())
+	}
+	p.owners[session] = perCallerOwner{caller: caller, listen: listen}
+}
+
+// remove forgets session, and its caller once no session of theirs is left.
+func (p *perCallerSessions) remove(session server.ClientSession) { p.forget(session, false) }
+
+// endListen forgets session only if it is a subscriptions/listen stream.
+func (p *perCallerSessions) endListen(session server.ClientSession) { p.forget(session, true) }
+
+func (p *perCallerSessions) forget(session server.ClientSession, listenOnly bool) {
+	if session == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	owner, held := p.owners[session]
+	if !held || (listenOnly && !owner.listen) {
+		return
+	}
+	delete(p.owners, session)
+	streams := p.callers[owner.caller]
+	if owner.listen {
+		streams.listens--
+	} else if i := slices.Index(streams.sessionIDs, session.SessionID()); i >= 0 {
+		streams.sessionIDs = slices.Delete(streams.sessionIDs, i, i+1)
+	}
+	if streams.listens == 0 && len(streams.sessionIDs) == 0 {
+		delete(p.callers, owner.caller)
+	}
+}
+
+// of returns a copy of caller's session IDs and how many subscriptions/listen streams it holds.
+func (p *perCallerSessions) of(caller perCallerKey) ([]string, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	streams := p.callers[caller]
+	if streams == nil {
+		return nil, 0
+	}
+	return slices.Clone(streams.sessionIDs), streams.listens
+}
+
+// trackCallerSessions keeps callerSessions in step with the sessions mcp-go can notify.
+func (h *MCPServerHandler) trackCallerSessions(hooks *server.Hooks) {
+	hooks.AddOnRegisterSession(func(ctx context.Context, session server.ClientSession) {
+		h.callerSessions.add(ctx, session, false)
+	})
+	hooks.AddOnUnregisterSession(func(_ context.Context, session server.ClientSession) {
+		h.callerSessions.remove(session)
+	})
+	// subscriptions/listen runs for as long as its stream is open, then ends in one of the two hooks below.
+	hooks.AddBeforeSubscriptionsListen(func(ctx context.Context, _ any, _ *mcp.SubscriptionsListenRequest) {
+		h.callerSessions.add(ctx, server.ClientSessionFromContext(ctx), true)
+	})
+	hooks.AddAfterSubscriptionsListen(func(ctx context.Context, _ any, _ *mcp.SubscriptionsListenRequest, _ *mcp.SubscriptionsListenResult) {
+		h.callerSessions.endListen(server.ClientSessionFromContext(ctx))
+	})
+	// A refused listen on an earlier revision carries a registered session, which stays.
+	hooks.AddOnError(func(ctx context.Context, _ any, method mcp.MCPMethod, _ any, _ error) {
+		if method == mcp.MethodSubscriptionsListen {
+			h.callerSessions.endListen(server.ClientSessionFromContext(ctx))
+		}
+	})
 }
 
 // perCallerServerTools is a placeholder server tool for each per-caller tool name, skipping a name a

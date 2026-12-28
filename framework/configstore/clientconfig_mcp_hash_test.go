@@ -88,13 +88,13 @@ func TestGenerateMCPClientHash_ClientCredentials(t *testing.T) {
 // TestGenerateMCPClientHash_AWSSigV4: a declared or edited aws_sigv4 block drifts
 // the hash, so a config.json edit reconciles.
 func TestGenerateMCPClientHash_AWSSigV4(t *testing.T) {
-	hash := func(cfg *schemas.MCPAWSSigV4Config) string {
+	hash := func(cfg *schemas.AWSSigV4Config) string {
 		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "aws_sigv4", AWSSigV4: cfg})
 		require.NoError(t, err)
 		return h
 	}
-	sigv4 := func(region, role string) *schemas.MCPAWSSigV4Config {
-		cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+	sigv4 := func(region, role string) *schemas.AWSSigV4Config {
+		cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region)}
 		if role != "" {
 			cfg.RoleARN = schemas.NewSecretVar(role)
 		}

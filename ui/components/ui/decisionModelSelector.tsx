@@ -2,6 +2,7 @@ import { Input } from "@/components/ui/input";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useDecisionModelListing } from "@/hooks/useDecisionModelListing";
 import { useGetModelsQuery } from "@/lib/store/apis/providersApi";
 import type { ModelProvider } from "@/lib/types/config";
 import {
@@ -12,7 +13,7 @@ import {
 	listsDecisionModels,
 	selfHostedModelGroups,
 } from "@/lib/utils/decisionModelProviders";
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 // The decision-model pickers. Every surface that picks a decision model (the
@@ -32,7 +33,9 @@ interface DecisionProviderSelectorProps {
 }
 
 // DecisionProviderSelector lists the providers that answer decisions natively,
-// with the Laya, Nimble, and Clef logos on custom providers that serve them.
+// which the gateway's decisions model listing decides, with the Laya, Nimble,
+// and Clef logos on custom providers that serve them. A newly picked provider
+// starts on its default decision model, read from the same listing.
 export function DecisionProviderSelector({
 	value,
 	providers,
@@ -41,16 +44,24 @@ export function DecisionProviderSelector({
 	inputId,
 	"data-testid": testId,
 }: DecisionProviderSelectorProps) {
+	const { listing } = useDecisionModelListing();
+	const offers = useCallback((provider: ModelProvider) => isDecisionProvider(provider, listing), [listing]);
 	return (
 		<ProviderSelector
 			inputId={inputId}
 			data-testid={testId}
-			filter={isDecisionProvider}
+			filter={offers}
 			resolveIconKey={decisionProviderIconKey}
 			value={value}
 			onChange={(next: string) => {
 				if (next === value) return;
-				onChange(next, defaultDecisionModel(providers.find((candidate) => candidate.name === next)));
+				onChange(
+					next,
+					defaultDecisionModel(
+						providers.find((candidate) => candidate.name === next),
+						listing.get(next),
+					),
+				);
 			}}
 			disabled={disabled}
 		/>
@@ -73,12 +84,11 @@ interface DecisionModelSelectorProps {
 	className?: string;
 }
 
-// DecisionModelSelector follows the provider: providers whose catalogs mix in
-// chat models (OpenAI, Gemini, OpenRouter, Cloudflare, Perplexity, Ollama, Fireworks, Azure, Databricks)
-// list only the models the datasheet marks as decision models, Typesafe offers Jev
-// releases, a Cloudflare URL on a custom provider fixes its Clef model, and a
-// self-hosted provider offers the models it lists, or the known Laya, Nimble,
-// and Clef checkpoints when it lists none.
+// DecisionModelSelector follows the provider: Typesafe offers Jev releases, a
+// Cloudflare URL on a custom provider fixes its Clef model, a self-hosted provider
+// on the Typesafe base offers the models it lists, or the known Laya, Nimble, and
+// Clef checkpoints when it lists none, and every other provider offers the models
+// the gateway lists as decision models for it.
 export function DecisionModelSelector({
 	providerName,
 	provider,
@@ -92,7 +102,7 @@ export function DecisionModelSelector({
 	className,
 }: DecisionModelSelectorProps) {
 	const { t } = useTranslation("models");
-	const listsDecisions = listsDecisionModels(provider, providerName);
+	const listsDecisions = listsDecisionModels(provider);
 	const servesJev = providerName === "typesafe";
 	const fixedModel = clefModelFromProvider(provider) !== undefined;
 	const selfHosted = provider !== undefined && !servesJev && !listsDecisions && !fixedModel;

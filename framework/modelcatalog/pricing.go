@@ -121,16 +121,18 @@ func (mc *ModelCatalog) CalculateCostBreakdown(result *schemas.BifrostResponse, 
 
 // CalculateCostForUsage computes the dollar cost from a bare usage object when
 // no full BifrostResponse is available — used to bill partial usage carried on
-// a failed/cancelled request (BifrostError.ExtraFields.BilledUsage).
-func (mc *ModelCatalog) CalculateCostForUsage(usage *schemas.BifrostLLMUsage, provider schemas.ModelProvider, model string, requestType schemas.RequestType, scopes *PricingLookupScopes) float64 {
-	return mc.datasheet.CalculateCostForUsage(usage, provider, model, requestType, (*datasheet.LookupScopes)(scopes))
+// a failed/cancelled request (BifrostError.ExtraFields.BilledUsage). Takes
+// RoutingInfo so alias resolution, override keying, server-side fallbacks, and
+// processing region match CalculateCost.
+func (mc *ModelCatalog) CalculateCostForUsage(usage *schemas.BifrostLLMUsage, routingInfo schemas.RoutingInfo, requestType schemas.RequestType, scopes *PricingLookupScopes) float64 {
+	return mc.datasheet.CalculateCostForUsage(usage, routingInfo, requestType, (*datasheet.LookupScopes)(scopes))
 }
 
 // CalculateCostBreakdownForUsage computes the per-category cost breakdown from a
 // bare usage object when no full BifrostResponse is available. TotalCost equals
 // what CalculateCostForUsage returns for the same usage.
-func (mc *ModelCatalog) CalculateCostBreakdownForUsage(usage *schemas.BifrostLLMUsage, provider schemas.ModelProvider, model string, requestType schemas.RequestType, scopes *PricingLookupScopes) *schemas.BifrostCost {
-	return mc.datasheet.CalculateCostBreakdownForUsage(usage, provider, model, requestType, (*datasheet.LookupScopes)(scopes))
+func (mc *ModelCatalog) CalculateCostBreakdownForUsage(usage *schemas.BifrostLLMUsage, routingInfo schemas.RoutingInfo, requestType schemas.RequestType, scopes *PricingLookupScopes) *schemas.BifrostCost {
+	return mc.datasheet.CalculateCostBreakdownForUsage(usage, routingInfo, requestType, (*datasheet.LookupScopes)(scopes))
 }
 
 // CalculateRoutingCallCost prices one routing-classification call — a

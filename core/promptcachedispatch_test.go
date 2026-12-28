@@ -54,7 +54,7 @@ func TestPrepareResponsesAdditionalTools(test *testing.T) {
 	before, err := schemas.Marshal(request)
 	require.NoError(test, err)
 
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, request)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, request, schemas.ResponsesRequest)
 	require.Nil(test, bifrostErr)
 	require.NotNil(test, prepared.Params)
 	require.Len(test, prepared.Params.Tools, 5)
@@ -97,7 +97,7 @@ func TestPrepareResponsesAdditionalTools(test *testing.T) {
 	after, err := schemas.Marshal(request)
 	require.NoError(test, err)
 	assert.JSONEq(test, string(before), string(after))
-	native, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, request)
+	native, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, request, schemas.ResponsesRequest)
 	require.Nil(test, bifrostErr)
 	assert.Same(test, request, native)
 	assert.Nil(test, native.NamespaceToolAliases)
@@ -149,7 +149,7 @@ func TestPrepareResponsesCodexClientToolSearchForClaude(test *testing.T) {
 			before, err := schemas.Marshal(request)
 			require.NoError(test, err)
 
-			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: testCase.provider}, schemas.Key{}, request)
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: testCase.provider}, schemas.Key{}, request, schemas.ResponsesRequest)
 			require.Nil(test, bifrostErr)
 			body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, prepared, anthropic.AnthropicRequestBuildConfig{
 				Provider: testCase.provider, Model: testCase.model, ValidateTools: true,
@@ -216,7 +216,7 @@ func TestPrepareResponsesCodexClientToolSearchForcedLoadedTool(test *testing.T) 
 	request.Provider = schemas.Anthropic
 	request.Model = "claude-sonnet-4-6"
 
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, request)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, request, schemas.ResponsesRequest)
 	require.Nil(test, bifrostErr)
 	body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, prepared, anthropic.AnthropicRequestBuildConfig{
 		Provider: schemas.Anthropic, Model: "claude-sonnet-4-6", ValidateTools: true,
@@ -240,7 +240,7 @@ func TestPrepareResponsesClientToolSearchForGeminiGenerateContent(test *testing.
 	before, err := schemas.Marshal(request)
 	require.NoError(test, err)
 
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, request)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, request, schemas.ResponsesRequest)
 	require.Nil(test, bifrostErr)
 	native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 	require.NoError(test, err)
@@ -306,7 +306,7 @@ func TestPrepareResponsesClientToolSearchWithholdsDeferredToolsOnGenerateContent
 				before, err := schemas.Marshal(request)
 				require.NoError(test, err)
 
-				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request, schemas.ResponsesRequest)
 				require.Nil(test, bifrostErr)
 				native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 				require.NoError(test, err)
@@ -375,7 +375,7 @@ func TestPrepareResponsesClientToolSearchKeepsLoadedMembersOfDeferredDefaultName
 			request := incoming.ToBifrostResponsesRequest(ctx)
 			request.Provider = provider
 			request.Model = "gemini-2.5-flash"
-			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request, schemas.ResponsesRequest)
 			require.Nil(test, bifrostErr)
 			native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 			require.NoError(test, err)
@@ -408,7 +408,7 @@ func TestPrepareResponsesClientToolSearchKeepsChosenDeferredTools(test *testing.
 			request := incoming.ToBifrostResponsesRequest(ctx)
 			request.Provider = provider
 			request.Model = "gemini-2.5-flash"
-			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request, schemas.ResponsesRequest)
 			require.Nil(test, bifrostErr)
 			native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 			require.NoError(test, err)
@@ -443,7 +443,7 @@ func TestPrepareResponsesClientToolSearchKeepsChosenNamespacedDeferredTools(test
 				request := incoming.ToBifrostResponsesRequest(ctx)
 				request.Provider = provider
 				request.Model = "gemini-2.5-flash"
-				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request, schemas.ResponsesRequest)
 				require.Nil(test, bifrostErr)
 				native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 				require.NoError(test, err)
@@ -486,7 +486,7 @@ func TestPrepareResponsesClientToolSearchChosenTopLevelToolWinsOverNamespaces(te
 				request := incoming.ToBifrostResponsesRequest(ctx)
 				request.Provider = provider
 				request.Model = "gemini-2.5-flash"
-				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request, schemas.ResponsesRequest)
 				require.Nil(test, bifrostErr)
 				native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 				require.NoError(test, err)
@@ -518,7 +518,7 @@ func TestPrepareResponsesRequest_FlattensNamespacesASearchLoaded(t *testing.T) {
 	prepare := func(req *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
 		before, err := schemas.Marshal(req)
 		require.NoError(t, err)
-		out, bifrostErr := prepareResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, req)
+		out, bifrostErr := prepareResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, req, schemas.ResponsesRequest)
 		require.Nil(t, bifrostErr)
 		after, err := schemas.Marshal(req)
 		require.NoError(t, err)
@@ -561,7 +561,7 @@ func TestPrepareResponsesRequest_FlattensNamespacesASearchLoaded(t *testing.T) {
 		var choice schemas.ResponsesToolChoice
 		require.NoError(t, schemas.Unmarshal([]byte(tc.choice), &choice), name)
 		req.Params.ToolChoice = &choice
-		out, bifrostErr := prepareResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, req)
+		out, bifrostErr := prepareResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, req, schemas.ResponsesRequest)
 		if tc.refused {
 			require.NotNil(t, bifrostErr, name)
 			assert.Contains(t, bifrostErr.Error.Message, "ambiguous", name)
@@ -594,7 +594,7 @@ func TestPrepareResponsesRequest_FlattensNamespacesASearchLoaded(t *testing.T) {
 	} {
 		req := request(tc.loaded)
 		req.Params.Tools = append(req.Params.Tools, tc.declared...)
-		_, bifrostErr := prepareResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, req)
+		_, bifrostErr := prepareResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ProviderConfig{}, stubProvider{key: schemas.Gemini}, schemas.Key{}, req, schemas.ResponsesRequest)
 		if !tc.refused {
 			assert.Nil(t, bifrostErr, name)
 			continue
@@ -652,7 +652,7 @@ func TestPrepareResponsesRequest_DeclaresLoadedToolsOnInteractions(t *testing.T)
 			before, err := schemas.Marshal(req)
 			require.NoError(t, err)
 
-			out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: tc.provider}, schemas.Key{}, req)
+			out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: tc.provider}, schemas.Key{}, req, schemas.ResponsesRequest)
 			require.Nil(t, bifrostErr)
 			native, err := gemini.ToGeminiInteractionsRequest(out)
 			require.NoError(t, err)
@@ -837,7 +837,7 @@ func BenchmarkPrepareResponsesRequestClaudeWithoutToolSearch(b *testing.B) {
 	provider := stubProvider{key: schemas.Anthropic}
 	b.ReportAllocs()
 	for b.Loop() {
-		_, _ = prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, provider, schemas.Key{}, request)
+		_, _ = prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, provider, schemas.Key{}, request, schemas.ResponsesRequest)
 	}
 }
 
@@ -918,7 +918,7 @@ func BenchmarkPrepareCountTokensRequest(b *testing.B) {
 	}}
 	custom := applyPatchResponsesRequest(schemas.Anthropic, "claude-sonnet-4-6")
 	prepare := func(r *schemas.BifrostResponsesRequest) {
-		_, _ = prepareResponsesRequest(ctx, nil, provider, schemas.Key{}, r)
+		_, _ = prepareResponsesRequest(ctx, nil, provider, schemas.Key{}, r, schemas.ResponsesRequest)
 	}
 	b.Run("plain_tools", func(b *testing.B) {
 		b.ReportAllocs()
@@ -944,7 +944,7 @@ func TestPrepareResponsesClaudeLocalMCP(test *testing.T) {
 		"tools":[{"name":"mcp__local__read","description":"Read a local note","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]
 	}`), &incoming))
 	request := incoming.ToBifrostResponsesRequest(ctx)
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, request)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, request, schemas.ResponsesRequest)
 	require.Nil(test, bifrostErr)
 	wire := openai.ToOpenAIResponsesRequest(ctx, prepared)
 	require.Len(test, wire.Tools, 1)
@@ -970,7 +970,7 @@ func TestPrepareResponsesAdditionalToolsHistory(test *testing.T) {
 	}`), &request))
 	before, err := schemas.Marshal(request)
 	require.NoError(test, err)
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, &request)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, &request, schemas.ResponsesRequest)
 	require.Nil(test, bifrostErr)
 	require.Len(test, prepared.Params.Tools, 2)
 	assert.Equal(test, "shell", *prepared.Params.Tools[0].Name)
@@ -1488,7 +1488,7 @@ func TestPromptCacheDispatch_InjectsForAliasWithOpaqueModelID(t *testing.T) {
 		}`), &incoming))
 		req := incoming.ToBifrostResponsesRequest(ctx)
 
-		out, bifrostErr := prepareResponsesRequest(ctx, promptCacheOn(), stubProvider{key: schemas.Bedrock}, schemas.Key{}, req)
+		out, bifrostErr := prepareResponsesRequest(ctx, promptCacheOn(), stubProvider{key: schemas.Bedrock}, schemas.Key{}, req, schemas.ResponsesRequest)
 
 		require.Nil(t, bifrostErr)
 		require.NotSame(t, req, out, "the alias's canonical model is Claude, so a marker should be injected")
@@ -1606,7 +1606,7 @@ func TestPrepareResponsesRequest_FlattensForUnsupportedWireAndIsolatesSharedRequ
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	req := responsesReqWithNamespaces(schemas.Anthropic)
 
-	out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, req)
+	out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, req, schemas.ResponsesRequest)
 
 	require.Nil(t, bifrostErr)
 	require.NotSame(t, req, out)
@@ -1625,7 +1625,7 @@ func TestPrepareResponsesRequest_PassesThroughForOpenAI(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	req := responsesReqWithNamespaces(schemas.OpenAI)
 
-	out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req)
+	out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req, schemas.ResponsesRequest)
 
 	require.Nil(t, bifrostErr)
 	assert.Same(t, req, out, "OpenAI understands namespace tools; the request must dispatch unchanged")
@@ -1636,7 +1636,7 @@ func TestPrepareResponsesRequest_ProviderAnswerWins(t *testing.T) {
 	req := responsesReqWithNamespaces(schemas.Bedrock)
 
 	out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{},
-		namespaceCapableStub{stubProvider: stubProvider{key: schemas.Bedrock}, supported: true}, schemas.Key{}, req)
+		namespaceCapableStub{stubProvider: stubProvider{key: schemas.Bedrock}, supported: true}, schemas.Key{}, req, schemas.ResponsesRequest)
 
 	require.Nil(t, bifrostErr)
 	assert.Same(t, req, out, "a provider that reports namespace support must not be flattened")
@@ -1652,14 +1652,14 @@ func TestPrepareResponsesRequest_AliasesTravelWithThePreparedRequest(t *testing.
 	req := responsesReqWithNamespaces(schemas.Anthropic)
 
 	// Attempt 1: unsupported wire, the prepared copy carries the map.
-	first, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, req)
+	first, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, req, schemas.ResponsesRequest)
 	require.Nil(t, bifrostErr)
 	require.Len(t, first.NamespaceToolAliases, 2, "attempt 1 must carry the aliases it produced")
 	assert.Nil(t, req.NamespaceToolAliases, "the shared request never carries a map")
 
 	// Attempt 2: supported wire on the same request, nothing to restore.
 	req.Provider = schemas.OpenAI
-	second, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req)
+	second, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req, schemas.ResponsesRequest)
 	require.Nil(t, bifrostErr)
 	assert.Same(t, req, second)
 	assert.Nil(t, second.NamespaceToolAliases)
@@ -1723,7 +1723,7 @@ func TestPrepareResponsesRequest_PlaintextToolArgsOnTranslatedWiresOnly(t *testi
 			req := responsesReqWithNamespaces(tc.provider.GetProviderKey())
 			req.Model = tc.model
 
-			out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, tc.provider, schemas.Key{}, req)
+			out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, tc.provider, schemas.Key{}, req, schemas.ResponsesRequest)
 
 			require.Nil(t, bifrostErr)
 			assert.Equal(t, tc.want, out.PlaintextToolArgs)
@@ -1751,7 +1751,7 @@ func TestPrepareResponsesRequest_UnwrapsFunctionsNamespaceForEveryWire(t *testin
 		req.Params.Tools = []schemas.ResponsesTool{functionsNS, req.Params.Tools[0]}
 
 		out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{},
-			namespaceCapableStub{stubProvider: stubProvider{key: schemas.Bedrock}, supported: true}, schemas.Key{}, req)
+			namespaceCapableStub{stubProvider: stubProvider{key: schemas.Bedrock}, supported: true}, schemas.Key{}, req, schemas.ResponsesRequest)
 
 		require.Nil(t, bifrostErr)
 		require.NotSame(t, req, out)
@@ -1767,7 +1767,7 @@ func TestPrepareResponsesRequest_UnwrapsFunctionsNamespaceForEveryWire(t *testin
 		req := responsesReqWithNamespaces(schemas.Anthropic)
 		req.Params.Tools = []schemas.ResponsesTool{functionsNS, req.Params.Tools[0]}
 
-		out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, req)
+		out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Anthropic}, schemas.Key{}, req, schemas.ResponsesRequest)
 
 		require.Nil(t, bifrostErr)
 		require.Len(t, out.Params.Tools, 2)
@@ -1819,7 +1819,7 @@ func TestBillingHeaderNormalizedIngress(t *testing.T) {
 
 func TestBillingHeaderNonAnthropicNoCopy(t *testing.T) {
 	ctx, req := billingHeaderRequest(t)
-	out, bifrostErr := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req)
+	out, bifrostErr := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req, schemas.ResponsesRequest)
 	require.Nil(t, bifrostErr)
 	assert.Same(t, req, out, "non-Anthropic attempts must reuse the normalized input")
 }
@@ -1891,7 +1891,7 @@ func TestPrepareResponsesBillingHeaderModelFamily(t *testing.T) {
 			}
 			before, err := providerUtils.MarshalSorted(req)
 			require.NoError(t, err)
-			out, bifrostErr := prepareResponsesRequest(ctx, nil, stubProvider{key: tc.provider}, schemas.Key{}, req)
+			out, bifrostErr := prepareResponsesRequest(ctx, nil, stubProvider{key: tc.provider}, schemas.Key{}, req, schemas.ResponsesRequest)
 			require.Nil(t, bifrostErr)
 			if tc.keep {
 				require.Len(t, out.Input[0].Content.ContentBlocks, 2)
@@ -1916,7 +1916,7 @@ func TestPrepareResponsesBillingHeaderStableWireAndFallback(t *testing.T) {
 		// Both directions: Claude -> GPT -> Claude, sharing the original input.
 		for _, family := range []schemas.ModelFamily{schemas.ModelFamilyAnthropic, schemas.ModelFamilyOpenAI, schemas.ModelFamilyAnthropic} {
 			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Config: &schemas.AliasConfig{ModelID: "deployment", ModelFamily: &family}})
-			out, bifrostErr := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req)
+			out, bifrostErr := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req, schemas.ResponsesRequest)
 			require.Nil(t, bifrostErr)
 			if family == schemas.ModelFamilyAnthropic {
 				require.Len(t, out.Input[0].Content.ContentBlocks, 2)

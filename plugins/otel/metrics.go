@@ -25,13 +25,14 @@ import (
 
 // MetricsConfig holds configuration for the OTEL metrics exporter
 type MetricsConfig struct {
-	ServiceName  string
-	Endpoint     string
-	Headers      map[string]string
-	Protocol     Protocol
-	TLSCACert    string
-	Insecure     bool // Skip TLS when true; ignored if TLSCACert is set
-	PushInterval int  // in seconds
+	ServiceName        string
+	Endpoint           string
+	Headers            map[string]string
+	Protocol           Protocol
+	TLSCACert          string
+	Insecure           bool // Skip TLS when true; ignored if TLSCACert is set
+	PushInterval       int  // in seconds
+	MaxExportBatchSize int  // data points per export request; 0 sets no profile limit
 }
 
 // MetricsExporter handles OTEL metrics export
@@ -254,14 +255,16 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	}
 
 	// Create meter provider with periodic reader
+	readerOpts := []sdkmetric.PeriodicReaderOption{
+		sdkmetric.WithInterval(time.Duration(config.PushInterval) * time.Second),
+	}
+	// Unset leaves the SDK default, which honours OTEL_METRIC_EXPORT_MAX_BATCH_SIZE.
+	if config.MaxExportBatchSize > 0 {
+		readerOpts = append(readerOpts, sdkmetric.WithMaxExportBatchSize(config.MaxExportBatchSize))
+	}
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(
-			sdkmetric.NewPeriodicReader(
-				exporter,
-				sdkmetric.WithInterval(time.Duration(config.PushInterval)*time.Second),
-			),
-		),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter, readerOpts...)),
 	)
 
 	// Set as global provider

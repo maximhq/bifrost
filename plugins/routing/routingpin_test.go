@@ -611,6 +611,65 @@ func TestPreRequestHook_FallbackOutsideAccessIsLogged(t *testing.T) {
 	}
 }
 
+// fallbackAccessGovernance answers a fallback on Anthropic with an access of its own, as governance
+// does when the credential that serves the fallback is not a configured key.
+type fallbackAccessGovernance struct {
+	*MockGovernance
+	anthropic schemas.Access
+	asked     []schemas.RequestType
+}
+
+func (g *fallbackAccessGovernance) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
+	g.asked = append(g.asked, requestType)
+	if provider == schemas.Anthropic {
+		return g.anthropic, nil
+	}
+	return g.MockGovernance.ResolveFallbackAccess(ctx, provider, requestType)
+}
+
+// TestPreRequestHook_FallbackWarningAsksForTheFallbacksOwnAccess pins that each fallback is judged on
+// the access governance will match it against, not on the one the request's first attempt has.
+func TestPreRequestHook_FallbackWarningAsksForTheFallbacksOwnAccess(t *testing.T) {
+	accessTo := func(model string) schemas.Access {
+		return grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk-1", "vk", true, false, []schemas.ProviderPermit{
+			{Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"}, KeyIDs: schemas.WhiteList{"*"}},
+			{Provider: "anthropic", AllowedModels: schemas.WhiteList{model}, KeyIDs: schemas.WhiteList{"*"}},
+		}, nil)}, "", nil, grant.Union, nil)
+	}
+	rule := &configstoreTables.TableRoutingRule{
+		ID:            "fb-own-access",
+		Name:          "Rule",
+		CelExpression: "model == 'm'",
+		Targets:       []configstoreTables.TableRoutingTarget{{Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1.0}},
+		Fallbacks:     bifrost.Ptr(`["anthropic/claude-opus-4","openai/gpt-4.1"]`),
+		Enabled:       bifrost.Ptr(true),
+		Scope:         "global",
+	}
+	require.NoError(t, rule.AfterFind(nil))
+	store, err := rules.NewLocalStore(context.Background(), rules.NewMockLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, store.UpsertRule(context.Background(), rule))
+	mock := NewMockGovernance()
+	mock.Access = accessTo("claude-sonnet-4")
+	governance := &fallbackAccessGovernance{MockGovernance: mock, anthropic: accessTo("claude-opus-4")}
+	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store, governance)
+	require.NoError(t, err)
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Model: "m"}}
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, []schemas.RequestType{schemas.ResponsesRequest, schemas.ResponsesRequest}, governance.asked)
+	var warnings []string
+	for _, entry := range ctx.GetRoutingEngineLogs() {
+		if entry.Level == schemas.LogLevelWarn && strings.Contains(entry.Message, "fallback") {
+			warnings = append(warnings, entry.Message)
+		}
+	}
+	require.Len(t, warnings, 1, "%v", warnings)
+	assert.Contains(t, warnings[0], "fallback openai/gpt-4.1 will be refused by governance")
+}
+
 // TestPreRequestHook_LargePayloadDoesNotWarnAboutDroppedFallbacks pins that the large-payload
 // path, which routes a synthetic request and copies back only its provider and model, does not
 // warn about a rule fallback the request will never carry: no chain is attached, so nothing will
@@ -664,6 +723,6 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
 	b.ReportAllocs()
 	for b.Loop() {
-		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineRoutingRule, "Rule", "rule", fallbacks)
+		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineRoutingRule, "Rule", "rule", schemas.ChatCompletionRequest, fallbacks)
 	}
 }

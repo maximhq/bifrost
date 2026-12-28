@@ -1125,6 +1125,16 @@ export function LogDetailView({
 										{t("logs.detail.clientDisconnect")}
 									</Badge>
 								) : null}
+								{log.metadata?.usage_not_charged ? (
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<Badge variant="outline" className="rounded-sm px-2 py-0.5" tabIndex={0} data-testid="logdetails-usage-not-charged-badge">
+												{t("logs.detail.notChargedToLimits")}
+											</Badge>
+										</TooltipTrigger>
+										<TooltipContent sideOffset={6}>{t("logs.detail.notChargedToLimitsTooltip")}</TooltipContent>
+									</Tooltip>
+								) : null}
 								{log.metadata?.isAsyncRequest ? (
 									<Badge variant="outline" className="rounded-sm bg-teal-100 px-2 py-0.5 text-teal-800 dark:bg-teal-900 dark:text-teal-200">
 										{t("logs.detail.async")}

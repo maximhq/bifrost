@@ -170,6 +170,11 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
+	// Minting a realtime client secret, so a case can open a session with one. There is no /v1/realtime/calls:
+	// a create that gets past the gateway is answered 404.
+	if (req.method === "POST" && path === "/v1/realtime/client_secrets") {
+		return send(200, {}, JSON.stringify({ value: "ek_fixture", expires_at: Math.floor(Date.now() / 1000) + 600 }));
+	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}

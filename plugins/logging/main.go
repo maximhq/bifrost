@@ -431,7 +431,7 @@ func setMCPLogMetadata(entry *logstore.MCPToolLog, key string, value any) {
 // when stream accumulation didn't already capture it, but cost is (re)computed
 // whenever it is still missing - independent of whether tokens were already
 // parsed, since a streaming error can populate usage without a cost.
-func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostContext, entry *logstore.Log, billed *schemas.BifrostLLMUsage, requestType schemas.RequestType) {
+func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostContext, entry *logstore.Log, billed *schemas.BifrostLLMUsage, requestType schemas.RequestType, routingInfo schemas.RoutingInfo) {
 	if billed == nil {
 		return
 	}
@@ -448,8 +448,14 @@ func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostCont
 		entry.TotalTokens = billed.TotalTokens
 	}
 	if (entry.Cost == nil || billed.Estimation != nil) && p.pricingManager != nil {
-		pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(entry.Provider))
-		if bd := p.pricingManager.CalculateCostBreakdownForUsage(billed, schemas.ModelProvider(entry.Provider), entry.Model, requestType, pricingScopes); bd != nil && bd.TotalCost > 0 {
+		if routingInfo.Provider == "" {
+			routingInfo.Provider = schemas.ModelProvider(entry.Provider)
+		}
+		if routingInfo.Model == "" {
+			routingInfo.Model = entry.Model
+		}
+		pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(routingInfo.Provider))
+		if bd := p.pricingManager.CalculateCostBreakdownForUsage(billed, routingInfo, requestType, pricingScopes); bd != nil && bd.TotalCost > 0 {
 			total := bd.TotalCost
 			entry.Cost = &total
 			// Attach the breakdown to the stored usage so SerializeFields
@@ -2123,8 +2129,10 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		p.captureRequestInput(ctx, req, initialData)
 	}
 
-	// Capture configured logging headers and x-bf-lh-* headers into metadata first
-	initialData.Metadata = mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
+	// Capture configured logging headers and x-bf-lh-* headers into metadata first.
+	// The usage_not_charged marker is settled here, not only in storeOrEnqueueEntry: a request
+	// evicted as idle is persisted from this metadata and its reconcile leaves the column as is.
+	initialData.Metadata = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx), ctx)
 
 	if req.ResponsesRequest != nil && req.ResponsesRequest.GatewaySafeguardReview {
 		initialData.Safeguards = &logstore.LogSafeguards{Requested: true, Await: req.ResponsesRequest.GatewaySafeguardLog}
@@ -2641,7 +2649,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		// processed tokens (carried on BilledUsage). Record cost + tokens so the
 		// logs DB reflects what we were actually billed, mirroring the governance
 		// budget.
-		p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
+		p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType, bifrostErr.ExtraFields.RoutingInfo)
 		p.recordInterruptedJob(entry, bifrostErr)
 		p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
@@ -2700,7 +2708,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			}
 			// A stream error can arrive with a response chunk, bypassing Path A.
 			// Preserve provider-billed usage and the sidecar calls in that case.
-			p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
+			p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType, bifrostErr.ExtraFields.RoutingInfo)
 			p.recordInterruptedJob(entry, bifrostErr)
 			p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		} else if streamResponse == nil {
@@ -3047,7 +3055,7 @@ drainQueue:
 // retrieval by Inject(), or enqueues directly if no traceID is available (Go SDK path).
 // Multiple entries per traceID are supported (e.g. fallback/retry attempts within the same trace).
 func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *logstore.Log, callback func(entry *logstore.Log)) {
-	entry.MetadataParsed = mergeClientDisconnectMetadata(entry.MetadataParsed, ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeClientDisconnectMetadata(entry.MetadataParsed, ctx), ctx)
 	// The row holds the request's usage claim until it reaches the writer queue (see sendLogToQueue).
 	entry.UsageClaim = usageticket.ClaimOf(ctx)
 	entry.UsageClaim.Park()
@@ -3867,7 +3875,7 @@ func (p *LoggerPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	}
 
 	// Capture configured logging headers and x-bf-lh-* headers into metadata
-	entry.MetadataParsed = mergeVirtualKeyMetadata(p.captureLoggingHeaders(ctx), ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
 
 	p.pendingMCPLogsToInject.Store(mcpLogID, entry)
 
@@ -3972,7 +3980,7 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 
 	applyMCPGovernanceFieldsToEntry(ctx, entry)
 	// Governance's PreMCPHook, which stamps the virtual key, runs after ours.
-	entry.MetadataParsed = mergeVirtualKeyMetadata(entry.MetadataParsed, ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(entry.MetadataParsed, ctx), ctx)
 	// Resolved once here, after every pre-hook has run. PreMCPHook captured the arguments with
 	// whatever the context said at the time, and governance's PreMCPHook, which stamps the virtual
 	// key's or project's content decision, runs after ours; a decision that turns content off must

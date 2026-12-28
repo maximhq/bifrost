@@ -28,6 +28,7 @@ import (
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
@@ -385,6 +386,8 @@ type BifrostHTTPServer struct {
 	// path or shutdown is touching it.
 	liveModelRefresherMu   sync.Mutex
 	liveModelRefresherStop func()
+
+	syncConfigMu sync.Mutex // serializes UpdateSyncConfig
 
 	// refreshInFlight coordinates on-demand model refreshes. Distinct keys for
 	// the same provider may refresh concurrently, while an all-keys refresh is
@@ -1689,7 +1692,7 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCache(ctx context.Context, m
 		return
 	}
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscovery(mode, identity, mcpClientID)
-	s.resyncMCPGatewayPerCallerEntries()
+	s.resyncMCPGatewayPerCallerEntries(mode, identity)
 }
 
 // EvictMCPPerUserDiscoveryCacheByMCPClient drops every caller's cached per-user
@@ -1701,18 +1704,19 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context
 		return
 	}
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(mcpClientID)
-	s.resyncMCPGatewayPerCallerEntries()
+	s.resyncMCPGatewayPerCallerEntries("", "")
 }
 
 // resyncMCPGatewayPerCallerEntries registers on the MCP gateway the names a
 // changed per-user discovery added, and drops those no discovery holds any
-// more, off the caller's path: it reads the config store.
-func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
+// more, off the caller's path: it reads the config store. mode and identity
+// name the caller whose discovery changed; an empty identity means every caller's.
+func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries(mode schemas.MCPAuthMode, identity string) {
 	if s.MCPServerHandler == nil {
 		return
 	}
 	go func() {
-		if err := s.MCPServerHandler.ResyncPerCallerEntries(context.Background()); err != nil {
+		if err := s.MCPServerHandler.ResyncPerCallerEntries(context.Background(), mode, identity); err != nil {
 			logger.Warn("failed to update the MCP gateway after a per-user discovery changed: %v", err)
 		}
 	}()
@@ -1727,6 +1731,29 @@ func (s *BifrostHTTPServer) FlushMCPHeaderCredentialCache(ctx context.Context) {
 		return
 	}
 	s.Config.MCPHeadersProvider.FlushCredentialCache()
+}
+
+// ReloadFrameworkConfigFromConfigStore replaces the in-memory framework config with the stored one. A cluster
+// peer calls it before UpdateSyncConfig, which applies whatever config is in memory. It holds FrameworkConfigMu
+// from the read until the swap, so it cannot publish a row older than a save that finished in between.
+func (s *BifrostHTTPServer) ReloadFrameworkConfigFromConfigStore(ctx context.Context) error {
+	if s.Config == nil || s.Config.ConfigStore == nil {
+		return fmt.Errorf("config store not found")
+	}
+	s.Config.FrameworkConfigMu.Lock()
+	defer s.Config.FrameworkConfigMu.Unlock()
+	stored, err := s.Config.ConfigStore.GetFrameworkConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get framework config: %w", err)
+	}
+	if stored == nil {
+		return fmt.Errorf("framework config not found")
+	}
+	_, pricing, _ := lib.ResolveFrameworkPricingConfig(stored, nil)
+	s.Config.Mu.Lock()
+	s.Config.FrameworkConfig = &framework.FrameworkConfig{Pricing: pricing}
+	s.Config.Mu.Unlock()
+	return nil
 }
 
 // ReloadClientConfigFromConfigStore reloads the client config from config store
@@ -1913,11 +1940,14 @@ func (s *BifrostHTTPServer) reloadObservabilityPlugins() {
 	s.TracingMiddleware.SetObservabilityPlugins(observabilityPlugins, s.CollectObservabilityLimits())
 }
 
-// ReloadPricingManager reloads the pricing manager
+// UpdateSyncConfig applies the in-memory framework config to the Bifrost MCP, the live model refresher and the
+// model catalog. Calls run one at a time, so one that read an older config cannot apply it after a newer one.
 func (s *BifrostHTTPServer) UpdateSyncConfig(ctx context.Context) error {
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
 	}
+	s.syncConfigMu.Lock()
+	defer s.syncConfigMu.Unlock()
 	// openapi_url lives in the framework config, so a save that changed it
 	// rebuilds /v1/mcp here; the rebuild is a no-op when nothing it reads changed.
 	s.reloadBifrostMCP(ctx)
@@ -3033,7 +3063,7 @@ func (s *BifrostHTTPServer) virtualKeyCache() handlers.VirtualKeyCache {
 func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlewares ...schemas.BifrostHTTPMiddleware) error {
 	// Initialize WebSocket pool and handler before integrations so it can be wired through
 	s.wsPool = bfws.NewPool(s.Config.WebSocketConfig.Pool)
-	wsResponsesHandler := handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool)
+	wsResponsesHandler := handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool, s.ResolveAccess)
 	wsRealtimeHandler := handlers.NewWSRealtimeHandler(s.Client, s.Config, s.wsPool)
 	s.wsLiveHandler = handlers.NewWSLiveHandler(s.Client, s.Config, s.wsPool)
 	s.wsSpeechHandler = handlers.NewWSSpeechSessionHandler(s.Client, s.Config, s.wsPool)

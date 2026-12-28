@@ -227,10 +227,12 @@ func paritySpecs() []parityLogSpec {
 		// Cluster-governance rows for GetNodeUsageAfter parity.
 		{id: "p9", offsetSec: 20, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
 			cost: f64PtrP(1.0), latency: f64PtrP(90), tokens: [3]int{40, 20, 60},
-			nodeID: strPtrP("pnode"), budgetIDs: strPtrP(`["bud1"]`), rateLimitIDs: strPtrP(`["rl1"]`)},
+			nodeID: strPtrP("pnode"), budgetIDs: strPtrP(`["bud1"]`), rateLimitIDs: strPtrP(`["rl1"]`),
+			metadata: strPtrP(`{"usage_not_charged":true}`)},
 		{id: "p10", offsetSec: 10, object: "chat.completion", provider: "openai", model: "gpt-4o", status: "success",
 			cost: f64PtrP(2.0), latency: f64PtrP(110), tokens: [3]int{80, 40, 120},
-			nodeID: strPtrP("pnode"), budgetIDs: strPtrP(`["bud1","bud2"]`), rateLimitIDs: strPtrP(`["rl1"]`)},
+			nodeID: strPtrP("pnode"), budgetIDs: strPtrP(`["bud1","bud2"]`), rateLimitIDs: strPtrP(`["rl1"]`),
+			metadata: strPtrP(`{"usage_not_charged":"true"}`)},
 		// Enterprise user/AP path: the hierarchy lives in the JSON arrays and the
 		// scalar ids stay NULL, so the dimension readers must fan out. p11 spans
 		// two teams / two customers, p12 a single one, and p13 carries a scalar
@@ -625,9 +627,11 @@ func TestLogStoreParity(t *testing.T) {
 		"cache_direct":          {CacheHitTypes: []string{"direct"}},
 		"cache_semantic":        {CacheHitTypes: []string{"semantic"}},
 		"metadata":              {MetadataFilters: map[string][]string{"env": {"prod"}}},
-		"content_search":        {ContentSearch: "charlie"},
-		"parent_request":        {ParentRequestID: "sess1"},
-		"request_id":            {RequestID: "p4"},
+		// p9 carries the JSON boolean and p10 the string: both must match.
+		"metadata_bool":  {MetadataFilters: map[string][]string{"usage_not_charged": {"true"}}},
+		"content_search": {ContentSearch: "charlie"},
+		"parent_request": {ParentRequestID: "sess1"},
+		"request_id":     {RequestID: "p4"},
 		// An ID lookup is an exact PK match that deliberately ignores the window,
 		// so p4 must come back even though the range excludes its timestamp.
 		"request_id_outside_window": {RequestID: "p4", StartTime: timePtrP(base.Add(-10 * time.Second)), EndTime: timePtrP(base)},

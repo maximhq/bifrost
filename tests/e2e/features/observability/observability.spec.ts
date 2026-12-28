@@ -152,6 +152,56 @@ test.describe('Observability', () => {
         }
       }
     })
+
+    test('should persist OTel metrics max export batch size across reload', async ({ observabilityPage }) => {
+      const page = observabilityPage.page
+      await observabilityPage.selectConnector('otel')
+      await observabilityPage.expandOtelProfile(0)
+
+      // A traces-enabled profile needs a collector URL before it can be saved; a
+      // metrics-only profile hides the input.
+      const collectorInput = page.getByPlaceholder(/otel-collector/i).first()
+      if ((await collectorInput.isVisible().catch(() => false)) && (await collectorInput.inputValue()) === '') {
+        await collectorInput.fill('http://test-otel-collector:4318/v1/traces')
+      }
+
+      await observabilityPage.enableMetricsExport()
+      const metricsInput = page.getByPlaceholder(/v1\/metrics|otel-collector.*metrics/i).first()
+      if ((await metricsInput.inputValue()) === '') {
+        await metricsInput.fill('http://test-otel-collector:4318/v1/metrics')
+      }
+
+      const batchSizeInput = page.getByTestId('otel-metrics-max-export-batch-size-input-0')
+      const originalBatchSize = await batchSizeInput.inputValue()
+      // Differ from the stored value, so the assertion proves the save and not the old value.
+      const newBatchSize = originalBatchSize === '1000' ? '500' : '1000'
+      try {
+        await batchSizeInput.fill(newBatchSize)
+        await observabilityPage.saveConfiguration()
+
+        await page.reload()
+        await observabilityPage.enableMetricsExport()
+        const savedInput = page.getByTestId('otel-metrics-max-export-batch-size-input-0')
+        await expect(savedInput).toHaveValue(newBatchSize)
+
+        // Clearing the field means unset: it shows 0, saves, and comes back as 0.
+        await savedInput.fill('')
+        await expect(savedInput).toHaveValue('0')
+        await observabilityPage.saveConfiguration()
+
+        await page.reload()
+        await observabilityPage.enableMetricsExport()
+        await expect(page.getByTestId('otel-metrics-max-export-batch-size-input-0')).toHaveValue('0')
+      } finally {
+        // Put the profile's batch size back even when the assertion fails.
+        await observabilityPage.enableMetricsExport()
+        const restoreInput = page.getByTestId('otel-metrics-max-export-batch-size-input-0')
+        if ((await restoreInput.inputValue()) !== originalBatchSize) {
+          await restoreInput.fill(originalBatchSize)
+          await observabilityPage.saveConfiguration()
+        }
+      }
+    })
   })
 
   test.describe('Maxim Connector', () => {

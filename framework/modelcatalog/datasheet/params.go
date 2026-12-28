@@ -1,6 +1,7 @@
 package datasheet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -208,10 +209,21 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 	return paramsData, nil
 }
 
+// A listing only needs one nullable capability. Retain it during the existing
+// sheet decode, including nil so a more specific row still masks a family row.
+type parameterRow struct {
+	provider, normalized string
+	reasoning            *bool
+}
+
+func parameterLeaf(model string) string {
+	return model[strings.LastIndexByte(model, '/')+1:]
+}
+
 // applyModelParameters parses the raw model-parameters JSON and updates:
 //   - supportedResponseTypes (per-model normalized output types)
 //   - supportedParams (per-model accepted request parameter names)
-//   - modelParameterKeys (usable row keys, independent of the parameter allowlist)
+//   - parameterRows and qualifiedParameterKeys (independent of the allowlist)
 //   - the provider-utils model capability cache
 //
 // Models with no useful info contribute nothing — the indexes are wholly
@@ -227,10 +239,12 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		s.paramsSheet = paramsData
 		s.mu.Unlock()
 	}
+	upstream := paramsData
 	paramsData, overrideOnly := s.withParamsEntryOverrides(paramsData)
 	newResponseTypes := make(map[string][]string, len(paramsData))
 	newParamsIndex := make(map[string][]string, len(paramsData))
-	newModelKeys := make([]string, 0, len(paramsData))
+	rows := make(map[string]parameterRow, len(paramsData))
+	qualified := make(map[string][]string)
 	applied := 0
 
 	for model, rawData := range paramsData {
@@ -244,12 +258,28 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 			}
 			continue
 		}
-		// A zero-value record contributes nothing to any index, and
-		// LoadModelCapabilities rejects it later anyway. Counting it would let a
-		// feed of empty rows clear the capability cache with nothing to refill it.
-		if !IsEmptyModelCapabilities(&caps) {
+		provider := gjson.GetBytes(rawData, "provider")
+		usable := !IsEmptyModelCapabilities(&caps)
+		// A provider-specific patch can delete the last capability on a row
+		// shared by Bedrock and Mantle. Index the upstream row for listings
+		// and apply only the requesting provider's patch at lookup time.
+		original, exists := upstream[model]
+		sourceProvider, reasoning := provider, caps.SupportsReasoning
+		sourceUsable := exists && usable
+		if exists && overrideOnly != nil && !bytes.Equal(original, rawData) {
+			var source schemas.ModelCapabilities
+			sourceUsable = json.Unmarshal(original, &source) == nil && !IsEmptyModelCapabilities(&source)
+			sourceProvider, reasoning = gjson.GetBytes(original, "provider"), source.SupportsReasoning
+		}
+		if sourceUsable {
+			name := sourceProvider.String()
+			rows[model] = parameterRow{provider: name, normalized: normalizeProvider(name), reasoning: reasoning}
+		}
+		if usable || sourceUsable {
 			applied++
-			newModelKeys = append(newModelKeys, model)
+			if leaf := parameterLeaf(model); leaf != model {
+				qualified[leaf] = append(qualified[leaf], model)
+			}
 		}
 
 		outputs := make([]string, 0, len(caps.SupportedEndpoints))
@@ -267,7 +297,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		// Backfill text_completion when the pricing catalog has a row for it
 		// even though supported_endpoints didn't mention /completions.
 		if !slices.Contains(outputs, "text_completion") {
-			if provider := gjson.GetBytes(rawData, "provider"); provider.Exists() {
+			if provider.Exists() {
 				key := makeKeyNormalized(model, normalizeProvider(provider.String()), normalizeRequestType(schemas.TextCompletionRequest))
 				s.mu.RLock()
 				_, ok := s.pricingData[key]
@@ -302,11 +332,23 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		return applied
 	}
 
+	// Prefer plain provider/model over regional and vendor paths. Resolve
+	// ties once here so even a large listing never scans or sorts the sheet.
+	for _, keys := range qualified {
+		slices.SortFunc(keys, func(a, b string) int {
+			if n := strings.Count(a, "/") - strings.Count(b, "/"); n != 0 {
+				return n
+			}
+			return strings.Compare(a, b)
+		})
+	}
+
 	s.mu.Lock()
 	s.supportedResponseTypes = newResponseTypes
 	s.supportedParams = newParamsIndex
 	s.paramsOverrideOnly = overrideOnly
-	s.modelParameterKeys = newModelKeys
+	s.parameterRows = rows
+	s.qualifiedParameterKeys = qualified
 	s.mu.Unlock()
 
 	// Anything cached against the previous sheet — records and "no such model"
@@ -467,49 +509,70 @@ func (s *Store) customParamsRow(model string) *configstoreTables.TableModelParam
 // "openrouter/moonshotai/kimi-k2.5"). Suffix matches are sorted so
 // resolution is deterministic when multiple qualified keys exist.
 func (s *Store) modelParameterCandidates(model string) []string {
-	candidates := []string{model}
-	add := func(c string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var candidates []string
+	s.visitParameterKeysLocked(model, func(c string) bool {
 		if c != "" && !slices.Contains(candidates, c) {
 			candidates = append(candidates, c)
 		}
-	}
+		return false
+	})
+	return candidates
+}
 
+// Stop at the first match for in-memory lookups. Database callers collect
+// distinct keys before releasing the lock and doing any I/O.
+func (s *Store) visitParameterKeysLocked(model string, visit func(string) bool) {
 	bare := model
 	for {
+		if visit(bare) {
+			return
+		}
 		_, stripped := schemas.ParseModelString(bare, "")
 		if stripped == bare {
 			break
 		}
-		add(stripped)
 		bare = stripped
 	}
 
-	add(s.BaseModelName(model))
+	if base := s.baseModelNameUnsafe(model); base != bare && base != "" && visit(base) {
+		return
+	}
+	for _, key := range s.qualifiedParameterKeys[parameterLeaf(bare)] {
+		if len(key) > len(bare) && key[len(key)-len(bare)-1] == '/' && strings.HasSuffix(key, bare) && visit(key) {
+			return
+		}
+	}
+}
 
-	suffix := "/" + bare
-	var qualified []string
+// ModelListReasoning mirrors LoadModelCapabilities' provider and candidate
+// precedence without a database read or an entry in the inference cache.
+func (s *Store) ModelListReasoning(provider schemas.ModelProvider, model string) (bool, bool) {
+	var supported *bool
+	var matched string
 	s.mu.RLock()
-	// A usable capability record can have no accepted request parameters.
-	// Discover it by row identity rather than membership in the allowlist.
-	for _, key := range s.modelParameterKeys {
-		if strings.HasSuffix(key, suffix) {
-			qualified = append(qualified, key)
+	s.visitParameterKeysLocked(model, func(key string) bool {
+		row, ok := s.parameterRows[key]
+		if ok && row.provider != "" && (row.provider == string(provider) || row.normalized == string(provider)) {
+			supported, matched = row.reasoning, key
+			return true
 		}
-	}
-	s.mu.RUnlock()
-	// Fewest path segments first, so the plain "azure/gpt-5.1-chat" is preferred
-	// over regional and vendor-path variants like "azure/eu/gpt-5.1-chat" — a
-	// caller naming the bare model means the plain row. Ties break
-	// lexicographically so resolution is the same on every pod.
-	slices.SortFunc(qualified, func(a, b string) int {
-		if n := strings.Count(a, "/") - strings.Count(b, "/"); n != 0 {
-			return n
-		}
-		return strings.Compare(a, b)
+		return false
 	})
-	for _, key := range qualified {
-		add(key)
+	s.mu.RUnlock()
+	// A provider-specific override can also target an alias or a model
+	// whose bare row belongs to a different provider.
+	if p, ok := s.paramsPatchFor(string(provider), model, matched); ok {
+		for i := len(p.patches) - 1; i >= 0; i-- {
+			if raw, present := p.patches[i]["supports_reasoning"]; present {
+				value, set := raw.(bool)
+				return value, set
+			}
+		}
 	}
-
-	return candidates
+	if supported == nil {
+		return false, false
+	}
+	return *supported, true
 }

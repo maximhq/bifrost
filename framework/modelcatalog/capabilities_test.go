@@ -2,13 +2,54 @@ package modelcatalog
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
-
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/lrucache"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 )
+
+func largeModelList(t testing.TB) (*ModelCatalog, *int, *schemas.BifrostListModelsResponse) {
+	t.Helper()
+	mc, calls := capabilityTestCatalog(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
+	mc.datasheet = datasheet.NewTestStore(nil)
+	mc.installCapabilityResolver()
+	t.Cleanup(func() { providerUtils.SetCapabilityResolver(nil) })
+	list := &schemas.BifrostListModelsResponse{Data: make([]schemas.Model, capabilityCacheSize+1)}
+	for i := range list.Data {
+		list.Data[i].ID = fmt.Sprintf("openai/model-%d", i)
+	}
+	return mc, calls, list
+}
+
+func TestListModelsPreservesInferenceCache(t *testing.T) {
+	mc, calls, list := largeModelList(t)
+	mc.GetModelCapabilities(schemas.OpenAI, "gpt-4o-mini")
+	for range 2 {
+		if got := gemini.ToGeminiListModelsResponse(list); len(got.Models) != len(list.Data) {
+			t.Fatalf("got %d models, want %d", len(got.Models), len(list.Data))
+		}
+	}
+	if *calls != 1 {
+		t.Errorf("listing models triggered %d individual capability loads", *calls-1)
+	}
+	before := *calls
+	mc.GetModelCapabilities(schemas.OpenAI, "gpt-4o-mini")
+	if *calls != before {
+		t.Error("listing models evicted a cached inference record")
+	}
+}
+
+func BenchmarkListModelsThinking(b *testing.B) {
+	_, _, list := largeModelList(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		gemini.ToGeminiListModelsResponse(list)
+	}
+}
 
 // capabilityTestCatalog builds a catalog whose capability lookups are served by
 // load instead of the datasheet, so cache behaviour can be exercised without a
@@ -199,7 +240,8 @@ func TestCleanup_ClearsGlobalCapabilityResolver(t *testing.T) {
 	mc.loadCapabilities = func(schemas.ModelProvider, string) (*schemas.ModelCapabilities, error) {
 		return &schemas.ModelCapabilities{SupportsFastMode: &yes}, nil
 	}
-	providerUtils.SetCapabilityResolver(mc.GetModelCapabilities)
+	mc.datasheet = datasheet.NewTestStore(nil)
+	mc.installCapabilityResolver()
 	t.Cleanup(func() { providerUtils.SetCapabilityResolver(nil) })
 
 	if got := providerUtils.CapabilitiesFor(schemas.Anthropic, "claude-opus-5"); got == nil {

@@ -647,6 +647,7 @@ export interface CustomProviderConfig {
 // OpenAIConfig holds OpenAI-specific provider configuration.
 export interface OpenAIConfig {
 	disable_store?: boolean;
+	exclude_chatgpt_passthrough_from_limits?: boolean;
 }
 
 // CacheControlInjectionPoint names one place to add a cache breakpoint.
@@ -994,6 +995,9 @@ export interface CoreConfig {
 	enforce_auth_on_inference: boolean;
 	dual_credential_conflict_behavior?: "error" | "prefer_vk" | "prefer_idp";
 	safeguards_classifier?: SafeguardsClassifier | null;
+	// Thresholds for gateway review, 1 to 100; null or unset means 50.
+	safeguards_classifier_threshold?: number | null;
+	safeguards_reviewer_threshold?: number | null;
 	extra_fields_placement?: "body" | "headers";
 	allowed_origins: string[];
 	allowed_headers: string[];
