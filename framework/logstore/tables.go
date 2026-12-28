@@ -3372,6 +3372,18 @@ type NodeUsageWindows struct {
 	Tokens                  map[string]int64
 	Requests                map[string]int64
 	ExcludeCachedReadTokens map[string]bool
+
+	// OnLimitUsage, when set, is called once for every limit counter a row was charged to, after all rows are read. It
+	// changes nothing itself: the caller decides which windows the usage counts in.
+	OnLimitUsage func(ref schemas.LimitRef, usage LoggedUsage)
+}
+
+// LoggedUsage is what one log row used.
+type LoggedUsage struct {
+	Timestamp        time.Time
+	Cost             float64
+	Tokens           int64
+	CachedReadTokens int64
 }
 
 // NodeUsageCursor identifies the last log row included in a node usage scan.

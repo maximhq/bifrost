@@ -1290,7 +1290,8 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // resource and dimension before aggregation; excluded rows still advance the cursor.
 // A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
 // its cached read tokens, never below zero; the cached read column is selected only
-// when that set is non-empty.
+// when that set is non-empty or windows.OnLimitUsage is set, which also selects the
+// row's limit refs and receives each of them.
 func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
@@ -1301,8 +1302,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
-	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when
-	// some rate limit leaves cached reads out.
+	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when some rate
+	// limit leaves cached reads out or the caller charges limits, which adds the row's refs.
 	type cachedReadLogRow struct {
 		ID           string    `gorm:"column:id"`
 		Timestamp    time.Time `gorm:"column:timestamp"`
@@ -1312,6 +1313,7 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		CachedReads  int64     `gorm:"column:cached_read_tokens"`
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
+		LimitRefs    *string   `gorm:"column:limit_refs"`
 	}
 
 	query := s.db.WithContext(ctx).Model(&Log{}).
@@ -1419,13 +1421,17 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 	}
 
 	// The cached read column is scanned only when some rate limit leaves cached
-	// reads out, so a scan with none reads and allocates what it did without it.
+	// reads out or the caller charges limits, so a scan with none reads and allocates what it did without it.
 	// Either way each scanned row is added once, with no second copy of the result.
 	rowCount := 0
-	if len(windows.ExcludeCachedReadTokens) > 0 {
+	if len(windows.ExcludeCachedReadTokens) > 0 || windows.OnLimitUsage != nil {
+		columns := "id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids"
+		if windows.OnLimitUsage != nil {
+			columns += ", limit_refs"
+		}
 		var withReads []cachedReadLogRow
 		if err := query.
-			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Select(columns).
 			Order(orderBy).
 			Find(&withReads).Error; err != nil {
 			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
@@ -1434,6 +1440,20 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 			r := &withReads[i]
 			row := logRow{ID: r.ID, Timestamp: r.Timestamp, IncNumber: r.IncNumber, Cost: r.Cost, TotalTokens: r.TotalTokens, BudgetIDs: r.BudgetIDs, RateLimitIDs: r.RateLimitIDs}
 			addRow(&row, r.CachedReads)
+			if windows.OnLimitUsage == nil || r.LimitRefs == nil {
+				continue
+			}
+			var refs schemas.LimitRefs
+			if err := refs.Scan(*r.LimitRefs); err != nil {
+				s.logger.Warn(fmt.Sprintf("logstore: skipping malformed limit_refs JSON in node usage aggregate: %s", err))
+				continue
+			}
+			// A ref named twice is charged once, as a repeated budget ID is.
+			for n, ref := range refs {
+				if !slices.Contains(refs[:n], ref) {
+					windows.OnLimitUsage(ref, LoggedUsage{Timestamp: r.Timestamp, Cost: r.Cost, Tokens: r.TotalTokens, CachedReadTokens: r.CachedReads})
+				}
+			}
 		}
 		rowCount = len(withReads)
 	} else {

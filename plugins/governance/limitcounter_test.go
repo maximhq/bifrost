@@ -536,6 +536,43 @@ func TestALimitThatLeavesCachedReadsOutChargesTheRest(t *testing.T) {
 	require.Equal(t, DecisionTokenLimited, decision)
 }
 
+// A request known only from its log counts under the counters, and for the amounts, a charge of it changes.
+// Looking them up changes nothing.
+func TestALoggedRequestCountsAsItsChargeDid(t *testing.T) {
+	now := time.Now()
+	ana := assignmentRef("ana")
+	for _, exclude := range []bool{false, true} {
+		store := newStandaloneStore(t)
+		store.SetConsumerStart(func(consumerType, consumerID string) (time.Time, bool) {
+			return now.Add(-time.Hour), consumerType == ana.ConsumerType && consumerID == ana.ConsumerID
+		})
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l", ExcludeCachedReadTokens: exclude},
+			configstoreTables.TableLimitWindow{ID: "day", ResetPeriod: "1d", MaxTokens: schemas.Ptr(int64(1000)), CreatedAt: now.Add(-50 * time.Hour)},
+			configstoreTables.TableLimitWindow{ID: "month", ResetPeriod: "1M", MaxCost: schemas.Ptr(10.0), CreatedAt: now.Add(-50 * time.Hour)})
+		holdCounter(store, CounterKey{WindowID: "day"}, CounterState{TotalUsage: CounterUsage{Cost: 9}, Start: now.Add(-50 * time.Hour).UnixNano()})
+		used := CounterUsage{Cost: 0.5, Tokens: 100, Requests: 1}
+		for _, ref := range []schemas.LimitRef{{ID: "l"}, ana, assignmentRef("gone")} {
+			want := make(map[CounterKey]CounterState)
+			store.EachCounterCharged(ref, used, 30, func(key CounterKey, st CounterState, charge CounterUsage) {
+				st.TotalUsage.add(charge)
+				want[key] = st
+			})
+			before := store.limitCounters.Len()
+			store.ChargeLimits(withUsageSettlement(t.Context(), now, 30), limitsFor(ref), used)
+			if ref.ConsumerID == "gone" {
+				require.Empty(t, want)
+				require.Equal(t, before, store.limitCounters.Len())
+				continue
+			}
+			require.Len(t, want, 2)
+			for key, st := range want {
+				require.Equal(t, st, counterOf(t, store, key.WindowID, ref), "exclude=%t %s", exclude, key.WindowID)
+			}
+		}
+		store.EachCounterCharged(schemas.LimitRef{ID: "gone"}, used, 0, func(CounterKey, CounterState, CounterUsage) { t.Error("a limit that is gone") })
+	}
+}
+
 // TestConcurrentChargesAndResetsLoseNoUsage charges two consumers of one window from many goroutines
 // while its first periods are swept, and checks that every charge is counted once.
 func TestConcurrentChargesAndResetsLoseNoUsage(t *testing.T) {
