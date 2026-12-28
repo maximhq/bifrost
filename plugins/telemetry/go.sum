@@ -174,6 +174,8 @@ github.com/go-openapi/go-yaml v0.0.6 h1:iwKZdgCoDaT6jxxI9qZDdgTRGA+I90Ot1GfN6qoX
 github.com/go-openapi/go-yaml v0.0.6/go.mod h1:pMsk2S5aHNgshYGvdTf81EYxO8xarehl354saIqGtRc=
 github.com/go-openapi/go-yaml v0.0.7 h1:oWPSFiInRH+3XzufIkwP3C5G/QQwaLj/MrikOdD19Xs=
 github.com/go-openapi/go-yaml v0.0.7/go.mod h1:pMsk2S5aHNgshYGvdTf81EYxO8xarehl354saIqGtRc=
+github.com/go-openapi/go-yaml v0.1.0 h1:FUqolEKcMPrkKOAvs3J9Z8qRyroBxtMUzjJrGXVAmUA=
+github.com/go-openapi/go-yaml v0.1.0/go.mod h1:mXzaOvuSQKeA0ck2L0YO+tlGIwxX6ruuYKoWf/W0OKg=
 github.com/go-openapi/jsonpointer v1.0.0 h1:kR9tHqY0CtZaOPVFm622dPVNhrvYpwr4uCxgL3h1H8s=
 github.com/go-openapi/jsonpointer v1.0.0/go.mod h1:Z3rw7dWu1p9IgitXCFamSlA5lmDiklEB6vkaxcNZW5Y=
 github.com/go-openapi/jsonpointer v1.0.2 h1:NbW7xT2b+l7x+JefiPGDsZWsrLk1ogrz4AHK1TTzMt8=
@@ -282,6 +284,7 @@ github.com/go-openapi/testify/enable/yaml/v2 v2.9.0 h1:lmv2n0blEITzQJs2LUffNaJud
 github.com/go-openapi/testify/v2 v2.7.0 h1:bycOreEj6wfBvijg3YFogZ/sFjTCDmQnwSodSzHa3X8=
 github.com/go-openapi/testify/v2 v2.7.0/go.mod h1:SgsVHtfooshd0tublTtJ50FPKhujf47YRqauXXOUxfw=
 github.com/go-openapi/testify/v2 v2.9.0 h1:X2gpUXz8bLQdeaXm+SHwbdl5T/YoecPEM3YQYmSXL0A=
+github.com/go-openapi/testify/v2 v2.9.1 h1:sbhEDmel9hAIuGkjuXpxxbdpZvRzaLmpN1YFer5/NPw=
 github.com/go-openapi/validate v0.26.5 h1:Vm02dSmhevDx/4v4m8KAtMwffHGfq9wRLqICeebE/D4=
 github.com/go-openapi/validate v0.26.5/go.mod h1:2VVi2kpxSvInv/OOI6echOcYddydjXOxJvkHQ5VsoZw=
 github.com/go-openapi/validate v1.0.1 h1:Z337eNvBb5KhZiKtjBKfpk2ZHPI8otENKyp/I60XVos=
