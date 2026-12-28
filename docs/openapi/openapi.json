@@ -141142,7 +141142,7 @@
             "description": "The question's decision kind"
           },
           "value": {
-            "description": "The decided value. A number in [0,1] for `noul`, an option string for `choice`, a numeric rubric score for `score`, the box's edges for `box`, the spans for `locate`.",
+            "description": "The decided value. A number in [0,1] for `noul`, an option string for `choice`, a numeric rubric score for `score`, the box's edges for `box`. Null for `locate`, whose answer is in `spans`.",
             "oneOf": [
               {
                 "type": "number"
@@ -141175,38 +141175,7 @@
                 }
               },
               {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "description": "One match of a locate answer",
-                  "required": [
-                    "text",
-                    "start",
-                    "end"
-                  ],
-                  "properties": {
-                    "text": {
-                      "type": "string",
-                      "description": "The matched text, verbatim"
-                    },
-                    "start": {
-                      "type": "integer",
-                      "description": "Offset of the span's first character in the input, in Unicode characters"
-                    },
-                    "end": {
-                      "type": "integer",
-                      "description": "Offset after the span's last character, in Unicode characters"
-                    },
-                    "score": {
-                      "type": "number",
-                      "description": "The model's certainty for the span"
-                    },
-                    "search_result": {
-                      "type": "integer",
-                      "description": "Perplexity `web_grounding` only. Set when the span was found in search evidence, as the index of that result in `search_results`. `text`, `start`, and `end` then refer to its `snippet`"
-                    }
-                  }
-                }
+                "type": "null"
               }
             ]
           },

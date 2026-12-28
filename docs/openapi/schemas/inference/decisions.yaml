@@ -740,14 +740,12 @@ DecisionMapAnswer:
       enum: [noul, choice, score, box, locate]
       description: The question's decision kind
     value:
-      description: The decided value. A number in [0,1] for `noul`, an option string for `choice`, a numeric rubric score for `score`, the box's edges for `box`, the spans for `locate`.
+      description: The decided value. A number in [0,1] for `noul`, an option string for `choice`, a numeric rubric score for `score`, the box's edges for `box`. Null for `locate`, whose answer is in `spans`.
       oneOf:
         - type: number
         - type: string
         - $ref: '#/DecisionBox'
-        - type: array
-          items:
-            $ref: '#/DecisionSpan'
+        - type: 'null'
     spans:
       type: array
       description: The matching spans for `locate`, empty when nothing matches

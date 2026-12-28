@@ -1357,8 +1357,8 @@ func TestPrepareDecisionRequestLocate(t *testing.T) {
 	assert.Equal(t, "O2: 2L nasal cannula", *req.Input.Text)
 }
 
-// TestToDecisionMapFormResponseLocate pins the map-form locate answer: the spans as
-// its value and under "spans", with no match kept as an empty list.
+// TestToDecisionMapFormResponseLocate pins the map-form locate answer: the spans
+// under "spans" only, with no match kept as an empty list.
 func TestToDecisionMapFormResponseLocate(t *testing.T) {
 	spans := []schemas.DecisionSpan{{Text: "2L nasal cannula", Start: 4, End: 20, Score: schemas.Ptr(0.97)}}
 	empty := []schemas.DecisionSpan{}
@@ -1368,10 +1368,10 @@ func TestToDecisionMapFormResponseLocate(t *testing.T) {
 	}})
 	wire, err := schemas.Marshal(resp.Answers["value"])
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"kind":"locate","value":[{"text":"2L nasal cannula","start":4,"end":20,"score":0.97}],"spans":[{"text":"2L nasal cannula","start":4,"end":20,"score":0.97}]}`, string(wire))
+	assert.JSONEq(t, `{"kind":"locate","value":null,"spans":[{"text":"2L nasal cannula","start":4,"end":20,"score":0.97}]}`, string(wire))
 	wire, err = schemas.Marshal(resp.Answers["none"])
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"kind":"locate","value":[],"spans":[]}`, string(wire))
+	assert.JSONEq(t, `{"kind":"locate","value":null,"spans":[]}`, string(wire))
 }
 
 // TestToDecisionMapFormResponseSearchResults pins that the map form carries web search

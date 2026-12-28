@@ -360,4 +360,6 @@ The response keys answers by question name, each with a `kind` and a `value`:
 }
 ```
 
+A `locate` answer has its matches in `spans`, and its `value` is `null`.
+
 Bifrost treats a body as the map form when `questions` is an object keyed by name instead of a list. A `state` sent alongside `input` is ignored.

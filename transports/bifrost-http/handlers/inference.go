@@ -1681,9 +1681,9 @@ type DecisionMapFormResponse struct {
 }
 
 // DecisionMapAnswer is one answer of a map-form response. Value is the noul
-// probability, the chosen option, the score, the box, or a locate answer's
-// spans; a refusal has no value. A locate answer also carries its spans under
-// "spans", the key Perplexity's own response uses.
+// probability, the chosen option, the score, or the box; a refusal has no
+// value, nor has a locate answer, whose spans are under "spans", the key
+// Perplexity's own response uses.
 type DecisionMapAnswer struct {
 	Kind          string                   `json:"kind"`
 	Value         interface{}              `json:"value"`
@@ -1730,7 +1730,6 @@ func toDecisionMapFormResponse(resp *schemas.BifrostDecisionResponse) *DecisionM
 		case native.Box != nil:
 			answer.Value = *native.Box
 		case native.Spans != nil:
-			answer.Value = *native.Spans
 			answer.Spans = native.Spans
 		}
 		answers[name] = answer
