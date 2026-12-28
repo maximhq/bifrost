@@ -6616,6 +6616,16 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		}
 	}
 
+	// closeToolCallTurn flushes the tool calls of the assistant turn a tool output ends.
+	// Reasoning still buffered arrived after those calls and belongs to the same turn, so it
+	// goes out after them; with no turn being built it stays buffered.
+	closeToolCallTurn := func() {
+		if currentAssistantMessage != nil && len(pendingToolCalls) > 0 {
+			queuePendingReasoning()
+		}
+		flushPendingToolCallsWithTracking()
+	}
+
 	trimIndex := len(bifrostMessages)
 	if isRequestMessage && ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) == false {
 		for trimIndex > 0 {
@@ -6868,8 +6878,8 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			}
 
 		case schemas.ResponsesMessageTypeFunctionCallOutput:
-			// Flush any pending tool calls first before processing tool results (with tracking)
-			flushPendingToolCallsWithTracking()
+			// Close the assistant turn before processing tool results (with tracking)
+			closeToolCallTurn()
 
 			// Accumulate tool result blocks - they will be merged into a single user message
 			// This is required because Anthropic/Bedrock expect all tool results for parallel
@@ -7120,8 +7130,8 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			}
 
 		case schemas.ResponsesMessageTypeComputerCallOutput:
-			// Flush any pending tool calls first before processing tool results (with tracking)
-			flushPendingToolCallsWithTracking()
+			// Close the assistant turn before processing tool results (with tracking)
+			closeToolCallTurn()
 
 			// Accumulate computer call output with other tool results
 			computerResultBlock := convertBifrostComputerCallOutputToAnthropicToolResultBlock(&msg)
@@ -7140,7 +7150,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			schemas.ResponsesMessageTypeShellCallOutput,
 			schemas.ResponsesMessageTypeApplyPatchCallOutput,
 			schemas.ResponsesMessageTypeCustomToolCallOutput:
-			flushPendingToolCallsWithTracking()
+			closeToolCallTurn()
 
 			// Held until the next flush so a later function_call_output still leads the turn.
 			toolOutputMsg := convertBifrostToolOutputToAnthropicMessage(&msg)
@@ -7162,8 +7172,8 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 	// A response can end in thinking (a max_tokens stop after the model thought), and that
 	// reasoning has no later item to join. It goes out last, after every committed block, so
-	// the response keeps what the model produced in order. A request leaves it out: a
-	// replayed turn may not end in thinking.
+	// the response keeps what the model produced in order. A request leaves it out: the
+	// input may not end in thinking.
 	if !isRequestMessage && len(pendingReasoningContentBlocks) > 0 {
 		anthropicMessages = append(anthropicMessages, AnthropicMessage{
 			Role:    AnthropicMessageRoleAssistant,

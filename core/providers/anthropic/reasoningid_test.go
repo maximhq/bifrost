@@ -771,6 +771,92 @@ func TestInterleavedThinkingOutputToChatMessagesAttachesRunsToFlushingMessage(t 
 	}
 }
 
+// replayAfterResponse converts a non-streaming response, replays its output between a user
+// message and the items that follow it, and returns the labels of each assistant message the
+// Anthropic request carries.
+func replayAfterResponse(t *testing.T, model string, content []AnthropicContentBlock, after ...schemas.ResponsesMessage) [][]string {
+	t.Helper()
+	ctx := &schemas.BifrostContext{}
+	resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: model, Content: content}
+	input := []schemas.ResponsesMessage{{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")},
+	}}
+	input = append(input, resp.ToBifrostResponsesResponse(ctx).Output...)
+	input = append(input, after...)
+	out, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: model, Input: input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turns [][]string
+	for _, m := range out.Messages {
+		if m.Role == AnthropicMessageRoleAssistant {
+			turns = append(turns, blockLabels(m.Content.ContentBlocks))
+		}
+	}
+	return turns
+}
+
+// toolOutputItem is the item a client sends back for a tool call.
+func toolOutputItem(itemType schemas.ResponsesMessageType, callID string) schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		Type: schemas.Ptr(itemType),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr(callID),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+		},
+	}
+}
+
+// Thinking can close a turn that called tools. The tool result ends that turn, so the
+// thinking stays in it after the calls, whichever kind of tool result ends it.
+func TestToAnthropicResponsesRequestKeepsThinkingBeforeToolResult(t *testing.T) {
+	th := func(sig string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("t"), Signature: schemas.Ptr(sig)}
+	}
+	tool := AnthropicContentBlock{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr("toolu_0"), Name: schemas.Ptr("get_weather"), Input: []byte(`{}`)}
+	computer := AnthropicContentBlock{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr("toolu_0"), Name: schemas.Ptr("computer"), Input: []byte(`{"action":"screenshot"}`)}
+	functionOutput := toolOutputItem(schemas.ResponsesMessageTypeFunctionCallOutput, "toolu_0")
+	computerOutput := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeComputerCallOutput),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr("toolu_0"),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesComputerToolCallOutput: &schemas.ResponsesComputerToolCallOutputData{
+				Type: "computer_screenshot", ImageURL: schemas.Ptr("data:image/png;base64,aGk="),
+			}},
+		},
+	}
+	closing := []AnthropicContentBlock{th("sig-A"), tool, th("sig-B")}
+	kept := [][]string{{"thinking:sig-A", "tool:toolu_0", "thinking:sig-B"}}
+	for _, model := range []string{"glm-5", "claude-opus-5-5"} {
+		for _, tc := range []struct {
+			name    string
+			content []AnthropicContentBlock
+			after   []schemas.ResponsesMessage
+			want    [][]string
+		}{
+			{"function output", closing, []schemas.ResponsesMessage{functionOutput}, kept},
+			{"computer output", []AnthropicContentBlock{th("sig-A"), computer, th("sig-B")}, []schemas.ResponsesMessage{computerOutput}, kept},
+			{"custom tool output first", closing, []schemas.ResponsesMessage{toolOutputItem(schemas.ResponsesMessageTypeCustomToolCallOutput, "call_custom"), functionOutput}, kept},
+			{"nothing pending", []AnthropicContentBlock{th("sig-A"), tool}, []schemas.ResponsesMessage{functionOutput}, [][]string{{"thinking:sig-A", "tool:toolu_0"}}},
+			// Nothing ends the turn, and a request may not end in thinking.
+			{"thinking ends the input", closing, nil, [][]string{{"thinking:sig-A", "tool:toolu_0"}}},
+			{"thinking after the result ends the input", []AnthropicContentBlock{th("sig-A"), tool}, []schemas.ResponsesMessage{functionOutput, {
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("t"), Signature: schemas.Ptr("sig-C")},
+				}},
+			}}, [][]string{{"thinking:sig-A", "tool:toolu_0"}}},
+		} {
+			t.Run(model+"/"+tc.name, func(t *testing.T) {
+				if got := replayAfterResponse(t, model, tc.content, tc.after...); !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("assistant messages:\n got  %v\n want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 // A thinking run can close the turn. The Responses->Chat fallback has no later assistant
 // message to attach it to, so it must stay on the last one rather than disappear.
 func TestInterleavedThinkingOutputToChatMessagesKeepsClosingRun(t *testing.T) {

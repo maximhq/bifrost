@@ -5213,23 +5213,23 @@ func TestUserMessageBetweenParallelToolResultsFollowsTheResults(t *testing.T) {
 					t.Fatalf("tool_use %s is not answered in the next message: %s", id, wire)
 				}
 			}
-			foundUser, foundThinking := false, false
+			foundUser := false
 			for _, m := range msgs[turn+1:] {
 				for _, b := range m.Content.ContentBlocks {
 					if m.Role == AnthropicMessageRoleUser && b.Text != nil && *b.Text == "attached file content" {
 						foundUser = true
-					}
-					if m.Role == AnthropicMessageRoleAssistant && b.Type == AnthropicContentBlockTypeThinking &&
-						b.Thinking != nil && *b.Thinking == "Both files are needed." && !foundUser {
-						foundThinking = true
 					}
 				}
 			}
 			if !foundUser {
 				t.Fatalf("the user message between the results was dropped: %s", wire)
 			}
-			if tc.wantThinking && !foundThinking {
-				t.Fatalf("the reasoning item must reach the wire as an assistant thinking block ahead of the held user content: %s", wire)
+			if tc.wantThinking {
+				blocks := msgs[turn].Content.ContentBlocks
+				last := blocks[len(blocks)-1]
+				if last.Type != AnthropicContentBlockTypeThinking || last.Thinking == nil || *last.Thinking != "Both files are needed." {
+					t.Fatalf("the reasoning item must stay in the turn after its tool calls: %s", wire)
+				}
 			}
 		})
 	}
