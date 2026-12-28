@@ -1005,7 +1005,6 @@
 			"allRoutesAllowed": "Todas as rotas permitidas",
 			"noRoutesSelected": "Nenhuma rota selecionada",
 			"deletedRoute": "Rota excluída",
-			"routeCount_zero": "0 rotas",
 			"routeCount_one": "{{count}} rota",
 			"routeCount_other": "{{count}} rotas"
 		}

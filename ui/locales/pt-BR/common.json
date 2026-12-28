@@ -253,7 +253,6 @@
 	},
 	"trialBanner": {
 		"expired": "Sua avaliação do Bifrost Enterprise expirou. <link0>Fale conosco</link0> se precisar de ajuda.",
-		"expiresIn_zero": "Sua avaliação do Bifrost Enterprise expira em {{count}} dias. <link0>Fale conosco</link0> se precisar de ajuda.",
 		"expiresIn_one": "Sua avaliação do Bifrost Enterprise expira em {{count}} dia. <link0>Fale conosco</link0> se precisar de ajuda.",
 		"expiresIn_other": "Sua avaliação do Bifrost Enterprise expira em {{count}} dias. <link0>Fale conosco</link0> se precisar de ajuda.",
 		"expiredSubject": "Preciso de ajuda com minha avaliação enterprise expirada",

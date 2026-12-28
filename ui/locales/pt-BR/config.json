@@ -1134,7 +1134,6 @@
 			"reads": "Ler configuração",
 			"readsHelp": "Provedores, chaves virtuais, equipes, orçamentos, roteadores de modelos e o restante.",
 			"alwaysOn": "Sempre ativado",
-			"size_zero": "0 ferramentas · ~{{tokens}} tokens",
 			"size_one": "{{count}} ferramenta · ~{{tokens}} tokens",
 			"size_other": "{{count}} ferramentas · ~{{tokens}} tokens",
 			"kinds": {
@@ -1500,7 +1499,6 @@
 			"description": "Cada operação vira uma rota. As rotas importadas substituem a lista atual; revise os preços antes de salvar.",
 			"urlHint": "O Bifrost busca o documento uma vez para ler as operações; nem o documento nem a URL são armazenados.",
 			"untitled": "Documento sem título",
-			"routeCount_zero": "{{count}} rotas",
 			"routeCount_one": "{{count}} rota",
 			"routeCount_other": "{{count}} rotas",
 			"partial": "Parcial",
@@ -1508,7 +1506,6 @@
 			"noServer": "Nenhum servidor listado; mantenha a URL base que você definiu no relay.",
 			"authSuggestion": "Sugestão de autenticação: {{type}}",
 			"import": "Importar",
-			"importCount_zero": "Importar {{count}} rotas",
 			"importCount_one": "Importar {{count}} rota",
 			"importCount_other": "Importar {{count}} rotas",
 			"docEmpty": "O documento está vazio",

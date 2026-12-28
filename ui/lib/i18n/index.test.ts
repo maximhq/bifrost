@@ -85,13 +85,13 @@ describe("Portuguese variants", () => {
 		expect(label()).not.toBe(european);
 	});
 
-	// CLDR puts 0 in the `one` category for pt-BR, so these read "0 ferramenta" without a `_zero` form.
-	it("uses the _zero form for a count of zero in pt-BR and keeps the singular for one", async () => {
+	// CLDR puts 0 in the `one` category for pt-BR, which would read "0 ferramenta".
+	it("reads a count of zero in the plural in pt-BR and keeps the singular for one", async () => {
 		const { changeLocale, ensureNamespaces, i18nReady, default: i18n } = await loadI18n();
 		await i18nReady;
 		await changeLocale("pt-BR");
-		// mcp and config are lazy: a language switch only loads the eager namespaces.
-		await ensureNamespaces(["mcp", "config"]);
+		// mcp, config and models are lazy: a language switch only loads the eager namespaces.
+		await ensureNamespaces(["mcp", "config", "models"]);
 		expect(i18n.t("trialBanner.expiresIn", { ns: "common", count: 0 })).toContain("expira em 0 dias.");
 		expect(i18n.t("trialBanner.expiresIn", { ns: "common", count: 1 })).toContain("expira em 1 dia.");
 		expect(i18n.t("multiSelect.announce.found", { ns: "common", count: 0, query: "x" })).toBe('Nenhuma opção encontrada para "x"');
@@ -102,6 +102,19 @@ describe("Portuguese variants", () => {
 		expect(i18n.t("relays.openapiImport.routeCount", { ns: "config", count: 1 })).toBe("1 rota");
 		expect(i18n.t("relays.openapiImport.importCount", { ns: "config", count: 0 })).toBe("Importar 0 rotas");
 		expect(i18n.t("relays.openapiImport.importCount", { ns: "config", count: 1 })).toBe("Importar 1 rota");
+		expect(i18n.t("skillsRepo.fileCount", { ns: "config", count: 0 })).toBe("<count>0</count> arquivos");
+		expect(i18n.t("skillsRepo.fileCount", { ns: "config", count: 1 })).toBe("<count>1</count> arquivo");
+		expect(i18n.t("registry.toast.toolsRefreshedDesc", { ns: "mcp", name: "x", count: 0 })).toBe("O cliente x agora expõe 0 ferramentas.");
+		expect(i18n.t("routing.complexityUi.phraseCount", { ns: "models", count: 0 })).toBe("0 frases");
+		expect(i18n.t("warp.history.messages", { ns: "shell", count: 0 })).toBe("0 mensagens");
+	});
+
+	it("leaves zero in the singular for a language that reads it that way", async () => {
+		const { changeLocale, ensureNamespaces, i18nReady, default: i18n } = await loadI18n();
+		await i18nReady;
+		await changeLocale("fr");
+		await ensureNamespaces(["mcp"]);
+		expect(i18n.t("openapi.preview.toolCount", { ns: "mcp", count: 0 })).toBe("0 outil");
 	});
 
 	// Deleting a team or a customer keeps its virtual keys, so the warning must not say the keys are removed.
