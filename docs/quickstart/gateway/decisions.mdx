@@ -26,7 +26,7 @@ Write models as `provider/model` to pick the provider explicitly. Switching prov
 | [OpenAI](/providers/supported-providers/openai#15-decisions) | `openai/gpt-6-luna` | `/v1/decisions`, or `/openai/v1/decisions` (OpenAI's native API) | Yes |
 | [OpenRouter](/providers/supported-providers/openrouter#decisions) | `openrouter/~typesafe/jev-latest` | `/v1/decisions` | Depends on the model |
 | [Cloudflare](/providers/supported-providers/cloudflare#4-decisions) | `cloudflare/clef`, `cloudflare/clef-flash`, `cloudflare/clef-omni` | `/v1/decisions` | Yes |
-| [Perplexity](/providers/supported-providers/perplexity#3-decisions) | `perplexity/pplx-decider-v1.1-27b`, `perplexity/pplx-decider-v1-27b` | `/v1/decisions` | Yes |
+| [Perplexity](/providers/supported-providers/perplexity#3-decisions) | `perplexity/pplx-decider-v1.3`, `perplexity/pplx-decider-v1.1-27b`, `perplexity/pplx-decider-v1-27b` | `/v1/decisions` | Yes |
 | [Baseten](/providers/supported-providers/baseten#6-decisions) | `baseten/decision-models/baseten-joey-2b-latest`, `baseten/decision-models/baseten-elephant-9b-latest`, `baseten/decision-models/baseten-mammoth-27b-latest` | `/v1/decisions` | Yes, inline |
 | [Gemini](/providers/supported-providers/gemini#12-decisions) | `gemini/gemini-decision-1` | `/v1/decisions` | Yes, plus audio, video, and PDF [files](#files) |
 | [Fireworks](/providers/supported-providers/fireworks#5-decisions-rune) | `fireworks/accounts/fireworks/models/rune` | `/v1/decisions` | No |
@@ -231,7 +231,7 @@ Page numbers start at 1 and include both endpoints. Omit `processing` to keep Ge
 
 | Field | Meaning |
 |-------|---------|
-| `type` | `predicate`: probability that a statement is true. `choice`: which option fits. `score`: a level on an ordered scale (may fall between levels). `box`: where the instructions' subject is in an image (TypeSafe Jev 1.14: `jev-preview`, `jev-1.14.0`) |
+| `type` | `predicate`: probability that a statement is true. `choice`: which option fits. `score`: a level on an ordered scale (may fall between levels). `box`: where the instructions' subject is in an image (TypeSafe Jev 1.14: `jev-preview`, `jev-1.14.0`). `locate`: which spans of a text input match the instructions ([Perplexity](/providers/supported-providers/perplexity#locate): `pplx-decider-v1.3`, `pplx-decider-flash-v1.3`) |
 | `name` | Optional. Echoed on the answer so you can match it up |
 | `instructions` | A string, or structured data (object or array): sent as is to System One models, as JSON text to OpenAI |
 | `criteria` | Predicate only, optional: what `true` and `false` mean. Appended to the instructions for models without a criteria field |
@@ -278,7 +278,7 @@ Provider-only fields, such as Laya's `min_confidence`, go at the top level of th
 }
 ```
 
-There is one answer per question, in question order, with the question's `type`. A box answer carries `box`: its `top`, `bottom`, `left`, and `right` edges, each a fraction from 0 to 1 of the image measured from its top-left. `confidence`, `probabilities`, and `legend` appear when the model supplies them. A model that declines a question answers it with `"type": "refusal"`.
+There is one answer per question, in question order, with the question's `type`. A box answer carries `box`: its `top`, `bottom`, `left`, and `right` edges, each a fraction from 0 to 1 of the image measured from its top-left. A locate answer carries `spans`: each match's `text`, its `start` and `end` in the input (Unicode character offsets, `end` exclusive), and its `score`. `spans` is `[]` when nothing matches. `confidence`, `probabilities`, and `legend` appear when the model supplies them. A model that declines a question answers it with `"type": "refusal"`.
 
 ### Provider-Specific Fields
 
@@ -289,6 +289,8 @@ Some providers return extra fields. They appear only when that provider supplies
 | Laya | Answer | `answer_confidence` (calibrated probability of the reported answer), `action`, and, when `min_confidence` is set, `abstention` (`passed`, `abstained`, or `unevaluated`), `abstention_threshold`, `low_confidence` |
 | Laya | Response | `routing`: the checkpoint that answered and why |
 | Laya | `usage` | `state_tokens`, `state_tokens_dropped`, `truncated`, `truncated_questions` |
+| Perplexity | Response | `search_results`: the web results read in [`web_grounding` mode](/providers/supported-providers/perplexity#web-grounding) |
+| Perplexity | Locate span | `search_result`: index into `search_results` of the result the span was found in |
 
 ## Fallbacks
 

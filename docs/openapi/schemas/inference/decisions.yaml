@@ -420,8 +420,8 @@ DecisionQuestion:
   properties:
     type:
       type: string
-      enum: [predicate, choice, score, box]
-      description: How the question is decided. `predicate` yields the probability a condition is true (Typesafe's `noul`), `choice` one of the choices, `score` a probability-weighted level index that may fall between levels, `box` the edges of a box around the instructions' subject in an image (Typesafe Jev 1.14).
+      enum: [predicate, choice, score, box, locate]
+      description: How the question is decided. `predicate` yields the probability a condition is true (Typesafe's `noul`), `choice` one of the choices, `score` a probability-weighted level index that may fall between levels, `box` the edges of a box around the instructions' subject in an image (Typesafe Jev 1.14), `locate` the spans of a text input that match the instructions (Perplexity's v1.3 deciders).
     name:
       type: string
       description: Optional name; the answer carries it back
@@ -520,6 +520,11 @@ DecisionResponse:
     routing:
       type: object
       description: Laya only. The checkpoint that answered and why, passed through untouched
+    search_results:
+      type: array
+      description: Perplexity `web_grounding` only. The web results the model read, empty when none were found
+      items:
+        $ref: './chat.yaml#/PerplexitySearchResult'
 
 DecisionAnswer:
   type: object
@@ -546,6 +551,11 @@ DecisionAnswer:
       description: Score answers. Probability-weighted level index
     box:
       $ref: '#/DecisionBox'
+    spans:
+      type: array
+      description: Locate answers. The matching spans, empty when nothing matches
+      items:
+        $ref: '#/DecisionSpan'
     probabilities:
       type: array
       description: Distribution over choices or levels, in question order, when supplied
@@ -601,6 +611,27 @@ DecisionBox:
     right:
       type: number
 
+DecisionSpan:
+  type: object
+  description: One match of a locate answer
+  required: [text, start, end]
+  properties:
+    text:
+      type: string
+      description: The matched text, verbatim
+    start:
+      type: integer
+      description: Offset of the span's first character in the input, in Unicode characters
+    end:
+      type: integer
+      description: Offset after the span's last character, in Unicode characters
+    score:
+      type: number
+      description: The model's certainty for the span
+    search_result:
+      type: integer
+      description: Perplexity `web_grounding` only. Set when the span was found in search evidence, as the index of that result in `search_results`. `text`, `start`, and `end` then refer to its `snippet`
+
 DecisionMapFormRequest:
   type: object
   deprecated: true
@@ -642,8 +673,8 @@ DecisionMapQuestion:
   properties:
     kind:
       type: string
-      enum: [noul, choice, score, box]
-      description: How the question is decided. `noul` yields a probability between 0 and 1, `choice` yields one option from the criteria, `score` yields a numeric rubric score including fractions, `box` yields the edges of a box around the instructions' subject in an image (Typesafe Jev 1.14).
+      enum: [noul, choice, score, box, locate]
+      description: How the question is decided. `noul` yields a probability between 0 and 1, `choice` yields one option from the criteria, `score` yields a numeric rubric score including fractions, `box` yields the edges of a box around the instructions' subject in an image (Typesafe Jev 1.14), `locate` yields the spans of a text state that match the instructions (Perplexity's v1.3 deciders).
     instructions:
       description: Instructions for this question. A string, or structured data preserved losslessly.
       oneOf:
@@ -657,7 +688,7 @@ DecisionMapQuestion:
         Applicable criteria. Optional `true`/`false` descriptions for `noul`; a
         required map of option to description for `choice` (at most 255 options);
         a required ordered array of 2-10 level descriptions for `score`; none
-        for `box`.
+        for `box` or `locate`.
       oneOf:
         - type: object
           additionalProperties:
@@ -692,6 +723,11 @@ DecisionMapFormResponse:
     routing:
       type: object
       description: Laya only. The checkpoint that answered and why, passed through untouched
+    search_results:
+      type: array
+      description: Perplexity `web_grounding` only. The web results the model read, empty when none were found
+      items:
+        $ref: './chat.yaml#/PerplexitySearchResult'
 
 DecisionMapAnswer:
   type: object
@@ -701,14 +737,22 @@ DecisionMapAnswer:
   properties:
     kind:
       type: string
-      enum: [noul, choice, score, box]
+      enum: [noul, choice, score, box, locate]
       description: The question's decision kind
     value:
-      description: The decided value. A number in [0,1] for `noul`, an option string for `choice`, a numeric rubric score for `score`, the box's edges for `box`.
+      description: The decided value. A number in [0,1] for `noul`, an option string for `choice`, a numeric rubric score for `score`, the box's edges for `box`, the spans for `locate`.
       oneOf:
         - type: number
         - type: string
         - $ref: '#/DecisionBox'
+        - type: array
+          items:
+            $ref: '#/DecisionSpan'
+    spans:
+      type: array
+      description: The matching spans for `locate`, empty when nothing matches
+      items:
+        $ref: '#/DecisionSpan'
     confidence:
       type: number
       description: Model confidence for this answer, when supplied
