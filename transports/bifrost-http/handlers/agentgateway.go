@@ -641,6 +641,9 @@ func (h *AgentGatewayHandler) listHistory(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		sanitizeAgentLogOperations(result.Logs)
+		for i := range result.Logs {
+			h.showOperationLimitIDs(&result.Logs[i])
+		}
 		SendJSON(ctx, result)
 		return
 	}
@@ -651,6 +654,7 @@ func (h *AgentGatewayHandler) listHistory(ctx *fasthttp.RequestCtx) {
 	}
 	for i := range result.Logs {
 		result.Logs[i].Input = sanitizeAgentHistoryPayload(result.Logs[i].Input)
+		showLimitIDs(h.config.LiveStore, result.Logs[i].LimitRefs, &result.Logs[i].BudgetIDs, &result.Logs[i].RateLimitIDs)
 	}
 	SendJSON(ctx, result)
 }
@@ -794,6 +798,7 @@ func (h *AgentGatewayHandler) getHistoryEntry(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		sanitizeAgentLogOperation(operation)
+		h.showOperationLimitIDs(operation)
 		SendJSON(ctx, operation)
 		return
 	}
@@ -807,7 +812,17 @@ func (h *AgentGatewayHandler) getHistoryEntry(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	detail := newSanitizedAgentLogDetail(entry)
+	showLimitIDs(h.config.LiveStore, detail.LimitRefs, &detail.BudgetIDs, &detail.RateLimitIDs)
 	SendJSON(ctx, detail)
+}
+
+// showOperationLimitIDs names the limits a request operation and each of its events were charged to (showLimitIDs).
+func (h *AgentGatewayHandler) showOperationLimitIDs(operation *logstore.AgentLogOperation) {
+	showLimitIDs(h.config.LiveStore, operation.LimitRefs, &operation.BudgetIDs, &operation.RateLimitIDs)
+	for i := range operation.Events {
+		event := &operation.Events[i]
+		showLimitIDs(h.config.LiveStore, event.LimitRefs, &event.BudgetIDs, &event.RateLimitIDs)
+	}
 }
 
 func newSanitizedAgentLogDetail(entry *logstore.AgentLog) logstore.AgentLogDetail {

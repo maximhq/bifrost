@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -414,6 +415,133 @@ func TestLogRowsFromBeforeRoutersReadAsTheirRouter(t *testing.T) {
 	var one row
 	require.NoError(t, json.Unmarshal(serveLogs(t, "/api/logs/req-1002", h.getLogByID, "id", "req-1002").Response.Body(), &one))
 	require.Equal(t, [2]string{"tier-simple", "Medium tier"}, [2]string{one.ModelRouterID, one.ModelRouterName}, "one log reads the same")
+}
+
+// storedLogManager reads logs and MCP logs from a log store, as the logging plugin's manager does.
+type storedLogManager struct {
+	dashboardLogManager
+	store logstore.LogStore
+}
+
+// GetLog implements LogManager.
+func (m *storedLogManager) GetLog(ctx context.Context, id string) (*logstore.Log, error) {
+	return m.store.FindByID(ctx, id)
+}
+
+// GetMCPToolLog implements LogManager.
+func (m *storedLogManager) GetMCPToolLog(ctx context.Context, id string) (*logstore.MCPToolLog, error) {
+	return m.store.FindMCPToolLog(ctx, id)
+}
+
+// SearchMCPToolLogs implements LogManager.
+func (m *storedLogManager) SearchMCPToolLogs(ctx context.Context, filters *logstore.MCPToolLogSearchFilters, pagination *logstore.PaginationOptions) (*logstore.MCPToolLogSearchResult, error) {
+	return m.store.SearchMCPToolLogs(ctx, *filters, *pagination)
+}
+
+// TestLogAnswersNameTheLimitsARowWasChargedTo checks every answer of the four kinds of logs: a row names the windows of
+// its limits that cap cost as budget_ids and the limits that cap tokens or requests as rate_limit_ids, once each however
+// many consumers it counted for, keeps the IDs it stored from before limits had windows, and leaves out a limit that is
+// gone. The stored row stays as it was, since usage is rebuilt from it.
+func TestLogAnswersNameTheLimitsARowWasChargedTo(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	config := libtest.Config(t, nil, nil)
+	store, err := logstore.NewLogStore(ctx, &logstore.Config{Enabled: true, Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")}}, &mockLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	config.LogsStore = store
+
+	now := time.Now().UTC()
+	db := config.ConfigStore.DB()
+	for _, id := range []string{"both", "cost", "rate"} {
+		require.NoError(t, db.Create(&tables.TableLimit{ID: id, Scope: tables.LimitScopeTeam, ScopeID: new(id), CreatedAt: now, UpdatedAt: now}).Error)
+	}
+	require.NoError(t, db.Create([]tables.TableLimitWindow{
+		{ID: "w-month", LimitID: "both", ResetPeriod: "1M", MaxCost: new(5.0), MaxTokens: new(int64(7)), CreatedAt: now},
+		{ID: "w-day", LimitID: "both", ResetPeriod: "1d", MaxCost: new(1.0), CreatedAt: now},
+		{ID: "w-cost", LimitID: "cost", ResetPeriod: "1M", MaxCost: new(5.0), CreatedAt: now},
+		{ID: "w-rate", LimitID: "rate", ResetPeriod: "1h", MaxRequests: new(int64(7)), CreatedAt: now},
+	}).Error)
+	err = config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindLimit, ID: "both"}, {Kind: livestore.KindLimit, ID: "cost"}, {Kind: livestore.KindLimit, ID: "rate"}})
+	require.NoError(t, err)
+
+	refs := schemas.LimitRefs{{ID: "both"}, {ID: "both", ConsumerType: "seat", ConsumerID: "alice"}, {ID: "cost"}, {ID: "gone"}, {ID: "rate"}}
+	old := schemas.LimitRefs{{ID: "cost"}}
+	type named struct {
+		ID           string   `json:"id"`
+		BudgetIDs    []string `json:"budget_ids"`
+		RateLimitIDs []string `json:"rate_limit_ids"`
+		Events       []named  `json:"events"`
+	}
+	want := map[string]named{
+		"new":    {BudgetIDs: []string{"w-day", "w-month", "w-cost"}, RateLimitIDs: []string{"both", "rate"}},
+		"old":    {BudgetIDs: []string{"b-1"}, RateLimitIDs: []string{"r-1"}},
+		"mixed":  {BudgetIDs: []string{"b-1", "w-cost"}, RateLimitIDs: []string{"r-1"}},
+		"nobody": {},
+	}
+	rows := map[string]struct {
+		refs              schemas.LimitRefs
+		budgets, rateLims []string
+	}{"new": {refs: refs}, "old": {nil, []string{"b-1"}, []string{"r-1"}}, "mixed": {old, []string{"b-1"}, []string{"r-1"}}, "nobody": {}}
+	var mcp []*logstore.MCPToolLog
+	var relays []*logstore.RelayLog
+	var llm []*logstore.Log
+	for id, row := range rows {
+		llm = append(llm, &logstore.Log{ID: id, Timestamp: now, CreatedAt: now, Status: "success", Object: "chat.completion", LimitRefs: row.refs, BudgetIDsParsed: row.budgets, RateLimitIDsParsed: row.rateLims})
+		mcp = append(mcp, &logstore.MCPToolLog{ID: id, Timestamp: now, CreatedAt: now, Status: "success", ToolName: "search", LimitRefs: row.refs, BudgetIDsParsed: row.budgets, RateLimitIDsParsed: row.rateLims})
+		relays = append(relays, &logstore.RelayLog{ID: id, RequestID: id, Timestamp: now, RelayName: "docs", Status: logstore.RelayLogStatusSuccess, LimitRefs: row.refs, BudgetIDsParsed: row.budgets, RateLimitIDsParsed: row.rateLims})
+		for _, kind := range []string{"request", "event"} {
+			entry := &logstore.AgentLog{ID: id, Timestamp: now, CreatedAt: now, RecordKind: kind, Operation: "message/send", Status: "success", AgentName: "helper", RequestID: id, LimitRefs: row.refs, BudgetIDsParsed: row.budgets, RateLimitIDsParsed: row.rateLims}
+			if kind == "event" {
+				entry.ID += "-event"
+			}
+			_, err := store.BatchCreateAgentLogsIfNotExists(ctx, []*logstore.AgentLog{entry})
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, llm))
+	require.NoError(t, store.BatchCreateMCPToolLogsIfNotExists(ctx, mcp))
+	_, err = store.BatchCreateRelayLogsIfNotExists(ctx, relays)
+	require.NoError(t, err)
+
+	logs := &LoggingHandler{logManager: &storedLogManager{store: store}, redactedKeysResolver: noRedactedKeys{}, config: config}
+	relay := &RelaysHandler{config: config}
+	agents := &AgentGatewayHandler{config: config}
+	check := func(route string, got named) {
+		t.Helper()
+		w := want[strings.TrimSuffix(got.ID, "-event")]
+		require.Equal(t, w.BudgetIDs, got.BudgetIDs, "%s %s", route, got.ID)
+		require.Equal(t, w.RateLimitIDs, got.RateLimitIDs, "%s %s", route, got.ID)
+	}
+	for route, serve := range map[string]fasthttp.RequestHandler{
+		"/api/mcp-logs": logs.getMCPLogs, "/api/relay-logs": relay.searchLogs, "/api/agents/history?record_kinds=request": agents.listHistory,
+		"/api/agents/history?hydrate=true&record_kinds=request": agents.listHistory,
+	} {
+		var page struct{ Logs []named }
+		require.NoError(t, json.Unmarshal(serveLogs(t, route, serve).Response.Body(), &page))
+		require.GreaterOrEqual(t, len(page.Logs), len(want), route)
+		for _, got := range page.Logs {
+			check(route, got)
+			require.Equal(t, strings.Contains(route, "hydrate"), len(got.Events) == 1, route)
+			for _, event := range got.Events {
+				check(route, event)
+			}
+		}
+	}
+	for id := range want {
+		for route, serve := range map[string]fasthttp.RequestHandler{
+			"/api/logs/": logs.getLogByID, "/api/mcp-logs/": logs.getMCPLogByID, "/api/relay-logs/": relay.getLog, "/api/agents/history/": agents.getHistoryEntry, "/api/agents/history/x?hydrate=true": agents.getHistoryEntry,
+		} {
+			var got named
+			require.NoError(t, json.Unmarshal(serveLogs(t, route, serve, "id", id).Response.Body(), &got))
+			require.Equal(t, id, got.ID, route)
+			check(route, got)
+		}
+		stored, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, rows[id].budgets, stored.BudgetIDsParsed, "the row is not written back")
+		require.Equal(t, rows[id].refs, stored.LimitRefs)
+	}
 }
 
 func TestParseComplexityFilters(t *testing.T) {

@@ -1393,6 +1393,7 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 		log.VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 	}
 	readRuleRowAsRouter(h.liveStore(), log)
+	showLimitIDs(h.liveStore(), log.LimitRefs, &log.BudgetIDsParsed, &log.RateLimitIDsParsed)
 
 	SendJSON(ctx, log)
 }
@@ -2461,6 +2462,37 @@ func readRuleRowAsRouter(live *livestore.Store, log *logstore.Log) {
 		id, _ = live.Views.RouterRankingGroups().Resolve(id)
 	}
 	log.ModelRouterID, log.ModelRouterName = &id, &name
+}
+
+// showLimitIDs names the limits a log row was charged to as its answer always has: a window that caps cost by the
+// window's ID in budgets, and a limit that caps tokens or requests by the limit's ID in rateLimits, the IDs the limits'
+// own answers show. What the row stored itself, as one from before limits had windows did, comes first and stays. A
+// limit deleted since is not named. It fills the row for the response only: usage is charged and rebuilt from what a
+// row stores, so a filled row is never written or counted.
+func showLimitIDs(live *livestore.Store, refs schemas.LimitRefs, budgets, rateLimits *[]string) {
+	if live == nil {
+		return
+	}
+	add := func(ids *[]string, id string) {
+		if !slices.Contains(*ids, id) {
+			*ids = append(*ids, id)
+		}
+	}
+	for _, ref := range refs {
+		limit, ok := live.Collections.Limits.Get(ref.ID)
+		if !ok {
+			continue
+		}
+		for i := range limit.Windows {
+			w := &limit.Windows[i]
+			if w.MaxCost != nil {
+				add(budgets, w.ID)
+			}
+			if w.MaxTokens != nil || w.MaxRequests != nil {
+				add(rateLimits, limit.ID)
+			}
+		}
+	}
 }
 
 // rankModelRouters shares the scoped log manager between the HTTP and Warp
@@ -3848,6 +3880,7 @@ func (h *LoggingHandler) getMCPLogs(ctx *fasthttp.RequestCtx) {
 		if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
+		showLimitIDs(h.liveStore(), log.LimitRefs, &result.Logs[i].BudgetIDsParsed, &result.Logs[i].RateLimitIDsParsed)
 	}
 	if h.mcpContentWithheld(ctx) {
 		for i := range result.Logs {
@@ -3890,6 +3923,7 @@ func (h *LoggingHandler) getMCPLogByID(ctx *fasthttp.RequestCtx) {
 		redactedVirtualKeys := h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
 		log.VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 	}
+	showLimitIDs(h.liveStore(), log.LimitRefs, &log.BudgetIDsParsed, &log.RateLimitIDsParsed)
 
 	SendJSON(ctx, log)
 }
