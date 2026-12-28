@@ -121,7 +121,7 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	// A server may apply a content coding even though the request names none. The
 	// caller wants the resource, so the coding is removed as the body is read, with the
 	// same size limit on the encoded body and on the decoded resource.
-	contentEncoding := resp.Header.Get("Content-Encoding")
+	contentEncoding := fetchedContentEncoding(resp.Header)
 	body, err := decodeFetchedReader(resp.Body, contentEncoding, maxBytes)
 	if err != nil {
 		if errors.Is(err, errFetchedBodyTooLarge) {
@@ -142,6 +142,24 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	return mediaType, base64.StdEncoding.EncodeToString(body), nil
 }
 
+// fetchedContentEncoding returns the content codings in header as one comma-separated list.
+// When header holds several Content-Encoding lines they are joined in the order given, which is
+// the order the codings were applied; one line, the common case, is returned as it is with no
+// allocation. The fetch client parses responses with fasthttp, which keeps only the last
+// Content-Encoding line it reads, so a response that spreads its codings over several lines
+// reaches this helper as that last line alone and is not decoded end to end. The comma form on
+// one line is.
+func fetchedContentEncoding(header http.Header) string {
+	values := header.Values("Content-Encoding")
+	switch len(values) {
+	case 0:
+		return ""
+	case 1:
+		return values[0]
+	}
+	return strings.Join(values, ", ")
+}
+
 // errFetchedBodyTooLarge reports a resource whose decoded form exceeds the fetch limit.
 var errFetchedBodyTooLarge = errors.New("decoded resource exceeds the fetch limit")
 
@@ -158,6 +176,8 @@ type limitReader struct {
 	exceeded  bool
 }
 
+// Read passes through up to the remaining byte budget and fails with errFetchedBodyTooLarge
+// once a byte past the limit arrives.
 func (w *limitReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -190,7 +210,22 @@ func (w *limitReader) Read(p []byte) (int, error) {
 // codings may be stacked. It accepts the codings
 // CheckAndDecodeBody does (gzip, deflate, br, zstd); an unsupported coding is an error
 // rather than a body returned still encoded.
+//
+// A body with no coding is read with one bounded read and no decoder state, so the common
+// case costs what a plain bounded read costs. Time O(body bytes) per layer; space O(maxBytes).
 func decodeFetchedReader(r io.Reader, contentEncoding string, maxBytes int64) ([]byte, error) {
+	contentEncoding = strings.ToLower(strings.TrimSpace(contentEncoding))
+	if contentEncoding == "" || contentEncoding == "identity" {
+		body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(body)) > maxBytes {
+			return nil, errFetchedBodyTooLarge
+		}
+		return body, nil
+	}
+
 	wire := &limitReader{r: r, remaining: maxBytes}
 	readBounded := func(src io.Reader) ([]byte, error) {
 		decoded, err := io.ReadAll(io.LimitReader(src, maxBytes+1))
@@ -204,11 +239,6 @@ func decodeFetchedReader(r io.Reader, contentEncoding string, maxBytes int64) ([
 			return nil, errFetchedBodyTooLarge
 		}
 		return decoded, nil
-	}
-
-	contentEncoding = strings.ToLower(strings.TrimSpace(contentEncoding))
-	if contentEncoding == "" || contentEncoding == "identity" {
-		return readBounded(wire)
 	}
 
 	// Every coding is checked before any byte is read: an unsupported coding is refused
