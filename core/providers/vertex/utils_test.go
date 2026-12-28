@@ -2511,10 +2511,9 @@ func TestVertexPassthroughStreamIgnoresCallerEncoding(t *testing.T) {
 		require.Nil(t, chunk.BifrostError)
 		require.NotNil(t, chunk.BifrostPassthroughResponse)
 		assert.NotContains(t, chunk.Headers, "Content-Encoding")
+		assert.Nil(t, usage, "a chunk before the final one carries usage")
+		usage = chunk.PassthroughUsage
 		body = append(body, chunk.Body...)
-		if chunk.PassthroughUsage != nil {
-			usage = chunk.PassthroughUsage
-		}
 	}
 	assert.Equal(t, []string{"identity"}, <-acceptEncoding, "Accept-Encoding the upstream received")
 	assert.Equal(t, sse, string(body))
