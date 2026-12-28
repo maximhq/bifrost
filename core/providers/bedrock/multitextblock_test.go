@@ -271,6 +271,115 @@ func TestToBifrostChatResponse_EmptyContentAndStopReason(t *testing.T) {
 	}
 }
 
+// Defaulting an empty turn's content and finish_reason must not drop its
+// token accounting: Converse reports usage on the same response, and
+// ToBifrostChatResponse maps it onto the chat surface (inputTokens ->
+// prompt_tokens, outputTokens -> completion_tokens, totalTokens ->
+// total_tokens), folding cache read/write tokens back into prompt_tokens
+// because Converse excludes them from inputTokens. This pins that mapping
+// for the empty-content turn this change defaults, so usage stays non-empty
+// and correct there, not only on ordinary text turns.
+func TestToBifrostChatResponse_EmptyContentKeepsUsage(t *testing.T) {
+	tests := []struct {
+		name           string
+		raw            string
+		wantPrompt     int
+		wantCompletion int
+		wantTotal      int
+		wantCacheRead  int
+		wantCacheWrite int
+		wantWrite5m    int
+		wantWrite1h    int
+	}{
+		{
+			name:           "empty content and empty stop reason with usage",
+			raw:            `{"output":{"message":{"role":"assistant","content":[]}},"stopReason":"","usage":{"inputTokens":11,"outputTokens":7,"totalTokens":18}}`,
+			wantPrompt:     11,
+			wantCompletion: 7,
+			wantTotal:      18,
+		},
+		{
+			name:           "missing output with cached usage",
+			raw:            `{"stopReason":"","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":42,"cacheReadInputTokens":20,"cacheWriteInputTokens":7,"cacheDetails":[{"inputTokens":4,"ttl":"5m"},{"inputTokens":3,"ttl":"1h"}]}}`,
+			wantPrompt:     37, // 10 input + 20 cache read + 7 cache write
+			wantCompletion: 5,
+			wantTotal:      42,
+			wantCacheRead:  20,
+			wantCacheWrite: 7,
+			wantWrite5m:    4,
+			wantWrite1h:    3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var resp BedrockConverseResponse
+			if err := sonic.Unmarshal([]byte(tt.raw), &resp); err != nil {
+				t.Fatalf("unmarshal fixture: %v", err)
+			}
+			if resp.Usage == nil {
+				t.Fatal("fixture lost its usage on unmarshal")
+			}
+
+			bifrostResp, err := resp.ToBifrostChatResponse(context.Background(), "global.anthropic.claude-opus-4-7")
+			if err != nil {
+				t.Fatalf("ToBifrostChatResponse: %v", err)
+			}
+			if bifrostResp.Usage == nil {
+				t.Fatal("usage is nil, want the Converse usage mapped onto the chat response")
+			}
+			usage := bifrostResp.Usage
+			if usage.PromptTokens != tt.wantPrompt || usage.CompletionTokens != tt.wantCompletion || usage.TotalTokens != tt.wantTotal {
+				t.Errorf("usage = prompt %d, completion %d, total %d; want prompt %d, completion %d, total %d",
+					usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
+					tt.wantPrompt, tt.wantCompletion, tt.wantTotal)
+			}
+			if tt.wantCacheRead == 0 && tt.wantCacheWrite == 0 {
+				if usage.PromptTokensDetails != nil {
+					t.Errorf("prompt token details = %+v, want none without cached tokens", usage.PromptTokensDetails)
+				}
+			} else {
+				details := usage.PromptTokensDetails
+				if details == nil {
+					t.Fatal("prompt token details missing for cached usage")
+				}
+				if details.CachedReadTokens != tt.wantCacheRead || details.CachedWriteTokens != tt.wantCacheWrite {
+					t.Errorf("cached tokens = read %d, write %d; want read %d, write %d",
+						details.CachedReadTokens, details.CachedWriteTokens, tt.wantCacheRead, tt.wantCacheWrite)
+				}
+				if details.CachedWriteTokenDetails == nil {
+					t.Fatal("cached write token details missing")
+				}
+				if details.CachedWriteTokenDetails.CachedWriteTokens5m != tt.wantWrite5m ||
+					details.CachedWriteTokenDetails.CachedWriteTokens1h != tt.wantWrite1h {
+					t.Errorf("cached write breakdown = 5m %d, 1h %d; want 5m %d, 1h %d",
+						details.CachedWriteTokenDetails.CachedWriteTokens5m,
+						details.CachedWriteTokenDetails.CachedWriteTokens1h,
+						tt.wantWrite5m, tt.wantWrite1h)
+				}
+			}
+
+			out, err := sonic.Marshal(bifrostResp)
+			if err != nil {
+				t.Fatalf("marshal response: %v", err)
+			}
+			wire := gjson.GetBytes(out, "usage")
+			if !wire.Exists() || wire.Type == gjson.Null {
+				t.Fatalf("wire usage missing or null: %s", out)
+			}
+			if got := wire.Get("prompt_tokens").Int(); got != int64(tt.wantPrompt) {
+				t.Errorf("wire usage.prompt_tokens = %d, want %d: %s", got, tt.wantPrompt, out)
+			}
+			if got := wire.Get("completion_tokens").Int(); got != int64(tt.wantCompletion) {
+				t.Errorf("wire usage.completion_tokens = %d, want %d: %s", got, tt.wantCompletion, out)
+			}
+			if got := wire.Get("total_tokens").Int(); got != int64(tt.wantTotal) {
+				t.Errorf("wire usage.total_tokens = %d, want %d: %s", got, tt.wantTotal, out)
+			}
+		})
+	}
+}
+
 // BenchmarkToBifrostChatResponseEmptyContent measures the Converse -> chat
 // conversion for an ordinary text turn against the empty-content turns whose
 // content and finish_reason are defaulted, so the cost of the defaulting on
