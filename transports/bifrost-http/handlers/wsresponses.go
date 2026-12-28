@@ -322,9 +322,17 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		}
 	}
 
+	// Every selection on this turn, and the pin check, uses only the keys the virtual key allows
+	// for the routed target: the native path selects its key before any PreLLMHook publishes them.
+	narrowToRecordedSessionKeys(bifrostCtx, bifrostReq.Provider, bifrostReq.Model)
+
 	// Pin after routing: the session key is per provider, so it must be validated against
 	// the provider and model this turn will actually hit.
-	h.pinSessionKey(bifrostCtx, session, bifrostReq)
+	if refusal := h.pinSessionKey(bifrostCtx, session, bifrostReq); refusal != nil {
+		cancel()
+		writeWSError(session, *refusal.StatusCode, *refusal.Error.Type, refusal.Error.Message)
+		return
+	}
 
 	// Rewrite the raw event for upstream: strip provider/ prefix from model,
 	// apply store override. The original bytes contain the bifrost-format model
@@ -350,22 +358,28 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 // it, and clients such as Codex replay those items on every turn, so a turn that rotates to a key
 // in another organization fails with invalid_encrypted_content. The pin is the explicit key id,
 // which both the native path and the HTTP bridge honor. A caller's own key pin wins, and a pinned
-// key that has left the pool is dropped so the turn selects a key as usual.
-func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) {
+// key that has left the pool is dropped so the turn selects a key as usual. A pinned key the
+// virtual key no longer allows for this turn's target is not dropped: the turn is refused with the
+// returned error, so it never moves to another key in silence. Returns nil when the turn may go on.
+func (h *WSResponsesHandler) pinSessionKey(ctx *schemas.BifrostContext, session *bfws.Session, req *schemas.BifrostResponsesRequest) *schemas.BifrostError {
 	keyID := session.ResponsesKey(req.Provider)
 	if keyID == "" {
-		return
+		return nil
 	}
 	if id, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyID).(string); strings.TrimSpace(id) != "" {
-		return
+		return nil
 	}
 	if name, _ := ctx.Value(schemas.BifrostContextKeyAPIKeyName).(string); strings.TrimSpace(name) != "" {
-		return
+		return nil
+	}
+	if refusal := refuseSessionKeyNotAllowed(ctx, keyID, req.Model); refusal != nil {
+		return refusal
 	}
 	ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, keyID)
 	if _, err := h.client.SelectKeyForProviderRequestType(ctx, schemas.WebSocketResponsesRequest, req.Provider, req.Model); err != nil {
 		ctx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
 	}
+	return nil
 }
 
 // isServedResponsesTurn reports whether a terminal event means a key produced the turn's output.

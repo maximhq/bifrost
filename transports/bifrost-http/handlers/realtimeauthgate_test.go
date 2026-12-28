@@ -2,7 +2,12 @@ package handlers
 
 import (
 	"context"
+	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -407,5 +412,176 @@ func TestWSRealtimeHandleUpgrade_UngrantedModelRefusedBeforeUpgrade(t *testing.T
 
 	if got := ctx.Response.StatusCode(); got != fasthttp.StatusForbidden {
 		t.Fatalf("expected a model the key was not granted to be refused with 403 before any upgrade, got %d", got)
+	}
+}
+
+// sessionEntryPoint names the tests that pin how one kind of session entry point chooses its key
+// from a virtual key's allowed keys and rechecks it each turn, or why it needs none.
+type sessionEntryPoint struct {
+	coveredBy []string // test names in this package
+	reason    string   // why no test is needed, when coveredBy is empty
+}
+
+// sessionEntryPointKinds lists every kind of route that opens a realtime, live or WebSocket
+// Responses session.
+var sessionEntryPointKinds = map[string]sessionEntryPoint{
+	"realtime websocket":  {coveredBy: []string{"TestRealtimeSessionKeyComesFromTheKeysTheVirtualKeyAllows", "TestRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet"}},
+	"elevenlabs scribe":   {coveredBy: []string{"TestScribeSessionKeyComesFromTheKeysTheVirtualKeyAllows", "TestRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet"}}, // turns share startRealtimeTurnHooks
+	"webrtc realtime":     {coveredBy: []string{"TestWebRTCRealtimeSessionKeyComesFromTheKeysTheVirtualKeyAllows", "TestWebRTCRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet"}},
+	"websocket responses": {coveredBy: []string{"TestResponsesWSSessionKeyComesFromTheKeysTheVirtualKeyAllows", "TestResponsesWSSessionEndsWhenItsPinnedKeyLeavesTheAllowedSet"}},
+	"live session":        {coveredBy: []string{"TestLiveAdmitSelectsAmongGovernanceAllowedKeys"}},
+	"caller credential":   {reason: "relays the caller's own ChatGPT credential; no gateway provider key is chosen"},
+}
+
+// sessionRoutes returns the method and path of every route register adds, mapped to kind.
+func sessionRoutes(register func(*router.Router), kind string) map[string]string {
+	r := router.New()
+	register(r)
+	routes := map[string]string{}
+	for method, paths := range r.List() {
+		for _, path := range paths {
+			routes[method+" "+path] = kind
+		}
+	}
+	return routes
+}
+
+// TestEverySessionEntryPointPinsItsVirtualKeyKeys walks every route the session handlers register
+// and requires each one to belong to a kind whose key choice and per-turn recheck are pinned by a
+// named test, or that names why it chooses no gateway key. A route added to a session handler
+// changes the route list and fails here until it is classified, so no entry point is missed.
+func TestEverySessionEntryPointPinsItsVirtualKeyKeys(t *testing.T) {
+	routes := map[string]string{}
+	for route := range sessionRoutes(func(r *router.Router) { (&WSRealtimeHandler{}).RegisterRoutes(r) }, "") {
+		if strings.HasSuffix(route, " "+elevenlabsScribePath) {
+			routes[route] = "elevenlabs scribe"
+			continue
+		}
+		routes[route] = "realtime websocket"
+	}
+	for _, part := range []map[string]string{
+		sessionRoutes(func(r *router.Router) {
+			(&WebRTCRealtimeHandler{legacyRoutes: map[string]schemas.ModelProvider{}}).RegisterRoutes(r)
+		}, "webrtc realtime"),
+		sessionRoutes(func(r *router.Router) { (&WSResponsesHandler{}).RegisterRoutes(r) }, "websocket responses"),
+		sessionRoutes(func(r *router.Router) { (&WebRTCLiveHandler{}).RegisterRoutes(r) }, "live session"),
+		sessionRoutes(func(r *router.Router) { (&WSCodexPassthroughHandler{}).RegisterRoutes(r) }, "caller credential"),
+	} {
+		for route, kind := range part {
+			require.NotContains(t, routes, route, "%s is registered by two session handlers", route)
+			routes[route] = kind
+		}
+	}
+
+	tests := map[string]bool{}
+	for _, entry := range sessionEntryPointKinds {
+		for _, name := range entry.coveredBy {
+			tests[name] = false
+		}
+	}
+	listed := make([]string, 0, len(routes))
+	for route, kind := range routes {
+		listed = append(listed, route)
+		entry, ok := sessionEntryPointKinds[kind]
+		require.True(t, ok, "%s opens a session of kind %q, which sessionEntryPointKinds does not list", route, kind)
+		assert.True(t, len(entry.coveredBy) > 0 || entry.reason != "",
+			"%s (%s) chooses a session key but no test pins that it comes from the keys the virtual key allows", route, kind)
+	}
+	slices.Sort(listed)
+	require.Equal(t, sessionEntryPointRouteList, listed,
+		"the session routes changed: classify each new route in TestEverySessionEntryPointPinsItsVirtualKeyKeys, then update sessionEntryPointRouteList")
+}
+
+// sessionEntryPointRouteList is every route the session handlers register today.
+var sessionEntryPointRouteList = []string{
+	"GET /azure/openai/realtime",
+	"GET /azure/openai/v1/realtime",
+	"GET /azure/voice-live/realtime",
+	"GET /chatgpt_passthrough/backend-api/codex/responses",
+	"GET /elevenlabs/v1/speech-to-text/realtime",
+	"GET /genai/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+	"GET /genai/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+	"GET /genai/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+	"GET /openai/openai/realtime",
+	"GET /openai/openai/responses",
+	"GET /openai/realtime",
+	"GET /openai/responses",
+	"GET /openai/v1/realtime",
+	"GET /openai/v1/responses",
+	"GET /v1/realtime",
+	"GET /v1/responses",
+	"GET /voice-live/realtime",
+	"POST /openai/live/sessions",
+	"POST /openai/openai/realtime",
+	"POST /openai/openai/realtime/calls",
+	"POST /openai/realtime",
+	"POST /openai/realtime/calls",
+	"POST /openai/v1/live/sessions",
+	"POST /openai/v1/realtime",
+	"POST /openai/v1/realtime/calls",
+	"POST /v1/live/sessions",
+	"POST /v1/realtime",
+	"POST /v1/realtime/calls",
+}
+
+// BenchmarkNarrowToRecordedSessionKeys measures the session key narrowing every session admission
+// and WebSocket Responses turn runs: with no recorded access (no virtual key) it must stay a nil
+// check with no allocation; with a key-limited access it is one lookup and one context value.
+func BenchmarkNarrowToRecordedSessionKeys(b *testing.B) {
+	b.Run("no recorded access", func(b *testing.B) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		b.ReportAllocs()
+		for b.Loop() {
+			narrowToRecordedSessionKeys(ctx, schemas.OpenAI, "gpt-5.5")
+		}
+	})
+	b.Run("key-limited access", func(b *testing.B) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetGrant(grant.New())
+		ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{keyLimitedTestPermit{provider: schemas.OpenAI, keys: []string{"key-allowed"}}}, "", nil, "", nil))
+		b.ReportAllocs()
+		for b.Loop() {
+			narrowToRecordedSessionKeys(ctx, schemas.OpenAI, "gpt-5.5")
+		}
+	})
+}
+
+// A session pinned to a provider key is refused on a turn whose include-only list no longer holds
+// that key. A caller's own direct key is not one of the virtual key's stored keys, so the list
+// never names it: a session served by a direct key is not narrowed by the stored-key list, on the
+// realtime turn and on the WebSocket Responses pin alike, which share this check.
+func TestRefuseSessionKeyNotAllowed(t *testing.T) {
+	cases := []struct {
+		name      string
+		keyID     string
+		include   []string
+		directKey bool
+		refused   bool
+	}{
+		{name: "stored key the list holds", keyID: "key-allowed", include: []string{"key-allowed"}},
+		{name: "stored key the list no longer holds", keyID: "key-gone", include: []string{"key-allowed"}, refused: true},
+		{name: "no include-only list", keyID: "key-any"},
+		{name: "no pinned key", include: []string{"key-allowed"}},
+		{name: "direct key with a restricted virtual key", keyID: "header-provided", include: []string{"key-allowed"}, directKey: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := newRealtimeGateContext(t)
+			defer cancel()
+			if tc.include != nil {
+				ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, tc.include)
+			}
+			if tc.directKey {
+				ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "header-provided", Value: *schemas.NewSecretVar("sk-direct")})
+			}
+			refusal := refuseSessionKeyNotAllowed(ctx, tc.keyID, "gpt-realtime")
+			if tc.refused {
+				require.NotNil(t, refusal)
+				require.NotNil(t, refusal.StatusCode)
+				assert.Equal(t, 403, *refusal.StatusCode)
+				return
+			}
+			assert.Nil(t, refusal)
+		})
 	}
 }

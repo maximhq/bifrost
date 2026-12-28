@@ -734,6 +734,23 @@ func startRealtimeTurnHooks(
 		session.ConsumeRealtimeInterimUsage()
 		return bifrostErr
 	}
+	// The session's upstream runs on one provider key; a turn its virtual key no longer allows that
+	// key for ends here, with its post-hooks run on the refusal so its log entry closes.
+	keyID := ""
+	if key != nil {
+		keyID = key.ID
+	}
+	if refusal := refuseSessionKeyNotAllowed(turnCtx, keyID, model); refusal != nil {
+		_, _ = hooks.PostHookRunner(turnCtx, nil, refusal)
+		completeRealtimeTurnTrace(turnCtx)
+		if hooks.Cleanup != nil {
+			hooks.Cleanup()
+		}
+		session.ConsumeRealtimeTurnInputs()
+		session.ConsumeRealtimeOutputText()
+		session.ConsumeRealtimeInterimUsage()
+		return refusal
+	}
 
 	requestID, _ := turnCtx.Value(schemas.BifrostContextKeyRequestID).(string)
 	traceID, _ := turnCtx.Value(schemas.BifrostContextKeyTraceID).(string)

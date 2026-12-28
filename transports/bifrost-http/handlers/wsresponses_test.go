@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1326,5 +1327,147 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 	}
 	if _, ok := extras["access_programs"]; ok {
 		t.Errorf("access_programs must be typed, not an extra param")
+	}
+}
+
+// wsKeyLimitAccount exposes OpenAI with two keys served from baseURL, "key-open" weighted far above
+// "key-allowed", so a turn that ignores a virtual key's key limits lands on "key-open" almost every
+// time. Like the gateway's account it honors the include-only key list.
+type wsKeyLimitAccount struct{ wsTwoKeyAccount }
+
+// GetKeysForProvider returns both keys, narrowed to the include-only list when there is one.
+func (wsKeyLimitAccount) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	if p != schemas.OpenAI {
+		return nil, nil
+	}
+	return includeOnlyKeys(ctx, []schemas.Key{
+		{ID: "key-open", Name: "key-open", Value: *schemas.NewSecretVar("sk-open"), Models: schemas.WhiteList{"*"}, Weight: 100},
+		{ID: "key-allowed", Name: "key-allowed", Value: *schemas.NewSecretVar("sk-allowed"), Models: schemas.WhiteList{"*"}, Weight: 1},
+	}), nil
+}
+
+// newKeyLimitWSResponsesHarness wires a WSResponsesHandler over wsKeyLimitAccount and plugins.
+func newKeyLimitWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses, plugins ...schemas.LLMPlugin) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+	t.Helper()
+	upstreamSrv := httptest.NewServer(fake)
+	t.Cleanup(upstreamSrv.Close)
+	return newWSResponsesHarness(t, wsKeyLimitAccount{wsTwoKeyAccount{baseURL: upstreamSrv.URL}}, plugins,
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}})
+}
+
+// wsResponsesTurn is a native-path response.create for openai/gpt-5.5.
+const wsResponsesTurn = `{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`
+
+// TestResponsesWSSessionKeyComesFromTheKeysTheVirtualKeyAllows pins that a WebSocket Responses
+// turn on a virtual key limited to some provider keys goes upstream only on one of those keys,
+// while a virtual key with no key limits and a session without a virtual key work as before.
+func TestResponsesWSSessionKeyComesFromTheKeysTheVirtualKeyAllows(t *testing.T) {
+	t.Run("virtual key limited to one key", func(t *testing.T) {
+		const sessions = 6
+		for i := range sessions {
+			fake := &fakeOpenAIResponses{}
+			h, session, relayed := newKeyLimitWSResponsesHarness(t, fake, newKeyLimitingPlugin(schemas.OpenAI, "key-allowed"))
+			h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+			require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`, "session %d: every session completes on the allowed key", i)
+			fake.mu.Lock()
+			auths := slices.Clone(fake.wsAuth)
+			fake.mu.Unlock()
+			require.Equal(t, []string{"Bearer sk-allowed"}, auths, "session %d went upstream on a key the virtual key does not allow", i)
+		}
+	})
+	for name, plugins := range map[string][]schemas.LLMPlugin{
+		"virtual key with no key limits": {newKeyLimitingPlugin(schemas.OpenAI)},
+		"no virtual key":                 nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeOpenAIResponses{}
+			h, session, relayed := newKeyLimitWSResponsesHarness(t, fake, plugins...)
+			for i := range 2 {
+				h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+				require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`, "turn %d", i)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.Len(t, fake.wsAuth, 2, "both turns take the native path")
+			require.Equal(t, fake.wsAuth[0], fake.wsAuth[1], "a session's turns stay on one key")
+		})
+	}
+}
+
+// TestResponsesWSSessionEndsWhenItsPinnedKeyLeavesTheAllowedSet pins the per-turn recheck of a
+// WebSocket Responses session's pinned key: once the virtual key no longer allows it, the next turn
+// gets an error event and the session ends; the turn is never sent upstream, and never moved to
+// another key in silence.
+func TestResponsesWSSessionEndsWhenItsPinnedKeyLeavesTheAllowedSet(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	plugin := newKeyLimitingPlugin(schemas.OpenAI, "key-open", "key-allowed")
+	h, session, relayed := newKeyLimitWSResponsesHarness(t, fake, plugin)
+	h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	fake.mu.Lock()
+	require.Len(t, fake.wsAuth, 1)
+	pinned := fake.wsAuth[0]
+	fake.mu.Unlock()
+	if pinned == "Bearer sk-open" {
+		plugin.setAllowed("key-allowed")
+	} else {
+		plugin.setAllowed("key-open")
+	}
+
+	h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"type":"error"`, "the turn must get an error event: %s", msg)
+	require.Contains(t, msg, "not allowed", "the error names why the session ended: %s", msg)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Len(t, fake.wsAuth, 1, "the turn must not open an upstream socket on another key")
+	require.Len(t, fake.wsEvents, 1, "the turn must not be sent upstream")
+	require.Empty(t, fake.httpBodies, "the turn must not reach the HTTP bridge")
+}
+
+// TestResponsesWSRunsPreRequestHooksOncePerTurnOnTheNativePath pins that each response.create on
+// the native WebSocket path runs the pre-request hooks exactly once, so routing rules and the
+// virtual key's recorded access apply to every turn.
+func TestResponsesWSRunsPreRequestHooksOncePerTurnOnTheNativePath(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	plugin := newKeyLimitingPlugin(schemas.OpenAI)
+	h, session, relayed := newKeyLimitWSResponsesHarness(t, fake, plugin)
+	const turns = 3
+	for i := range turns {
+		h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`, "turn %d", i)
+	}
+	fake.mu.Lock()
+	require.Len(t, fake.wsAuth, turns, "every turn takes the native path")
+	fake.mu.Unlock()
+	require.Equal(t, int32(turns), plugin.preRequestCalls.Load(), "the pre-request hooks must run once per turn")
+}
+
+// TestResponsesWSSessionKeepsItsPinnedKeyWhileTheVirtualKeyStillAllowsIt pins the neighbouring
+// behaviour of the per-turn recheck: when the virtual key's allowed keys change but still include
+// the key the session started on, every later turn stays on that key with no error.
+func TestResponsesWSSessionKeepsItsPinnedKeyWhileTheVirtualKeyStillAllowsIt(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	plugin := newKeyLimitingPlugin(schemas.OpenAI, "key-open", "key-allowed")
+	h, session, relayed := newKeyLimitWSResponsesHarness(t, fake, plugin)
+	h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	fake.mu.Lock()
+	require.Len(t, fake.wsAuth, 1)
+	pinned := fake.wsAuth[0]
+	fake.mu.Unlock()
+	if pinned == "Bearer sk-open" {
+		plugin.setAllowed("key-open")
+	} else {
+		plugin.setAllowed("key-allowed")
+	}
+	for i := range 3 {
+		h.handleResponseCreate(session, nil, []byte(wsResponsesTurn))
+		require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`, "turn %d", i)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, auth := range fake.wsAuth {
+		require.Equal(t, pinned, auth, "every turn stays on the key the session started on")
 	}
 }

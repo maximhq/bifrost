@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 
 	"github.com/fasthttp/router"
 	ws "github.com/fasthttp/websocket"
+	"github.com/maximhq/bifrost/core/providers/elevenlabs"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1804,4 +1807,375 @@ func TestRealtimeSessionRefusesAModelTheKeyWasNotGranted(t *testing.T) {
 	require.NoError(t, granted.WriteMessage(ws.TextMessage, []byte(`{"setup":{"model":"models/alias-live"}}`)))
 	frame2, _ := readGeminiLiveFrame(t, granted)
 	require.Equal(t, `{"setupComplete":{}}`, frame2, "a granted model still connects")
+}
+
+// keyLimitedTestPermit is a usable permit that grants every model on one provider and, when keys is
+// non-nil, only the listed provider keys, so a test can stand in for a virtual key limited to some
+// provider keys.
+type keyLimitedTestPermit struct {
+	usableTestPermit
+	provider schemas.ModelProvider
+	keys     []string
+}
+
+// AllowsAllProviders reports false: the permit names its one provider.
+func (keyLimitedTestPermit) AllowsAllProviders() bool { return false }
+
+// ProviderPermits grants every model on the provider, limited to the permit's keys when it has any.
+func (p keyLimitedTestPermit) ProviderPermits() []schemas.ProviderPermit {
+	keyIDs := schemas.WhiteList{"*"}
+	if p.keys != nil {
+		keyIDs = schemas.WhiteList(slices.Clone(p.keys))
+	}
+	return []schemas.ProviderPermit{{Provider: string(p.provider), AllowedModels: schemas.WhiteList{"*"}, KeyIDs: keyIDs}}
+}
+
+// keyLimitingPlugin stands in for governance on a virtual key limited to some provider keys: the
+// per-request pipeline records access granting only those keys on the request's grant, and every
+// turn publishes them as the include-only key list, which is where governance publishes them. The
+// allowed set can change mid-session, as when an operator edits the virtual key. A nil set means the
+// key has no key limits. It also counts the pre-request passes.
+type keyLimitingPlugin struct {
+	provider        schemas.ModelProvider
+	mu              sync.Mutex
+	allowed         []string
+	preRequestCalls atomic.Int32
+}
+
+// newKeyLimitingPlugin returns a plugin for provider allowing keys (nil: no key limits).
+func newKeyLimitingPlugin(provider schemas.ModelProvider, keys ...string) *keyLimitingPlugin {
+	return &keyLimitingPlugin{provider: provider, allowed: keys}
+}
+
+// setAllowed replaces the allowed key set (nil: no key limits).
+func (p *keyLimitingPlugin) setAllowed(keys ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.allowed = keys
+}
+
+// current returns a copy of the allowed key set.
+func (p *keyLimitingPlugin) current() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.allowed)
+}
+
+// GetName names the plugin.
+func (*keyLimitingPlugin) GetName() string { return "key-limiting" }
+
+// Cleanup has nothing to release.
+func (*keyLimitingPlugin) Cleanup() error { return nil }
+
+// PreRequestHook records access granting only the allowed keys on the request's grant.
+func (p *keyLimitingPlugin) PreRequestHook(ctx *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	p.preRequestCalls.Add(1)
+	if ctx.Grant() == nil {
+		ctx.SetGrant(grant.New())
+	}
+	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{keyLimitedTestPermit{provider: p.provider, keys: p.current()}}, "", nil, "", nil))
+	return nil
+}
+
+// PreLLMHook publishes the allowed keys for the turn, as governance does.
+func (p *keyLimitingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if keys := p.current(); keys != nil {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, keys)
+	}
+	return req, nil, nil
+}
+
+// PostLLMHook passes the result through.
+func (*keyLimitingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// includeOnlyKeys keeps the keys the request's include-only list names, the way the gateway's
+// account narrows a provider's keys; without a list every key stays.
+func includeOnlyKeys(ctx context.Context, keys []schemas.Key) []schemas.Key {
+	ids, ok := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string)
+	if !ok {
+		return keys
+	}
+	return slices.DeleteFunc(keys, func(key schemas.Key) bool { return !slices.Contains(ids, key.ID) })
+}
+
+// twoKeyGeminiLiveAccount serves Gemini Live with two keys, "key-open" weighted far above
+// "key-allowed", so a session that ignores a virtual key's key limits lands on "key-open" almost
+// every time. Like the gateway's account it honors the include-only key list.
+type twoKeyGeminiLiveAccount struct{ geminiLiveAccount }
+
+// GetKeysForProvider returns both keys, narrowed to the include-only list when there is one.
+func (twoKeyGeminiLiveAccount) GetKeysForProvider(ctx context.Context, _ schemas.ModelProvider) ([]schemas.Key, error) {
+	return includeOnlyKeys(ctx, []schemas.Key{
+		{ID: "key-open", Name: "key-open", Value: *schemas.NewSecretVar("sk-open"), Models: schemas.WhiteList{"*"}, Weight: 100},
+		{ID: "key-allowed", Name: "key-allowed", Value: *schemas.NewSecretVar("sk-allowed"), Models: schemas.WhiteList{"*"}, Weight: 1},
+	}), nil
+}
+
+// newTwoKeyGeminiLiveGateway serves the gateway's Live route over upstream with twoKeyGeminiLiveAccount
+// and plugins, and returns the URL a Google GenAI client dials.
+func newTwoKeyGeminiLiveGateway(t *testing.T, upstream *fakeGeminiLive, plugins ...schemas.LLMPlugin) string {
+	t.Helper()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    twoKeyGeminiLiveAccount{geminiLiveAccount{baseURL: upstream.url}},
+		LLMPlugins: plugins,
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
+	pool := bfws.NewPool(nil)
+	t.Cleanup(pool.Close)
+	handler := &WSRealtimeHandler{client: client, config: config, handlerStore: config, pool: pool, sessions: bfws.NewSessionManager(10)}
+	r := router.New()
+	handler.RegisterRoutes(r)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return "ws://" + ln.Addr().String() + "/genai/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+}
+
+// newScriptedGeminiLive is a fake Gemini Live that completes setup and answers each text turn.
+func newScriptedGeminiLive(t *testing.T) *fakeGeminiLive {
+	t.Helper()
+	return newFakeGeminiLive(t, func(frame []byte, _ int) []string {
+		switch {
+		case gjson.GetBytes(frame, "setup").Exists():
+			return []string{`{"setupComplete":{}}`}
+		case gjson.GetBytes(frame, "realtimeInput.text").Exists():
+			return []string{liveTestAudioFrame, liveTestTurnDone}
+		}
+		return nil
+	})
+}
+
+// openGeminiLiveSession dials url, completes setup on model and returns the client connection.
+func openGeminiLiveSession(t *testing.T, url, model string) *ws.Conn {
+	t.Helper()
+	conn := dialGeminiLive(t, url)
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"setup":{"model":"models/`+model+`"}}`)))
+	frame, _ := readGeminiLiveFrame(t, conn)
+	require.Equal(t, `{"setupComplete":{}}`, frame, "the session must open")
+	return conn
+}
+
+// geminiLiveTextFrames counts the text turns upstream received.
+func geminiLiveTextFrames(upstream *fakeGeminiLive) int {
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+	n := 0
+	for _, frame := range upstream.frames {
+		if gjson.Get(frame, "realtimeInput.text").Exists() {
+			n++
+		}
+	}
+	return n
+}
+
+// geminiLiveKeys returns the provider keys upstream sessions were opened with.
+func geminiLiveKeys(upstream *fakeGeminiLive) []string {
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+	return slices.Clone(upstream.keys)
+}
+
+// TestRealtimeSessionKeyComesFromTheKeysTheVirtualKeyAllows pins that a realtime WebSocket session
+// on a virtual key limited to some provider keys opens upstream only on one of those keys, while a
+// virtual key with no key limits and a session without a virtual key open as before.
+func TestRealtimeSessionKeyComesFromTheKeysTheVirtualKeyAllows(t *testing.T) {
+	const sessions = 6
+	t.Run("virtual key limited to one key", func(t *testing.T) {
+		upstream := newScriptedGeminiLive(t)
+		url := newTwoKeyGeminiLiveGateway(t, upstream, newKeyLimitingPlugin(schemas.Gemini, "key-allowed"))
+		for range sessions {
+			conn := openGeminiLiveSession(t, url, "gemini-3.8-live")
+			_ = conn.Close()
+		}
+		keys := geminiLiveKeys(upstream)
+		require.Len(t, keys, sessions)
+		for _, key := range keys {
+			require.Equal(t, "sk-allowed", key, "a session opened upstream on a key the virtual key does not allow")
+		}
+	})
+	for name, plugins := range map[string][]schemas.LLMPlugin{
+		"virtual key with no key limits": {newKeyLimitingPlugin(schemas.Gemini)},
+		"no virtual key":                 nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := newScriptedGeminiLive(t)
+			url := newTwoKeyGeminiLiveGateway(t, upstream, plugins...)
+			conn := openGeminiLiveSession(t, url, "gemini-3.8-live")
+			require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"realtimeInput":{"text":"Say hi"}}`)))
+			for range 2 {
+				readGeminiLiveFrame(t, conn)
+			}
+			require.Len(t, geminiLiveKeys(upstream), 1)
+			require.Equal(t, 1, geminiLiveTextFrames(upstream), "the turn reaches the provider")
+		})
+	}
+}
+
+// TestRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet pins the per-turn recheck of a realtime
+// WebSocket session's key: once the virtual key no longer allows the key the session opened on, the
+// next turn gets an error event and the session ends; the turn never reaches the provider, and no
+// session is opened on another key in its place.
+func TestRealtimeSessionEndsWhenItsKeyLeavesTheAllowedSet(t *testing.T) {
+	upstream := newScriptedGeminiLive(t)
+	plugin := newKeyLimitingPlugin(schemas.Gemini, "key-open", "key-allowed")
+	url := newTwoKeyGeminiLiveGateway(t, upstream, plugin)
+	conn := openGeminiLiveSession(t, url, "gemini-3.8-live")
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"realtimeInput":{"text":"first turn"}}`)))
+	for range 2 {
+		readGeminiLiveFrame(t, conn)
+	}
+	require.Equal(t, 1, geminiLiveTextFrames(upstream))
+	keys := geminiLiveKeys(upstream)
+	require.Len(t, keys, 1)
+	other := "key-open"
+	if keys[0] == "sk-open" {
+		other = "key-allowed"
+	}
+	plugin.setAllowed(other)
+
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"realtimeInput":{"text":"second turn"}}`)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	ended := false
+	var refusal string
+	for !ended {
+		_, frame, err := conn.ReadMessage()
+		if err != nil {
+			var closed *ws.CloseError
+			require.ErrorAs(t, err, &closed, "the session must end with a close, got %v", err)
+			refusal += closed.Text
+			ended = true
+			continue
+		}
+		if gjson.GetBytes(frame, "error").Exists() || strings.Contains(string(frame), `"error"`) {
+			refusal += string(frame)
+			continue
+		}
+		require.NotEqual(t, liveTestTurnDone, string(frame), "the second turn was served on a key the virtual key no longer allows")
+	}
+	require.Contains(t, refusal, "not allowed", "the error names why the session ended")
+	require.Equal(t, 1, geminiLiveTextFrames(upstream), "the second turn must not reach the provider")
+	require.Len(t, geminiLiveKeys(upstream), 1, "no session may be opened on another key in its place")
+}
+
+// twoKeyScribeAccount serves ElevenLabs with the two keys of twoKeyGeminiLiveAccount ("key-open"
+// weighted far above "key-allowed"), honoring the include-only key list as the gateway's account does.
+type twoKeyScribeAccount struct{ twoKeyGeminiLiveAccount }
+
+// GetConfiguredProviders lists ElevenLabs.
+func (twoKeyScribeAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{schemas.Elevenlabs}, nil
+}
+
+// fakeScribe is an ElevenLabs Scribe socket that records the key each connection dialed with.
+type fakeScribe struct {
+	url  string
+	mu   sync.Mutex
+	keys []string
+}
+
+// newFakeScribe serves the Scribe route, recording each connection's key and holding it open.
+func newFakeScribe(t *testing.T) *fakeScribe {
+	t.Helper()
+	fake := &fakeScribe{}
+	upgrader := ws.FastHTTPUpgrader{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }}
+	r := router.New()
+	r.GET(elevenlabs.NativeScribeRoute, func(ctx *fasthttp.RequestCtx) {
+		key := string(ctx.Request.Header.Peek("xi-api-key"))
+		_ = upgrader.Upgrade(ctx, func(conn *ws.Conn) {
+			defer conn.Close()
+			fake.mu.Lock()
+			fake.keys = append(fake.keys, key)
+			fake.mu.Unlock()
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		})
+	})
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	fake.url = "http://" + ln.Addr().String()
+	return fake
+}
+
+// dialedKeys returns a copy of the keys upstream connections dialed with.
+func (f *fakeScribe) dialedKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.keys)
+}
+
+// newTwoKeyScribeGateway serves the gateway's ElevenLabs Scribe route over upstream with
+// twoKeyScribeAccount and plugins, returning the route's ws:// URL.
+func newTwoKeyScribeGateway(t *testing.T, upstream *fakeScribe, plugins ...schemas.LLMPlugin) string {
+	t.Helper()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    twoKeyScribeAccount{twoKeyGeminiLiveAccount{geminiLiveAccount{baseURL: upstream.url}}},
+		LLMPlugins: plugins,
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
+	pool := bfws.NewPool(nil)
+	t.Cleanup(pool.Close)
+	handler := &WSRealtimeHandler{client: client, config: config, handlerStore: config, pool: pool, sessions: bfws.NewSessionManager(10)}
+	r := router.New()
+	handler.RegisterRoutes(r)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return "ws://" + ln.Addr().String() + elevenlabsScribePath + "?model_id=scribe_v2_realtime&audio_format=pcm_16000"
+}
+
+// openScribeSession opens one Scribe session through the gateway and waits until it reaches
+// upstream, which it has when upstream has recorded want dialed keys.
+func openScribeSession(t *testing.T, url string, upstream *fakeScribe, want int) {
+	t.Helper()
+	conn, _, err := (&ws.Dialer{}).Dial(url, nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Eventually(t, func() bool { return len(upstream.dialedKeys()) >= want }, 5*time.Second, 10*time.Millisecond,
+		"the session must reach upstream")
+}
+
+// TestScribeSessionKeyComesFromTheKeysTheVirtualKeyAllows pins that an ElevenLabs Scribe session,
+// which shares the realtime WebSocket admission, dials upstream only on a key its virtual key
+// allows, while a key with no key limits, or no virtual key, leaves every key selectable.
+func TestScribeSessionKeyComesFromTheKeysTheVirtualKeyAllows(t *testing.T) {
+	const sessions = 6
+	t.Run("virtual key limited to one key", func(t *testing.T) {
+		upstream := newFakeScribe(t)
+		url := newTwoKeyScribeGateway(t, upstream, newKeyLimitingPlugin(schemas.Elevenlabs, "key-allowed"))
+		for i := range sessions {
+			openScribeSession(t, url, upstream, i+1)
+		}
+		for _, key := range upstream.dialedKeys() {
+			require.Equal(t, "sk-allowed", key, "a session opened upstream on a key the virtual key does not allow")
+		}
+	})
+	for name, plugins := range map[string][]schemas.LLMPlugin{
+		"virtual key with no key limits": {newKeyLimitingPlugin(schemas.Elevenlabs)},
+		"no virtual key":                 nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := newFakeScribe(t)
+			url := newTwoKeyScribeGateway(t, upstream, plugins...)
+			openScribeSession(t, url, upstream, 1)
+			require.Contains(t, []string{"sk-open", "sk-allowed"}, upstream.dialedKeys()[0])
+		})
+	}
 }

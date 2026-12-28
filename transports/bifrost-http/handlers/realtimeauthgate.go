@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -121,4 +122,41 @@ func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider s
 		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyModelBlocked), fmt.Sprintf("Model '%s' is not allowed", model))
 	}
 	return nil
+}
+
+// narrowToRecordedSessionKeys publishes, on ctx, the provider keys the recorded access lets the
+// request use for provider and model, so the key a session selects before any turn exists comes
+// from the keys its virtual key allows. Governance publishes this list in its PreLLMHook, which a
+// session's admission never runs; this reads the same answer from the access PreRequestHook
+// recorded (governance.RecordedAccessKeys). Every entry point that selects a session key calls it
+// after the pre-request pipeline and the model gate, before the selection. A request with no
+// recorded access, or an access that restricts no keys, leaves ctx as it is.
+//
+// Cost: O(1) with no allocation when nothing is recorded; otherwise one KeysForModel lookup and one
+// context value holding the access's own list, which is never modified (grants are immutable).
+func narrowToRecordedSessionKeys(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) {
+	if keyIDs, restricted := governance.RecordedAccessKeys(ctx, provider, model); restricted {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, keyIDs)
+	}
+}
+
+// refuseSessionKeyNotAllowed asks, on each turn of a session pinned to one provider key, whether
+// the keys this turn may use (the include-only list on ctx, published by governance for the turn)
+// still include that key. An upstream session cannot change credentials mid-session and a turn
+// must not move to another key in silence, so a key the virtual key no longer allows ends the turn
+// with a 403 naming why, as a live session's units do. A turn with no list, or no pinned key, is
+// not narrowed, and neither is a turn served by the caller's own direct key: the list names the
+// virtual key's stored keys, which a direct key never is. Returns nil when the turn may proceed.
+func refuseSessionKeyNotAllowed(ctx *schemas.BifrostContext, keyID, model string) *schemas.BifrostError {
+	if keyID == "" || ctx == nil {
+		return nil
+	}
+	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct {
+		return nil
+	}
+	ids, restricted := ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys).([]string)
+	if !restricted || slices.Contains(ids, keyID) {
+		return nil
+	}
+	return newRealtimeWireBifrostError(403, "invalid_request_error", fmt.Sprintf("the key serving this session is not allowed for model %s", model))
 }

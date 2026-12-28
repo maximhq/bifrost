@@ -2585,6 +2585,34 @@ const EP14 = folder("EP-14 Include headers on /mcp", `Setup: ${FLEET}; an anonym
   ...fleetTeardown("EP-14"),
 ]);
 
+// ep90Refused asserts the 401 virtual_key_required refusal /v1/mcp/tool/execute gives a tool call that carries no grant-bearing credential.
+const ep90Refused = [A.status(401), A.custom("type is virtual_key_required with a message", [
+  "var b = pm.response.json();",
+  "pm.expect(b.type, 'body: ' + pm.response.text()).to.equal('virtual_key_required');",
+  "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.be.a('string').and.include('is required');",
+])];
+// EP90_DIRECT is a direct provider key as a client sends it: x-bf-direct-key with the key in Authorization.
+const EP90_DIRECT = [{ key: "x-bf-direct-key", value: "true" }, { key: "Authorization", value: "Bearer not-a-real-provider-key" }];
+const ep90Mcp = (title, path, headers, asserts) => rpc("EP-90", title, call("alpha-echo", { text: "hi" }), { path, headers: [MCP_ACCEPT, ...headers], asserts });
+const ep90Calls = (title, n) => mockGet("EP-90", "alpha", title, [A.custom(`calls is {echo: ${n}}`, [`pm.expect(pm.response.json().counters.calls || {}, 'body: ' + pm.response.text()).to.eql(${n ? `{ echo: ${n} }` : "{}"});`])]);
+const EP90 = folder("EP-90 Tool calls need a caller credential", `Setup: ${FLEET}; the echo-only VK (${VKS.echo.text}); allow_direct_keys on, mcp_server_auth_mode headers. A tool runs on its MCP client's own credentials, so a direct key, which a model call runs on, admits no tool call. With enforce_auth_on_inference on, a direct key alone and no credential are refused on /v1/mcp/tool/execute, /mcp and /mcp/alpha and the tool never runs; a direct key sent with a VK is governed by the VK. With enforce_auth_on_inference off, a direct key alone runs the tool as a call with no credential does.`, [
+  ...fleetSetup("EP-90"), createVK("EP-90", "echo"),
+  readConfig("EP-90"),
+  putConfig("EP-90", "setup: mcp_server_auth_mode headers, enforce_auth_on_inference on, allow_direct_keys on", ["cc.mcp_server_auth_mode = 'headers';", "cc.enforce_auth_on_inference = true;", "cc.allow_direct_keys = true;"], [A.status(200)]),
+  execTool("EP-90", "enforced: a tool call carrying only a direct key is refused", "alpha-echo", ep90Refused, { headers: EP90_DIRECT }),
+  execTool("EP-90", "enforced: a tool call with no credential is refused", "alpha-echo", ep90Refused),
+  ep90Mcp("enforced: tools/call on /mcp carrying only a direct key is refused", "/mcp", EP90_DIRECT, [A.status(401)]),
+  ep90Mcp("enforced: tools/call on /mcp/alpha carrying only a direct key is refused", "/mcp/alpha", EP90_DIRECT, [A.status(401)]),
+  ep90Calls("enforced: alpha ran none of the refused calls", 0),
+  execTool("EP-90", "enforced: a direct key with the echo-only VK runs alpha-echo", "alpha-echo", [A.status(200)], { headers: [...EP90_DIRECT, vkHeader("EP-90", "echo")] }),
+  execTool("EP-90", "enforced: a direct key with the echo-only VK is held to the VK for alpha-add", "alpha-add", [A.status(403), A.custom("type mcp_tool_blocked", ["pm.expect(pm.response.json().type, 'body: ' + pm.response.text()).to.equal('mcp_tool_blocked');"]), A.msgEquals("MCP tool 'alpha-add' is not allowed for virtual key 'EP-90 echo-only VK'")], { headers: [...EP90_DIRECT, vkHeader("EP-90", "echo")] }),
+  ep90Calls("enforced: alpha ran only the echo call the VK grants", 1),
+  putConfig("EP-90", "setup: enforce_auth_on_inference off, allow_direct_keys on", ["cc.mcp_server_auth_mode = 'headers';", "cc.enforce_auth_on_inference = false;", "cc.allow_direct_keys = true;"], [A.status(200)]),
+  execTool("EP-90", "not enforced: a tool call carrying only a direct key runs the tool", "alpha-echo", [A.status(200)], { headers: EP90_DIRECT }),
+  ep90Calls("not enforced: alpha ran the direct-key call", 2),
+  restoreConfig("EP-90"), deleteVK("EP-90", "echo"), ...fleetTeardown("EP-90"),
+]);
+
 const EP24 = folder("EP-24 Listed but not granted", `Setup: ${FLEET}; the echo-only VK (${VKS.echo.text}) calls alpha-add, the no-grant VK (${VKS.none.text}) calls alpha-echo; mcp_server_auth_mode headers and then both, enforce_auth_on_inference off.`, [
   ...fleetSetup("EP-24"),
   createVK("EP-24", "echo"), createVK("EP-24", "none"),
@@ -6608,6 +6636,24 @@ const INF88 = folder("INF-88 Code mode media a structured result cannot name", `
 const INF89_READ = "for i in range(11):\n    cm.capture()\nresult = \"done\"";
 const INF89_DROPPED = "Note: 2 media block(s) from nested tool results exceeded the forwarding limit and were not attached.";
 const INF89_ATTACHED = `Attached media: ${Array(10).fill(`${INF87_IMAGE} ${INF87_AUDIO}`).join(" ")}`;
+// INF-91 reuses EP90_DIRECT, the direct key as a client sends it.
+const INF91 = folder("INF-91 No tool is attached to a model call made on a direct key alone", "Setup: alpha (echo, add, greet) registered as client alpha, auth none, tools_to_execute [\"*\"]; cm (echo, add) registered as a code-mode client; allow_direct_keys on. With enforce_auth_on_inference on, a model call carrying only a direct key is served, but a tool call for it would be refused, so neither alpha's tools nor the code-mode tools are attached, streamed or not. With enforce_auth_on_inference off the same call gets both.", [
+  ...alphaGreetSetup("INF-91"),
+  ...freshServer("INF-91", "cm", ["echo", "add"]),
+  createClient("INF-91", httpClient("inf-91-cm", "cm", "cm", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
+  readConfig("INF-91"),
+  putConfig("INF-91", "setup: enforce_auth_on_inference on, allow_direct_keys on", ["cc.enforce_auth_on_inference = true;", "cc.allow_direct_keys = true;"], [A.status(200)]),
+  llmScript("INF-91", "inf91", TEXT_OK),
+  infChat("INF-91", "enforced: chat carrying only a direct key is served", "inf91", [A.status(200)], { headers: EP90_DIRECT }),
+  infChat("INF-91", "enforced: streamed chat carrying only a direct key is served", "inf91", [A.status(200)], { headers: EP90_DIRECT, body: { stream: true } }),
+  infResponses("INF-91", "enforced: Responses request carrying only a direct key is served", "inf91", [A.status(200)], { headers: EP90_DIRECT }),
+  putConfig("INF-91", "setup: enforce_auth_on_inference off, allow_direct_keys on", ["cc.enforce_auth_on_inference = false;", "cc.allow_direct_keys = true;"], [A.status(200)]),
+  infChat("INF-91", "control, not enforced: chat carrying only a direct key", "inf91", [A.status(200)], { headers: EP90_DIRECT }),
+  llmCaptured("INF-91", "enforced: no tool is declared; not enforced: alpha's tools and the code-mode tools are", "inf91", [reqCount(4), toolsAre(0, []), toolsAre(1, []), toolsAre(2, []), noInstructions(0),
+    ...["alpha-echo", ...CODE_MODE_TOOLS].map((t) => toolsInclude(3, t))]),
+  restoreConfig("INF-91"), deleteClient("INF-91", "inf-91-cm"), alphaGreetTeardown("INF-91"),
+]);
+
 const INF89 = folder("INF-89 Code mode nested media forwarding limit", `Setup: cm serves capture (as in INF-87: text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}); cm registered as a code-mode client, auth none, per call, tools_to_execute and tools_to_auto_execute ["*"]; mcp_code_mode_limits max_tool_calls 16.`, [
   ...serveTools("INF-89", "cm", [
     { name: "capture", reply: { content: [{ type: "text", text: "capture complete" }, ...INF87_MEDIA], structuredContent: { title: "Fixture capture" } } },
@@ -15978,11 +16024,11 @@ const collection = {
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95, ADM96]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, CONN32, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, EP90, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89, INF90]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89, INF90, INF91]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28, FAIL29]),

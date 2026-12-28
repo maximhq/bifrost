@@ -332,6 +332,8 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		SendBifrostError(ctx, modelErr)
 		return
 	}
+	// The provider key is selected from the keys the virtual key allows for this target.
+	narrowToRecordedSessionKeys(bifrostCtx, providerKey, model)
 
 	authKey, selectedKey, err := h.resolveRealtimeWebRTCKeys(bifrostCtx, providerKey, model, inboundToken, mapping, mapped)
 	if err != nil {
@@ -406,11 +408,10 @@ func (h *WebRTCRealtimeHandler) resolveRealtimeWebRTCKeys(
 		return authKey, nil, nil
 	}
 
+	// A mapped token is the token of the key it was minted on, so that key is the only candidate:
+	// when it cannot serve the request the selection error is returned, and the token is never
+	// sent under another key.
 	selectedKey, err := h.client.SelectKeyForProviderRequestType(bifrostCtx, schemas.RealtimeRequest, providerKey, model)
-	if err != nil && mapped && mapping.KeyID != "" {
-		bifrostCtx.ClearValue(schemas.BifrostContextKeyAPIKeyID)
-		selectedKey, err = h.client.SelectKeyForProviderRequestType(bifrostCtx, schemas.RealtimeRequest, providerKey, model)
-	}
 	if err != nil {
 		return schemas.Key{}, nil, err
 	}

@@ -221,6 +221,29 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
+	// OpenAI's realtime WebRTC create: a multipart body whose "sdp" field is the gateway's SDP offer, the
+	// model in ?model=. The fixture runs no WebRTC peer, so it answers every call with 422 naming the key
+	// it was reached on, which is how a case sees which provider key the gateway picked for the session.
+	// Keys named "fixture-key-<id>" are the only credentials it accepts here; a call without an SDP offer
+	// in its sdp field gets 400.
+	if (req.method === "POST" && path === "/v1/realtime/calls") {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			const form = Buffer.concat(chunks).toString("latin1");
+			const key = /^Bearer (fixture-key-[A-Za-z0-9_-]+)$/.exec(String(req.headers.authorization || ""));
+			if (!key) {
+				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+			}
+			hits[`realtime-calls:${key[1]}`] = (hits[`realtime-calls:${key[1]}`] || 0) + 1;
+			if (!/name="sdp"\r\n\r\nv=0\r\n/.test(form)) {
+				return send(400, {}, errorBody("sdp form field with an SDP offer is required", "invalid_request_error", "missing_sdp"));
+			}
+			const model = new URL(req.url, "http://localhost").searchParams.get("model") || "";
+			return send(422, {}, errorBody(`fixture realtime call for model ${model} reached with key ${key[1]}`, "invalid_request_error", "realtime_call_recorded"));
+		});
+		return;
+	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}

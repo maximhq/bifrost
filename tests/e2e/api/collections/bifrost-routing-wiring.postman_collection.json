@@ -32,6 +32,11 @@
       "type": "string"
     },
     {
+      "key": "fixture_url",
+      "value": "http://127.0.0.1:8798",
+      "type": "string"
+    },
+    {
       "key": "setup_token",
       "value": "bifrost-e2e-setup-token",
       "type": "string"
@@ -28642,6 +28647,609 @@
                     "api",
                     "providers",
                     "openai"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A realtime WebRTC session takes its provider key from the keys its virtual key allows",
+      "description": "A fixture-backed provider holds two keys for gpt-realtime: k-open at weight 100 and k-allowed at weight 1. The virtual key allows only k-allowed (key_ids). A WebRTC session create on /v1/realtime/calls with the virtual key reaches the provider on k-allowed every time; picking by weight alone would land on k-open about 100 times in 101, so three creates all on k-allowed rule that out. The same create without a virtual key still reaches the provider, on either key. The fixture runs no WebRTC peer and answers each create with 422 naming the key it was reached on, so no create completes a session and no log row is asserted.",
+      "item": [
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-01-add-provider",
+          "name": "01. add provider [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "pm.test(\"01. add provider [realtime-session-key-from-vk-keys]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false},\"network_config\":{\"base_url\":\"{{fixture_url}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-02-add-key",
+          "name": "02. add key k-open [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "pm.test(\"02. add key k-open [realtime-session-key-from-vk-keys]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k-open-{{run_id}}\",\"name\":\"catwiring-rt-realtime-session-key-from-vk-keys-k-open-{{run_id}}\",\"models\":[\"gpt-realtime\"],\"enabled\":true,\"value\":\"fixture-key-k-open\",\"weight\":100}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-03-add-key",
+          "name": "03. add key k-allowed [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "pm.test(\"03. add key k-allowed [realtime-session-key-from-vk-keys]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k-allowed-{{run_id}}\",\"name\":\"catwiring-rt-realtime-session-key-from-vk-keys-k-allowed-{{run_id}}\",\"models\":[\"gpt-realtime\"],\"enabled\":true,\"value\":\"fixture-key-k-allowed\",\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-04-create-vk",
+          "name": "04. create vk [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"04. create vk [realtime-session-key-from-vk-keys]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_realtime-session-key-from-vk-keys', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_realtime-session-key-from-vk-keys', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_realtime-session-key-from-vk-keys', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-realtime-session-key-from-vk-keys-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}\",\"key_ids\":[\"k-allowed-{{run_id}}\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-realtime-session-key-from-vk-keys-' + pm.variables.get('run_id');",
+                  "  var expected = [\"gpt-realtime\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [realtime-session-key-from-vk-keys]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [realtime-session-key-from-vk-keys]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-06-realtime-call",
+          "name": "06. realtime call with the virtual key reaches the provider on k-allowed (1/3) [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 422) { throw new Error('realtime call status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = String((body.error && body.error.message) || '');",
+                  "  var reached = /reached with key fixture-key-([A-Za-z0-9_-]+)$/.exec(msg);",
+                  "  if (!reached) { throw new Error('the realtime call did not reach the fixture: ' + pm.response.text()); }",
+                  "  var allowedKeys = [\"k-allowed\"];",
+                  "  if (allowedKeys.indexOf(reached[1]) < 0) { throw new Error('the realtime call reached the provider on key ' + reached[1] + ', expected one of ' + JSON.stringify(allowedKeys) + '; body ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. realtime call with the virtual key reaches the provider on k-allowed (1/3) [realtime-session-key-from-vk-keys]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-session-key-from-vk-keys}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-07-realtime-call",
+          "name": "07. realtime call with the virtual key reaches the provider on k-allowed (2/3) [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 422) { throw new Error('realtime call status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = String((body.error && body.error.message) || '');",
+                  "  var reached = /reached with key fixture-key-([A-Za-z0-9_-]+)$/.exec(msg);",
+                  "  if (!reached) { throw new Error('the realtime call did not reach the fixture: ' + pm.response.text()); }",
+                  "  var allowedKeys = [\"k-allowed\"];",
+                  "  if (allowedKeys.indexOf(reached[1]) < 0) { throw new Error('the realtime call reached the provider on key ' + reached[1] + ', expected one of ' + JSON.stringify(allowedKeys) + '; body ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. realtime call with the virtual key reaches the provider on k-allowed (2/3) [realtime-session-key-from-vk-keys]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-session-key-from-vk-keys}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-08-realtime-call",
+          "name": "08. realtime call with the virtual key reaches the provider on k-allowed (3/3) [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 422) { throw new Error('realtime call status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = String((body.error && body.error.message) || '');",
+                  "  var reached = /reached with key fixture-key-([A-Za-z0-9_-]+)$/.exec(msg);",
+                  "  if (!reached) { throw new Error('the realtime call did not reach the fixture: ' + pm.response.text()); }",
+                  "  var allowedKeys = [\"k-allowed\"];",
+                  "  if (allowedKeys.indexOf(reached[1]) < 0) { throw new Error('the realtime call reached the provider on key ' + reached[1] + ', expected one of ' + JSON.stringify(allowedKeys) + '; body ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. realtime call with the virtual key reaches the provider on k-allowed (3/3) [realtime-session-key-from-vk-keys]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-session-key-from-vk-keys}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-session-key-from-vk-keys-09-realtime-call",
+          "name": "09. realtime call without a virtual key reaches the provider on either key [realtime-session-key-from-vk-keys]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-session-key-from-vk-keys]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 422) { throw new Error('realtime call status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = String((body.error && body.error.message) || '');",
+                  "  var reached = /reached with key fixture-key-([A-Za-z0-9_-]+)$/.exec(msg);",
+                  "  if (!reached) { throw new Error('the realtime call did not reach the fixture: ' + pm.response.text()); }",
+                  "  var allowedKeys = [\"k-open\",\"k-allowed\"];",
+                  "  if (allowedKeys.indexOf(reached[1]) < 0) { throw new Error('the realtime call reached the provider on key ' + reached[1] + ', expected one of ' + JSON.stringify(allowedKeys) + '; body ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. realtime call without a virtual key reaches the provider on either key [realtime-session-key-from-vk-keys]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:AAAA\r\na=ice-pwd:AAAAAAAAAAAAAAAAAAAAAA\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-realtime-session-key-from-vk-keys-cleanup-vk",
+              "name": "cleanup: delete vk [realtime-session-key-from-vk-keys]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [realtime-session-key-from-vk-keys]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_realtime-session-key-from-vk-keys}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_realtime-session-key-from-vk-keys}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-session-key-from-vk-keys-cleanup-provider-self",
+              "name": "cleanup: delete provider [realtime-session-key-from-vk-keys]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [realtime-session-key-from-vk-keys]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}"
                   ]
                 }
               }

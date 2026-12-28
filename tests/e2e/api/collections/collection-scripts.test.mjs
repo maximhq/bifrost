@@ -1210,6 +1210,74 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// runRealtimeCallCheck runs a realtime call's test script against a canned answer and returns whether
+// its pm.test passed and the request it jumped to on failure.
+function runRealtimeCallCheck(item, code, body) {
+  const result = { passed: null, nextRequest: null };
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  const pm = {
+    response: { code, text: () => text, json: () => JSON.parse(text) },
+    test: (name, fn) => {
+      try {
+        fn();
+        result.passed = true;
+      } catch {
+        result.passed = false;
+      }
+    },
+    execution: { setNextRequest: (name) => { result.nextRequest = name; } },
+  };
+  new Function("pm", listenScript(item, "test"))(pm);
+  return result;
+}
+
+const realtimeReached = (key) => ({ error: { type: "invalid_request_error", message: `fixture realtime call for model gpt-realtime reached with key fixture-key-${key}` } });
+
+// The realtime calls are WebRTC creates as a browser sends them: a raw SDP offer with CRLF line ends
+// as an application/sdp body, the provider-prefixed model in ?model=, and the virtual key on the
+// calls that use one.
+test("routing-wiring: a realtime session create is a raw SDP offer on /v1/realtime/calls", () => {
+  const calls = requestsIn("A realtime WebRTC session takes its provider key").filter((item) => item.request.url.raw.includes("/v1/realtime/calls"));
+  assert.strictEqual(calls.length, 4, `expected 4 realtime calls, found ${calls.length}`);
+  for (const item of calls) {
+    const headers = item.request.header || [];
+    assert.deepStrictEqual(headers.filter((h) => h.key === "Content-Type").map((h) => h.value), ["application/sdp"], item.name);
+    assert.ok(/^v=0\r\n(?:[a-z]=[^\r\n]*\r\n)+$/.test(item.request.body.raw), `${item.name} sends no SDP offer`);
+    assert.ok(item.request.body.raw.includes("m=application 9 UDP/DTLS/SCTP webrtc-datachannel"), `${item.name} offers no data channel`);
+    assert.deepStrictEqual(item.request.url.query, [{ key: "model", value: "catwiring-rt-realtime-session-key-from-vk-keys-{{run_id}}/gpt-realtime" }], item.name);
+    const vk = headers.filter((h) => h.key === "x-bf-vk").map((h) => h.value);
+    assert.deepStrictEqual(vk, item.name.includes("without a virtual key") ? [] : ["{{vkval_realtime-session-key-from-vk-keys}}"], item.name);
+  }
+});
+
+// A call with the virtual key passes only when the fixture names k-allowed; the call without one
+// passes on either key. Any other status, a message naming no key, or a key named only as a prefix
+// of the expected one fails and jumps to the teardown.
+test("routing-wiring: a realtime call passes only on the keys it expects", () => {
+  const calls = requestsIn("A realtime WebRTC session takes its provider key").filter((item) => item.request.url.raw.includes("/v1/realtime/calls"));
+  const withVk = calls.filter((item) => !item.name.includes("without a virtual key"));
+  const withoutVk = calls.find((item) => item.name.includes("without a virtual key"));
+  assert.strictEqual(withVk.length, 3);
+  const teardown = "cleanup: delete vk [realtime-session-key-from-vk-keys]";
+  for (const item of withVk) {
+    assert.deepStrictEqual(runRealtimeCallCheck(item, 422, realtimeReached("k-allowed")), { passed: true, nextRequest: null }, item.name);
+    for (const [code, body] of [
+      [422, realtimeReached("k-open")],
+      [422, realtimeReached("k-allowed-other")],
+      [422, { error: { message: "fixture realtime call for model gpt-realtime" } }],
+      [403, { error: { type: "model_blocked", message: "Model 'gpt-realtime' is not allowed" } }],
+      [401, { error: { message: "Incorrect API key provided" } }],
+      [200, "v=0\r\n"],
+    ]) {
+      assert.deepStrictEqual(runRealtimeCallCheck(item, code, body), { passed: false, nextRequest: teardown }, `${item.name}: ${code} ${JSON.stringify(body)}`);
+    }
+  }
+  for (const key of ["k-open", "k-allowed"]) {
+    assert.strictEqual(runRealtimeCallCheck(withoutVk, 422, realtimeReached(key)).passed, true, key);
+  }
+  assert.strictEqual(runRealtimeCallCheck(withoutVk, 422, realtimeReached("k-other")).passed, false);
+});
+
 // ── Model catalog wiring / list-models-timeout aggregate assertion ────────────
 const modelCatalogWiring = JSON.parse(
   readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),

@@ -7,8 +7,10 @@
 # vertex), so the collection needs an instance nothing else has configured: with
 # --binary the runner boots a clean one for the run (CI does this); without it,
 # it runs against BIFROST_BASE_URL, else the environment file's base_url.
+# Scenarios on a fixture provider reach runners/provider-error-fixture.mjs, which this runner
+# starts on --fixture-port; the server must be able to reach it on 127.0.0.1.
 #
-# Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
+# Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]] [--fixture-port <port>]
 
 set -e
 set -o pipefail
@@ -29,6 +31,7 @@ CALLER_DIR="$PWD"
 cd "$API_DIR"
 
 COLLECTION="collections/bifrost-routing-wiring.postman_collection.json"
+FIXTURE="$API_DIR/runners/provider-error-fixture.mjs"
 ENVIRONMENT="bifrost-v1.postman_environment.json"
 REPORT_DIR="newman-reports/routing-wiring"
 
@@ -39,14 +42,17 @@ NC='\033[0m'
 
 BIFROST_BINARY=""
 PORT="8094"
+FIXTURE_PORT="8798"
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) BIFROST_BINARY="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
+        --fixture-port) FIXTURE_PORT="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]]"
-            echo "  --binary <path>   Boot a clean server from this binary for the run"
-            echo "  --port <port>     Port for that server (default: 8094)"
+            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]] [--fixture-port <port>]"
+            echo "  --binary <path>        Boot a clean server from this binary for the run"
+            echo "  --port <port>          Port for that server (default: 8094)"
+            echo "  --fixture-port <port>  Port for the upstream fixture (default: 8798)"
             exit 0 ;;
         *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
     esac
@@ -146,9 +152,38 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
     cmd+=(--reporter-cli-no-failures false)
 fi
 
+port_in_use() {
+    (echo >"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+FIXTURE_PID=""
+stop_fixture() {
+    [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null || true
+}
+if port_in_use "$FIXTURE_PORT"; then
+    echo -e "${RED}Error: fixture port $FIXTURE_PORT is already in use; pass --fixture-port${NC}" >&2
+    exit 1
+fi
+PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$FIXTURE" > "$API_DIR/$REPORT_DIR/fixture.log" 2>&1 &
+FIXTURE_PID=$!
+trap stop_fixture EXIT
+waited=0
+until port_in_use "$FIXTURE_PORT"; do
+    if ! kill -0 "$FIXTURE_PID" 2>/dev/null || [ $waited -ge 40 ]; then
+        echo -e "${RED}The upstream fixture did not start${NC}" >&2
+        cat "$API_DIR/$REPORT_DIR/fixture.log" >&2
+        exit 1
+    fi
+    sleep 0.5; waited=$((waited + 1))
+done
+FIXTURE_URL="http://127.0.0.1:$FIXTURE_PORT"
+cmd+=(--env-var "fixture_url=$FIXTURE_URL")
+
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
+    # The fixture stops first, whatever the run's outcome; the server's stop then sees that outcome,
+    # so it keeps the server log of a failed run.
+    trap 'rc=$?; set +e; stop_fixture; (exit $rc); stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi
@@ -163,6 +198,7 @@ fi
 
 echo -e "Collection: ${YELLOW}$COLLECTION${NC}"
 echo -e "Reports:    ${YELLOW}$REPORT_DIR${NC}"
+echo -e "Fixture:    ${YELLOW}$FIXTURE_URL${NC}"
 if [ -n "$SEED_ENV_PATH" ]; then
     echo -e "Seed env:   ${YELLOW}$SEED_ENV_PATH${NC}"
 fi

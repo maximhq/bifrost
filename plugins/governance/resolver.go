@@ -54,6 +54,8 @@ type EvaluationRequest struct {
 	ModelUnseen bool `json:"model_unseen,omitempty"`
 	// LiteralModel marks a model checked as written, never widened by a key alias.
 	LiteralModel bool `json:"literal_model,omitempty"`
+	// InjectedTool marks a call of a provider-injected tool, which follows its model call's rules.
+	InjectedTool bool `json:"injected_tool,omitempty"`
 }
 
 // EvaluationResult is a governance verdict: whether the request may proceed, and why not when it
