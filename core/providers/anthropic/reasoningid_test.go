@@ -857,6 +857,24 @@ func TestToAnthropicResponsesRequestKeepsThinkingBeforeToolResult(t *testing.T) 
 	}
 }
 
+// A model served over the Anthropic wire shape gets its replayed turn back in the order the
+// client sent it, whatever family the model id names.
+func TestThirdPartyAssistantTurnKeepsOrderThroughAnthropicFormatEgress(t *testing.T) {
+	th := func(sig string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("t"), Signature: schemas.Ptr(sig)}
+	}
+	tool := func(id string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr(id), Name: schemas.Ptr("get_weather"), Input: []byte(`{}`)}
+	}
+	blocks := []AnthropicContentBlock{th("sig-A"), tool("t0"), th("sig-B"), tool("t1")}
+	want := []string{"thinking:sig-A", "tool:t0", "thinking:sig-B", "tool:t1"}
+	for _, stream := range []bool{false, true} {
+		if got := assistantTurnAfterEgress(t, "glm-5", stream, schemas.Anthropic, blocks); !reflect.DeepEqual(got, want) {
+			t.Errorf("stream=%v:\n got  %v\n want %v", stream, got, want)
+		}
+	}
+}
+
 // A thinking run can close the turn. The Responses->Chat fallback has no later assistant
 // message to attach it to, so it must stay on the last one rather than disappear.
 func TestInterleavedThinkingOutputToChatMessagesKeepsClosingRun(t *testing.T) {

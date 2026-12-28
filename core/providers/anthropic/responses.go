@@ -5236,9 +5236,9 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 	var bifrostMessages []schemas.ResponsesMessage
 
 	// Convert regular messages using the new conversion method
-	// A bare Claude id converts before governance picks a provider, so it may still be routed
-	// to Bedrock; keep signed thinking blocks where the client sent them for every Claude id.
-	convertedMessages := convertAnthropicMessagesToBifrostMessages(ctx, req.Messages, req.System, false, provider == schemas.Bedrock, schemas.IsAnthropicModel(model))
+	// Keep each thinking run where the client sent it, whatever the model id: a signed block
+	// that moved is rejected, and the id does not say which provider will serve the turn.
+	convertedMessages := convertAnthropicMessagesToBifrostMessages(ctx, req.Messages, req.System, false, provider == schemas.Bedrock, true)
 	bifrostMessages = append(bifrostMessages, convertedMessages...)
 
 	// Convert tools if present
