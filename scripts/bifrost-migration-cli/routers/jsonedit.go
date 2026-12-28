@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -433,8 +434,5 @@ func replaceJSONValue(data []byte, path string, value []byte) ([]byte, error) {
 
 // splice returns data with data[start:end] replaced by insert.
 func splice(data []byte, start, end int, insert []byte) []byte {
-	out := make([]byte, 0, len(data)-(end-start)+len(insert))
-	out = append(out, data[:start]...)
-	out = append(out, insert...)
-	return append(out, data[end:]...)
+	return slices.Concat(data[:start], insert, data[end:])
 }

@@ -23,11 +23,13 @@ const (
 )
 
 // UsageCounter names one counter the totals follow and the start of its current window. A row counts for a
-// counter only when its timestamp is not older than Since.
+// counter only when its timestamp is not older than Since. ExcludeCachedReads is set for the token window of a
+// rate limit that leaves prompt cache reads out: a row adds its tokens less its cached reads to it.
 type UsageCounter struct {
-	Kind  UsageKind
-	ID    string
-	Since time.Time
+	Kind               UsageKind
+	ID                 string
+	Since              time.Time
+	ExcludeCachedReads bool
 }
 
 // usageTotal is the running total of one counter.
@@ -35,6 +37,8 @@ type usageTotal struct {
 	// since is the window start as Unix nanoseconds, or unboundedSince for a window with no start.
 	since int64
 	value float64
+	// excludeCachedReads is UsageCounter.ExcludeCachedReads.
+	excludeCachedReads bool
 }
 
 // UsageTotals follows the logs for a fixed set of counters and keeps what the logs say each of them is.
@@ -77,11 +81,13 @@ type UsageTotals struct {
 	settled   []LateUsage                  // charges for retired counters from rows that settled late; see lateSettled
 }
 
-// retiredCounter is what the late sweep needs of a counter that is no longer followed: its window start, and
-// the number each table was read up to when it was retired, which its batch's value covers.
+// retiredCounter is what the late sweep needs of a counter that is no longer followed: its window start, the
+// number each table was read up to when it was retired, which its batch's value covers, and whether it leaves
+// cached reads out.
 type retiredCounter struct {
-	since int64
-	cut   map[string]int64
+	since              int64
+	cut                map[string]int64
+	excludeCachedReads bool
 }
 
 // unboundedSince is the stored window start of a counter whose Since is zero: every row is in its window.
@@ -117,7 +123,7 @@ func NewUsageTotals(reader UsageCutReader, counters []UsageCounter) *UsageTotals
 		if !counter.Since.IsZero() {
 			since = counter.Since.UnixNano()
 		}
-		t.totals[counter.Kind][counter.ID] = usageTotal{since: since}
+		t.totals[counter.Kind][counter.ID] = usageTotal{since: since, excludeCachedReads: counter.ExcludeCachedReads}
 	}
 	// The read floor comes from the windows the counters ended up with, after a later entry replaced an
 	// earlier one. A zero since reads every row, which an unbounded counter needs.
@@ -353,25 +359,24 @@ func (t *UsageTotals) add(table string, rows []UsageRow) {
 				delete(t.processing, table)
 			}
 		}
-		stamp := row.Timestamp.UnixNano()
 		if row.Cost != 0 {
-			t.addTo(UsageBudget, row.BudgetIDs, stamp, row.Cost)
+			t.addTo(UsageBudget, row.BudgetIDs, &row)
 		}
 		if row.Tokens != 0 {
-			t.addTo(UsageRateLimitTokens, row.RateLimitIDs, stamp, float64(row.Tokens))
+			t.addTo(UsageRateLimitTokens, row.RateLimitIDs, &row)
 		}
 		if row.Requests != 0 {
-			t.addTo(UsageRateLimitRequests, row.RateLimitIDs, stamp, float64(row.Requests))
+			t.addTo(UsageRateLimitRequests, row.RateLimitIDs, &row)
 		}
 	}
 }
 
-// addTo adds value to each named counter of a kind whose window the row falls in.
-func (t *UsageTotals) addTo(kind UsageKind, ids []string, stamp int64, value float64) {
-	counters := t.totals[kind]
+// addTo adds a row to each named counter of a kind whose window the row falls in.
+func (t *UsageTotals) addTo(kind UsageKind, ids []string, row *UsageRow) {
+	counters, stamp := t.totals[kind], row.Timestamp.UnixNano()
 	for _, id := range ids {
 		if total, ok := counters[id]; ok && stamp >= total.since {
-			total.value += value
+			total.value += row.valueFor(kind, total.excludeCachedReads)
 			counters[id] = total
 		}
 	}
@@ -431,7 +436,7 @@ func (t *UsageTotals) Value(kind UsageKind, id string) (value float64, since tim
 // whose value it installed, with no CatchUp in between.
 func (t *UsageTotals) Retire(kind UsageKind, id string) {
 	if total, ok := t.totals[kind][id]; ok && t.sparse {
-		t.retired[kind][id] = retiredCounter{since: total.since, cut: maps.Clone(t.after)}
+		t.retired[kind][id] = retiredCounter{since: total.since, cut: maps.Clone(t.after), excludeCachedReads: total.excludeCachedReads}
 	}
 	delete(t.totals[kind], id)
 }

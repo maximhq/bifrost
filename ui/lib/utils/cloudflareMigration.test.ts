@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { createInstance } from "i18next";
-import { resources } from "@/lib/i18n/resources";
+import { loadCatalog, resources } from "@/lib/i18n/resources";
 
 import { ModelProvider, ModelProviderKey } from "@/lib/types/config";
 import { formatMigrationMessage, MigrationMessage } from "./databricksMigration";
@@ -19,6 +19,7 @@ import {
 const locale = createInstance();
 beforeAll(async () => {
 	await locale.init({ lng: "en", fallbackLng: false, resources, interpolation: { escapeValue: false } });
+	locale.addResourceBundle("en", "models", await loadCatalog("en", "models"));
 });
 const render = (value: MigrationMessage) => formatMigrationMessage(value, locale.getFixedT("en", "models"));
 const renderAll = (values: MigrationMessage[]) => values.map(render).join(" ");
