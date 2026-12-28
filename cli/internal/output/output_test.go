@@ -119,16 +119,29 @@ func TestPrintPreservesLargeIntegers(t *testing.T) {
 	}
 }
 
-// TestPrintRejectsTrailingData verifies a body with extra content after the
-// first JSON value falls back to Raw instead of silently truncating it.
+// TestPrintRejectsTrailingData verifies that formatting does not discard
+// extra content after the first JSON value.
 func TestPrintRejectsTrailingData(t *testing.T) {
-	body := []byte(`{"ok":true}garbage`)
+	for _, body := range []string{`{"ok":true}garbage`, `{"ok":true}}`, `[1] ]trailing`, `true false`} {
+		for _, format := range []Format{JSON, YAML, Table} {
+			var buffer bytes.Buffer
+			if err := Print(&buffer, []byte(body), format); err != nil {
+				t.Fatal(err)
+			}
+			if got := buffer.String(); got != body {
+				t.Errorf("%s output = %q, want fallback %q", format, got, body)
+			}
+		}
+	}
+}
+
+func TestPrintAcceptsTrailingWhitespace(t *testing.T) {
 	var buffer bytes.Buffer
-	if err := Print(&buffer, body, JSON); err != nil {
+	if err := Print(&buffer, []byte("[1] \t\r\n"), JSON); err != nil {
 		t.Fatal(err)
 	}
-	if got := buffer.String(); got != string(body) {
-		t.Fatalf("output = %q, want raw fallback %q", got, body)
+	if got, want := buffer.String(), "[\n  1\n]\n"; got != want {
+		t.Fatalf("output = %q, want %q", got, want)
 	}
 }
 
