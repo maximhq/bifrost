@@ -588,6 +588,19 @@ type ConfigStore interface {
 	// (e.g. deletions staged earlier in the same tx) rather than the last-committed state.
 	GetModelConfigsForScope(ctx context.Context, tx *gorm.DB, scope, scopeID string) ([]tables.TableModelConfig, error)
 
+	// Limits with windows. Each runs in the transaction of the write it belongs to.
+	// SaveOwnerLimits makes an owner's limits the given ones, keeping the ID, usage and overrides of
+	// every window that stays. The caller holds a lock on the owner's row.
+	SaveOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string, limits []PlacedLimit, resetUsage bool) error
+	// GetOwnerLimits returns an owner's limits without their windows, locked for the rest of tx.
+	GetOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) ([]tables.TableLimit, error)
+	// DeleteOwnerLimits deletes an owner's limits with their windows and overrides.
+	DeleteOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) error
+	// SaveLimitOverride stores the raised cap a consumer has on a window, replacing the one it has.
+	SaveLimitOverride(ctx context.Context, tx *gorm.DB, o *tables.TableLimitOverride) error
+	// DeleteLimitOverride removes the raised cap a consumer has on a window.
+	DeleteLimitOverride(ctx context.Context, tx *gorm.DB, windowID, consumerType, consumerID string) error
+
 	// Governance config CRUD
 	GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB) (*GovernanceConfig, error)
 

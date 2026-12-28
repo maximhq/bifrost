@@ -65,6 +65,11 @@ type LocalGovernanceStore struct {
 	// consumerStart is what SetConsumerStart set, nil until then.
 	limitCounters *livestore.Table[CounterKey, *CounterState]
 	consumerStart atomic.Pointer[ConsumerStart]
+	// limitIndex finds a limit by what it applies to: its owner, provider and model.
+	limitIndex *livestore.Table[limitIndexKey, string]
+	// limitKeyOf remembers the key each limit was indexed under, so a limit that changes or is removed leaves
+	// no old entry behind.
+	limitKeyOf *livestore.Table[string, limitIndexKey]
 	// removedWindows queues the IDs of removed windows whose counters CleanUpLimitCounters has yet to drop.
 	removedWindows *livestore.Table[string, struct{}]
 	// budgetIncarnations numbers the budget states this store seeds; see LimitState.ResetGen.
@@ -315,12 +320,17 @@ type GovernanceStore interface {
 	// value, so a caller settling long after the request — batch accounting, which has
 	// only a stored row — can still reach the same configs.
 	CollectModelScopedGovernanceIDs(ctx context.Context, virtualKeyID string, userID string, provider schemas.ModelProvider, model string) (budgetIDs []string, rateLimitIDs []string)
+	// CollectModelScopedLimits is CollectModelScopedGovernanceIDs for limits with windows: the
+	// counters of the limits that name the model.
+	CollectModelScopedLimits(ctx context.Context, virtualKeyID string, userID string, provider schemas.ModelProvider, model string) schemas.LimitRefs
 }
 
 // Names of the tables a store keeps in the live store. A process runs one governance store, since
 // the plugins API does not create, change or delete the governance plugin, so the names are fixed.
 const (
 	modelConfigKeysTable  = "governance_model_config_keys"
+	limitIndexTable       = "governance_limit_index"
+	limitKeyOfTable       = "governance_limit_index_of"
 	modelConfigKeyOfTable = "governance_model_config_keys_of"
 	budgetUsageTable      = "governance_budget_usage"
 	rateLimitUsageTable   = "governance_rate_limit_usage"
@@ -369,6 +379,12 @@ func (gs *LocalGovernanceStore) createTables(ctx context.Context) error {
 	if gs.modelConfigKeyOf, err = gs.live.NewTable[string, string](ctx, modelConfigKeyOfTable); err != nil {
 		return err
 	}
+	if gs.limitIndex, err = gs.live.NewTable[limitIndexKey, string](ctx, limitIndexTable); err != nil {
+		return err
+	}
+	if gs.limitKeyOf, err = gs.live.NewTable[string, limitIndexKey](ctx, limitKeyOfTable); err != nil {
+		return err
+	}
 	if gs.budgetUsage, err = gs.live.NewTable[string, *LimitState](ctx, budgetUsageTable, livestore.KeyedBy(livestore.KindBudget)); err != nil {
 		return err
 	}
@@ -394,6 +410,12 @@ func (gs *LocalGovernanceStore) dropTables() {
 	}
 	if gs.modelConfigKeyOf != nil {
 		_ = gs.live.DropTable(context.Background(), gs.modelConfigKeyOf.Name())
+	}
+	if gs.limitIndex != nil {
+		_ = gs.live.DropTable(context.Background(), gs.limitIndex.Name())
+	}
+	if gs.limitKeyOf != nil {
+		_ = gs.live.DropTable(context.Background(), gs.limitKeyOf.Name())
 	}
 	if gs.budgetUsage != nil {
 		_ = gs.live.DropTable(context.Background(), gs.budgetUsage.Name())
@@ -470,6 +492,7 @@ func (gs *LocalGovernanceStore) follow() {
 		}),
 		gs.live.Collections.Limits.Subscribe(func(_ context.Context, changes []livestore.Change[registry.Limit]) {
 			for _, c := range changes {
+				gs.indexLimit(c.ID, c.New)
 				gs.queueRemovedWindows(c.Old, c.New)
 			}
 		}),
@@ -513,6 +536,15 @@ func (gs *LocalGovernanceStore) follow() {
 	sort.Slice(configs, func(i, j int) bool { return configs[i].ID < configs[j].ID })
 	for _, m := range configs {
 		gs.indexModelConfig(m)
+	}
+	var limits []*registry.Limit
+	gs.live.Collections.Limits.Range(func(l *registry.Limit) bool {
+		limits = append(limits, l)
+		return true
+	})
+	sort.Slice(limits, func(i, j int) bool { return limits[i].ID < limits[j].ID })
+	for _, l := range limits {
+		gs.indexLimit(l.ID, l)
 	}
 }
 
@@ -2377,6 +2409,111 @@ func (gs *LocalGovernanceStore) modelConfigAt(key string) *registry.ModelConfig 
 	return mc
 }
 
+// limitIndexKey is what a limit with windows applies to, as lookups ask for it: its owner, the model as
+// modelConfigKeys spells it, and the provider, empty for every provider.
+type limitIndexKey struct {
+	scope, scopeID, model, provider string
+}
+
+// limitIndexKeyOf is the key l is indexed under, its model spelled as modelConfigIndexKey spells a model
+// config's.
+func (gs *LocalGovernanceStore) limitIndexKeyOf(l *registry.Limit) limitIndexKey {
+	canonical, base := gs.modelConfigKeys(l.Model, l.Provider)
+	key := limitIndexKey{scope: l.Scope, model: base}
+	if l.ScopeID != nil {
+		key.scopeID = *l.ScopeID
+	}
+	if l.Provider != nil {
+		key.model, key.provider = canonical, *l.Provider
+	}
+	return key
+}
+
+// indexLimit puts the limit id under the key l now has, or under none when l is nil, moving it off the
+// key it had. Of two limits whose models fold to one name, the one indexed last answers, as with
+// model configs.
+func (gs *LocalGovernanceStore) indexLimit(id string, l *registry.Limit) {
+	var key limitIndexKey
+	if l != nil {
+		key = gs.limitIndexKeyOf(l)
+	}
+	previous, held := gs.limitKeyOf.Get(id)
+	if held && (l == nil || previous != key) {
+		if at, _ := gs.limitIndex.Get(previous); at == id {
+			gs.limitIndex.Delete(previous)
+		}
+	}
+	if l == nil {
+		gs.limitKeyOf.Delete(id)
+		return
+	}
+	if at, ok := gs.limitIndex.Get(key); ok && at != id {
+		gs.logger.Warn("limit %s shadows limit %s for model %q", id, at, l.Model)
+	}
+	gs.limitIndex.Put(key, id)
+	gs.limitKeyOf.Put(id, key)
+}
+
+// OwnerLimitsFor returns the limits with windows the owner (scope, scopeID) has that cover the pair, most
+// specific first: the ones on the model, on the provider and on everything. The model matches as it does
+// for model configs (see collectModelConfigsFor), key aliases included. The records are shared: callers
+// never change them.
+func (gs *LocalGovernanceStore) OwnerLimitsFor(ctx context.Context, scope, scopeID string, provider schemas.ModelProvider, model string) []*registry.Limit {
+	providerName := providerPtrFor(provider)
+	return gs.ownerLimitsFor(scope, scopeID, providerName, model, gs.aliasTargets(ctx, providerName, model))
+}
+
+// ownerLimitsFor is OwnerLimitsFor with the models a key alias resolves to already worked out.
+func (gs *LocalGovernanceStore) ownerLimitsFor(scope, scopeID string, provider *string, model string, targets []string) []*registry.Limit {
+	var out []*registry.Limit
+	gs.eachPlaceFor(model, provider, targets, func(modelKey string, prov *string) {
+		key := limitIndexKey{scope: scope, scopeID: scopeID, model: modelKey}
+		if prov != nil {
+			key.provider = *prov
+		}
+		id, ok := gs.limitIndex.Get(key)
+		if !ok {
+			return
+		}
+		for _, l := range out {
+			if l.ID == id {
+				return
+			}
+		}
+		if l, ok := gs.live.Collections.Limits.Get(id); ok {
+			out = append(out, l)
+		}
+	})
+	return out
+}
+
+// CollectModelScopedLimits returns the counters of the limits with windows that name the model, over the
+// scopes CollectModelScopedGovernanceIDs walks. A limit on every model is left out: it was charged when
+// the job was created, by the owners that paid for it, which is not for settlement to decide again.
+func (gs *LocalGovernanceStore) CollectModelScopedLimits(ctx context.Context, virtualKeyID string, userID string, provider schemas.ModelProvider, model string) schemas.LimitRefs {
+	providerName := providerPtrFor(provider)
+	targets := gs.aliasTargets(ctx, providerName, model)
+	var refs schemas.LimitRefs
+	seen := make(map[schemas.LimitRef]bool)
+	collect := func(scope, scopeID, consumerType, consumerID string) {
+		for _, l := range gs.ownerLimitsFor(scope, scopeID, providerName, model, targets) {
+			ref := schemas.LimitRef{ID: l.ID, ConsumerType: consumerType, ConsumerID: consumerID}
+			if l.Model != modelConfigWildcard && !seen[ref] {
+				seen[ref] = true
+				refs = append(refs, ref)
+			}
+		}
+	}
+	collect(configstoreTables.ModelConfigScopeGlobal, "", "", "")
+	if virtualKeyID != "" {
+		collect(configstoreTables.ModelConfigScopeVirtualKey, virtualKeyID, "", "")
+	}
+	for _, pair := range collectExtraScopedIDs(ctx, virtualKeyID, userID) {
+		collect(pair.Scope, pair.ScopeID, pair.ConsumerType, pair.ConsumerID)
+	}
+	return refs
+}
+
 // extractModelAndProvider extracts the model name and optional provider from a request.
 func extractModelAndProvider(request *EvaluationRequest) (string, *string) {
 	if request == nil {
@@ -2578,21 +2715,27 @@ func (gs *LocalGovernanceStore) collectModelConfigsFor(ctx context.Context, scop
 		seen[mc.ID] = true
 		out = append(out, mc)
 	}
-	loadKey := func(modelKey string, prov *string) *registry.ModelConfig {
-		return gs.modelConfigAt(modelConfigStoreKey(scope, scopeID, modelKey, prov))
-	}
+	gs.eachPlaceFor(model, provider, targets, func(modelKey string, prov *string) {
+		add(gs.modelConfigAt(modelConfigStoreKey(scope, scopeID, modelKey, prov)))
+	})
+	return out
+}
+
+// eachPlaceFor calls visit with every (model, provider) a limit on the request may be stored under, in
+// the tiers collectModelConfigsFor lists. A place may be visited twice.
+func (gs *LocalGovernanceStore) eachPlaceFor(model string, provider *string, targets []string, visit func(modelKey string, provider *string)) {
 	if provider != nil {
 		canonical, base := gs.modelConfigKeys(model, provider)
-		add(loadKey(canonical, provider)) // tier 1: exact model + provider
-		add(loadKey(base, provider))      // tier 2: base model + provider
+		visit(canonical, provider) // tier 1: exact model + provider
+		visit(base, provider)      // tier 2: base model + provider
 	}
 	canonical, base := gs.modelConfigKeys(model, nil)
-	add(loadKey(canonical, nil)) // tier 3: exact model, all providers
-	add(loadKey(base, nil))      // tier 4: base model, all providers
+	visit(canonical, nil) // tier 3: exact model, all providers
+	visit(base, nil)      // tier 4: base model, all providers
 	if provider != nil {
-		add(loadKey(modelConfigWildcard, provider)) // tier 5: all models on this provider
+		visit(modelConfigWildcard, provider) // tier 5: all models on this provider
 	}
-	add(loadKey(modelConfigWildcard, nil)) // tier 6: all models, all providers
+	visit(modelConfigWildcard, nil) // tier 6: all models, all providers
 	// A key alias is resolved only at key selection, after this lookup, so a limit set on the model
 	// an alias stands for would never meet a request that names the alias. targets are the models the
 	// eligible keys map the name to (see aliasTargets), resolved once per attempt by the caller; each
@@ -2601,14 +2744,13 @@ func (gs *LocalGovernanceStore) collectModelConfigsFor(ctx context.Context, scop
 	for _, target := range targets {
 		if provider != nil {
 			targetCanonical, targetBase := gs.modelConfigKeys(target, provider)
-			add(loadKey(targetCanonical, provider))
-			add(loadKey(targetBase, provider))
+			visit(targetCanonical, provider)
+			visit(targetBase, provider)
 		}
 		targetCanonical, targetBase := gs.modelConfigKeys(target, nil)
-		add(loadKey(targetCanonical, nil))
-		add(loadKey(targetBase, nil))
+		visit(targetCanonical, nil)
+		visit(targetBase, nil)
 	}
-	return out
 }
 
 // modelConfigEntityKey builds a stable, unique entity description for a model config
@@ -4050,6 +4192,9 @@ func (gs *LocalGovernanceStore) CollectModelScopedGovernanceIDs(ctx context.Cont
 	// budgets, keyed by a user-access-profile association ID rather than the raw
 	// user/VK ID) — see RegisterExtraScopedIDsResolver.
 	for _, pair := range collectExtraScopedIDs(ctx, virtualKeyID, userID) {
+		if !schemas.CountsForOwner(pair.ConsumerType, pair.ConsumerID) {
+			continue // a consumer counts on limits with windows only
+		}
 		for _, mc := range gs.collectModelConfigsFor(ctx, pair.Scope, pair.ScopeID, model, providerStr, targets) {
 			addModelConfigIDs(mc)
 		}
@@ -4065,6 +4210,10 @@ type ScopedID struct {
 	Scope   string
 	ScopeID string
 	Kind    grant.LimitOwnerKind
+	// ConsumerType and ConsumerID are whose usage the scope's limits with windows count, when the scope is
+	// a template several consumers share. Such a scope has no model configs.
+	ConsumerType string
+	ConsumerID   string
 }
 
 // ExtraScopedIDsResolver returns additional (scope, scope_id) pairs to check for

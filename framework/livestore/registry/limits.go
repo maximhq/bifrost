@@ -404,7 +404,7 @@ type Limit struct {
 // and ParsedResetPeriod, ResetPeriod's window length as tables.ResetLength reads it, which the loader
 // fills so the governance store reads the length rather than parse the period. A length of 0 or below
 // is a window that never resets. Override is the raised cap the limit's owner has on the window, nil
-// for none; a consumer's override belongs to the consumer and is not read here. The Limit field of
+// for none; a consumer's override is a record of its own (LimitOverride). The Limit field of
 // the row and the Window field of the override are never filled: the record holding them says both.
 type LimitWindow struct {
 	tables.TableLimitWindow
