@@ -395234,7 +395234,7 @@
                   "  pm.expect(pm.response.code, 'transcription failed: ' + body.slice(0, 500)).to.equal(200);",
                   "  var j = pm.response.json();",
                   "  pm.expect(j.text, 'expected a text field: ' + body.slice(0, 500)).to.be.a('string');",
-                  "  // sample.mp3 says \"Hello, this is a sample test.\" Before the fix text was \"\" while usage was billed.",
+                  "  // sample.mp3 says \"Hello, this is a sample test.\"",
                   "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "});"
                 ]
@@ -395285,7 +395285,7 @@
                   "  pm.expect(pm.response.code, 'transcription failed: ' + body.slice(0, 500)).to.equal(200);",
                   "  var j = pm.response.json();",
                   "  pm.expect(j.text, 'expected a text field: ' + body.slice(0, 500)).to.be.a('string');",
-                  "  // sample.mp3 says \"Hello, this is a sample test.\" Before the fix text was \"\" while usage was billed.",
+                  "  // sample.mp3 says \"Hello, this is a sample test.\"",
                   "  pm.expect(j.text, 'transcript missing: ' + body.slice(0, 500)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "});"
                 ]
@@ -395404,7 +395404,7 @@
                   "  var parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];",
                   "  // ToGeminiTranscriptionResponse answers GenAI clients with a text part, which is where GenAI SDK clients read it; an audioTranscription-only reply would fail here.",
                   "  var text = parts.map(function (p) { return p.text || ''; }).join('');",
-                  "  // sample.mp3 says \"Hello, this is a sample test.\" Before the fix the text part was \"\".",
+                  "  // sample.mp3 says \"Hello, this is a sample test.\"",
                   "  pm.expect(text, 'transcript missing: ' + body.slice(0, 500)).to.match(/^\\W*hello\\W+this is a sample test\\W*$/i);",
                   "});"
                 ]
