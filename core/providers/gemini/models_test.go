@@ -45,6 +45,37 @@ func TestToGeminiListModelsResponse_UsesNativeModelResourceName(t *testing.T) {
 	}
 }
 
+func TestGeminiGenerationMethodsPreserveNativeLists(t *testing.T) {
+	native := []string{"generateContent", "countTokens"}
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		toGeminiGenerationMethods(native)
+	}))
+	mixed := []string{"countTokens", "chat_completion", "generateContent", "countTokens", "embedding"}
+	assert.Equal(t, []string{"countTokens", "generateContent", "embedContent"}, toGeminiGenerationMethods(mixed))
+	assert.Equal(t, []string{"countTokens", "chat_completion", "generateContent", "countTokens", "embedding"}, mixed)
+}
+
+func BenchmarkToGeminiListModelsResponse(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		methods []string
+	}{
+		{"native", []string{"generateContent", "streamGenerateContent", "countTokens"}},
+		{"mapped", []string{"chat_completion", "chat_completion_stream", "responses", "responses_stream", "text_completion", "text_completion_stream", "embedding"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			resp := &schemas.BifrostListModelsResponse{Data: make([]schemas.Model, 100)}
+			for i := range resp.Data {
+				resp.Data[i] = schemas.Model{ID: "models/example", SupportedMethods: tc.methods}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ToGeminiListModelsResponse(resp)
+			}
+		})
+	}
+}
+
 func TestNormalizeModelName(t *testing.T) {
 	tests := []struct {
 		name  string

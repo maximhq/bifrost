@@ -4925,6 +4925,129 @@ func TestRecordBatchJobLifecycle_CreatePersistsModel(t *testing.T) {
 	}
 }
 
+func TestRecordBatchJobLifecycle_AliasedCreatePersistsRequestedModel(t *testing.T) {
+	bs := newFakeBatchStore()
+	plugin := &LoggerPlugin{
+		ctx:        context.Background(),
+		store:      newTestStore(t),
+		batchStore: bs,
+		logger:     testLogger{},
+	}
+
+	requested := "my-model"
+	entry := &logstore.Log{
+		ID:       "req-create-aliased-batch",
+		Provider: string(schemas.Bedrock),
+		Model:    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+		Alias:    &requested,
+	}
+	plugin.recordBatchJobLifecycle(entry, &schemas.BifrostResponse{
+		BatchCreateResponse: &schemas.BifrostBatchCreateResponse{
+			ID:     "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/job123",
+			Status: schemas.BatchStatusValidating,
+		},
+	})
+
+	job, err := bs.GetProviderJob(context.Background(), cstables.ProviderJobID(cstables.ProviderJobKindBatch, "bedrock", "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/job123"))
+	if err != nil {
+		t.Fatalf("GetProviderJob() error = %v", err)
+	}
+	if job.Model != requested {
+		t.Fatalf("expected model %s, got %s", requested, job.Model)
+	}
+	if job.TargetModel == nil || *job.TargetModel != entry.Model {
+		t.Fatalf("expected target model %s, got %v", entry.Model, job.TargetModel)
+	}
+}
+
+// A batch created through a key alias is recorded under the alias. Gemini result
+// rows carry no model, so settlement must price and attribute the batch under the
+// target recorded at creation, whether the results request names no model or goes
+// through the alias after it was repointed.
+func TestAccountBatchResults_KeyAliasJobSettlesUnderTarget(t *testing.T) {
+	requested := "fast"
+	for name, tc := range map[string]struct {
+		model string
+		alias *string
+	}{
+		"results request names no model":                           {},
+		"results request through the alias after it was repointed": {model: "gemini-2.5-pro", alias: &requested},
+	} {
+		t.Run(name, func(t *testing.T) {
+			abs, err := filepath.Abs("../../framework/jobaccounting/testdata/pricing.json")
+			if err != nil {
+				t.Fatalf("resolve testdata path: %v", err)
+			}
+			ds := datasheetForTest(t, nil, testLogger{}, datasheet.Config{URL: "file://" + abs})
+			if err := ds.LoadFromURLIntoMemory(context.Background()); err != nil {
+				t.Fatalf("load pricing datasheet: %v", err)
+			}
+			bs := newFakeBatchStore()
+			plugin := &LoggerPlugin{
+				ctx:            context.Background(),
+				store:          newTestStore(t),
+				batchStore:     bs,
+				logger:         testLogger{},
+				pricingManager: catalogWithDatasheetForTest(t, ds),
+			}
+
+			plugin.recordBatchJobLifecycle(&logstore.Log{
+				ID:       "req-create-aliased-batch",
+				Provider: string(schemas.Gemini),
+				Model:    "gemini-2.5-flash",
+				Alias:    &requested,
+			}, &schemas.BifrostResponse{
+				BatchCreateResponse: &schemas.BifrostBatchCreateResponse{
+					ID:     "batches/aliased",
+					Status: schemas.BatchStatusValidating,
+				},
+			})
+
+			results := &logstore.Log{ID: "req-aliased-batch-results", Provider: string(schemas.Gemini), Model: tc.model, Alias: tc.alias}
+			plugin.accountBatchResults(results, &schemas.BifrostResponse{
+				BatchResultsResponse: &schemas.BifrostBatchResultsResponse{
+					BatchID:  "batches/aliased",
+					Endpoint: schemas.BatchEndpointChatCompletions,
+					Results: []schemas.BatchResultItem{{
+						CustomID: "custom-1",
+						Response: &schemas.BatchResultResponse{
+							StatusCode: 200,
+							Body: map[string]interface{}{
+								"usage": map[string]interface{}{
+									"prompt_tokens":     300,
+									"completion_tokens": 150,
+									"total_tokens":      450,
+								},
+							},
+						},
+					}},
+				},
+			}, nil)
+
+			job, err := bs.GetProviderJob(context.Background(), cstables.ProviderJobID(cstables.ProviderJobKindBatch, "gemini", "batches/aliased"))
+			if err != nil {
+				t.Fatalf("GetProviderJob() error = %v", err)
+			}
+			if job.Model != requested {
+				t.Fatalf("expected job model %s, got %s", requested, job.Model)
+			}
+			if job.AccountingStatus != cstables.ProviderJobAccountingStatusAccounted {
+				t.Fatalf("expected accounting_status %s, got %s", cstables.ProviderJobAccountingStatusAccounted, job.AccountingStatus)
+			}
+			if results.BatchDebugParsed == nil || results.BatchDebugParsed.Accounting == nil || results.BatchDebugParsed.Accounting.Cost == nil {
+				t.Fatalf("expected the results row to show the settled price, got %#v", results.BatchDebugParsed)
+			}
+			accounting := results.BatchDebugParsed.Accounting
+			if want, got := 300*1.5e-07+150*1.25e-06, *accounting.Cost; math.Abs(want-got) > 1e-12 {
+				t.Fatalf("expected cost %v at gemini-2.5-flash batch rates, got %v", want, got)
+			}
+			if _, ok := accounting.ModelBreakdowns["gemini-2.5-flash"]; !ok || len(accounting.ModelBreakdowns) != 1 {
+				t.Fatalf("expected one breakdown under gemini-2.5-flash, got %#v", accounting.ModelBreakdowns)
+			}
+		})
+	}
+}
+
 func TestAccountBatchResults_NonResultsResponseIsNoop(t *testing.T) {
 	store := newTestStore(t)
 	bs := newFakeBatchStore()
@@ -8002,6 +8125,22 @@ func (a oneMCPClientAccount) GetConfiguredAgents() ([]string, error) {
 // GetConfigForAgent serves no agent registration.
 func (a oneMCPClientAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
+}
+
+func BenchmarkBatchJobFromEntry(b *testing.B) {
+	alias := "fast"
+	entries := map[string]*logstore.Log{
+		"no_alias": {ID: "req-1", Provider: string(schemas.Gemini), Model: "gemini-2.5-flash"},
+		"alias":    {ID: "req-1", Provider: string(schemas.Gemini), Model: "gemini-2.5-flash", Alias: &alias},
+	}
+	for name, entry := range entries {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				batchJobFromEntry(entry, "batches/1", string(schemas.BatchEndpointChatCompletions), string(schemas.BatchStatusValidating))
+			}
+		})
+	}
 }
 
 // BenchmarkApplyServedTierToEntry measures the per-request step that copies the served tier onto a
