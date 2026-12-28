@@ -96,6 +96,19 @@ const endpoints = createTlsEndpoints({
 			}
 		}
 		if (/^\/model\/.+\/converse-stream$/.test(url)) {
+			const parsed = JSON.parse(body || "{}");
+			const hasNovaGrounding = (parsed.toolConfig?.tools || []).some((t) => t?.systemTool?.name === "nova_grounding");
+			if (hasNovaGrounding) {
+				return { status: 200, headers: { "Content-Type": "application/vnd.amazon.eventstream" }, body: Buffer.concat([
+					converseEvent("messageStart", { role: "assistant" }),
+					converseEvent("contentBlockStart", { contentBlockIndex: 0, start: { toolUse: { toolUseId: "tooluse_nova_grounding_fixture_1", name: "nova_grounding", type: "server_tool_use" } } }),
+					converseEvent("contentBlockStop", { contentBlockIndex: 0 }),
+					converseEvent("contentBlockDelta", { delta: { text: "OK" }, contentBlockIndex: 1 }),
+					converseEvent("contentBlockStop", { contentBlockIndex: 1 }),
+					converseEvent("messageStop", { stopReason: "end_turn" }),
+					converseEvent("metadata", { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, metrics: { latencyMs: 1 } }),
+				]) };
+			}
 			return { status: 200, headers: { "Content-Type": "application/vnd.amazon.eventstream" }, body: Buffer.concat([
 				converseEvent("messageStart", { role: "assistant" }),
 				converseEvent("contentBlockDelta", { delta: { text: "OK" }, contentBlockIndex: 0 }),

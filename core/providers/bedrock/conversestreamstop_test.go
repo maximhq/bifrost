@@ -1,6 +1,7 @@
 package bedrock
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -313,6 +314,10 @@ func TestConverseStreamIncompleteEmitsMessageStop(t *testing.T) {
 // messageStop payload through the upstream converter, finalizes it, and returns the
 // /bedrock converse-stream egress events.
 func driveConverseStopStream(tb testing.TB, messageStop string) []BedrockEncodedEvent {
+	return driveConverseStopStreamWithContext(tb, messageStop, nil)
+}
+
+func driveConverseStopStreamWithContext(tb testing.TB, messageStop string, ctx *schemas.BifrostContext) []BedrockEncodedEvent {
 	tb.Helper()
 	state := acquireBedrockResponsesStreamState()
 	defer releaseBedrockResponsesStreamState(state)
@@ -343,7 +348,7 @@ func driveConverseStopStream(tb testing.TB, messageStop string) []BedrockEncoded
 
 	var events []BedrockEncodedEvent
 	for _, chunk := range chunks {
-		bedrockEvent, err := ToBedrockConverseStreamResponse(chunk)
+		bedrockEvent, err := ToBedrockConverseStreamResponseWithContext(ctx, chunk)
 		if err != nil {
 			tb.Fatalf("chunk %s: %v", chunk.Type, err)
 		}
@@ -408,11 +413,15 @@ func TestConverseStreamAnthropicStopSequence(t *testing.T) {
 }
 
 // BenchmarkConverseStreamEndTurn measures a short end_turn ConverseStream from upstream
-// events to converse-stream egress events.
+// events to converse-stream egress events with a request context exercising the stream
+// state manager and ReleaseBedrockConverseStreamState cleanup.
 func BenchmarkConverseStreamEndTurn(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		driveConverseStopStream(b, `{"stopReason":"end_turn"}`)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench-converse-end-turn")
+		driveConverseStopStreamWithContext(b, `{"stopReason":"end_turn"}`, ctx)
+		ReleaseBedrockConverseStreamState(ctx)
 	}
 }
 
