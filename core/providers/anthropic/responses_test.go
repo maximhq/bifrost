@@ -5377,3 +5377,160 @@ func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) r
 	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
 	return reflect.Value{}
 }
+
+// TestToAnthropicResponsesResponse_TrailingSignatureAfterText: a signature-only reasoning block that
+// follows the answer's text with nothing after it is left out, so the answer ends in its text, as the stream
+// drops it. One with more thinking or content after it, and one with no text before it, are kept in order.
+func TestToAnthropicResponsesResponse_TrailingSignatureAfterText(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "a signature after the text is left out",
+			content: `[{"type":"text","text":"Hello."},{"type":"redacted_thinking","data":"sig1"}]`,
+			want:    "text",
+		},
+		{
+			name:    "several signatures after the text are left out",
+			content: `[{"type":"thinking","thinking":"th0 plan","signature":"sig0"},{"type":"text","text":"Hello."},{"type":"redacted_thinking","data":"sig1"},{"type":"redacted_thinking","data":"sig2"}]`,
+			want:    "thinking:th0 plan,text",
+		},
+		{
+			name:    "a signature followed by thinking stays",
+			content: `[{"type":"text","text":"Part one."},{"type":"redacted_thinking","data":"sig1"},{"type":"thinking","thinking":"th2 plan part two","signature":"sig2"}]`,
+			want:    "text,redacted_thinking,thinking:th2 plan part two",
+		},
+		{
+			name:    "a signature with no text before it stays",
+			content: `[{"type":"redacted_thinking","data":"sig1"}]`,
+			want:    "redacted_thinking",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp AnthropicMessageResponse
+			if err := json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":10},"content":`+tc.content+`}`), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			if got := strings.Join(thinkingAwareBlockTypes(back.Content), ","); got != tc.want {
+				t.Fatalf("/anthropic/v1/messages response content\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// trailingReasoningAnswer is an answer whose text is followed by the given reasoning items.
+func trailingReasoningAnswer(reasoning ...schemas.ResponsesMessage) *schemas.BifrostResponsesResponse {
+	return &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Model: "gpt-5", Output: append([]schemas.ResponsesMessage{{
+		ID: schemas.Ptr("msg_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("Hello."),
+		}}},
+	}}, reasoning...)}
+}
+
+// reasoningItem is a reasoning item with the given encrypted content and, when summary is not empty, a visible
+// summary.
+func reasoningItem(id, summary, encrypted string) schemas.ResponsesMessage {
+	reasoning := &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
+	if summary != "" {
+		reasoning.Summary = append(reasoning.Summary, schemas.ResponsesReasoningSummary{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: summary})
+	}
+	if encrypted != "" {
+		reasoning.EncryptedContent = &encrypted
+	}
+	return schemas.ResponsesMessage{ID: &id, Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: reasoning}
+}
+
+// TestTrailingReasoningEndsAlikeStreamedAndUnary: reasoning after the answer's text ends the answer the same
+// way in the stream and in the unary answer. Encrypted content stays when its own item has a visible summary,
+// and is left out when the item holds nothing else.
+func TestTrailingReasoningEndsAlikeStreamedAndUnary(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reasoning []schemas.ResponsesMessage
+		late      bool // the first reasoning item's encrypted content is only in the stream's output_item.done
+		want      string
+	}{
+		{"a summary with encrypted content", []schemas.ResponsesMessage{reasoningItem("rs_1", "plan", "enc1")}, false, "text,thinking,redacted_thinking"},
+		{"encrypted content alone", []schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1")}, false, "text"},
+		{"a summary with encrypted content, then encrypted content alone",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "plan", "enc1"), reasoningItem("rs_2", "", "enc2")}, false, "text,thinking,redacted_thinking"},
+		{"a summary alone, then encrypted content alone",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "plan", ""), reasoningItem("rs_2", "", "enc2")}, false, "text,thinking"},
+		{"encrypted content alone, then a summary with encrypted content",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1"), reasoningItem("rs_2", "plan", "enc2")}, false, "text,redacted_thinking,thinking,redacted_thinking"},
+		{"encrypted content alone at the end of its item", []schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1")}, true, "text"},
+		{"encrypted content alone at the end of its item, then a summary with encrypted content",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1"), reasoningItem("rs_2", "plan", "enc2")}, true, "text,redacted_thinking,thinking,redacted_thinking"},
+		{"a summary with encrypted content at the end of its item", []schemas.ResponsesMessage{reasoningItem("rs_1", "plan", "enc1")}, true, "text,thinking,redacted_thinking"},
+		{"neither", []schemas.ResponsesMessage{reasoningItem("rs_1", "", "")}, false, "text"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := trailingReasoningAnswer(tc.reasoning...)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var unary []string
+			for _, block := range ToAnthropicResponsesResponse(ctx, answer).Content {
+				unary = append(unary, string(block.Type))
+			}
+			if got := strings.Join(unary, ","); got != tc.want {
+				t.Errorf("unary blocks %s, want %s", got, tc.want)
+			}
+
+			streamCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			streamCtx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			var streamed []string
+			send := func(event *schemas.BifrostResponsesStreamResponse) {
+				for _, frame := range ToAnthropicResponsesStreamResponse(streamCtx, event) {
+					if frame != nil && frame.Type == AnthropicStreamEventTypeContentBlockStart {
+						streamed = append(streamed, string(frame.ContentBlock.Type))
+					}
+				}
+			}
+			for i := range answer.Output {
+				item := &answer.Output[i]
+				added := *item
+				if tc.late && i == 1 {
+					added = reasoningItem(*item.ID, "", "")
+				}
+				send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &i, ItemID: item.ID, Item: &added})
+				if i == 0 {
+					send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: &i, ItemID: item.ID,
+						ContentIndex: schemas.Ptr(0), Delta: schemas.Ptr("Hello.")})
+				}
+				send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: &i, ItemID: item.ID, Item: item})
+			}
+			send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: answer})
+			if got := strings.Join(streamed, ","); got != tc.want {
+				t.Errorf("streamed blocks %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// BenchmarkToAnthropicResponsesResponse_TrailingReasoning measures a unary answer with no reasoning, with a
+// signature-only item after its text, and with a summary and encrypted content after its text.
+func BenchmarkToAnthropicResponsesResponse_TrailingReasoning(b *testing.B) {
+	for _, bc := range []struct {
+		name   string
+		answer *schemas.BifrostResponsesResponse
+	}{
+		{"text_only", trailingReasoningAnswer()},
+		{"signature_after_text", trailingReasoningAnswer(reasoningItem("rs_1", "", "enc1"))},
+		{"summary_and_encrypted_after_text", trailingReasoningAnswer(reasoningItem("rs_1", "plan", "enc1"))},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				ToAnthropicResponsesResponse(ctx, bc.answer)
+			}
+		})
+	}
+}
