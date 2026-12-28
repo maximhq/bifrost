@@ -427,7 +427,8 @@ func NewGovernanceHandler(manager GovernanceManager, configStore configstore.Con
 }
 
 // errBudgetRemoved is the 400 for the singular "budget" field that virtual keys, their provider configs,
-// teams and model configs no longer take; the replacement is "budgets", an array.
+// teams and model configs no longer take; the replacement is "budgets", an array. A model config request
+// that also sends "budgets" is not refused, see createModelConfig and updateModelConfig.
 var errBudgetRemoved = errors.New("the 'budget' field is no longer supported; use 'budgets' (an array)")
 
 // removedBudgetField records whether a request named the removed budget field. encoding/json calls
@@ -2040,7 +2041,7 @@ type CreateModelConfigRequest struct {
 	Provider  *string                 `json:"provider,omitempty"` // Optional provider, nil means all providers
 	Scope     string                  `json:"scope,omitempty"`    // Defaults to "global" if not provided
 	ScopeID   *string                 `json:"scope_id,omitempty"` // Required for non-global scopes (e.g. the virtual key ID)
-	Budget    removedBudgetField      `json:"budget"`             // Removed: only read to refuse it, see errBudgetRemoved
+	Budget    removedBudgetField      `json:"budget"`             // Removed: refused when sent without budgets, see errBudgetRemoved
 	Budgets   []CreateBudgetRequest   `json:"budgets,omitempty"`  // A model config may carry multiple budgets (distinct reset windows)
 	RateLimit *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 }
@@ -2051,7 +2052,7 @@ type CreateModelConfigRequest struct {
 type UpdateModelConfigRequest struct {
 	ModelName *string                 `json:"model_name,omitempty"`
 	Provider  *string                 `json:"provider,omitempty"` // Optional provider, nil means no change
-	Budget    removedBudgetField      `json:"budget"`             // Removed: only read to refuse it, see errBudgetRemoved
+	Budget    removedBudgetField      `json:"budget"`             // Removed: refused when sent without budgets, see errBudgetRemoved
 	Budgets   []CreateBudgetRequest   `json:"budgets,omitempty"`  // Full desired set of budgets (reconciled against existing)
 	RateLimit *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
 	// ResetBudgetUsage zeroes current usage on the reconciled budgets when true.
@@ -5091,7 +5092,9 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
-	if req.Budget.sent {
+	// A stored model config can read back with both budget and budgets, and a client may post back what
+	// it read. With budgets sent, budgets is what applies and budget is ignored.
+	if req.Budget.sent && req.Budgets == nil {
 		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
@@ -5263,7 +5266,9 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
-	if req.Budget.sent {
+	// A stored model config can read back with both budget and budgets, and a client may send back what
+	// it read. With budgets sent, budgets is what applies and budget is ignored.
+	if req.Budget.sent && req.Budgets == nil {
 		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}

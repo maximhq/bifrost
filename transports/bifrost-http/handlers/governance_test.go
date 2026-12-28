@@ -978,6 +978,121 @@ func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 	}
 }
 
+// TestModelConfigUpdateAcceptsReadbackWithBudgetAndBudgets pins that a model config whose stored row keeps
+// budget_id reads back with both budget and budgets, and that sending that body back with an edit is
+// accepted, stores the edit and leaves the budget, its usage included, as it was.
+func TestModelConfigUpdateAcceptsReadbackWithBudgetAndBudgets(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+
+	mcID, budgetID := "mc-both", "budget-both"
+	mc := &configstoreTables.TableModelConfig{ID: mcID, ModelName: "mc-both-seed", Scope: configstoreTables.ModelConfigScopeGlobal}
+	require.NoError(t, store.CreateModelConfig(ctx, mc))
+	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{
+		ID: budgetID, MaxLimit: 5, ResetDuration: "1M", CurrentUsage: 1.5, LastReset: time.Now(), ModelConfigID: &mcID,
+	}))
+	mc.BudgetID = &budgetID
+	require.NoError(t, store.UpdateModelConfig(ctx, mc))
+	before, err := store.GetModelConfigByID(ctx, mcID)
+	require.NoError(t, err)
+
+	read := newTestRequestCtx(``)
+	read.SetUserValue("mc_id", mcID)
+	handler.getModelConfig(read)
+	require.Equal(t, fasthttp.StatusOK, read.Response.StatusCode(), "resp=%s", read.Response.Body())
+	var readback struct {
+		ModelConfig map[string]any `json:"model_config"`
+	}
+	require.NoError(t, json.Unmarshal(read.Response.Body(), &readback))
+	require.NotNil(t, readback.ModelConfig["budget"], "resp=%s", read.Response.Body())
+	require.Len(t, readback.ModelConfig["budgets"], 1, "resp=%s", read.Response.Body())
+
+	readback.ModelConfig["model_name"] = "mc-both-renamed"
+	body, err := json.Marshal(readback.ModelConfig)
+	require.NoError(t, err)
+	update := newTestRequestCtx(string(body))
+	update.SetUserValue("mc_id", mcID)
+	handler.updateModelConfig(update)
+	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), "resp=%s", update.Response.Body())
+
+	after, err := store.GetModelConfigByID(ctx, mcID)
+	require.NoError(t, err)
+	assert.Equal(t, "mc-both-renamed", after.ModelName)
+	require.Len(t, after.Budgets, 1)
+	assert.Equal(t, budgetID, after.Budgets[0].ID)
+	assert.Equal(t, before.Budgets[0].MaxLimit, after.Budgets[0].MaxLimit)
+	assert.Equal(t, before.Budgets[0].ResetDuration, after.Budgets[0].ResetDuration)
+	assert.Equal(t, before.Budgets[0].CurrentUsage, after.Budgets[0].CurrentUsage)
+	assert.True(t, before.Budgets[0].LastReset.Equal(after.Budgets[0].LastReset), "the reset window must not move")
+}
+
+// TestModelConfigBudgetNextToBudgets pins that budgets decides what a model config create or update applies
+// when budget is sent next to it, an empty array included, and that a null budgets counts as not sent.
+func TestModelConfigBudgetNextToBudgets(t *testing.T) {
+	budget := `"budget":{"max_limit":1,"reset_duration":"1M"}`
+	for _, tc := range []struct {
+		name    string
+		budgets string
+		status  int
+		want    []float64 // max_limit of each budget stored after the request
+	}{
+		{"budgets set", `"budgets":[{"max_limit":7,"reset_duration":"1M"}]`, fasthttp.StatusOK, []float64{7}},
+		{"budgets empty", `"budgets":[]`, fasthttp.StatusOK, nil},
+		{"budgets null", `"budgets":null`, fasthttp.StatusBadRequest, []float64{5}},
+	} {
+		requireAnswer := func(t *testing.T, ctx *fasthttp.RequestCtx) {
+			t.Helper()
+			require.Equal(t, tc.status, ctx.Response.StatusCode(), "resp=%s", ctx.Response.Body())
+			if tc.status == fasthttp.StatusBadRequest {
+				assert.Contains(t, string(ctx.Response.Body()), errBudgetRemoved.Error())
+			}
+		}
+		limits := func(mc configstoreTables.TableModelConfig) []float64 {
+			var out []float64
+			for _, b := range mc.Budgets {
+				out = append(out, b.MaxLimit)
+			}
+			return out
+		}
+		t.Run("create "+tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := setupPricingOverrideHandlerStore(t)
+			handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+			create := newTestRequestCtx(`{"model_name":"mc-create",` + budget + `,` + tc.budgets + `}`)
+			handler.createModelConfig(create)
+			requireAnswer(t, create)
+			stored, err := store.GetModelConfigs(context.Background())
+			require.NoError(t, err)
+			if tc.status != fasthttp.StatusOK {
+				assert.Empty(t, stored, "a refused create must store nothing")
+				return
+			}
+			require.Len(t, stored, 1)
+			assert.Equal(t, tc.want, limits(stored[0]))
+		})
+		t.Run("update "+tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := setupPricingOverrideHandlerStore(t)
+			handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+			seed := newTestRequestCtx(`{"model_name":"mc-update","budgets":[{"max_limit":5,"reset_duration":"1M"}]}`)
+			handler.createModelConfig(seed)
+			require.Equal(t, fasthttp.StatusOK, seed.Response.StatusCode(), "resp=%s", seed.Response.Body())
+			stored, err := store.GetModelConfigs(context.Background())
+			require.NoError(t, err)
+			require.Len(t, stored, 1)
+			update := newTestRequestCtx(`{` + budget + `,` + tc.budgets + `}`)
+			update.SetUserValue("mc_id", stored[0].ID)
+			handler.updateModelConfig(update)
+			requireAnswer(t, update)
+			after, err := store.GetModelConfigByID(context.Background(), stored[0].ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, limits(*after))
+		})
+	}
+}
+
 // TestRemovedBudgetFieldDecode pins that only a non-null value counts as naming the removed field, and
 // that a later duplicate cannot undo an earlier one.
 func TestRemovedBudgetFieldDecode(t *testing.T) {
