@@ -531,9 +531,10 @@ func ToBifrostDecisionResponse(resp *TypesafeDecisionResponse, request *schemas.
 	}
 
 	response := &schemas.BifrostDecisionResponse{
-		Model:   resp.Model,
-		Answers: answers,
-		Routing: resp.Routing,
+		Model:         resp.Model,
+		Answers:       answers,
+		Routing:       resp.Routing,
+		SearchResults: resp.SearchResults,
 	}
 	if resp.Usage != nil {
 		response.Usage = &schemas.BifrostLLMUsage{
@@ -844,9 +845,10 @@ func ToTypesafeNativeDecisionResponse(resp *schemas.BifrostDecisionResponse) (*T
 		return nil, fmt.Errorf("decision response is nil")
 	}
 	native := &TypesafeDecisionResponse{
-		Model:   resp.Model,
-		Answers: ToTypesafeAnswers(resp.Answers),
-		Routing: resp.Routing,
+		Model:         resp.Model,
+		Answers:       ToTypesafeAnswers(resp.Answers),
+		Routing:       resp.Routing,
+		SearchResults: resp.SearchResults,
 	}
 	if resp.Usage != nil {
 		native.Usage = &TypesafeUsage{

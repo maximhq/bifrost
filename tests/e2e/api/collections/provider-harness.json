@@ -247623,6 +247623,64 @@
           }
         },
         {
+          "name": "/v1/decisions - locate with web_grounding indexes spans into search_results - perplexity/pplx-decider-v1.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a grounded locate answer carries search_results, and each span indexes the snippet it names, or the input', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.search_results, 'search_results: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  body.search_results.forEach(function (r) {",
+                  "    pm.expect(r.url).to.be.a('string').and.not.empty;",
+                  "    pm.expect(r.title).to.be.a('string');",
+                  "    pm.expect(r.snippet).to.be.a('string');",
+                  "  });",
+                  "  var spans = body.answers[0].spans;",
+                  "  pm.expect(spans, 'spans: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  var input = JSON.parse(pm.request.body.raw).input;",
+                  "  spans.forEach(function (s) {",
+                  "    var source = s.search_result === undefined ? input : body.search_results[s.search_result].snippet;",
+                  "    pm.expect(Array.from(source).slice(s.start, s.end).join(''), 'offsets ' + s.start + '-' + s.end + ' do not index their text').to.eql(s.text);",
+                  "  });",
+                  "  pm.expect(spans.filter(function (s) { return s.search_result !== undefined; }), 'the year is only in the evidence: ' + pm.response.text()).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"perplexity/pplx-decider-v1.3\",\n  \"mode\": \"web_grounding\",\n  \"input\": \"The Eiffel Tower is a landmark in Paris.\",\n  \"questions\": [\n    {\n      \"type\": \"locate\",\n      \"name\": \"opened\",\n      \"instructions\": \"The year the Eiffel Tower opened to the public.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
           "name": "[EXPECT-400] /v1/decisions - locate on a structured input rejected by Perplexity - perplexity/pplx-decider-v1.3",
           "event": [
             {

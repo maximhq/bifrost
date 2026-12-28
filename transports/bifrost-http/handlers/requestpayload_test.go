@@ -1374,6 +1374,25 @@ func TestToDecisionMapFormResponseLocate(t *testing.T) {
 	assert.JSONEq(t, `{"kind":"locate","value":[],"spans":[]}`, string(wire))
 }
 
+// TestToDecisionMapFormResponseSearchResults pins that the map form carries web search
+// evidence and a span's index into it, and omits search_results when there is none.
+func TestToDecisionMapFormResponseSearchResults(t *testing.T) {
+	spans := []schemas.DecisionSpan{{Text: "1889", Start: 13, End: 17, SearchResult: schemas.Ptr(0)}}
+	resp := &schemas.BifrostDecisionResponse{
+		Answers:       []schemas.DecisionAnswer{{Type: schemas.DecisionTypeLocate, Name: schemas.Ptr("value"), Spans: &spans}},
+		SearchResults: &[]schemas.SearchResult{{Title: "Eiffel Tower", URL: "https://example.com/tower", Snippet: schemas.Ptr("It opened in 1889.")}},
+	}
+	wire, err := schemas.Marshal(toDecisionMapFormResponse(resp))
+	require.NoError(t, err)
+	assert.Contains(t, string(wire), `"spans":[{"text":"1889","start":13,"end":17,"search_result":0}]`)
+	assert.Contains(t, string(wire), `"search_results":[{"title":"Eiffel Tower","url":"https://example.com/tower","snippet":"It opened in 1889."}]`)
+
+	resp.SearchResults = nil
+	wire, err = schemas.Marshal(toDecisionMapFormResponse(resp))
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), "search_results")
+}
+
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

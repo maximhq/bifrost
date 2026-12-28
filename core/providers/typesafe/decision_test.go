@@ -2566,6 +2566,38 @@ func TestToBifrostDecisionResponseLocateFailures(t *testing.T) {
 	}
 }
 
+// TestDecisionSearchResultsRoundTrip pins that web search evidence and a span's index into
+// it survive normalizing and rendering back, and that a reply without evidence has no
+// search_results key.
+func TestDecisionSearchResultsRoundTrip(t *testing.T) {
+	req := locateRequest(locateQuestion("value", "opening year"))
+	for name, body := range map[string]string{
+		"evidence":    `{"model":"pplx-decider-v1.3","answers":{"value":{"type":"locate","spans":[{"text":"1889","start":13,"end":17,"score":0.9,"search_result":0}]}},"search_results":[{"title":"Eiffel Tower","url":"https://example.com/tower","snippet":"It opened in 1889."}]}`,
+		"no evidence": `{"model":"pplx-decider-v1.3","answers":{"value":{"type":"locate","spans":[]}},"search_results":[]}`,
+		"no mode":     `{"model":"pplx-decider-v1.3","answers":{"value":{"type":"locate","spans":[]}}}`,
+	} {
+		var native TypesafeDecisionResponse
+		if err := json.Unmarshal([]byte(body), &native); err != nil {
+			t.Fatal(err)
+		}
+		resp, bifrostErr := ToBifrostDecisionResponse(&native, req)
+		if bifrostErr != nil {
+			t.Fatalf("%s: ToBifrostDecisionResponse: %v", name, bifrostErr.Error.Message)
+		}
+		back, err := ToTypesafeNativeDecisionResponse(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := schemas.Marshal(back)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(wire) != body {
+			t.Errorf("%s: wire =\n%s\nwant\n%s", name, wire, body)
+		}
+	}
+}
+
 // TestNonLocateAnswersOmitSpans pins that every other answer type keeps its wire shape.
 func TestNonLocateAnswersOmitSpans(t *testing.T) {
 	wire, err := schemas.Marshal(schemas.DecisionAnswer{Type: schemas.DecisionTypePredicate, Probability: schemas.Ptr(0.5)})

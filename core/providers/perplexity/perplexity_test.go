@@ -1032,6 +1032,70 @@ func TestDecision_LocateRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDecision_LocateWebGrounding pins locate with web_grounding: the mode reaches
+// Perplexity, a span found in the evidence keeps its search_result index (0 included), a
+// span of the state has none, and search_results come back, [] when there is no evidence.
+func TestDecision_LocateWebGrounding(t *testing.T) {
+	const searchResults = `[{"title":"Eiffel Tower","url":"https://example.com/tower","date":"2026-01-02","last_updated":"2026-02-03","snippet":"It opened in 1889."},{"title":"Paris","url":"https://example.com/paris","snippet":""}]`
+	for name, tc := range map[string]struct {
+		mode          interface{}
+		spans         string
+		searchResults string
+	}{
+		"evidence": {
+			mode:          json.RawMessage(`"web_grounding"`),
+			spans:         `[{"text":"1889","start":13,"end":17,"score":0.9,"search_result":0},{"text":"Tower","start":11,"end":16,"score":0.5}]`,
+			searchResults: searchResults,
+		},
+		"no evidence": {mode: "web_grounding", spans: `[]`, searchResults: `[]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sentMode string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var sent struct {
+					Mode string `json:"mode"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&sent)
+				sentMode = sent.Mode
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"model":"pplx-decider-v1.3","answers":{"value":{"type":"locate","spans":%s}},"usage":{"input_tokens":900,"output_tokens":3},"search_results":%s}`, tc.spans, tc.searchResults)
+			}))
+			defer server.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			request := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("The Eiffel Tower opened to the public.")})
+			request.ExtraParams = map[string]interface{}{"mode": tc.mode}
+			resp, bifrostErr := newTestProvider(t, server.URL).Decision(ctx, newTestKey(), request)
+			if bifrostErr != nil {
+				t.Fatalf("Decision: %v", bifrostErr.Error.Message)
+			}
+			if sentMode != "web_grounding" {
+				t.Errorf("sent mode = %q, want web_grounding", sentMode)
+			}
+			body, err := schemas.Marshal(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Answers []struct {
+					Spans json.RawMessage `json:"spans"`
+				} `json:"answers"`
+				SearchResults json.RawMessage `json:"search_results"`
+			}
+			if err := json.Unmarshal(body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire.Answers[0].Spans); got != tc.spans {
+				t.Errorf("spans = %s, want %s", got, tc.spans)
+			}
+			if got := string(wire.SearchResults); got != tc.searchResults {
+				t.Errorf("search_results = %s, want %s", got, tc.searchResults)
+			}
+		})
+	}
+}
+
 // BenchmarkToPerplexityDecisionRequest measures the request conversion for a text input
 // with one predicate question, and with two locate questions.
 func BenchmarkToPerplexityDecisionRequest(b *testing.B) {

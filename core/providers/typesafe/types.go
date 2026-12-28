@@ -153,7 +153,8 @@ type TypesafeBox struct {
 
 // TypesafeSpan is one match of a locate answer, in the normalized span shape:
 // text, start, end (Unicode character offsets into the state, end exclusive),
-// and score, passed through untouched.
+// score, and search_result for a span found in web search evidence, passed
+// through untouched.
 type TypesafeSpan = schemas.DecisionSpan
 
 // TypesafeUsage reports token consumption. Typesafe bills input tokens only.
@@ -176,6 +177,9 @@ type TypesafeDecisionResponse struct {
 
 	// Laya-specific fields
 	Routing json.RawMessage `json:"routing,omitempty"`
+
+	// Perplexity-specific fields
+	SearchResults *[]schemas.SearchResult `json:"search_results,omitempty"`
 }
 
 // TypesafeError is the JSON error body Typesafe returns on 400/401/422/429/529.

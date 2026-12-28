@@ -792,12 +792,15 @@ type DecisionBox struct {
 // to End, offsets in Unicode characters (code points) with End exclusive, as
 // the provider reported them. Score is the provider's certainty for the span.
 // Spans are passed through as received; nothing recomputes or normalizes them,
-// so the offsets stay valid against the exact input that was sent.
+// so the offsets stay valid against the exact input that was sent. A span found
+// in web search evidence has SearchResult set, and Text, Start, and End then
+// refer to that result's snippet instead of the input.
 type DecisionSpan struct {
-	Text  string   `json:"text"`
-	Start int      `json:"start"`
-	End   int      `json:"end"`
-	Score *float64 `json:"score,omitempty"`
+	Text         string   `json:"text"`
+	Start        int      `json:"start"`
+	End          int      `json:"end"`
+	Score        *float64 `json:"score,omitempty"`
+	SearchResult *int     `json:"search_result,omitempty"` // index into the response's SearchResults
 }
 
 // BifrostDecisionResponse represents the response from a decision request.
@@ -812,4 +815,7 @@ type BifrostDecisionResponse struct {
 
 	// Laya-specific fields
 	Routing json.RawMessage `json:"routing,omitempty"` // checkpoint routing report (model, reason, detection); passed through untouched
+
+	// Perplexity-specific fields
+	SearchResults *[]SearchResult `json:"search_results,omitempty"` // web_grounding evidence; a pointer so "no evidence" stays []
 }

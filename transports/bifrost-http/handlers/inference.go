@@ -1675,6 +1675,9 @@ type DecisionMapFormResponse struct {
 
 	// Laya-specific fields
 	Routing json.RawMessage `json:"routing,omitempty"`
+
+	// Perplexity-specific fields
+	SearchResults *[]schemas.SearchResult `json:"search_results,omitempty"`
 }
 
 // DecisionMapAnswer is one answer of a map-form response. Value is the noul
@@ -1733,12 +1736,13 @@ func toDecisionMapFormResponse(resp *schemas.BifrostDecisionResponse) *DecisionM
 		answers[name] = answer
 	}
 	return &DecisionMapFormResponse{
-		ID:          resp.ID,
-		Model:       resp.Model,
-		Answers:     answers,
-		Usage:       resp.Usage,
-		ExtraFields: resp.ExtraFields,
-		Routing:     resp.Routing,
+		ID:            resp.ID,
+		Model:         resp.Model,
+		Answers:       answers,
+		Usage:         resp.Usage,
+		ExtraFields:   resp.ExtraFields,
+		Routing:       resp.Routing,
+		SearchResults: resp.SearchResults,
 	}
 }
 
