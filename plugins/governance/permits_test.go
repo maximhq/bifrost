@@ -91,7 +91,7 @@ func vkAccess(t testing.TB, vk *configstoreTables.TableVirtualKey, openClients m
 	return grant.NewAccess([]schemas.Permit{vkPermit(t, vk, openClients)}, "", nil, "", nil)
 }
 
-// A key also answers to where it sits in the organization, so its holder limits carry its team's
+// A key also answers to where it sits in the organization, so its owner limits carry its team's
 // and customer's alongside its own. The limits come from the store's team and customer records
 // rather than the key's preloaded relations, which carry only enough to say which team it is.
 func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
@@ -117,22 +117,22 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		}
 	}
-	// holderLimitsOf asks the store holding the key for what funds it.
-	holderLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) ([]schemas.Limit, []schemas.Limit) {
+	// ownerLimitsOf asks the store holding the key for what funds it.
+	ownerLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) ([]schemas.Limit, []schemas.Limit) {
 		t.Helper()
 		ctx := emptyCtx()
 		rec, ok := gs.GetVirtualKeyByID(ctx, vkID)
 		require.True(t, ok, "the key is stored")
-		return gs.HolderLimits(ctx, gs.permitForVirtualKey(ctx, rec))
+		return gs.OwnerLimits(ctx, gs.permitForVirtualKey(ctx, rec))
 	}
 
-	// What funds a key across every provider is answered by HolderLimits, keyed by the permit's
+	// What funds a key across every provider is answered by OwnerLimits, keyed by the permit's
 	// identity: none of it can tell one provider from another, so load balancing has no use for it.
 	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) ([]schemas.Limit, []schemas.Limit) {
 		t.Helper()
 		gs, err := newTestGovernanceStore(t, NewMockLogger(), orgConfig(vk), nil, nil)
 		require.NoError(t, err)
-		return holderLimitsOf(t, gs, vk.ID)
+		return ownerLimitsOf(t, gs, vk.ID)
 	}
 
 	t.Run("a customer reached through the key's team", func(t *testing.T) {
@@ -145,9 +145,9 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		require.Len(t, budgets, 3, "the key's own, its team's, and the customer containing that team")
 		assert.Equal(t, []string{"budget-key", "budget-team", "budget-customer"}, limitIDsOf(budgets))
 		assert.Equal(t, []string{
-			string(grant.LimitHolderVirtualKey), string(grant.LimitHolderTeam), string(grant.LimitHolderCustomer),
-		}, holderKindsOf(budgets))
-		assert.Equal(t, "Platform", budgets[1].HolderName, "a refusal has to be able to name the team")
+			string(grant.LimitOwnerVirtualKey), string(grant.LimitOwnerTeam), string(grant.LimitOwnerCustomer),
+		}, ownerKindsOf(budgets))
+		assert.Equal(t, "Platform", budgets[1].OwnerName, "a refusal has to be able to name the team")
 		assert.Equal(t, []string{"rl-team", "rl-customer"}, limitIDsOf(rateLimits))
 
 		// None of them name a provider: they govern every one, and answer for whichever serves.
@@ -177,7 +177,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		require.NoError(t, h.db.Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", vk.ID).UpdateColumn("customer_id", other.ID).Error)
 		h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		budgets, _ := holderLimitsOf(t, gs, vk.ID)
+		budgets, _ := ownerLimitsOf(t, gs, vk.ID)
 
 		assert.Equal(t, []string{"budget-team", "budget-other"}, limitIDsOf(budgets),
 			"the customer the key names, not the one its team belongs to")
@@ -204,7 +204,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		h := newLiveHarness(t, cfg, nil)
 		h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: missing, Remove: true})
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		budgets, rateLimits := holderLimitsOf(t, gs, vk.ID)
+		budgets, rateLimits := ownerLimitsOf(t, gs, vk.ID)
 
 		assert.Empty(t, budgets)
 		assert.Empty(t, rateLimits)
@@ -212,16 +212,17 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 
 	t.Run("a permit that is not a key's is funded by nothing here", func(t *testing.T) {
 		gs := fixtureStore(t, nil)
-		budgets, rateLimits := gs.HolderLimits(emptyCtx(), permitWithProviders("other", "o1", "Other", "openai"))
+		budgets, rateLimits := gs.OwnerLimits(emptyCtx(), permitWithProviders("other", "o1", "Other", "openai"))
 		assert.Empty(t, budgets)
 		assert.Empty(t, rateLimits)
 	})
 }
 
-func holderKindsOf(limits []schemas.Limit) []string {
+// ownerKindsOf lists each limit's owner kind, in the order the limits come.
+func ownerKindsOf(limits []schemas.Limit) []string {
 	kinds := make([]string, 0, len(limits))
 	for _, limit := range limits {
-		kinds = append(kinds, limit.HolderKind)
+		kinds = append(kinds, limit.OwnerKind)
 	}
 	return kinds
 }
@@ -321,8 +322,8 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 	openaiBudgets, openaiRateLimits := gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
 	require.Len(t, openaiBudgets, 1, "the openai config's own")
 	assert.Equal(t, schemas.Limit{
-		ID: "budget-openai", HolderKind: string(grant.LimitHolderVirtualKeyProviderConfig),
-		HolderID: "7", HolderName: "Key", Provider: "openai",
+		ID: "budget-openai", OwnerKind: string(grant.LimitOwnerVirtualKeyProviderConfig),
+		OwnerID: "7", OwnerName: "Key", Provider: "openai",
 	}, openaiBudgets[0])
 	assert.Equal(t, []string{"rl-openai"}, limitIDsOf(openaiRateLimits))
 
@@ -333,10 +334,10 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 	noProviderBudgets, _ := gs.PermitProviderLimits(ctx, permit, "")
 	assert.Empty(t, noProviderBudgets, "and there is no unscoped bucket to find the key's own in")
 
-	// The key's own limits are HolderLimits' to answer.
-	heldBudgets, heldRateLimits := gs.HolderLimits(ctx, permit)
-	assert.Equal(t, []string{"budget-key-daily", "budget-key-monthly"}, limitIDsOf(heldBudgets))
-	assert.Equal(t, []string{"rl-key"}, limitIDsOf(heldRateLimits))
+	// The key's own limits are OwnerLimits' to answer.
+	ownedBudgets, ownedRateLimits := gs.OwnerLimits(ctx, permit)
+	assert.Equal(t, []string{"budget-key-daily", "budget-key-monthly"}, limitIDsOf(ownedBudgets))
+	assert.Equal(t, []string{"rl-key"}, limitIDsOf(ownedRateLimits))
 
 	// A permit describes what may be reached and nothing else, so it carries no limit at all.
 	for _, pp := range permit.ProviderPermits() {
@@ -349,7 +350,7 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 
 // A key may hold two configs for one provider, governed separately: nothing makes a provider
 // unique within a key. Asking about that provider answers for both, and what keeps them distinct
-// is the holder each names.
+// is the owner each names.
 func TestPermitForVirtualKey_LimitsOfTwoConfigsForOneProvider(t *testing.T) {
 	firstRateLimit, secondRateLimit := "rl-first", "rl-second"
 	vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
@@ -372,7 +373,7 @@ func TestPermitForVirtualKey_LimitsOfTwoConfigsForOneProvider(t *testing.T) {
 	budgets, rateLimits := gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
 	require.Len(t, budgets, 2, "both configs govern openai traffic")
 	assert.Equal(t, []string{"budget-first", "budget-second"}, []string{budgets[0].ID, budgets[1].ID})
-	assert.Equal(t, []string{"1", "2"}, []string{budgets[0].HolderID, budgets[1].HolderID},
+	assert.Equal(t, []string{"1", "2"}, []string{budgets[0].OwnerID, budgets[1].OwnerID},
 		"the config each came from, which is what tells two limits on one provider apart")
 
 	require.Len(t, rateLimits, 2)
@@ -1725,7 +1726,7 @@ func TestEvaluateRefusesAPermitThatMayNotBeUsed(t *testing.T) {
 	})
 }
 
-// A holder's own model configs are stored under a scope name, and a permit names its holder by
+// An owner's own model configs are stored under a scope name, and a permit names its owner by
 // type. For virtual keys the two spell it differently, so the lookup has to translate rather than
 // cast: a near-miss finds nothing and reads as "this key configured no model limits", which is
 // indistinguishable from the truth until a budget that should have refused a request quietly never
@@ -1760,7 +1761,7 @@ func TestPermitFindsItsOwnScopedModelConfigs(t *testing.T) {
 		"a key's own model budget must be found through the permit production builds for it")
 	for _, budget := range budgets {
 		if budget.ID == "b-vk-model" {
-			assert.Equal(t, string(grant.LimitHolderVirtualKeyModelConfig), budget.HolderKind, "attributed to the key's own model config")
+			assert.Equal(t, string(grant.LimitOwnerVirtualKeyModelConfig), budget.OwnerKind, "attributed to the key's own model config")
 		}
 	}
 }
@@ -1887,8 +1888,8 @@ func TestEvaluateRefusesARequestNothingScoped(t *testing.T) {
 }
 
 // A project fills the scoping slot, and limits are gathered for every permit a request carries, so a
-// project's own per-model limits come off its permit the way any other holder's do. The scope name
-// and the holder kind are the project's, so its per-model spend is looked up where it is stored and
+// project's own per-model limits come off its permit the way any other owner's do. The scope name
+// and the owner kind are the project's, so its per-model spend is looked up where it is stored and
 // attributed to the project rather than to somebody else.
 //
 // The permit is only ever built once a project has been resolved and admitted, so a request that
@@ -1910,7 +1911,7 @@ func TestModelConfigScopesIncludeTheProjectScopingARequest(t *testing.T) {
 
 		require.True(t, found, "a request running inside a project answers to none of its per-model limits")
 		assert.Equal(t, "proj-1", scope.id)
-		assert.Equal(t, grant.LimitHolderProjectModelConfig, scope.kind,
+		assert.Equal(t, grant.LimitOwnerProjectModelConfig, scope.kind,
 			"a project's per-model spend would be attributed to somebody else")
 	})
 

@@ -199,11 +199,11 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 }
 
 // evaluateLimits decides whether a request can be afforded: one check over every limit that covers
-// this attempt, whoever holds it.
+// this attempt, whoever owns it.
 //
 // The limits were settled on the request's grant once this attempt's provider and model were known,
-// whoever holds them, and are treated identically here. Neither the gathering nor the check asks
-// what kind of holder is paying, which is what lets a deployment add one by answering with a
+// whoever owns them, and are treated identically here. Neither the gathering nor the check asks
+// what kind of owner is paying, which is what lets a deployment add one by answering with a
 // different permit.
 func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationRequest *EvaluationRequest, limits schemas.Limits) *EvaluationResult {
 	if spendingChecksSkipped(ctx) {
@@ -218,7 +218,7 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 	// that reaches the check without having settled them is still subject to the deployment's own,
 	// so those are gathered here for it.
 	//
-	// No filtering by holder kind, which is what makes a holder this package has never heard of
+	// No filtering by owner kind, which is what makes an owner this package has never heard of
 	// enforced by construction rather than by being registered somewhere. Which credential a request
 	// is governed as is settled before governance sees it, by whoever resolves its access.
 	var budgets, rateLimits []schemas.Limit
@@ -254,24 +254,24 @@ func (r *BudgetResolver) evaluateLimits(ctx *schemas.BifrostContext, evaluationR
 	}
 }
 
-// untrackedHolderKinds are the kinds still billed when a caller has asked for the holder's usage not
+// untrackedOwnerKinds are the kinds still billed when a caller has asked for its owners' usage not
 // to be counted: what the deployment imposes, and what the user who made the request answers to
 // directly. Access-profile-derived limits are deliberately NOT here: a user can hold several access
 // profiles at once, each granting different restrictions, so no access-profile-derived limit is
 // unconditionally "the user's own money" the way a limit assigned straight to the user is — those
 // are scoped limits like a virtual key's or a project's, and respect the caller's request not to be
-// counted the same way those do. LimitHolderUserModelConfig has no such ambiguity: it is always the
+// counted the same way those do. LimitOwnerUserModelConfig has no such ambiguity: it is always the
 // user's own money, so it stays billed regardless of what the caller asked to skip.
 //
 // This names what to keep rather than what to drop, because the set it names is closed and belongs
-// to this package, while what a holder funds is open: a kind nobody here has heard of is a holder's,
+// to this package, while what an owner funds is open: a kind nobody here has heard of is an owner's,
 // and leaving it out is exactly what the caller asked for. Note this filters only who gets billed,
 // never who gets checked: everything on the grant is enforced, so asking for usage not to be counted
 // cannot buy a request past a limit it could not otherwise afford.
-var untrackedHolderKinds = []grant.LimitHolderKind{
-	grant.LimitHolderProvider,
-	grant.LimitHolderModelConfig,
-	grant.LimitHolderUserModelConfig,
+var untrackedOwnerKinds = []grant.LimitOwnerKind{
+	grant.LimitOwnerProvider,
+	grant.LimitOwnerModelConfig,
+	grant.LimitOwnerUserModelConfig,
 }
 
 // spendingChecksSkipped reports whether this request was told not to be checked against anything it

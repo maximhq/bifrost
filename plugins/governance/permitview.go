@@ -41,7 +41,7 @@ type permitView struct {
 //
 // The result is a snapshot for one attempt: a key reloaded mid-attempt gets another view, so it
 // cannot change what that attempt has already resolved. A later attempt builds its own permit and
-// picks the reload up. What funds the key is not here: see HolderLimits and
+// picks the reload up. What funds the key is not here: see OwnerLimits and
 // PermitProviderLimits, which read it by the permit's identity when an attempt's provider is known.
 func (gs *LocalGovernanceStore) permitForVirtualKey(ctx context.Context, vk *registry.VirtualKey) *grant.Permit {
 	if vk == nil {

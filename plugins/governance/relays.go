@@ -17,7 +17,7 @@ var _ schemas.RelayPlugin = (*GovernancePlugin)(nil)
 var _ jobaccounting.RelayUsageReporter = (*GovernancePlugin)(nil)
 
 // PreRelayHook governs a relay call the way a tool execution is
-// governed: the same evaluation (identity, then every budget and rate limit the caller's holders
+// governed: the same evaluation (identity, then every budget and rate limit the caller's owners
 // carry), with no provider or model gate, since an endpoint has neither. Model routers, provider
 // configs and model budgets therefore never apply. What evaluation cannot answer is the endpoint
 // itself, which the access decides: a key holding no grant for it is refused before any upstream
@@ -65,7 +65,7 @@ func (p *GovernancePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schema
 }
 
 // PostRelayHook counts and charges a relayed call against the limits settled when the call was
-// evaluated, which are the holders' overall limits only. Every reply counts one request against
+// evaluated, which are the owners' overall limits only. Every reply counts one request against
 // the request rate limits, as every MCP tool execution does, whether or not the route is billable:
 // a limit on calls bounds calls. Only a counted call (a billable route answered 2xx) carries a
 // cost, which lands on the budgets. A stream the caller abandoned still reports what was
@@ -88,8 +88,8 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 		budgets, rateLimits = limits.Budgets(), limits.RateLimits()
 	}
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
-		budgets = grant.LimitsFrom(budgets, untrackedHolderKinds...)
-		rateLimits = grant.LimitsFrom(rateLimits, untrackedHolderKinds...)
+		budgets = grant.LimitsFrom(budgets, untrackedOwnerKinds...)
+		rateLimits = grant.LimitsFrom(rateLimits, untrackedOwnerKinds...)
 	}
 	// Recorded for the logging plugin, which writes them on the Relay Logs row and on the job
 	// row a job route starts, so a settlement charges the same limits the start call did.

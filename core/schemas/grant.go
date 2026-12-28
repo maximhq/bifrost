@@ -248,7 +248,7 @@ type Access interface {
 }
 
 // Limits is what an attempt answers to once its provider and model are settled: every budget and
-// every rate limit, whoever holds them, already selected for that pair. What is checked, what is
+// every rate limit, whoever owns them, already selected for that pair. What is checked, what is
 // named as a co-payer on the log row, and what is charged all read the same list, so they cannot
 // disagree about which limits an attempt was subject to. Either list is nil when nothing of that
 // kind applies.
@@ -326,10 +326,10 @@ type ProviderCandidate struct {
 // requests spend, so a copy taken when the permit was built would answer from a balance that has
 // since moved; whoever enforces a limit loads it by ID at the moment it enforces.
 //
-// HolderKind, HolderID and HolderName say where the limit came from, because a refusal has to be
+// OwnerKind, OwnerID and OwnerName say where the limit came from, because a refusal has to be
 // able to name what refused. "The key's monthly budget" and "your team's" are different answers to
-// the user, and a bare identifier cannot tell them apart. HolderID also keeps two limits of the
-// same kind distinct, which matters when one holder carries several.
+// the user, and a bare identifier cannot tell them apart. OwnerID also keeps two limits of the
+// same kind distinct, which matters when one owner carries several.
 //
 // Which requests a limit applies to is not recorded on it. It is settled by where the limit comes
 // from and by when it is gathered, since a request can fail over to another provider or have its
@@ -338,9 +338,9 @@ type ProviderCandidate struct {
 type Limit struct {
 	ID string
 
-	HolderKind string
-	HolderID   string
-	HolderName string
+	OwnerKind string
+	OwnerID   string
+	OwnerName string
 
 	// What the limit was gathered for, when it is scoped to a provider or a model. Empty when it is
 	// scoped to neither: an empty name is never a real provider or model, so nothing else is needed

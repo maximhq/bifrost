@@ -756,7 +756,7 @@ func (p *GovernancePlugin) aliasTargets(ctx *schemas.BifrostContext) grant.Alias
 // use are known, and records them on the request's grant for everything downstream.
 //
 // Until this runs, only the limits that can tell one provider from another are consulted, by load
-// balancing, one candidate at a time. What funds a holder across every provider, and what a model
+// balancing, one candidate at a time. What funds an owner across every provider, and what a model
 // costs, are settled here.
 //
 // The result is one list, not several sources a caller combines: what is checked, what is named as
