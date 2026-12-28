@@ -12599,10 +12599,13 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 						// A connection that keeps its session on the key of its last turn pins that key
 						// itself. Unlike a caller's pin, the turn then follows the session's binding to
 						// it, so its outcome renews or drops that binding. As below, a pool of one key
-						// has nothing to choose and follows none.
-						if own, _ := ctx.Value(schemas.BifrostContextKeyConnectionPinnedAPIKeyID).(string); own == keyID &&
-							len(supportedKeys) > 1 && schemas.IsSessionAffinityActive(ctx) {
-							rememberFollowedKey(ctx, providerKey, model, keyID)
+						// has nothing to choose and follows none, but drops one to a key that left it.
+						if own, _ := ctx.Value(schemas.BifrostContextKeyConnectionPinnedAPIKeyID).(string); own == keyID {
+							if len(supportedKeys) == 1 {
+								bifrost.dropStaleSessionKey(ctx, requestType, providerKey, model, supportedKeys, additionalModels)
+							} else if schemas.IsSessionAffinityActive(ctx) {
+								rememberFollowedKey(ctx, providerKey, model, keyID)
+							}
 						}
 						return []schemas.Key{key}, false, nil
 					}
@@ -12626,20 +12629,9 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	// returned above.
 	supportedKeys = narrowVertexInteractionsKeys(ctx, baseProviderType, requestType, model, supportedKeys)
 
-	// Single key: no rotation possible, so the session cannot choose. It is still asked, so it can
-	// drop a binding to a key that left the pool, except by a realtime pick, which never writes
-	// the session's bindings, and by a pool a second model or the batch and file APIs narrowed,
-	// which says nothing about the keys the session's own requests can use. A WebSocket Responses
-	// turn is asked like any request: it writes the binding of the turn that served.
+	// Single key: no rotation possible, so the session cannot choose.
 	if len(supportedKeys) == 1 {
-		if len(additionalModels) == 0 &&
-			requestType != schemas.RealtimeRequest &&
-			!isBatchRequestType(requestType) &&
-			!isFileRequestType(requestType) &&
-			bifrost.sessionAffinity != nil &&
-			schemas.IsSessionAffinityActive(ctx) {
-			bifrost.sessionAffinity.ResolveKey(ctx, providerKey, model, supportedKeys)
-		}
+		bifrost.dropStaleSessionKey(ctx, requestType, providerKey, model, supportedKeys, additionalModels)
 		return []schemas.Key{supportedKeys[0]}, false, nil
 	}
 
@@ -12669,6 +12661,23 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 
 	// Normal case: return the full filtered pool with rotation enabled.
 	return supportedKeys, true, nil
+}
+
+// dropStaleSessionKey asks the session affinity about a pool of one key. The session has nothing to
+// choose there, but the affinity drops a binding to a key that left the pool. It is not asked by a
+// realtime pick, which never writes the session's bindings, nor by a pool a second model or the
+// batch and file APIs narrowed, which says nothing about the keys the session's own requests can
+// use. A WebSocket Responses turn asks like any request: it writes the binding of the turn that
+// served.
+func (bifrost *Bifrost) dropStaleSessionKey(ctx *schemas.BifrostContext, requestType schemas.RequestType, providerKey schemas.ModelProvider, model string, pool []schemas.Key, additionalModels []string) {
+	if len(additionalModels) == 0 &&
+		requestType != schemas.RealtimeRequest &&
+		!isBatchRequestType(requestType) &&
+		!isFileRequestType(requestType) &&
+		bifrost.sessionAffinity != nil &&
+		schemas.IsSessionAffinityActive(ctx) {
+		bifrost.sessionAffinity.ResolveKey(ctx, providerKey, model, pool)
+	}
 }
 
 // narrowVertexInteractionsKeys leaves out the Vertex keys that cannot reach a stored interaction: a call on

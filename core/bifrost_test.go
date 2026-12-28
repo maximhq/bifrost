@@ -9332,8 +9332,9 @@ func TestScenarioRealtimeReadsTheSessionKeyButNeverWritesIt(t *testing.T) {
 
 // A WebSocket Responses turn the handler relays itself binds the session like a pipeline request:
 // a served turn binds the key it served on, so the next connection of the session follows it; a
-// one-key pool drops a binding to a key that left it, so the turn's key binds instead; a failed
-// turn drops the binding it followed; and a turn with affinity off or on a direct key binds no key.
+// one-key pool drops a binding to a key that left it, so the turn's key binds instead, also when the
+// connection pinned that key but not when the caller did; a failed turn drops the binding it
+// followed; and a turn with affinity off or on a direct key binds no key.
 func TestScenarioWebSocketResponsesTurnBindsTheSessionKey(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
@@ -9372,6 +9373,26 @@ func TestScenarioWebSocketResponsesTurnBindsTheSessionKey(t *testing.T) {
 		t.Fatalf("the removed key's binding should be reported as dropped:\n%s", routingLogs(ctx))
 	}
 	requireSessionState(t, kv, "s", SessionStateKindKey, provA, "m", other)
+
+	for _, tc := range []struct {
+		name             string
+		connectionPinned bool
+		want             string
+	}{
+		{"the connection's pin", true, other},
+		{"the caller's pin", false, first},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bindSession(t, kv, "pinned", SessionStateKindKey, provA, "m", first)
+			ctx := sessionCtx("pinned")
+			ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, other)
+			if tc.connectionPinned {
+				ctx.SetValue(schemas.BifrostContextKeyConnectionPinnedAPIKeyID, other)
+			}
+			turn(ctx, nil)
+			requireSessionState(t, kv, "pinned", SessionStateKindKey, provA, "m", tc.want)
+		})
+	}
 
 	off := sessionCtx("off")
 	off.SetValue(schemas.BifrostContextKeySessionAffinity, false)
