@@ -62,6 +62,7 @@ type usageTotal struct {
 // retired counter, so usage found late can still be charged to it.
 type UsageTotals struct {
 	reader     UsageCutReader
+	floor      int64                           // oldest window start as usageTotal stores it, math.MaxInt64 with no counter
 	since      time.Time                       // oldest window start of the counters; zero when one is unbounded
 	totals     [3]map[string]usageTotal        // per kind, keyed by counter ID
 	started    bool                            // the unnumbered rows of every table were read
@@ -78,6 +79,7 @@ type UsageTotals struct {
 	seen      map[string]map[string]int64  // per table, rows the sweeps may read again, with their numbers
 	lateFloor map[string]int64             // per table, the latest sweep window floor
 	retired   [3]map[string]retiredCounter // per kind, each retired counter
+	windows   usageWindows                 // counters of limits with windows (see Follow)
 	settled   []LateUsage                  // charges for retired counters from rows that settled late; see lateSettled
 }
 
@@ -106,6 +108,7 @@ func windowStart(since int64) time.Time {
 func NewUsageTotals(reader UsageCutReader, counters []UsageCounter) *UsageTotals {
 	t := &UsageTotals{
 		reader:     reader,
+		floor:      math.MaxInt64,
 		after:      make(map[string]int64, len(usageSources)),
 		legacy:     make(map[string]UsageRowKey, len(usageSources)),
 		legacyRead: make(map[string]bool, len(usageSources)),
@@ -119,22 +122,14 @@ func NewUsageTotals(reader UsageCutReader, counters []UsageCounter) *UsageTotals
 		t.retired[kind] = make(map[string]retiredCounter)
 	}
 	for _, counter := range counters {
-		since := int64(unboundedSince)
-		if !counter.Since.IsZero() {
-			since = counter.Since.UnixNano()
-		}
-		t.totals[counter.Kind][counter.ID] = usageTotal{since: since, excludeCachedReads: counter.ExcludeCachedReads}
+		t.totals[counter.Kind][counter.ID] = usageTotal{since: sinceNanos(counter.Since), excludeCachedReads: counter.ExcludeCachedReads}
 	}
 	// The read floor comes from the windows the counters ended up with, after a later entry replaced an
 	// earlier one. A zero since reads every row, which an unbounded counter needs.
-	floor := int64(math.MaxInt64)
 	for kind := range t.totals {
 		for _, total := range t.totals[kind] {
-			floor = min(floor, total.since)
+			t.lowerFloor(windowStart(total.since))
 		}
-	}
-	if floor != math.MaxInt64 && floor != unboundedSince {
-		t.since = time.Unix(0, floor).UTC()
 	}
 	return t
 }
@@ -368,6 +363,7 @@ func (t *UsageTotals) add(table string, rows []UsageRow) {
 		if row.Requests != 0 {
 			t.addTo(UsageRateLimitRequests, row.RateLimitIDs, &row)
 		}
+		t.addToWindows(&row)
 	}
 }
 

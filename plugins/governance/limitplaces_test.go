@@ -170,9 +170,20 @@ func TestABatchChargesTheLimitsOnItsModelsOnce(t *testing.T) {
 			{Model: "gpt-4o-mini", Cost: 1, TokensUsed: 10}, {Model: "gpt-5", Cost: 2, TokensUsed: 20}, {Model: "gpt-4.1", Cost: 3, TokensUsed: 30},
 		},
 	}
-	for range 2 {
-		require.NoError(t, plugin.ReportUsage(context.Background(), report))
-	}
+	// A usage sync holds a counter only the model names out of the settlement, and waits for one it charges.
+	plugin.Tickets().Enable()
+	t.Cleanup(plugin.Tickets().Disable)
+	ctx, end := plugin.BeginUsage(context.Background(), nil, nil, report.LimitRefs)
+	require.Error(t, drainOf(t, plugin, report.LimitRefs[0]))
+	require.NoError(t, plugin.Tickets().Freeze([]schemas.LimitRef{{ID: "mini", ConsumerType: consumer.ConsumerType, ConsumerID: consumer.ConsumerID}}, time.Minute, 0))
+	settled := make(chan error, 1)
+	go func() { settled <- plugin.ReportUsage(ctx, report) }()
+	time.Sleep(50 * time.Millisecond)
+	require.Empty(t, settled, "the settlement waits for the frozen counter")
+	plugin.Tickets().Thaw()
+	require.NoError(t, <-settled)
+	end()
+	require.NoError(t, plugin.ReportUsage(context.Background(), report))
 	require.Equal(t, CounterUsage{Cost: 1, Tokens: 10, Requests: 1}, counterOf(t, store, "mini", consumer).TotalUsage)
 	require.Equal(t, CounterUsage{Cost: 2, Tokens: 20, Requests: 1}, counterOf(t, store, "five", consumer).TotalUsage)
 	require.Equal(t, CounterUsage{Cost: 6, Tokens: 60, Requests: 1}, counterOf(t, store, "charged", consumer).TotalUsage, "once, with the whole job")
