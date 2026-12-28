@@ -533,15 +533,15 @@ const server = http.createServer((req, res) => {
 
 // The Responses API's WebSocket mode, for upstream-marked's text: "FAIL" ends a turn in an error and
 // anything else completes it. Both answers name the key of the connection, which no HTTP answer
-// does, so a case can tell the key and that the gateway did not bridge the turn to HTTP. It reads whole text frames, which
-// is what the gateway sends.
+// does, so a case can tell the key and that the gateway did not bridge the turn to HTTP. The gateway
+// splits a turn over its write buffer into several frames, so a message is read up to its last one.
 const responsesSocketAnswer = (text, key) => {
 	let event;
 	try {
 		event = JSON.parse(text);
 	} catch {}
-	if (event?.type !== "response.create") {
-		return { type: "error", status: 400, error: { type: "invalid_request_error", code: "invalid_event", message: `unsupported event type: ${event?.type}` } };
+	if (event?.type !== "response.create" || typeof event.model !== "string") {
+		return { type: "error", status: 400, error: { type: "invalid_request_error", code: "invalid_event", message: `unsupported event type or model: ${JSON.stringify([event?.type, event?.model])}` } };
 	}
 	hits[event.model] = (hits[event.model] || 0) + 1;
 	if (/\bFAIL\b/.test(JSON.stringify(event.input))) {
@@ -568,6 +568,7 @@ server.on("upgrade", (req, socket, head) => {
 	const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
 	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
 	let buffered = Buffer.alloc(0);
+	let fragments = [];
 	const read = (chunk) => {
 		buffered = Buffer.concat([buffered, chunk]);
 		while (buffered.length >= 2) {
@@ -577,10 +578,17 @@ server.on("upgrade", (req, socket, head) => {
 			const length = short < 126 ? short : short === 126 ? buffered.readUInt16BE(2) : Number(buffered.readBigUInt64BE(2));
 			const end = maskAt + 4 + length;
 			if (buffered.length < end) return;
+			const last = (buffered[0] & 128) !== 0;
 			const opcode = buffered[0] & 15;
 			const payload = buffered.subarray(maskAt + 4, end).map((byte, i) => byte ^ buffered[maskAt + (i % 4)]);
 			buffered = buffered.subarray(end);
-			if (opcode === 1) socket.write(frame(1, Buffer.from(JSON.stringify(responsesSocketAnswer(Buffer.from(payload).toString("utf8"), key)))));
+			if (opcode === 0 || opcode === 1) {
+				fragments.push(payload);
+				if (!last) continue;
+				const text = Buffer.concat(fragments).toString("utf8");
+				fragments = [];
+				socket.write(frame(1, Buffer.from(JSON.stringify(responsesSocketAnswer(text, key)))));
+			}
 			else if (opcode === 9) socket.write(frame(10, payload));
 			else if (opcode === 8) return socket.end(frame(8, payload));
 		}

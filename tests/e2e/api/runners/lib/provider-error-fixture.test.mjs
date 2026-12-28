@@ -2,6 +2,7 @@
 // `node provider-error-fixture.test.mjs`.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -229,12 +230,52 @@ test("a malformed client request or WebSocket message is refused and the fixture
     ws.addEventListener("open", resolve, { once: true });
     ws.addEventListener("error", reject, { once: true });
   });
-  for (const message of ["{", "null"]) {
+  const badFields = ['{"type":{"toString":null}}', '{"type":"response.create"}', '{"type":"response.create","model":{"toString":null}}'];
+  for (const message of ["{", "null", ...badFields]) {
     const answer = new Promise((resolve) => ws.addEventListener("message", ({ data }) => resolve(JSON.parse(data)), { once: true }));
     ws.send(message);
     assert.equal((await answer).error.code, "invalid_event", `message ${message}`);
   }
   assert.equal((await post({}, "/__clients/bad/finish")).status, 404, "no refused request left a client");
+});
+
+test("a WebSocket turn split into several frames is answered once", async (t) => {
+  const post = await startFixture(t);
+  const { hostname, port } = new URL(post.base);
+  const socket = connect(Number(port), hostname);
+  t.after(() => socket.destroy());
+  let received = "";
+  const until = (done) =>
+    new Promise((resolve, reject) => {
+      const check = () => done() && resolve();
+      socket.on("data", check);
+      socket.once("close", () => reject(new Error(`the fixture closed the socket: ${received}`)));
+      check();
+    });
+  socket.on("data", (c) => (received += c.toString("latin1")));
+  socket.write(
+    "GET /v1/responses HTTP/1.1\r\nHost: fixture\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer test-key~k1\r\n\r\n",
+  );
+  await until(() => received.includes("\r\n\r\n"));
+  received = "";
+  // A client masks its frames; a mask of zeros leaves the payload as it is.
+  const send = (first, payload) => {
+    const size = Buffer.alloc(2);
+    size.writeUInt16BE(payload.length);
+    socket.write(Buffer.concat([Buffer.from([first, 0x80 | 126]), size, Buffer.alloc(4), payload]));
+  };
+  const turn = Buffer.from(JSON.stringify({ type: "response.create", model: "upstream-marked", input: "é".repeat(5000) }));
+  // The second cut falls inside a two-byte character; a ping may come between the frames.
+  const cut = turn.indexOf("é") + 4001;
+  send(0x01, turn.subarray(0, 20));
+  send(0x00, turn.subarray(20, cut));
+  send(0x89, Buffer.from("ping"));
+  send(0x80, turn.subarray(cut));
+  await until(() => received.includes("response.completed"));
+  assert.ok(received.includes("resp_ws_k1_1"), "the turn counts once");
+  assert.ok(!received.includes("invalid_event"), "no frame is answered on its own");
+  assert.ok(received.indexOf("ping") < received.indexOf("response.completed"), "the ping is answered first");
 });
 
 test("a realtime client secret is minted, and a session create is not answered", async (t) => {
