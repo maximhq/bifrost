@@ -2621,8 +2621,21 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 // perpetually due (issue #4851 class).
 // The usage sync reads a budget's window start from LastReset, so keep it equal to the window start.
 func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
-	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
+	target, due := gs.budgetResetDue(budget, now, true)
+	if !due {
 		return nil
+	}
+	return &target
+}
+
+// budgetResetDue is budgetResetTarget returning the target by value, mirroring
+// rateLimitResetDue so request-path callers can ask whether a window has closed
+// without a heap allocation for the pointer. logInvalid reports an invalid or
+// non-positive duration; request-path callers pass false so a misconfigured
+// budget is not logged on every check.
+func (gs *LocalGovernanceStore) budgetResetDue(budget *configstoreTables.TableBudget, now time.Time, logInvalid bool) (time.Time, bool) {
+	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
+		return time.Time{}, false
 	}
 	// Sub-day durations have no calendar boundary; see rateLimitResetTarget.
 	// WindowStart applies the same guard, so validation here exists purely to
@@ -2630,12 +2643,16 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 	if !budget.IsCalendarAligned || !configstoreTables.IsCalendarAlignableDuration(budget.ResetDuration) {
 		duration, err := configstoreTables.ParseDuration(budget.ResetDuration)
 		if err != nil {
-			gs.logger.Error("invalid budget reset duration %s: %v", budget.ResetDuration, err)
-			return nil
+			if logInvalid {
+				gs.logger.Error("invalid budget reset duration %s: %v", budget.ResetDuration, err)
+			}
+			return time.Time{}, false
 		}
 		if duration <= 0 {
-			gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
-			return nil
+			if logInvalid {
+				gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
+			}
+			return time.Time{}, false
 		}
 		// WindowStart anchors a rolling window at CreatedAt, or LastReset when it is unset.
 		anchor := budget.CreatedAt
@@ -2644,15 +2661,15 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 		}
 		target := budget.WindowStart(now)
 		if configstoreTables.RollingResetDue(anchor, budget.LastReset, target, duration) {
-			return &target
+			return target, true
 		}
-		return nil
+		return time.Time{}, false
 	}
 	target := budget.WindowStart(now)
 	if target.After(budget.LastReset) {
-		return &target
+		return target, true
 	}
-	return nil
+	return time.Time{}, false
 }
 
 // resetExpiredBudgetFromSnapshot applies the local side effects for an expired budget snapshot.
@@ -3857,7 +3874,7 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.Bifrost
 			continue
 		}
 		budget := budgetView(settings, st)
-		if gs.budgetResetTarget(&budget, now) != nil {
+		if _, expired := gs.budgetResetDue(&budget, now, false); expired {
 			continue
 		}
 		maxLimit := budget.EffectiveMaxLimit()

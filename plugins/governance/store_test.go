@@ -4391,3 +4391,48 @@ func TestGetBudgetAndRateLimitStatus_CalendarAlignedWindows(t *testing.T) {
 		assert.InDelta(t, 65.0, status.RateLimitRequestPercentUsed, 1e-9)
 	})
 }
+
+// BenchmarkGetBudgetAndRateLimitStatus measures the request-path cost of evaluating budget and
+// rate-limit reset predicates during routing status queries for active rolling, active
+// calendar-aligned, and expired-but-unswept limits.
+func BenchmarkGetBudgetAndRateLimitStatus(b *testing.B) {
+	now := time.Now()
+	monthStart := configstoreTables.GetCalendarPeriodStart("1M", now, configstoreTables.QuarterStartNotApplicable)
+
+	for _, tc := range []struct {
+		name            string
+		duration        string
+		calendarAligned bool
+		resetAt         time.Time
+	}{
+		{name: "active_rolling", duration: "1h", resetAt: now.Add(-10 * time.Minute)},
+		{name: "active_calendar_aligned", duration: "1M", calendarAligned: true, resetAt: monthStart},
+		{name: "expired_unswept", duration: "1h", resetAt: now.Add(-2 * time.Hour)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			const vkValue = "sk-bf-bench-status"
+			budget := statusTestBudget("bench-b-"+tc.name, 50, tc.duration, tc.calendarAligned, tc.resetAt, tc.resetAt)
+			rl := statusTestRateLimit("bench-rl-"+tc.name, 500, tc.duration, tc.resetAt, 50, tc.duration, tc.resetAt, tc.calendarAligned, tc.resetAt)
+			vk := buildVirtualKeyWithRateLimit("vk-bench-"+tc.name, vkValue, "Bench VK", &rl)
+			vk.Budgets = []configstoreTables.TableBudget{budget}
+			vk.CalendarAligned = tc.calendarAligned
+
+			store, err := newTestGovernanceStore(b, NewMockLogger(), &configstore.GovernanceConfig{
+				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+				Budgets:     []configstoreTables.TableBudget{budget},
+				RateLimits:  []configstoreTables.TableRateLimit{rl},
+			}, nil, nil)
+			require.NoError(b, err)
+			putBudget(b, store, budget.ID, &budget)
+			putRateLimit(b, store, rl.ID, &rl)
+			ctx := resolverCtx(store, vkValue)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				if status := store.GetBudgetAndRateLimitStatus(ctx, schemas.OpenAI, "gpt-4o", nil, nil, nil); status == nil {
+					b.Fatal("expected non-nil status")
+				}
+			}
+		})
+	}
+}
