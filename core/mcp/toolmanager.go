@@ -15,6 +15,7 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/mcp/credstore"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -1125,7 +1126,7 @@ func CallToolWithin(ctx context.Context, conn *client.Client, req mcp.CallToolRe
 	done := make(chan outcome, 1)
 	go func() {
 		result, err := conn.CallTool(ctx, req)
-		done <- outcome{result, err}
+		done <- outcome{result, network.WithoutURL(err)}
 	}()
 	select {
 	case o := <-done:

@@ -10,6 +10,7 @@ import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -51,10 +52,9 @@ export function TeamsView() {
 		},
 		{
 			skip: !hasTeamsAccess,
-			// Hold the poll while the team sheet is open so a background refetch
+			// Hold the poll and the focus refetch while the team sheet is open so a refetch
 			// can't reset the form under an in-progress edit.
-			pollingInterval: urlState.selected_team ? 0 : POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(urlState.selected_team ? 0 : POLLING_INTERVAL),
 		},
 	);
 

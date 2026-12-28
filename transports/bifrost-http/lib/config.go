@@ -823,7 +823,7 @@ type Config struct {
 	// JWT-verify paths share a single load — sparing each a DB read + private-key
 	// decrypt per request, through one invalidation point. It is a live-store
 	// cache with one entry, created by AttachLiveStore. See GetOAuth2SigningKey.
-	oauth2SigningKey *livestore.Cache[*configstoreTables.OAuth2SigningKey]
+	oauth2SigningKey *livestore.Cache[string, *configstoreTables.OAuth2SigningKey]
 
 	// boot holds the configuration LoadConfig assembles, until loadLiveStore has loaded the live
 	// store and drops it.
@@ -897,9 +897,8 @@ type Config struct {
 	SharedTables *SharedTables
 
 	// Process-wide feature flag store. Flags are code-declared via
-	// featureflags.Register; this struct holds the effective state with
-	// layered overrides (DB then file). May be wired with a SyncDelegate
-	// by enterprise for cluster-wide gossip.
+	// featureflags.Register; this struct answers the effective state from
+	// the saved overrides in the live store and the values config.json pins.
 	FeatureFlags *featureflags.Store
 
 	// Catalog managers
@@ -1360,8 +1359,8 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	}
 	// Register feature flags before any file/DB-driven init so the
 	// registry is populated even when config.json is absent. initFeatureFlags
-	// (called below) hydrates DB overrides and applies file overrides; both
-	// depend on the registry being populated to surface flags correctly.
+	// (called below) pins the values the file sets, which depends on the
+	// registry being populated to surface flags correctly.
 	if err := registerFeatureFlags(ctx); err != nil {
 		logger.Error("failed to register feature flags: %v", err)
 	}
@@ -9090,12 +9089,9 @@ func initSkillsObjectStore(ctx context.Context, config *Config, logStoreConfig *
 	return nil
 }
 
-// initFeatureFlags constructs the feature flag store and applies overrides
-// in precedence order: DB first (Hydrate), then config.json file (ApplyFile,
-// which marks the entry as locked so it cannot be toggled via the UI).
-// Errors from configstore are logged and ignored so a transient DB hiccup
-// at boot does not block startup; the store falls back to defaults +
-// file overrides.
+// initFeatureFlags constructs the feature flag store over the live store's
+// records, which loadLiveStore loads later, and pins the flags config.json
+// sets, so they cannot be toggled via the UI.
 func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigData) error {
 	if config.boot != nil {
 		config.boot.featureFlags = configData.FeatureFlags
@@ -9111,23 +9107,6 @@ func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigDat
 		return fmt.Errorf("failed to initialize feature flags: %w", err)
 	}
 	config.FeatureFlags = store
-
-	if config.ConfigStore != nil {
-		rows, err := config.ConfigStore.ListFeatureFlags(ctx)
-		if err != nil {
-			logger.Warn("[featureflags] hydrate from configstore failed: %v", err)
-		} else {
-			hydration := make([]featureflags.HydrationRow, 0, len(rows))
-			for _, row := range rows {
-				hydration = append(hydration, featureflags.HydrationRow{
-					ID:        row.ID,
-					Enabled:   row.Enabled,
-					UpdatedAt: row.UpdatedAt,
-				})
-			}
-			store.Hydrate(hydration)
-		}
-	}
 
 	if configData != nil && configData.FeatureFlags != nil {
 		for id, val := range configData.FeatureFlags.Flags {
@@ -9809,16 +9788,19 @@ func (c *Config) RedactMCPClientConfig(config *schemas.MCPClientConfig) *schemas
 // single load — skipping a DB read + private-key decrypt per request. Returns an
 // error when no config store is wired.
 func (c *Config) GetOAuth2SigningKey(ctx context.Context) (*configstoreTables.OAuth2SigningKey, error) {
-	if k, ok := c.oauth2SigningKey.Get(oauth2SigningKeyCacheKey); ok {
-		return k, nil
-	}
+	return c.oauth2SigningKey.Get(ctx, oauth2SigningKeyCacheKey)
+}
+
+// loadOAuth2SigningKey is the signing key cache's loader: it reads the key from
+// the config store, and fails when no config store is wired. The cache holds
+// one entry, whose key is the request, so the request carries nothing the load
+// needs.
+func (c *Config) loadOAuth2SigningKey(ctx context.Context, _ string) (*configstoreTables.OAuth2SigningKey, string, error) {
 	if c.ConfigStore == nil {
-		return nil, fmt.Errorf("config store unavailable")
+		return nil, "", fmt.Errorf("config store unavailable")
 	}
-	return c.oauth2SigningKey.Fill(ctx, oauth2SigningKeyCacheKey, func() (*configstoreTables.OAuth2SigningKey, string, error) {
-		k, err := c.ConfigStore.GetOAuth2SigningKey(ctx)
-		return k, "", err
-	})
+	k, err := c.ConfigStore.GetOAuth2SigningKey(ctx)
+	return k, "", err
 }
 
 // Webhook endpoint config is served from the live store on the submit path and by the delivery
@@ -11056,6 +11038,7 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
 // Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// a datasheet-marked model on Alchemy (decision model IDs are not public, so fallback is false),
 // a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
@@ -11119,6 +11102,9 @@ func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) b
 		fallback = schemas.IsDatabricksDecisionModel(model)
 	case provider == schemas.Baseten:
 		fallback = schemas.IsBasetenDecisionModel(model)
+	case provider == schemas.Alchemy:
+		// Alchemy's decision model IDs are not public, so only supports_decisions rows count.
+		fallback = false
 	case provider == schemas.Gemini:
 		fallback = schemas.IsGeminiDecisionModel(model)
 	case provider == schemas.Fireworks:
