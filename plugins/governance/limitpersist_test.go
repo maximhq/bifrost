@@ -311,6 +311,119 @@ func TestTheTrackerCleansUpRemovedWindowsOnly(t *testing.T) {
 	})
 }
 
+// A consumer that begins with saved usage counts on from it, what memory counted for it meanwhile stays, and
+// no other consumer's counters are read.
+func TestAConsumerStartsFromItsSavedCounters(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0)},
+			configstoreTables.TableLimitWindow{ID: "w2", ResetPeriod: "1w", MaxCost: schemas.Ptr(5.0)})
+		now := time.Now().UTC()
+		moved, other := schemas.LimitRef{ConsumerType: "consumer", ConsumerID: "moved"}, schemas.LimitRef{ConsumerType: "consumer", ConsumerID: "other"}
+		require.NoError(t, db.Create([]configstoreTables.TableLimitCounter{
+			{WindowID: "w", ConsumerType: moved.ConsumerType, ConsumerID: moved.ConsumerID, Cost: 3, WindowStart: &now},
+			{WindowID: "w2", ConsumerType: moved.ConsumerType, ConsumerID: moved.ConsumerID, Cost: 4, WindowStart: &now},
+			{WindowID: "w", ConsumerType: other.ConsumerType, ConsumerID: other.ConsumerID, Cost: 9, WindowStart: &now},
+		}).Error)
+		holdCounter(store, counterKey("w2", moved), CounterState{TotalUsage: CounterUsage{Cost: 1}, Start: unixNanos(now)})
+
+		require.NoError(t, store.LoadLimitCounters(t.Context(), moved.ConsumerType, moved.ConsumerID, []string{"w", "w2"}))
+		require.Equal(t, 3.0, counterOf(t, store, "w", moved).TotalUsage.Cost)
+		require.Equal(t, 1.0, counterOf(t, store, "w2", moved).TotalUsage.Cost)
+		_, held := store.limitCounters.Get(counterKey("w", other))
+		require.False(t, held)
+	})
+}
+
+// A consumer whose saved counter has its own schedule keeps it: each rolling period begins a whole number of
+// periods after that date and not the window's, through a period's end, a Reset Usage, a turn on the calendar
+// and back, a changed period, a save and a restart. Another consumer's periods stay the window's.
+func TestAConsumerKeepsTheScheduleItBrought(t *testing.T) {
+	const day = 24 * time.Hour
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		from, made := now.Add(-10*day-20*time.Hour), now.Add(-5*day-3*time.Hour)
+		window := configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0), CreatedAt: made}
+		limit := configstoreTables.TableLimit{ID: "l"}
+		putLimit(t, store, limit, window)
+		moved, other := schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: "moved"}, schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: "other"}
+		opened := now.Add(-20 * time.Hour)
+		require.NoError(t, db.Create(&configstoreTables.TableLimitCounter{WindowID: "w", ConsumerType: "consumer", ConsumerID: "moved", Cost: 4, WindowStart: &opened, UsageResetAt: &opened, PeriodsFrom: &from}).Error)
+		require.NoError(t, store.LoadLimitCounters(t.Context(), "consumer", "moved", []string{"w"}))
+		// use charges a dollar and requires what the consumer has used since its period began at start.
+		use := func(step string, cost float64, start time.Time) {
+			t.Helper()
+			store.ChargeLimits(t.Context(), limitsFor(moved), CounterUsage{Cost: 1})
+			st := counterOf(t, store, "w", moved)
+			require.Equal(t, cost, st.TotalUsage.Cost, step)
+			require.Equal(t, start, timeOfNanos(st.Start, time.UTC), step)
+			_, windows := store.LimitUse(moved, nil)
+			require.Equal(t, from, windows[0].Anchor, step)
+		}
+		use("the open period goes on", 5, opened)
+		store.ChargeLimits(t.Context(), limitsFor(other), CounterUsage{Cost: 1})
+		require.Equal(t, now.Add(-3*time.Hour), timeOfNanos(counterOf(t, store, "w", other).Start, time.UTC))
+
+		st := counterOf(t, store, "w", moved)
+		st.Start, st.ResetAt = unixNanos(opened.Add(-day)), unixNanos(opened.Add(-day))
+		holdCounter(store, counterKey("w", moved), st)
+		require.Equal(t, []CounterKey{counterKey("w", moved)}, store.ResetExpiredCounters())
+		use("the next period", 1, opened)
+
+		window.UsageResetAt = &now
+		putLimit(t, store, limit, window)
+		use("after a Reset Usage", 1, opened)
+
+		aligned := limit
+		aligned.CalendarAligned = true
+		window.CalendarAlignedAt, window.AlignedFromPeriod = &now, schemas.Ptr("1d")
+		putLimit(t, store, aligned, window)
+		window.CalendarAlignedAt, window.AlignedFromPeriod = nil, nil
+		today := configstoreTables.GetCalendarPeriodStart("1d", now, time.January)
+		calendar := opened
+		if today.After(opened) {
+			calendar = today
+		}
+		use("on the calendar", 2, calendar)
+		putLimit(t, store, limit, window)
+		use("off the calendar, the open period goes on until the schedule's next", 3, calendar)
+
+		window.ResetPeriod = "2d"
+		putLimit(t, store, limit, window)
+		use("a longer period", 4, calendar)
+
+		saveCounters(t, store, nil)
+		restart(t, store)
+		use("after a restart", 5, calendar)
+		require.NoError(t, db.Where("consumer_id = ?", "moved").Delete(&configstoreTables.TableLimitCounter{}).Error)
+		saveCounters(t, store, nil)
+		restart(t, store)
+		use("saved in a new row", 6, calendar)
+	})
+}
+
+// Deleting counters drops those named and no other of their windows, from the database only when asked to.
+func TestDeletedCountersAreTheOnesNamed(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		gone, kept := CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: "gone"}, CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: "kept"}
+		for _, key := range []CounterKey{gone, kept} {
+			holdCounter(store, key, CounterState{Start: unixNanos(time.Now())})
+		}
+		saveCounters(t, store, nil)
+		saved := func() (ids []string) {
+			require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Where("consumer_type = ?", "consumer").Order("consumer_id").Pluck("consumer_id", &ids).Error)
+			return ids
+		}
+		require.NoError(t, store.DeleteLimitCounters(t.Context(), []CounterKey{gone}, false))
+		_, held := store.limitCounters.Get(gone)
+		require.False(t, held)
+		require.Equal(t, []string{"gone", "kept"}, saved())
+		require.NoError(t, store.DeleteLimitCounters(t.Context(), []CounterKey{gone}, true))
+		require.Equal(t, []string{"kept"}, saved())
+		_, held = store.limitCounters.Get(kept)
+		require.True(t, held)
+	})
+}
+
 // hookedCounterDB is a counterDB that calls inTx inside each transaction, after its writes and before its
 // commit, and makes the transaction return what inTx does.
 type hookedCounterDB struct {
@@ -445,6 +558,14 @@ func TestWritersOfTheSameCountersDoNotDeadlockOnPostgres(t *testing.T) {
 			putLimit(t, store, configstoreTables.TableLimit{ID: "l"})
 			store.removedWindows.Put("w", struct{}{})
 			return func(ctx context.Context) error { return store.CleanUpLimitCounters(ctx, true) }
+		},
+		"the clean-up of removed consumers": func(t *testing.T, store *LocalGovernanceStore) func(context.Context) error {
+			// A caller collects the keys from a map, so they come in any order; this is one of them.
+			keys := make([]CounterKey, 0, consumers)
+			for _, id := range slices.Backward(ids) {
+				keys = append(keys, key(id))
+			}
+			return func(ctx context.Context) error { return store.DeleteLimitCounters(ctx, keys, true) }
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

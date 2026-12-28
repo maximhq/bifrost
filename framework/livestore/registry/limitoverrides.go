@@ -17,14 +17,6 @@ type LimitOverride struct {
 	LimitID string
 }
 
-// LimitOverrideByConsumer names the index of overrides by consumer, keyed by ConsumerKey.
-const LimitOverrideByConsumer = "consumer"
-
-// ConsumerKey is a consumer's key in LimitOverrideByConsumer.
-func ConsumerKey(consumerType, consumerID string) string {
-	return string(appendKeyParts(nil, consumerType, consumerID))
-}
-
 // LimitOverrideKey is the record ID of the override a consumer has on a window.
 func LimitOverrideKey(windowID, consumerType, consumerID string) string {
 	return string(appendKeyParts(make([]byte, 0, len(windowID)+len(consumerType)+len(consumerID)+12), windowID, consumerType, consumerID))
@@ -37,11 +29,6 @@ func LimitOverrideID(o *LimitOverride) string {
 
 // LimitOverrideLimit is the limit an override raises a cap of.
 func LimitOverrideLimit(o *LimitOverride) string { return o.LimitID }
-
-// LimitOverrideConsumers is an override's key in LimitOverrideByConsumer.
-func LimitOverrideConsumers(o *LimitOverride) []string {
-	return []string{ConsumerKey(o.ConsumerType, o.ConsumerID)}
-}
 
 // limitOverrideRows selects the overrides of consumers with the limit each one's window belongs to.
 func limitOverrideRows(ctx context.Context, db *gorm.DB) *gorm.DB {
@@ -100,8 +87,20 @@ func LimitOverridesByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Limi
 
 // LimitOverrideIDsByLimits returns the record IDs of the overrides on the windows of these limits.
 func LimitOverrideIDsByLimits(ctx context.Context, db *gorm.DB, limitIDs []string) ([]string, error) {
+	return limitOverrideIDs(limitOverrideRows(ctx, db).Where(queryscope.InStrings(db, "w.limit_id", limitIDs)))
+}
+
+// LimitOverrideIDsByConsumers returns the record IDs of the overrides the consumers of a type with these IDs
+// have.
+func LimitOverrideIDsByConsumers(ctx context.Context, db *gorm.DB, consumerType string, consumerIDs []string) ([]string, error) {
+	return limitOverrideIDs(limitOverrideRows(ctx, db).Where("o.consumer_type = ?", consumerType).
+		Where(queryscope.InStrings(db, "o.consumer_id", consumerIDs)))
+}
+
+// limitOverrideIDs returns the record IDs of the overrides q selects.
+func limitOverrideIDs(q *gorm.DB) ([]string, error) {
 	var recs []*LimitOverride
-	if err := limitOverrideRows(ctx, db).Where(queryscope.InStrings(db, "w.limit_id", limitIDs)).Find(&recs).Error; err != nil {
+	if err := q.Find(&recs).Error; err != nil {
 		return nil, err
 	}
 	ids := make([]string, len(recs))

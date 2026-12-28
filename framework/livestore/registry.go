@@ -321,6 +321,51 @@ func ModelConfigScope(parent Kind, scope string, toParent, toScope func(string) 
 	return ChildOf(parent, parentID, byParent, Cascade)
 }
 
+// LimitScope makes the limits with windows of scope children of parent's records, which the limits'
+// scope IDs name, as ModelConfigScope does for model configs; toParent and toScope are its own.
+func LimitScope(parent Kind, scope string, toParent, toScope func(string) string) Option[registry.Limit] {
+	parentID := func(l *registry.Limit) string {
+		if l.Scope != scope || l.ScopeID == nil {
+			return ""
+		}
+		if toParent == nil {
+			return *l.ScopeID
+		}
+		return toParent(*l.ScopeID)
+	}
+	byParent := func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*registry.Limit, error) {
+		scopeIDs := parentIDs
+		if toScope != nil {
+			scopeIDs = make([]string, 0, len(parentIDs))
+			for _, id := range parentIDs {
+				if scopeID := toScope(id); scopeID != "" {
+					scopeIDs = append(scopeIDs, scopeID)
+				}
+			}
+		}
+		return registry.LimitsByScope(ctx, db, scope, scopeIDs)
+	}
+	return ChildOf(parent, parentID, byParent, Cascade)
+}
+
+// LimitConsumer makes the raised caps of the consumers of consumerType children of consumer, the build's kind those
+// consumers are records of: a consumer's refresh re-reads its own, and its removal drops them. recordID is the consumer's
+// record ID by the ID an override names it by, "" for none, and consumerID the reverse.
+func LimitConsumer(consumer Kind, consumerType string, recordID, consumerID func(string) string) Option[registry.LimitOverride] {
+	return ChildIDsOf(consumer, func(o *registry.LimitOverride) string {
+		if o.ConsumerType != consumerType {
+			return ""
+		}
+		return recordID(o.ConsumerID)
+	}, func(ctx context.Context, db *gorm.DB, consumers []string) ([]string, error) {
+		ids := make([]string, len(consumers))
+		for i, h := range consumers {
+			ids[i] = consumerID(h)
+		}
+		return registry.LimitOverrideIDsByConsumers(ctx, db, consumerType, ids)
+	}, Cascade)
+}
+
 // storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
 // (LimitOwners), the options it adds to kinds (KindOptions) and the hooks the store calls as its
 // memory changes (WithHooks).
@@ -609,7 +654,8 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 // keys' grant sets, at most DefaultReadBatch keys at a time, since each key read binds the keys' IDs
 // again in its grant preloads; and every read of budgets and rate limits reads o's limit owners with
 // the registry's own. Limits (KindLimit) are read with their windows, found by a
-// window's ID through registry.LimitByWindow, and link to no other kind. The raised caps of template
+// window's ID through registry.LimitByWindow and an owner's through registry.LimitByScope, and go with the provider they name; a build whose own kinds
+// own limits links them with LimitScope. The raised caps of template
 // consumers (KindLimitOverride) are records of their own, children of their limit: raising one consumer's cap
 // reads one record, and a limit's refresh re-reads the ones on it, some of which its write may have ended.
 func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
@@ -701,6 +747,8 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ByID: registry.LimitsByID,
 	},
 		MultiIndex(registry.LimitByWindow, registry.LimitWindowIDs),
+		MultiIndex(registry.LimitByScope, registry.LimitScope),
+		References(KindProvider, registry.LimitProviders, Cascade),
 	); err != nil {
 		return err
 	}
@@ -711,7 +759,6 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	},
 		ReadInBatches[registry.LimitOverride](DefaultReadBatch),
 		ChildIDsOf(KindLimit, registry.LimitOverrideLimit, registry.LimitOverrideIDsByLimits, Cascade),
-		MultiIndex(registry.LimitOverrideByConsumer, registry.LimitOverrideConsumers),
 	); err != nil {
 		return err
 	}

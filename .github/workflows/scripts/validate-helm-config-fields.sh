@@ -2276,6 +2276,55 @@ for bad in '"next_rotation_at":"2026-11-01T00:00:00Z"' \
 done
 
 ###############################################################################
+# access_profiles[].limit: the caps of a profile, a provider and a model render unchanged, and the
+# fields it replaced are refused.
+###############################################################################
+echo ""
+echo -e "${CYAN}📋 Access profile limits${NC}"
+
+cat > "$TMPDIR/values-ap-limits.yaml" <<'VALS'
+bifrost:
+  accessProfiles:
+    - name: "limits"
+      limit:
+        calendar_aligned: true
+        exclude_cached_read_tokens: true
+        windows:
+          - { reset: "1M", cost: 100, tokens: 200000, requests: 5000 }
+          - { reset: "1Q", reset_config: { quarter_start_month: 4 }, cost: 250 }
+      provider_configs:
+        - provider_name: "openai"
+          limit: { windows: [{ reset: "1d", cost: 0 }] }
+          model_budgets:
+            - model_name: "gpt-4o"
+              limit: { windows: [{ reset: "1h", tokens: 1000 }] }
+VALS
+
+render_config "$TMPDIR/values-ap-limits.yaml"
+assert_field_value 'access_profiles limit switches' '.access_profiles.[0].limit.calendar_aligned' 'true'
+assert_field_value 'access_profiles limit window cost' '.access_profiles.[0].limit.windows.[0].cost' '100'
+assert_field_value 'access_profiles limit window tokens (no exponent)' '.access_profiles.[0].limit.windows.[0].tokens' '200000'
+assert_field_value 'access_profiles limit quarter start' '.access_profiles.[0].limit.windows.[1].reset_config.quarter_start_month' '4'
+assert_field_value 'access_profiles provider limit of zero cost' '.access_profiles.[0].provider_configs.[0].limit.windows.[0].cost' '0'
+assert_field_value 'access_profiles model limit' '.access_profiles.[0].provider_configs.[0].model_budgets.[0].limit.windows.[0].tokens' '1000'
+
+for bad in '"budgets":[{"id":"b","max_limit":1,"reset_duration":"1d"}]' '"rate_limit":{"id":"r"}' '"calendar_aligned":true' \
+           '"limit":{"windows":[{"reset":"1d"}]}' '"limit":{"windows":[{"cost":1}]}' \
+           '"provider_configs":[{"provider_name":"openai","budgets":[]}]'; do
+  if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 \
+       --set-json "bifrost.accessProfiles=[{\"name\":\"p\",$bad}]" \
+       > "$TMPDIR/render-err.txt" 2>&1; then
+    report_result "access_profiles {$bad} is rejected" 1
+    echo -e "${YELLOW}    render succeeded; expected the values schema to reject it${NC}"
+  elif grep -q "accessProfiles/0" "$TMPDIR/render-err.txt"; then
+    report_result "access_profiles {$bad} is rejected" 0
+  else
+    report_result "access_profiles {$bad} is rejected" 1
+    head -5 "$TMPDIR/render-err.txt" | sed 's/^/      /'
+  fi
+done
+
+###############################################################################
 # 2.1.46 Warp (bifrost.warp -> warp)
 ###############################################################################
 echo ""

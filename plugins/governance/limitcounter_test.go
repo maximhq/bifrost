@@ -627,7 +627,7 @@ func TestAClearedCounterHoldsNothingOfItsSavedRow(t *testing.T) {
 }
 
 // A change made in one step starts from the counter as it counts now: usage of an ended period is gone, a
-// counter nobody charged is zero, and a window or consumer that is gone gets none.
+// counter nobody charged is zero, and a window or consumer this node does not hold gets none.
 func TestUpdateLimitCounterStartsFromWhatCountsNow(t *testing.T) {
 	now := time.Now()
 	store := newStandaloneStore(t)
@@ -645,7 +645,12 @@ func TestUpdateLimitCounterStartsFromWhatCountsNow(t *testing.T) {
 
 	require.False(t, store.UpdateLimitCounter(key, func(st CounterState) CounterState { return st }), "nothing changed")
 	require.False(t, store.UpdateLimitCounter(CounterKey{WindowID: "gone"}, addOne))
-	require.False(t, store.UpdateLimitCounter(CounterKey{WindowID: "w", ConsumerType: "assignment", ConsumerID: "gone"}, addOne))
+	unknown := CounterKey{WindowID: "w", ConsumerType: "assignment", ConsumerID: "unknown"}
+	require.False(t, store.UpdateLimitCounter(unknown, addOne))
+	holdCounter(store, unknown, CounterState{TotalUsage: CounterUsage{Cost: 2}, Start: now.Add(-time.Minute).UnixNano()})
+	require.True(t, store.UpdateLimitCounter(unknown, addOne), "loaded before its consumer is held")
+	loaded, _ := store.LimitCounter(unknown)
+	require.Equal(t, 3.0, loaded.TotalUsage.Cost)
 }
 
 // BenchmarkLimitWindows compares a check and a charge of one monthly limit capping all three units with

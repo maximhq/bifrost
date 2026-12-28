@@ -173,7 +173,7 @@ The config.json shape (assignment happens in the dashboard or through IdP mappin
       "name": "revops-copilot",
       "is_active": true,
       "provider_configs": [{ "provider_name": "openai", "all_models_allowed": false, "allowed_models": ["gpt-4o-mini"] }],
-      "budgets": [{ "id": "revops-copilot-daily", "max_limit": 5, "reset_duration": "1d" }],
+      "limit": { "windows": [{ "reset": "1d", "cost": 5 }] },
       "agent_grants": [
         { "agent_name": "revops-copilot" },
         { "agent_name": "support-analyst" },

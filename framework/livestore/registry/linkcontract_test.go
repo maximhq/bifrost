@@ -64,6 +64,7 @@ var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.Kind
 var unkeyedReferences = []reference{
 	{"governance_model_configs", "provider", "config_providers"},
 	{"governance_model_configs", "scope_id", "governance_virtual_keys"},
+	{"governance_limits", "provider", "config_providers"},
 	{"governance_virtual_key_provider_configs", "provider", "config_providers"},
 	{"mcp_per_user_discoveries", "mcp_client_id", "config_mcp_clients"},
 	{"mcp_per_user_discoveries", "virtual_key_id", "governance_virtual_keys"},

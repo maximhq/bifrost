@@ -48,6 +48,10 @@ type CounterState struct {
 	// PeriodsFrom is when the rolling periods are counted from, in Unix nanoseconds: 0 for the window's creation,
 	// set for a consumer that brought its own schedule. It comes from the saved row and nothing here changes it.
 	PeriodsFrom int64
+	// LoadedAt is when LoadLimitCounters read LastDBUsage from the saved row, in Unix nanoseconds: 0 for usage read at
+	// startup, and once a clear has dropped it. Until the nodes that share the row have all read it, they can hold
+	// different amounts of it.
+	LoadedAt int64
 }
 
 // anchor is the instant the rolling periods st counts of w are counted from. A changed reset period keeps it.
@@ -60,7 +64,7 @@ func (st *CounterState) anchor(w *registry.LimitWindow) time.Time {
 
 // begin starts a new period at start with no usage.
 func (st *CounterState) begin(start int64) {
-	st.TotalUsage, st.LastDBUsage, st.Start, st.ResetAt = CounterUsage{}, CounterUsage{}, start, max(st.ResetAt, start)
+	st.TotalUsage, st.LastDBUsage, st.Start, st.ResetAt, st.LoadedAt = CounterUsage{}, CounterUsage{}, start, max(st.ResetAt, start), 0
 }
 
 // OwnUsage is what this node counted itself: the usage beyond what the saved row held.
@@ -105,19 +109,20 @@ func (gs *LocalGovernanceStore) EachLimitCounter(fn func(key CounterKey, st Coun
 }
 
 // UpdateLimitCounter stores what fn makes of the counter under key as it counts now, zero usage when this
-// node holds none, and reports whether that changed it. fn may run more than once. A key whose window or
-// consumer is gone is left alone.
+// node holds none, and reports whether that changed it. fn may run more than once. A key whose window is gone is
+// left alone, and no counter is made for a consumer this node does not hold. One it does hold is changed: a counter is
+// loaded before the consumer it is for is published.
 func (gs *LocalGovernanceStore) UpdateLimitCounter(key CounterKey, fn func(st CounterState) CounterState) bool {
 	limit, w, ok := gs.limitOfWindow(key.WindowID)
 	if !ok {
 		return false
 	}
-	began, ok := gs.consumerBegan(w, key)
-	if !ok {
-		return false
-	}
+	began, counts := gs.consumerBegan(w, key)
 	now := time.Now()
 	return gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {
+		if st == nil && !counts {
+			return CounterState{}, false
+		}
 		cur := counterAt(limit, w, began, st, now)
 		if start, over := periodOver(limit, w, &cur, now); over {
 			cur.begin(start)
@@ -271,7 +276,7 @@ func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, 
 	}
 	if w.UsageResetAt != nil {
 		if reset := unixNanos(*w.UsageResetAt); reset > cur.ResetAt {
-			cur.TotalUsage, cur.LastDBUsage, cur.ResetAt = CounterUsage{}, CounterUsage{}, reset
+			cur.TotalUsage, cur.LastDBUsage, cur.ResetAt, cur.LoadedAt = CounterUsage{}, CounterUsage{}, reset, 0
 		}
 	}
 	return cur
@@ -425,36 +430,58 @@ func (gs *LocalGovernanceStore) ChargeLimits(ctx context.Context, limits []schem
 	}
 }
 
-// AddLimitStatus raises status to the fullest window among limits, for each unit a window caps, with
-// what remote returns for its counter added. A cap of zero has no percentage and is left out.
-func (gs *LocalGovernanceStore) AddLimitStatus(status *BudgetAndRateLimitStatus, limits []schemas.Limit, remote RemoteUsage) {
+// WindowUse is where one consumer stands on a window of a limit.
+type WindowUse struct {
+	*registry.LimitWindow
+	CounterUsage                                       // what the consumer used in the period it is counting
+	Anchor       time.Time                             // when its rolling periods are counted from
+	Start        time.Time                             // when the period it is counting began
+	Override     *configstoreTables.TableLimitOverride // its raised cap, nil for none
+	CostCap      float64                               // the cost cap with an active raise added, 0 when the window caps no cost
+}
+
+// LimitUse returns the limit ref names and where ref's consumer stands on each of its windows, with what remote
+// returns for each counter added. It returns no windows for a consumer that is gone, and nil for a limit memory does not hold.
+func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsage) (*registry.Limit, []WindowUse) {
+	limit, ok := gs.live.Collections.Limits.Get(ref.ID)
+	if !ok {
+		return nil, nil
+	}
 	now := time.Now()
-	for _, held := range limits {
-		limit, ok := gs.live.Collections.Limits.Get(held.ID)
+	out := make([]WindowUse, 0, len(limit.Windows))
+	for i := range limit.Windows {
+		w := &limit.Windows[i]
+		key := CounterKey{WindowID: w.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}
+		began, ok := gs.consumerBegan(w, key)
 		if !ok {
 			continue
 		}
-		for i := range limit.Windows {
-			w := &limit.Windows[i]
-			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
-			began, ok := gs.consumerBegan(w, key)
-			if !ok {
-				continue
-			}
-			st, _ := gs.limitCounters.Get(key)
-			cur := counterAt(limit, w, began, st, now)
-			used := cur.TotalUsage
-			if remote != nil {
-				used.add(remote(key, cur.ResetAt))
-			}
-			if limitTo, ok := gs.costCap(limit, w, key, cur.Start); ok && limitTo > 0 {
-				status.BudgetPercentUsed = max(status.BudgetPercentUsed, used.Cost/limitTo*100)
+		st, _ := gs.limitCounters.Get(key)
+		cur := counterAt(limit, w, began, st, now)
+		use := WindowUse{LimitWindow: w, CounterUsage: cur.TotalUsage, Anchor: cur.anchor(w), Start: timeOfNanos(cur.Start, time.UTC), Override: gs.overrideOf(w, key)}
+		if remote != nil {
+			use.add(remote(key, cur.ResetAt))
+		}
+		use.CostCap, _ = gs.costCap(limit, w, key, cur.Start)
+		out = append(out, use)
+	}
+	return limit, out
+}
+
+// AddLimitStatus raises status to the fullest window among limits, for each unit a window caps, with
+// what remote returns for its counter added. A cap of zero has no percentage and is left out.
+func (gs *LocalGovernanceStore) AddLimitStatus(status *BudgetAndRateLimitStatus, limits []schemas.Limit, remote RemoteUsage) {
+	for _, held := range limits {
+		_, windows := gs.LimitUse(held.Ref(), remote)
+		for _, w := range windows {
+			if w.CostCap > 0 {
+				status.BudgetPercentUsed = max(status.BudgetPercentUsed, w.Cost/w.CostCap*100)
 			}
 			if w.MaxTokens != nil && *w.MaxTokens > 0 {
-				status.RateLimitTokenPercentUsed = max(status.RateLimitTokenPercentUsed, float64(used.Tokens)/float64(*w.MaxTokens)*100)
+				status.RateLimitTokenPercentUsed = max(status.RateLimitTokenPercentUsed, float64(w.Tokens)/float64(*w.MaxTokens)*100)
 			}
 			if w.MaxRequests != nil && *w.MaxRequests > 0 {
-				status.RateLimitRequestPercentUsed = max(status.RateLimitRequestPercentUsed, float64(used.Requests)/float64(*w.MaxRequests)*100)
+				status.RateLimitRequestPercentUsed = max(status.RateLimitRequestPercentUsed, float64(w.Requests)/float64(*w.MaxRequests)*100)
 			}
 		}
 	}

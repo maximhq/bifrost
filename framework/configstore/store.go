@@ -594,6 +594,8 @@ type ConfigStore interface {
 	SaveOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string, limits []PlacedLimit, resetUsage bool) error
 	// GetOwnerLimits returns an owner's limits without their windows, locked for the rest of tx.
 	GetOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) ([]tables.TableLimit, error)
+	// GetPlacedLimits returns the limits of owners of one scope with their windows, by scope ID.
+	GetPlacedLimits(ctx context.Context, scope string, scopeIDs []string, tx ...*gorm.DB) (map[string][]PlacedLimit, error)
 	// DeleteOwnerLimits deletes an owner's limits with their windows and overrides.
 	DeleteOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) error
 	// SaveLimitOverride stores the raised cap a consumer has on a window, replacing the one it has.

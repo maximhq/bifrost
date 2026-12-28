@@ -427,6 +427,20 @@ func LimitWindowIDs(l *Limit) []string {
 	return ids
 }
 
+// LimitByScope names the index of limits by the owner they belong to, for List.
+const LimitByScope = "scope"
+
+// LimitScopeKey is the LimitByScope key of an owner, the one a model config's scope has.
+func LimitScopeKey(scope, scopeID string) string { return ModelConfigScopeKey(scope, scopeID) }
+
+// LimitScope is the key of the owner a limit belongs to in LimitByScope; a global limit's scope ID is empty.
+func LimitScope(l *Limit) []string {
+	if l.ScopeID == nil {
+		return []string{LimitScopeKey(l.Scope, "")}
+	}
+	return []string{LimitScopeKey(l.Scope, *l.ScopeID)}
+}
+
 // LimitsPage reads up to limit limits with IDs after the cursor, in ID order, with their windows,
 // and returns the next cursor, "" after the last page. A limit this version cannot read fails the
 // read, as readLimits says.
@@ -444,6 +458,24 @@ func LimitsPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*L
 // a limit this version cannot read fails the read, as readLimits says.
 func LimitsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Limit, error) {
 	return readLimits(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
+}
+
+// LimitsByScope reads the limits of scope whose scope IDs are scopeIDs, with their windows. It writes the scope ID as the
+// index of a limit's place does: by the bare column the database would go through every limit of the scope.
+func LimitsByScope(ctx context.Context, db *gorm.DB, scope string, scopeIDs []string) ([]*Limit, error) {
+	return readLimits(ctx, db, func(q *gorm.DB) *gorm.DB {
+		cond, arg := queryscope.InStrings(q, "COALESCE(scope_id, '')", scopeIDs)
+		return q.Where("scope = ? AND "+cond, scope, arg)
+	})
+}
+
+// LimitProviders lists the provider a limit names, none when it covers every provider. Deleting a
+// provider deletes the limits that name it.
+func LimitProviders(l *Limit) []string {
+	if l.Provider == nil {
+		return nil
+	}
+	return []string{*l.Provider}
 }
 
 // readLimits reads the limit rows where selects, then the windows of all of them in one query, in

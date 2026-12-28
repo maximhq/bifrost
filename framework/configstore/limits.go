@@ -1,10 +1,12 @@
 package configstore
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -217,6 +219,66 @@ func (s *RDBConfigStore) GetOwnerLimits(ctx context.Context, tx *gorm.DB, scope,
 	return rows, err
 }
 
+// GetPlacedLimits returns the limits of the owners scopeIDs of scope, by scope ID, as SaveOwnerLimits takes
+// them: each limit's windows carry their IDs, shortest period first. An owner without a limit has no entry.
+func (s *RDBConfigStore) GetPlacedLimits(ctx context.Context, scope string, scopeIDs []string, tx ...*gorm.DB) (map[string][]PlacedLimit, error) {
+	if len(scopeIDs) == 0 {
+		return nil, nil
+	}
+	db := s.DB()
+	if len(tx) > 0 && tx[0] != nil {
+		db = tx[0]
+	}
+	db = db.WithContext(ctx)
+	var limits []tables.TableLimit
+	if err := db.Where("scope = ?", scope).Where(queryscope.InStrings(db, "COALESCE(scope_id, '')", scopeIDs)).Order("id").Find(&limits).Error; err != nil {
+		return nil, err
+	}
+	if len(limits) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(limits))
+	for i := range limits {
+		ids[i] = limits[i].ID
+	}
+	var rows []tables.TableLimitWindow
+	if err := db.Where(queryscope.InStrings(db, "limit_id", ids)).Order("id").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	windows := make(map[string][]tables.LimitWindowConfig, len(limits))
+	for i := range rows {
+		w := &rows[i]
+		windows[w.LimitID] = append(windows[w.LimitID], tables.LimitWindowConfig{ID: w.ID, Reset: w.ResetPeriod, ResetConfig: w.ResetConfig, Cost: w.MaxCost, Tokens: w.MaxTokens, Requests: w.MaxRequests})
+	}
+	out := make(map[string][]PlacedLimit, len(scopeIDs))
+	for i := range limits {
+		l := &limits[i]
+		held := windows[l.ID]
+		slices.SortStableFunc(held, func(a, b tables.LimitWindowConfig) int {
+			return cmp.Compare(periodLength(a.Reset), periodLength(b.Reset))
+		})
+		scopeID := ""
+		if l.ScopeID != nil {
+			scopeID = *l.ScopeID
+		}
+		out[scopeID] = append(out[scopeID], PlacedLimit{Provider: l.Provider, Model: l.Model,
+			Config: tables.LimitConfig{CalendarAligned: l.CalendarAligned, ExcludeCachedReadTokens: l.ExcludeCachedReadTokens, Windows: held}})
+	}
+	return out, nil
+}
+
+// periodLength is the length of a reset period to order windows by, a period that never ends being the longest.
+func periodLength(period string) time.Duration {
+	if tables.IsNeverResetDuration(period) {
+		return math.MaxInt64
+	}
+	d, err := tables.ParseDuration(period)
+	if err != nil {
+		return math.MaxInt64
+	}
+	return d
+}
+
 // DeleteOwnerLimits deletes every limit of the owner (scope, scopeID) in the transaction that deletes the
 // owner, which no foreign key ties them to. Their counters are cleaned up afterwards, in batches.
 func (s *RDBConfigStore) DeleteOwnerLimits(ctx context.Context, tx *gorm.DB, scope, scopeID string) error {
@@ -227,6 +289,16 @@ func (s *RDBConfigStore) DeleteOwnerLimits(ctx context.Context, tx *gorm.DB, sco
 	ids := make([]string, len(rows))
 	for i := range rows {
 		ids[i] = rows[i].ID
+	}
+	return s.deleteLimits(ctx, tx, ids)
+}
+
+// deleteProviderLimits deletes every limit that names provider, in the transaction that deletes the
+// provider.
+func (s *RDBConfigStore) deleteProviderLimits(ctx context.Context, tx *gorm.DB, provider string) error {
+	var ids []string
+	if err := dbForUpdate(tx.WithContext(ctx)).Model(&tables.TableLimit{}).Where("provider = ?", provider).Order("id").Pluck("id", &ids).Error; err != nil {
+		return err
 	}
 	return s.deleteLimits(ctx, tx, ids)
 }

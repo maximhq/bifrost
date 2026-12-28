@@ -14758,7 +14758,7 @@
         },
         "calendar_aligned": {
           "type": "boolean",
-          "description": "Deprecated: set calendar_aligned on the parent access profile instead. Kept for backward compatibility with older config.json files; the access-profile reconciler promotes any true value here to the profile's top-level calendar_aligned at load time.",
+          "description": "Deprecated: set calendar_aligned on the budget's owner instead.",
           "default": false
         }
       },
@@ -14766,45 +14766,6 @@
         "id",
         "max_limit",
         "reset_duration"
-      ],
-      "additionalProperties": false
-    },
-    "rate_limit_line": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "description": "Rate limit ID"
-        },
-        "token_max_limit": {
-          "type": "integer",
-          "description": "Maximum number of tokens allowed in the reset window"
-        },
-        "token_reset_duration": {
-          "type": "string",
-          "description": "Token reset window, e.g. \"1M\", \"1h\", or \"never\""
-        },
-        "request_max_limit": {
-          "type": "integer",
-          "description": "Maximum number of requests allowed in the reset window"
-        },
-        "request_reset_duration": {
-          "type": "string",
-          "description": "Request reset window, e.g. \"1M\", \"1h\", or \"never\""
-        },
-        "exclude_cached_read_tokens": {
-          "type": "boolean",
-          "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count.",
-          "default": false
-        },
-        "calendar_aligned": {
-          "type": "boolean",
-          "description": "Deprecated: set calendar_aligned on the parent access profile instead. Kept for backward compatibility with older config.json files; the access-profile reconciler promotes any true value here to the profile's top-level calendar_aligned at load time.",
-          "default": false
-        }
-      },
-      "required": [
-        "id"
       ],
       "additionalProperties": false
     },
@@ -14831,20 +14792,9 @@
           },
           "description": "Optional list of tags for filtering and grouping profiles"
         },
-        "budgets": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/budget_line"
-          },
-          "description": "Profile-level budgets"
-        },
-        "rate_limit": {
-          "$ref": "#/$defs/rate_limit_line"
-        },
-        "calendar_aligned": {
-          "type": "boolean",
-          "description": "Snap budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year) for this profile",
-          "default": false
+        "limit": {
+          "description": "What each holder of the profile may use across every provider and model",
+          "$ref": "#/$defs/access_profile_limit"
         },
         "allow_all_providers": {
           "type": "boolean",
@@ -14958,6 +14908,93 @@
         }
       }
     },
+    "access_profile_limit": {
+      "type": "object",
+      "description": "Caps that reset together. Each user, team, business unit or customer holding the profile counts its own usage against them.",
+      "properties": {
+        "calendar_aligned": {
+          "type": "boolean",
+          "description": "Reset every window at calendar boundaries (start of the day, week, month, quarter or year) instead of rolling from when the holder was given the profile. Applies to windows of one day or longer.",
+          "default": false
+        },
+        "exclude_cached_read_tokens": {
+          "type": "boolean",
+          "description": "Leave tokens the provider served from its prompt cache out of every token cap. Cache writes always count.",
+          "default": false
+        },
+        "windows": {
+          "type": "array",
+          "maxItems": 100,
+          "description": "One entry per reset period; a period may be listed once",
+          "items": {
+            "$ref": "#/$defs/access_profile_limit_window"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "access_profile_limit_window": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Ignored: a window is matched to the stored one by its reset period"
+        },
+        "reset": {
+          "type": "string",
+          "description": "Reset period, e.g. \"1h\", \"1d\", \"1M\", \"1Q\", or \"never\""
+        },
+        "reset_config": {
+          "type": "object",
+          "description": "Settings the reset period cannot express. Only valid when reset is quarterly (\"1Q\").",
+          "properties": {
+            "quarter_start_month": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12,
+              "description": "First month of Q1 as 1-12, so a fiscal year opening in April (4) gives Apr-Jun / Jul-Sep / Oct-Dec / Jan-Mar. Omitted or 0 means January. Quarter boundaries repeat every three months, so only the value modulo 3 changes the reset dates."
+            }
+          },
+          "additionalProperties": false
+        },
+        "cost": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Most that may be spent in the period, in USD"
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Most tokens that may be used in the period"
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Most requests that may be made in the period"
+        }
+      },
+      "required": [
+        "reset"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "cost"
+          ]
+        },
+        {
+          "required": [
+            "tokens"
+          ]
+        },
+        {
+          "required": [
+            "requests"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
     "access_profile_provider_config": {
       "type": "object",
       "properties": {
@@ -14977,14 +15014,9 @@
           },
           "description": "Allowed model names (ignored when all_models_allowed is true)"
         },
-        "budgets": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/budget_line"
-          }
-        },
-        "rate_limit": {
-          "$ref": "#/$defs/rate_limit_line"
+        "limit": {
+          "description": "What each holder of the profile may use on this provider",
+          "$ref": "#/$defs/access_profile_limit"
         },
         "blacklisted_models": {
           "type": "array",
@@ -15003,7 +15035,7 @@
         },
         "model_budgets": {
           "type": "array",
-          "description": "Per-model budgets and rate limits scoped to this provider. Each entry targets one model and materializes as a user-scoped model config on assignment.",
+          "description": "Limits on single models of this provider",
           "items": {
             "$ref": "#/$defs/access_profile_provider_model_budget"
           }
@@ -15023,21 +15055,15 @@
     },
     "access_profile_provider_model_budget": {
       "type": "object",
-      "description": "Per-model budget group under an access-profile provider config, with optional per-model rate limit",
+      "description": "Limit on one model of an access profile provider config",
       "properties": {
         "model_name": {
           "type": "string",
-          "description": "Model this budget group applies to (scoped to the parent provider)"
+          "description": "Model this limit applies to (on the parent provider)"
         },
-        "budgets": {
-          "type": "array",
-          "description": "Spend budgets for this model",
-          "items": {
-            "$ref": "#/$defs/budget_line"
-          }
-        },
-        "rate_limit": {
-          "$ref": "#/$defs/rate_limit_line"
+        "limit": {
+          "description": "What each holder of the profile may use on this model",
+          "$ref": "#/$defs/access_profile_limit"
         }
       },
       "required": [

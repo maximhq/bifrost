@@ -11,14 +11,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// onEachLimitStore runs test on a SQLite store with the limit tables and on a migrated PostgreSQL one,
+// onEachLimitStore runs test on a SQLite store and on a migrated PostgreSQL one,
 // which is skipped when no server answers.
 func onEachLimitStore(t *testing.T, test func(t *testing.T, s *RDBConfigStore)) {
-	t.Run("sqlite", func(t *testing.T) {
-		s := setupRDBTestStore(t)
-		require.NoError(t, s.DB().AutoMigrate(&tables.TableLimit{}, &tables.TableLimitWindow{}, &tables.TableLimitOverride{}))
-		test(t, s)
-	})
+	t.Run("sqlite", func(t *testing.T) { test(t, setupRDBTestStore(t)) })
 	t.Run("postgres", func(t *testing.T) { test(t, setupPostgresDeadlockStore(t)) })
 }
 
