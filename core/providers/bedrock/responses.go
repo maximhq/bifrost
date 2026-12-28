@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -2599,6 +2600,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			input = input[:trimmed]
 		}
 
+		if err := rejectConflictingToolIDs(input); err != nil {
+			return nil, err
+		}
+
 		// Inline mid-conversation system reminders for every family. Bedrock's prompt cache is
 		// prefix-based for every model that has one: explicit cachePoint for Claude and Nova,
 		// implicit exact-prefix matching for OpenAI models on Converse. Hoisting a reminder
@@ -3825,6 +3830,122 @@ func (m *ToolCallStateManager) HasPendingResults() bool {
 	return len(m.pendingResults) > 0
 }
 
+// rejectConflictingToolIDs returns a caller-fault error when one turn repeats a tool call ID with a
+// different tool, different arguments or a different result. ToolCallStateManager keeps only the
+// first call and the first result for an ID, so the converter cannot represent the others. An exact
+// repeat is allowed and sent once.
+//
+// Only repeats inside one run of calls or one run of results are compared: some models number their
+// calls per turn, so the same ID in a later turn is not treated as a conflict. A run of calls lasts
+// until a result or a user message, a run of results until a call or an assistant message.
+func rejectConflictingToolIDs(input []schemas.ResponsesMessage) error {
+	var seen map[string]int // call ID to its index in input, for the current run
+	var runType schemas.ResponsesMessageType
+	first := -1 // the run's only entry so far; seen stays nil until a run has a second one
+	for i := range input {
+		msg := &input[i]
+		if msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage {
+			if msg.Role != nil && ((*msg.Role == schemas.ResponsesInputMessageRoleUser && runType == schemas.ResponsesMessageTypeFunctionCall) ||
+				(*msg.Role == schemas.ResponsesInputMessageRoleAssistant && runType == schemas.ResponsesMessageTypeFunctionCallOutput)) {
+				runType = ""
+			}
+			continue
+		}
+		if *msg.Type != schemas.ResponsesMessageTypeFunctionCall && *msg.Type != schemas.ResponsesMessageTypeFunctionCallOutput {
+			continue
+		}
+		if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.CallID == nil {
+			continue
+		}
+		if *msg.Type != runType {
+			runType, first = *msg.Type, i
+			clear(seen)
+			continue
+		}
+		if len(seen) == 0 {
+			if seen == nil {
+				seen = make(map[string]int)
+			}
+			seen[*input[first].ResponsesToolMessage.CallID] = first
+		}
+		callID := *msg.ResponsesToolMessage.CallID
+		prev, repeated := seen[callID]
+		if !repeated {
+			seen[callID] = i
+			continue
+		}
+		if runType == schemas.ResponsesMessageTypeFunctionCall {
+			if !sameToolCall(input[prev].ResponsesToolMessage, msg.ResponsesToolMessage) {
+				return providerUtils.InvalidRequestErrorf("tool call ID %q is used by more than one tool call in the same turn; tool call IDs must be unique", callID)
+			}
+		} else if !sameToolResult(&input[prev], msg) {
+			return providerUtils.InvalidRequestErrorf("tool result for call ID %q is given more than once in the same turn with different content; each tool call takes one result", callID)
+		}
+	}
+	return nil
+}
+
+// toolArgumentsJSON decodes numbers as text, so two large integers that round to the same float64
+// stay different.
+var toolArgumentsJSON = sonic.Config{UseNumber: true}.Froze()
+
+// sameToolCall reports whether two calls have the same tool and the same arguments, ignoring JSON
+// whitespace and key order.
+func sameToolCall(a, b *schemas.ResponsesToolMessage) bool {
+	if !reflect.DeepEqual(a.Name, b.Name) {
+		return false
+	}
+	if reflect.DeepEqual(a.Arguments, b.Arguments) {
+		return true
+	}
+	if a.Arguments == nil || b.Arguments == nil {
+		return false
+	}
+	var valueA, valueB any
+	if toolArgumentsJSON.UnmarshalFromString(*a.Arguments, &valueA) != nil || toolArgumentsJSON.UnmarshalFromString(*b.Arguments, &valueB) != nil {
+		return false
+	}
+	return reflect.DeepEqual(valueA, valueB)
+}
+
+// bedrockToolResultStatus maps a tool result's status to the one Converse gets. Converse accepts
+// only success|error on toolResult.status
+// (docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultBlock.html).
+//
+// "incomplete" is the canonical Responses status for a failed tool result -- it is what the
+// Anthropic ingress writes for is_error and what this provider's own Converse ingress writes for
+// status "error" (see convertSingleBedrockMessageToBifrostMessages). Letting it fall through to
+// the default reported a failed tool call to the model as a success, so Bedrock could not read
+// back what Bedrock had written. A missing or unknown status is a success.
+func bedrockToolResultStatus(status *string) string {
+	if status != nil && (*status == "error" || *status == "incomplete") {
+		return "error"
+	}
+	return "success"
+}
+
+// sameToolResult reports whether two results have the same Converse status and output. Cache breakpoints
+// are ignored: they say where to cache, not what the tool returned.
+func sameToolResult(a, b *schemas.ResponsesMessage) bool {
+	if bedrockToolResultStatus(a.Status) != bedrockToolResultStatus(b.Status) {
+		return false
+	}
+	return reflect.DeepEqual(comparableToolOutput(a.ResponsesToolMessage.Output), comparableToolOutput(b.ResponsesToolMessage.Output))
+}
+
+func comparableToolOutput(output *schemas.ResponsesToolMessageOutputStruct) schemas.ResponsesToolMessageOutputStruct {
+	if output == nil {
+		return schemas.ResponsesToolMessageOutputStruct{}
+	}
+	out := *output
+	out.ResponsesFunctionToolCallOutputBlocks = slices.Clone(output.ResponsesFunctionToolCallOutputBlocks)
+	for i := range out.ResponsesFunctionToolCallOutputBlocks {
+		out.ResponsesFunctionToolCallOutputBlocks[i].CacheControl = nil
+		out.ResponsesFunctionToolCallOutputBlocks[i].PromptCacheBreakpoint = nil
+	}
+	return out
+}
+
 // ConvertBifrostMessagesToBedrockMessages converts an array of Bifrost ResponsesMessage to Bedrock message format
 // This is the main conversion method from Bifrost to Bedrock - handles all message types and returns messages + system messages
 // Uses a state machine to properly track and manage tool call lifecycles.
@@ -4064,26 +4185,7 @@ func ConvertBifrostMessagesToBedrockMessages(ctx context.Context, model string, 
 			// Register tool result in state manager
 			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
 				resultContent := []BedrockContentBlock{}
-				status := "success"
-				if msg.Status != nil && *msg.Status != "" {
-					// Converse accepts only success|error on toolResult.status
-					// (docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultBlock.html).
-					// "incomplete" is the canonical Responses status for a failed tool
-					// result -- it is what the Anthropic ingress writes for is_error and
-					// what this provider's own Converse ingress writes for status "error"
-					// (see convertSingleBedrockMessageToBifrostMessages). Letting it fall
-					// through to the default reported a failed tool call to the model as a
-					// success, so Bedrock could not read back what Bedrock had written.
-					switch *msg.Status {
-					case "success", "error":
-						status = *msg.Status
-					case "incomplete":
-						status = "error"
-					default:
-						// Default to success for unknown status values
-						status = "success"
-					}
-				}
+				status := bedrockToolResultStatus(msg.Status)
 
 				// Convert result content to Bedrock format
 				if msg.ResponsesToolMessage.Output != nil {
