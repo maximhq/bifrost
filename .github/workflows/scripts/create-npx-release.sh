@@ -80,7 +80,7 @@ if git rev-parse "$FULL_TAG" >/dev/null 2>&1; then
 else
   echo "🏷️ Creating tag $FULL_TAG..."
   git tag "$FULL_TAG"
-  bash .github/workflows/scripts/publish-tag.sh "$FULL_TAG"
+  git push origin "$FULL_TAG"
 fi
 
 # Create release

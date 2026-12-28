@@ -70,9 +70,6 @@ jobs:
       - name: Check test-ref resolver
         run: ./.github/workflows/scripts/resolve-test-ref.test.sh
 
-      - name: Check release tag publisher
-        run: ./.github/workflows/scripts/publish-tag.test.sh
-
       - name: Check vLLM RunPod setup and teardown
         run: ./.github/workflows/scripts/setup-vllm-runpod.test.sh
 
