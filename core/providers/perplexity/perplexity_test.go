@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
@@ -904,5 +907,211 @@ func TestToPerplexityResponsesRequest_PerMessageEffortInEffect(t *testing.T) {
 	if len(out.Messages) != 1 || out.Messages[0].Role != schemas.ChatMessageRoleUser {
 		raw, _ := json.Marshal(out.Messages)
 		t.Fatalf("messages = %s, want only the user turn", raw)
+	}
+}
+
+// trickyLocateInput exercises everything that must survive untouched: leading and
+// trailing whitespace, CRLF, tabs, runs of spaces, a non-breaking space, combining and
+// precomposed accents (not normalized), astral-plane emoji, quotes, and HTML-sensitive
+// characters. The emoji and the combining accent come before the spans the tests locate,
+// so code-point offsets differ from UTF-16 code-unit and byte offsets there.
+const trickyLocateInput = "  Admit Date: 11/02/2026   Discharge Date: 11/09/2026\r\n" +
+	"Pt: Jose\u0301 / Jos\u00e9 \U0001F600 \"quoted\" <b>&amp;</b>\n\tO2: 2L nasal\u00a0cannula  \nApixaban 5 mg PO BID\n\n"
+
+func locateDecisionRequest(input schemas.DecisionInput, questions ...schemas.DecisionQuestion) *schemas.BifrostDecisionRequest {
+	if len(questions) == 0 {
+		questions = []schemas.DecisionQuestion{{Type: schemas.DecisionTypeLocate, Name: schemas.Ptr("value"), Instructions: schemas.NewDecisionText("The oxygen text.")}}
+	}
+	return &schemas.BifrostDecisionRequest{Provider: schemas.Perplexity, Model: "pplx-decider-v1.3", Input: input, Questions: questions}
+}
+
+// TestToPerplexityDecisionRequest_LocateKeepsStateByteForByte pins that a locate request
+// sends the input string, unchanged, as the state Perplexity's offsets index.
+func TestToPerplexityDecisionRequest_LocateKeepsStateByteForByte(t *testing.T) {
+	native, err := perplexity.ToPerplexityDecisionRequest(locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr(trickyLocateInput)}))
+	if err != nil {
+		t.Fatalf("ToPerplexityDecisionRequest: %v", err)
+	}
+	body, err := providerUtils.MarshalProviderRequest(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		State     string                     `json:"state"`
+		Questions map[string]json.RawMessage `json:"questions"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.State != trickyLocateInput {
+		t.Errorf("state =\n%q\nwant\n%q", decoded.State, trickyLocateInput)
+	}
+	if got := string(decoded.Questions["value"]); got != `{"type":"locate","instructions":"The oxygen text."}` {
+		t.Errorf("question = %s", got)
+	}
+}
+
+// TestToPerplexityDecisionRequest_LocateLeavesInputRulesToPerplexity pins that a locate
+// request whose input is not plain text is converted like any other: the state keeps its
+// JSON shape, so Perplexity rejects it instead of answering on a flattened string.
+func TestToPerplexityDecisionRequest_LocateLeavesInputRulesToPerplexity(t *testing.T) {
+	for name, tc := range map[string]struct {
+		input schemas.DecisionInput
+		state string
+	}{
+		"images": {
+			schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("O2: 2L"), decisionImagePart(testImageURL))}},
+			`["O2: 2L",{"type":"image_url","image_url":{"url":"` + testImageURL + `"}}]`,
+		},
+		"messages": {
+			schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{decisionUserMessage(decisionTextPart("O2: 2L"))}},
+			`[{"role":"user","content":[{"type":"input_text","text":"O2: 2L"}]}]`,
+		},
+		"structured": {schemas.DecisionInput{Structured: map[string]any{"note": "O2: 2L"}}, `{"note":"O2: 2L"}`},
+		"null":       {schemas.DecisionInput{}, `null`},
+	} {
+		body := encodePerplexityDecision(t, locateDecisionRequest(tc.input))
+		want := `{"state":` + tc.state + `,"model":"pplx-decider-v1.3","questions":{"value":{"type":"locate","instructions":"The oxygen text."}}}`
+		if body != want {
+			t.Errorf("%s: body =\n%s\nwant\n%s", name, body, want)
+		}
+	}
+}
+
+// TestDecision_LocateRoundTrip pins the full provider call: the state reaches Perplexity
+// byte-for-byte, and the spans come back unchanged, including an empty list.
+func TestDecision_LocateRoundTrip(t *testing.T) {
+	var sentState string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var decoded struct {
+			State string `json:"state"`
+		}
+		_ = json.Unmarshal(body, &decoded)
+		sentState = decoded.State
+		runes := []rune(decoded.State)
+		target := []rune("2L nasal cannula")
+		start := strings.Index(decoded.State, string(target))
+		start = utf8.RuneCountInString(decoded.State[:start])
+		end := start + len(target)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"model":"pplx-decider-v1.3","answers":{"value":{"type":"locate","spans":[{"text":%q,"start":%d,"end":%d,"score":1}]},"phone":{"type":"locate","spans":[]}},"usage":{"input_tokens":120,"output_tokens":3}}`,
+			string(runes[start:end]), start, end)
+	}))
+	defer server.Close()
+
+	provider := newTestProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	request := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr(trickyLocateInput)},
+		schemas.DecisionQuestion{Type: schemas.DecisionTypeLocate, Name: schemas.Ptr("value"), Instructions: schemas.NewDecisionText("oxygen")},
+		schemas.DecisionQuestion{Type: schemas.DecisionTypeLocate, Name: schemas.Ptr("phone"), Instructions: schemas.NewDecisionText("a phone number")},
+	)
+	resp, bifrostErr := provider.Decision(ctx, newTestKey(), request)
+	if bifrostErr != nil {
+		t.Fatalf("Decision: %v", bifrostErr.Error.Message)
+	}
+	if sentState != trickyLocateInput {
+		t.Fatalf("sent state =\n%q\nwant\n%q", sentState, trickyLocateInput)
+	}
+	spans := resp.Answers[0].Spans
+	if spans == nil || len(*spans) != 1 {
+		t.Fatalf("value spans = %v", spans)
+	}
+	span := (*spans)[0]
+	if got := string([]rune(trickyLocateInput)[span.Start:span.End]); got != span.Text || span.Text != "2L nasal cannula" {
+		t.Errorf("input[%d:%d] = %q, span text %q", span.Start, span.End, got, span.Text)
+	}
+	if utf16Start := len(utf16.Encode([]rune(trickyLocateInput[:strings.Index(trickyLocateInput, span.Text)]))); utf16Start == span.Start {
+		t.Errorf("span start %d equals the UTF-16 offset; the fixture must put an astral-plane character before the span", span.Start)
+	}
+	if span.Score == nil || *span.Score != 1 {
+		t.Errorf("score = %v", span.Score)
+	}
+	if resp.Answers[1].Spans == nil || len(*resp.Answers[1].Spans) != 0 {
+		t.Errorf("phone spans = %v, want []", resp.Answers[1].Spans)
+	}
+}
+
+// TestDecision_LocateWebGrounding pins locate with web_grounding: the mode reaches
+// Perplexity, a span found in the evidence keeps its search_result index (0 included), a
+// span of the state has none, and search_results come back, [] when there is no evidence.
+func TestDecision_LocateWebGrounding(t *testing.T) {
+	const searchResults = `[{"title":"Eiffel Tower","url":"https://example.com/tower","date":"2026-01-02","last_updated":"2026-02-03","snippet":"It opened in 1889."},{"title":"Paris","url":"https://example.com/paris","snippet":""}]`
+	for name, tc := range map[string]struct {
+		mode          interface{}
+		spans         string
+		searchResults string
+	}{
+		"evidence": {
+			mode:          json.RawMessage(`"web_grounding"`),
+			spans:         `[{"text":"1889","start":13,"end":17,"score":0.9,"search_result":0},{"text":"Tower","start":11,"end":16,"score":0.5}]`,
+			searchResults: searchResults,
+		},
+		"no evidence": {mode: "web_grounding", spans: `[]`, searchResults: `[]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sentMode string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var sent struct {
+					Mode string `json:"mode"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&sent)
+				sentMode = sent.Mode
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"model":"pplx-decider-v1.3","answers":{"value":{"type":"locate","spans":%s}},"usage":{"input_tokens":900,"output_tokens":3},"search_results":%s}`, tc.spans, tc.searchResults)
+			}))
+			defer server.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			request := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("The Eiffel Tower opened to the public.")})
+			request.ExtraParams = map[string]interface{}{"mode": tc.mode}
+			resp, bifrostErr := newTestProvider(t, server.URL).Decision(ctx, newTestKey(), request)
+			if bifrostErr != nil {
+				t.Fatalf("Decision: %v", bifrostErr.Error.Message)
+			}
+			if sentMode != "web_grounding" {
+				t.Errorf("sent mode = %q, want web_grounding", sentMode)
+			}
+			body, err := schemas.Marshal(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Answers []struct {
+					Spans json.RawMessage `json:"spans"`
+				} `json:"answers"`
+				SearchResults json.RawMessage `json:"search_results"`
+			}
+			if err := json.Unmarshal(body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire.Answers[0].Spans); got != tc.spans {
+				t.Errorf("spans = %s, want %s", got, tc.spans)
+			}
+			if got := string(wire.SearchResults); got != tc.searchResults {
+				t.Errorf("search_results = %s, want %s", got, tc.searchResults)
+			}
+		})
+	}
+}
+
+// BenchmarkToPerplexityDecisionRequest measures the request conversion for a text input
+// with one predicate question, and with two locate questions.
+func BenchmarkToPerplexityDecisionRequest(b *testing.B) {
+	predicate := newDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("The sky is blue.")})
+	locate := locateDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr(trickyLocateInput)},
+		schemas.DecisionQuestion{Type: schemas.DecisionTypeLocate, Name: schemas.Ptr("value"), Instructions: schemas.NewDecisionText("oxygen")},
+		schemas.DecisionQuestion{Type: schemas.DecisionTypeLocate, Name: schemas.Ptr("phone"), Instructions: schemas.NewDecisionText("a phone number")},
+	)
+	for name, request := range map[string]*schemas.BifrostDecisionRequest{"predicate": predicate, "locate": locate} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := perplexity.ToPerplexityDecisionRequest(request); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

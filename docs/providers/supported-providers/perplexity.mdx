@@ -405,8 +405,10 @@ Perplexity's decider models answer [`/v1/decisions`](/quickstart/gateway/decisio
 
 | Model | Notes |
 |-------|-------|
-| `pplx-decider-v1.1-27b` | Current release |
-| `pplx-decider-v1-27b` | Previous release |
+| `pplx-decider-v1.3` | Current release. Also answers [`locate`](#locate) questions |
+| `pplx-decider-flash-v1.3` | Smaller v1.3 model. Also answers [`locate`](#locate) questions |
+| `pplx-decider-v1.1-27b` | Earlier release |
+| `pplx-decider-v1-27b` | Earlier release |
 
 Dated snapshots (for example `pplx-decider-v1.1-27b-20261006`) work too.
 
@@ -427,5 +429,54 @@ Bifrost calls Perplexity's `POST /v1/decisions`, which uses TypeSafe's System On
 - **Images are supported.** `input_image` parts are sent in order with the message text. Perplexity decides which URLs it accepts; a remote URL it cannot fetch returns its own `400`.
 - **Score questions take 1-10 levels** (TypeSafe needs at least 2).
 - **The response `id`** comes from Perplexity's `x-request-id` header.
+- **`locate` questions and web grounding** are supported, as below.
+
+### Locate
+
+A `locate` question returns the spans of the input that match its `instructions`. The v1.3 models serve it, by name or through `pplx-decider-latest` and `pplx-decider-flash-latest`.
+
+```bash
+curl http://localhost:8080/v1/decisions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "perplexity/pplx-decider-v1.3",
+    "input": "The AeroPress arrived with a cracked filter cap. I emailed help@brewco.example on Monday and nobody replied.",
+    "questions": [
+      { "type": "locate", "name": "email", "instructions": "email address" }
+    ]
+  }'
+```
+
+```json
+{
+  "type": "locate",
+  "name": "email",
+  "spans": [{ "text": "help@brewco.example", "start": 59, "end": 78, "score": 0.999974250793457 }]
+}
+```
+
+- **The input must be a plain string.** Perplexity returns a `400` for images, messages, and structured data in a request with a `locate` question.
+- `start` and `end` are Unicode character offsets into the input, `end` exclusive. `spans` is `[]` when nothing matches.
+- A `locate` question takes only `instructions`. In the list form, Bifrost rejects one with `criteria`, `choices`, or `levels`. In the map form, `criteria` on a `locate` question is ignored.
+
+### Web Grounding
+
+Set `mode` to `web_grounding` to have Perplexity search the web before the model answers. It is a Perplexity-only field, so it needs the `x-bf-passthrough-extra-params: true` header:
+
+```bash
+curl http://localhost:8080/v1/decisions \
+  -H "Content-Type: application/json" \
+  -H "x-bf-passthrough-extra-params: true" \
+  -d '{
+    "model": "perplexity/pplx-decider-v1.3",
+    "mode": "web_grounding",
+    "input": "The Eiffel Tower is a landmark in Paris.",
+    "questions": [
+      { "type": "locate", "name": "opened", "instructions": "The year the Eiffel Tower opened to the public" }
+    ]
+  }'
+```
+
+The response lists the web results the model read in `search_results`, or `[]` when there were none. A `locate` span found in one of them has `search_result`, the index of that result, and its `start` and `end` are offsets into that result's `snippet`. Perplexity rejects a `locate` question with a `400` when the whole input is a page URL.
 
 A model Perplexity does not serve returns Perplexity's own error. A [router](/features/routers#choosing-the-decision-model) can use these models as its classifier; it starts on `pplx-decider-latest`.

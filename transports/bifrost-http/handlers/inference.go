@@ -1675,16 +1675,22 @@ type DecisionMapFormResponse struct {
 
 	// Laya-specific fields
 	Routing json.RawMessage `json:"routing,omitempty"`
+
+	// Perplexity-specific fields
+	SearchResults *[]schemas.SearchResult `json:"search_results,omitempty"`
 }
 
 // DecisionMapAnswer is one answer of a map-form response. Value is the noul
-// probability, the chosen option, or the score; a refusal has no value.
+// probability, the chosen option, the score, or the box; a refusal has no
+// value, nor has a locate answer, whose spans are under "spans", the key
+// Perplexity's own response uses.
 type DecisionMapAnswer struct {
-	Kind          string             `json:"kind"`
-	Value         interface{}        `json:"value"`
-	Confidence    *float64           `json:"confidence,omitempty"`
-	Probabilities map[string]float64 `json:"probabilities,omitempty"`
-	Legend        map[string]any     `json:"legend,omitempty"`
+	Kind          string                   `json:"kind"`
+	Value         interface{}              `json:"value"`
+	Spans         *[]typesafe.TypesafeSpan `json:"spans,omitempty"`
+	Confidence    *float64                 `json:"confidence,omitempty"`
+	Probabilities map[string]float64       `json:"probabilities,omitempty"`
+	Legend        map[string]any           `json:"legend,omitempty"`
 
 	// Laya-specific fields
 	AnswerConfidence    *float64        `json:"answer_confidence,omitempty"`
@@ -1723,16 +1729,19 @@ func toDecisionMapFormResponse(resp *schemas.BifrostDecisionResponse) *DecisionM
 			answer.Value = *native.Score
 		case native.Box != nil:
 			answer.Value = *native.Box
+		case native.Spans != nil:
+			answer.Spans = native.Spans
 		}
 		answers[name] = answer
 	}
 	return &DecisionMapFormResponse{
-		ID:          resp.ID,
-		Model:       resp.Model,
-		Answers:     answers,
-		Usage:       resp.Usage,
-		ExtraFields: resp.ExtraFields,
-		Routing:     resp.Routing,
+		ID:            resp.ID,
+		Model:         resp.Model,
+		Answers:       answers,
+		Usage:         resp.Usage,
+		ExtraFields:   resp.ExtraFields,
+		Routing:       resp.Routing,
+		SearchResults: resp.SearchResults,
 	}
 }
 
