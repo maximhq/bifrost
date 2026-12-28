@@ -96,7 +96,7 @@ Each alias maps the name your application sends to either a plain target string 
 | Field | Type | Description |
 |-------|------|-------------|
 | `model_id` | string | **Required.** The wire identifier forwarded to the provider — deployment name, inference profile ARN, fine-tune ID, anything. |
-| `model_name` | string | Canonical model name used by pricing and logs. Set this when `model_id` is opaque (e.g. an Azure deployment ID) so cost attribution still hits the catalog. |
+| `model_name` | string | Canonical model name used by pricing and logs. The model listings (`GET /v1/models`, `GET /anthropic/v1/models`) also use it to report context limits when neither the alias nor `model_id` is in the catalog. Set this when `model_id` is opaque (e.g. an Azure deployment ID or a Bedrock application inference profile) so cost attribution still hits the catalog. |
 | `model_family` | enum | Forces the family used for provider routing decisions (request shape, response parsing, etc.). One of: `anthropic`, `openai`, `mistral`, `cohere`, `gemini`, `gemma`, `llama`, `imagen`, `veo`, `nova`, `titan`. When unset, the family is auto-detected by substring matching against `model_name`, `model_id`, and the alias name. |
 | `description` | string | Free-form note. Surfaced in the UI; not used for routing. |
 | `region` | string / EnvVar | Per-alias region override (Bedrock, SageMaker, Vertex). Falls back to the key-level region when unset. |
