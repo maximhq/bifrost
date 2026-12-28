@@ -560,7 +560,7 @@ func TestOpenAISearchForwardsToOptedInCustomProvider(t *testing.T) {
 			require.Equal(t, OpenAISearchPath, got[0].path)
 			require.Equal(t, "Bearer sk-"+string(tc.provider), got[0].auth, "the provider's own key goes upstream, never the caller's")
 			require.Empty(t, got[0].actor, "the ChatGPT actor credential stays at the gateway")
-			require.JSONEq(t, body, got[0].body)
+			require.Equal(t, body, got[0].body, "the search body reaches the provider unchanged")
 			if tc.upstream != 0 {
 				return
 			}
