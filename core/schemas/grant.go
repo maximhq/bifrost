@@ -335,12 +335,21 @@ type ProviderCandidate struct {
 // from and by when it is gathered, since a request can fail over to another provider or have its
 // model re-resolved by a model router. So a limit that has been gathered for an attempt is one to
 // enforce; there is nothing further to match it against.
+//
+// The owner is who the limit belongs to, and who a refusal names. The consumer is whose usage the limit
+// counts: the owner's own, unless a build shares one limit among several consumers and counts each apart.
 type Limit struct {
 	ID string
 
+	// Who the limit belongs to. A refusal names them.
 	OwnerKind string
 	OwnerID   string
 	OwnerName string
+
+	// Whose usage the limit counts, when many share it: a project owns the limit, and each member counts
+	// their own share. Both empty means the owner's own usage.
+	ConsumerType string
+	ConsumerID   string
 
 	// What the limit was gathered for, when it is scoped to a provider or a model. Empty when it is
 	// scoped to neither: an empty name is never a real provider or model, so nothing else is needed
@@ -348,6 +357,33 @@ type Limit struct {
 	// recorded on a log row or named in a refusal can say what it was scoped to.
 	Provider string
 	Model    string
+}
+
+// Ref names the counter the limit charges: its ID and its consumer.
+func (l Limit) Ref() LimitRef {
+	return LimitRef{ID: l.ID, ConsumerType: l.ConsumerType, ConsumerID: l.ConsumerID}
+}
+
+// CountsForOwner reports whether the limit counts its owner's own usage, not one of several consumers that
+// share it.
+func (l Limit) CountsForOwner() bool {
+	return CountsForOwner(l.ConsumerType, l.ConsumerID)
+}
+
+// CountsForOwner reports whether a consumer type and ID, as a limit, a ref or a counter key holds them,
+// name the limit's owner: both are empty.
+func CountsForOwner(consumerType, consumerID string) bool {
+	return consumerType == "" && consumerID == ""
+}
+
+// LimitRef names one usage counter a request is charged to: a limit (ID) and the consumer whose counter
+// it is (ConsumerType and ConsumerID, both empty for the limit's owner). It is comparable, so a counter is a
+// map key as it is. Stored as JSON it reads {"limit_id": ...}, with consumer_type and
+// consumer_id added for a consumer other than the owner.
+type LimitRef struct {
+	ID           string `json:"limit_id"`
+	ConsumerType string `json:"consumer_type,omitempty"`
+	ConsumerID   string `json:"consumer_id,omitempty"`
 }
 
 // Credential is what the request presented to say who it is. Kind names what it was, in the

@@ -57,6 +57,11 @@ type LocalGovernanceStore struct {
 	// with it. Every change is a compare-and-swap of the state pointer.
 	budgetUsage    *livestore.Table[string, *LimitState]
 	rateLimitUsage *livestore.Table[string, *LimitState]
+	// limitCounters holds the usage of the limits' windows, one counter per window and template
+	// consumer, made by the first charge: a missing counter is zero. Every change is a compare-and-swap.
+	// consumerStart is what SetConsumerStart set, nil until then.
+	limitCounters *livestore.Table[CounterKey, *CounterState]
+	consumerStart atomic.Pointer[ConsumerStart]
 	// budgetIncarnations numbers the budget states this store seeds; see LimitState.ResetGen.
 	budgetIncarnations atomic.Uint64
 
@@ -303,6 +308,7 @@ const (
 	modelConfigKeyOfTable = "governance_model_config_keys_of"
 	budgetUsageTable      = "governance_budget_usage"
 	rateLimitUsageTable   = "governance_rate_limit_usage"
+	limitCountersTable    = "governance_limit_counters"
 	permitViewsTable      = "governance_permit_views"
 )
 
@@ -347,6 +353,9 @@ func (gs *LocalGovernanceStore) createTables(ctx context.Context) error {
 	if gs.rateLimitUsage, err = gs.live.NewTable[string, *LimitState](ctx, rateLimitUsageTable, livestore.KeyedBy(livestore.KindRateLimit)); err != nil {
 		return err
 	}
+	if gs.limitCounters, err = gs.live.NewTable[CounterKey, *CounterState](ctx, limitCountersTable); err != nil {
+		return err
+	}
 	if gs.permitViews, err = gs.live.NewTable[livestore.Hash, *permitView](ctx, permitViewsTable, livestore.WithGeneration(gs.permitGen.Load)); err != nil {
 		return err
 	}
@@ -366,6 +375,9 @@ func (gs *LocalGovernanceStore) dropTables() {
 	}
 	if gs.rateLimitUsage != nil {
 		_ = gs.live.DropTable(context.Background(), gs.rateLimitUsage.Name())
+	}
+	if gs.limitCounters != nil {
+		_ = gs.live.DropTable(context.Background(), gs.limitCounters.Name())
 	}
 	if gs.permitViews != nil {
 		_ = gs.live.DropTable(context.Background(), gs.permitViews.Name())
