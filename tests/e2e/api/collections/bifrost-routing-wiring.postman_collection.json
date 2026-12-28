@@ -30568,7 +30568,7 @@
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
-                  "  [\"decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (\",\"): they do not support this model for decisions or their allowed_requests block a required operation\"].forEach(function (part) {",
+                  "  [\"decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve this decision (\",\"): they do not support this model for decisions, or their keys or allowed_requests block it\"].forEach(function (part) {",
                   "    var expectedSubstr = pm.variables.replaceIn(part);",
                   "    if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
                   "  });",
@@ -33934,7 +33934,7 @@
     },
     {
       "name": "Under decision emulation a Hugging Face provider needs both responses and chat_completion to be a candidate",
-      "description": "Hugging Face answers Responses by calling Chat Completions, so an emulated decision needs both operations there. A, an OpenAI-backed provider, serves two run-scoped aliases as gpt-4o-mini; every request turns emulation on with the x-bf-compat override. B, a Hugging Face-backed provider that allows responses but not chat_completion, lists the first alias: it cannot answer, so A serves the bare alias. C, a Hugging Face-backed provider that allows both, lists the second: it can answer too, so the bare alias is refused with a 400 naming A and C. B and C name their model on a placeholder key and forbid list_models, so Hugging Face is never called.",
+      "description": "Hugging Face answers Responses by calling Chat Completions, so an emulated decision needs both operations there. A, an OpenAI-backed provider, serves two run-scoped aliases as gpt-4o-mini; every request turns emulation on with the x-bf-compat override. B, a Hugging Face-backed provider that allows responses but not chat_completion, lists the first alias: it cannot answer, so A serves the bare alias on every decision route. C, a Hugging Face-backed provider that allows both, lists the second: it can answer too, so the bare alias is refused with a 400 naming A and C on every route, since neither is a route's own provider. B and C name their model on a placeholder key and forbid list_models, so Hugging Face is never called.",
       "item": [
         {
           "id": "rt-decisions-emulation-huggingface-operations-01-add-provider",
@@ -34501,7 +34501,543 @@
         },
         {
           "id": "rt-decisions-emulation-huggingface-operations-11-route",
-          "name": "11. /v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "name": "11. /openai/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /openai/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-12-route",
+          "name": "12. /typesafe/v1/systemone with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number' || body.answers.is_frustrated.noul < 0 || body.answers.is_frustrated.noul > 1) { throw new Error('not one noul answer with a noul in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. /typesafe/v1/systemone with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/typesafe/v1/systemone",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"state\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":{\"is_frustrated\":{\"type\":\"noul\",\"instructions\":\"Is the customer frustrated?\"}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-13-route",
+          "name": "13. /openai/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. /openai/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-14-route",
+          "name": "14. /langchain/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"14. /langchain/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-15-route",
+          "name": "15. /langchain/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"15. /langchain/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-16-route",
+          "name": "16. /litellm/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"16. /litellm/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-17-route",
+          "name": "17. /litellm/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"17. /litellm/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-18-route",
+          "name": "18. /pydanticai/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"18. /pydanticai/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-19-route",
+          "name": "19. /pydanticai/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-huggingface-operations-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"19. /pydanticai/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-20-route",
+          "name": "20. /v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
           "event": [
             {
               "listen": "test",
@@ -34521,7 +35057,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"11. /v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"20. /v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -34546,6 +35082,517 @@
               ],
               "path": [
                 "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-21-route",
+          "name": "21. /openai/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"21. /openai/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-22-route",
+          "name": "22. /typesafe/v1/systemone with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.detail && body.detail.message) || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "  var errorType = body.detail && body.detail.error_type;",
+                  "  if (errorType !== \"api_error\") { throw new Error('detail.error_type=' + errorType + ' expected api_error'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"22. /typesafe/v1/systemone with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/typesafe/v1/systemone",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"state\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":{\"is_frustrated\":{\"type\":\"noul\",\"instructions\":\"Is the customer frustrated?\"}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-23-route",
+          "name": "23. /openai/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"23. /openai/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-24-route",
+          "name": "24. /langchain/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"24. /langchain/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-25-route",
+          "name": "25. /langchain/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"25. /langchain/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/langchain/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "langchain",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-26-route",
+          "name": "26. /litellm/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"26. /litellm/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-27-route",
+          "name": "27. /litellm/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"27. /litellm/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/litellm/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "litellm",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-28-route",
+          "name": "28. /pydanticai/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"28. /pydanticai/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dhf2-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-huggingface-operations-29-route",
+          "name": "29. /pydanticai/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [decisions-emulation-huggingface-operations]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dhf2-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-huggingface-operations-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-huggingface-operations-c-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"29. /pydanticai/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C [decisions-emulation-huggingface-operations]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/pydanticai/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "pydanticai",
                 "decisions"
               ]
             },
@@ -36117,6 +37164,1120 @@
                     "api",
                     "providers",
                     "catwiring-rt-decisions-integration-route-provider-b-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Only the keys a request may use decide whether openai is a bare decision model's candidate",
+      "description": "The standard openai provider maps a run-scoped alias to gpt-6-luna on key kd and to gpt-4o-mini, which openai does not serve on its decisions endpoint, on key kc; a run-scoped OpenAI-backed provider B maps it to gpt-6-luna on key kb and has a key kx for another model only. Unrestricted, kd makes openai a candidate, so the bare alias is refused with a 400 naming both. Pinned to kd, openai serves it; pinned to kb, B does; pinned to kc, neither can and the 400 says so. A weightless virtual key granting openai only kc leaves B; one granting openai only kd and B only kx leaves openai; one granting kd and kb makes the alias ambiguous again. Serial-only (global provider).",
+      "item": [
+        {
+          "id": "rt-decisions-openai-key-candidates-01-add-provider",
+          "name": "01. add provider [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"01. add provider [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"openai\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-02-add-key",
+          "name": "02. add key kd [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"02. add key kd [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/openai/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kd-{{run_id}}\",\"name\":\"catwiring-rt-decisions-openai-key-candidates-kd-{{run_id}}\",\"models\":[\"catwiring-dok-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-dok-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-03-add-key",
+          "name": "03. add key kc [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"03. add key kc [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/openai/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kc-{{run_id}}\",\"name\":\"catwiring-rt-decisions-openai-key-candidates-kc-{{run_id}}\",\"models\":[\"catwiring-dok-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-dok-{{run_id}}\":\"gpt-4o-mini\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-04-add-provider",
+          "name": "04. add provider (b) [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"04. add provider (b) [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-05-add-key",
+          "name": "05. add key kb (b) [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"05. add key kb (b) [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-decisions-openai-key-candidates-kb-{{run_id}}\",\"models\":[\"catwiring-dok-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-dok-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-06-add-key",
+          "name": "06. add key kx (b) [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"06. add key kx (b) [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kx-{{run_id}}\",\"name\":\"catwiring-rt-decisions-openai-key-candidates-kx-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-07-await-catalog",
+          "name": "07. wait for the catalog to list the provider's models [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"openai\";",
+                  "  var expected = [\"catwiring-dok-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. wait for the catalog to list the provider's models [decisions-openai-key-candidates]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. wait for the catalog to list the provider's models [decisions-openai-key-candidates]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-08-await-catalog",
+          "name": "08. wait for the catalog to list b's models [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id');",
+                  "  var expected = [\"catwiring-dok-{{run_id}}\",\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. wait for the catalog to list b's models [decisions-openai-key-candidates]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. wait for the catalog to list b's models [decisions-openai-key-candidates]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-09-route",
+          "name": "09. /v1/decisions: one of openai's keys maps the alias to a decision model, so it is ambiguous [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dok-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = [\"openai\", 'catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. /v1/decisions: one of openai's keys maps the alias to a decision model, so it is ambiguous [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-10-route",
+          "name": "10. /v1/decisions pinned to openai's decision key: openai serves [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-openai-key-candidates-kd-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. /v1/decisions pinned to openai's decision key: openai serves [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-api-key-id",
+                "value": "kd-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-11-route",
+          "name": "11. /v1/decisions pinned to openai's chat key: no candidate can serve it [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  [\"decision model catwiring-dok-{{run_id}} is served only by providers that cannot serve this decision (\",\"or their keys or allowed_requests block it\"].forEach(function (part) {",
+                  "    var expectedSubstr = pm.variables.replaceIn(part);",
+                  "    if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  });",
+                  "  var candidates = [\"openai\", 'catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /v1/decisions pinned to openai's chat key: no candidate can serve it [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-api-key-id",
+                "value": "kc-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-12-route",
+          "name": "12. /v1/decisions pinned to B's key: B serves [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-openai-key-candidates-kb-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. /v1/decisions pinned to B's key: B serves [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-api-key-id",
+                "value": "kb-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-13-create-vk",
+          "name": "13. create vk [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"13. create vk [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_decisions-openai-key-candidates', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_decisions-openai-key-candidates', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_decisions-openai-key-candidates', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-decisions-openai-key-candidates-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"openai\",\"key_ids\":[\"kc-{{run_id}}\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[]},{\"provider\":\"catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[]}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-14-route",
+          "name": "14. /v1/decisions with a virtual key granting openai only its chat key: B serves [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-openai-key-candidates-kb-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"14. /v1/decisions with a virtual key granting openai only its chat key: B serves [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_decisions-openai-key-candidates}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-15-update-vk",
+          "name": "15. grant openai only its decision key and B only the key for another model [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_decisions-openai-key-candidates') || '{}');",
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: \"openai\", allowed_models: [\"*\"], key_ids: [pm.variables.replaceIn(\"kd-{{run_id}}\")], id: pcIds[\"openai\"] != null ? pcIds[\"openai\"] : undefined, weight: null }, { provider: 'catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [pm.variables.replaceIn(\"kx-{{run_id}}\")], id: pcIds['catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')] : undefined, weight: null }] }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"15. grant openai only its decision key and B only the key for another model [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_decisions-openai-key-candidates}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkid_decisions-openai-key-candidates}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-16-route",
+          "name": "16. /v1/decisions with a virtual key ruling out B's key for the alias: openai serves [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate' || body.answers[0].name !== 'is_frustrated' || typeof body.answers[0].probability !== 'number' || body.answers[0].probability < 0 || body.answers[0].probability > 1) { throw new Error('not one predicate answer named is_frustrated with a probability in [0, 1]: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = [\"openai\"];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-openai-key-candidates-kd-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"16. /v1/decisions with a virtual key ruling out B's key for the alias: openai serves [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_decisions-openai-key-candidates}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-17-update-vk",
+          "name": "17. grant each provider its decision key [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_decisions-openai-key-candidates') || '{}');",
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: \"openai\", allowed_models: [\"*\"], key_ids: [pm.variables.replaceIn(\"kd-{{run_id}}\")], id: pcIds[\"openai\"] != null ? pcIds[\"openai\"] : undefined, weight: null }, { provider: 'catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id'), allowed_models: [\"*\"], key_ids: [pm.variables.replaceIn(\"kb-{{run_id}}\")], id: pcIds['catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')] : undefined, weight: null }] }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "pm.test(\"17. grant each provider its decision key [decisions-openai-key-candidates]\", function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_decisions-openai-key-candidates}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkid_decisions-openai-key-candidates}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-openai-key-candidates-18-route",
+          "name": "18. /v1/decisions with a virtual key granting both decision keys: ambiguous again [decisions-openai-key-candidates]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [decisions-openai-key-candidates]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-dok-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = [\"openai\", 'catwiring-rt-decisions-openai-key-candidates-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ')';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"18. /v1/decisions with a virtual key granting both decision keys: ambiguous again [decisions-openai-key-candidates]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_decisions-openai-key-candidates}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-dok-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-decisions-openai-key-candidates-cleanup-vk",
+              "name": "cleanup: delete vk [decisions-openai-key-candidates]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [decisions-openai-key-candidates]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_decisions-openai-key-candidates}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_decisions-openai-key-candidates}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-decisions-openai-key-candidates-cleanup-provider-self",
+              "name": "cleanup: delete provider [decisions-openai-key-candidates]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [decisions-openai-key-candidates]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/openai",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "openai"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-decisions-openai-key-candidates-cleanup-provider-b",
+              "name": "cleanup: delete provider b [decisions-openai-key-candidates]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider b [decisions-openai-key-candidates]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-decisions-openai-key-candidates-b-{{run_id}}"
                   ]
                 }
               }

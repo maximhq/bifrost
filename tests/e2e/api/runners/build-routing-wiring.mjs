@@ -513,7 +513,9 @@ function vkUpdatePrerequest(sid, configs, jsNameOf) {
   const literals = configs.map((pc) => {
     const name = jsNameOf(pc.providerRef);
     const weight = pc.weight === undefined ? "" : `, weight: ${JSON.stringify(pc.weight)}`;
-    return `{ provider: ${name}, allowed_models: ${JSON.stringify(pc.allowedModels || ["*"])}, key_ids: ["*"], id: pcIds[${name}] != null ? pcIds[${name}] : undefined${weight} }`;
+    // As in createVK: "*" stays literal, a logical key id becomes the run-scoped id.
+    const keyIds = (pc.keyIds || ["*"]).map((kid) => (kid === "*" ? '"*"' : `pm.variables.replaceIn(${JSON.stringify(keyId(kid))})`));
+    return `{ provider: ${name}, allowed_models: ${JSON.stringify(pc.allowedModels || ["*"])}, key_ids: [${keyIds.join(", ")}], id: pcIds[${name}] != null ? pcIds[${name}] : undefined${weight} }`;
   });
   return [
     `var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_${sid}') || '{}');`,
@@ -1598,7 +1600,7 @@ const SCENARIOS = [
       { type: "route", endpoint: "decisions", model: "catwiring-dgc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions: the gated provider does not make the model ambiguous; A serves" },
       { type: "addProvider", ref: "c", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kc", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "d", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kd", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve decisions (", "): they do not support this model for decisions or their allowed_requests block a required operation"], expectCandidateRefs: ["c", "d"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dgc2-{{run_id}} is served only by providers that cannot serve this decision (", "): they do not support this model for decisions, or their keys or allowed_requests block it"], expectCandidateRefs: ["c", "d"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
       { type: "cleanup" },
     ],
   },
@@ -1637,13 +1639,15 @@ const SCENARIOS = [
   {
     id: "decisions-emulation-huggingface-operations",
     title: "Under decision emulation a Hugging Face provider needs both responses and chat_completion to be a candidate",
-    description: "Hugging Face answers Responses by calling Chat Completions, so an emulated decision needs both operations there. A, an OpenAI-backed provider, serves two run-scoped aliases as gpt-4o-mini; every request turns emulation on with the x-bf-compat override. B, a Hugging Face-backed provider that allows responses but not chat_completion, lists the first alias: it cannot answer, so A serves the bare alias. C, a Hugging Face-backed provider that allows both, lists the second: it can answer too, so the bare alias is refused with a 400 naming A and C. B and C name their model on a placeholder key and forbid list_models, so Hugging Face is never called.",
+    description: "Hugging Face answers Responses by calling Chat Completions, so an emulated decision needs both operations there. A, an OpenAI-backed provider, serves two run-scoped aliases as gpt-4o-mini; every request turns emulation on with the x-bf-compat override. B, a Hugging Face-backed provider that allows responses but not chat_completion, lists the first alias: it cannot answer, so A serves the bare alias on every decision route. C, a Hugging Face-backed provider that allows both, lists the second: it can answer too, so the bare alias is refused with a 400 naming A and C on every route, since neither is a route's own provider. B and C name their model on a placeholder key and forbid list_models, so Hugging Face is never called.",
     steps: [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dhf-{{run_id}}", "catwiring-dhf2-{{run_id}}"], aliases: { "catwiring-dhf-{{run_id}}": MODEL_B, "catwiring-dhf2-{{run_id}}": MODEL_B } })] },
       { type: "addProvider", ref: "b", providerType: "huggingface", allowedRequests: { list_models: false, decisions: false, responses: true, chat_completion: false }, keys: [key({ id: "kb", badKey: true, models: ["catwiring-dhf-{{run_id}}"], aliases: { "catwiring-dhf-{{run_id}}": PROVIDERS.huggingface.model } })] },
       { type: "addProvider", ref: "c", providerType: "huggingface", allowedRequests: { list_models: false, decisions: false, responses: true, chat_completion: true }, keys: [key({ id: "kc", badKey: true, models: ["catwiring-dhf2-{{run_id}}"], aliases: { "catwiring-dhf2-{{run_id}}": PROVIDERS.huggingface.model } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dhf-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dhf2-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dhf2-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "c"], label: "/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C" },
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dhf-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with the emulation override: B forbids chat_completion, so it is not a candidate; A serves` })),
+      ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-dhf2-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dhf2-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "c"], label: `${DECISION_ROUTE_PATHS[endpoint]} with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C` })),
       { type: "cleanup" },
     ],
   },
@@ -1670,6 +1674,32 @@ const SCENARIOS = [
       ...OPENAI_DECISION_ALIAS_ENDPOINTS.map((endpoint) => (
         { type: "route", endpoint, model: "catwiring-dir-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ko", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]}: the same OpenAI route, so openai serves the bare model` })),
       { type: "route", endpoint: "decisions", model: "catwiring-dir-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dir-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions: the same bare model is refused with 400 naming both" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-openai-key-candidates",
+    title: "Only the keys a request may use decide whether openai is a bare decision model's candidate",
+    description: "The standard openai provider maps a run-scoped alias to gpt-6-luna on key kd and to gpt-4o-mini, which openai does not serve on its decisions endpoint, on key kc; a run-scoped OpenAI-backed provider B maps it to gpt-6-luna on key kb and has a key kx for another model only. Unrestricted, kd makes openai a candidate, so the bare alias is refused with a 400 naming both. Pinned to kd, openai serves it; pinned to kb, B does; pinned to kc, neither can and the 400 says so. A weightless virtual key granting openai only kc leaves B; one granting openai only kd and B only kx leaves openai; one granting kd and kb makes the alias ambiguous again. Serial-only (global provider).",
+    steps: [
+      { type: "addProvider", ref: "self", providerKind: "standard", providerType: "openai", keys: [
+        key({ id: "kd", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": "gpt-6-luna" } }),
+        key({ id: "kc", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": MODEL_B } }),
+      ] },
+      { type: "addProvider", ref: "b", keys: [
+        key({ id: "kb", models: ["catwiring-dok-{{run_id}}"], aliases: { "catwiring-dok-{{run_id}}": "gpt-6-luna" } }),
+        key({ id: "kx", models: [MODEL_B] }),
+      ] },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dok-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions: one of openai's keys maps the alias to a decision model, so it is ambiguous" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, pinKey: "kd", expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "kd", expectIsFallback: false, label: "/v1/decisions pinned to openai's decision key: openai serves" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, pinKey: "kc", expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dok-{{run_id}} is served only by providers that cannot serve this decision (", "or their keys or allowed_requests block it"], expectCandidateRefs: ["self", "b"], label: "/v1/decisions pinned to openai's chat key: no candidate can serve it" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, useVk: false, pinKey: "kb", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions pinned to B's key: B serves" },
+      { type: "createVK", providerConfigs: [vkProvider({ keyIds: ["kc"], weight: null }), vkProvider({ providerRef: "b", weight: null })] },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions with a virtual key granting openai only its chat key: B serves" },
+      { type: "updateVK", providerConfigs: [vkProvider({ keyIds: ["kd"], weight: null }), vkProvider({ providerRef: "b", keyIds: ["kx"], weight: null })], expectStatus: 200, label: "grant openai only its decision key and B only the key for another model" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "kd", expectIsFallback: false, label: "/v1/decisions with a virtual key ruling out B's key for the alias: openai serves" },
+      { type: "updateVK", providerConfigs: [vkProvider({ keyIds: ["kd"], weight: null }), vkProvider({ providerRef: "b", keyIds: ["kb"], weight: null })], expectStatus: 200, label: "grant each provider its decision key" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dok-{{run_id}}", bareModel: true, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dok-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with a virtual key granting both decision keys: ambiguous again" },
       { type: "cleanup" },
     ],
   },

@@ -59,9 +59,15 @@ func (e *KeyEntry) canonicalModel(model string) string {
 	return model
 }
 
+// serves reports whether the key can serve the requested model name: its lists admit it and, on a
+// vLLM key pinned to one served model, the name resolves to that model.
+func (e *KeyEntry) serves(model string) bool {
+	return e.allowsModel(model) && e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
+}
+
 // AllowsVLLMModel reports whether this key can serve the public model name.
 func (e KeyEntry) AllowsVLLMModel(model string) bool {
-	return e.allowsModel(model) && e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
+	return e.serves(model)
 }
 
 // HasVLLMServedName reports whether the key is pinned to a single served model.
@@ -77,19 +83,22 @@ type KeySelection struct {
 	AllowedIDs []string // read when Restricted; empty allows none
 }
 
-// narrow returns the pinned entry alone when entries hold it, and entries unchanged otherwise: a
-// pin names one provider's key and does not follow the request to a fallback on another.
-func (sel *KeySelection) narrow(entries []KeyEntry) []KeyEntry {
-	if sel.PinnedID == "" && sel.PinnedName == "" {
-		return entries
+// HasPin reports whether the request is pinned to one key.
+func (sel *KeySelection) HasPin() bool {
+	return sel.PinnedID != "" || sel.PinnedName != ""
+}
+
+// pins reports whether e is the key the request is pinned to.
+func (sel *KeySelection) pins(e *KeyEntry) bool {
+	if sel.PinnedID != "" {
+		return e.KeyID == sel.PinnedID
 	}
-	for i := range entries {
-		if sel.PinnedID != "" && entries[i].KeyID == sel.PinnedID ||
-			sel.PinnedID == "" && entries[i].Name == sel.PinnedName {
-			return entries[i : i+1]
-		}
-	}
-	return entries
+	return sel.PinnedName != "" && e.Name == sel.PinnedName
+}
+
+// permits reports whether the pin and the allowed IDs let the request use e.
+func (sel *KeySelection) permits(e *KeyEntry) bool {
+	return (!sel.HasPin() || sel.pins(e)) && (!sel.Restricted || slices.Contains(sel.AllowedIDs, e.KeyID))
 }
 
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
@@ -323,26 +332,37 @@ func anyKeyAllows(st *providerState, model string) bool {
 	return false
 }
 
-// AnyKeyResolves reports whether some enabled key that sel lets the request use can serve model
-// and resolves it, through that key's own aliases, to a canonical model accept takes. known is
-// false when the store holds no keys for the provider (unknown, keyless or no routable key), so it
-// cannot answer. It stops at the first such key: O(keys) list and alias lookups at worst.
+// AnyKeyResolves reports whether some enabled key that sel permits can serve model and resolves it,
+// through that key's own aliases, to a canonical model accept takes; a nil accept takes any. A
+// pinned selection permits the pinned key alone, so a provider that does not hold it has none.
+// known is false when the store holds no keys for the provider (unknown, keyless or no routable
+// key), so it cannot answer. It stops at the first such key: O(keys) list and alias lookups at worst.
 func (s *Store) AnyKeyResolves(provider schemas.ModelProvider, model string, sel KeySelection, accept func(canonical string) bool) (resolves, known bool) {
 	st := s.load(provider)
 	if st == nil || len(st.entries) == 0 {
 		return false, false
 	}
-	entries := sel.narrow(st.entries)
-	for i := range entries {
-		e := &entries[i]
-		if sel.Restricted && !slices.Contains(sel.AllowedIDs, e.KeyID) {
-			continue
-		}
-		if e.allowsModel(model) && accept(e.canonicalModel(model)) {
+	for i := range st.entries {
+		e := &st.entries[i]
+		if sel.permits(e) && e.serves(model) && (accept == nil || accept(e.canonicalModel(model))) {
 			return true, true
 		}
 	}
 	return false, true
+}
+
+// HoldsPinnedKey reports whether the key sel pins is one of the provider's, usable or not.
+func (s *Store) HoldsPinnedKey(provider schemas.ModelProvider, sel KeySelection) bool {
+	st := s.load(provider)
+	if st == nil {
+		return false
+	}
+	for i := range st.entries {
+		if sel.pins(&st.entries[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveAlias returns which key owns the alias on this provider and its

@@ -99,10 +99,15 @@ func (mc *ModelCatalog) ResolveAlias(provider schemas.ModelProvider, model strin
 	return mc.keyconf.ResolveAlias(provider, model)
 }
 
-// AnyKeyResolves reports whether some key sel lets the request use can serve model and resolves it
-// to a canonical model accept takes; known is false when the provider has no key data.
+// AnyKeyResolves reports whether some key sel permits can serve model and resolves it to a canonical
+// model accept takes (nil takes any); known is false when the provider has no key data.
 func (mc *ModelCatalog) AnyKeyResolves(provider schemas.ModelProvider, model string, sel KeySelection, accept func(canonical string) bool) (resolves, known bool) {
 	return mc.keyconf.AnyKeyResolves(provider, model, sel, accept)
+}
+
+// HoldsPinnedKey reports whether the key sel pins is one of the provider's, usable or not.
+func (mc *ModelCatalog) HoldsPinnedKey(provider schemas.ModelProvider, sel KeySelection) bool {
+	return mc.keyconf.HoldsPinnedKey(provider, sel)
 }
 
 // KeysAllowingModel returns the IDs of enabled keys that can serve the model.

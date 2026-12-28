@@ -1346,7 +1346,7 @@ const decisionStep = (title, label) => {
   return item;
 };
 // The resolver's two refusals (plugins/modelcatalogresolver/main.go), for run7's resources.
-const allIneligibleMessage = (model, list) => `decision model ${model} is served only by providers that cannot serve decisions (${list}): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision`;
+const allIneligibleMessage = (model, list) => `decision model ${model} is served only by providers that cannot serve this decision (${list}): they do not support this model for decisions, or their keys or allowed_requests block it; send provider/model for a provider that can serve this decision`;
 const ambiguousMessage = (model, list) => `decision model ${model} is served by more than one provider (${list}); send it as provider/model, for example ${list.split(", ")[0]}/${model}, or add a router that sets the provider`;
 
 // The all-ineligible refusal is accepted as the resolver writes it (its list ends with ':', not
@@ -1371,6 +1371,9 @@ test("routing-wiring: a /typesafe/v1/systemone refusal checks detail.error_type"
   assert.ok(!runRouteCheck(step, { code: 400, body: { detail: { message } } }), "a refusal with no error_type passes the check");
 });
 
+// Every path a decision request can come in on.
+const DECISION_PATHS = ["typesafe/v1/systemone", "v1/decisions", ...["openai", "langchain", "litellm", "pydanticai"].flatMap((p) => [`${p}/decisions`, `${p}/v1/decisions`])].sort();
+
 // Hugging Face runs Responses through Chat Completions, so the scenario has one Hugging Face provider
 // that allows responses alone and one that allows both. Neither may reach Hugging Face: their keys are
 // placeholders and list_models is forbidden. Each check must refuse the answer the other gate gives.
@@ -1392,24 +1395,88 @@ test("routing-wiring: the Hugging Face emulation candidates need both operations
     assert.ok(keys[0].models.length === 1 && keys[0].models[0] !== "*", `${provider} does not name its model on the key`);
   }
 
-  const routes = items.filter((i) => i.request.url.path.join("/") === "v1/decisions");
-  assert.strictEqual(routes.length, 2);
+  const routes = items.filter((i) => i.request.method === "POST" && !i.request.url.path.includes("api"));
+  const paths = routes.map((i) => i.request.url.path.join("/"));
+  assert.strictEqual(paths.length, 2 * DECISION_PATHS.length);
+  assert.deepStrictEqual(paths.slice(0, DECISION_PATHS.length).sort(), DECISION_PATHS, "the first alias misses a decision route");
+  assert.deepStrictEqual(paths.slice(DECISION_PATHS.length).sort(), DECISION_PATHS, "the second alias misses a decision route");
   for (const route of routes) {
     assert.ok(route.request.header.some((h) => h.key === "x-bf-compat" && h.value === '["convert_decision_to_responses"]'), `${route.name} does not turn emulation on`);
   }
   const a = `${prefix}-run7`;
-  const served = {
+  const headers = { "x-bifrost-routing-info-provider": a, "x-bifrost-routing-info-key": `${prefix}-ka-run7` };
+  routes.forEach((route, i) => {
+    const typesafe = route.request.url.path[0] === "typesafe";
+    const served = { code: 200, headers, body: typesafe ? { answers: { is_frustrated: { type: "noul", noul: 0.5 } } } : { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.5 }] } };
+    const refusal = (message) => ({ code: 400, body: typesafe ? { detail: { error_type: "api_error", message } } : { error: { message } } });
+    if (i < DECISION_PATHS.length) {
+      assert.ok(runRouteCheck(route, served), `${route.name}: A's answer is refused`);
+      assert.ok(!runRouteCheck(route, refusal(ambiguousMessage("catwiring-dhf-run7", `${a}, ${prefix}-b-run7`))), `${route.name}: a 400 naming B passes`);
+      return;
+    }
+    assert.ok(runRouteCheck(route, refusal(ambiguousMessage("catwiring-dhf2-run7", [a, `${prefix}-c-run7`].sort().join(", ")))), `${route.name}: the 400 naming A and C is refused`);
+    assert.ok(!runRouteCheck(route, refusal(ambiguousMessage("catwiring-dhf2-run7", a))), `${route.name}: a 400 without C passes`);
+    assert.ok(!runRouteCheck(route, served), `${route.name}: a served answer passes`);
+  });
+});
+
+// openai is a candidate only through a key the request may use: the scenario splits one alias over two
+// of its keys, a decision model and a chat model, and pins or grants keys to change the outcome. Each
+// check must refuse the answers the other keys would give.
+test("routing-wiring: the keys a request may use decide openai's bare decision candidacy", () => {
+  const title = "Only the keys a request may use decide";
+  const prefix = "catwiring-rt-decisions-openai-key-candidates";
+  const alias = "catwiring-dok-{{run_id}}";
+  const items = requestsIn(title);
+  const bodyOf = (item) => JSON.parse(item.request.body.raw);
+  const targets = Object.fromEntries(items.filter((i) => i.request.method === "POST" && i.request.url.path[3] === "keys")
+    .map((i) => [`${i.request.url.path[2]}/${bodyOf(i).id}`, bodyOf(i).aliases?.[alias] ?? null]));
+  assert.deepStrictEqual(targets, {
+    "openai/kd-{{run_id}}": "gpt-6-luna",
+    "openai/kc-{{run_id}}": "gpt-4o-mini",
+    [`${prefix}-b-{{run_id}}/kb-{{run_id}}`]: "gpt-6-luna",
+    [`${prefix}-b-{{run_id}}/kx-{{run_id}}`]: null,
+  });
+
+  const b = `${prefix}-b-run7`;
+  const both = [b, "openai"].join(", ");
+  const model = "catwiring-dok-run7";
+  const served = (provider, key) => ({
     code: 200,
     body: { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.5 }] },
-    headers: { "x-bifrost-routing-info-provider": a, "x-bifrost-routing-info-key": `${prefix}-ka-run7` },
+    headers: { "x-bifrost-routing-info-provider": provider, "x-bifrost-routing-info-key": `${prefix}-${key}-run7` },
+  });
+  const answers = {
+    kd: served("openai", "kd"),
+    kc: served("openai", "kc"),
+    kb: served(b, "kb"),
+    ambiguous: { code: 400, body: { error: { message: ambiguousMessage(model, both) } } },
+    none: { code: 400, body: { error: { message: allIneligibleMessage(model, both) } } },
   };
-  const refused = (model, list) => ({ code: 400, body: { error: { message: ambiguousMessage(model, list) } } });
-  const [gated, both] = routes;
-  assert.ok(runRouteCheck(gated, served), "A's answer is refused");
-  assert.ok(!runRouteCheck(gated, refused("catwiring-dhf-run7", `${a}, ${prefix}-b-run7`)), "a 400 naming B passes");
-  assert.ok(runRouteCheck(both, refused("catwiring-dhf2-run7", [a, `${prefix}-c-run7`].sort().join(", "))), "the 400 naming A and C is refused");
-  assert.ok(!runRouteCheck(both, refused("catwiring-dhf2-run7", a)), "a 400 without C passes");
-  assert.ok(!runRouteCheck(both, served), "a served answer passes");
+  const updates = items.filter((i) => i.request.method === "PUT").map((item) => {
+    let sent;
+    new Function("pm", listenScript(item, "prerequest"))({
+      collectionVariables: { get: () => "{}" },
+      variables: { get: () => "run7", replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+      request: { body: { update: (raw) => { sent = JSON.parse(raw); } } },
+    });
+    return Object.fromEntries(sent.provider_configs.map((c) => [c.provider, c.key_ids]));
+  });
+  assert.deepStrictEqual(updates, [{ openai: ["kd-run7"], [b]: ["kx-run7"] }, { openai: ["kd-run7"], [b]: ["kb-run7"] }], "the virtual key updates grant the wrong keys");
+  // One row per request, in order: the pinned key, whether it sends the virtual key, the one answer it takes.
+  const want = [[null, false, "ambiguous"], ["kd", false, "kd"], ["kc", false, "none"], ["kb", false, "kb"], [null, true, "kb"], [null, true, "kd"], [null, true, "ambiguous"]];
+  const routes = items.filter((i) => i.request.url.path.join("/") === "v1/decisions");
+  assert.strictEqual(routes.length, want.length);
+  routes.forEach((route, i) => {
+    const [pin, vk, answer] = want[i];
+    const header = (name) => route.request.header.find((h) => h.key === name)?.value ?? null;
+    assert.strictEqual(bodyOf(route).model, alias, `${route.name} does not send the bare alias`);
+    assert.strictEqual(header("x-bf-api-key-id"), pin && `${pin}-{{run_id}}`, `${route.name} pins the wrong key`);
+    assert.strictEqual(header("x-bf-vk") !== null, vk, `${route.name}: virtual key sent`);
+    for (const [name, response] of Object.entries(answers)) {
+      assert.strictEqual(runRouteCheck(route, response), name === answer, `${route.name}: answer ${name}`);
+    }
+  });
 });
 
 // A predicate answer on the OpenAI-format and unified routes is the one asked for (is_frustrated)
@@ -1445,9 +1512,8 @@ test("routing-wiring: a model router settles the ambiguous bare decision model a
   const routed = after.filter((i) => i.name.includes("the router sets B"));
   const off = after.find((i) => i.request.method === "PUT" && i.request.url.path.join("/") === `api/routing/model-routers/${routerId}/routing`);
   const again = after.filter((i) => i.name.includes("with the router off"));
-  const allPaths = ["v1/decisions", "openai/v1/decisions", "typesafe/v1/systemone", ...["openai", "langchain", "litellm", "pydanticai"].flatMap((p) => [`${p}/decisions`, `${p}/v1/decisions`])].filter((p, i, all) => all.indexOf(p) === i).sort();
-  assert.deepStrictEqual(routed.map((i) => i.request.url.path.join("/")).sort(), allPaths);
-  assert.deepStrictEqual(again.map((i) => i.request.url.path.join("/")).sort(), allPaths);
+  assert.deepStrictEqual(routed.map((i) => i.request.url.path.join("/")).sort(), DECISION_PATHS);
+  assert.deepStrictEqual(again.map((i) => i.request.url.path.join("/")).sort(), DECISION_PATHS);
   // Each on/off request sends the bare alias the condition takes, so the router is what decides it.
   for (const item of [...routed, ...again]) {
     assert.strictEqual(item.request.method, "POST", `${item.name} is not a POST`);

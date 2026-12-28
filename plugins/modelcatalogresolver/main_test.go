@@ -407,7 +407,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "bbb_gated": false},
 			allowed:    []schemas.ModelProvider{"aaa_gated", "bbb_gated"},
-			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, bbb_gated): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision",
+			wantReason: "decision model shared-model is served only by providers that cannot serve this decision (aaa_gated, bbb_gated): they do not support this model for decisions, or their keys or allowed_requests block it; send provider/model for a provider that can serve this decision",
 		},
 		{
 			name:         "a built-in provider with no decisions endpoint is not a second candidate",
@@ -435,7 +435,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false},
 			allowed:    []schemas.ModelProvider{schemas.Anthropic, "aaa_gated"},
-			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, anthropic): they do not support this model for decisions or their allowed_requests block a required operation; send provider/model for a provider that can serve this decision",
+			wantReason: "decision model shared-model is served only by providers that cannot serve this decision (aaa_gated, anthropic): they do not support this model for decisions, or their keys or allowed_requests block it; send provider/model for a provider that can serve this decision",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -580,12 +580,7 @@ func TestDecisionCandidateAliases(t *testing.T) {
 				ctx.SetValue(key, value)
 			}
 			if tc.vkKeys != nil {
-				permit := grant.NewPermit(grant.PermitVirtualKey, "vk", "vk", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
-					{Provider: string(schemas.OpenAI), AllowedModels: all, KeyIDs: tc.vkKeys},
-				}))
-				g := grant.New()
-				g.SetAccess(grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil))
-				ctx.SetGrant(g)
+				grantKeys(ctx, map[schemas.ModelProvider]schemas.WhiteList{schemas.OpenAI: tc.vkKeys})
 			}
 			model := tc.model
 			if model == "" {
@@ -599,19 +594,48 @@ func TestDecisionCandidateAliases(t *testing.T) {
 	}
 }
 
+// grantKeys gives ctx a virtual key that allows every model on each provider and only its key IDs.
+func grantKeys(ctx *schemas.BifrostContext, keyIDs map[schemas.ModelProvider]schemas.WhiteList) {
+	var providers []schemas.ProviderPermit
+	for prov, ids := range keyIDs {
+		providers = append(providers, schemas.ProviderPermit{Provider: string(prov), AllowedModels: schemas.WhiteList{"*"}, KeyIDs: ids})
+	}
+	g := grant.New()
+	g.SetAccess(grant.NewAccess([]schemas.Permit{grant.NewPermit(grant.PermitVirtualKey, "vk", "vk", true, false, grant.WithProviderPermits(providers))}, "", nil, "", nil))
+	ctx.SetGrant(g)
+}
+
 // TestDecisionCandidateGates pins, through the hook, which providers stay candidates for a bare
-// decision model: an eligible one makes the name ambiguous, an ineligible one leaves the alternative.
+// decision model: an eligible one makes the name ambiguous, an ineligible one leaves the
+// alternative. Key pins and a virtual key's key_ids apply to every kind of candidate: only the
+// provider holding the pinned key stays, and a pin no candidate holds is ignored.
 func TestDecisionCandidateGates(t *testing.T) {
+	const luna, geminiDecision = "gpt-6-luna", "gemini-decision-1"
+	all := schemas.WhiteList{"*"}
+	keyed := []schemas.Key{{ID: "k", Name: "key-k", Models: all}}
+	altKeyed := []schemas.Key{{ID: "alt", Name: "key-alt", Models: all}}
+	pin := func(id string) map[schemas.BifrostContextKey]any {
+		return map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyAPIKeyID: id}
+	}
+	pinName := func(name string) map[schemas.BifrostContextKey]any {
+		return map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyAPIKeyName: name}
+	}
 	for _, tc := range []struct {
 		name        string
 		provider    schemas.ModelProvider
 		model       string
 		customBase  schemas.ModelProvider
+		keyless     bool // the custom provider is keyless; keys are ones it still stores
 		operations  *schemas.AllowedRequests
 		emulate     bool
 		integration string
 		keys        []schemas.Key // the provider's keys; nil lists the model from live discovery alone
-		eligible    bool
+		altKeys     []schemas.Key // the alternative's keys, likewise
+		ctx         map[schemas.BifrostContextKey]any
+		vkKeys      map[schemas.ModelProvider]schemas.WhiteList // the virtual key's key_ids per provider
+		eligible    bool                                        // both are candidates
+		serves      bool                                        // the provider is the only candidate
+		refused     bool                                        // neither is a candidate
 	}{
 		{name: "OpenAI chat model", provider: schemas.OpenAI, model: "gpt-4o"},
 		{name: "custom OpenAI unrestricted", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", eligible: true},
@@ -633,17 +657,65 @@ func TestDecisionCandidateGates(t *testing.T) {
 			{ID: "a", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-4o-mini"}}},
 			{ID: "b", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-4o"}}},
 		}},
+
+		{name: "pin on a Gemini key", provider: schemas.Gemini, model: geminiDecision, keys: keyed, altKeys: altKeyed, ctx: pin("k"), serves: true},
+		{name: "pin by name on a Gemini key", provider: schemas.Gemini, model: geminiDecision, keys: keyed, altKeys: altKeyed, ctx: pinName("key-k"), serves: true},
+		{name: "pin on a custom provider's key", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, ctx: pin("k"), serves: true},
+		{name: "pin on the other custom provider's key", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, ctx: pin("alt")},
+		{name: "pin by name on the other custom provider's key", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, ctx: pinName("key-alt")},
+		{name: "pin on an emulated provider's key", provider: schemas.Anthropic, model: "claude", emulate: true, keys: keyed, altKeys: altKeyed, ctx: pin("k"), serves: true},
+		{name: "pin ID outranks the pin name", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, serves: true, ctx: map[schemas.BifrostContextKey]any{
+			schemas.BifrostContextKeyAPIKeyID: "k", schemas.BifrostContextKeyAPIKeyName: "key-alt",
+		}},
+		{name: "the OpenAI route follows a pin on another provider's key", provider: schemas.OpenAI, model: luna, integration: "openai", keys: keyed, altKeys: altKeyed, ctx: pin("alt")},
+		{name: "pin no candidate holds", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, ctx: pin("elsewhere"), eligible: true},
+		{name: "pin by name no candidate holds", provider: schemas.Gemini, model: geminiDecision, keys: keyed, altKeys: altKeyed, ctx: pinName("elsewhere"), eligible: true},
+		{name: "pin on a disabled key", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", altKeys: altKeyed, ctx: pin("off"), refused: true, keys: []schemas.Key{
+			keyed[0], {ID: "off", Enabled: schemas.Ptr(false), Models: all},
+		}},
+		{name: "pin on a key that does not allow the model", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", altKeys: altKeyed, ctx: pin("other"), refused: true, keys: []schemas.Key{
+			keyed[0], {ID: "other", Models: schemas.WhiteList{"other-model"}},
+		}},
+		{name: "pin on a key of a provider that forbids decisions", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", operations: &schemas.AllowedRequests{ChatCompletion: true}, keys: keyed, altKeys: altKeyed, ctx: pin("k"), refused: true},
+		{name: "pin on a key the virtual key forbids", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, ctx: pin("k"), refused: true,
+			vkKeys: map[schemas.ModelProvider]schemas.WhiteList{"custom": {"unrelated"}, "alternative": all}},
+		{name: "pin on a vLLM key serving another model", provider: schemas.VLLM, model: "llama", altKeys: altKeyed, ctx: pin("b"), refused: true, keys: []schemas.Key{
+			keyed[0], {ID: "b", Models: all, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "qwen"}},
+		}},
+		{name: "a provider without key data stays beside the pin's holder", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", altKeys: altKeyed, ctx: pin("alt"), eligible: true},
+		{name: "a keyless provider's stored keys do not rule it out", provider: "custom", customBase: schemas.OpenAI, keyless: true, model: "gpt-4o", altKeys: altKeyed, ctx: pin("alt"), eligible: true, keys: []schemas.Key{
+			{ID: "old", Models: schemas.WhiteList{"other-model"}},
+		}},
+		{name: "a pin on a keyless provider's stored key is held by no candidate", provider: "custom", customBase: schemas.OpenAI, keyless: true, model: "gpt-4o", keys: keyed, altKeys: altKeyed, ctx: pin("k"), eligible: true},
+		{name: "a direct key ignores the pin", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, eligible: true, ctx: map[schemas.BifrostContextKey]any{
+			schemas.BifrostContextKeyAPIKeyID: "k", schemas.BifrostContextKeyDirectKey: schemas.Key{ID: "direct"},
+		}},
+		{name: "virtual key rules out a custom provider's keys", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed,
+			vkKeys: map[schemas.ModelProvider]schemas.WhiteList{"custom": {"unrelated"}, "alternative": all}},
+		{name: "virtual key rules out an emulated provider's keys", provider: schemas.Anthropic, model: "claude", emulate: true, keys: keyed, altKeys: altKeyed,
+			vkKeys: map[schemas.ModelProvider]schemas.WhiteList{schemas.Anthropic: {}, "alternative": all}},
+		{name: "virtual key allows a key on each", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, eligible: true,
+			vkKeys: map[schemas.ModelProvider]schemas.WhiteList{"custom": {"k"}, "alternative": {"alt"}}},
+		{name: "virtual key rules out every key", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, refused: true,
+			vkKeys: map[schemas.ModelProvider]schemas.WhiteList{"custom": {}, "alternative": {}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := catalogForTest(t, nil)
 			if tc.keys != nil {
 				catalog.SetKeyConfigForProvider(tc.provider, tc.keys)
 			}
-			catalog.UpsertLive(tc.provider, "candidate-key", false, []string{tc.model})
+			if tc.altKeys != nil {
+				catalog.SetKeyConfigForProvider("alternative", tc.altKeys)
+			}
+			liveKey := "candidate-key"
+			if len(tc.keys) > 0 {
+				liveKey = tc.keys[0].ID // vLLM matches discovered models to the key that listed them
+			}
+			catalog.UpsertLive(tc.provider, liveKey, false, []string{tc.model})
 			catalog.UpsertLive("alternative", "alternative-key", false, []string{tc.model})
 			configs := map[schemas.ModelProvider]*schemas.CustomProviderConfig{"alternative": {BaseProviderType: schemas.OpenAI}}
 			if tc.customBase != "" {
-				configs[tc.provider] = &schemas.CustomProviderConfig{BaseProviderType: tc.customBase, AllowedRequests: tc.operations}
+				configs[tc.provider] = &schemas.CustomProviderConfig{BaseProviderType: tc.customBase, IsKeyLess: tc.keyless, AllowedRequests: tc.operations}
 			}
 			plugin, err := Init(catalog, providerConfigsForTest(t, configs), nil)
 			if err != nil {
@@ -652,17 +724,30 @@ func TestDecisionCandidateGates(t *testing.T) {
 			ctx := newTestContext()
 			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
 			ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, tc.emulate)
+			for key, value := range tc.ctx {
+				ctx.SetValue(key, value)
+			}
+			if tc.vkKeys != nil {
+				grantKeys(ctx, tc.vkKeys)
+			}
 			req := &schemas.BifrostRequest{RequestType: schemas.DecisionRequest, DecisionRequest: &schemas.BifrostDecisionRequest{Model: tc.model}}
 			if err := plugin.PreRequestHook(ctx, req); err != nil {
 				t.Fatal(err)
 			}
 			provider, _, fallbacks := req.GetRequestFields()
-			if tc.eligible {
-				if provider != "" || !strings.Contains(req.ProviderResolutionError, "more than one provider") {
-					t.Fatalf("expected ambiguous model, got provider %q, reason %q", provider, req.ProviderResolutionError)
-				}
-			} else if provider != "alternative" || len(fallbacks) != 0 || req.ProviderResolutionError != "" {
-				t.Fatalf("expected only alternative, got provider %q, fallbacks %v, reason %q", provider, fallbacks, req.ProviderResolutionError)
+			wantProvider := schemas.ModelProvider("alternative")
+			wantReason := ""
+			switch {
+			case tc.eligible:
+				wantProvider, wantReason = "", "more than one provider"
+			case tc.refused:
+				wantProvider, wantReason = "", "cannot serve this decision"
+			case tc.serves:
+				wantProvider = tc.provider
+			}
+			reason := req.ProviderResolutionError
+			if provider != wantProvider || len(fallbacks) != 0 || !strings.Contains(reason, wantReason) || (wantReason == "") != (reason == "") {
+				t.Fatalf("got provider %q, fallbacks %v, reason %q; want provider %q, reason with %q", provider, fallbacks, reason, wantProvider, wantReason)
 			}
 		})
 	}

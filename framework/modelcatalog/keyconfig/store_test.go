@@ -289,16 +289,19 @@ func TestAnyKeyResolves(t *testing.T) {
 		model    string
 		sel      KeySelection
 		asked    []string
+		held     bool // the provider holds the pinned key
 		unknown  bool
 	}{
 		{name: "each usable key resolves its own alias", model: "shared", asked: []string{"exact-target", "regex-shared"}},
 		{name: "a blacklisted name", model: "blocked"},
 		{name: "no alias keeps the name", model: "other", asked: []string{"other", "other"}},
 		{name: "a pattern is not a model name", model: "regex:(shared|blocked)", asked: []string{"regex:(shared|blocked)"}},
-		{name: "pinned by ID", model: "shared", sel: KeySelection{PinnedID: "regex", PinnedName: "exact-name"}, asked: []string{"regex-shared"}},
-		{name: "pinned by name", model: "shared", sel: KeySelection{PinnedName: "exact-name"}, asked: []string{"exact-target"}},
-		{name: "pinned to a disabled key", model: "shared", sel: KeySelection{PinnedID: "off"}},
-		{name: "pinned to a key the provider does not hold", model: "shared", sel: KeySelection{PinnedID: "absent"}, asked: []string{"exact-target", "regex-shared"}},
+		{name: "pinned by ID", model: "shared", sel: KeySelection{PinnedID: "regex", PinnedName: "exact-name"}, asked: []string{"regex-shared"}, held: true},
+		{name: "pinned by name", model: "shared", sel: KeySelection{PinnedName: "exact-name"}, asked: []string{"exact-target"}, held: true},
+		{name: "pinned to a disabled key", model: "shared", sel: KeySelection{PinnedID: "off"}, held: true},
+		{name: "pinned to a key the provider does not hold", model: "shared", sel: KeySelection{PinnedID: "absent"}},
+		{name: "pinned by ID to a missing key, by name to a held one", model: "shared", sel: KeySelection{PinnedID: "absent", PinnedName: "exact-name"}},
+		{name: "pinned to a key the restriction leaves out", model: "shared", sel: KeySelection{PinnedID: "exact", Restricted: true, AllowedIDs: []string{"regex"}}, held: true},
 		{name: "restricted to one key", model: "shared", sel: KeySelection{Restricted: true, AllowedIDs: []string{"exact"}}, asked: []string{"exact-target"}},
 		{name: "restricted to none", model: "shared", sel: KeySelection{Restricted: true}},
 		{name: "unknown provider", provider: "absent", model: "shared", unknown: true},
@@ -314,8 +317,14 @@ func TestAnyKeyResolves(t *testing.T) {
 				asked = append(asked, canonical)
 				return false
 			})
+			if held := s.HoldsPinnedKey(provider, tc.sel); held != tc.held {
+				t.Fatalf("holds the pinned key: %t, want %t", held, tc.held)
+			}
 			if resolves || known == tc.unknown || !slices.Equal(asked, tc.asked) {
 				t.Fatalf("resolves %t, known %t, asked %v; want false, %t, %v", resolves, known, asked, !tc.unknown, tc.asked)
+			}
+			if anyModel, _ := s.AnyKeyResolves(provider, tc.model, tc.sel, nil); anyModel != (len(tc.asked) > 0) {
+				t.Fatalf("with no accept: resolves %t, want %t", anyModel, len(tc.asked) > 0)
 			}
 			if len(tc.asked) == 0 {
 				return
