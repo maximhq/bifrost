@@ -1772,6 +1772,10 @@ Bifrost opens an incident when a node or one of its databases is in trouble, and
 | **Memory** | A node's resident memory reaches the threshold, 90% of its memory limit by default | Two samples in a row are more than 5 points below the threshold |
 | **Message delivery** | A node fails to deliver cluster messages to a peer | 10 minutes pass without a failed delivery |
 | **Database** | A config or logs store database has a problem, such as a full connection pool, slow queries, a long lock wait, replica lag or low ClickHouse disk space | Two checks in a row, a minute apart, are clear |
+| **Out of sync** | A node could not reload a record from the configuration database on two [self-healing](/enterprise/self-healing) checks in a row | The node holds the record's saved settings again |
+| **Runtime not rebuilt** | A node could not rebuild what it runs from a record's current settings on two checks in a row, and keeps running the previous settings | A build succeeds |
+| **Repair given up** | A repair kept failing for 24 hours after the record's last change | The record is saved or loaded again |
+| **Check running long** | A self-healing check has been running for over an hour | The check ends |
 
 An incident also closes when its node restarts, or when the node leaves the cluster for good.
 
@@ -1786,6 +1790,10 @@ If the logs store is down for a while, each node holds its incidents in memory a
 An incident is kept for **90 days** after its last update, so an open incident never expires. To change this, set **Incident retention** under **System Health > Settings**, from 1 to 365 days. Saving needs **Settings: Update**.
 
 A shorter retention deletes older incidents within about an hour. This setting is separate from **Sample retention** on the same page and from `logs_store.retention_days`.
+
+### Self-Healing
+
+Every node checks, on a timer, which records were saved since it last loaded them, and reloads the ones it missed: a lost cluster message, a node that was restarting or cut off during a save, or a reload that failed. It also rebuilds what it runs from those records when a build failed. Each node heals itself, with nothing sent to the other nodes. Some records, access profiles among them, are not covered, and neither is a change missed more than 24 hours ago. See [Self-Healing](/enterprise/self-healing) for what it repairs, what it leaves out and its interval.
 
 ### Mixed-Version Rollouts
 
