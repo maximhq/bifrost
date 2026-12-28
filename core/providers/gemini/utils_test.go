@@ -611,6 +611,33 @@ func TestResolveBatchAudioURLsSharesFetchCapAcrossItems(t *testing.T) {
 	require.EqualValues(t, maxAudioURLFetchesPerRequest, fetches.Load())
 }
 
+// A request that ended after its last allowed fetch reports how it ended, not the cap.
+func TestResolveBatchAudioURLsReportsContextErrorOverFetchCap(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		want error
+	}{
+		"cancelled": {cancelled, context.Canceled},
+		"expired":   {expired, context.DeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetches := stubAudioFetchBytes(t, []byte("a"))
+			budget := NewAudioURLBudget()
+			budget.remainingFetches = 0
+
+			_, err := ResolveBatchAudioURLs(tc.ctx, batchAudioBody("https://audio.example/a.wav"), budget)
+			require.ErrorIs(t, err, tc.want)
+			require.False(t, providerUtils.IsInvalidRequestError(err), "want no 400-class error, got %v", err)
+			require.Zero(t, fetches.Load())
+		})
+	}
+}
+
 func TestBatchAudioURLErrorKeepsInternalFaultsAs500(t *testing.T) {
 	bErr := BatchAudioURLError(0, "x", errors.New("failed to marshal messages"))
 	require.Nil(t, bErr.StatusCode, "a non-caller fault keeps the operation-error default")

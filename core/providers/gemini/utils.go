@@ -2465,6 +2465,10 @@ func NewAudioURLBudget() *AudioURLBudget {
 // input, so it is returned as InvalidRequestErrorf and reaches the client as a 400; a cancelled
 // or expired request context is returned as-is.
 func (b *AudioURLBudget) fetch(ctx context.Context, audioURL, location string) (encoded, audioType string, err error) {
+	// Checked before the cap, so a request that is already over reads as cancelled or timed out.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", "", ctxErr
+	}
 	if b.remainingFetches <= 0 {
 		return "", "", providerUtils.InvalidRequestErrorf("more than %d audio URLs in one request (at %s)", maxAudioURLFetchesPerRequest, location)
 	}
