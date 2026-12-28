@@ -540,6 +540,27 @@ func TestOllamaListModelsMapsCapabilitiesToCallableMetadata(t *testing.T) {
 	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "thinking")
 }
 
+// A decision model is listed with the decisions method only, and the GenAI list,
+// which has no decision method, shows no methods for it.
+func TestOllamaListModelsMapsDecisionCapability(t *testing.T) {
+	t.Parallel()
+	native := &ollama.OllamaListModelsResponse{Models: []ollama.OllamaListModel{{
+		Name:         "tev1:0.8b-q8_0",
+		Model:        "tev1:0.8b-q8_0",
+		Capabilities: []string{"decision"},
+	}}}
+
+	response := native.ToBifrostListModelsResponse(schemas.Ollama, schemas.WhiteList{"*"}, nil, nil, true)
+	require.Len(t, response.Data, 1)
+	require.Equal(t, []string{"decisions"}, response.Data[0].SupportedMethods)
+	require.Empty(t, response.Data[0].SupportedParameters)
+
+	genaiResponse := gemini.ToGeminiListModelsResponse(response)
+	require.Len(t, genaiResponse.Models, 1)
+	require.Empty(t, genaiResponse.Models[0].SupportedGenerationMethods)
+	require.Equal(t, []string{"decisions"}, response.Data[0].SupportedMethods)
+}
+
 var benchmarkOllamaListModelsResult *schemas.BifrostListModelsResponse
 
 func BenchmarkOllamaListModelsNativeRequest(b *testing.B) {

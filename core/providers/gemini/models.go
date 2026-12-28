@@ -124,10 +124,13 @@ func ToGeminiListModelsResponse(resp *schemas.BifrostListModelsResponse) *Gemini
 	return geminiResponse
 }
 
-// Native Gemini methods pass through. Several Bifrost operations share a single GenAI method.
+// toGeminiGenerationMethods maps Bifrost request types to GenAI method names. Native
+// Gemini methods pass through, several Bifrost operations share a single GenAI method, and
+// decisions are left out because GenAI has no method for them. The input is never changed.
 func toGeminiGenerationMethods(methods []string) []string {
 	var out []string
 	for i, method := range methods {
+		isDecision := method == string(schemas.DecisionRequest)
 		switch method {
 		case string(schemas.ChatCompletionRequest), string(schemas.TextCompletionRequest), string(schemas.ResponsesRequest):
 			method = "generateContent"
@@ -136,15 +139,15 @@ func toGeminiGenerationMethods(methods []string) []string {
 		case string(schemas.EmbeddingRequest):
 			method = "embedContent"
 		}
-		// Keep the input slice until a translation or duplicate requires a copy.
+		// Keep the input slice until a translation, a duplicate or a decision requires a copy.
 		if out == nil {
-			if method == methods[i] && !slices.Contains(methods[:i], method) {
+			if !isDecision && method == methods[i] && !slices.Contains(methods[:i], method) {
 				continue
 			}
 			out = make([]string, i, len(methods))
 			copy(out, methods)
 		}
-		if !slices.Contains(out, method) {
+		if !isDecision && !slices.Contains(out, method) {
 			out = append(out, method)
 		}
 	}

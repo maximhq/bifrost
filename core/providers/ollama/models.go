@@ -138,6 +138,8 @@ func ollamaModelCapabilities(capabilities []string) ([]string, []string, bool) {
 			methods = appendUniqueString(methods, string(schemas.TextCompletionStreamRequest))
 		case "embedding":
 			methods = appendUniqueString(methods, string(schemas.EmbeddingRequest))
+		case "decision":
+			methods = appendUniqueString(methods, string(schemas.DecisionRequest))
 		case "tools", "thinking":
 			parameters = appendUniqueString(parameters, capability)
 		case "vision":
@@ -148,6 +150,7 @@ func ollamaModelCapabilities(capabilities []string) ([]string, []string, bool) {
 	return methods, parameters, supportsVision
 }
 
+// appendUniqueString appends value to values unless it is already there.
 func appendUniqueString(values []string, value string) []string {
 	for _, existing := range values {
 		if existing == value {

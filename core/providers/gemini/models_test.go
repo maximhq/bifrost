@@ -55,6 +55,18 @@ func TestGeminiGenerationMethodsPreserveNativeLists(t *testing.T) {
 	assert.Equal(t, []string{"countTokens", "chat_completion", "generateContent", "countTokens", "embedding"}, mixed)
 }
 
+func TestGeminiGenerationMethodsOmitDecisions(t *testing.T) {
+	assert.Empty(t, toGeminiGenerationMethods([]string{"decisions"}))
+
+	mixed := []string{"countTokens", "decisions", "chat_completion", "embedding"}
+	assert.Equal(t, []string{"countTokens", "generateContent", "embedContent"}, toGeminiGenerationMethods(mixed))
+	assert.Equal(t, []string{"countTokens", "decisions", "chat_completion", "embedding"}, mixed)
+
+	native := []string{"generateContent", "decisions", "countTokens"}
+	assert.Equal(t, []string{"generateContent", "countTokens"}, toGeminiGenerationMethods(native))
+	assert.Equal(t, []string{"generateContent", "decisions", "countTokens"}, native)
+}
+
 func BenchmarkToGeminiListModelsResponse(b *testing.B) {
 	for _, tc := range []struct {
 		name    string
