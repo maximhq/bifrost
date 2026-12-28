@@ -758,6 +758,39 @@ func validateResponsesToolChoicePinNames(rawPin string, submittedNames []string,
 	return nil
 }
 
+// validateSubmittedChatPin checks the tool_choice pin the client sent. Gateway tool
+// injection can rename a pin (an MCP tool aliased to its injected name) and add tools, so
+// when it ran, the pin recorded before it is checked against the names recorded with it.
+// Otherwise rawPin is checked against tools.
+func validateSubmittedChatPin(ctx *schemas.BifrostContext, rawPin string, tools []schemas.ChatTool) error {
+	if ctx != nil {
+		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionChatSnapshot).(schemas.PreInjectionChatSnapshot); ok && snap.OriginalPin != "" {
+			return validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, 0)
+		}
+	}
+	return validateToolChoicePin(rawPin, tools)
+}
+
+// validateSubmittedResponsesPin is the Responses API variant of validateSubmittedChatPin.
+// A Converse request with a Nova system tool records its pin and names at ingress, and
+// that record is checked first. A pin added after ingress is not in it, so it is checked
+// like any other, with the system tools the request sent still accepted by name.
+func validateSubmittedResponsesPin(ctx *schemas.BifrostContext, rawPin string, tools []schemas.ResponsesTool) error {
+	var novaTools bedrockNovaSystemToolMask
+	if ctx != nil {
+		if prov, ok := ctx.Value(bedrockNovaSystemToolProvenanceKey).(bedrockConverseIngressProvenance); ok {
+			if prov.submittedPin != "" {
+				return validateResponsesToolChoicePinNames(prov.submittedPin, prov.submittedNames, prov.allHaveNames, prov.novaTools)
+			}
+			novaTools = prov.novaTools
+		}
+		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionResponsesSnapshot).(schemas.PreInjectionResponsesSnapshot); ok && snap.OriginalPin != "" {
+			return validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, novaTools)
+		}
+	}
+	return validateResponsesToolChoicePin(rawPin, tools, novaTools)
+}
+
 // validateResponsesToolChoicePin is the Responses API variant of validateToolChoicePin.
 // It checks if a tool_choice pin names a tool that was sent by the client.
 // The rawPin must be the exact name the client sent (before aliasing).
@@ -4452,29 +4485,10 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 		toolChoice := convertToolChoice(*params.ToolChoice)
 		if toolChoice != nil {
 			if toolChoice.Tool != nil && toolChoice.Tool.Name != "" {
-				// Capture the raw pin name BEFORE aliasing, so validation runs
-				// against the client-sent names and the error uses the raw name.
+				// Validate BEFORE aliasing, so the error uses the name the client sent.
 				rawPin := toolChoice.Tool.Name
-				var valErr error
-				if ctx != nil {
-					if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionChatSnapshot).(schemas.PreInjectionChatSnapshot); ok {
-						valErr = validateResponsesToolChoicePinNames(rawPin, snap.ToolNames, snap.AllHaveNames, 0)
-						// Gateway tool injection can rename a pinned tool (e.g. an MCP tool
-						// aliased to its injected name). Accept the rewritten pin when it
-						// names a tool present after injection and the original pin was valid.
-						if valErr != nil && snap.OriginalPin != "" &&
-							validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, 0) == nil &&
-							validateToolChoicePin(rawPin, params.Tools) == nil {
-							valErr = nil
-						}
-					} else {
-						valErr = validateToolChoicePin(rawPin, params.Tools)
-					}
-				} else {
-					valErr = validateToolChoicePin(rawPin, params.Tools)
-				}
-				if valErr != nil {
-					return nil, nil, valErr
+				if err := validateSubmittedChatPin(ctx, rawPin, params.Tools); err != nil {
+					return nil, nil, err
 				}
 				// Validation passed — now alias the pin for downstream reconciliation.
 				toolChoice.Tool.Name = bedrockAliasToolName(ctx, rawPin)

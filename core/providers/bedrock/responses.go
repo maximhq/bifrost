@@ -3022,36 +3022,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq.Params != nil && bifrostReq.Params.ToolChoice != nil {
 		bedrockToolChoice := convertResponsesToolChoice(*bifrostReq.Params.ToolChoice)
 		if bedrockToolChoice != nil && bedrockToolChoice.Tool != nil && bedrockToolChoice.Tool.Name != "" {
-			// Capture the raw pin name BEFORE aliasing, so validation runs
-			// against the client-sent names and the error uses the raw name.
+			// Validate BEFORE aliasing, so the error uses the name the client sent.
 			rawPin := bedrockToolChoice.Tool.Name
-			var valErr error
-			if ctx != nil {
-				if prov, ok := ctx.Value(bedrockNovaSystemToolProvenanceKey).(bedrockConverseIngressProvenance); ok {
-					valErr = validateResponsesToolChoicePinNames(rawPin, prov.submittedNames, prov.allHaveNames, prov.novaTools)
-					// Gateway tool injection can rename a pinned tool (e.g. an MCP tool
-					// aliased to its injected name). Accept the rewritten pin when it
-					// names a tool present after injection and the original pin was valid.
-					if valErr != nil && prov.submittedPin != "" &&
-						validateResponsesToolChoicePinNames(prov.submittedPin, prov.submittedNames, prov.allHaveNames, prov.novaTools) == nil &&
-						validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0) == nil {
-						valErr = nil
-					}
-				} else if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionResponsesSnapshot).(schemas.PreInjectionResponsesSnapshot); ok {
-					valErr = validateResponsesToolChoicePinNames(rawPin, snap.ToolNames, snap.AllHaveNames, 0)
-					if valErr != nil && snap.OriginalPin != "" &&
-						validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, 0) == nil &&
-						validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0) == nil {
-						valErr = nil
-					}
-				} else {
-					valErr = validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0)
-				}
-			} else {
-				valErr = validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, 0)
-			}
-			if valErr != nil {
-				return nil, valErr
+			if err := validateSubmittedResponsesPin(ctx, rawPin, bifrostReq.Params.Tools); err != nil {
+				return nil, err
 			}
 			// Validation passed — now alias the pin for downstream reconciliation.
 			bedrockToolChoice.Tool.Name = bedrockAliasToolName(ctx, rawPin)
