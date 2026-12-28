@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "GridRocket",
+      "description": "Connect AI tools to GridRocket to browse 45 cloud AI agent server plans across Hermes, Paperclip, PasClaw, OpenClaw, and OpenCode, inspect server status and health checks, launch, reboot, or destroy machines, and send HTTP requests to deployed agents. Hosted remotely by Peacekeeper Enterprises, LLC; requires a GridRocket account.",
+      "category": "Developer Tools",
+      "connection_type": "http",
+      "connection_url": "https://gridrocket.dev/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://gridrocket.dev/connect",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "gridrocket",
+        "cloud",
+        "ai-agents",
+        "hosting",
+        "developer-tools"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/gridrocket-mcp/main/assets/icon.png"
     }
   ]
 }
