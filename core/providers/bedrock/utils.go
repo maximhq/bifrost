@@ -3114,9 +3114,36 @@ func gptStrictSchemaAccepted(n gjson.Result) bool {
 		return false
 	}
 	// A required name missing from properties answers 500.
-	accepted := true
+	return requiredNamesDeclared(required, properties)
+}
+
+// schemaNameScanLimit is the number of names up to which a schema check scans
+// a list for each name; past it, the names are put in a set once, so a wide
+// object costs O(P+R) instead of O(P*R). Small objects keep the scan, which
+// allocates nothing.
+const schemaNameScanLimit = 8
+
+// requiredNamesDeclared reports whether every name in required is a key of
+// properties, in one pass over required. The first schemaNameScanLimit names
+// are each looked up in properties; at the next one the keys of properties are
+// collected into a set once, and the remaining names are set lookups.
+func requiredNamesDeclared(required, properties gjson.Result) bool {
+	accepted, seen := true, 0
+	var keys map[string]struct{}
 	required.ForEach(func(_, name gjson.Result) bool {
-		accepted = properties.Get(gjson.Escape(name.String())).Exists()
+		seen++
+		if keys == nil && seen > schemaNameScanLimit && properties.IsObject() {
+			keys = make(map[string]struct{})
+			properties.ForEach(func(key, _ gjson.Result) bool {
+				keys[key.String()] = struct{}{}
+				return true
+			})
+		}
+		if keys != nil {
+			_, accepted = keys[name.String()]
+		} else {
+			accepted = properties.Get(gjson.Escape(name.String())).Exists()
+		}
 		return accepted
 	})
 	return accepted
@@ -3292,13 +3319,32 @@ func (w *claudeSchemaWalk) node(n gjson.Result, needType bool) bool {
 		return true
 	}
 	hasProperties, requiredNames := false, required.Array()
-	properties.ForEach(func(name, _ gjson.Result) bool {
-		hasProperties = true
-		if !slices.ContainsFunc(requiredNames, func(r gjson.Result) bool { return r.Str == name.Str }) {
-			w.optional++
+	// Past schemaNameScanLimit required names, membership is one set lookup per
+	// property instead of a scan of the list.
+	var requiredSet map[string]struct{}
+	if len(requiredNames) > schemaNameScanLimit {
+		requiredSet = make(map[string]struct{}, len(requiredNames))
+		for _, r := range requiredNames {
+			requiredSet[r.Str] = struct{}{}
 		}
-		return true
-	})
+	}
+	if requiredSet == nil {
+		properties.ForEach(func(name, _ gjson.Result) bool {
+			hasProperties = true
+			if !slices.ContainsFunc(requiredNames, func(r gjson.Result) bool { return r.Str == name.Str }) {
+				w.optional++
+			}
+			return true
+		})
+	} else {
+		properties.ForEach(func(name, _ gjson.Result) bool {
+			hasProperties = true
+			if _, isRequired := requiredSet[name.Str]; !isRequired {
+				w.optional++
+			}
+			return true
+		})
+	}
 	if !closed {
 		// Closing an object that declares no properties would only allow {}.
 		at := n.Index + len(n.Raw) - 1

@@ -513,3 +513,178 @@ func TestInteractionsStreamObserverModelAfterUsage(t *testing.T) {
 		}
 	}
 }
+
+// TestExtractGeminiVeoUsageCountsEveryRequestedVideo: a Veo request reports
+// the duration times the number of videos it asks for, on the Gemini and the
+// Vertex path, with an invalid count read as one video.
+func TestExtractGeminiVeoUsageCountsEveryRequestedVideo(t *testing.T) {
+	paths := map[string]string{
+		"gemini": "/v1beta/models/veo-3.1-generate-preview:predictLongRunning",
+		"vertex": "/v1/projects/p/locations/us-central1/publishers/google/models/veo-3.0-generate-001:predictLongRunning",
+	}
+	for route, path := range paths {
+		for _, tc := range []struct {
+			name, body string
+			want       int
+		}{
+			{name: "sampleCount", body: `{"parameters":{"durationSeconds":6,"sampleCount":4}}`, want: 24},
+			{name: "numberOfVideos", body: `{"parameters":{"durationSeconds":5,"numberOfVideos":2}}`, want: 10},
+			{name: "sampleCount wins over numberOfVideos", body: `{"parameters":{"durationSeconds":8,"sampleCount":3,"numberOfVideos":2}}`, want: 24},
+			{name: "default duration with a count", body: `{"parameters":{"sampleCount":2}}`, want: 16},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				u := gemini.ExtractGeminiPassthroughUsage(path, []byte(tc.body), []byte(`{"name":"operations/abc"}`))
+				if u == nil || u.VideoSeconds == nil || *u.VideoSeconds != tc.want {
+					t.Fatalf("video seconds = %+v, want %d", u, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestExtractGeminiVeoUsageOneVideoByDefault: a request that asks for one
+// video, or names no count, reports the duration once.
+func TestExtractGeminiVeoUsageOneVideoByDefault(t *testing.T) {
+	path := "/v1beta/models/veo-3.1-generate-preview:predictLongRunning"
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{name: "no count", body: `{"parameters":{"durationSeconds":6}}`, want: 6},
+		{name: "count of one", body: `{"parameters":{"durationSeconds":6,"sampleCount":1}}`, want: 6},
+		{name: "count of one written as a float", body: `{"parameters":{"durationSeconds":6,"sampleCount":1.0}}`, want: 6},
+		{name: "no parameters", body: `{"instances":[{"prompt":"a cat"}]}`, want: 8},
+		{name: "null count", body: `{"parameters":{"durationSeconds":6,"sampleCount":null}}`, want: 6},
+		{name: "null on both names", body: `{"parameters":{"durationSeconds":6,"sampleCount":null,"numberOfVideos":null}}`, want: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := gemini.ExtractGeminiPassthroughUsage(path, []byte(tc.body), nil)
+			if u == nil || u.VideoSeconds == nil || *u.VideoSeconds != tc.want {
+				t.Fatalf("video seconds = %+v, want %d", u, tc.want)
+			}
+		})
+	}
+}
+
+// TestExtractGeminiVeoUsageReadsTheCountAsANumber: a count is read as the
+// number the upstream reads (a protobuf Value, where a JSON number is a
+// double), so a whole value counts that many videos however it is written, a
+// digit-only string too, and a count that cannot be read as a positive whole
+// number counts the most one request can generate (4), never one.
+func TestExtractGeminiVeoUsageReadsTheCountAsANumber(t *testing.T) {
+	path := "/v1beta/models/veo-3.1-generate-preview:predictLongRunning"
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{name: "zero fraction", body: `{"parameters":{"durationSeconds":8,"sampleCount":4.0}}`, want: 32},
+		{name: "exponent", body: `{"parameters":{"durationSeconds":8,"sampleCount":4e0}}`, want: 32},
+		{name: "exponent with a fraction", body: `{"parameters":{"durationSeconds":8,"sampleCount":0.3e1}}`, want: 24},
+		{name: "digit string", body: `{"parameters":{"durationSeconds":8,"sampleCount":"4"}}`, want: 32},
+		{name: "numberOfVideos as a float", body: `{"parameters":{"durationSeconds":5,"numberOfVideos":2.0}}`, want: 10},
+		{name: "fraction past float precision", body: `{"parameters":{"durationSeconds":6,"sampleCount":2.0000000000000001}}`, want: 12},
+		{name: "fraction", body: `{"parameters":{"durationSeconds":6,"sampleCount":2.5}}`, want: 24},
+		{name: "zero", body: `{"parameters":{"durationSeconds":6,"sampleCount":0}}`, want: 24},
+		{name: "negative", body: `{"parameters":{"durationSeconds":6,"sampleCount":-3}}`, want: 24},
+		{name: "string that is not digits", body: `{"parameters":{"durationSeconds":6,"sampleCount":"four"}}`, want: 24},
+		{name: "signed string", body: `{"parameters":{"durationSeconds":6,"sampleCount":"+4"}}`, want: 24},
+		{name: "boolean", body: `{"parameters":{"durationSeconds":6,"sampleCount":true}}`, want: 24},
+		{name: "object", body: `{"parameters":{"durationSeconds":6,"sampleCount":{"n":2}}}`, want: 24},
+		{name: "past int64", body: `{"parameters":{"durationSeconds":6,"sampleCount":99999999999999999999}}`, want: 24},
+		{name: "product past int64", body: `{"parameters":{"durationSeconds":6,"sampleCount":9223372036854775807}}`, want: 24},
+		{name: "unreadable sampleCount still wins over numberOfVideos", body: `{"parameters":{"durationSeconds":6,"sampleCount":"x","numberOfVideos":1}}`, want: 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := gemini.ExtractGeminiPassthroughUsage(path, []byte(tc.body), nil)
+			if u == nil || u.VideoSeconds == nil || *u.VideoSeconds != tc.want {
+				t.Fatalf("video seconds = %+v, want %d", u, tc.want)
+			}
+		})
+	}
+}
+
+// TestExtractGeminiVeoUsageTakesTheLargestOfDuplicateKeys: JSON parsers
+// disagree on which of a duplicated key wins, so the largest duplicate of the
+// count, of the duration and of the parameters object is used, never less
+// than the upstream could read.
+func TestExtractGeminiVeoUsageTakesTheLargestOfDuplicateKeys(t *testing.T) {
+	path := "/v1/projects/p/locations/us-central1/publishers/google/models/veo-3.0-generate-001:predictLongRunning"
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{name: "count, larger last", body: `{"parameters":{"durationSeconds":8,"sampleCount":1,"sampleCount":4}}`, want: 32},
+		{name: "count, larger first", body: `{"parameters":{"durationSeconds":8,"sampleCount":4,"sampleCount":1}}`, want: 32},
+		{name: "numberOfVideos", body: `{"parameters":{"durationSeconds":5,"numberOfVideos":1,"numberOfVideos":3}}`, want: 15},
+		{name: "duration", body: `{"parameters":{"durationSeconds":4,"sampleCount":2,"durationSeconds":8}}`, want: 16},
+		{name: "parameters object", body: `{"parameters":{"durationSeconds":4,"sampleCount":1},"parameters":{"durationSeconds":8,"sampleCount":3}}`, want: 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := gemini.ExtractGeminiPassthroughUsage(path, []byte(tc.body), nil)
+			if u == nil || u.VideoSeconds == nil || *u.VideoSeconds != tc.want {
+				t.Fatalf("video seconds = %+v, want %d", u, tc.want)
+			}
+		})
+	}
+}
+
+// BenchmarkExtractGeminiVeoUsage measures the usage read of a Veo request
+// whose count is a plain integer, the common shape.
+func BenchmarkExtractGeminiVeoUsage(b *testing.B) {
+	path := "/v1beta/models/veo-3.1-generate-preview:predictLongRunning"
+	body := []byte(`{"instances":[{"prompt":"a cat walking on a beach at sunset"}],"parameters":{"aspectRatio":"16:9","durationSeconds":8,"sampleCount":2}}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		if u := gemini.ExtractGeminiPassthroughUsage(path, body, nil); u == nil {
+			b.Fatal("no usage")
+		}
+	}
+}
+
+// TestExtractGeminiVeoUsageBoundsTheCountToTheProviderRange: one Veo request
+// generates at most four videos, so a count above four counts four however it is
+// written, also when a duplicate of it is in range.
+func TestExtractGeminiVeoUsageBoundsTheCountToTheProviderRange(t *testing.T) {
+	path := "/v1beta/models/veo-3.1-generate-preview:predictLongRunning"
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{name: "integer", body: `{"parameters":{"durationSeconds":2,"sampleCount":3000000000}}`, want: 8},
+		{name: "five", body: `{"parameters":{"durationSeconds":8,"sampleCount":5}}`, want: 32},
+		{name: "digit string", body: `{"parameters":{"durationSeconds":8,"sampleCount":"100"}}`, want: 32},
+		{name: "exponent", body: `{"parameters":{"durationSeconds":8,"sampleCount":1e3}}`, want: 32},
+		{name: "numberOfVideos", body: `{"parameters":{"durationSeconds":5,"numberOfVideos":50}}`, want: 20},
+		{name: "duplicate, one in range and one above", body: `{"parameters":{"durationSeconds":8,"sampleCount":2,"sampleCount":40}}`, want: 32},
+		{name: "duplicate, one above and one in range", body: `{"parameters":{"durationSeconds":8,"sampleCount":40,"sampleCount":2}}`, want: 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := gemini.ExtractGeminiPassthroughUsage(path, []byte(tc.body), nil)
+			if u == nil || u.VideoSeconds == nil || *u.VideoSeconds != tc.want {
+				t.Fatalf("video seconds = %+v, want %d", u, tc.want)
+			}
+		})
+	}
+}
+
+// TestExtractGeminiVeoUsageUsesTheLargerOfBothCountNames: a request that names
+// both sampleCount and numberOfVideos is counted at the larger of the two, and a
+// null count is not set, so the other name or the default of one applies.
+func TestExtractGeminiVeoUsageUsesTheLargerOfBothCountNames(t *testing.T) {
+	path := "/v1beta/models/veo-3.1-generate-preview:predictLongRunning"
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{name: "numberOfVideos larger", body: `{"parameters":{"durationSeconds":8,"sampleCount":1,"numberOfVideos":4}}`, want: 32},
+		{name: "sampleCount larger", body: `{"parameters":{"durationSeconds":8,"sampleCount":3,"numberOfVideos":2}}`, want: 24},
+		{name: "null sampleCount", body: `{"parameters":{"durationSeconds":8,"sampleCount":null,"numberOfVideos":2}}`, want: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := gemini.ExtractGeminiPassthroughUsage(path, []byte(tc.body), nil)
+			if u == nil || u.VideoSeconds == nil || *u.VideoSeconds != tc.want {
+				t.Fatalf("video seconds = %+v, want %d", u, tc.want)
+			}
+		})
+	}
+}

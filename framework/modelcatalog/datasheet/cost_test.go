@@ -2,6 +2,7 @@ package datasheet
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8841,4 +8842,84 @@ func BenchmarkComputeEmbeddingCostRegional(b *testing.B) {
 			}
 		})
 	}
+}
+
+// speechSecondsResponse is a speech (or speech stream) response that reports
+// only the seconds of audio it generated.
+func speechSecondsResponse(stream bool, seconds int) *schemas.BifrostResponse {
+	usage := &schemas.SpeechUsage{AudioSeconds: seconds}
+	extra := schemas.BifrostResponseExtraFields{RequestType: schemas.SpeechRequest, RoutingInfo: routingInfoFor(schemas.Elevenlabs, "eleven_sfx_v2")}
+	if stream {
+		extra.RequestType = schemas.SpeechStreamRequest
+		return &schemas.BifrostResponse{SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{Type: schemas.SpeechStreamResponseTypeDone, Usage: usage, ExtraFields: extra}}
+	}
+	return &schemas.BifrostResponse{SpeechResponse: &schemas.BifrostSpeechResponse{Usage: usage, ExtraFields: extra}}
+}
+
+// TestCalculateCost_SpeechSecondsArePricedPerSecond: a speech response that
+// reports generated audio seconds on a model priced per output second is
+// charged for those seconds, unary and streamed.
+func TestCalculateCost_SpeechSecondsArePricedPerSecond(t *testing.T) {
+	pricing := configstoreTables.TableModelPricing{
+		Model:               "eleven_sfx_v2",
+		Provider:            "elevenlabs",
+		Mode:                "audio_speech",
+		OutputCostPerSecond: bifrost.Ptr(0.01),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+	})
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			assert.InDelta(t, 0.07, s.CalculateCost(speechSecondsResponse(stream, 7), nil), 1e-12, "7 generated seconds at $0.01 per second")
+		})
+	}
+}
+
+// TestCalculateCost_SpeechWithoutSecondsKeepsItsPrice: a character-billed
+// speech response that reports no seconds is priced by characters, and a model
+// with no per-second price charges nothing for reported seconds.
+func TestCalculateCost_SpeechWithoutSecondsKeepsItsPrice(t *testing.T) {
+	chars := configstoreTables.TableModelPricing{Model: "eleven_v4_turbo", Provider: "elevenlabs", Mode: "audio_speech", InputCostPerCharacter: bifrost.Ptr(0.0001)}
+	noSeconds := configstoreTables.TableModelPricing{Model: "eleven_sfx_v2", Provider: "elevenlabs", Mode: "audio_speech", InputCostPerCharacter: bifrost.Ptr(0.0001)}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(chars.Model, chars.Provider, chars.Mode):             chars,
+		makeKeyNormalized(noSeconds.Model, noSeconds.Provider, noSeconds.Mode): noSeconds,
+	})
+	resp := &schemas.BifrostResponse{SpeechResponse: &schemas.BifrostSpeechResponse{
+		Usage:       &schemas.SpeechUsage{InputChars: 50},
+		ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.SpeechRequest, RoutingInfo: routingInfoFor(schemas.Elevenlabs, "eleven_v4_turbo")},
+	}}
+	assert.InDelta(t, 50*0.0001, s.CalculateCost(resp, nil), 1e-12)
+	assert.InDelta(t, 0, s.CalculateCost(speechSecondsResponse(false, 7), nil), 1e-12)
+}
+
+// TestCalculateCost_SpeechPricesExactSeconds: a speech response that reports
+// fractional seconds next to the rounded whole seconds is priced on the exact
+// figure.
+func TestCalculateCost_SpeechPricesExactSeconds(t *testing.T) {
+	pricing := configstoreTables.TableModelPricing{Model: "eleven_sfx_v2", Provider: "elevenlabs", Mode: "audio_speech", OutputCostPerSecond: bifrost.Ptr(0.01)}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+	})
+	resp := speechSecondsResponse(false, 1)
+	resp.SpeechResponse.Usage.AudioSecondsExact = bifrost.Ptr(1.49)
+	assert.InDelta(t, 0.0149, s.CalculateCost(resp, nil), 1e-12, "1.49 seconds at $0.01 per second")
+}
+
+// TestCalculateCostForUsage_EmbeddingBilledUsageIsPricedOnce: the usage a failed
+// embedding request carries (the tokens of the items that were embedded before
+// another item failed) is priced at the model's input rate, the way the
+// governance and logging plugins price a failed request's billed usage.
+func TestCalculateCostForUsage_EmbeddingBilledUsageIsPricedOnce(t *testing.T) {
+	pricing := configstoreTables.TableModelPricing{
+		Model: "skylark-embedding-vision-250615", Provider: "byteplus", Mode: "embedding",
+		InputCostPerToken: bifrost.Ptr(0.000002),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+	})
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 9, TotalTokens: 9}
+	assert.InDelta(t, 9*0.000002, s.CalculateCostForUsage(billed, schemas.BytePlus, pricing.Model, schemas.EmbeddingRequest, nil), 1e-15)
+	assert.InDelta(t, 0, s.CalculateCostForUsage(&schemas.BifrostLLMUsage{}, schemas.BytePlus, pricing.Model, schemas.EmbeddingRequest, nil), 1e-15, "no reported usage costs nothing")
 }
