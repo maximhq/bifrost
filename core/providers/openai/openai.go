@@ -467,7 +467,7 @@ func HandleOpenAITextCompletionRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostTextCompletionResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.Usage.PreserveTokenCountZeros(lpResult.ResponseBody, "usage.prompt_tokens", "usage.completion_tokens")
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
@@ -864,7 +864,7 @@ func HandleOpenAITextCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
+					logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 					continue
 				}
 			}
@@ -1149,7 +1149,7 @@ func HandleOpenAIChatCompletionRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostChatResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.Usage.PreserveTokenCountZeros(lpResult.ResponseBody, "usage.prompt_tokens", "usage.completion_tokens")
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
@@ -1763,7 +1763,7 @@ func HandleOpenAIChatCompletionStreaming(
 				umErr := sonic.UnmarshalString(jsonData, &response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
+					logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 					continue
 				}
 			}
@@ -2222,7 +2222,7 @@ func HandleOpenAIResponsesRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostResponsesResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.Usage.PreserveTokenCountZeros(lpResult.ResponseBody, "usage.input_tokens", "usage.output_tokens")
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
@@ -2636,7 +2636,7 @@ func HandleOpenAIResponsesStreaming(
 				}
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
+					logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 					continue
 				}
 
@@ -2798,7 +2798,7 @@ func HandleOpenAIEmbeddingRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostEmbeddingResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -3290,7 +3290,7 @@ func HandleOpenAISpeechStreamRequest(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse stream response: %v", umErr)
+				logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 				continue
 			}
 
@@ -3416,7 +3416,7 @@ func HandleOpenAITranscriptionRequest(
 			if request.Params != nil && schemas.IsDiarizedTranscriptionFormat(request.Params.ResponseFormat) {
 				var diarized openAIDiarizedTranscriptionResponse
 				if err := sonic.Unmarshal(lpResult.ResponseBody, &diarized); err != nil {
-					return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+					return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 				}
 				response.Duration = diarized.Duration
 				response.Task = diarized.Task
@@ -3424,7 +3424,7 @@ func HandleOpenAITranscriptionRequest(
 				response.DiarizedSegments = diarized.Segments
 				response.Usage = diarized.Usage
 			} else if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -3562,7 +3562,7 @@ func HandleOpenAITranscriptionRequest(
 					},
 				}, latency)
 			}
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr), latency)
+			return nil, providerUtils.SetErrorLatency(providerUtils.NewPayloadUnmarshalError(umErr, len(copiedResponseBody)), latency)
 		}
 
 		// Duration/Task are decoded as pointers so an upstream response that
@@ -3578,7 +3578,7 @@ func HandleOpenAITranscriptionRequest(
 
 		if sendBackRawResponse {
 			if err := sonic.Unmarshal(copiedResponseBody, &rawResponse); err != nil {
-				return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderRawResponseUnmarshal, err), latency)
+				return nil, providerUtils.SetErrorLatency(providerUtils.NewPayloadRawResponseUnmarshalError(err, len(copiedResponseBody)), latency)
 			}
 		}
 	} else if customResponseHandler != nil {
@@ -3605,7 +3605,7 @@ func HandleOpenAITranscriptionRequest(
 					},
 				}, latency)
 			}
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr), latency)
+			return nil, providerUtils.SetErrorLatency(providerUtils.NewPayloadUnmarshalError(umErr, len(copiedResponseBody)), latency)
 		}
 
 		// TODO: add HandleProviderResponse here
@@ -3613,7 +3613,7 @@ func HandleOpenAITranscriptionRequest(
 		// Parse raw response for RawResponse field
 		if sendBackRawResponse {
 			if err := sonic.Unmarshal(copiedResponseBody, &rawResponse); err != nil {
-				return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderRawResponseUnmarshal, err), latency)
+				return nil, providerUtils.SetErrorLatency(providerUtils.NewPayloadRawResponseUnmarshalError(err, len(copiedResponseBody)), latency)
 			}
 		}
 	}
@@ -3890,7 +3890,7 @@ func HandleOpenAITranscriptionStreamRequest(
 				umErr := sonic.UnmarshalString(jsonData, response)
 				schemas.AddStreamParse(ctx, time.Since(parseStart))
 				if umErr != nil {
-					logger.Warn("Failed to parse stream response: %v", umErr)
+					logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 					continue
 
 				}
@@ -4028,7 +4028,7 @@ func HandleOpenAIImageGenerationRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostImageGenerationResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -4371,7 +4371,7 @@ func HandleOpenAIImageGenerationStreaming(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse stream response: %v", umErr)
+				logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 				continue
 			}
 
@@ -5520,7 +5520,7 @@ func HandleOpenAICompactionRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostCompactionResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -5635,7 +5635,7 @@ func HandleOpenAICountTokensRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostCountTokensResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -5761,7 +5761,7 @@ func HandleOpenAIImageEditRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostImageGenerationResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -6110,7 +6110,7 @@ func HandleOpenAIImageEditStreamRequest(
 			umErr := sonic.UnmarshalString(jsonData, &response)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				logger.Warn("Failed to parse stream response: %v", umErr)
+				logger.Warn("Failed to parse stream response: %v", providerUtils.PayloadParseError(umErr, len(jsonData)))
 				continue
 			}
 
@@ -6333,7 +6333,7 @@ func HandleOpenAIImageVariationRequest(
 		if len(lpResult.ResponseBody) > 0 {
 			response := &schemas.BifrostImageGenerationResponse{}
 			if err := sonic.Unmarshal(lpResult.ResponseBody, response); err != nil {
-				return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, providerUtils.NewPayloadUnmarshalError(err, len(lpResult.ResponseBody))
 			}
 			response.ExtraFields = schemas.BifrostResponseExtraFields{Latency: lpResult.Latency}
 			return response, nil
@@ -7577,8 +7577,10 @@ func (provider *OpenAIProvider) BatchResults(ctx *schemas.BifrostContext, keys [
 		parseResult := providerUtils.ParseJSONL(body, func(line []byte) error {
 			var resultItem schemas.BatchResultItem
 			if err := sonic.Unmarshal(line, &resultItem); err != nil {
-				provider.logger.Warn("failed to parse batch result line: %v", err)
-				return err
+				// The parser's text quotes the line; the logged and returned error carry only its kind and length.
+				parseErr := providerUtils.PayloadParseError(err, len(line))
+				provider.logger.Warn("failed to parse batch result line: %v", parseErr)
+				return parseErr
 			}
 			results = append(results, resultItem)
 			return nil

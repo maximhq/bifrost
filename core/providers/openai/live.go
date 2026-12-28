@@ -88,7 +88,7 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 
 	var created schemas.LiveCreateResponse
 	if err := schemas.Unmarshal(resp.Body(), &created); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to parse live session create response", err)
+		return nil, providerUtils.NewBifrostOperationError("failed to parse live session create response", providerUtils.PayloadParseError(err, len(resp.Body())))
 	}
 	// A 2xx with a session id is a created, billable session even without a usable answer; the
 	// caller settles it, so only the id is required here.

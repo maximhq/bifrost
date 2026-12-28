@@ -695,7 +695,7 @@ func (provider *BytePlusProvider) doImageStream(ctx *schemas.BifrostContext, pos
 			umErr := sonic.Unmarshal(data, &event)
 			schemas.AddStreamParse(ctx, time.Since(parseStart))
 			if umErr != nil {
-				provider.logger.Warn("failed to parse byteplus image stream event: %v", umErr)
+				provider.logger.Warn("failed to parse byteplus image stream event: %v", providerUtils.PayloadParseError(umErr, len(data)))
 				continue
 			}
 

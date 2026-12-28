@@ -832,3 +832,97 @@ func TestFitSuggestionsDropsBeforeDeduplicating(t *testing.T) {
 	assert.Equal(t, suggest.CategoryCovered, got[1].Category)
 	assert.Zero(t, dropped)
 }
+
+// templateFill is the per-request material after the shared template in
+// templateTexts.
+var templateFill = []string{"amber", "basil", "cedar", "delta", "ember", "fable", "grove", "harbor", "indigo", "juniper", "kestrel", "lumen"}
+
+// templateTexts reads log ID "tpl-<j>" as a templated request: a fixed opening
+// followed by fill words tagged with j, so every request has material of its own.
+func templateTexts(_ context.Context, ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, id := range ids {
+		_, tag, _ := strings.Cut(id, "-")
+		fill := make([]string, len(templateFill))
+		for i, w := range templateFill {
+			fill[i] = w + "x" + tag
+		}
+		out[id] = "please process the refund for this order with these details " + strings.Join(fill, " ")
+	}
+	return out, nil
+}
+
+// copyingRunLLM answers the first phrase call with phrases that copy nine fill
+// words of requests the first prompt did not show, which cover nothing, and
+// the retry with an answer that does not parse, so the first attempt wins. It
+// keeps the copied phrases and the retry feedback.
+type copyingRunLLM struct {
+	ids      []string
+	calls    int
+	copied   []string
+	feedback string
+}
+
+// CompleteJSON answers as described on copyingRunLLM.
+func (l *copyingRunLLM) CompleteJSON(ctx context.Context, messages []suggest.Message) (string, error) {
+	l.calls++
+	if l.calls > 1 {
+		l.feedback = messages[len(messages)-1].Content
+		return "not json", nil
+	}
+	all, _ := templateTexts(ctx, l.ids)
+	for _, id := range l.ids {
+		if strings.Contains(messages[1].Content, all[id]) {
+			continue
+		}
+		l.copied = append(l.copied, strings.Join(strings.Fields(all[id])[10:19], " "))
+		if len(l.copied) == 2 {
+			break
+		}
+	}
+	raw, _ := providerUtils.MarshalSorted(l.copied)
+	return `{"coherent":true,"tier":"SIMPLE","phrases":` + string(raw) + `}`, nil
+}
+
+// A run never suggests a phrase that copies the material of a request the
+// model was shown in its retry feedback, even when the attempt that wrote the
+// phrase, before the feedback, is the one kept.
+func TestRunRefusesPhrasesCopiedFromRetryFeedbackRequests(t *testing.T) {
+	ctx := context.Background()
+	store := newStore(t)
+	now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+	space := &fakeSpace{live: []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "write a poem", Vector: axis(5)}}}
+	var ids []string
+	// Three slightly different directions, so three requests are shown in the
+	// first prompt (enough to share a template) and the rest are not.
+	for j := range 9 {
+		id := fmt.Sprintf("tpl-%d", j)
+		ids = append(ids, id)
+		v := axis(0)
+		if j%3 > 0 {
+			v = nearAxis(0, j%3)
+		}
+		space.captured = append(space.captured, complexity.CapturedRequest{LogID: id, Vector: v, At: now.Add(-time.Hour)})
+	}
+	llm := &copyingRunLLM{ids: ids}
+	s := settings("copied", now)
+	s.Tier = fixedTier("SIMPLE")
+	result, err := Run(ctx, space, store, templateTexts, llm, s)
+	require.NoError(t, err)
+	require.Equal(t, logstore.ComplexitySuggestionRunSucceeded, result.Run.Status)
+	require.Equal(t, 2, llm.calls, "the uncovering first attempt is retried once")
+	var shownInFeedback []string
+	for _, p := range llm.copied {
+		if strings.Contains(llm.feedback, p) {
+			shownInFeedback = append(shownInFeedback, p)
+		}
+	}
+	require.NotEmpty(t, shownInFeedback, "the retry feedback showed none of the copied requests: %v", llm.copied)
+	rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{})
+	require.NoError(t, err)
+	for _, row := range rows {
+		for _, p := range shownInFeedback {
+			assert.NotContains(t, row.Phrases(), p, "a phrase copying a request shown in the retry feedback was suggested")
+		}
+	}
+}

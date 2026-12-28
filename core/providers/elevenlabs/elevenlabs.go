@@ -315,7 +315,7 @@ func (provider *ElevenlabsProvider) Speech(ctx *schemas.BifrostContext, key sche
 			}
 		}
 		if umErr != nil {
-			return nil, providerUtils.NewBifrostOperationError("failed to parse with-timestamps response", umErr)
+			return nil, providerUtils.NewBifrostOperationError("failed to parse with-timestamps response", providerUtils.PayloadParseError(umErr, len(body)))
 		}
 
 		bifrostResponse.AudioBase64 = &timestampResponse.AudioBase64

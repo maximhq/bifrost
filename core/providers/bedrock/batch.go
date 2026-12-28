@@ -158,8 +158,8 @@ func parseBatchResultsJSONL(content []byte, provider *BedrockProvider) ([]schema
 	parseResult := providerUtils.ParseJSONL(content, func(line []byte) error {
 		var bedrockResult BedrockBatchResultRecord
 		if err := sonic.Unmarshal(line, &bedrockResult); err != nil {
-			provider.logger.Warn(fmt.Sprintf("failed to parse batch result line: %v", err))
-			return err
+			provider.logger.Warn(fmt.Sprintf("failed to parse batch result line: %v", providerUtils.PayloadParseError(err, len(line))))
+			return providerUtils.PayloadParseError(err, len(line))
 		}
 
 		// Convert Bedrock format to Bifrost format

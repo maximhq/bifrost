@@ -85,7 +85,7 @@ func (provider *SageMakerProvider) listEndpointsPage(ctx *schemas.BifrostContext
 	}
 	var parsed sageMakerListEndpointsResponse
 	if err := sonic.Unmarshal(resp.Body(), &parsed); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to parse sagemaker ListEndpoints response", err)
+		return nil, providerUtils.NewBifrostOperationError("failed to parse sagemaker ListEndpoints response", providerUtils.PayloadParseError(err, len(resp.Body())))
 	}
 	return &parsed, nil
 }

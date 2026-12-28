@@ -571,3 +571,194 @@ func TestSuggestReadsTextsOnlyForShownMembers(t *testing.T) {
 		t.Errorf("an unreadable cluster must not reach the LLM")
 	}
 }
+
+// templateFillWords are the letters-only words each request's own material is
+// built from.
+var templateFillWords = []string{"amber", "basil", "cedar", "delta", "ember", "fable", "grove", "harbor", "indigo", "juniper", "kelp", "lumen"}
+
+// templateRequests builds n requests that share one fixed opening and differ
+// in a fill of twelve words unique to each request.
+func templateRequests(n int, rng *rand.Rand) []Request {
+	out := make([]Request, n)
+	for i := range out {
+		tag := string(rune('a'+i%26)) + string(rune('a'+i/26))
+		fill := make([]string, len(templateFillWords))
+		for j, w := range templateFillWords {
+			fill[j] = w + tag
+		}
+		out[i] = Request{ID: fmt.Sprintf("tpl-%d", i), Text: "please process the refund for this order with these details " + strings.Join(fill, " "), Count: 1, Vector: near(0, rng)}
+	}
+	return out
+}
+
+// copyingLLM answers the first phrase call with an unrelated phrase, and the
+// retry with a phrase that copies nine words of the fill of a request the
+// retry feedback showed and the first prompt did not.
+type copyingLLM struct {
+	calls  int
+	copied string
+}
+
+// CompleteJSON answers as described on copyingLLM.
+func (l *copyingLLM) CompleteJSON(_ context.Context, messages []Message) (string, error) {
+	l.calls++
+	if l.calls == 1 {
+		return `{"coherent":true,"tier":"SIMPLE","phrases":["something unrelated"]}`, nil
+	}
+	feedback := messages[len(messages)-1].Content
+	for _, line := range strings.Split(feedback, "\n") {
+		text, ok := strings.CutPrefix(line, "- ")
+		if !ok || strings.Contains(messages[1].Content, text) {
+			continue
+		}
+		w := strings.Fields(text)
+		if len(w) < 19 {
+			continue
+		}
+		l.copied = "refund " + strings.Join(w[10:19], " ")
+		return `{"coherent":true,"tier":"SIMPLE","phrases":["` + l.copied + `"]}`, nil
+	}
+	return "", errors.New("copyingLLM: the feedback showed no request beyond the first prompt's")
+}
+
+// TestSuggestRetryRefusesPhrasesPastedFromFeedbackRequests: a retry phrase
+// that copies the own material of a request shown only in the coverage
+// feedback is refused like one copied from a request in the first prompt.
+func TestSuggestRetryRefusesPhrasesPastedFromFeedbackRequests(t *testing.T) {
+	rng := rand.New(rand.NewSource(41))
+	cl := clusterOf(t, templateRequests(30, rng), nil)
+	llm := &copyingLLM{}
+	sg, err := NewSuggester(nil, testEmbedder, llm, Options{Representatives: 3, Tier: simpleTier()}).Suggest(context.Background(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if llm.copied == "" {
+		t.Fatal("the retry never ran")
+	}
+	if slices.Contains(sg.Phrases, llm.copied) {
+		t.Errorf("phrase %q copies a request shown in the retry feedback and was kept", llm.copied)
+	}
+}
+
+// TestSuggestRefusesPhrasesPastedFromPromptRequests: a phrase that copies the
+// own material of a request shown in the first prompt is still refused, and a
+// phrase made of the template's wording is kept.
+func TestSuggestRefusesPhrasesPastedFromPromptRequests(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	cl := clusterOf(t, templateRequests(30, rng), nil)
+	probe := &scriptedLLM{answers: map[string][]string{"please process": {`{"coherent":true,"tier":"SIMPLE","phrases":["please process the refund for this order"]}`}}}
+	sg, err := NewSuggester(nil, testEmbedder, probe, Options{Representatives: 3, Tier: simpleTier()}).Suggest(context.Background(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(sg.Phrases, "please process the refund for this order") {
+		t.Fatalf("a phrase of the template's wording was refused: %v", sg.Phrases)
+	}
+	rep := strings.Fields(sg.Examples[0].Text)
+	copied := "refund " + strings.Join(rep[10:19], " ")
+	pasting := &scriptedLLM{answers: map[string][]string{"please process": {
+		`{"coherent":true,"tier":"SIMPLE","phrases":["` + copied + `"]}`,
+		`{"coherent":true,"tier":"SIMPLE","phrases":["` + copied + `"]}`,
+	}}}
+	sg, err = NewSuggester(nil, testEmbedder, pasting, Options{Representatives: 3, Tier: simpleTier()}).Suggest(context.Background(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(sg.Phrases, copied) {
+		t.Errorf("phrase %q copies a request from the first prompt and was kept", copied)
+	}
+}
+
+// earlierWinnerLLM answers the first phrase call with a phrase that copies nine
+// words of the fill of a cluster member the first prompt did not show but the
+// coverage feedback will (the feedback quotes the first members that no phrase
+// wins), and the retry with an answer that does not parse, so the first attempt
+// stays the winner.
+type earlierWinnerLLM struct {
+	members  []Member
+	calls    int
+	copied   string
+	feedback string
+}
+
+// CompleteJSON answers as described on earlierWinnerLLM.
+func (l *earlierWinnerLLM) CompleteJSON(_ context.Context, messages []Message) (string, error) {
+	l.calls++
+	if l.calls == 1 {
+		for _, m := range l.members[:min(5, len(l.members))] {
+			if strings.Contains(messages[1].Content, m.Text) {
+				continue
+			}
+			l.copied = strings.Join(strings.Fields(m.Text)[10:19], " ")
+			return `{"coherent":true,"tier":"SIMPLE","phrases":["` + l.copied + `"]}`, nil
+		}
+		return "", errors.New("earlierWinnerLLM: every early member was in the prompt")
+	}
+	l.feedback = messages[len(messages)-1].Content
+	return "not json", nil
+}
+
+// safeRetryPhrase is a phrase of the template's own wording that no request
+// copies, which wins no request the first attempt's phrase did not.
+const safeRetryPhrase = "please process"
+
+// safeRetryLLM answers the first phrase call as earlierWinnerLLM does (a phrase
+// copying a member the first prompt did not show but the coverage feedback will),
+// and the retry with safe, a phrase of the template's own wording.
+type safeRetryLLM struct {
+	earlierWinnerLLM
+	safe string
+}
+
+// CompleteJSON answers as described on safeRetryLLM.
+func (l *safeRetryLLM) CompleteJSON(ctx context.Context, messages []Message) (string, error) {
+	if l.calls == 0 {
+		return l.earlierWinnerLLM.CompleteJSON(ctx, messages)
+	}
+	l.calls++
+	l.feedback = messages[len(messages)-1].Content
+	return `{"coherent":true,"tier":"SIMPLE","phrases":["` + l.safe + `"]}`, nil
+}
+
+// TestSuggestRefiltersAnEarlierAttemptBeforeComparingTheRetry: when the retry
+// shows requests the first attempt's phrase copies, that attempt is checked again
+// before the retry's answer is compared with it, so a retry with a safe phrase
+// is chosen over an earlier attempt left with no phrase, even when the earlier
+// attempt's coverage, counted before the retry, was higher.
+func TestSuggestRefiltersAnEarlierAttemptBeforeComparingTheRetry(t *testing.T) {
+	rng := rand.New(rand.NewSource(43))
+	cl := clusterOf(t, templateRequests(30, rng), nil)
+	llm := &safeRetryLLM{earlierWinnerLLM: earlierWinnerLLM{members: cl.Members}, safe: safeRetryPhrase}
+	sg, err := NewSuggester(nil, testEmbedder, llm, Options{Representatives: 3, MinCoverage: 0.99, Tier: simpleTier()}).Suggest(context.Background(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if llm.copied == "" || !strings.Contains(llm.feedback, llm.copied) {
+		t.Fatalf("the retry feedback did not show the copied request (copied %q)", llm.copied)
+	}
+	if slices.Contains(sg.Phrases, llm.copied) {
+		t.Errorf("phrase %q copies a request shown in the retry feedback and was kept", llm.copied)
+	}
+	if !slices.Contains(sg.Phrases, safeRetryPhrase) {
+		t.Errorf("the retry's safe phrase was not chosen: phrases %v, attempts %d, leaked %v", sg.Phrases, sg.Attempts, sg.Leaked)
+	}
+}
+
+// TestSuggestEarlierWinnerIsRefilteredAgainstFeedbackRequests: when the first
+// attempt wins, its phrases are checked again against the requests the retry
+// feedback showed, so a phrase that copies one of them is not suggested.
+func TestSuggestEarlierWinnerIsRefilteredAgainstFeedbackRequests(t *testing.T) {
+	rng := rand.New(rand.NewSource(43))
+	cl := clusterOf(t, templateRequests(30, rng), nil)
+	llm := &earlierWinnerLLM{members: cl.Members}
+	sg, err := NewSuggester(nil, testEmbedder, llm, Options{Representatives: 3, Tier: simpleTier()}).Suggest(context.Background(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if llm.copied == "" || !strings.Contains(llm.feedback, llm.copied) {
+		t.Fatalf("the retry feedback did not show the copied request (copied %q)", llm.copied)
+	}
+	if slices.Contains(sg.Phrases, llm.copied) {
+		t.Errorf("phrase %q copies a request shown in the retry feedback and was kept from the first attempt", llm.copied)
+	}
+}

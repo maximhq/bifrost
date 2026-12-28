@@ -657,7 +657,7 @@ func (provider *MiniMaxProvider) Speech(ctx *schemas.BifrostContext, key schemas
 
 	var minimaxResp MiniMaxSpeechResponse
 	if err := sonic.Unmarshal(body, &minimaxResp); err != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewPayloadUnmarshalError(err, len(body)), jsonData, body, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 	bifrostResp, bifrostErr := ToBifrostSpeechResponse(&minimaxResp)
 	if bifrostErr != nil {
@@ -696,7 +696,7 @@ func (provider *MiniMaxProvider) SpeechStream(ctx *schemas.BifrostContext, postH
 		func(data []byte, ef schemas.BifrostResponseExtraFields) (*schemas.BifrostResponse, bool, *schemas.BifrostError) {
 			var chunk MiniMaxSpeechResponse
 			if err := sonic.Unmarshal(data, &chunk); err != nil {
-				return nil, false, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, false, providerUtils.NewPayloadUnmarshalError(err, len(data))
 			}
 			if bifrostErr := miniMaxBaseRespError(chunk.BaseResp); bifrostErr != nil {
 				return nil, true, bifrostErr
@@ -747,7 +747,7 @@ func (provider *MiniMaxProvider) Transcription(ctx *schemas.BifrostContext, key 
 	} else {
 		var minimaxResp MiniMaxTranscriptionResponse
 		if err := sonic.Unmarshal(respBody, &minimaxResp); err != nil {
-			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), nil, respBody, false, sendBackRawResponse, latency)
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewPayloadUnmarshalError(err, len(respBody)), nil, respBody, false, sendBackRawResponse, latency)
 		}
 		bifrostResp = ToBifrostTranscriptionResponse(&minimaxResp, minimaxReq.TimestampLevel)
 		rawResponse = minimaxResp
@@ -791,7 +791,7 @@ func (provider *MiniMaxProvider) TranscriptionStream(ctx *schemas.BifrostContext
 			}
 			var event MiniMaxTranscriptionStreamEvent
 			if err := sonic.Unmarshal(data, &event); err != nil {
-				return nil, false, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
+				return nil, false, providerUtils.NewPayloadUnmarshalError(err, len(data))
 			}
 			// The transcript is held until the done event; every delta, the final
 			// one included, is checked against the bound before it is kept.

@@ -24,6 +24,26 @@ func (e *GeminiStreamAPIError) Error() string {
 	return fmt.Sprintf("gemini api error: %d %s - %s", e.Err.Code, e.Err.Status, e.Err.Message)
 }
 
+// GeminiStreamUnstructuredAPIError is an error chunk of a Gemini stream whose
+// "error" value is not the structured error object: Detail is that value as text.
+type GeminiStreamUnstructuredAPIError struct {
+	Detail string
+}
+
+// Error returns the upstream's error value.
+func (e *GeminiStreamUnstructuredAPIError) Error() string {
+	return "gemini api error: " + e.Detail
+}
+
+// isGeminiStreamAPIError reports whether err is an error the upstream sent in the
+// stream (structured or not), told apart from a chunk that failed to decode by its
+// type, never by its text.
+func isGeminiStreamAPIError(err error) bool {
+	var structured *GeminiStreamAPIError
+	var unstructured *GeminiStreamUnstructuredAPIError
+	return errors.As(err, &structured) || errors.As(err, &unstructured)
+}
+
 // ApplyRetryInfo records the delay a google.rpc.RetryInfo error detail asks for as the
 // error's retry hint. It is Google's own answer for that error, so it replaces a hint read
 // from a retry header.

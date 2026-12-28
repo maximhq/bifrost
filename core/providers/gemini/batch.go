@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -331,16 +330,18 @@ func parseGeminiBatchResultsJSONL(body []byte, warnf func(string, ...any)) ([]sc
 
 		var resultLine GeminiBatchFileResultLine
 		if err := sonic.Unmarshal(line, &resultLine); err != nil {
+			// The parser's text quotes the line; the logged and returned error carry only its kind and length.
+			parseErr := providerUtils.PayloadParseError(err, len(line))
 			if warnf != nil {
-				warnf("gemini batch results file parse error: %s", strconv.QuoteToASCII(err.Error()))
+				warnf("gemini batch results file parse error: %v", parseErr)
 			}
-			return err
+			return parseErr
 		}
 
 		resultItem, err := geminiFileResultToBatchResultItem(resultLine, fmt.Sprintf("request-%d", sourceIndex))
 		if err != nil {
 			if warnf != nil {
-				warnf("gemini batch results file response parse error: %s", strconv.QuoteToASCII(err.Error()))
+				warnf("gemini batch results file response parse error: %v", err)
 			}
 			return err
 		}
@@ -351,6 +352,9 @@ func parseGeminiBatchResultsJSONL(body []byte, warnf func(string, ...any)) ([]sc
 	return results, parseResult.Errors
 }
 
+// geminiFileResultToBatchResultItem converts one line of a Gemini batch results file
+// into a batch result item. A response that fails to parse is reported through
+// PayloadParseError, which names the error's kind and the response length only.
 func geminiFileResultToBatchResultItem(resultLine GeminiBatchFileResultLine, fallbackID string) (schemas.BatchResultItem, error) {
 	customID := resultLine.CustomID
 	if customID == "" {
@@ -373,7 +377,7 @@ func geminiFileResultToBatchResultItem(resultLine GeminiBatchFileResultLine, fal
 
 	var envelope GeminiFileResponseLine
 	if err := sonic.Unmarshal(resultLine.Response, &envelope); err != nil {
-		return item, err
+		return item, providerUtils.PayloadParseError(err, len(resultLine.Response))
 	}
 	if envelope.StatusCode != 0 || envelope.Body != nil {
 		item.Response = &schemas.BatchResultResponse{
@@ -385,7 +389,7 @@ func geminiFileResultToBatchResultItem(resultLine GeminiBatchFileResultLine, fal
 
 	var native GenerateContentResponse
 	if err := sonic.Unmarshal(resultLine.Response, &native); err != nil {
-		return item, err
+		return item, providerUtils.PayloadParseError(err, len(resultLine.Response))
 	}
 	item.Response = &schemas.BatchResultResponse{
 		StatusCode: http.StatusOK,

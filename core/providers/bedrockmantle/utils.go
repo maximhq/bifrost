@@ -86,7 +86,7 @@ func dsmlChunkDecoder(f *bedrock.DSMLStreamFilter) func([]byte, *schemas.Bifrost
 	}
 	return func(body []byte, resp *schemas.BifrostChatResponse, _ []byte, _, _ bool) (interface{}, interface{}, *schemas.BifrostError) {
 		if err := sonic.Unmarshal(body, resp); err != nil {
-			return nil, nil, providerUtils.NewBifrostOperationError("failed to parse stream response", err)
+			return nil, nil, providerUtils.NewBifrostOperationError("failed to parse stream response", providerUtils.PayloadParseError(err, len(body)))
 		}
 		f.FilterChatChunk(resp)
 		return nil, nil, nil
