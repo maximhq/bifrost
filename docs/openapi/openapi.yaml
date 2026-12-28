@@ -151,6 +151,8 @@ tags:
     description: Model routers, their phrase suggestions, and the exemplar generations their classifiers keep
   - name: Logging
     description: Log search and management endpoints
+  - name: Cluster
+    description: Usage sync and governance diagnostics across the gateway cluster
   - name: Cache
     description: Cache management endpoints
   - name: Vault
@@ -1212,6 +1214,28 @@ paths:
   /api/circuit-breaker/state:
     $ref: "./paths/management/circuitbreaker.yaml#/circuit-breaker-state"
 
+  # Cluster (Enterprise)
+  /api/cluster/governance-usage-sync:
+    $ref: "./paths/management/cluster.yaml#/governance-usage-sync"
+  /api/cluster/governance-usage-sync/start:
+    $ref: "./paths/management/cluster.yaml#/governance-usage-sync-start"
+  /api/cluster/governance-usage-sync/abort:
+    $ref: "./paths/management/cluster.yaml#/governance-usage-sync-abort"
+  /api/cluster/governance-usage-sync/acknowledge:
+    $ref: "./paths/management/cluster.yaml#/governance-usage-sync-acknowledge"
+  /api/cluster/governance-diagnostics:
+    $ref: "./paths/management/cluster.yaml#/governance-diagnostics"
+  /api/cluster/governance-diagnostics/preflight:
+    $ref: "./paths/management/cluster.yaml#/governance-diagnostics-preflight"
+  /api/cluster/governance-diagnostics/start:
+    $ref: "./paths/management/cluster.yaml#/governance-diagnostics-start"
+  /api/cluster/governance-diagnostics/{id}/download:
+    $ref: "./paths/management/cluster.yaml#/governance-diagnostics-download"
+  /api/cluster/governance-diagnostics/{id}/acknowledge:
+    $ref: "./paths/management/cluster.yaml#/governance-diagnostics-acknowledge"
+  /api/cluster/governance-diagnostics/{id}/cancel:
+    $ref: "./paths/management/cluster.yaml#/governance-diagnostics-cancel"
+
   # Adaptive Routing (Enterprise)
   /api/adaptive-routing/config:
     $ref: "./paths/management/adaptiverouting.yaml#/adaptive-routing-config"
@@ -1237,6 +1261,12 @@ paths:
     $ref: "./paths/management/routing.yaml#/complexity-suggestion-run-cancel"
   /api/routing/model-routers/{router_id}/suggestions/impact:
     $ref: "./paths/management/routing.yaml#/complexity-suggestion-impact"
+  /api/routing/model-routers/{router_id}/suggestions/impact-examples:
+    $ref: "./paths/management/routing.yaml#/complexity-impact-checks"
+  /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}:
+    $ref: "./paths/management/routing.yaml#/complexity-impact-check"
+  /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}/cancel:
+    $ref: "./paths/management/routing.yaml#/complexity-impact-check-cancel"
   /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}:
     $ref: "./paths/management/routing.yaml#/complexity-suggestion"
   /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}/status:

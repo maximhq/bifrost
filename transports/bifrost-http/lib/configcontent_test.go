@@ -49,7 +49,7 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 // loads. With a config store every kind does, through the database. Without one only providers,
 // governance and plugins reach the live store, routing rules excepted, and MCP clients, virtual MCPs,
 // webhooks, agents, relays, model routers and routing rules are skipped as their loaders have
-// always done. Datasheet overrides and feature flags are tables their owners fill in both modes,
+// always done. Datasheet overrides and the feature flags it pins are tables their owners fill in both modes,
 // read through the model catalog and the feature flag store. It also pins that the boot struct is
 // gone once LoadConfig returns and that the settings load as live-store records in both modes: the
 // client settings config.json declares and the framework defaults. A change to what a mode loads

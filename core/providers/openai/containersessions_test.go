@@ -389,3 +389,61 @@ func TestResponsesToolPricingContext(t *testing.T) {
 	assert.Nil(t, ResponsesToolPricingContext([]byte(`{"model":"gpt-6.1-sol","input":"hello"}`)))
 	assert.Nil(t, ResponsesToolPricingContext([]byte(`not json`)))
 }
+
+// backgroundToolRequest is a background create with an auto code interpreter container and an image tool.
+func backgroundToolRequest() *schemas.BifrostResponsesRequest {
+	req := containerSessionsRequest4g()
+	req.Params.Background = schemas.Ptr(true)
+	req.Params.Tools = append(req.Params.Tools, schemas.ResponsesTool{
+		Type:                         schemas.ResponsesToolTypeImageGeneration,
+		ResponsesToolImageGeneration: &schemas.ResponsesToolImageGeneration{Model: schemas.Ptr("gpt-image-1-mini")},
+	})
+	return req
+}
+
+// A background stream that breaks leaves its response running, and the response is priced later
+// from a read that carries no request. The stream hands the response over and keeps the same tool
+// settings a unary background create keeps, and those settings price the finished response's new
+// container and its image tool as the whole request would.
+func TestResponsesStream_BackgroundRunCarriesServerToolInputs(t *testing.T) {
+	const queued = `{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"output":[]}`
+	unary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(queued))
+	}))
+	defer unary.Close()
+	unaryCtx := newStreamTestContext()
+	unaryCtx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+	_, bifrostErr := newStreamTestProvider(unary.URL).Responses(unaryCtx, testKey(), backgroundToolRequest())
+	require.Nil(t, bifrostErr)
+	unaryKept, _ := unaryCtx.Value(schemas.BifrostContextKeyResponsesToolPricingContext).(string)
+	require.NotEmpty(t, unaryKept, "a unary background create keeps its tool settings")
+
+	server := truncatingSSEServer(t, "event: response.created\n"+
+		`data: {"type":"response.created","sequence_number":0,"response":`+queued+`}`+"\n\n")
+	defer server.Close()
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+
+	stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, passthroughPostHook, nil, testKey(), backgroundToolRequest())
+	require.Nil(t, bifrostErr)
+	chunks := collectChunks(t, stream)
+	require.NotEmpty(t, chunks)
+	last := chunks[len(chunks)-1].BifrostError
+	require.NotNil(t, last)
+	require.NotNil(t, last.ExtraFields.ProviderJob, "the error that ends the stream reports the response it started")
+	kept, _ := ctx.Value(schemas.BifrostContextKeyResponsesToolPricingContext).(string)
+	assert.Equal(t, unaryKept, kept, "the stream keeps the tool settings a unary background create keeps")
+
+	var code schemas.BifrostResponsesResponse
+	require.NoError(t, sonic.Unmarshal([]byte(codeInterpreterResponse), &code))
+	RecordResponsesServerToolUsage(&code, []byte(kept))
+	require.NotNil(t, code.Usage.ToolUsage)
+	assert.Equal(t, map[string]int{"4g": 1}, code.Usage.ToolUsage.ContainerSessions)
+
+	var image schemas.BifrostResponsesResponse
+	require.NoError(t, sonic.Unmarshal([]byte(imageToolResponse), &image))
+	RecordResponsesServerToolUsage(&image, []byte(kept))
+	require.NotNil(t, image.Usage.ToolUsage)
+	assert.Equal(t, "gpt-image-1-mini", image.Usage.ToolUsage.ImageGenModel)
+}

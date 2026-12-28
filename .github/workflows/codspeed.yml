@@ -33,6 +33,8 @@ concurrency:
 
 jobs:
   benchmarks:
+    # Fork pull requests are skipped: these checks run for branches of this repository only.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
     name: Benchmarks (${{ matrix.name }})
     # Pull requests from outside contributors (forks, or authors who are not members
     # or owners of maximhq) cannot get a runner until @maximhq/bifrost-admin approves
@@ -47,7 +49,7 @@ jobs:
     timeout-minutes: 45
 
     env:
-      # The modules declare go 1.27.4; keep the toolchain resolution identical to
+      # The modules declare go 1.27.5; keep the toolchain resolution identical to
       # the test workflows rather than depending on the runner image default.
       GOTOOLCHAIN: auto
 
@@ -110,7 +112,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache-dependency-path: |
             core/go.sum
             framework/go.sum

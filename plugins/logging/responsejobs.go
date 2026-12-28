@@ -56,6 +56,25 @@ func (p *LoggerPlugin) handleResponseJob(ctx *schemas.BifrostContext, entry *log
 	p.accountResponseJob(entry, resp)
 }
 
+// recordInterruptedResponse records a background response whose create stream ended in an error
+// while the response was still queued or running. The response goes on without the stream, so it
+// is recorded the way handleResponseJob records a unary background create, with the tool settings
+// and key alias the create resolved, and is settled once when a read or the sweeper finds it
+// finished. The stream's own row charges nothing for it.
+//
+// An error that carries usage of its own was charged from that usage, as a create that answers
+// with usage is, and the response is left alone: settling it as well would charge it twice.
+func (p *LoggerPlugin) recordInterruptedResponse(ctx *schemas.BifrostContext, entry *logstore.Log, run *schemas.BifrostPassthroughJob, bifrostErr *schemas.BifrostError) {
+	if !run.Created || !jobaccounting.IsPendingResponseStatus(run.Status) {
+		return
+	}
+	if billed := bifrostErr.ExtraFields.BilledUsage; billed != nil && (billed.TotalTokens > 0 || billed.PromptTokens > 0 || billed.CompletionTokens > 0) {
+		return
+	}
+	toolPricing, _ := ctx.Value(schemas.BifrostContextKeyResponsesToolPricingContext).(string)
+	p.recordResponseJob(entry, run.ID, run.Status, jobaccounting.ResponseJobParams(toolPricing, bifrostErr.ExtraFields.RoutingInfo))
+}
+
 // recordResponseJob persists the coordination row for a background response at its create, with
 // everything settlement needs: the model to price at, the key to read it back with, who and
 // which limits to charge, and the tool settings its price depends on.
