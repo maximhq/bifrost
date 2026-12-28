@@ -484,7 +484,10 @@ When only `region` is set, Bifrost inherits credentials from the AWS SDK default
 - A raw request body whose S3 locations cannot be read (empty, not JSON, or nested deeper than 128 levels) is refused with a 403, unless the key lists no buckets and sets `allow_any_bucket`.
 - When several keys could serve a request, Bifrost picks only among the keys that allow every location it names, read the same way as when the request is sent. A request pinned to one key is checked on that key.
 - Tool schemas and arguments, tool-result JSON, inline rerank documents and maps keyed by names the caller picks (`requestMetadata`, `promptVariables`, agent session attributes) are data, so an entry in them named like `s3Uri` is not checked. Image and document sources inside a tool result are still checked.
-- Requests without a virtual key (direct keys, no governance) keep the old behavior.
+- Who is limited: on a key that lists buckets, file and batch operations are limited for every caller. S3 locations inside a request body (Converse, Nova embeddings, rerank, the InvokeAgent passthrough) are checked only for virtual-key requests; a request without a virtual key (direct keys, no governance) keeps the old behavior for them.
+- The inline batch input (the `requests` of a batch create with no `input_file_id`) is uploaded with the key's own identity, its `role_arn` included, so that role needs `s3:PutObject` on the bucket. The upload goes to the key's S3 endpoint when it sets one, else to the public S3 host of the key's region, and is sent once: a failed upload (a network error or any error status) fails the batch create request with that error, and nothing is submitted. An S3 endpoint set only in an AWS shared config profile or in the environment is not read: set it on the key.
+- Upgrading: after the upgrade, a virtual-key request that names a bucket on a key with no list gets a 403 until the key lists the bucket or sets `allow_any_bucket`. Both are set through `config.json` or the API.
+- In a cluster, upgrade every node before relying on the refusal: a node on an older version accepts any bucket.
 
 ```json
 {

@@ -1191,7 +1191,8 @@ type S3BucketConfig struct {
 // A virtual-key caller may name only the S3 locations a key allows: a listed bucket (inside its
 // prefix when one is set). A key that lists no buckets allows none of them unless AllowAnyBucket
 // is set, which restores the old behavior of accepting any bucket the key's credentials reach.
-// AllowAnyBucket never widens a key that lists buckets.
+// AllowAnyBucket never widens a key that lists buckets. On a key that lists buckets, file and batch
+// operations are limited for every caller; locations inside a request body only for virtual-key callers.
 type BatchS3Config struct {
 	Buckets        []S3BucketConfig `json:"buckets,omitempty"`          // List of S3 bucket configurations
 	AllowAnyBucket bool             `json:"allow_any_bucket,omitempty"` // With no buckets listed, let virtual-key callers name any bucket

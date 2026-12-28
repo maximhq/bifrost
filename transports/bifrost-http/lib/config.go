@@ -10943,7 +10943,7 @@ func bedrockKeysRefusingCallerBuckets(providers map[schemas.ModelProvider]config
 			continue
 		}
 		sort.Strings(names)
-		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in batch_s3_config: virtual-key requests that name an S3 location with these keys are refused; list the buckets in batch_s3_config.buckets, or set batch_s3_config.allow_any_bucket to accept any bucket", provider, strings.Join(names, ", ")))
+		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in batch_s3_config: virtual-key requests that name an S3 location with these keys are refused; list the buckets in batch_s3_config.buckets, or set batch_s3_config.allow_any_bucket to accept any bucket (both through config.json or the API)", provider, strings.Join(names, ", ")))
 	}
 	sort.Strings(lines)
 	return lines
