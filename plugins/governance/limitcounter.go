@@ -41,7 +41,7 @@ type CounterState struct {
 	Start      int64 // when the period began, in Unix nanoseconds
 	ResetAt    int64 // when the usage was last cleared, by its period's end or a Reset Usage, in Unix nanoseconds; 0 when it never was
 	// PeriodsFrom is when the rolling periods are counted from, in Unix nanoseconds: 0 for the window's creation,
-	// set for a consumer that brought its own schedule. Nothing here changes it.
+	// set for a consumer that brought its own schedule. It comes from the saved row and nothing here changes it.
 	PeriodsFrom int64
 }
 

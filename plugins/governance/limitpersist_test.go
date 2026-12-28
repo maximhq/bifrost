@@ -1,0 +1,490 @@
+package governance
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// counterDB is a config store that is only a database, for saving and loading counters.
+type counterDB struct {
+	configstore.ConfigStore
+	db *gorm.DB
+}
+
+// DB returns the database.
+func (c counterDB) DB() *gorm.DB { return c.db }
+
+// ExecuteTransaction runs fn in a transaction.
+func (c counterDB) ExecuteTransaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	return c.db.WithContext(ctx).Transaction(fn)
+}
+
+// onCounterDatabases runs test on SQLite and on Postgres, each with a store that holds one limit with a
+// ten-minute window "w", created 25 minutes ago, and saves its counters to that database.
+func onCounterDatabases(t *testing.T, test func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB)) {
+	setup := func(t *testing.T, open func(store *LocalGovernanceStore) *gorm.DB) {
+		store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{}, nil, nil)
+		require.NoError(t, err)
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{
+			ID: "w", ResetPeriod: "10m", MaxCost: schemas.Ptr(5.0), CreatedAt: time.Now().Add(-25 * time.Minute).Truncate(time.Microsecond),
+		})
+		store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Time{}, true })
+		db := open(store)
+		store.configStore = counterDB{db: db}
+		test(t, store, db)
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		setup(t, func(store *LocalGovernanceStore) *gorm.DB { return harnessDB(t, store) })
+	})
+	t.Run("postgres", func(t *testing.T) {
+		db := openDumpGuardPostgres(t)
+		require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimitCounter{}))
+		setup(t, func(*LocalGovernanceStore) *gorm.DB { return db })
+	})
+}
+
+// saveCounters runs one save of every counter, as the tracker does.
+func saveCounters(t *testing.T, store *LocalGovernanceStore, remote RemoteUsage) {
+	t.Helper()
+	require.NoError(t, store.GetLimitCounterDumper(t.Context(), remote)(t.Context()))
+}
+
+// restart forgets every counter and loads the saved ones, as a node that starts again does.
+func restart(t *testing.T, store *LocalGovernanceStore) {
+	t.Helper()
+	store.limitCounters.Flush()
+	require.NoError(t, store.loadLimitCounters(t.Context()))
+}
+
+// A node that starts again counts on from what was saved: every consumer's usage, the period it belongs to
+// and when it was last cleared, and it refuses what was spent before. The v2 IDs on a row stay.
+func TestSavedCountersSurviveARestart(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		owner, held := schemas.Limit{ID: "l"}, schemas.Limit{ID: "l", ConsumerType: "consumer", ConsumerID: "a"}
+		require.NoError(t, db.Create(&configstoreTables.TableLimitCounter{WindowID: "w", ConsumerType: "consumer", ConsumerID: "a", V2BudgetID: schemas.Ptr("b-old")}).Error)
+		require.NoError(t, db.Create(&configstoreTables.TableLimitCounter{WindowID: "gone", Cost: 9}).Error)
+
+		store.ChargeLimits(t.Context(), []schemas.Limit{owner}, CounterUsage{Cost: 1.25, Tokens: 10, Requests: 1})
+		store.ChargeLimits(t.Context(), []schemas.Limit{held}, CounterUsage{Cost: 5, Tokens: 1 << 60, Requests: 2})
+		ownerState, heldState := counterOf(t, store, "w", owner.Ref()), counterOf(t, store, "w", held.Ref())
+		saveCounters(t, store, nil)
+		restart(t, store)
+
+		require.Equal(t, ownerState, counterOf(t, store, "w", owner.Ref()))
+		require.Equal(t, heldState, counterOf(t, store, "w", held.Ref()))
+		require.Equal(t, 2, store.limitCounters.Len(), "a counter whose window is gone is not loaded")
+		decision, err := store.CheckLimits(t.Context(), []schemas.Limit{held}, nil)
+		require.Error(t, err)
+		require.Equal(t, DecisionBudgetExceeded, decision)
+		var row configstoreTables.TableLimitCounter
+		require.NoError(t, db.Where("consumer_id = ?", "a").Take(&row).Error)
+		require.Equal(t, "b-old", *row.V2BudgetID)
+
+		// What other nodes counted is saved with this node's usage, and is not added to what it holds.
+		store.ChargeLimits(t.Context(), []schemas.Limit{owner}, CounterUsage{Cost: 1})
+		saveCounters(t, store, func(key CounterKey) CounterUsage {
+			if !schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
+				return CounterUsage{}
+			}
+			return CounterUsage{Cost: 0.5, Tokens: 5, Requests: 3}
+		})
+		require.Equal(t, 2.25, counterOf(t, store, "w", owner.Ref()).TotalUsage.Cost)
+		var saved configstoreTables.TableLimitCounter
+		require.NoError(t, db.Where("window_id = ? AND consumer_id = ''", "w").Take(&saved).Error)
+		require.Equal(t, CounterUsage{Cost: 2.75, Tokens: 15, Requests: 4}, CounterUsage{Cost: saved.Cost, Tokens: saved.Tokens, Requests: saved.Requests})
+	})
+}
+
+// A save never brings back usage that a later period or a later clear has replaced, and rewrites the
+// usage it shares the last clear with the row whichever way it moved, also when the window's period was made longer
+// and so began earlier.
+func TestASaveKeepsTheLaterPeriodAndTheLaterClear(t *testing.T) {
+	start := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time { return schemas.Ptr(start.Add(d)) }
+	row := func(cost float64, windowStart, clearedAt *time.Time) configstoreTables.TableLimitCounter {
+		return configstoreTables.TableLimitCounter{WindowID: "w", Cost: cost, Tokens: int64(cost), WindowStart: windowStart, UsageResetAt: clearedAt}
+	}
+	for _, tc := range []struct {
+		name         string
+		saved, write configstoreTables.TableLimitCounter
+		written      bool
+	}{
+		{"the same period, more usage", row(3, at(0), at(0)), row(4, at(0), at(0)), true},
+		{"the same period, less usage", row(3, at(0), at(0)), row(2, at(0), at(0)), true},
+		{"a later period", row(3, at(0), at(0)), row(1, at(time.Hour), at(time.Hour)), true},
+		{"a period later by half a second", row(3, at(0), at(0)), row(1, at(500*time.Millisecond), at(500*time.Millisecond)), true},
+		{"an earlier period", row(1, at(time.Hour), at(time.Hour)), row(3, at(0), at(0)), false},
+		{"a period earlier by half a second", row(1, at(500*time.Millisecond), at(500*time.Millisecond)), row(3, at(0), at(0)), false},
+		{"a longer period that began earlier, cleared at the same time", row(1, at(time.Hour), at(time.Hour)), row(3, at(0), at(time.Hour)), true},
+		{"a longer period that began earlier, never cleared", row(1, at(time.Hour), nil), row(3, at(0), nil), true},
+		{"the same period, cleared later", row(3, at(0), at(0)), row(1, at(0), at(time.Minute)), true},
+		{"the same period, cleared earlier", row(1, at(0), at(time.Minute)), row(3, at(0), at(0)), false},
+		{"a clear the capture does not know", row(1, at(0), at(time.Minute)), row(3, at(0), nil), false},
+		{"a row that knows no period", row(1, nil, nil), row(3, at(0), nil), true},
+		{"a first clear", row(1, at(0), nil), row(0, at(0), at(time.Minute)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+				require.NoError(t, db.Create(&tc.saved).Error)
+				require.NoError(t, store.writeLimitCounters(t.Context(), []configstoreTables.TableLimitCounter{tc.write}))
+				want := tc.saved
+				if tc.written {
+					want = tc.write
+				}
+				var got configstoreTables.TableLimitCounter
+				require.NoError(t, db.Take(&got).Error)
+				require.Equal(t, want.Cost, got.Cost)
+				require.Equal(t, want.Tokens, got.Tokens)
+				for _, pair := range [][2]*time.Time{{want.WindowStart, got.WindowStart}, {want.UsageResetAt, got.UsageResetAt}} {
+					require.Equal(t, pair[0] == nil, pair[1] == nil)
+					if pair[0] != nil {
+						require.True(t, pair[0].Equal(*pair[1]), "%s, got %s", pair[0], pair[1])
+					}
+				}
+			})
+		})
+	}
+}
+
+// Saving and loading go through every batch and page, and an unchanged counter keeps its row as it is.
+func TestCountersAreSavedAndLoadedInBatches(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		const consumers = counterPageSize + 7
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		for i := range consumers {
+			key := CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: time.Duration(i).String()}
+			holdCounter(store, key, CounterState{TotalUsage: CounterUsage{Requests: int64(i)}, Start: unixNanos(now)})
+		}
+		saveCounters(t, store, nil)
+		version := func() (v string) {
+			if db.Dialector.Name() == "postgres" {
+				require.NoError(t, db.Table("governance_limit_counters").Select("max(xmin::text::bigint)::text").Scan(&v).Error)
+			}
+			return v
+		}
+		before := version()
+		saveCounters(t, store, nil)
+		require.Equal(t, before, version(), "a second save of the same usage writes no row")
+		restart(t, store)
+		require.Equal(t, consumers, store.limitCounters.Len())
+		for _, i := range []int{0, dumpBatchSize, counterPageSize, consumers - 1} {
+			require.Equal(t, int64(i), counterOf(t, store, "w", schemas.LimitRef{ConsumerType: "consumer", ConsumerID: time.Duration(i).String()}).TotalUsage.Requests)
+		}
+	})
+}
+
+// A store that cannot read the saved counters does not start: at zero, its first save would write over
+// the usage already spent.
+func TestAStoreThatCannotReadItsCountersDoesNotStart(t *testing.T) {
+	h, err := openLiveHarness(t, nil, &configstore.GovernanceConfig{}, nil)
+	require.NoError(t, err)
+	db := h.configStore.DB()
+	store, err := NewLocalGovernanceStore(t.Context(), NewMockLogger(), h.configStore, h.live, nil)
+	require.NoError(t, err)
+	store.Close()
+	require.NoError(t, db.Migrator().DropTable(&configstoreTables.TableLimitCounter{}))
+	_, err = NewLocalGovernanceStore(t.Context(), NewMockLogger(), h.configStore, h.live, nil)
+	require.ErrorContains(t, err, "failed to load limit counters")
+}
+
+// The tracker saves counters on every cycle, and once more on shutdown for what was charged since.
+func TestTheTrackerSavesCountersEveryCycleAndOnShutdown(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		if db.Dialector.Name() == "sqlite" {
+			full, _ := harnessDBs.Load(store.live)
+			store.configStore = full.(configstore.ConfigStore)
+		}
+		saved := func() float64 {
+			var row configstoreTables.TableLimitCounter
+			require.NoError(t, db.Where("window_id = ?", "w").Take(&row).Error)
+			return row.Cost
+		}
+		tracker := NewUsageTracker(t.Context(), store, nil, nil, NewMockLogger())
+		store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, CounterUsage{Cost: 1})
+		tracker.resetExpiredCounters(t.Context())
+		require.Equal(t, 1.0, saved())
+		store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, CounterUsage{Cost: 1})
+		require.NoError(t, tracker.Cleanup())
+		require.Equal(t, 2.0, saved())
+	})
+}
+
+// hookedCounterDB is a counterDB that calls inTx inside each transaction, after its writes and before its
+// commit, and makes the transaction return what inTx does.
+type hookedCounterDB struct {
+	counterDB
+	inTx func() error
+}
+
+// ExecuteTransaction runs fn, then inTx, in one transaction.
+func (c hookedCounterDB) ExecuteTransaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return c.inTx()
+	})
+}
+
+// onPostgresCounters runs test on Postgres with a store that holds the counters of window "w" for these
+// consumers, each with a cost of 1 used and saved.
+func onPostgresCounters(t *testing.T, consumers []string, test func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB)) {
+	db := openDumpGuardPostgres(t)
+	require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimit{}, &configstoreTables.TableLimitWindow{}, &configstoreTables.TableLimitCounter{}))
+	store := counterStoreOn(t, db)
+	now := unixNanos(time.Now().UTC().Truncate(time.Microsecond))
+	for _, id := range consumers {
+		holdCounter(store, CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: id}, CounterState{TotalUsage: CounterUsage{Cost: 1}, Start: now, ResetAt: now})
+	}
+	saveCounters(t, store, nil)
+	test(t, store, db)
+}
+
+// counterStoreOn is a store that holds a limit with a one-day window "w" and saves its counters to db, as
+// one node of a cluster does.
+func counterStoreOn(t *testing.T, db *gorm.DB) *LocalGovernanceStore {
+	t.Helper()
+	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{}, nil, nil)
+	require.NoError(t, err)
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0), CreatedAt: time.Now().Add(-time.Hour)})
+	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Time{}, true })
+	store.configStore = counterDB{db: db}
+	return store
+}
+
+// A save locks the rows it changes and no others: a row that already holds what the save would write stays
+// free for other writers until the save commits, whoever counted the usage of the rows beside it.
+func TestASaveLocksOnlyTheCountersItChangesOnPostgres(t *testing.T) {
+	key := func(id string) CounterKey { return CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: id} }
+	all := []string{"a", "b", "c", "d"}
+	for name, tc := range map[string]struct {
+		change  func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB)
+		remote  RemoteUsage
+		changed []string
+	}{
+		"nothing changed": {},
+		"this node charged a consumer": {
+			change: func(t *testing.T, store *LocalGovernanceStore, _ *gorm.DB) {
+				store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l", ConsumerType: "consumer", ConsumerID: "b"}}, CounterUsage{Cost: 1})
+			},
+			changed: []string{"b"},
+		},
+		"only another node charged a consumer": {
+			remote: func(key CounterKey) CounterUsage {
+				if key.ConsumerID == "c" {
+					return CounterUsage{Cost: 1}
+				}
+				return CounterUsage{}
+			},
+			changed: []string{"c"},
+		},
+		"another node wrote a row this node did not charge": {
+			change: func(t *testing.T, _ *LocalGovernanceStore, db *gorm.DB) {
+				require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Where("consumer_id = ?", "d").UpdateColumn("cost", 0.5).Error)
+			},
+			changed: []string{"d"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onPostgresCounters(t, all, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+				if tc.change != nil {
+					tc.change(t, store, db)
+				}
+				locked := []string{}
+				store.configStore = hookedCounterDB{counterDB: counterDB{db: db}, inTx: func() error {
+					var free []string
+					// Another connection, which skips every row the open save has locked.
+					if err := db.Model(&configstoreTables.TableLimitCounter{}).Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Pluck("consumer_id", &free).Error; err != nil {
+						return err
+					}
+					for _, id := range all {
+						if !slices.Contains(free, id) {
+							locked = append(locked, id)
+						}
+					}
+					return nil
+				}}
+				saveCounters(t, store, tc.remote)
+				require.ElementsMatch(t, tc.changed, locked, "the counters the save locked")
+				var rows []configstoreTables.TableLimitCounter
+				require.NoError(t, db.Find(&rows).Error)
+				for _, row := range rows {
+					want := counterOf(t, store, "w", schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: row.ConsumerID}).TotalUsage.Cost
+					if tc.remote != nil {
+						want += tc.remote(key(row.ConsumerID)).Cost
+					}
+					require.Equal(t, want, row.Cost, "the saved usage of %s", row.ConsumerID)
+				}
+			})
+		})
+	}
+}
+
+// Two nodes that save the same counters at once wait for each other and never deadlock: both take the rows in
+// one order. A lock on the middle row makes both hold rows before either can go on.
+func TestWritersOfTheSameCountersDoNotDeadlockOnPostgres(t *testing.T) {
+	const consumers = 100
+	ids := make([]string, consumers)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("c-%03d", i)
+	}
+	key := func(id string) CounterKey {
+		return CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: id}
+	}
+	for name, second := range map[string]func(t *testing.T, store *LocalGovernanceStore) func(context.Context) error{
+		"another node's save": func(t *testing.T, store *LocalGovernanceStore) func(context.Context) error {
+			for _, id := range ids {
+				holdCounter(store, key(id), CounterState{TotalUsage: CounterUsage{Cost: 3}, Start: unixNanos(time.Now()), ResetAt: unixNanos(time.Now())})
+			}
+			return store.GetLimitCounterDumper(t.Context(), nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openDumpGuardPostgres(t)
+			require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimit{}, &configstoreTables.TableLimitWindow{}, &configstoreTables.TableLimitCounter{}))
+			old := time.Now().Add(-time.Hour).UTC()
+			// Consumers come and go in any order, so the rows do not lie in the order of their keys.
+			for _, id := range slices.Backward(ids) {
+				require.NoError(t, db.Create(&configstoreTables.TableLimitCounter{WindowID: "w", ConsumerType: "consumer", ConsumerID: id, Cost: 1, WindowStart: &old, UsageResetAt: &old}).Error)
+			}
+			require.NoError(t, db.Exec("ANALYZE governance_limit_counters").Error)
+			saver, other := counterStoreOn(t, db), counterStoreOn(t, db)
+			for _, id := range ids {
+				holdCounter(saver, key(id), CounterState{TotalUsage: CounterUsage{Cost: 2}, Start: unixNanos(time.Now()), ResetAt: unixNanos(time.Now())})
+			}
+			// writeLimitCounters skips a deadlock it met, so the transaction's own result is what tells.
+			results := &txResults{counterDB: counterDB{db: db}}
+			saver.configStore = results
+			save, write := saver.GetLimitCounterDumper(t.Context(), nil), second(t, other)
+
+			blocker := db.Begin()
+			require.NoError(t, blocker.Error)
+			defer blocker.Rollback()
+			var row configstoreTables.TableLimitCounter
+			require.NoError(t, blocker.Clauses(clause.Locking{Strength: "UPDATE"}).Where("consumer_id = ?", ids[consumers/2]).Take(&row).Error)
+			waiting := func(n int64) {
+				t.Helper()
+				require.Eventually(t, func() bool {
+					var got int64
+					err := db.Table("pg_stat_activity").Where("datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%governance_limit_counters%'").Count(&got).Error
+					return err == nil && got == n
+				}, 10*time.Second, 5*time.Millisecond, "%d writers never waited", n)
+			}
+			saved, written := make(chan error, 1), make(chan error, 1)
+			go func() { saved <- save(t.Context()) }()
+			waiting(1)
+			go func() { written <- write(t.Context()) }()
+			waiting(2)
+			require.NoError(t, blocker.Rollback().Error)
+			require.NoError(t, <-saved)
+			require.NoError(t, <-written)
+			require.Zero(t, results.deadlocks.Load(), "the save was the one Postgres ended")
+		})
+	}
+}
+
+// txResults is a counterDB that counts the transactions a deadlock ended.
+type txResults struct {
+	counterDB
+	deadlocks atomic.Int64
+}
+
+// ExecuteTransaction runs fn in a transaction and counts a deadlock.
+func (c *txResults) ExecuteTransaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	err := c.counterDB.ExecuteTransaction(ctx, fn)
+	if isDumpDeadlock(err) {
+		c.deadlocks.Add(1)
+	}
+	return err
+}
+
+// A chunk whose transaction fails is saved by the next save although nothing was charged since. A deadlock
+// ends only its own chunk and is not an error; any other failure is returned.
+func TestASaveThatFailedIsRepeatedByTheNext(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail  error
+		saved int64
+	}{
+		"a deadlock":      {fail: &pgconn.PgError{Code: "40P01"}, saved: 1},
+		"a lost database": {fail: errors.New("connection reset")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+				now := unixNanos(time.Now().UTC().Truncate(time.Microsecond))
+				for i := range dumpBatchSize + 1 {
+					holdCounter(store, CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: fmt.Sprintf("c-%04d", i)}, CounterState{TotalUsage: CounterUsage{Cost: 1}, Start: now, ResetAt: now})
+				}
+				rows := func() (n int64) {
+					require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Where("cost = 1").Count(&n).Error)
+					return n
+				}
+				failed := false
+				store.configStore = hookedCounterDB{counterDB: counterDB{db: db}, inTx: func() error {
+					if failed {
+						return nil
+					}
+					failed = true
+					return tc.fail
+				}}
+				err := store.GetLimitCounterDumper(t.Context(), nil)(t.Context())
+				if tc.saved > 0 {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, tc.fail)
+				}
+				require.Equal(t, tc.saved, rows())
+				saveCounters(t, store, nil)
+				require.EqualValues(t, dumpBatchSize+1, rows())
+			})
+		})
+	}
+}
+
+// A counter nothing was charged to since the last save is not written again: its row holds what the save
+// would write, whatever the precision and the zone its instants come back in. The smallest change a row can
+// hold is written.
+func TestAnIdleCounterIsNotWrittenAgain(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	at := func(nanos int) int64 { return unixNanos(now) + int64(nanos) }
+	usage := CounterUsage{Cost: 0.1 + 0.2, Tokens: 1<<60 + 1, Requests: 3}
+	for name, st := range map[string]CounterState{
+		"whole seconds":            {TotalUsage: usage, Start: at(0), ResetAt: at(0)},
+		"nanoseconds":              {TotalUsage: usage, Start: at(123_456_789), ResetAt: at(123_456_789)},
+		"just below a microsecond": {TotalUsage: usage, Start: at(999_999_999), ResetAt: at(1_999)},
+		"never cleared":            {TotalUsage: usage, Start: at(1)},
+		"no usage":                 {Start: at(1), ResetAt: at(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+				key := CounterKey{WindowID: "w", ConsumerType: "consumer", ConsumerID: "a"}
+				holdCounter(store, key, st)
+				saveCounters(t, store, nil)
+				writes := 0
+				store.configStore = hookedCounterDB{counterDB: counterDB{db: db}, inTx: func() error { writes++; return nil }}
+				saveCounters(t, store, nil)
+				require.Zero(t, writes, "a second save of the same usage")
+				restart(t, store)
+				saveCounters(t, store, nil)
+				require.Zero(t, writes, "a save after a restart")
+				moved := st
+				moved.Start += int64(time.Microsecond)
+				holdCounter(store, key, moved)
+				saveCounters(t, store, nil)
+				require.Equal(t, 1, writes, "a save of a period one microsecond later")
+			})
+		})
+	}
+}

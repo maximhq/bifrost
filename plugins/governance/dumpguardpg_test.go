@@ -484,3 +484,28 @@ func TestIsDumpDeadlockMatchesOnlyPostgresDeadlock(t *testing.T) {
 	require.False(t, isDumpDeadlock(errors.New("failed to dump budget 40P01-budget: connection reset")))
 	require.False(t, isDumpDeadlock(nil))
 }
+
+// A save reads back the rows of its own counters and no others, also while Postgres has no statistics about the table:
+// those come some time after many counters were made.
+func TestASaveReadsOnlyTheRowsOfItsCounters(t *testing.T) {
+	db := openDumpGuardPostgres(t)
+	require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimitCounter{}))
+	require.NoError(t, db.Exec("ALTER TABLE governance_limit_counters SET (autovacuum_enabled = false)").Error)
+	rows := make([]configstoreTables.TableLimitCounter, 20000)
+	for i := range rows {
+		rows[i] = configstoreTables.TableLimitCounter{WindowID: "w", ConsumerType: "consumer", ConsumerID: fmt.Sprintf("consumer-%05d", i)}
+	}
+	require.NoError(t, db.CreateInBatches(rows, 2000).Error)
+	batch := rows[1000 : 1000+dumpBatchSize]
+	var saved []configstoreTables.TableLimitCounter
+	require.NoError(t, savedCountersOf(db, batch).Find(&saved).Error)
+	require.Len(t, saved, len(batch))
+
+	query := db.ToSQL(func(tx *gorm.DB) *gorm.DB { return savedCountersOf(tx, batch).Find(&saved) })
+	var plan []string
+	require.NoError(t, db.Raw("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "+query).Scan(&plan).Error)
+	for _, line := range plan {
+		require.NotContains(t, line, "Rows Removed by Filter")
+		require.NotContains(t, line, "Seq Scan")
+	}
+}
