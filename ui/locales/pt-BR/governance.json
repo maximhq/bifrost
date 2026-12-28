@@ -76,7 +76,7 @@
 		"searchAria": "Buscar equipes por nome",
 		"noMatch": "Nenhuma equipe correspondente encontrada.",
 		"deleteTitle": "Excluir equipe",
-		"deleteDescription": "Tem certeza de que deseja excluir \"{{name}}\"? Isso também removerá todas as chaves virtuais atribuídas a esta equipe. Esta ação não pode ser desfeita.",
+		"deleteDescription": "Tem certeza de que deseja excluir \"{{name}}\"? Isso também removerá a atribuição de todas as chaves virtuais desta equipe. Esta ação não pode ser desfeita.",
 		"deleting": "Excluindo...",
 		"deleted": "Equipe excluída com sucesso",
 		"unknownCustomer": "Cliente desconhecido",
