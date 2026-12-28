@@ -4084,10 +4084,11 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil), vertexBatchResultsReadFailed
 	}
 
-	// The listing is asked for under the directory the job reports. Trimming its trailing
-	// separators would widen uploads// to uploads/ and bring in other jobs' output.
-	listPrefix := strings.TrimLeft(dirKey, "/")
-	if !strings.HasSuffix(listPrefix, "/") {
+	// The listing is asked for under the directory the job reports, as written: an object name
+	// may begin with a slash, and trimming trailing separators would widen uploads// to uploads/
+	// and bring in other jobs' output. Only the separator a directory needs is added.
+	listPrefix := dirKey
+	if listPrefix != "" && !strings.HasSuffix(listPrefix, "/") {
 		listPrefix += "/"
 	}
 	objects, listErr := provider.gcsListAllObjects(ctx, authHeader, bucket, listPrefix)
