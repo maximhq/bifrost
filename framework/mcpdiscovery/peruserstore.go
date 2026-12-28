@@ -306,16 +306,19 @@ func (s *PerUserStore) EvictDiscovery(mode schemas.MCPAuthMode, identity, mcpCli
 }
 
 // EvictDiscoveriesByMCPClient drops the client's prefixed copies, under any
-// name it had, and reads its bindings again: its own refresh re-reads them.
-// Used when the client is renamed, and after a write that deleted the
-// client's bindings and kept the client; a removed client's bindings go with
-// its removal from the live store, and the copies of what they held with them.
+// name it had, and reads the bindings this process holds on it again. The
+// client itself is not read: an edit of it is followed by its own reload,
+// which also applies it to the client's connection, and a record read here
+// would show that edit as followed. Used when the client is renamed, and after
+// a write that deleted the client's bindings and kept the client; a removed
+// client's bindings go with its removal from the live store, and the copies of
+// what they held with them.
 func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 	if s == nil || s.configStore == nil || mcpClientID == "" {
 		return
 	}
 	s.prefixed.DeleteByLabel(prefixedClientLabel(mcpClientID))
-	s.reread("MCP client "+mcpClientID, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: mcpClientID}})
+	s.rereadHeld("MCP client "+mcpClientID, livestore.ParentIndex(livestore.KindMCPClient), mcpClientID)
 }
 
 // EvictDiscoveriesByVirtualKey reads every vk-mode binding of one virtual key
@@ -339,12 +342,17 @@ func (s *PerUserStore) EvictDiscoveriesByUser(userID string) {
 
 // rereadCaller reads every binding this process holds for one caller again.
 func (s *PerUserStore) rereadCaller(mode schemas.MCPAuthMode, identity string) {
-	held := s.live.Collections.MCPUserDiscoveries.List(registry.MCPUserDiscoveryByCaller, registry.MCPUserDiscoveryCaller(string(mode), identity))
+	s.rereadHeld(string(mode)+" "+identity, registry.MCPUserDiscoveryByCaller, registry.MCPUserDiscoveryCaller(string(mode), identity))
+}
+
+// rereadHeld reads every binding this process holds under key in index again.
+func (s *PerUserStore) rereadHeld(what, index, key string) {
+	held := s.live.Collections.MCPUserDiscoveries.List(index, key)
 	refs := make([]livestore.Ref, 0, len(held))
 	for _, b := range held {
 		refs = append(refs, livestore.Ref{Kind: livestore.KindMCPUserDiscovery, ID: b.ID})
 	}
-	s.reread(string(mode)+" "+identity, refs)
+	s.reread(what, refs)
 }
 
 // discoveryFromContent builds the discovery a caller is served from a stored

@@ -13,12 +13,18 @@ import (
 // limit_test.go.
 
 func TestNewPermit(t *testing.T) {
-	providerPermits := []schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{"*"}, KeyIDs: []string{"key-1"}}}
+	providerPermits := []schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{"*"}, KeyIDs: []string{"key-1"}, Weight: ptr(0.4)}}
 	mcpPermits := []schemas.MCPPermit{{Client: "github-id", ClientName: "github", Tools: []string{"*"}}}
+	agentPermits := []string{"alpha"}
+	relayPermits := []schemas.RelayPermit{{Relay: "tavily", Routes: []string{"*"}}}
+	permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, true,
+		WithProviderPermits(providerPermits),
+		WithMCPPermits(mcpPermits),
+		WithAgentPermits(agentPermits),
+		WithRelayPermits(relayPermits),
+	)
 
 	t.Run("what it was built from is what the getters return", func(t *testing.T) {
-		permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, true, providerPermits, mcpPermits)
-
 		assert.Equal(t, string(PermitVirtualKey), permit.Type())
 		assert.Equal(t, "vk1", permit.ID())
 		assert.Equal(t, "Caller Key", permit.Name())
@@ -26,90 +32,25 @@ func TestNewPermit(t *testing.T) {
 		assert.True(t, permit.IsExpired())
 		assert.Equal(t, providerPermits, permit.ProviderPermits())
 		assert.Equal(t, mcpPermits, permit.MCPPermits())
+		assert.Equal(t, agentPermits, permit.AgentPermits())
+		assert.Equal(t, relayPermits, permit.RelayPermits())
 	})
 
-	t.Run("the lists are copied", func(t *testing.T) {
-		// A resolver that keeps its slices cannot alter what an attempt was admitted under.
-		mine := append([]schemas.ProviderPermit(nil), providerPermits...)
-		myTools := append([]schemas.MCPPermit(nil), mcpPermits...)
-		permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, false, mine, myTools)
-
-		mine[0].Provider = "mutated"
-		myTools[0].ClientName = "mutated"
-
-		assert.Equal(t, "openai", permit.ProviderPermits()[0].Provider)
-		assert.Equal(t, "github", permit.MCPPermits()[0].ClientName)
-	})
-
-	t.Run("the copy goes deep, not just the outer list", func(t *testing.T) {
-		// Cloning the outer slice copies each entry's struct, but AllowedModels, BlacklistedModels,
-		// KeyIDs, Tools, and the value behind Weight are themselves shared unless copied too. A
-		// resolver mutating those after the permit was built must not alter what it already
-		// admitted.
-		weight := 0.4
-		allowedModels := []string{"gpt-4o"}
-		blacklistedModels := []string{"o3"}
-		keyIDs := []string{"key-1"}
-		tools := []string{"read_file"}
-		permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, false,
-			[]schemas.ProviderPermit{{
-				Provider: "openai", AllowedModels: allowedModels, BlacklistedModels: blacklistedModels,
-				KeyIDs: keyIDs, Weight: &weight,
-			}},
-			[]schemas.MCPPermit{{Client: "github-id", ClientName: "github", Tools: tools}},
-		)
-
-		allowedModels[0] = "mutated"
-		blacklistedModels[0] = "mutated"
-		keyIDs[0] = "mutated"
-		tools[0] = "mutated"
-		weight = 999
-
-		gotProvider := permit.ProviderPermits()[0]
-		assert.Equal(t, schemas.WhiteList{"gpt-4o"}, gotProvider.AllowedModels)
-		assert.Equal(t, schemas.BlackList{"o3"}, gotProvider.BlacklistedModels)
-		assert.Equal(t, schemas.WhiteList{"key-1"}, gotProvider.KeyIDs)
-		require.NotNil(t, gotProvider.Weight)
-		assert.Equal(t, 0.4, *gotProvider.Weight)
-
-		assert.Equal(t, schemas.WhiteList{"read_file"}, permit.MCPPermits()[0].Tools)
-	})
-
-	t.Run("mutating what a getter returned does not alter what a later reader sees", func(t *testing.T) {
-		// The permit is a snapshot for the whole attempt, read by every consumer that asks what it
-		// permits. A getter handing back its own slice would let whichever reads first corrupt what
-		// the rest read after it.
-		weight := 0.4
-		permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, false,
-			[]schemas.ProviderPermit{{
-				Provider: "openai", AllowedModels: []string{"gpt-4o"}, Weight: &weight,
-			}},
-			[]schemas.MCPPermit{{Client: "github-id", ClientName: "github", Tools: []string{"read_file"}}},
-		)
-
-		gotProvider := permit.ProviderPermits()
-		gotProvider[0].Provider = "mutated"
-		gotProvider[0].AllowedModels[0] = "mutated"
-		*gotProvider[0].Weight = 999
-
-		gotMCP := permit.MCPPermits()
-		gotMCP[0].Client = "mutated"
-		gotMCP[0].Tools[0] = "mutated"
-
-		again := permit.ProviderPermits()[0]
-		assert.Equal(t, "openai", again.Provider)
-		assert.Equal(t, schemas.WhiteList{"gpt-4o"}, again.AllowedModels)
-		require.NotNil(t, again.Weight)
-		assert.Equal(t, 0.4, *again.Weight)
-
-		assert.Equal(t, "github-id", permit.MCPPermits()[0].Client)
-		assert.Equal(t, schemas.WhiteList{"read_file"}, permit.MCPPermits()[0].Tools)
+	t.Run("the lists are shared, not copied", func(t *testing.T) {
+		// A grant is immutable, so every permit built from it holds the same lists, and so does
+		// everyone who asks the permit for them.
+		assert.Same(t, &providerPermits[0], &permit.ProviderPermits()[0])
+		assert.Same(t, &mcpPermits[0], &permit.MCPPermits()[0])
+		assert.Same(t, &agentPermits[0], &permit.AgentPermits()[0])
+		assert.Same(t, &relayPermits[0], &permit.RelayPermits()[0])
 	})
 
 	t.Run("no lists is no lists", func(t *testing.T) {
-		permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, false, nil, nil)
+		permit := NewPermit(PermitVirtualKey, "vk1", "Caller Key", true, false)
 		assert.Empty(t, permit.ProviderPermits())
 		assert.Empty(t, permit.MCPPermits())
+		assert.Empty(t, permit.AgentPermits())
+		assert.Empty(t, permit.RelayPermits())
 	})
 }
 
@@ -128,6 +69,8 @@ func TestPermit_NilReceiver(t *testing.T) {
 	assert.False(t, permit.IsExpired())
 	assert.Nil(t, permit.ProviderPermits())
 	assert.Nil(t, permit.MCPPermits())
+	assert.Nil(t, permit.AgentPermits())
+	assert.Nil(t, permit.RelayPermits())
 
 	assert.True(t, isNilPermit(permit))
 	assert.True(t, isNilPermit(nil))
