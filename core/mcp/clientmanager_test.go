@@ -115,11 +115,15 @@ func TestResolveStdioExecCommand(t *testing.T) {
 		args        []string
 		resolved    string
 		lookPathErr error
-		wantCommand string
-		wantArgs    []string
-		wantCmdLine string
-		wantErr     string
-		wantErrIs   error
+		// innerResolved and innerLookPathErr answer the lookup of the command
+		// an explicit cmd /c launch names, which resolves separately.
+		innerResolved    string
+		innerLookPathErr error
+		wantCommand      string
+		wantArgs         []string
+		wantCmdLine      string
+		wantErr          string
+		wantErrIs        error
 	}{
 		{
 			name:        "windows command resolving to a cmd shim runs through cmd.exe",
@@ -230,22 +234,136 @@ func TestResolveStdioExecCommand(t *testing.T) {
 			wantArgs:    []string{"--stdio"},
 		},
 		{
-			name:        "windows cmd.exe is not wrapped again",
-			goos:        "windows",
-			command:     `C:\Windows\System32\CMD.EXE`,
-			args:        []string{"/c", "npx", "-y", "server"},
-			resolved:    `C:\Windows\System32\cmd.exe`,
-			wantCommand: `C:\Windows\System32\CMD.EXE`,
-			wantArgs:    []string{"/c", "npx", "-y", "server"},
+			name:          "windows explicit cmd /c npx runs the shim with quoted arguments",
+			goos:          "windows",
+			command:       `C:\Windows\System32\CMD.EXE`,
+			args:          []string{"/c", "npx", "-y", "server&calc", `C:\My Dir\Documents`},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\Program Files\nodejs\npx.cmd`,
+			wantCommand:   "cmd.exe",
+			wantArgs:      []string{"-y", "server&calc", `C:\My Dir\Documents`},
+			wantCmdLine:   `cmd.exe /d /e:on /v:off /s /c ""C:\Program Files\nodejs\npx.cmd" "-y" "server&calc" "C:\My Dir\Documents""`,
 		},
 		{
-			name:        "windows bare cmd is not wrapped again",
+			name:          "windows bare cmd /C bat shim runs with quoted arguments",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/C", "run-server", "--stdio"},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\tools\run-server.bat`,
+			wantCommand:   "cmd.exe",
+			wantArgs:      []string{"--stdio"},
+			wantCmdLine:   `cmd.exe /d /e:on /v:off /s /c ""C:\tools\run-server.bat" "--stdio""`,
+		},
+		{
+			name:          "windows explicit cmd /c node -e starts node directly with the script as written",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/c", "node", "-e", `console.log("a&b"); require('server')`},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\Program Files\nodejs\node.exe`,
+			wantCommand:   "node",
+			wantArgs:      []string{"-e", `console.log("a&b"); require('server')`},
+		},
+		{
+			name:        "windows node -e is started as configured with the script as written",
 			goos:        "windows",
-			command:     "cmd",
-			args:        []string{"/c", "npx", "-y", "server"},
-			resolved:    `C:\Windows\System32\cmd.exe`,
-			wantCommand: "cmd",
-			wantArgs:    []string{"/c", "npx", "-y", "server"},
+			command:     "node",
+			args:        []string{"-e", `console.log("100% & more"); require('server')`},
+			resolved:    `C:\Program Files\nodejs\node.exe`,
+			wantCommand: "node",
+			wantArgs:    []string{"-e", `console.log("100% & more"); require('server')`},
+		},
+		{
+			name:          "windows explicit cmd /c with a percent expansion is left for cmd.exe",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/c", "npx", "-y", "server", `%USERPROFILE%\Documents`},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\tools\npx.cmd`,
+			wantCommand:   "cmd",
+			wantArgs:      []string{"/c", "npx", "-y", "server", `%USERPROFILE%\Documents`},
+		},
+		{
+			name:          "windows explicit cmd /c with a quoted argument is left for cmd.exe",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/c", "npx", "-y", "server", `"C:\My Dir\config.json"`},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\tools\npx.cmd`,
+			wantCommand:   "cmd",
+			wantArgs:      []string{"/c", "npx", "-y", "server", `"C:\My Dir\config.json"`},
+		},
+		{
+			name:          "windows explicit cmd /c chaining another command is left for cmd.exe",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/c", "node", "server.js", "&&", "echo", "done"},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\Program Files\nodejs\node.exe`,
+			wantCommand:   "cmd",
+			wantArgs:      []string{"/c", "node", "server.js", "&&", "echo", "done"},
+		},
+		{
+			name:             "windows explicit cmd /c shell command string is left for cmd.exe",
+			goos:             "windows",
+			command:          "cmd",
+			args:             []string{"/c", "npx -y server && echo done"},
+			resolved:         `C:\Windows\System32\cmd.exe`,
+			innerLookPathErr: exec.ErrNotFound,
+			wantCommand:      "cmd",
+			wantArgs:         []string{"/c", "npx -y server && echo done"},
+		},
+		{
+			name:             "windows explicit cmd /c builtin is left for cmd.exe",
+			goos:             "windows",
+			command:          "cmd",
+			args:             []string{"/c", "echo", "hi"},
+			resolved:         `C:\Windows\System32\cmd.exe`,
+			innerLookPathErr: exec.ErrNotFound,
+			wantCommand:      "cmd",
+			wantArgs:         []string{"/c", "echo", "hi"},
+		},
+		{
+			name:          "windows cmd switches before /c are left as configured",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/d", "/c", "npx", "-y", "server"},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\tools\npx.cmd`,
+			wantCommand:   "cmd",
+			wantArgs:      []string{"/d", "/c", "npx", "-y", "server"},
+		},
+		{
+			name:          "windows cmd /k is left as configured",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/k", "npx", "-y", "server"},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\tools\npx.cmd`,
+			wantCommand:   "cmd",
+			wantArgs:      []string{"/k", "npx", "-y", "server"},
+		},
+		{
+			name:             "windows explicit cmd /c shim in the current directory is not started",
+			goos:             "windows",
+			command:          "cmd",
+			args:             []string{"/c", "npx", "-y", "server"},
+			resolved:         `C:\Windows\System32\cmd.exe`,
+			innerResolved:    `.\npx.cmd`,
+			innerLookPathErr: exec.ErrDot,
+			wantErr:          "current directory",
+			wantErrIs:        exec.ErrDot,
+		},
+		{
+			name:          "windows nested cmd /c node -e starts node directly",
+			goos:          "windows",
+			command:       "cmd",
+			args:          []string{"/c", "cmd", "/c", "node", "-e", `require("server")`},
+			resolved:      `C:\Windows\System32\cmd.exe`,
+			innerResolved: `C:\Program Files\nodejs\node.exe`,
+			wantCommand:   "node",
+			wantArgs:      []string{"-e", `require("server")`},
 		},
 		{
 			name:        "windows command that does not resolve is left for the start to report",
@@ -282,8 +400,12 @@ func TestResolveStdioExecCommand(t *testing.T) {
 
 			originalArgs := append([]string(nil), tt.args...)
 			lookPath := func(command string) (string, error) {
-				assert.Equal(t, tt.command, command)
-				return tt.resolved, tt.lookPathErr
+				if command == tt.command {
+					return tt.resolved, tt.lookPathErr
+				}
+				// The only other lookup is the command an explicit cmd /c
+				// launch names (through any nested cmd /c).
+				return tt.innerResolved, tt.innerLookPathErr
 			}
 
 			command, args, cmdLine, err := resolveStdioExecCommand(tt.goos, tt.command, tt.args, lookPath)

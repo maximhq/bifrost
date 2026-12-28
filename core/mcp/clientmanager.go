@@ -1364,12 +1364,12 @@ func (m *MCPManager) VerifyClient(ctx context.Context, config *schemas.MCPClient
 // failure wraps schemas.ErrMCPStdioCommandUnavailable. The environment variables the client lists
 // are checked when its process is started, not here.
 func stdioCommandError(config *schemas.MCPClientConfig) error {
-	resolved, err := exec.LookPath(config.StdioConfig.Command)
-	if err != nil {
+	if _, err := exec.LookPath(config.StdioConfig.Command); err != nil {
 		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
 	}
-	lookPath := func(string) (string, error) { return resolved, nil }
-	if _, _, _, err := resolveStdioExecCommand(runtime.GOOS, config.StdioConfig.Command, config.StdioConfig.Args, lookPath); err != nil {
+	// The real LookPath, not the result above: an explicit cmd /c launch is
+	// checked against the command it names, which resolves separately.
+	if _, _, _, err := resolveStdioExecCommand(runtime.GOOS, config.StdioConfig.Command, config.StdioConfig.Args, exec.LookPath); err != nil {
 		return fmt.Errorf("%w: %w", schemas.ErrMCPStdioCommandUnavailable, err)
 	}
 	return nil
@@ -1380,11 +1380,18 @@ func stdioCommandError(config *schemas.MCPClientConfig) error {
 // explicit Windows command line, that command line. On Windows a command that
 // resolves to a .cmd or .bat file (the shims package managers install for
 // tools such as npx) cannot be started directly, so it is run through
-// cmd.exe. Every other command is returned as configured, including a command
-// that already names cmd.exe (whose arguments the configuration already
-// writes for cmd.exe) and one that does not resolve, so starting it reports
-// the same result as before. The returned arguments never share storage with
-// args.
+// cmd.exe. An explicit cmd /c launch of one command (the form Windows MCP
+// configurations are commonly written in, such as cmd /c npx or
+// cmd /c node -e <script>) is resolved the same way, because handing its
+// arguments to cmd.exe as argv lets cmd.exe read an argument holding a space,
+// a quote or a metacharacter as shell syntax: a shim gets the explicit
+// command line below, and an executable is started directly, so its arguments
+// (a node -e script among them) reach it as written. Every other command is
+// returned as configured, including a cmd.exe launch whose arguments are
+// written for cmd.exe itself (a shell command string, a builtin, a %name%
+// expansion, a standalone shell operator, or switches before /c) and a
+// command that does not resolve, so starting it reports the same result as
+// before. The returned arguments never share storage with args.
 //
 // The shim is not started by handing cmd.exe the resolved path and the
 // arguments as separate argv entries: os/exec quotes argv for
@@ -1407,7 +1414,7 @@ func resolveStdioExecCommand(goos, command string, args []string, lookPath func(
 		return command, slices.Clone(args), "", nil
 	}
 	if base := stdioCommandBase(command); strings.EqualFold(base, "cmd") || strings.EqualFold(base, "cmd.exe") {
-		return command, slices.Clone(args), "", nil
+		return resolveStdioCmdExeLaunch(command, args, lookPath)
 	}
 	resolved, lookErr := lookPath(command)
 	if ext := stdioCommandExt(resolved); !strings.EqualFold(ext, ".cmd") && !strings.EqualFold(ext, ".bat") {
@@ -1421,6 +1428,82 @@ func resolveStdioExecCommand(goos, command string, args []string, lookPath func(
 		return "", nil, "", err
 	}
 	return "cmd.exe", slices.Clone(args), cmdLine, nil
+}
+
+// resolveStdioCmdExeLaunch resolves an explicit cmd /c launch of one command
+// on Windows. Only the exact shape cmd /c <command> <args...> is rewritten,
+// and only when <command> resolves to a .cmd/.bat shim or an executable and
+// the arguments carry nothing written for cmd.exe to interpret (see
+// stdioArgsWrittenForCmdExe): a shim is then run through the explicit command
+// line a bare shim gets, and an executable is started directly with its
+// arguments as configured. Anything else — switches before /c, /k, a shell
+// command string or builtin in place of <command>, a command that does not
+// resolve, arguments holding a %name% expansion or a standalone shell
+// operator — is returned as configured, so a launch that worked through
+// cmd.exe keeps working the same way. A shim found only in the current
+// directory is refused, as a bare one is.
+func resolveStdioCmdExeLaunch(command string, args []string, lookPath func(string) (string, error)) (string, []string, string, error) {
+	asConfigured := func() (string, []string, string, error) {
+		return command, slices.Clone(args), "", nil
+	}
+	if len(args) < 2 || !strings.EqualFold(args[0], "/c") {
+		return asConfigured()
+	}
+	inner, innerArgs := args[1], args[2:]
+	if base := stdioCommandBase(inner); strings.EqualFold(base, "cmd") || strings.EqualFold(base, "cmd.exe") {
+		// cmd /c cmd /c <command>: resolve the launch the inner cmd.exe
+		// would have run, unless its arguments are written for cmd.exe.
+		if stdioArgsWrittenForCmdExe(innerArgs, false) {
+			return asConfigured()
+		}
+		return resolveStdioCmdExeLaunch(inner, innerArgs, lookPath)
+	}
+	resolved, lookErr := lookPath(inner)
+	switch ext := stdioCommandExt(resolved); {
+	case strings.EqualFold(ext, ".cmd"), strings.EqualFold(ext, ".bat"):
+		if errors.Is(lookErr, exec.ErrDot) {
+			return "", nil, "", fmt.Errorf("the stdio command resolves to a .cmd or .bat file in the current directory, which is not started: %w", exec.ErrDot)
+		}
+		if lookErr != nil || stdioArgsWrittenForCmdExe(innerArgs, true) {
+			return asConfigured()
+		}
+		cmdLine, err := stdioCmdExeCommandLine(resolved, innerArgs)
+		if err != nil {
+			return asConfigured()
+		}
+		return "cmd.exe", slices.Clone(innerArgs), cmdLine, nil
+	case strings.EqualFold(ext, ".exe"), strings.EqualFold(ext, ".com"):
+		if lookErr != nil || stdioArgsWrittenForCmdExe(innerArgs, false) {
+			return asConfigured()
+		}
+		return inner, slices.Clone(innerArgs), "", nil
+	default:
+		return asConfigured()
+	}
+}
+
+// stdioArgsWrittenForCmdExe reports whether args hold something a
+// configuration writes for cmd.exe itself to interpret, which rewriting the
+// launch would change: a % (a %name% expansion, which cmd.exe performs even
+// inside quotes) or a standalone shell operator chaining or redirecting
+// another command. When the launch still goes through cmd.exe, a double
+// quote or a line break counts too, since neither can be quoted as literal
+// argument text there; started directly, an executable receives both as
+// written, so they do not.
+func stdioArgsWrittenForCmdExe(args []string, throughCmdExe bool) bool {
+	for _, arg := range args {
+		switch arg {
+		case "&", "&&", "|", "||", ">", ">>", "<", "<<":
+			return true
+		}
+		if strings.Contains(arg, "%") {
+			return true
+		}
+		if throughCmdExe && strings.ContainsAny(arg, "\"\r\n") {
+			return true
+		}
+	}
+	return false
 }
 
 // stdioCmdExeCommandLine builds the cmd.exe command line that runs the .cmd
