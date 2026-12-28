@@ -190,10 +190,10 @@ type GovernanceStore interface {
 	CheckLimits(ctx context.Context, limits []schemas.Limit, remote RemoteUsage) (Decision, error)
 	ChargeLimits(ctx context.Context, limits []schemas.Limit, usage CounterUsage)
 	ResetExpiredCounters() []CounterKey
-	// LoadLimitCounters reads the saved usage of one consumer, or of the limits' owner when its type and ID are
-	// empty, on the given windows and keeps what memory holds none for. A caller runs it before it brings in windows
-	// that can begin with usage, or a request would be counted from zero first.
-	LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error
+	// LoadLimitCounters reads the saved counters keys name and keeps those memory holds none for; a key with an empty
+	// consumer type and ID names the usage of the limit's owner. A caller runs it before it brings in windows or
+	// consumers that can begin with usage, or a request would be counted from zero first.
+	LoadLimitCounters(ctx context.Context, keys []CounterKey) error
 	// MoveLimitUsage makes the counters of a limit's owner, and of consumers, who count on it too, follow a save that
 	// moved a token or request cap to another window, before the refresh brings next, the limit as it is stored now, in. A
 	// store that knows the consumers of a limit adds them, and one that keeps the counters of other nodes makes them
@@ -1751,22 +1751,55 @@ func savedCounter(row *configstoreTables.TableLimitCounter) *CounterState {
 	return &st
 }
 
-// LoadLimitCounters reads the saved counters of one consumer on the given windows and keeps those
-// memory holds none for, marked with when they were read (CounterState.LoadedAt); an empty type and ID name the
-// limits' owner. It is for a consumer, or an owner's new window, that begins with usage it was given: a caller loads
-// it before it publishes the consumer or the window, so no request is counted from zero first.
-func (gs *LocalGovernanceStore) LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error {
-	if gs.configStore == nil || len(windowIDs) == 0 {
+// loadCountersBatch is how many counters LoadLimitCounters looks up in one query.
+const loadCountersBatch = 500
+
+// LoadLimitCounters reads the saved counters keys name and keeps those memory holds none for, marked with when they
+// were read (CounterState.LoadedAt); an empty consumer type and ID name the limit's owner. It is for a consumer, or an
+// owner's new window, that begins with usage it was given: a caller loads it before it publishes the consumer or the
+// window, so no request is counted from zero first. It keeps the counters of one batch before it reads the next, so a
+// failed read leaves those loaded so far, which a later call finds held.
+func (gs *LocalGovernanceStore) LoadLimitCounters(ctx context.Context, keys []CounterKey) error {
+	if gs.configStore == nil {
 		return nil
 	}
+	// Two consumer types can use the same ID, so each type is asked for on its own.
+	sorted := slices.Clone(keys)
+	slices.SortFunc(sorted, func(a, b CounterKey) int {
+		return cmp.Or(cmp.Compare(a.ConsumerType, b.ConsumerType), cmp.Compare(a.ConsumerID, b.ConsumerID), cmp.Compare(a.WindowID, b.WindowID))
+	})
+	for len(sorted) > 0 {
+		n := 1
+		for n < min(len(sorted), loadCountersBatch) && sorted[n].ConsumerType == sorted[0].ConsumerType {
+			n++
+		}
+		if err := gs.loadCounterBatch(ctx, sorted[:n]); err != nil {
+			return err
+		}
+		sorted = sorted[n:]
+	}
+	return nil
+}
+
+// loadCounterBatch is LoadLimitCounters for keys of one consumer type. The query can answer with a consumer's counter
+// of a window only another key names, which is left out.
+func (gs *LocalGovernanceStore) loadCounterBatch(ctx context.Context, keys []CounterKey) error {
+	windows, consumers, asked := make([]string, len(keys)), make([]string, len(keys)), make(map[CounterKey]struct{}, len(keys))
+	for i, key := range keys {
+		windows[i], consumers[i], asked[key] = key.WindowID, key.ConsumerID, struct{}{}
+	}
+	slices.Sort(windows)
 	var rows []configstoreTables.TableLimitCounter
 	db := gs.configStore.DB().WithContext(ctx)
-	if err := db.Where(queryscope.InStrings(db, "window_id", windowIDs)).
-		Where("consumer_type = ? AND consumer_id = ?", consumerType, consumerID).Find(&rows).Error; err != nil {
-		return fmt.Errorf("failed to load the limit counters of %s %s: %w", consumerType, consumerID, err)
+	if err := db.Where(queryscope.InStrings(db, "window_id", slices.Compact(windows))).Where("consumer_type = ?", keys[0].ConsumerType).
+		Where(queryscope.InStrings(db, "consumer_id", slices.Compact(consumers))).Find(&rows).Error; err != nil {
+		return fmt.Errorf("failed to load %d saved limit counters of consumer type %q: %w", len(keys), keys[0].ConsumerType, err)
 	}
 	for i := range rows {
-		key := CounterKey{WindowID: rows[i].WindowID, ConsumerType: consumerType, ConsumerID: consumerID}
+		key := CounterKey{WindowID: rows[i].WindowID, ConsumerType: rows[i].ConsumerType, ConsumerID: rows[i].ConsumerID}
+		if _, ok := asked[key]; !ok {
+			continue
+		}
 		loaded := savedCounter(&rows[i])
 		loaded.LoadedAt = time.Now().UnixNano()
 		gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {

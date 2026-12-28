@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -328,11 +329,57 @@ func TestAConsumerStartsFromItsSavedCounters(t *testing.T) {
 		}).Error)
 		holdCounter(store, counterKey("w2", moved), CounterState{TotalUsage: CounterUsage{Cost: 1}, Start: unixNanos(now)})
 
-		require.NoError(t, store.LoadLimitCounters(t.Context(), moved.ConsumerType, moved.ConsumerID, []string{"w", "w2"}))
+		require.NoError(t, store.LoadLimitCounters(t.Context(), CounterKeysOf(moved, []string{"w", "w2"})))
 		require.Equal(t, 3.0, counterOf(t, store, "w", moved).TotalUsage.Cost)
 		require.Equal(t, 1.0, counterOf(t, store, "w2", moved).TotalUsage.Cost)
 		_, held := store.limitCounters.Get(counterKey("w", other))
 		require.False(t, held)
+	})
+}
+
+// The saved counters of more consumers than one query asks for are read together, each under its own type and ID and
+// only on the windows asked for it: another type's consumer with the same ID and a window named for another consumer
+// stay out.
+func TestTheSavedCountersOfManyConsumersAreReadTogether(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0)},
+			configstoreTables.TableLimitWindow{ID: "w2", ResetPeriod: "1w", MaxCost: schemas.Ptr(5.0)})
+		now := time.Now().UTC()
+		var saved []configstoreTables.TableLimitCounter
+		var asked, unasked []CounterKey
+		save := func(key CounterKey) {
+			saved = append(saved, configstoreTables.TableLimitCounter{WindowID: key.WindowID, ConsumerType: key.ConsumerType, ConsumerID: key.ConsumerID, Cost: float64(len(saved) + 1), WindowStart: &now})
+		}
+		for i := range loadCountersBatch + 20 {
+			id := strconv.Itoa(i)
+			key := CounterKey{WindowID: "w", ConsumerType: "assignment", ConsumerID: id}
+			asked = append(asked, key)
+			save(key)
+			if i < 10 {
+				twin, elsewhere := key, key
+				twin.ConsumerType, elsewhere.WindowID = "member", "w2"
+				save(twin)
+				save(elsewhere)
+				if i == 0 {
+					asked = append(asked, twin, CounterKey{WindowID: "w2", ConsumerType: "assignment", ConsumerID: "none"})
+					unasked = append(unasked, elsewhere)
+				} else {
+					unasked = append(unasked, twin, elsewhere)
+				}
+			}
+		}
+		require.NoError(t, db.Create(&saved).Error)
+
+		require.NoError(t, store.LoadLimitCounters(t.Context(), asked))
+		for i := range saved {
+			key := CounterKey{WindowID: saved[i].WindowID, ConsumerType: saved[i].ConsumerType, ConsumerID: saved[i].ConsumerID}
+			st, held := store.limitCounters.Get(key)
+			require.Equal(t, !slices.Contains(unasked, key), held, "%+v", key)
+			if held {
+				require.Equal(t, saved[i].Cost, st.TotalUsage.Cost, "%+v", key)
+			}
+		}
+		require.NoError(t, store.LoadLimitCounters(t.Context(), nil))
 	})
 }
 
@@ -350,7 +397,7 @@ func TestAConsumerKeepsTheScheduleItBrought(t *testing.T) {
 		moved, other := schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: "moved"}, schemas.LimitRef{ID: "l", ConsumerType: "consumer", ConsumerID: "other"}
 		opened := now.Add(-20 * time.Hour)
 		require.NoError(t, db.Create(&configstoreTables.TableLimitCounter{WindowID: "w", ConsumerType: "consumer", ConsumerID: "moved", Cost: 4, WindowStart: &opened, UsageResetAt: &opened, PeriodsFrom: &from}).Error)
-		require.NoError(t, store.LoadLimitCounters(t.Context(), "consumer", "moved", []string{"w"}))
+		require.NoError(t, store.LoadLimitCounters(t.Context(), CounterKeysOf(moved, []string{"w"})))
 		// use charges a dollar and requires what the consumer has used since its period began at start.
 		use := func(step string, cost float64, start time.Time) {
 			t.Helper()
@@ -728,7 +775,7 @@ func TestANewWindowCountsOnFromTheCostItStartsWith(t *testing.T) {
 		for _, w := range placed[""][0].Config.Windows {
 			windows = append(windows, w.ID)
 		}
-		require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", windows))
+		require.NoError(t, store.LoadLimitCounters(t.Context(), CounterKeysOf(schemas.LimitRef{}, windows)))
 		require.NoError(t, store.live.Refresh(t.Context(), []livestore.Ref{{Kind: livestore.KindLimit, ID: id}}))
 		return windows
 	}
@@ -852,7 +899,7 @@ func TestAMovedCapCountsOnInMemory(t *testing.T) {
 				stored, err = registry.LimitsByID(t.Context(), h.db, []string{"l"})
 				require.NoError(t, err)
 				for range 2 { // a reload whose refresh failed runs again
-					require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(stored[0])))
+					require.NoError(t, store.LoadLimitCounters(t.Context(), CounterKeysOf(schemas.LimitRef{}, registry.LimitWindowIDs(stored[0]))))
 					store.MoveLimitUsage(stored[0], slices.Values(consumers), nil)
 				}
 				refresh()
@@ -937,7 +984,7 @@ func TestAMovedCapTakesUsageItsSavedRowLacks(t *testing.T) {
 					require.NoError(t, h.db.Where("1 = 1").Delete(&configstoreTables.TableLimitCounter{}).Error)
 				}
 			}
-			require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(stored)))
+			require.NoError(t, store.LoadLimitCounters(t.Context(), CounterKeysOf(schemas.LimitRef{}, registry.LimitWindowIDs(stored))))
 			store.MoveLimitUsage(stored, nil, nil)
 			refresh()
 			at := slices.IndexFunc(stored.Windows, func(w registry.LimitWindow) bool { return w.MaxTokens != nil })
@@ -988,7 +1035,7 @@ func TestAMovedCapTakesWhatIsUsedInThePeriodThatBeginsMeanwhile(t *testing.T) {
 			}
 			began(30 * time.Minute)
 			after := save("1w")
-			require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(after)))
+			require.NoError(t, store.LoadLimitCounters(t.Context(), CounterKeysOf(schemas.LimitRef{}, registry.LimitWindowIDs(after))))
 			store.MoveLimitUsage(after, nil, nil)
 			if rolls {
 				began(2 * time.Hour)

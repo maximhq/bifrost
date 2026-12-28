@@ -948,7 +948,7 @@ func (s *BifrostHTTPServer) loadLimitUsage(ctx context.Context, store governance
 				}
 			}
 		}
-		if err := store.LoadLimitCounters(ctx, "", "", added); err != nil {
+		if err := store.LoadLimitCounters(ctx, governance.CounterKeysOf(schemas.LimitRef{}, added)); err != nil {
 			return nil, err
 		}
 		for _, l := range limits {
