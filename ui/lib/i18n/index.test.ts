@@ -103,6 +103,20 @@ describe("Portuguese variants", () => {
 		expect(i18n.t("relays.openapiImport.importCount", { ns: "config", count: 0 })).toBe("Importar 0 rotas");
 		expect(i18n.t("relays.openapiImport.importCount", { ns: "config", count: 1 })).toBe("Importar 1 rota");
 	});
+
+	// Deleting a team or a customer keeps its virtual keys, so the warning must not say the keys are removed.
+	it.each(["teams.deleteDescription", "customers.deleteDescription"] as const)(
+		"says in pt-BR that %s unassigns the virtual keys",
+		async (key) => {
+			const { changeLocale, ensureNamespaces, i18nReady, default: i18n } = await loadI18n();
+			await i18nReady;
+			await changeLocale("pt-BR");
+			await ensureNamespaces(["governance"]);
+			const warning = i18n.t(key, { ns: "governance", name: "Plataforma" });
+			expect(warning).toContain('excluir "Plataforma"');
+			expect(warning).toContain("removerá a atribuição de todas as chaves virtuais");
+		},
+	);
 });
 
 describe("prefetchRemainingNamespaces", () => {
