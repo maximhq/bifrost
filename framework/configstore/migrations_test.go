@@ -11,6 +11,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -4541,6 +4542,197 @@ func TestMigrationAddMCPLastUserCredentialColumns(t *testing.T) {
 	assert.EqualValues(t, 1, globalOff, "the global setting starts off")
 	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mcp_oauth_tokens WHERE id = 'existing' AND signed_in_at IS NULL AND stood_in_at IS NULL").Scan(&unmarked).Error)
 	assert.EqualValues(t, 1, unmarked)
+}
+
+// TestMigrationAddGovernanceLimitTables pins add_governance_limit_tables on SQLite and PostgreSQL: a
+// fresh database has the five limit tables, and on a database without them the step creates each
+// with its primary key, the place and period unique indexes, the v2 row indexes and the foreign keys
+// of the windows, overrides and v2 rows. A rerun keeps the tables and the rows in them.
+func TestMigrationAddGovernanceLimitTables(t *testing.T) {
+	const step = "add_governance_limit_tables"
+	// check drops the limit tables a full migration made, reruns the step over db and checks what it
+	// creates, then reruns it over the tables and their rows.
+	check := func(t *testing.T, db *gorm.DB) {
+		ctx := context.Background()
+		mig := db.Migrator()
+		// forget deletes the step's migrations row, so the next run of the step is not skipped.
+		forget := func() {
+			require.NoError(t, db.Table("migrations").Where("id = ?", step).Delete(map[string]any{}).Error)
+		}
+		keys := []struct {
+			model any
+			key   []string
+		}{
+			{&tables.TableLimit{}, []string{"id"}},
+			{&tables.TableLimitWindow{}, []string{"id"}},
+			{&tables.TableLimitCounter{}, []string{"window_id", "consumer_type", "consumer_id"}},
+			{&tables.TableLimitOverride{}, []string{"window_id", "consumer_type", "consumer_id"}},
+			{&tables.TableLimitV2Row{}, []string{"kind", "v2_id"}},
+		}
+		for i := len(keys) - 1; i >= 0; i-- {
+			require.True(t, mig.HasTable(keys[i].model), "a fresh database has %T", keys[i].model)
+			require.NoError(t, mig.DropTable(keys[i].model))
+		}
+		forget()
+		require.NoError(t, migrationAddGovernanceLimitTables(ctx, db, testMigrationLogger))
+
+		for _, k := range keys {
+			require.True(t, mig.HasTable(k.model), "%T is created", k.model)
+			columns, err := mig.ColumnTypes(k.model)
+			require.NoError(t, err)
+			var key []string
+			for _, column := range columns {
+				if primary, ok := column.PrimaryKey(); ok && primary {
+					key = append(key, column.Name())
+				}
+			}
+			assert.ElementsMatch(t, k.key, key, "the primary key of %T", k.model)
+		}
+		for _, index := range []struct {
+			model any
+			name  string
+		}{
+			{&tables.TableLimit{}, "idx_limit_place"},
+			{&tables.TableLimitWindow{}, "idx_limit_window_period"},
+			{&tables.TableLimitV2Row{}, "idx_limit_v2_rows_limit"},
+			{&tables.TableLimitV2Row{}, "idx_limit_v2_rows_window"},
+		} {
+			assert.True(t, mig.HasIndex(index.model, index.name), "%T has %s", index.model, index.name)
+		}
+		for _, fk := range []struct {
+			model    any
+			relation string
+		}{
+			{&tables.TableLimitWindow{}, "Limit"},
+			{&tables.TableLimitOverride{}, "Window"},
+			{&tables.TableLimitV2Row{}, "Limit"},
+			{&tables.TableLimitV2Row{}, "Window"},
+		} {
+			assert.True(t, mig.HasConstraint(fk.model, fk.relation), "%T has the foreign key of %s", fk.model, fk.relation)
+		}
+
+		require.NoError(t, db.Create(&tables.TableLimit{ID: "limit-kept", Scope: tables.ModelConfigScopeGlobal}).Error)
+		require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "window-kept", LimitID: "limit-kept", ResetPeriod: "1d", MaxCost: bifrost.Ptr(5.0)}).Error)
+		require.NoError(t, db.Create(&tables.TableLimitCounter{WindowID: "window-kept", Cost: 1.5}).Error)
+		forget()
+		require.NoError(t, migrationAddGovernanceLimitTables(ctx, db, testMigrationLogger), "a rerun over existing tables succeeds")
+		for _, model := range []any{&tables.TableLimit{}, &tables.TableLimitWindow{}, &tables.TableLimitCounter{}} {
+			var n int64
+			require.NoError(t, db.Model(model).Count(&n).Error)
+			assert.Equal(t, int64(1), n, "a rerun keeps the rows of %T", model)
+		}
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		_, db := setupFullMigrationDB(t)
+		check(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) {
+		check(t, setupPostgresDeadlockStore(t).DB())
+	})
+}
+
+// TestGovernanceLimitTablesKeepTheirKeys checks the keys of the limit tables on SQLite, through the
+// config store's own connection (foreign keys on), and on PostgreSQL. A place (scope, scope ID,
+// provider, model) holds one limit, an absent scope ID or provider counting as one value; a limit
+// holds one window per period, and a window needs its limit. A window holds one counter and one
+// override per consumer, the owner's being the one with both consumer columns empty; a counter
+// may name a window that does not exist, since counters have no foreign key, and an override may
+// not. A v2 row is one per kind and v2 ID and needs its limit and window. Deleting a window removes
+// the v2 rows naming it; deleting a limit removes its windows, their overrides and its v2 rows, and
+// leaves the counters.
+func TestGovernanceLimitTablesKeepTheirKeys(t *testing.T) {
+	// check writes the rows of every case to db, a fully migrated database with foreign keys on.
+	check := func(t *testing.T, db *gorm.DB) {
+		// create writes row and returns what the database answered.
+		create := func(row any) error { return db.Create(row).Error }
+		// count is the number of rows of model matching where.
+		count := func(model any, where string, args ...any) int64 {
+			var n int64
+			require.NoError(t, db.Model(model).Where(where, args...).Count(&n).Error)
+			return n
+		}
+		vk, openai := bifrost.Ptr("vk-1"), bifrost.Ptr("openai")
+
+		require.NoError(t, create(&tables.TableLimit{ID: "l-vk", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk}))
+		require.Error(t, create(&tables.TableLimit{ID: "l-vk-again", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk}), "a second limit on one place with no provider is refused")
+		require.NoError(t, create(&tables.TableLimit{ID: "l-vk-openai", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk, Provider: openai}), "one provider is another place")
+		require.Error(t, create(&tables.TableLimit{ID: "l-vk-openai-again", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk, Provider: openai}), "a second limit on one provider is refused")
+		require.NoError(t, create(&tables.TableLimit{ID: "l-vk-model", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk, Model: "gpt-4o"}), "one model is another place")
+		require.NoError(t, create(&tables.TableLimit{ID: "l-global", Scope: tables.ModelConfigScopeGlobal}))
+		require.Error(t, create(&tables.TableLimit{ID: "l-global-again", Scope: tables.ModelConfigScopeGlobal}), "a second global limit, with no scope ID or provider, is refused")
+		var global tables.TableLimit
+		require.NoError(t, db.Where("id = ?", "l-global").First(&global).Error)
+		assert.Equal(t, tables.ModelConfigAllModels, global.Model, "a limit saved with no model covers every model")
+
+		// window is a ten-cost window of limitID for period.
+		window := func(id, limitID, period string) *tables.TableLimitWindow {
+			return &tables.TableLimitWindow{ID: id, LimitID: limitID, ResetPeriod: period, MaxCost: bifrost.Ptr(10.0)}
+		}
+		require.NoError(t, create(window("w-day", "l-vk", "1d")))
+		require.NoError(t, create(window("w-hour", "l-vk", "1h")))
+		require.Error(t, create(window("w-day-again", "l-vk", "1d")), "a second window of one period on one limit is refused")
+		require.NoError(t, create(window("w-global-day", "l-global", "1d")), "one period on two limits is two windows")
+		require.Error(t, create(window("w-orphan", "missing", "1d")), "a window of a limit that does not exist is refused")
+
+		// counter is a counter of windowID for the consumer consumerType, consumerID.
+		counter := func(windowID, consumerType, consumerID string) *tables.TableLimitCounter {
+			return &tables.TableLimitCounter{WindowID: windowID, ConsumerType: consumerType, ConsumerID: consumerID, Cost: 1}
+		}
+		require.NoError(t, create(counter("w-day", "", "")), "the owner's counter")
+		require.Error(t, create(counter("w-day", "", "")), "a second owner's counter on one window is refused")
+		require.NoError(t, create(counter("w-day", "consumer", "h-1")))
+		require.Error(t, create(counter("w-day", "consumer", "h-1")), "a second counter for one window and consumer is refused")
+		require.NoError(t, create(counter("w-day", "consumer", "h-2")), "another consumer ID is another counter")
+		require.NoError(t, create(counter("w-day", "other", "h-1")), "another consumer type with the same ID is another counter")
+		require.NoError(t, create(counter("w-hour", "consumer", "h-1")), "one consumer on another window is another counter")
+		require.NoError(t, create(&tables.TableLimitCounter{WindowID: "w-hour", Tokens: 7}), "a counter saved with no consumer")
+		var owner tables.TableLimitCounter
+		require.NoError(t, db.Where("window_id = ? AND consumer_type = ? AND consumer_id = ?", "w-hour", "", "").First(&owner).Error,
+			"is stored with both consumer columns empty, the owner's counter")
+		assert.Equal(t, int64(7), owner.Tokens)
+		require.NoError(t, create(counter("w-missing", "", "")), "a counter of a window that does not exist is saved: counters have no foreign key")
+
+		// override is a forever override of windowID for the consumer consumerType, consumerID.
+		override := func(windowID, consumerType, consumerID string) *tables.TableLimitOverride {
+			return &tables.TableLimitOverride{WindowID: windowID, ConsumerType: consumerType, ConsumerID: consumerID, Amount: 5, Mode: tables.BudgetOverrideModeForever}
+		}
+		require.NoError(t, create(override("w-day", "", "")), "the owner's override")
+		require.Error(t, create(override("w-day", "", "")), "a second owner's override on one window is refused")
+		require.NoError(t, create(override("w-day", "consumer", "h-1")))
+		require.Error(t, create(override("w-day", "consumer", "h-1")), "a second override for one window and consumer is refused")
+		require.NoError(t, create(override("w-day", "other", "h-1")), "another consumer type is another override")
+		require.NoError(t, create(override("w-hour", "consumer", "h-1")), "one consumer on another window is another override")
+		require.Error(t, create(override("w-missing", "", "")), "an override of a window that does not exist is refused")
+
+		rateLimit := &tables.TableLimitV2Row{Kind: "rate_limit", V2ID: "rl-1", LimitID: "l-vk", Link: "virtual_key"}
+		require.NoError(t, create(rateLimit))
+		require.Error(t, create(&tables.TableLimitV2Row{Kind: "rate_limit", V2ID: "rl-1", LimitID: "l-global", Link: "virtual_key"}), "one v2 rate limit recorded for a second limit is refused")
+		require.NoError(t, create(&tables.TableLimitV2Row{Kind: "budget", V2ID: "rl-1", LimitID: "l-global", WindowID: bifrost.Ptr("w-global-day"), Link: "virtual_key"}), "a v2 budget may share a v2 rate limit's ID")
+		require.Error(t, create(&tables.TableLimitV2Row{Kind: "budget", V2ID: "b-orphan", LimitID: "missing", Link: "virtual_key"}), "a v2 row of a limit that does not exist is refused")
+		require.Error(t, create(&tables.TableLimitV2Row{Kind: "budget", V2ID: "b-orphan", LimitID: "l-vk", WindowID: bifrost.Ptr("missing"), Link: "virtual_key"}), "a v2 row of a window that does not exist is refused")
+		var stored tables.TableLimitV2Row
+		require.NoError(t, db.Where("kind = ? AND v2_id = ?", "rate_limit", "rl-1").First(&stored).Error)
+		assert.Nil(t, stored.CreatedAt, "a v2 row keeps the creation time it is given, none here")
+
+		require.NoError(t, db.Delete(&tables.TableLimitWindow{ID: "w-global-day"}).Error)
+		assert.Zero(t, count(&tables.TableLimitV2Row{}, "window_id = ?", "w-global-day"), "deleting a window removes the v2 rows naming it")
+		assert.Equal(t, int64(1), count(&tables.TableLimit{}, "id = ?", "l-global"), "and keeps its limit")
+		require.NoError(t, db.Delete(&tables.TableLimit{ID: "l-vk"}).Error)
+		assert.Zero(t, count(&tables.TableLimitWindow{}, "limit_id = ?", "l-vk"), "deleting a limit removes its windows")
+		assert.Zero(t, count(&tables.TableLimitOverride{}, "window_id IN ?", []string{"w-day", "w-hour"}), "and their overrides")
+		assert.Zero(t, count(&tables.TableLimitV2Row{}, "limit_id = ?", "l-vk"), "and its v2 rows")
+		assert.Equal(t, int64(6), count(&tables.TableLimitCounter{}, "window_id IN ?", []string{"w-day", "w-hour"}), "and leaves their counters")
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		ctx := context.Background()
+		store, err := newSqliteConfigStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close(ctx) })
+		check(t, store.DB())
+	})
+	t.Run("postgres", func(t *testing.T) {
+		check(t, setupPostgresDeadlockStore(t).DB())
+	})
 }
 
 // TestMigrationAddMCPOauthFlowOriginColumnBoundsLockWait pins that on postgres the migration

@@ -649,6 +649,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
+	{IDs: []string{"add_governance_limit_tables"}, run: migrationAddGovernanceLimitTables},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -1078,6 +1079,38 @@ func migrationAddBatchJobsAttributionColumns(ctx context.Context, db *gorm.DB, l
 		return fmt.Errorf("error running %s migration: %s", migrationName, err.Error())
 	}
 	return nil
+}
+
+// migrationAddGovernanceLimitTables creates the limit tables in foreign key order: the limits, their
+// windows, the counters and overrides per window and consumer, and the v2 rows a downgrade
+// reads. A table that exists is left as it is, so a rerun changes nothing, and the step runs in one
+// transaction, so a failure leaves none of them half made. It does not roll back: dropping the tables
+// would delete every limit with its windows, counters and overrides.
+func migrationAddGovernanceLimitTables(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_governance_limit_tables"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			mgr := tx.WithContext(ctx).Migrator()
+			for _, model := range []any{
+				&tables.TableLimit{}, &tables.TableLimitWindow{}, &tables.TableLimitCounter{},
+				&tables.TableLimitOverride{}, &tables.TableLimitV2Row{},
+			} {
+				if mgr.HasTable(model) {
+					continue
+				}
+				if err := mgr.CreateTable(model); err != nil {
+					return fmt.Errorf("failed to create %T: %w", model, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: dropping the limit tables would permanently delete every limit with its windows, counters and overrides", migrationName)
+		},
+	})
 }
 
 // migrationAddWarpAPIKeyIDColumn reshapes warp_config from storing a secret to

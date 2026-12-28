@@ -251,3 +251,14 @@ func ParseDuration(duration string) (time.Duration, error) {
 		return time.ParseDuration(duration)
 	}
 }
+
+// ResetLength is the window length ParseDuration reads from a reset duration, or 0 when ParseDuration
+// returns an error, so a length of 0 or below is a window that never resets, whether its duration
+// does not parse or is not positive.
+func ResetLength(duration string) time.Duration {
+	length, err := ParseDuration(duration)
+	if err != nil {
+		return 0
+	}
+	return length
+}
