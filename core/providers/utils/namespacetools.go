@@ -794,10 +794,11 @@ func ServerToolNameForType(toolType string) string {
 	}
 }
 
-// isToolSearchType reports whether toolType is a provider's tool search: the neutral
-// tool_search or one of Anthropic's tool_search_tool_* variants, dated or not.
+// isToolSearchType reports whether toolType is a known tool search: the neutral
+// tool_search or Anthropic's regex or bm25 variant, dated or not. Any other tool_search*
+// type is unknown, so a nameless tool of that type keeps pin validation lenient.
 func isToolSearchType(toolType string) bool {
-	return strings.HasPrefix(toolType, string(schemas.ResponsesToolTypeToolSearch))
+	return toolType == string(schemas.ResponsesToolTypeToolSearch) || schemas.ToolSearchVariantName(toolType) != ""
 }
 
 // ChatToolResolvedName returns the client-facing name for a ChatTool, or skip=true for

@@ -2264,6 +2264,9 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 			allHaveNames:   allHaveNames,
 			submittedPin:   submittedPin,
 		})
+	} else if ctx != nil && ctx.Value(bedrockNovaSystemToolProvenanceKey) != nil {
+		// The record belongs to an earlier Converse request on this context.
+		ctx.ClearValue(bedrockNovaSystemToolProvenanceKey)
 	}
 
 	// Convert tool choice

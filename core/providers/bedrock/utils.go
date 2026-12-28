@@ -773,18 +773,24 @@ func validateSubmittedChatPin(ctx *schemas.BifrostContext, rawPin string, tools 
 
 // validateSubmittedResponsesPin is the Responses API variant of validateSubmittedChatPin.
 // A Converse request with a Nova system tool records its pin and names at ingress, and
-// that record is checked first. A pin added after ingress is not in it, so it is checked
-// like any other, with the system tools the request sent still accepted by name.
+// that record decides when it holds the pin the client sent. Any other pin, added after
+// ingress or sent by a later request on the same context, is checked as if there were no
+// record, with the recorded system tools still accepted by name.
 func validateSubmittedResponsesPin(ctx *schemas.BifrostContext, rawPin string, tools []schemas.ResponsesTool) error {
 	var novaTools bedrockNovaSystemToolMask
 	if ctx != nil {
+		snap, _ := ctx.Value(schemas.BifrostContextKeyPreInjectionSnapshot).(schemas.PreInjectionSnapshot)
+		clientPin := rawPin
+		if snap.OriginalPin != "" {
+			clientPin = snap.OriginalPin
+		}
 		if prov, ok := ctx.Value(bedrockNovaSystemToolProvenanceKey).(bedrockConverseIngressProvenance); ok {
-			if prov.submittedPin != "" {
-				return validateResponsesToolChoicePinNames(prov.submittedPin, prov.submittedNames, prov.allHaveNames, prov.novaTools)
+			if prov.submittedPin == clientPin {
+				return validateResponsesToolChoicePinNames(clientPin, prov.submittedNames, prov.allHaveNames, prov.novaTools)
 			}
 			novaTools = prov.novaTools
 		}
-		if snap, ok := ctx.Value(schemas.BifrostContextKeyPreInjectionSnapshot).(schemas.PreInjectionSnapshot); ok && snap.OriginalPin != "" {
+		if snap.OriginalPin != "" {
 			return validateResponsesToolChoicePinNames(snap.OriginalPin, snap.ToolNames, snap.AllHaveNames, novaTools)
 		}
 	}
