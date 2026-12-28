@@ -720,6 +720,21 @@ func (s *RDBConfigStore) UpdateOwnerOverride(ctx context.Context, windowID strin
 		CyclesRemaining: b.OverrideCyclesRemaining, CyclesTotal: b.OverrideCyclesTotal, AnchorReset: b.OverrideAnchorReset})
 }
 
+// WindowOfV2Budget returns the ID of the window that an owner's budget became when limits got windows, for a caller that
+// still names the budget. A budget alone in its period became the window with its own ID, and one that joined another's
+// is named by its v2 row. An ID that no budget had is returned as it is, for the caller to find nothing under.
+func (s *RDBConfigStore) WindowOfV2Budget(ctx context.Context, id string) (string, error) {
+	var windowIDs []string
+	if err := s.DB().WithContext(ctx).Model(&tables.TableLimitV2Row{}).
+		Where("kind = ? AND v2_id = ? AND consumer_id = '' AND window_id IS NOT NULL", tables.V2KindBudget, id).Pluck("window_id", &windowIDs).Error; err != nil {
+		return "", s.parseGormError(err)
+	}
+	if len(windowIDs) == 0 {
+		return id, nil
+	}
+	return windowIDs[0], nil
+}
+
 // lockLimitWindow reads the window id and locks it for the rest of tx; ErrNotFound when it is gone.
 func (s *RDBConfigStore) lockLimitWindow(ctx context.Context, tx *gorm.DB, id string) (*tables.TableLimitWindow, error) {
 	var w tables.TableLimitWindow

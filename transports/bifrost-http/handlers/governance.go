@@ -2195,14 +2195,29 @@ func (h *GovernanceHandler) loadVirtualKeyBudget(ctx context.Context, vkID, budg
 	if err != nil {
 		return nil, "", err
 	}
-	for i := range modelConfigs {
-		for j := range modelConfigs[i].Budgets {
-			if modelConfigs[i].Budgets[j].ID == budgetID {
-				return &modelConfigs[i].Budgets[j], vk.Name, nil
+	if budget := budgetOfModelConfigs(modelConfigs, budgetID); budget != nil {
+		return budget, vk.Name, nil
+	}
+	windowID, err := h.configStore.WindowOfV2Budget(ctx, budgetID)
+	if err != nil {
+		return nil, "", err
+	}
+	if budget := budgetOfModelConfigs(modelConfigs, windowID); budget != nil {
+		return budget, vk.Name, nil
+	}
+	return nil, "", configstore.ErrNotFound
+}
+
+// budgetOfModelConfigs returns the budget id of one of configs, nil when none has it.
+func budgetOfModelConfigs(configs []configstoreTables.TableModelConfig, id string) *configstoreTables.TableBudget {
+	for i := range configs {
+		for j := range configs[i].Budgets {
+			if configs[i].Budgets[j].ID == id {
+				return &configs[i].Budgets[j]
 			}
 		}
 	}
-	return nil, "", configstore.ErrNotFound
+	return nil
 }
 
 // updateVirtualKeyBudgetOverride handles PUT for a standalone virtual-key budget override.
