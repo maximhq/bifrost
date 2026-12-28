@@ -686,7 +686,7 @@
 			"errorFromProvider": "Erro do provedor",
 			"openVideoUrl": "Abrir URL do vídeo",
 			"listOutput": "Saída da lista de vídeos ({{count}})",
-			"entityLabel": "Vídeo",
+			"entityLabel": "vídeo",
 			"outputFrameAlt": "Frame de saída do vídeo",
 			"openImageUrl": "Abrir URL da imagem"
 		},

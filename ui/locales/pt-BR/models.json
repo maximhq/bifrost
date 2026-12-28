@@ -133,7 +133,7 @@
 				}
 			},
 			"introTypesafe": "Configure quais cabeçalhos TypeSafe o Bifrost pode enviar para este provedor. Sobrescreva um padrão para impedir que o Bifrost o envie.",
-			"typesafeDangerZoneImages": "Imagens e box questions, enviadas apenas nas requisições que as contêm"
+			"typesafeDangerZoneImages": "Imagens e perguntas de caixa delimitadora, enviadas apenas nas requisições que as contêm"
 		},
 		"debugging": {
 			"sendBackRawRequest": "Devolver requisição bruta",
