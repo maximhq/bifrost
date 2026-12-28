@@ -555,6 +555,8 @@ Fine-tune performance by adjusting worker concurrency and queue sizes per provid
 3. Set **Buffer Size**: Queue size (500 for OpenAI, 100 for Anthropic)
 4. Save configuration
 
+Concurrency limits active requests, and buffer size limits waiting requests. The buffer can be smaller than concurrency; for example, `7` workers with a buffer of `1` allow one request to wait while all seven workers are busy.
+
 </Tab>
 
 <Tab title="Using API">

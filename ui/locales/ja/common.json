@@ -480,7 +480,6 @@
 		"concurrencyMustBeLessThan100000": "同時実行数は 100000 未満にしてください",
 		"bufferSizeMustBeANumber": "バッファサイズは数値で指定してください",
 		"bufferSizeMustBeLessThan100000": "バッファサイズは 100000 未満にしてください",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "同時実行数はバッファサイズ以下にしてください",
 		"pleaseSelectATraceType": "トレースタイプを選択してください",
 		"pleaseSelectAProtocol": "プロトコルを選択してください",
 		"portMustBeBetween1And65535": "ポートは 1 〜 65535 の間で指定してください",

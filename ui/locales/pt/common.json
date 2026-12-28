@@ -480,7 +480,6 @@
 		"concurrencyMustBeLessThan100000": "A concorrência tem de ser inferior a 100000",
 		"bufferSizeMustBeANumber": "O tamanho do buffer tem de ser um número",
 		"bufferSizeMustBeLessThan100000": "O tamanho do buffer tem de ser inferior a 100000",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "A concorrência tem de ser inferior ou igual ao tamanho do buffer",
 		"pleaseSelectATraceType": "Selecione um tipo de rastreio",
 		"pleaseSelectAProtocol": "Selecione um protocolo",
 		"portMustBeBetween1And65535": "A porta tem de estar entre 1 e 65535",

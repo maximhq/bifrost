@@ -498,7 +498,6 @@
 		"concurrencyMustBeLessThan100000": "Параллелизм должен быть меньше 100000",
 		"bufferSizeMustBeANumber": "Размер буфера должен быть числом",
 		"bufferSizeMustBeLessThan100000": "Размер буфера должен быть меньше 100000",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "Параллелизм должен быть не больше размера буфера",
 		"pleaseSelectATraceType": "Выберите тип трассировки",
 		"pleaseSelectAProtocol": "Выберите протокол",
 		"portMustBeBetween1And65535": "Порт должен быть в диапазоне от 1 до 65535",

@@ -246,7 +246,6 @@
 		"concurrencyMustBeLessThan100000": "Concurrency must be less than 100000",
 		"bufferSizeMustBeANumber": "Buffer size must be a number",
 		"bufferSizeMustBeLessThan100000": "Buffer size must be less than 100000",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "Concurrency must be less than or equal to buffer size",
 		"pleaseSelectATraceType": "Please select a trace type",
 		"pleaseSelectAProtocol": "Please select a protocol",
 		"portMustBeBetween1And65535": "Port must be between 1 and 65535",

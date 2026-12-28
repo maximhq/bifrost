@@ -480,7 +480,6 @@
 		"concurrencyMustBeLessThan100000": "La concurrence doit être inférieure à 100000",
 		"bufferSizeMustBeANumber": "La taille du tampon doit être un nombre",
 		"bufferSizeMustBeLessThan100000": "La taille du tampon doit être inférieure à 100000",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "La concurrence doit être inférieure ou égale à la taille du tampon",
 		"pleaseSelectATraceType": "Veuillez sélectionner un type de trace",
 		"pleaseSelectAProtocol": "Veuillez sélectionner un protocole",
 		"portMustBeBetween1And65535": "Le port doit être compris entre 1 et 65535",

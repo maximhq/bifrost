@@ -60,15 +60,10 @@ const NetworkConfigSchema = z
 		path: ["retry_backoff_initial"],
 	});
 
-const ConcurrencyAndBufferSizeSchema = z
-	.object({
-		concurrency: z.number().min(1, msg("validation.concurrencyMustBeGreaterThan0")),
-		buffer_size: z.number().min(1, msg("validation.bufferSizeMustBeGreaterThan0")),
-	})
-	.refine((data) => data.concurrency <= data.buffer_size, {
-		...msg("validation.concurrencyMustBeLessThanOrEqualToBufferSize"),
-		path: ["concurrency"],
-	});
+const ConcurrencyAndBufferSizeSchema = z.object({
+	concurrency: z.number().min(1, msg("validation.concurrencyMustBeGreaterThan0")),
+	buffer_size: z.number().min(1, msg("validation.bufferSizeMustBeGreaterThan0")),
+});
 
 const AllowedRequestsSchema = z.object({
 	text_completion: z.boolean(),
