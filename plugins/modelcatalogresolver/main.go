@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
@@ -296,6 +297,7 @@ func (p *Plugin) hasDecisionKey(ctx *schemas.BifrostContext, base, prov schemas.
 	}
 	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); !direct && !keyless {
 		sel := pin
+		sel.NeedsCredential = !bifrost.CanProviderKeyValueBeEmpty(base)
 		if g := ctx.Grant(); g != nil {
 			if access := g.Access(); access != nil {
 				sel.AllowedIDs, sel.Restricted = access.KeysForModel(string(prov), model)

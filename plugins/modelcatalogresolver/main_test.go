@@ -441,7 +441,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := testCatalog(t)
 			// The OpenAI integration harness serves its shared name as a decision model alias.
-			catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{
+			catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{
 				"shared-model": {ModelID: "gpt-6-luna"},
 			}}})
 			if tc.alsoServedBy != "" {
@@ -569,7 +569,7 @@ func TestDecisionCandidateAliases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := catalogForTest(t, nil)
 			if tc.keys != nil {
-				catalog.ReplaceKeyConfig(map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: tc.keys})
+				catalog.ReplaceKeyConfig(map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: withCredentials(tc.keys)})
 			}
 			plugin, err := Init(catalog, nil, nil)
 			if err != nil {
@@ -690,6 +690,16 @@ func TestDecisionCandidateGates(t *testing.T) {
 		{name: "a direct key ignores the pin", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed, eligible: true, ctx: map[schemas.BifrostContextKey]any{
 			schemas.BifrostContextKeyAPIKeyID: "k", schemas.BifrostContextKeyDirectKey: schemas.Key{ID: "direct"},
 		}},
+		{name: "a blank key value is no credential", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", altKeys: altKeyed,
+			keys: []schemas.Key{{ID: "k", Models: all, Value: schemas.SecretVar{Val: "  "}}}},
+		{name: "OpenAI's only decision key has a blank value", provider: schemas.OpenAI, model: "shared", keys: []schemas.Key{
+			{ID: "a", Models: all, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-4o"}}},
+			{ID: "b", Models: all, Aliases: schemas.KeyAliases{"shared": {ModelID: luna}}, Value: schemas.SecretVar{Val: "  "}},
+		}},
+		{name: "an OAuth key needs no value", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", altKeys: altKeyed, eligible: true,
+			keys: []schemas.Key{{ID: "k", Models: all, Value: schemas.SecretVar{Val: "  "}, OAuthKeyConfig: &schemas.OAuthKeyConfig{}}}},
+		{name: "a Databricks key needs no value", provider: schemas.Databricks, model: "ai_decide", altKeys: altKeyed, eligible: true,
+			keys: []schemas.Key{{ID: "k", Models: all, Value: schemas.SecretVar{Val: "  "}}}},
 		{name: "virtual key rules out a custom provider's keys", provider: "custom", customBase: schemas.OpenAI, model: "gpt-4o", keys: keyed, altKeys: altKeyed,
 			vkKeys: map[schemas.ModelProvider]schemas.WhiteList{"custom": {"unrelated"}, "alternative": all}},
 		{name: "virtual key rules out an emulated provider's keys", provider: schemas.Anthropic, model: "claude", emulate: true, keys: keyed, altKeys: altKeyed,
@@ -702,10 +712,10 @@ func TestDecisionCandidateGates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := catalogForTest(t, nil)
 			if tc.keys != nil {
-				catalog.SetKeyConfigForProvider(tc.provider, tc.keys)
+				catalog.SetKeyConfigForProvider(tc.provider, withCredentials(tc.keys))
 			}
 			if tc.altKeys != nil {
-				catalog.SetKeyConfigForProvider("alternative", tc.altKeys)
+				catalog.SetKeyConfigForProvider("alternative", withCredentials(tc.altKeys))
 			}
 			liveKey := "candidate-key"
 			if len(tc.keys) > 0 {
@@ -994,6 +1004,17 @@ func TestKeySelectionBypass(t *testing.T) {
 			}
 		}
 	})
+}
+
+// withCredentials returns keys with a value set on each one that leaves it out.
+func withCredentials(keys []schemas.Key) []schemas.Key {
+	out := slices.Clone(keys)
+	for i := range out {
+		if out[i].Value.GetValue() == "" {
+			out[i].Value = *schemas.NewSecretVar("sk-test")
+		}
+	}
+	return out
 }
 
 // catalogForTest returns a test model catalog that is cleaned up when the test

@@ -39,6 +39,7 @@ type KeyEntry struct {
 	Aliases     schemas.KeyAliases
 
 	vllmModelName string
+	hasCredential bool // a value, or a config the key mints its bearer from
 }
 
 // allowsModel reports whether the key is enabled and its lists admit the requested model name.
@@ -81,6 +82,8 @@ type KeySelection struct {
 	PinnedName string   // key the request is pinned to, by name
 	Restricted bool     // only AllowedIDs may be used
 	AllowedIDs []string // read when Restricted; empty allows none
+
+	NeedsCredential bool // the provider's keys cannot go without a credential, so one that has none is unusable
 }
 
 // HasPin reports whether the request is pinned to one key.
@@ -96,9 +99,10 @@ func (sel *KeySelection) pins(e *KeyEntry) bool {
 	return sel.PinnedName != "" && e.Name == sel.PinnedName
 }
 
-// permits reports whether the pin and the allowed IDs let the request use e.
+// permits reports whether the pin, the allowed IDs and e's credential let the request use e.
 func (sel *KeySelection) permits(e *KeyEntry) bool {
-	return (!sel.HasPin() || sel.pins(e)) && (!sel.Restricted || slices.Contains(sel.AllowedIDs, e.KeyID))
+	return (!sel.HasPin() || sel.pins(e)) && (!sel.Restricted || slices.Contains(sel.AllowedIDs, e.KeyID)) &&
+		(!sel.NeedsCredential || e.hasCredential)
 }
 
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
@@ -485,6 +489,7 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 			Blacklisted:   key.BlacklistedModels,
 			Aliases:       key.Aliases,
 			vllmModelName: vllmModelName,
+			hasCredential: strings.TrimSpace(key.Value.GetValue()) != "" || key.OAuthKeyConfig != nil || key.AnthropicKeyConfig.HasWorkloadIdentity(),
 		})
 
 		if !enabled || key.BlacklistedModels.IsBlockAll() {
