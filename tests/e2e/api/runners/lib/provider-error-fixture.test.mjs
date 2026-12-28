@@ -217,7 +217,7 @@ test("a client's name is not taken over while it is in use", async (t) => {
   assert.equal((await turn("ws")).status, 200, "the WebSocket is still open");
 });
 
-test("a malformed client request or WebSocket message is refused and the fixture keeps serving", async (t) => {
+test("a malformed client request or WebSocket message is refused and the fixture keeps serving", { timeout: 10000 }, async (t) => {
   const post = await startFixture(t);
   const headers = { Authorization: "Bearer test-key~k1" };
   for (const action of ["start", "turn"]) {
@@ -242,26 +242,42 @@ test("a malformed client request or WebSocket message is refused and the fixture
   assert.equal((await post({}, "/__clients/bad/finish")).status, 404, "no refused request left a client");
 });
 
-test("a WebSocket turn split into several frames is answered once", async (t) => {
+test("a WebSocket turn split into several frames is answered once", { timeout: 10000 }, async (t) => {
   const post = await startFixture(t);
   const { hostname, port } = new URL(post.base);
   const socket = connect(Number(port), hostname);
   t.after(() => socket.destroy());
-  let received = "";
+  let received = Buffer.alloc(0);
   const until = (done) =>
     new Promise((resolve, reject) => {
+      const fail = (why) => reject(new Error(`${why}: ${received.toString("latin1")}`));
+      setTimeout(fail, 5000, "the fixture did not answer in time").unref();
+      socket.once("close", () => fail("the fixture closed the socket"));
       const check = () => done() && resolve();
       socket.on("data", check);
-      socket.once("close", () => reject(new Error(`the fixture closed the socket: ${received}`)));
       check();
     });
-  socket.on("data", (c) => (received += c.toString("latin1")));
+  socket.on("data", (c) => (received = Buffer.concat([received, c])));
   socket.write(
     "GET /v1/responses HTTP/1.1\r\nHost: fixture\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
       "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer test-key~k1\r\n\r\n",
   );
   await until(() => received.includes("\r\n\r\n"));
-  received = "";
+  received = Buffer.alloc(0);
+  // The whole frames received so far, by opcode and text. The fixture's are unmasked and under 64 KiB.
+  const frames = () => {
+    const out = [];
+    for (let at = 0; at + 2 <= received.length; ) {
+      const long = received[at + 1] === 126;
+      const from = at + (long ? 4 : 2);
+      if (received.length < from) break;
+      const end = from + (long ? received.readUInt16BE(at + 2) : received[at + 1]);
+      if (received.length < end) break;
+      out.push({ opcode: received[at] & 15, text: received.toString("utf8", from, end) });
+      at = end;
+    }
+    return out;
+  };
   // A client masks its frames; a mask of zeros leaves the payload as it is.
   const send = (first, payload) => {
     const size = Buffer.alloc(2);
@@ -273,12 +289,18 @@ test("a WebSocket turn split into several frames is answered once", async (t) =>
   const cut = turn.indexOf("é") + 4001;
   send(0x01, turn.subarray(0, 20));
   send(0x00, turn.subarray(20, cut));
-  send(0x89, Buffer.from("ping"));
+  send(0x89, Buffer.from("between"));
   send(0x80, turn.subarray(cut));
-  await until(() => received.includes("response.completed"));
-  assert.ok(received.includes("resp_ws_k1_1"), "the turn counts once");
-  assert.ok(!received.includes("invalid_event"), "no frame is answered on its own");
-  assert.ok(received.indexOf("ping") < received.indexOf("response.completed"), "the ping is answered first");
+  // Frames are answered in order, so once this ping is, nothing more follows for the turn.
+  send(0x89, Buffer.from("after"));
+  await until(() => frames().some((f) => f.opcode === 10 && f.text === "after"));
+  const [between, answer, ...rest] = frames();
+  assert.deepEqual(between, { opcode: 10, text: "between" }, "no frame of the turn is answered on its own");
+  assert.equal(answer.opcode, 1);
+  const event = JSON.parse(answer.text);
+  assert.equal(event.type, "response.completed", answer.text);
+  assert.equal(event.response.id, "resp_ws_k1_1", "the turn counts once");
+  assert.deepEqual(rest, [{ opcode: 10, text: "after" }], "the turn is answered once");
 });
 
 test("a realtime client secret is minted, and a session create is not answered", async (t) => {
