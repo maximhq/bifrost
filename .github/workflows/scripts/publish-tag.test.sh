@@ -126,5 +126,33 @@ tag_pushes() { grep -nE 'git push .*TAG' "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/../*.y
 tag_pushes > "$WORK/log"
 check "no release script or workflow pushes a tag with git push" test ! -s "$WORK/log"
 
+# publish-tag.sh runs with a token that can write to the repository, so every job
+# that reaches it must block outbound calls and still allow the GitHub API.
+unblocked_publishers() {
+  python3 - "$SCRIPT_DIR/.." <<'PY'
+import glob, sys
+import yaml
+
+SCRIPTS = ("publish-tag.sh", "release-core.sh", "release-framework.sh", "release-all-plugins.sh",
+           "release-bifrost-http-finalize.sh", "release-cli.sh", "release-bifrost-migration-cli.sh",
+           "create-npx-release.sh")
+found = set()
+for path in sorted(glob.glob(sys.argv[1] + "/*.yml")):
+    for name, job in yaml.safe_load(open(path))["jobs"].items():
+        steps = job.get("steps") or []
+        used = {s for s in SCRIPTS for step in steps if "scripts/" + s in step.get("run", "")}
+        if not used:
+            continue
+        found |= used
+        policy = next((step.get("with", {}) for step in steps if "harden-runner" in step.get("uses", "")), {})
+        if policy.get("egress-policy") != "block" or "api.github.com:443" not in policy.get("allowed-endpoints", "").split():
+            print(f"{path}: job {name} does not block egress, or omits api.github.com:443")
+for script in sorted(set(SCRIPTS) - found):
+    print(f"no workflow job runs {script}")
+PY
+}
+unblocked_publishers > "$WORK/log" 2>&1
+check "every job that publishes tags blocks egress and allows the GitHub API" test ! -s "$WORK/log"
+
 echo "$passed passed, $failed failed"
 [[ "$failed" -eq 0 ]]
