@@ -95,6 +95,7 @@ type (
 
 	KeyConfigEntry = keyconfig.KeyEntry
 	AliasOwner     = keyconfig.AliasOwner
+	KeySelection   = keyconfig.KeySelection
 )
 
 // Scope kind constants re-exported for callers that compare by value.

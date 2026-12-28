@@ -259,16 +259,10 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 			if !schemas.ProviderServesDecisions(base) || !custom.IsOperationAllowed(schemas.DecisionRequest) {
 				continue
 			}
-			// Only these handlers gate Decision on model capabilities. Core does not
-			// put the selected key's alias on the context until after selection.
-			if (base == schemas.OpenAI && custom == nil) || base == schemas.Gemini || base == schemas.Databricks {
-				canonical := model
-				if alias, ok := p.catalog.ResolveAlias(prov, model); ok {
-					canonical = alias.Config.CanonicalModel(model)
-				}
-				if !schemas.DecisionModelAllowed(base, prov, canonical) {
-					continue
-				}
+			// Only these handlers gate Decision on model capabilities.
+			if ((base == schemas.OpenAI && custom == nil) || base == schemas.Gemini || base == schemas.Databricks) &&
+				!p.servesDecisionModel(ctx, base, prov, model) {
+				continue
 			}
 		}
 		allowed = append(allowed, prov)
@@ -276,6 +270,45 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 	return allowed
 }
 
+// servesDecisionModel reports whether a key the request may use on prov resolves model to one its
+// native Decision handler accepts. Core resolves the alias on the key it selects, so one such key
+// is enough. The name itself is checked when the catalog holds no keys for prov, and for a direct
+// key, which has no aliases and bypasses the configured keys.
+func (p *Plugin) servesDecisionModel(ctx *schemas.BifrostContext, base, prov schemas.ModelProvider, model string) bool {
+	accepts := func(canonical string) bool { return schemas.DecisionModelAllowed(base, prov, canonical) }
+	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct {
+		return accepts(model)
+	}
+	if serves, known := p.catalog.AnyKeyResolves(prov, model, keySelection(ctx, prov, model), accepts); known {
+		return serves
+	}
+	return accepts(model)
+}
+
+// keySelection reads what the request says about prov's keys: a pin, in the order core applies
+// them (a router's, the caller's key ID, the caller's key name), and the key IDs its access allows.
+func keySelection(ctx *schemas.BifrostContext, prov schemas.ModelProvider, model string) modelcatalog.KeySelection {
+	pin := func(key schemas.BifrostContextKey) string {
+		value, _ := ctx.Value(key).(string)
+		return strings.TrimSpace(value)
+	}
+	sel := modelcatalog.KeySelection{PinnedID: pin(schemas.BifrostContextKeyRoutingPinnedAPIKeyID)}
+	if sel.PinnedID == "" {
+		sel.PinnedID = pin(schemas.BifrostContextKeyAPIKeyID)
+	}
+	if sel.PinnedID == "" {
+		sel.PinnedName = pin(schemas.BifrostContextKeyAPIKeyName)
+	}
+	if g := ctx.Grant(); g != nil {
+		if access := g.Access(); access != nil {
+			sel.AllowedIDs, sel.Restricted = access.KeysForModel(string(prov), model)
+		}
+	}
+	return sel
+}
+
+// canEmulateDecision reports whether compat's emulation can answer a decision on a provider:
+// it must serve Responses and allow the operations its handler runs to do so.
 func canEmulateDecision(base schemas.ModelProvider, custom *schemas.CustomProviderConfig) bool {
 	if !schemas.ProviderServesResponses(base) {
 		return false

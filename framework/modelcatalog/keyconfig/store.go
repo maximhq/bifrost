@@ -32,6 +32,7 @@ import (
 // and map fields are owned by the store; callers must not mutate.
 type KeyEntry struct {
 	KeyID       string
+	Name        string
 	Enabled     bool
 	Allowed     schemas.WhiteList
 	Blacklisted schemas.BlackList
@@ -40,15 +41,55 @@ type KeyEntry struct {
 	vllmModelName string
 }
 
+// allowsModel reports whether the key is enabled and its lists admit the requested model name.
+func (e *KeyEntry) allowsModel(model string) bool {
+	return e.Enabled && !e.Blacklisted.IsBlocked(model) && e.Allowed.IsAllowed(model)
+}
+
+// canonicalModel returns the model this key's own aliases resolve the requested name to, or the
+// name itself when none matches. The first lookup answers an exact alias as ResolveConfig does,
+// without its allocation.
+func (e *KeyEntry) canonicalModel(model string) string {
+	if cfg, ok := e.Aliases[model]; ok && !schemas.IsRegexEntry(model) {
+		return cfg.CanonicalModel(model)
+	}
+	if cfg := e.Aliases.ResolveConfig(model); cfg != nil {
+		return cfg.CanonicalModel(model)
+	}
+	return model
+}
+
 // AllowsVLLMModel reports whether this key can serve the public model name.
 func (e KeyEntry) AllowsVLLMModel(model string) bool {
-	return e.Enabled && e.Allowed.IsAllowed(model) && !e.Blacklisted.IsBlocked(model) &&
-		e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
+	return e.allowsModel(model) && e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
 }
 
 // HasVLLMServedName reports whether the key is pinned to a single served model.
 func (e KeyEntry) HasVLLMServedName() bool {
 	return e.vllmModelName != ""
+}
+
+// KeySelection is what a request says about the keys it may use. The zero value restricts nothing.
+type KeySelection struct {
+	PinnedID   string   // key the request is pinned to; wins over PinnedName
+	PinnedName string   // key the request is pinned to, by name
+	Restricted bool     // only AllowedIDs may be used
+	AllowedIDs []string // read when Restricted; empty allows none
+}
+
+// narrow returns the pinned entry alone when entries hold it, and entries unchanged otherwise: a
+// pin names one provider's key and does not follow the request to a fallback on another.
+func (sel *KeySelection) narrow(entries []KeyEntry) []KeyEntry {
+	if sel.PinnedID == "" && sel.PinnedName == "" {
+		return entries
+	}
+	for i := range entries {
+		if sel.PinnedID != "" && entries[i].KeyID == sel.PinnedID ||
+			sel.PinnedID == "" && entries[i].Name == sel.PinnedName {
+			return entries[i : i+1]
+		}
+	}
+	return entries
 }
 
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
@@ -274,15 +315,34 @@ func (s *Store) IsAllowed(provider schemas.ModelProvider, model string) bool {
 // model (allowed and not blacklisted). Shares the per-key gating predicate with
 // KeysAllowingModel.
 func anyKeyAllows(st *providerState, model string) bool {
-	for _, e := range st.entries {
-		if !e.Enabled || e.Blacklisted.IsBlockAll() || e.Blacklisted.IsBlocked(model) {
-			continue
-		}
-		if e.Allowed.IsAllowed(model) {
+	for i := range st.entries {
+		if st.entries[i].allowsModel(model) {
 			return true
 		}
 	}
 	return false
+}
+
+// AnyKeyResolves reports whether some enabled key that sel lets the request use can serve model
+// and resolves it, through that key's own aliases, to a canonical model accept takes. known is
+// false when the store holds no keys for the provider (unknown, keyless or no routable key), so it
+// cannot answer. It stops at the first such key: O(keys) list and alias lookups at worst.
+func (s *Store) AnyKeyResolves(provider schemas.ModelProvider, model string, sel KeySelection, accept func(canonical string) bool) (resolves, known bool) {
+	st := s.load(provider)
+	if st == nil || len(st.entries) == 0 {
+		return false, false
+	}
+	entries := sel.narrow(st.entries)
+	for i := range entries {
+		e := &entries[i]
+		if sel.Restricted && !slices.Contains(sel.AllowedIDs, e.KeyID) {
+			continue
+		}
+		if e.allowsModel(model) && accept(e.canonicalModel(model)) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // ResolveAlias returns which key owns the alias on this provider and its
@@ -336,12 +396,9 @@ func (s *Store) KeysAllowingModel(provider schemas.ModelProvider, model string) 
 		return nil
 	}
 	var out []string
-	for _, e := range st.entries {
-		if !e.Enabled || e.Blacklisted.IsBlockAll() || e.Blacklisted.IsBlocked(model) {
-			continue
-		}
-		if e.Allowed.IsAllowed(model) {
-			out = append(out, e.KeyID)
+	for i := range st.entries {
+		if st.entries[i].allowsModel(model) {
+			out = append(out, st.entries[i].KeyID)
 		}
 	}
 	return out
@@ -402,6 +459,7 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 		}
 		entries = append(entries, KeyEntry{
 			KeyID:         key.ID,
+			Name:          key.Name,
 			Enabled:       enabled,
 			Allowed:       key.Models,
 			Blacklisted:   key.BlacklistedModels,

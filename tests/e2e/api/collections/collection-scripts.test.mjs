@@ -1371,6 +1371,47 @@ test("routing-wiring: a /typesafe/v1/systemone refusal checks detail.error_type"
   assert.ok(!runRouteCheck(step, { code: 400, body: { detail: { message } } }), "a refusal with no error_type passes the check");
 });
 
+// Hugging Face runs Responses through Chat Completions, so the scenario has one Hugging Face provider
+// that allows responses alone and one that allows both. Neither may reach Hugging Face: their keys are
+// placeholders and list_models is forbidden. Each check must refuse the answer the other gate gives.
+test("routing-wiring: the Hugging Face emulation candidates need both operations and no credential", () => {
+  const title = "Under decision emulation a Hugging Face provider needs both responses";
+  const prefix = "catwiring-rt-decisions-emulation-huggingface-operations";
+  const items = requestsIn(title);
+  const bodies = items.filter((i) => i.request.method === "POST" && i.request.body).map((i) => ({ path: i.request.url.path.join("/"), body: JSON.parse(i.request.body.raw) }));
+  const gates = Object.fromEntries(bodies.filter(({ body }) => body.custom_provider_config?.base_provider_type === "huggingface")
+    .map(({ body }) => [body.provider, body.custom_provider_config.allowed_requests]));
+  assert.deepStrictEqual(gates, {
+    [`${prefix}-b-{{run_id}}`]: { list_models: false, decisions: false, responses: true, chat_completion: false },
+    [`${prefix}-c-{{run_id}}`]: { list_models: false, decisions: false, responses: true, chat_completion: true },
+  });
+  for (const provider of Object.keys(gates)) {
+    const keys = bodies.filter(({ path }) => path === `api/providers/${provider}/keys`).map(({ body }) => body);
+    assert.strictEqual(keys.length, 1, `${provider} needs one key`);
+    assert.ok(!keys[0].value.startsWith("env."), `${provider} reads a credential`);
+    assert.ok(keys[0].models.length === 1 && keys[0].models[0] !== "*", `${provider} does not name its model on the key`);
+  }
+
+  const routes = items.filter((i) => i.request.url.path.join("/") === "v1/decisions");
+  assert.strictEqual(routes.length, 2);
+  for (const route of routes) {
+    assert.ok(route.request.header.some((h) => h.key === "x-bf-compat" && h.value === '["convert_decision_to_responses"]'), `${route.name} does not turn emulation on`);
+  }
+  const a = `${prefix}-run7`;
+  const served = {
+    code: 200,
+    body: { answers: [{ type: "predicate", name: "is_frustrated", probability: 0.5 }] },
+    headers: { "x-bifrost-routing-info-provider": a, "x-bifrost-routing-info-key": `${prefix}-ka-run7` },
+  };
+  const refused = (model, list) => ({ code: 400, body: { error: { message: ambiguousMessage(model, list) } } });
+  const [gated, both] = routes;
+  assert.ok(runRouteCheck(gated, served), "A's answer is refused");
+  assert.ok(!runRouteCheck(gated, refused("catwiring-dhf-run7", `${a}, ${prefix}-b-run7`)), "a 400 naming B passes");
+  assert.ok(runRouteCheck(both, refused("catwiring-dhf2-run7", [a, `${prefix}-c-run7`].sort().join(", "))), "the 400 naming A and C is refused");
+  assert.ok(!runRouteCheck(both, refused("catwiring-dhf2-run7", a)), "a 400 without C passes");
+  assert.ok(!runRouteCheck(both, served), "a served answer passes");
+});
+
 // A predicate answer on the OpenAI-format and unified routes is the one asked for (is_frustrated)
 // and carries a probability in [0, 1].
 test("routing-wiring: a served decision needs the predicate answer named is_frustrated with a probability in [0, 1]", () => {

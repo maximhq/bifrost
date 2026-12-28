@@ -8,6 +8,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
@@ -440,7 +441,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := testCatalog(t)
 			// The OpenAI integration harness serves its shared name as a decision model alias.
-			catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Aliases: schemas.KeyAliases{
+			catalog.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{
 				"shared-model": {ModelID: "gpt-6-luna"},
 			}}})
 			if tc.alsoServedBy != "" {
@@ -494,27 +495,112 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 	}
 }
 
+// TestDecisionCandidateAliases pins which keys decide whether a provider accepts a decision model:
+// one enabled key that may serve the requested name and resolves it, through its own aliases, to a
+// decision model is enough, and keys the request cannot use do not count.
 func TestDecisionCandidateAliases(t *testing.T) {
-	catalog := catalogForTest(t, nil)
-	catalog.ReplaceKeyConfig(map[schemas.ModelProvider][]schemas.Key{
-		schemas.OpenAI: {{ID: "openai-key", Aliases: schemas.KeyAliases{
-			"wire":       {ModelID: "gpt-6-luna"},
-			"deployment": {ModelID: "opaque", ModelName: schemas.Ptr("gpt-6-luna")},
-			"chat":       {ModelID: "gpt-6-luna", ModelName: schemas.Ptr("gpt-4o")},
-		}}},
-	})
-	plugin, err := Init(catalog, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	const luna, chat = "gpt-6-luna", "gpt-4o"
+	all := schemas.WhiteList{"*"}
+	alias := func(name, target string) schemas.KeyAliases {
+		return schemas.KeyAliases{name: {ModelID: target}}
 	}
-	for model, want := range map[string]bool{"wire": true, "deployment": true, "chat": false} {
-		got := plugin.allowedForDecision(newTestContext(), []schemas.ModelProvider{schemas.OpenAI}, model)
-		if slices.Contains(got, schemas.OpenAI) != want {
-			t.Errorf("alias %s: got candidates %v, want OpenAI eligible: %t", model, got, want)
-		}
+	named := schemas.KeyAliases{
+		"deployment": {ModelID: "opaque", ModelName: schemas.Ptr(luna)},
+		"chat":       {ModelID: luna, ModelName: schemas.Ptr(chat)},
+	}
+	split := []schemas.Key{
+		{ID: "a", Name: "key-a", Models: all, Aliases: alias("shared", luna)},
+		{ID: "b", Name: "key-b", Models: all, Aliases: alias("shared", chat)},
+	}
+	for _, tc := range []struct {
+		name     string
+		model    string // "shared" when empty
+		keys     []schemas.Key
+		ctx      map[schemas.BifrostContextKey]any
+		vkKeys   schemas.WhiteList // key_ids of the request's virtual key; nil sends none
+		eligible bool
+	}{
+		{name: "alias to a decision model", keys: split[:1], eligible: true},
+		{name: "alias whose model name is a decision model", model: "deployment", keys: []schemas.Key{{ID: "a", Models: all, Aliases: named}}, eligible: true},
+		{name: "alias whose model name is a chat model", model: "chat", keys: []schemas.Key{{ID: "a", Models: all, Aliases: named}}},
+		{name: "last key cannot serve the alias it maps to a chat model", eligible: true, keys: []schemas.Key{
+			{ID: "a", Models: schemas.WhiteList{"shared"}, Aliases: alias("shared", luna)},
+			{ID: "b", Models: schemas.WhiteList{"other"}, Aliases: alias("shared", chat)},
+		}},
+		{name: "last of two usable keys maps to a chat model", keys: split, eligible: true},
+		{name: "first of two usable keys maps to a chat model", keys: []schemas.Key{split[1], split[0]}, eligible: true},
+		{name: "a key without the alias serves the name itself", model: luna, eligible: true, keys: []schemas.Key{
+			{ID: "a", Models: all},
+			{ID: "b", Models: all, Aliases: alias(luna, chat)},
+		}},
+		{name: "every usable key maps to a chat model", keys: []schemas.Key{
+			{ID: "a", Models: all, Aliases: alias("shared", chat)},
+			{ID: "b", Models: all, Aliases: alias("shared", "gpt-4o-mini")},
+		}},
+		{name: "the only decision key blacklists the name", keys: []schemas.Key{
+			{ID: "a", Models: all, Aliases: alias("shared", chat)},
+			{ID: "b", Models: all, BlacklistedModels: schemas.BlackList{"shared"}, Aliases: alias("shared", luna)},
+		}},
+		{name: "the only decision key is disabled", keys: []schemas.Key{
+			{ID: "a", Models: all, Aliases: alias("shared", chat)},
+			{ID: "b", Enabled: schemas.Ptr(false), Models: all, Aliases: alias("shared", luna)},
+		}},
+		{name: "regex alias behind an exact chat alias", model: "team-luna", eligible: true, keys: []schemas.Key{
+			{ID: "a", Models: all, Aliases: alias("regex:team-(.*)", "gpt-6-$1")},
+			{ID: "b", Models: all, Aliases: alias("team-luna", chat)},
+		}},
+		{name: "case-insensitive alias", model: "SHARED", keys: split, eligible: true},
+		{name: "provider without key data", model: luna, eligible: true},
+		{name: "provider without key data, chat model", model: chat},
+
+		{name: "pinned by ID to the chat key", keys: split, ctx: map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyAPIKeyID: "b"}},
+		{name: "pinned by ID to the decision key", keys: split, ctx: map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyAPIKeyID: "a"}, eligible: true},
+		{name: "pinned by name to the chat key", keys: split, ctx: map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyAPIKeyName: "key-b"}},
+		{name: "a router's pin outranks the caller's", keys: split, ctx: map[schemas.BifrostContextKey]any{
+			schemas.BifrostContextKeyRoutingPinnedAPIKeyID: "b", schemas.BifrostContextKeyAPIKeyID: "a",
+		}},
+		{name: "a pin to another provider's key", keys: split, ctx: map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyAPIKeyID: "elsewhere"}, eligible: true},
+		{name: "a direct key resolves no alias", keys: split, ctx: map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyDirectKey: schemas.Key{ID: "direct"}}},
+		{name: "virtual key allows only the chat key", keys: split, vkKeys: schemas.WhiteList{"b"}},
+		{name: "virtual key allows the decision key", keys: split, vkKeys: schemas.WhiteList{"a"}, eligible: true},
+		{name: "virtual key allows no key", keys: split, vkKeys: schemas.WhiteList{}},
+		{name: "virtual key allows every key", keys: split, vkKeys: all, eligible: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := catalogForTest(t, nil)
+			if tc.keys != nil {
+				catalog.ReplaceKeyConfig(map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: tc.keys})
+			}
+			plugin, err := Init(catalog, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := newTestContext()
+			for key, value := range tc.ctx {
+				ctx.SetValue(key, value)
+			}
+			if tc.vkKeys != nil {
+				permit := grant.NewPermit(grant.PermitVirtualKey, "vk", "vk", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{
+					{Provider: string(schemas.OpenAI), AllowedModels: all, KeyIDs: tc.vkKeys},
+				}))
+				g := grant.New()
+				g.SetAccess(grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil))
+				ctx.SetGrant(g)
+			}
+			model := tc.model
+			if model == "" {
+				model = "shared"
+			}
+			got := plugin.allowedForDecision(ctx, []schemas.ModelProvider{schemas.OpenAI}, model)
+			if slices.Contains(got, schemas.OpenAI) != tc.eligible {
+				t.Errorf("model %s: got candidates %v, want OpenAI eligible: %t", model, got, tc.eligible)
+			}
+		})
 	}
 }
 
+// TestDecisionCandidateGates pins, through the hook, which providers stay candidates for a bare
+// decision model: an eligible one makes the name ambiguous, an ineligible one leaves the alternative.
 func TestDecisionCandidateGates(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -524,6 +610,7 @@ func TestDecisionCandidateGates(t *testing.T) {
 		operations  *schemas.AllowedRequests
 		emulate     bool
 		integration string
+		keys        []schemas.Key // the provider's keys; nil lists the model from live discovery alone
 		eligible    bool
 	}{
 		{name: "OpenAI chat model", provider: schemas.OpenAI, model: "gpt-4o"},
@@ -538,9 +625,20 @@ func TestDecisionCandidateGates(t *testing.T) {
 		{name: "Hugging Face needs chat", provider: "custom", customBase: schemas.HuggingFace, model: "llama", emulate: true, operations: &schemas.AllowedRequests{Responses: true}},
 		{name: "Hugging Face with both operations", provider: "custom", customBase: schemas.HuggingFace, model: "llama", emulate: true, operations: &schemas.AllowedRequests{Responses: true, ChatCompletion: true}, eligible: true},
 		{name: "OpenAI chat fallback", provider: "custom", customBase: schemas.OpenAI, model: "llama", emulate: true, operations: &schemas.AllowedRequests{ChatCompletion: true}, eligible: true},
+		{name: "one of two OpenAI keys maps the alias to a decision model", provider: schemas.OpenAI, model: "shared", eligible: true, keys: []schemas.Key{
+			{ID: "a", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-6-luna"}}},
+			{ID: "b", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-4o"}}},
+		}},
+		{name: "every OpenAI key maps the alias to a chat model", provider: schemas.OpenAI, model: "shared", keys: []schemas.Key{
+			{ID: "a", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-4o-mini"}}},
+			{ID: "b", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "gpt-4o"}}},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := catalogForTest(t, nil)
+			if tc.keys != nil {
+				catalog.SetKeyConfigForProvider(tc.provider, tc.keys)
+			}
 			catalog.UpsertLive(tc.provider, "candidate-key", false, []string{tc.model})
 			catalog.UpsertLive("alternative", "alternative-key", false, []string{tc.model})
 			configs := map[schemas.ModelProvider]*schemas.CustomProviderConfig{"alternative": {BaseProviderType: schemas.OpenAI}}

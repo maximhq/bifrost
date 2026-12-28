@@ -111,6 +111,9 @@ const PROVIDERS = {
   // Typesafe: its native /typesafe/v1/systemone route is the one whose own provider can be a
   // bare decision model's candidate.
   typesafe: { base: "typesafe", env: "TYPESAFE_API_KEY", model: "jev-1.13.0" },
+  // Hugging Face is only ever a candidate, never called: its scenario gives it placeholder keys
+  // (badKey) and forbids list_models, so it needs no credential and has no env entry.
+  huggingface: { base: "huggingface", model: "meta-llama/Llama-3.1-8B-Instruct" },
 };
 const DEFAULT_PROVIDER = "openai";
 
@@ -1628,6 +1631,19 @@ const SCENARIOS = [
       { type: "setCompat", compat: { convert_decision_to_responses: false }, label: "turn convert_decision_to_responses off through PUT /api/config" },
       ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
         { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation off in config again: B is left out, A serves` })),
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-emulation-huggingface-operations",
+    title: "Under decision emulation a Hugging Face provider needs both responses and chat_completion to be a candidate",
+    description: "Hugging Face answers Responses by calling Chat Completions, so an emulated decision needs both operations there. A, an OpenAI-backed provider, serves two run-scoped aliases as gpt-4o-mini; every request turns emulation on with the x-bf-compat override. B, a Hugging Face-backed provider that allows responses but not chat_completion, lists the first alias: it cannot answer, so A serves the bare alias. C, a Hugging Face-backed provider that allows both, lists the second: it can answer too, so the bare alias is refused with a 400 naming A and C. B and C name their model on a placeholder key and forbid list_models, so Hugging Face is never called.",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dhf-{{run_id}}", "catwiring-dhf2-{{run_id}}"], aliases: { "catwiring-dhf-{{run_id}}": MODEL_B, "catwiring-dhf2-{{run_id}}": MODEL_B } })] },
+      { type: "addProvider", ref: "b", providerType: "huggingface", allowedRequests: { list_models: false, decisions: false, responses: true, chat_completion: false }, keys: [key({ id: "kb", badKey: true, models: ["catwiring-dhf-{{run_id}}"], aliases: { "catwiring-dhf-{{run_id}}": PROVIDERS.huggingface.model } })] },
+      { type: "addProvider", ref: "c", providerType: "huggingface", allowedRequests: { list_models: false, decisions: false, responses: true, chat_completion: true }, keys: [key({ id: "kc", badKey: true, models: ["catwiring-dhf2-{{run_id}}"], aliases: { "catwiring-dhf2-{{run_id}}": PROVIDERS.huggingface.model } })] },
+      { type: "route", endpoint: "decisions", model: "catwiring-dhf-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions with the emulation override: B forbids chat_completion, so it is not a candidate; A serves" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dhf2-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dhf2-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "c"], label: "/v1/decisions with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C" },
       { type: "cleanup" },
     ],
   },
