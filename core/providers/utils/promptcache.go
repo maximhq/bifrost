@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -15,6 +17,20 @@ import (
 // injection must not rely on them: a clamp silently discards the earliest marker,
 // so overshooting here would quietly throw away work rather than fail loudly.
 const MaxInjectedCacheBreakpoints = 4
+
+// MaxInjectedCacheBreakpointsFor is the injection budget for one provider and model.
+//
+// Gemini served through OpenRouter takes one marker. OpenRouter bills a second
+// cache_control breakpoint on a Gemini prompt as if the prompt were sent again:
+// prompt_tokens doubles and the cost rises six- to elevenfold, cache hits included
+// (#9416). Gemini's explicit cache holds a single prefix, so the extra markers buy
+// nothing in return. Every other provider and model keeps MaxInjectedCacheBreakpoints.
+func MaxInjectedCacheBreakpointsFor(provider schemas.ModelProvider, model string) int {
+	if provider == schemas.OpenRouter && schemas.IsGeminiModel(strings.ToLower(model)) {
+		return 1
+	}
+	return MaxInjectedCacheBreakpoints
+}
 
 // PromptCacheInjectionEnabled reports whether breakpoint injection should run for
 // this provider and model.
@@ -85,6 +101,14 @@ func InjectResponsesCacheBreakpoints(cfg *schemas.PromptCacheConfig, input []sch
 // items, and the skipped item is sent unmarked. It is how a message the gateway added (MCP
 // server instructions) is kept out of the caller's transcript. A negative skip skips nothing.
 func InjectResponsesCacheBreakpointsSkipping(cfg *schemas.PromptCacheConfig, input []schemas.ResponsesMessage, skip int) []schemas.ResponsesMessage {
+	return InjectResponsesCacheBreakpointsLimited(cfg, input, skip, MaxInjectedCacheBreakpoints)
+}
+
+// InjectResponsesCacheBreakpointsLimited is InjectResponsesCacheBreakpointsSkipping with at most
+// limit markers, keeping the ones earliest in the input (see earliestTargets). Callers pass
+// MaxInjectedCacheBreakpointsFor the attempt's provider and model. A limit below one applies no
+// limit beyond MaxInjectedCacheBreakpoints.
+func InjectResponsesCacheBreakpointsLimited(cfg *schemas.PromptCacheConfig, input []schemas.ResponsesMessage, skip, limit int) []schemas.ResponsesMessage {
 	if cfg == nil || len(input) == 0 || responsesHasCacheMarker(input) {
 		return input
 	}
@@ -95,6 +119,7 @@ func InjectResponsesCacheBreakpointsSkipping(cfg *schemas.PromptCacheConfig, inp
 	} else {
 		targets = shiftTargetsPast(responsesInjectionTargets(cfg, withoutIndex(input, skip)), skip)
 	}
+	targets = earliestTargets(targets, limit)
 	if len(targets) == 0 {
 		return input
 	}
@@ -140,6 +165,12 @@ func InjectChatCacheBreakpoints(cfg *schemas.PromptCacheConfig, input []schemas.
 // InjectChatCacheBreakpointsSkipping is the Chat Completions parallel of
 // InjectResponsesCacheBreakpointsSkipping.
 func InjectChatCacheBreakpointsSkipping(cfg *schemas.PromptCacheConfig, input []schemas.ChatMessage, skip int) []schemas.ChatMessage {
+	return InjectChatCacheBreakpointsLimited(cfg, input, skip, MaxInjectedCacheBreakpoints)
+}
+
+// InjectChatCacheBreakpointsLimited is the Chat Completions parallel of
+// InjectResponsesCacheBreakpointsLimited.
+func InjectChatCacheBreakpointsLimited(cfg *schemas.PromptCacheConfig, input []schemas.ChatMessage, skip, limit int) []schemas.ChatMessage {
 	if cfg == nil || len(input) == 0 || chatHasCacheMarker(input) {
 		return input
 	}
@@ -150,6 +181,7 @@ func InjectChatCacheBreakpointsSkipping(cfg *schemas.PromptCacheConfig, input []
 	} else {
 		targets = shiftTargetsPast(chatInjectionTargets(cfg, withoutIndex(input, skip)), skip)
 	}
+	targets = earliestTargets(targets, limit)
 	if len(targets) == 0 {
 		return input
 	}
@@ -407,6 +439,25 @@ func shiftTargetsPast(targets []injectionTarget, skip int) []injectionTarget {
 		}
 	}
 	return targets
+}
+
+// earliestTargets keeps the limit targets closest to the start of the input. The earliest
+// marker bounds the longest prefix an agent loop replays verbatim each turn, so it is the one
+// worth keeping when the budget is smaller than the configured points: a marker on the latest
+// turn would move every turn and bill a cache write each time. A limit below one keeps every
+// target, which the point and auto strategies already cap at MaxInjectedCacheBreakpoints.
+func earliestTargets(targets []injectionTarget, limit int) []injectionTarget {
+	if limit < 1 || len(targets) <= limit {
+		return targets
+	}
+	sorted := slices.Clone(targets)
+	slices.SortStableFunc(sorted, func(a, b injectionTarget) int {
+		if a.msg != b.msg {
+			return cmp.Compare(a.msg, b.msg)
+		}
+		return cmp.Compare(a.block, b.block)
+	})
+	return sorted[:limit]
 }
 
 // injectionTarget names one place to write a marker. promoteStr means the message
