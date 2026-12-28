@@ -203,6 +203,9 @@ reviews:
         - Owner update: the update refreshes the owner alone; its owned children (budgets, rate limits, scoped model
           configs, discovery bindings) are re-read with it. Flag an update that gathers the children it deleted to remove
           them by ID.
+        - Partial re-read: a path that re-reads a record for one part of it (a model router's targets or routing, a key's
+          model discovery status) also applies to the runtime whatever else differs from the record memory held before.
+          Flag one that applies its part alone, and one that re-reads a record when it needs only what belongs to it.
         - A committed write is never rolled back because only its re-read failed; it answers handlers.SendReloadFailure.
           A row a reload reads before its refresh, and a row a handler reads back after its write to answer, are read with
           retries (lib.ReadDBRowWithRetries); a failed read-back is answered through sendReadBackFailure (a row gone or
@@ -248,7 +251,7 @@ reviews:
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
-          removals stand; do not flag them.
+          removals stand, with their links followed as a Refresh follows them; do not flag them.
         - Every re-read and pre-read uses the one lib.RefreshRetry(), on the node that took the write and on a peer:
           a failed read is retried, and a missing row memory holds no record for is read again then removed. Flag a
           per-path variant of it; only the client and framework settings keep a missing row (livestore.KeepMissing, added to the preset). A
@@ -338,7 +341,9 @@ reviews:
           record (removeRecord) before it has the runtime build, or that returns a failed build as anything but a
           *lib.NotAppliedError, or a failed re-read as anything but a *lib.SavedNotAppliedError;
         - a core Reload<X> that stops or replaces the running runtime before the new one is built, or drops it when a
-          build fails.
+          build fails;
+        - a rebuild of every record of a kind that reports its failures as one error with no record named: it returns
+          a *lib.NotAppliedError per record that failed, joined, as the relay rebuild does through relay.SkippedError.
         TestAFailedBuildKeepsThePreviousRuntime and TestRepositoryHandlersRollBackNothingAfterACommit pin this.
     - path: "{core/mcp/**,core/internal/mcptests/**,framework/mcpcatalog/**,framework/oauth2/**,framework/modelcatalog/mcp_library_sync.go,plugins/governance/mcp*.go,transports/bifrost-http/handlers/mcp*.go,transports/bifrost-http/handlers/bifrostmcp.go,transports/bifrost-http/handlers/virtualmcp.go,transports/bifrost-http/lib/config_virtual_mcp.go}"
       instructions: |
@@ -535,9 +540,10 @@ reviews:
         Preserve Bifrost configstore/logstore patterns: duration JSON fields are milliseconds, mutable map config such as ExtraHeaders must be defensively copied, and migration/runtime hash generation must stay parity-tested.
         Config hashes: every field config.json can set on an entry boot compares by hash goes into that kind's `Generate...Hash` (framework/configstore/clientconfig.go), with a case in its hash test. Flag a new config field the hash skips, and in a merge, a hash function that lost a block either side has.
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
+        Usage rebuilt from logs (AGENTS.md "Usage Rebuilt from Logs Follows What Governance Charges"): the usage sync (`usageSourceRow`, `UsageRow.valueFor`) and node usage recovery (`GetNodeUsageAfter`) count a log row as governance charged it. Flag a limit setting that changes how a limit counts and reaches only one of the two, or that is applied to a whole row instead of per counter.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
-        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, a write that reads which records name a part of a record it drops (the keys granted a relay route) to reload them, where the part should be a child kind the records link to (`KindRelayRoute`), and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind. A grant never blocks the delete of what it names: it goes in the delete's transaction, through a cascading foreign key or the store delete, which takes the caller's transaction so a build with grant tables of its own removes theirs in it (`DeleteProvider`, `DeleteProviderKey`, `DeleteMCPClientConfig`). Flag a grant table whose foreign key refuses the delete and that no store delete clears.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow, with `RowID` on a kind whose rows a re-create replaces under the same ID, so a refresh that finds the row replaced, or reads a record memory does not hold, reads again what names it). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, a write that reads which records name a part of a record it drops (the keys granted a relay route) to reload them, where the part should be a child kind the records link to (`KindRelayRoute`), a kind whose ID a re-created row can take again (a name, a client or key ID) with records naming it through `References` and no `RowID`, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind. A grant never blocks the delete of what it names: it goes in the delete's transaction, through a cascading foreign key or the store delete, which takes the caller's transaction so a build with grant tables of its own removes theirs in it (`DeleteProvider`, `DeleteProviderKey`, `DeleteMCPClientConfig`). Flag a grant table whose foreign key refuses the delete and that no store delete clears.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.
@@ -549,6 +555,23 @@ reviews:
         Apply HTTP/API security review: authentication and authorization checks, fail-closed behavior, input size limits, request validation, SSRF/path traversal/header injection defenses, CORS/cookie safety, and secret redaction in logs/errors.
         Preserve transport patterns: handlers are dependency-injected structs with RegisterRoutes, route middleware is applied through lib.ChainMiddlewares, SDK integration compatibility must remain drop-in, and config changes must update transports/config.schema.json first.
         Verify HTTP handlers preserve SDK compatibility, middleware ordering, context conversion, and route-level middleware behavior.
+    - path: "transports/bifrost-http/lib/config.go"
+      instructions: |
+        Rule: The config.json governance sync is one transaction (AGENTS.md, the rule of that name).
+
+        - Everything between reading the stored governance rows and applying the calendar alignment runs in the one
+          transaction `mergeGovernanceConfig` opens. Flag a governance read, a prune guard's included, that goes through
+          the store's own connection instead of `tx` (the lookups of provider key, MCP client, relay and agent names
+          aside), a second transaction, and a value published before the commit.
+        - `lockGovernanceLimits` locks the limits in ID order before the first write. Flag a budget or rate limit the
+          sync writes, unlinks or deletes that `governanceSyncLockSet` does not return, and limits written in file order.
+        - The whole sync is retried from a fresh parse. Flag an error a step logs or turns fatal instead of returning
+          (a prune guard's, which keeps the rows it was asked about, aside), and a load-time rewrite of the governance
+          section outside `prepareGovernance`.
+
+        Rule: A stored MCP client that config.json edits keeps its auth and connection types (AGENTS.md, beside the
+        hash rule). Flag a setting whose validity depends on those types that `pinnedPerUserDiscoveryError` does not
+        check against the stored client before the sync stores it.
     - path: "transports/bifrost-http/handlers/**"
       instructions: |
         Audit commit point: a handler that saves config must record its typed audit event with `lib.RecordAuditChange` right after the write commits, before any step that can still fail (reload, read-back, rebuild, broadcast, key or cache reload). Flag an error return between a successful write and the record call, including a step a PR inserts above an existing, unchanged record call, so review the whole handler and not just the diff. Also flag a record placed before the write, a handler that saves config with no typed event, and a snapshot that carries a secret.
