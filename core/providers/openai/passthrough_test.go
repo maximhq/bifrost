@@ -377,6 +377,7 @@ func TestPassthroughStreamRequestsIdentity(t *testing.T) {
 			_ = gz.Close()
 			return
 		}
+		w.Header().Set("Content-Encoding", "identity, identity")
 		_, _ = w.Write([]byte(event))
 	}))
 	defer srv.Close()

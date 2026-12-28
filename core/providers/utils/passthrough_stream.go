@@ -73,8 +73,13 @@ func StreamPassthrough(
 	rawBodyStream io.Reader,
 	params PassthroughStreamParams,
 ) chan *schemas.BifrostStreamChunk {
-	if encoding := resp.Header.ContentEncoding(); len(encoding) > 0 && !bytes.EqualFold(encoding, []byte("identity")) {
-		params.SkipFraming = true
+	// A list of identity codings still carries plain SSE events.
+	for coding := range bytes.SplitSeq(resp.Header.ContentEncoding(), []byte(",")) {
+		coding = bytes.Trim(coding, " \t")
+		if len(coding) > 0 && !bytes.EqualFold(coding, []byte("identity")) {
+			params.SkipFraming = true
+			break
+		}
 	}
 	return streamPassthrough(ctx, postHookRunner, postHookSpanFinalizer, func() { ReleaseStreamingResponse(ctx, resp) }, rawBodyStream, params)
 }

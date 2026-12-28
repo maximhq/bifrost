@@ -224,6 +224,10 @@ func TestStreamPassthrough_EncodingControlsFraming(t *testing.T) {
 	}{
 		{"gzip", encoded.Bytes(), 0},
 		{"Identity", []byte(event), 1},
+		{"identity, \tIDENTITY", []byte(event), 1},
+		{"identity, gzip", encoded.Bytes(), 0},
+		{"gzip, identity", encoded.Bytes(), 0},
+		{"identity, unknown", []byte(event), 0},
 		{"", []byte(event), 1},
 	} {
 		t.Run(tc.encoding, func(t *testing.T) {
