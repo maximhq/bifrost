@@ -14769,6 +14769,45 @@
       ],
       "additionalProperties": false
     },
+    "rate_limit_line": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Rate limit ID"
+        },
+        "token_max_limit": {
+          "type": "integer",
+          "description": "Maximum number of tokens allowed in the reset window"
+        },
+        "token_reset_duration": {
+          "type": "string",
+          "description": "Token reset window, e.g. \"1M\", \"1h\", or \"never\""
+        },
+        "request_max_limit": {
+          "type": "integer",
+          "description": "Maximum number of requests allowed in the reset window"
+        },
+        "request_reset_duration": {
+          "type": "string",
+          "description": "Request reset window, e.g. \"1M\", \"1h\", or \"never\""
+        },
+        "exclude_cached_read_tokens": {
+          "type": "boolean",
+          "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count.",
+          "default": false
+        },
+        "calendar_aligned": {
+          "type": "boolean",
+          "description": "Deprecated: set calendar_aligned on the parent access profile instead. Kept for backward compatibility with older config.json files; a true value here sets the profile's calendar_aligned.",
+          "default": false
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
     "access_profile": {
       "type": "object",
       "properties": {
@@ -14795,6 +14834,22 @@
         "limit": {
           "description": "What each holder of the profile may use across every provider and model",
           "$ref": "#/$defs/access_profile_limit"
+        },
+        "budgets": {
+          "type": "array",
+          "description": "Deprecated: use limit. One entry is a window that caps cost. Taken beside limit when both say the same",
+          "items": {
+            "$ref": "#/$defs/budget_line"
+          }
+        },
+        "rate_limit": {
+          "description": "Deprecated: use limit. The token and request caps of its windows. Taken beside limit when both say the same",
+          "$ref": "#/$defs/rate_limit_line"
+        },
+        "calendar_aligned": {
+          "type": "boolean",
+          "description": "Deprecated: use limit.calendar_aligned. Resets every limit of the profile set with budgets and rate_limit at calendar boundaries",
+          "default": false
         },
         "allow_all_providers": {
           "type": "boolean",
@@ -15018,6 +15073,17 @@
           "description": "What each holder of the profile may use on this provider",
           "$ref": "#/$defs/access_profile_limit"
         },
+        "budgets": {
+          "type": "array",
+          "description": "Deprecated: use limit. One entry is a window that caps cost. Taken beside limit when both say the same",
+          "items": {
+            "$ref": "#/$defs/budget_line"
+          }
+        },
+        "rate_limit": {
+          "description": "Deprecated: use limit. The token and request caps of its windows. Taken beside limit when both say the same",
+          "$ref": "#/$defs/rate_limit_line"
+        },
         "blacklisted_models": {
           "type": "array",
           "description": "Models blocked for this provider even if matched by allowed_models (denylist wins). Use [\"*\"] to block all; empty array or omitted blocks none.",
@@ -15064,6 +15130,17 @@
         "limit": {
           "description": "What each holder of the profile may use on this model",
           "$ref": "#/$defs/access_profile_limit"
+        },
+        "budgets": {
+          "type": "array",
+          "description": "Deprecated: use limit. One entry is a window that caps cost. Taken beside limit when both say the same",
+          "items": {
+            "$ref": "#/$defs/budget_line"
+          }
+        },
+        "rate_limit": {
+          "description": "Deprecated: use limit. The token and request caps of its windows. Taken beside limit when both say the same",
+          "$ref": "#/$defs/rate_limit_line"
         }
       },
       "required": [

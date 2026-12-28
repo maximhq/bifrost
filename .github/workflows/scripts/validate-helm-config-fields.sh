@@ -2276,8 +2276,8 @@ for bad in '"next_rotation_at":"2026-11-01T00:00:00Z"' \
 done
 
 ###############################################################################
-# access_profiles[].limit: the caps of a profile, a provider and a model render unchanged, and the
-# fields it replaced are refused.
+# access_profiles[].limit: the caps of a profile, a provider and a model render unchanged, and so do the
+# deprecated fields that say the same.
 ###############################################################################
 echo ""
 echo -e "${CYAN}📋 Access profile limits${NC}"
@@ -2308,9 +2308,36 @@ assert_field_value 'access_profiles limit quarter start' '.access_profiles.[0].l
 assert_field_value 'access_profiles provider limit of zero cost' '.access_profiles.[0].provider_configs.[0].limit.windows.[0].cost' '0'
 assert_field_value 'access_profiles model limit' '.access_profiles.[0].provider_configs.[0].model_budgets.[0].limit.windows.[0].tokens' '1000'
 
-for bad in '"budgets":[{"id":"b","max_limit":1,"reset_duration":"1d"}]' '"rate_limit":{"id":"r"}' '"calendar_aligned":true' \
-           '"limit":{"windows":[{"reset":"1d"}]}' '"limit":{"windows":[{"cost":1}]}' \
-           '"provider_configs":[{"provider_name":"openai","budgets":[]}]'; do
+cat > "$TMPDIR/values-ap-deprecated-limits.yaml" <<'VALS'
+bifrost:
+  accessProfiles:
+    - name: "limits"
+      calendar_aligned: true
+      budgets:
+        - { id: "b", max_limit: 100, reset_duration: "1M" }
+        - { id: "q", max_limit: 300, reset_duration: "1Q", reset_config: { quarter_start_month: 2 } }
+      rate_limit: { id: "r", token_max_limit: 200000, token_reset_duration: "1h", exclude_cached_read_tokens: true, calendar_aligned: true }
+      provider_configs:
+        - provider_name: "openai"
+          budgets: [{ id: "p", max_limit: 50, reset_duration: "1d" }]
+          model_budgets:
+            - model_name: "gpt-4o"
+              rate_limit: { id: "m", request_max_limit: 500, request_reset_duration: "1h" }
+VALS
+
+render_config "$TMPDIR/values-ap-deprecated-limits.yaml"
+assert_field_value 'access_profiles deprecated calendar_aligned' '.access_profiles.[0].calendar_aligned' 'true'
+assert_field_value 'access_profiles deprecated budget' '.access_profiles.[0].budgets.[0].max_limit' '100'
+assert_field_value 'access_profiles deprecated rate limit (no exponent)' '.access_profiles.[0].rate_limit.token_max_limit' '200000'
+assert_field_value 'access_profiles deprecated budget quarter start' '.access_profiles.[0].budgets.[1].reset_config.quarter_start_month' '2'
+assert_field_value 'access_profiles deprecated rate limit without cached reads' '.access_profiles.[0].rate_limit.exclude_cached_read_tokens' 'true'
+assert_field_value 'access_profiles deprecated rate limit calendar_aligned' '.access_profiles.[0].rate_limit.calendar_aligned' 'true'
+assert_field_value 'access_profiles deprecated provider budget' '.access_profiles.[0].provider_configs.[0].budgets.[0].max_limit' '50'
+assert_field_value 'access_profiles deprecated model rate limit' '.access_profiles.[0].provider_configs.[0].model_budgets.[0].rate_limit.request_max_limit' '500'
+
+for bad in '"budgets":[{"id":"b","max_limit":1}]' '"rate_limit":{"tokens":1}' \
+           '"budgets":[{"id":"b","max_limit":1,"reset_duration":"1M","reset_config":{"quarter_start_month":4}}]' \
+           '"limit":{"windows":[{"reset":"1d"}]}' '"limit":{"windows":[{"cost":1}]}'; do
   if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 \
        --set-json "bifrost.accessProfiles=[{\"name\":\"p\",$bad}]" \
        > "$TMPDIR/render-err.txt" 2>&1; then

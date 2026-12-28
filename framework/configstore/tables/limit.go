@@ -3,7 +3,6 @@ package tables
 import (
 	"cmp"
 	"crypto/md5"
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -279,32 +278,6 @@ func lowerCap[N int64 | float64](a, b *N) *N {
 		return b
 	}
 	return a
-}
-
-// RemovedLimitFieldError says Field no longer sets a limit of Owner. An API answers its text, which tells the caller
-// what to send instead.
-type RemovedLimitFieldError struct{ Field, Owner string }
-
-// Error names the field and what replaced it.
-func (e *RemovedLimitFieldError) Error() string {
-	return fmt.Sprintf("%q is no longer a field of %s: set its caps in \"limit\", one window per reset period", e.Field, e.Owner)
-}
-
-// RefuseV2LimitFields returns a *RemovedLimitFieldError naming the first field of the JSON object data that set a budget or a
-// rate limit before limits had windows, null included. owner says what the object is, for the message. An
-// owner whose limits are a LimitConfig calls it when it is decoded, so an old body or config.json is refused
-// rather than read as an owner without limits.
-func RefuseV2LimitFields(data []byte, owner string) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	for _, name := range []string{"budgets", "budget", "rate_limit", "calendar_aligned", "budget_id", "rate_limit_id"} {
-		if _, ok := fields[name]; ok {
-			return &RemovedLimitFieldError{Field: name, Owner: owner}
-		}
-	}
-	return nil
 }
 
 // validateLimitWindow checks one window as the gateway enforces it: a reset period ParseDuration reads

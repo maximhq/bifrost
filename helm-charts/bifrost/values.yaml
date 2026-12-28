@@ -1900,6 +1900,10 @@ bifrost:
     #         cost: 100
     #       - reset: "1h"
     #         tokens: 200000
+    #   # Deprecated, use limit; also taken on provider_configs[] and model_budgets[] (calendar_aligned on the profile only):
+    #   # calendar_aligned: false
+    #   # budgets: [{ id: "platform-quarter", max_limit: 300, reset_duration: "1Q", reset_config: { quarter_start_month: 2 } }]
+    #   # rate_limit: { id: "platform-hour", token_max_limit: 200000, token_reset_duration: "1h", exclude_cached_read_tokens: false }
     #   provider_configs:
     #     - provider_name: "openai"
     #       all_models_allowed: false

@@ -169,19 +169,6 @@ func TestTwoLimitsOfOnePlaceMergeToTheLowerCaps(t *testing.T) {
 	require.NoError(t, merged.Validate())
 }
 
-// TestFieldsThatSetLimitsBeforeWindowsAreRefused checks that each field a limit replaced is refused by name wherever it
-// is set, null included, and that an object without one, or with one inside another object, passes.
-func TestFieldsThatSetLimitsBeforeWindowsAreRefused(t *testing.T) {
-	for _, field := range []string{"budgets", "budget", "rate_limit", "calendar_aligned", "budget_id", "rate_limit_id"} {
-		err := RefuseV2LimitFields([]byte(`{"name":"p","`+field+`":null}`), "an access profile")
-		var removed *RemovedLimitFieldError
-		require.ErrorAs(t, err, &removed, field)
-		assert.Contains(t, err.Error(), `"`+field+`" is no longer a field of an access profile`)
-	}
-	require.NoError(t, RefuseV2LimitFields([]byte(`{"name":"p","limit":{"calendar_aligned":true}}`), "an access profile"))
-	require.Error(t, RefuseV2LimitFields([]byte(`[]`), "an access profile"), "what is not an object")
-}
-
 // TestACounterCountsSince checks since when a counter's usage counts, which is not always when its period began.
 func TestACounterCountsSince(t *testing.T) {
 	made := time.Date(2026, 5, 20, 10, 0, 0, 0, time.UTC)

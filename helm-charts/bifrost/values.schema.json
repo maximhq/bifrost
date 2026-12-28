@@ -4613,6 +4613,9 @@
                 }
               },
               "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use across every provider and model" },
+              "budgets": { "$ref": "#/$defs/access_profile_budgets" },
+              "rate_limit": { "$ref": "#/$defs/access_profile_rate_limit" },
+              "calendar_aligned": { "type": "boolean", "description": "Deprecated: use limit.calendar_aligned. Resets every limit of the profile set with budgets and rate_limit at calendar boundaries", "default": false },
               "provider_configs": {
                 "type": "array",
                 "items": {
@@ -4631,6 +4634,8 @@
                       }
                     },
                     "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use on this provider" },
+                    "budgets": { "$ref": "#/$defs/access_profile_budgets" },
+                    "rate_limit": { "$ref": "#/$defs/access_profile_rate_limit" },
                     "blacklisted_models": {
                       "type": "array",
                       "description": "Models blocked for this provider even if matched by allowed_models (denylist wins). Use [\"*\"] to block all.",
@@ -4652,7 +4657,9 @@
                           "model_name": {
                             "type": "string"
                           },
-                          "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use on this model" }
+                          "limit": { "$ref": "#/$defs/access_profile_limit", "description": "What each holder of the profile may use on this model" },
+                          "budgets": { "$ref": "#/$defs/access_profile_budgets" },
+                          "rate_limit": { "$ref": "#/$defs/access_profile_rate_limit" }
                         },
                         "required": ["model_name"],
                         "additionalProperties": false
@@ -7139,6 +7146,46 @@
     }
   },
   "$defs": {
+    "access_profile_budgets": {
+      "type": "array",
+      "description": "Deprecated: use limit. One entry is a window that caps cost. Taken beside limit when both say the same",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "max_limit": { "type": "number" },
+          "reset_duration": { "type": "string" },
+          "reset_config": {
+            "type": "object",
+            "description": "Window settings the reset duration cannot express. Only valid when reset_duration is quarterly (\"1Q\").",
+            "properties": {
+              "quarter_start_month": { "type": "integer", "minimum": 0, "maximum": 12, "description": "First month of Q1 as 1-12. Omitted or 0 means January." }
+            },
+            "additionalProperties": false
+          },
+          "calendar_aligned": { "type": "boolean", "description": "Deprecated: a true value here sets the profile's calendar_aligned", "default": false }
+        },
+        "required": ["id", "max_limit", "reset_duration"],
+        "if": { "required": ["reset_config"] },
+        "then": { "properties": { "reset_duration": { "const": "1Q" } } },
+        "additionalProperties": false
+      }
+    },
+    "access_profile_rate_limit": {
+      "type": "object",
+      "description": "Deprecated: use limit. The token and request caps of its windows. Taken beside limit when both say the same",
+      "properties": {
+        "id": { "type": "string" },
+        "token_max_limit": { "type": "integer" },
+        "token_reset_duration": { "type": "string" },
+        "request_max_limit": { "type": "integer" },
+        "request_reset_duration": { "type": "string" },
+        "exclude_cached_read_tokens": { "type": "boolean", "description": "Leave tokens the provider served from its prompt cache out of the token count", "default": false },
+        "calendar_aligned": { "type": "boolean", "description": "Deprecated: a true value here sets the profile's calendar_aligned", "default": false }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    },
     "access_profile_limit": {
       "type": "object",
       "description": "Caps that reset together. Each user, team, business unit or customer holding the profile counts its own usage against them.",
