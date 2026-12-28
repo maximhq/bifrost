@@ -395346,7 +395346,7 @@
                   "  l = l.trim(); if (l.indexOf('event:') === 0 && l.slice(6).trim() === 'error') { errors.push(l); return; }",
                   "  if (l.indexOf('data:') !== 0) { return; }",
                   "  var s = l.slice(5).trim(); if (s === '[DONE]') { done = true; return; } if (!s) { return; }",
-                  "  var o; try { o = JSON.parse(s); } catch (e) { return; }",
+                  "  var o; try { o = JSON.parse(s); } catch (e) { errors.push('malformed SSE data: ' + s); return; }",
                   "  if (o.error) { errors.push(s); return; }",
                   "  ((o.choices || [])[0] && o.choices[0].delta && o.choices[0].delta.tool_calls || []).forEach(function (t) {",
                   "    var i = t.index || 0; calls[i] = calls[i] || { name: '', args: '' };",
