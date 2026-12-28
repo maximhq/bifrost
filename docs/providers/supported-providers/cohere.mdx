@@ -203,7 +203,7 @@ Tool choice mapping:
 - `"auto"` or `allowed_tools` in `auto` mode → not sent, so the model decides
 - A server tool pinned on the Responses API (for example `{"type": "web_search_preview"}`) → not sent, since Cohere does not receive that tool
 
-Cohere's `tool_choice` cannot name a tool, so a named tool, or `allowed_tools` in `auto` or `required` mode, sends only the tools it names. If none of the function tools sent to Cohere has one of those names, or `allowed_tools` on the Responses API lists only server tools, all of the function tools are sent with `"NONE"`, so the model calls none of them. If only server tools are declared, no tool is sent and such a choice is left unset.
+Cohere's `tool_choice` cannot name a tool, so a named tool, or `allowed_tools` in `auto` or `required` mode, sends only the tools it names. If none of the function tools sent to Cohere has one of those names, or `allowed_tools` on the Responses API lists only server tools, all of the function tools are sent with `"NONE"`, so the model calls none of them. If only server tools are declared, no tool is sent and a forced choice (`"required"`, a named tool, or `allowed_tools` in `required` mode) is left unset, since Cohere accepts `"REQUIRED"` only with tools.
 
 ## Response Format
 

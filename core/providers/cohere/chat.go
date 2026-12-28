@@ -15,15 +15,15 @@ import (
 // calling it. Nil names means no restriction; empty names means the caller allowed
 // nothing Cohere can take. When names matches none of the function tools sent to
 // Cohere, the choice becomes NONE and the tools stay. When the caller declared tools
-// (declared counts them) but none is sent, the choice is left unset, since there is
-// nothing to call. The narrowed list is a new slice.
+// (declared counts them) but none is sent, REQUIRED is left unset, since Cohere takes
+// it only beside tools. The narrowed list is a new slice.
 func applyCohereToolChoice(req *CohereChatRequest, choice *CohereToolChoice, names map[string]struct{}, declared int) {
 	req.ToolChoice = choice
-	if names == nil || declared == 0 || (choice != nil && *choice == ToolChoiceNone) {
+	if declared > 0 && len(req.Tools) == 0 && choice != nil && *choice == ToolChoiceRequired {
+		req.ToolChoice = nil
 		return
 	}
-	if len(req.Tools) == 0 {
-		req.ToolChoice = nil
+	if names == nil || len(req.Tools) == 0 || (choice != nil && *choice == ToolChoiceNone) {
 		return
 	}
 	kept := make([]CohereChatRequestTool, 0, min(len(names), len(req.Tools)))

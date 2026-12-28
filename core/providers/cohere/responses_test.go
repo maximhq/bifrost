@@ -138,14 +138,19 @@ func TestToCohereResponsesRequestToolChoiceNarrowsTools(t *testing.T) {
 	}
 }
 
-// TestToCohereResponsesRequestToolChoiceWithoutFunctionTools pins that a restricting
-// choice leaves tool_choice unset when every declared tool is a server tool, since no
-// tool is sent to Cohere and there is nothing to call.
+// TestToCohereResponsesRequestToolChoiceWithoutFunctionTools pins that a forced or
+// restricting choice leaves tool_choice unset when every declared tool is a server tool,
+// since Cohere takes REQUIRED only beside tools and none is sent. "none" stays NONE.
 func TestToCohereResponsesRequestToolChoiceWithoutFunctionTools(t *testing.T) {
+	none := ToolChoiceNone
 	tests := []struct {
 		name       string
 		toolChoice string
+		want       *CohereToolChoice
 	}{
+		{name: "required", toolChoice: `"required"`},
+		{name: "struct required", toolChoice: `{"type":"required"}`},
+		{name: "none", toolChoice: `"none"`, want: &none},
 		{name: "named function", toolChoice: `{"type":"function","name":"get_weather"}`},
 		{name: "allowed tools function", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"get_weather"}]}`},
 		{name: "allowed tools only server tools", toolChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search_preview"}]}`},
@@ -156,7 +161,7 @@ func TestToCohereResponsesRequestToolChoiceWithoutFunctionTools(t *testing.T) {
 			out, err := ToCohereResponsesRequest(responsesToolChoiceRequest(t, tools, tt.toolChoice))
 			require.NoError(t, err)
 			assert.Empty(t, out.Tools)
-			assert.Nil(t, out.ToolChoice)
+			assert.Equal(t, tt.want, out.ToolChoice)
 		})
 	}
 }
