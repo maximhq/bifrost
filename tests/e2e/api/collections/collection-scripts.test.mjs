@@ -1211,11 +1211,15 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
 });
 
 // runRouting runs a routing-wiring request's test script against a response and reports whether its
-// pm.test passed and which request it jumped to next (the cleanup request on a failure).
+// pm.test passed and which request it jumped to next (the cleanup request on a failure; a polled
+// read's own name on its first miss, with passed still null).
 function runRouting(item, { code = 200, body }) {
   const out = { passed: null, next: null };
   const pm = {
     response: { code, text: () => JSON.stringify(body), json: () => body },
+    info: { requestName: item.name },
+    collectionVariables: { get: () => undefined, set: () => {} },
+    expect: () => ({ to: { be: { true: true } } }),
     variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7"), get: (k) => (k === "run_id" ? "run7" : undefined) },
     test: (_, fn) => { try { fn(); out.passed = true; } catch { out.passed = false; } },
     execution: { setNextRequest: (name) => { out.next = name; } },
@@ -1246,6 +1250,16 @@ test("routing-wiring: the Responses route check needs a nonempty output", () => 
   assert.strictEqual(runRouting(item, { body: answer }).passed, true);
   for (const bad of [{ ...answer, output: [] }, { choices: [{}], extra_fields: { routing_info: ri } }]) {
     assert.strictEqual(runRouting(item, { body: bad }).passed, false, JSON.stringify(bad));
+  }
+});
+
+test("routing-wiring: a fallback row check resolves run variables in the model it expects", () => {
+  const item = routingWiringRequests().find((i) => /the fallback was tried and failed \(fallback_index 1\) \[exhausted-fallback-responses\]/.test(i.name));
+  assert.ok(item, "no fallback row step found");
+  const row = { provider: "catwiring-rt-exhausted-fallback-responses-b-run7", fallback_index: 1, status: "error", model: "upstream-404~exresp-run7" };
+  assert.strictEqual(runRouting(item, { body: { logs: [row] } }).passed, true);
+  for (const bad of [{ ...row, model: "upstream-404~exresp-{{run_id}}" }, { ...row, model: "upstream-400-detail~exresp-run7" }, { ...row, status: "success" }]) {
+    assert.deepStrictEqual(runRouting(item, { body: { logs: [bad] } }), { passed: null, next: item.name }, JSON.stringify(bad));
   }
 });
 

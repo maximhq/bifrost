@@ -2,7 +2,7 @@
 // directly: `node clean-bifrost.test.mjs`. A fake bifrost-http stands in for the server: it records
 // the setup token it was started with, says it started, and waits to be stopped.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -136,31 +136,70 @@ test("any other startup failure is not retried", () => {
   assert.equal(fake.boots(), 1);
 });
 
+// The wiring runners are started from CALLER, which holds a fake server binary, with a stub newman
+// that only prints its arguments. Nothing contacts the fixture URL, so the runner starts no fixture
+// and the tests need no fixed port free.
+const CALLER = join(WORK, "caller");
+const BIN = join(WORK, "bin");
+execFileSync("mkdir", ["-p", CALLER, BIN]);
+writeFileSync(join(CALLER, "fake-bifrost"), readFileSync(FAKE));
+chmodSync(join(CALLER, "fake-bifrost"), 0o755);
+writeFileSync(join(BIN, "newman"), "#!/bin/sh\nprintf 'newman arg: %s\\n' \"$@\"\n");
+chmodSync(join(BIN, "newman"), 0o755);
+const RUNNER_ENV = {
+  ...process.env,
+  PATH: `${BIN}:${dirname(process.execPath)}:${process.env.PATH}`,
+  PROVIDER_ERROR_FIXTURE_URL: "http://127.0.0.1:1",
+};
+const ROUTING_RUNNER = join(dirname(SCRIPT), "..", "individual", "run-newman-routing-wiring-tests.sh");
+
+// Runs the routing wiring runner and returns its exit code and combined output.
+function runRoutingRunner(args, env = {}) {
+  const r = spawnSync("bash", [ROUTING_RUNNER, ...args], { cwd: CALLER, env: { ...RUNNER_ENV, ...env }, encoding: "utf8", timeout: 60000 });
+  return { code: r.status, out: r.stdout + r.stderr };
+}
+
 // Both wiring runners take --binary relative to where they were started, though they change into
 // tests/e2e/api before booting it. newman is stubbed: only the boot is under test.
 test("a wiring runner resolves a relative --binary from the directory it was started in", () => {
-  const caller = join(WORK, "caller");
-  const bin = join(WORK, "bin");
-  execFileSync("mkdir", ["-p", caller, bin]);
-  writeFileSync(join(caller, "fake-bifrost"), readFileSync(FAKE));
-  chmodSync(join(caller, "fake-bifrost"), 0o755);
-  writeFileSync(join(bin, "newman"), "#!/bin/sh\nexit 0\n");
-  chmodSync(join(bin, "newman"), 0o755);
   for (const runner of ["run-newman-routing-wiring-tests.sh", "run-newman-model-catalog-wiring-tests.sh"]) {
     const script = join(dirname(SCRIPT), "..", "individual", runner);
     const port = String(20000 + Math.floor(Math.random() * 20000));
     let out;
     try {
       out = execFileSync("bash", [script, "--binary", "./fake-bifrost", "--port", port], {
-        cwd: caller,
-        env: { ...process.env, PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}` },
+        cwd: CALLER,
+        env: RUNNER_ENV,
         encoding: "utf8",
         timeout: 60000,
       });
     } catch (err) {
-      assert.fail(`${runner} did not boot ./fake-bifrost from ${caller}: ${String(err.stdout || "")}${String(err.stderr || "")}`);
+      assert.fail(`${runner} did not boot ./fake-bifrost from ${CALLER}: ${String(err.stdout || "")}${String(err.stderr || "")}`);
     }
     assert.match(out, /Bifrost ready on/, `${runner} never booted the server`);
+  }
+});
+
+test("the routing runner refuses one port for both the server and the fixture", () => {
+  const port = String(20000 + Math.floor(Math.random() * 20000));
+  const { code, out } = runRoutingRunner(["--binary", "./fake-bifrost", "--port", port], {
+    PROVIDER_ERROR_FIXTURE_URL: "",
+    PROVIDER_ERROR_FIXTURE_PORT: port,
+  });
+  assert.equal(code, 1, out);
+  assert.match(out, new RegExp(`--port and PROVIDER_ERROR_FIXTURE_PORT are both ${port}`));
+  assert.doesNotMatch(out, /already in use|Bifrost ready on|newman arg/, "nothing was started");
+});
+
+test("the routing runner passes each --folder to newman whole and refuses one without a title", () => {
+  const { code, out } = runRoutingRunner(["--folder", "First scenario", "--folder", "Second one's title"]);
+  assert.equal(code, 0, out);
+  assert.match(out, /newman arg: --folder\nnewman arg: First scenario\nnewman arg: --folder\nnewman arg: Second one's title\n/);
+  for (const args of [["--folder"], ["--folder", ""], ["--folder", "--binary", "./fake-bifrost"]]) {
+    const r = runRoutingRunner(args);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /--folder needs a scenario title/);
+    assert.doesNotMatch(r.out, /newman arg/);
   }
 });
 

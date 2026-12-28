@@ -10,8 +10,10 @@
 # The retry scenarios point a provider at a scripted upstream, provider-error-fixture.mjs,
 # which the runner starts on PROVIDER_ERROR_FIXTURE_PORT (default 8791) and stops on exit.
 # The server under test must reach it on 127.0.0.1, or set PROVIDER_ERROR_FIXTURE_URL to a running one.
+# --folder runs only the scenario with that exact title (repeatable); the setup folder that clears
+# every provider is then left out, which a clean server does not need.
 #
-# Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
+# Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]] [--folder <scenario title>]...
 
 set -e
 set -o pipefail
@@ -42,14 +44,24 @@ NC='\033[0m'
 
 BIFROST_BINARY=""
 PORT="8094"
+FOLDERS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) BIFROST_BINARY="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
+        --folder)
+            if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then
+                echo -e "${RED}Error: --folder needs a scenario title${NC}" >&2
+                exit 1
+            fi
+            FOLDERS+=("$2"); shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]]"
+            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]] [--folder <scenario title>]..."
             echo "  --binary <path>   Boot a clean server from this binary for the run"
             echo "  --port <port>     Port for that server (default: 8094)"
+            echo "  --folder <title>  Run only the scenario with this exact title (repeatable)"
+            echo "Example, one scenario that calls no real provider:"
+            echo "  $0 --binary <path> --folder \"A Cloudflare 520 from the upstream is retried on the same key\""
             exit 0 ;;
         *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
     esac
@@ -115,6 +127,9 @@ fi
 mkdir -p "$REPORT_DIR"
 
 cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra)
+for f in "${FOLDERS[@]}"; do
+    cmd+=(--folder "$f")
+done
 
 # Forward a seed-env value if present, falling back to the process environment
 # so local runs work with credentials exported in the shell.
@@ -162,6 +177,10 @@ stop_fixture() {
 }
 trap 'code=$?; set +e; stop_fixture "$code"' EXIT
 if [ -z "${PROVIDER_ERROR_FIXTURE_URL:-}" ]; then
+    if [ -n "$BIFROST_BINARY" ] && [ "$PORT" = "$FIXTURE_PORT" ]; then
+        echo -e "${RED}Error: --port and PROVIDER_ERROR_FIXTURE_PORT are both $PORT; the server and the provider error fixture each need their own port${NC}" >&2
+        exit 1
+    fi
     if (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; then
         echo -e "${RED}Error: port $FIXTURE_PORT is already in use; set PROVIDER_ERROR_FIXTURE_PORT to use another${NC}" >&2
         exit 1

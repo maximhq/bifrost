@@ -539,6 +539,10 @@ function expandScenario(sc) {
         break;
       }
       case "route": {
+        // content is chat content parts, which the Responses input does not take.
+        if (step.endpoint === "responses" && step.content) {
+          throw new Error(`${sid}: route step "${step.label}" sets content, which endpoint "responses" does not send`);
+        }
         const name = uniq(step.label);
         const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
         // pinKey pins the request to one of the scenario's keys (x-bf-api-key-id), for a check that
@@ -631,6 +635,9 @@ function expandScenario(sc) {
         // primary are logged under it as their parent_request_id.
         const name = uniq(step.label);
         const query = [{ key: "parent_request_id", value: `{{reqid_${sid}}}` }, { key: "limit", value: "10" }];
+        // A run-scoped model is resolved here: run variables are not substituted inside script source.
+        const model = JSON.stringify(step.model);
+        const wantModel = String(step.model).includes("{{") ? `pm.variables.replaceIn(${model})` : model;
         const lines = [
           "if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
           "var logs = (pm.response.json() || {}).logs || [];",
@@ -638,7 +645,7 @@ function expandScenario(sc) {
           `var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === ${step.fallbackIndex}; })[0];`,
           `if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index ${step.fallbackIndex} among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }`,
           `if (row.status !== ${JSON.stringify(step.expectStatus)}) { throw new Error('fallback attempt status=' + row.status); }`,
-          ...(step.model ? [`if (row.model !== ${JSON.stringify(step.model)}) { throw new Error('fallback attempt model=' + row.model); }`] : []),
+          ...(step.model ? [`if (row.model !== ${wantModel}) { throw new Error('fallback attempt model=' + row.model); }`] : []),
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
@@ -1198,7 +1205,7 @@ const SCENARIOS = [
   {
     id: "exhausted-fallback-headers",
     title: "An exhausted chain returns the primary's error and headers, on /v1 and /openai",
-    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route.",
+    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route. /v1/responses is covered by exhausted-fallback-responses on the scripted upstream.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ko", models: ["*"] })] },
       { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "ka", models: ["*"] })] },
@@ -1206,6 +1213,20 @@ const SCENARIOS = [
       { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/v1: the Anthropic fallback was tried and failed (fallback_index 1)" },
       { type: "route", endpoint: "openai", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }], expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self", expectNoHeaderPrefix: "anthropic-", label: "/openai: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header" },
       { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/openai: the Anthropic fallback was tried and failed (fallback_index 1)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "exhausted-fallback-responses",
+    title: "An exhausted chain returns the primary's error on /v1/responses",
+    description: "Two providers on the scripted upstream, each with one key whose alias sends it a different error that is not retried: the primary gets upstream-400-detail, the fallback upstream-404. Both fail, so /v1/responses answers the primary's 400 and its message, and the routing-info provider header names the primary. The fallback's own log row, under the request as its parent, shows it was tried, and the upstream counts one attempt for each model. The check that no anthropic-* header leaks from the fallback stays only in exhausted-fallback-headers, since it needs a real Anthropic answer.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", keys: [key({ id: "kp", models: ["catwiring-exresp-primary"], aliases: { "catwiring-exresp-primary": "upstream-400-detail~exresp-{{run_id}}" } })] },
+      { type: "addProvider", ref: "b", providerType: "fixture", keys: [key({ id: "kf", models: ["catwiring-exresp-fallback"], aliases: { "catwiring-exresp-fallback": "upstream-404~exresp-{{run_id}}" } })] },
+      { type: "route", endpoint: "responses", model: "catwiring-exresp-primary", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "catwiring-exresp-fallback" }], expectStatus: 400, expectErrorSubstr: "The input exceeds context length.", expectHeaderProviderRef: "self", label: "/v1/responses: both fail; the primary's 400 with the primary's routing header" },
+      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "upstream-404~exresp-{{run_id}}", waitSeconds: 2, label: "/v1/responses: the fallback was tried and failed (fallback_index 1)" },
+      { type: "assertUpstreamHits", model: "upstream-400-detail~exresp-{{run_id}}", expectHits: 1, label: "the upstream received one primary attempt" },
+      { type: "assertUpstreamHits", model: "upstream-404~exresp-{{run_id}}", expectHits: 1, label: "the upstream received one fallback attempt" },
       { type: "cleanup" },
     ],
   },

@@ -90,6 +90,20 @@ test("upstream-520-once answers a model's first hit with a plain-text 520 and it
   assert.equal((await second.json()).status, "completed");
 });
 
+test("the client-error behaviours answer /v1/responses with their own status and message on every hit", async (t) => {
+  const post = await startFixture(t);
+  for (const [model, status, message] of [
+    ["upstream-400-detail~t", 400, "The input exceeds context length."],
+    ["upstream-404~t", 404, "the requested model does not exist"],
+  ]) {
+    for (let hit = 1; hit <= 2; hit++) {
+      const res = await post({ model, input: "hi" }, "/v1/responses");
+      assert.equal(res.status, status, `${model} hit ${hit}`);
+      assert.ok((await res.text()).includes(message), `${model} hit ${hit}`);
+    }
+  }
+});
+
 test("upstream-zero-cost reports a zero usage.cost", async (t) => {
   const post = await startFixture(t);
   const plain = await post({ model: "upstream-zero-cost", messages: [{ role: "user", content: "hi" }] });
