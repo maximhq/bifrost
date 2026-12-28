@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Pulado Arcade Studio",
+      "description": "Connect AI tools to Pulado Arcade Studio to design, customize, play-test, and publish HTML5 browser arcade games through 38 MCP tools covering templates, players, enemies, levels, mods, sprites, music, and live pulado.app publishing. Hosted remotely by Peacekeeper Enterprises, LLC; requires a Pulado account.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://www.pulado.com/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://www.pulado.com/connect",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "pulado",
+        "games",
+        "html5",
+        "arcade",
+        "game-dev"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/pulado-arcade-studio-mcp/main/assets/icon.png"
     }
   ]
 }
