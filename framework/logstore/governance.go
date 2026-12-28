@@ -21,6 +21,7 @@ type governanceSnapshotTarget struct {
 	customerIDs, customerNames         *[]string
 	businessUnitIDs, businessUnitNames *[]string
 	budgetIDs, rateLimitIDs            *[]string
+	limitRefs                          *schemas.LimitRefs
 }
 
 // ApplyGovernanceContext records the request's governance attribution on the entry: every id the
@@ -49,6 +50,7 @@ func (l *MCPToolLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
 		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
+		limitRefs: &l.LimitRefs,
 	})
 }
 
@@ -67,6 +69,7 @@ func (l *AgentLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
 		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
+		limitRefs: &l.LimitRefs,
 	})
 }
 
@@ -139,6 +142,9 @@ func applyGovernanceContext(ctx *schemas.BifrostContext, target governanceSnapsh
 			*set.target = slices.Clone(ids)
 		}
 	}
+	if refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs); len(refs) > 0 {
+		*target.limitRefs = refs
+	}
 }
 
 // ApplyGovernanceContext records the request's governance attribution on a Relay Logs row: the
@@ -160,5 +166,6 @@ func (l *RelayLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
 		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
+		limitRefs: &l.LimitRefs,
 	})
 }

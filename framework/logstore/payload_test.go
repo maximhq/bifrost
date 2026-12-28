@@ -364,7 +364,7 @@ func TestMCPToolLogPayload_RoundTripFullLog(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), "private@example.com")
 
-	dbEntry := &MCPToolLog{HasObject: true, RedactionMapping: entry.RedactionMapping}
+	dbEntry := &MCPToolLog{HasObject: true, RedactionMapping: entry.RedactionMapping, LimitRefs: testLimitRefs}
 	err = MergeMCPToolLogPayloadFromJSON(dbEntry, data)
 	require.NoError(t, err)
 
@@ -380,6 +380,7 @@ func TestMCPToolLogPayload_RoundTripFullLog(t *testing.T) {
 	assert.Equal(t, "abc", dbEntry.MetadataParsed["trace"])
 	assert.Equal(t, entry.PluginLogs, dbEntry.PluginLogs)
 	assert.Equal(t, entry.RedactionMapping, dbEntry.RedactionMapping)
+	assert.Equal(t, testLimitRefs, dbEntry.LimitRefs, "the object holds no refs, so the row's stay")
 	assert.Nil(t, dbEntry.RedactionData)
 }
 

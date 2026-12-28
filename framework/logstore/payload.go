@@ -714,10 +714,11 @@ func MarshalMCPToolLogPayload(l *MCPToolLog) ([]byte, error) {
 }
 
 // MergeMCPToolLogPayloadFromJSON replaces an MCP tool log with the full object
-// storage copy while preserving DB-local hydration state.
+// storage copy while preserving DB-local hydration state, limit_refs included,
+// which only the row holds.
 func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
 	hasObject, objectStoreID := l.HasObject, l.ObjectStoreID
-	virtualKey := l.VirtualKey
+	virtualKey, limitRefs := l.VirtualKey, l.LimitRefs
 	redactionMapping := l.RedactionMapping
 
 	var payload MCPToolLog
@@ -729,7 +730,7 @@ func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
 	}
 	*l = payload
 	l.HasObject, l.ObjectStoreID = hasObject, objectStoreID
-	l.VirtualKey = virtualKey
+	l.VirtualKey, l.LimitRefs = virtualKey, limitRefs
 	l.RedactionMapping = redactionMapping
 	return nil
 }

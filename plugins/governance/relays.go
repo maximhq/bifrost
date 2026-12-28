@@ -101,6 +101,7 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	if len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
+	recordLimitRefs(ctx, windowed)
 	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
 	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
 	usageticket.Attach(ctx, ticket)
@@ -136,15 +137,16 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 	}
 	var errs []error
 	for _, budgetID := range report.BudgetIDs {
-		billingKey := fmt.Sprintf("%s:budget:%s", report.RequestID, budgetID)
-		if report.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+		claim := settlementClaim{requestID: report.RequestID, target: "budget", ref: schemas.LimitRef{ID: budgetID}}
+		if !p.tracker.tryClaimBatchBilling(claim) {
 			continue
 		}
 		if err := p.store.BumpBudgetUsage(ctx, budgetID, report.Cost); err != nil {
-			p.tracker.releaseBatchBilling(billingKey)
+			p.tracker.releaseBatchBilling(claim)
 			errs = append(errs, err)
 		}
 	}
+	p.settleLimits(ctx, report.RequestID, report.LimitRefs, CounterUsage{Cost: report.Cost})
 	return errors.Join(errs...)
 }
 

@@ -98,7 +98,7 @@ type UsageTracker struct {
 	// That gap is accepted — see framework/jobaccounting's package doc for why
 	// and what closing it would cost. Note the synchronous path's `billed` map
 	// above has the same property with no durable marker at all.
-	batchBilled map[string]time.Time
+	batchBilled map[settlementClaim]time.Time
 }
 
 const (
@@ -122,7 +122,7 @@ func NewUsageTracker(ctx context.Context, store GovernanceStore, resolver *Budge
 		logger:      logger,
 		done:        make(chan struct{}),
 		billed:      make(map[string]time.Time),
-		batchBilled: make(map[string]time.Time),
+		batchBilled: make(map[settlementClaim]time.Time),
 	}
 
 	// Workers start only after all governance maps have been hydrated.
@@ -414,25 +414,35 @@ func (t *UsageTracker) sweepBilled() {
 	}
 }
 
-func (t *UsageTracker) tryClaimBatchBilling(key string) bool {
-	if key == "" {
+// settlementClaim names one charge of a settled job: the job's request, what is charged ("budget",
+// "rate-limit" or "limit"), the counter, and the model whose share it is, empty for the whole job.
+type settlementClaim struct {
+	requestID, target, model string
+	ref                      schemas.LimitRef
+}
+
+// tryClaimBatchBilling reports whether the charge claim names is still to be made, and claims it. A
+// settlement without a request ID is charged unclaimed.
+func (t *UsageTracker) tryClaimBatchBilling(claim settlementClaim) bool {
+	if claim.requestID == "" {
 		return true
 	}
 	t.billedMu.Lock()
 	defer t.billedMu.Unlock()
-	if _, seen := t.batchBilled[key]; seen {
+	if _, seen := t.batchBilled[claim]; seen {
 		return false
 	}
-	t.batchBilled[key] = time.Now()
+	t.batchBilled[claim] = time.Now()
 	return true
 }
 
-func (t *UsageTracker) releaseBatchBilling(key string) {
-	if key == "" {
+// releaseBatchBilling drops a claim whose charge failed, so a retry makes it.
+func (t *UsageTracker) releaseBatchBilling(claim settlementClaim) {
+	if claim.requestID == "" {
 		return
 	}
 	t.billedMu.Lock()
-	delete(t.batchBilled, key)
+	delete(t.batchBilled, claim)
 	t.billedMu.Unlock()
 }
 

@@ -122,7 +122,7 @@ func seedEndpointJobWithInterval(t *testing.T, store *fakeAccountingStore, inter
 	job := &cstables.TableProviderJob{
 		ID:   cstables.ProviderJobID(cstables.ProviderJobKindRelay, "textract", "req-1:j-1"),
 		Kind: cstables.ProviderJobKindRelay, Provider: "textract", JobID: schemas.RelayScopedJobID("req-1", "j-1"),
-		Params: &params, NextCheckAt: &past, VirtualKeyID: schemas.Ptr("vk-1"), BudgetIDs: &budgets,
+		Params: &params, NextCheckAt: &past, VirtualKeyID: schemas.Ptr("vk-1"), BudgetIDs: &budgets, LimitRefs: testLimitRefs,
 		// Past relayStartRowWait, so a test that stores no start row settles without waiting for one.
 		SourceLogID: schemas.Ptr("req-1"), CreatedAt: time.Now().UTC().Add(-2 * time.Minute),
 	}
@@ -174,11 +174,13 @@ func TestEndpointJobSweeperSettlesOnce(t *testing.T) {
 	report := reporter.reports[0]
 	assert.InDelta(t, 3*0.05, report.Cost, 1e-12)
 	assert.Equal(t, []string{"budget-1"}, report.BudgetIDs)
+	assert.Equal(t, testLimitRefs, report.LimitRefs)
 	assert.Equal(t, "vk-1", report.VirtualKeyID)
 	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, job.AccountingStatus)
 
 	row := logs.rows[relayRowID(job)]
 	require.NotNil(t, row)
+	assert.Equal(t, testLimitRefs, row.LimitRefs)
 	assert.Equal(t, logstore.RelayLogKindJob, row.Kind)
 	assert.Equal(t, "j-1", *row.JobID)
 	assert.Equal(t, "req-1", *row.ParentLogID)

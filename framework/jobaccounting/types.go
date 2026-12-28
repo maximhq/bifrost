@@ -166,6 +166,7 @@ type UsageReport struct {
 	CachedReadTokens int64
 	BudgetIDs        []string
 	RateLimitIDs     []string
+	LimitRefs        schemas.LimitRefs // counters of limits with windows
 	UserID           string
 	VirtualKeyID     string
 	ModelUsage       []ModelUsage

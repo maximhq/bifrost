@@ -368,6 +368,10 @@ var logstoreMigrationSteps = []migrationStep{
 	incNumberStep("mcp_tool_logs", &MCPToolLog{}),
 	incNumberStep("agent_logs", &AgentLog{}),
 	incNumberStep("relay_logs", &RelayLog{}),
+	limitRefsStep("logs", &Log{}),
+	limitRefsStep("mcp_tool_logs", &MCPToolLog{}),
+	limitRefsStep("agent_logs", &AgentLog{}),
+	limitRefsStep("relay_logs", &RelayLog{}),
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6992,4 +6996,32 @@ func safeguardsColumnMigration(ctx context.Context, logger schemas.Logger) *migr
 			return dropColumnIfExists(tx, logger, &Log{}, "safeguards")
 		},
 	}
+}
+
+// limitRefsStep adds the nullable limit_refs column to one log table. Each table is its own step, so no
+// transaction locks several large tables at once, and rows written before it name no limit with windows.
+func limitRefsStep(table string, model any) migrationStep {
+	id := table + "_add_limit_refs_column"
+	return migrationStep{IDs: []string{id}, run: func(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+		opts := *migrator.DefaultOptions
+		opts.UseTransaction = true
+		change := func(apply func(tx *gorm.DB) error) func(tx *gorm.DB) error {
+			return func(tx *gorm.DB) error {
+				tx = tx.WithContext(ctx)
+				if err := boundDDLLockWait(tx); err != nil {
+					return err
+				}
+				return apply(tx)
+			}
+		}
+		err := migrator.New(db, &opts, []*migrator.Migration{{
+			ID:       id,
+			Migrate:  change(func(tx *gorm.DB) error { return addColumnIfNotExists(tx, logger, model, "limit_refs") }),
+			Rollback: change(func(tx *gorm.DB) error { return dropColumnIfExists(tx, logger, model, "limit_refs") }),
+		}}).Migrate()
+		if err != nil {
+			return fmt.Errorf("error while adding limit_refs to %s: %w", table, err)
+		}
+		return nil
+	}}
 }

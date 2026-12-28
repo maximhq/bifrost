@@ -5269,6 +5269,7 @@ func TestRecordBatchJobLifecycle_CreatePersistsRequesterIdentity(t *testing.T) {
 		CustomerID:         &customerID,
 		BudgetIDsParsed:    []string{"budget-1"},
 		RateLimitIDsParsed: []string{"rl-1"},
+		LimitRefs:          testLimitRefs,
 	}
 	plugin.recordBatchJobLifecycle(entry, &schemas.BifrostResponse{
 		BatchCreateResponse: &schemas.BifrostBatchCreateResponse{
@@ -5281,6 +5282,7 @@ func TestRecordBatchJobLifecycle_CreatePersistsRequesterIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetProviderJob() error = %v", err)
 	}
+	require.Equal(t, testLimitRefs, job.LimitRefs)
 	if job.UserID == nil || *job.UserID != userID {
 		t.Fatalf("expected user_id %s, got %v", userID, job.UserID)
 	}
@@ -5680,6 +5682,9 @@ func TestEmitAggregateLogEmitsSettlementCostBreakdown(t *testing.T) {
 	}
 }
 
+// testLimitRefs is one limit counted for its owner and for a consumer.
+var testLimitRefs = schemas.LimitRefs{{ID: "l"}, {ID: "l", ConsumerType: "consumer", ConsumerID: "a"}}
+
 func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
 	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1), logger: testLogger{}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -5698,6 +5703,7 @@ func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceProjectName, "Project One")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-1"})
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, []string{"rate-limit-1"})
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, testLimitRefs)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
 	ctx.SetValue(schemas.BifrostContextKeyA2ADownstreamTransport, "JSONRPC")
 	ctx.SetValue(schemas.BifrostContextKeyA2AUpstreamTransport, "GRPC")
@@ -5740,6 +5746,7 @@ func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
 	require.Equal(t, "Project One", *entry.ProjectName)
 	require.Equal(t, []string{"budget-1"}, entry.BudgetIDsParsed)
 	require.Equal(t, []string{"rate-limit-1"}, entry.RateLimitIDsParsed)
+	require.Equal(t, testLimitRefs, entry.LimitRefs)
 	require.Equal(t, "trace-1", *entry.TraceID)
 	require.Equal(t, "JSONRPC", *entry.DownstreamTransport)
 	require.Equal(t, "GRPC", *entry.UpstreamTransport)
@@ -6665,6 +6672,7 @@ func TestRelayLogRow(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "prod")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-1"})
 	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0.0")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, testLimitRefs)
 	ctx.SetValue(schemas.BifrostContextKeyClientIP, "10.0.0.5")
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "user-5")
 	ctx.SetValue(schemas.BifrostContextKeyUserEmail, "grace@example.com")
@@ -6691,6 +6699,8 @@ func TestRelayLogRow(t *testing.T) {
 	require.Equal(t, "vk-1", *entry.VirtualKeyID)
 	require.Equal(t, "prod", *entry.VirtualKeyName)
 	require.Equal(t, []string{"budget-1"}, entry.BudgetIDsParsed)
+	require.Equal(t, testLimitRefs, entry.LimitRefs)
+	require.Equal(t, testLimitRefs, relayLogUpdateColumns(entry, false)["limit_refs"], "the finishing update writes them")
 	require.Equal(t, 120.0, *entry.Latency)
 	require.Equal(t, 100.0, *entry.UpstreamLatency, "the provisional split comes from the response until Inject backfills it")
 	require.Equal(t, 20.0, *entry.OverheadLatency)
@@ -7166,10 +7176,11 @@ func TestRelayJobRecordKeepsOnlyTheStartDimensions(t *testing.T) {
 	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.batchStore = store
 	start := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", RoutePath: "/v1/textract",
-		App: schemas.Ptr("curl"), UserAgent: schemas.Ptr("curl/8.7.1"), VirtualKeyName: schemas.Ptr("team-key"), UserEmail: schemas.Ptr("a@b.c")}
+		App: schemas.Ptr("curl"), UserAgent: schemas.Ptr("curl/8.7.1"), VirtualKeyName: schemas.Ptr("team-key"), UserEmail: schemas.Ptr("a@b.c"), LimitRefs: testLimitRefs}
 	plugin.recordEndpointJob(start, "textract", &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"status_path":"s"}}`}, map[string]string{"region": "eu-west"})
 	require.Len(t, store.jobs, 1)
 	for _, row := range store.jobs {
+		require.Equal(t, testLimitRefs, row.LimitRefs)
 		require.NotNil(t, row.Params)
 		var params map[string]any
 		require.NoError(t, json.Unmarshal([]byte(*row.Params), &params))

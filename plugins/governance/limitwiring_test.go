@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/stretchr/testify/require"
 )
 
@@ -245,5 +246,98 @@ func TestTheTrackersResetPassesStartTheNextPeriodOfAWindow(t *testing.T) {
 		got := counterOf(t, store.LocalGovernanceStore, "l", schemas.LimitRef{})
 		require.Zero(t, got.TotalUsage, name)
 		require.Greater(t, got.Start, ended.Start, name)
+	}
+}
+
+// Every path records the counters it was charged to, two consumers of one limit as two, and an attempt
+// charged to no limit with windows leaves what an earlier one recorded.
+func TestEveryPathRecordsTheCountersItCharged(t *testing.T) {
+	held := func(consumer string) schemas.Limit {
+		limit := keyLimit("l")
+		limit.ConsumerType, limit.ConsumerID = "consumer", consumer
+		return limit
+	}
+	want := schemas.LimitRefs{held("a").Ref(), held("b").Ref()}
+	recorded := func(ctx *schemas.BifrostContext) any { return ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs) }
+	for name, call := range map[string]func(t *testing.T, p *GovernancePlugin, ctx *schemas.BifrostContext){
+		"inference": func(t *testing.T, p *GovernancePlugin, ctx *schemas.BifrostContext) {
+			_, short, err := p.PreLLMHook(ctx, newChatRequest())
+			require.NoError(t, err)
+			require.Nil(t, short)
+			_, _, err = p.PostLLMHook(ctx, countableResponse(), nil)
+			require.NoError(t, err)
+		},
+		"tool call": func(t *testing.T, p *GovernancePlugin, ctx *schemas.BifrostContext) {
+			SetMCPExecutionAuthorization(ctx, "local", "local-read")
+			_, short, err := p.PreMCPHook(ctx, mcpToolCallRequest("local", "local-read"))
+			require.NoError(t, err)
+			require.Nil(t, short)
+			_, _, err = p.PostMCPHook(ctx, &schemas.BifrostMCPResponse{
+				ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeExecuteTool, ClientName: "local", ToolName: "read"},
+			}, nil)
+			require.NoError(t, err)
+		},
+		"relay call": func(t *testing.T, p *GovernancePlugin, ctx *schemas.BifrostContext) {
+			_, short, err := p.PreRelayHook(ctx, endpointReq("tavily"))
+			require.NoError(t, err)
+			require.Nil(t, short)
+			_, _, err = p.PostRelayHook(ctx, &schemas.BifrostRelayResponse{RelayName: "tavily", StatusCode: 200}, nil)
+			require.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plugin, store := newWindowPlugin(t, held("a"), held("b"))
+			putWindow(t, store.LocalGovernanceStore, "l", nil, nil, schemas.Ptr(int64(100)))
+			ctx := presentCtx("sk-bf-w")
+			call(t, plugin, ctx)
+			require.Equal(t, want, recorded(ctx))
+
+			store.byModel = nil
+			ctx = presentCtx("sk-bf-w")
+			call(t, plugin, ctx)
+			require.Nil(t, recorded(ctx), "a call charged to none records none")
+			ctx = presentCtx("sk-bf-w")
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, want)
+			call(t, plugin, ctx)
+			require.Equal(t, want, recorded(ctx), "an earlier attempt's counters stay named")
+			plugin.wg.Wait()
+		})
+	}
+}
+
+// A settled job charges each counter its start call named once, however often the settlement is
+// retried, and counts a request only when its start call did not.
+func TestASettledJobChargesTheCountersItsStartNamedOnce(t *testing.T) {
+	refs := schemas.LimitRefs{{ID: "l", ConsumerType: "consumer", ConsumerID: "a"}, {ID: "l", ConsumerType: "consumer", ConsumerID: "b"}}
+	for _, tc := range []struct {
+		name   string
+		settle func(p *GovernancePlugin, requestID string) error
+		want   CounterUsage
+	}{
+		{"batch", func(p *GovernancePlugin, id string) error {
+			return p.ReportUsage(context.Background(), jobaccounting.UsageReport{RequestID: id, Cost: 2, TokensUsed: 50, LimitRefs: refs})
+		}, CounterUsage{Cost: 2, Tokens: 50, Requests: 1}},
+		{"job whose start counted as the request", func(p *GovernancePlugin, id string) error {
+			return p.ReportUsage(context.Background(), jobaccounting.UsageReport{RequestID: id, Cost: 2, TokensUsed: 50, SkipRequestCount: true, LimitRefs: refs})
+		}, CounterUsage{Cost: 2, Tokens: 50}},
+		{"relay job", func(p *GovernancePlugin, id string) error {
+			return p.ReportRelayUsage(context.Background(), jobaccounting.RelayUsageReport{RequestID: id, Cost: 2, LimitRefs: refs})
+		}, CounterUsage{Cost: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin, store := newWindowPlugin(t)
+			putWindow(t, store.LocalGovernanceStore, "l", schemas.Ptr(100.0), nil, nil)
+			store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Time{}, true })
+			for range 2 {
+				require.NoError(t, tc.settle(plugin, "settle-1"))
+			}
+			for _, ref := range refs {
+				require.Equal(t, tc.want, counterOf(t, store.LocalGovernanceStore, "l", ref).TotalUsage)
+			}
+			require.NoError(t, tc.settle(plugin, "settle-2"))
+			twice := tc.want
+			twice.add(tc.want)
+			require.Equal(t, twice, counterOf(t, store.LocalGovernanceStore, "l", refs[0]).TotalUsage, "another job is another charge")
+		})
 	}
 }

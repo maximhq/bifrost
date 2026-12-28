@@ -372,6 +372,7 @@ func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[s
 		"business_unit_names":       entry.BusinessUnitNames,
 		"budget_ids":                entry.BudgetIDs,
 		"rate_limit_ids":            entry.RateLimitIDs,
+		"limit_refs":                entry.LimitRefs,
 		"response_body":             entry.ResponseBody,
 		"error_details":             entry.ErrorDetails,
 		"plugin_logs":               entry.PluginLogs,
@@ -727,6 +728,7 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 		UserID:       entry.UserID,
 		TeamID:       entry.TeamID,
 		CustomerID:   entry.CustomerID,
+		LimitRefs:    entry.LimitRefs,
 		SourceLogID:  schemas.Ptr(entry.ID),
 	}
 	if len(entry.BudgetIDsParsed) > 0 {

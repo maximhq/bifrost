@@ -166,6 +166,29 @@ func TestDerivedContextWithoutAncestorGrantHasNone(t *testing.T) {
 	}
 }
 
+// LimitRefs reads back from a column as it was written, and none is NULL or empty text.
+func TestLimitRefsColumnRoundTrip(t *testing.T) {
+	refs := LimitRefs{{ID: "l"}, {ID: "l", ConsumerType: "consumer", ConsumerID: "a"}}
+	value, err := refs.Value()
+	require.NoError(t, err)
+	for _, stored := range []any{value, []byte(value.(string))} {
+		var got LimitRefs
+		require.NoError(t, got.Scan(stored))
+		require.Equal(t, refs, got)
+	}
+	none, err := LimitRefs{}.Value()
+	require.NoError(t, err)
+	require.Nil(t, none)
+	for _, stored := range []any{nil, "", []byte{}} {
+		got := refs
+		require.NoError(t, got.Scan(stored))
+		require.Nil(t, got)
+	}
+	var got LimitRefs
+	require.Error(t, got.Scan(7))
+	require.Error(t, got.Scan("{"))
+}
+
 // CountsForOwner is true for a limit, or a key's type and ID, that names no consumer.
 func TestALimitWithNoConsumerCountsForItsOwner(t *testing.T) {
 	for _, tc := range []struct {

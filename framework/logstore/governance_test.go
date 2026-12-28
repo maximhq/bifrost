@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
 )
 
 // governanceCtx builds a hook context carrying the values a fully settled request
@@ -44,6 +45,7 @@ func TestApplyGovernanceContextRecordsEveryDimension(t *testing.T) {
 		schemas.BifrostContextKeyGovernanceBusinessUnitNames: []string{"BU One"},
 		schemas.BifrostContextKeyGovernanceBudgetIDs:         []string{"budget1"},
 		schemas.BifrostContextKeyGovernanceRateLimitIDs:      []string{"rl1"},
+		schemas.BifrostContextKeyGovernanceLimitRefs:         testLimitRefs,
 	}))
 
 	for _, field := range []struct {
@@ -76,6 +78,7 @@ func TestApplyGovernanceContextRecordsEveryDimension(t *testing.T) {
 	assertStrings(t, "business_unit_names", entry.BusinessUnitNamesParsed, []string{"BU One"})
 	assertStrings(t, "budget_ids", entry.BudgetIDsParsed, []string{"budget1"})
 	assertStrings(t, "rate_limit_ids", entry.RateLimitIDsParsed, []string{"rl1"})
+	assert.Equal(t, testLimitRefs, entry.LimitRefs)
 }
 
 func TestA2AApplyGovernanceContextRecordsSnapshot(t *testing.T) {
@@ -101,6 +104,7 @@ func TestA2AApplyGovernanceContextRecordsSnapshot(t *testing.T) {
 		schemas.BifrostContextKeyGovernanceProjectName:       "Project One",
 		schemas.BifrostContextKeyGovernanceBudgetIDs:         []string{"budget1"},
 		schemas.BifrostContextKeyGovernanceRateLimitIDs:      []string{"rate-limit1"},
+		schemas.BifrostContextKeyGovernanceLimitRefs:         testLimitRefs,
 	}))
 	for _, field := range []struct {
 		name string
@@ -132,6 +136,7 @@ func TestA2AApplyGovernanceContextRecordsSnapshot(t *testing.T) {
 	assertStrings(t, "business_unit_names", entry.BusinessUnitNamesParsed, []string{"Business Unit One", "Business Unit Two"})
 	assertStrings(t, "budget_ids", entry.BudgetIDsParsed, []string{"budget1"})
 	assertStrings(t, "rate_limit_ids", entry.RateLimitIDsParsed, []string{"rate-limit1"})
+	assert.Equal(t, testLimitRefs, entry.LimitRefs)
 }
 
 // TestApplyGovernanceContextKeepsRecordedName covers a second hook re-stamping the
