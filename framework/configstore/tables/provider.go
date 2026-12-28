@@ -59,8 +59,10 @@ type TableProvider struct {
 	RateLimitID *string `gorm:"type:varchar(255);index:idx_provider_rate_limit" json:"rate_limit_id,omitempty"`
 
 	// Governance relationships
-	Budget    *TableBudget    `gorm:"foreignKey:BudgetID;onDelete:CASCADE" json:"budget,omitempty"`
-	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
+	// Neither has a foreign key: the old rows they name outlive the provider, so a table created or migrated later must
+	// not bring one back.
+	Budget    *TableBudget    `gorm:"foreignKey:BudgetID;constraint:-" json:"budget,omitempty"`
+	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;constraint:-" json:"rate_limit,omitempty"`
 
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash

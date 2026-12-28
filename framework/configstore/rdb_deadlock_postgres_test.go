@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -615,6 +616,41 @@ func TestPostgresLockGovernanceLimitsHoldsEveryRow(t *testing.T) {
 	releaseTx()
 	require.NoError(t, <-done)
 	require.NoError(t, tryLock("governance_budgets", "lock-b1"), "the lock outlived the transaction")
+}
+
+// A start on config.json and a save of a limit on a provider take the provider's row before any limit, so neither holds
+// what the other waits for: while a save has the provider's row, LockScopeLimits waits without a lock on the limits.
+func TestPostgresLockScopeLimitsTakesProvidersFirst(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.DB().Create(&tables.TableProvider{Name: "openai"}).Error)
+	provider, limit := "openai", tables.TableLimit{ID: "l", Scope: tables.ModelConfigScopeGlobal, Model: "*"}
+	limit.Provider = &provider
+	require.NoError(t, store.DB().Create(&limit).Error)
+
+	save := store.DB().Begin()
+	require.NoError(t, save.Error)
+	defer save.Rollback()
+	var held tables.TableProvider
+	require.NoError(t, dbForUpdate(save).First(&held, "name = ?", provider).Error)
+	done := make(chan error, 1)
+	go func() {
+		done <- store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+			limits, err := LockScopeLimits(ctx, tx, tables.ModelConfigScopeGlobal)
+			if err == nil && len(limits) != 1 {
+				err = fmt.Errorf("read %d limits, want 1", len(limits))
+			}
+			return err
+		})
+	}()
+	require.Eventually(t, func() bool {
+		var waiting int64
+		require.NoError(t, store.DB().Table("pg_stat_activity").Where("datname = current_database() AND wait_event_type = 'Lock'").Count(&waiting).Error)
+		return waiting > 0
+	}, 10*time.Second, 10*time.Millisecond, "the start does not wait for the save")
+	require.NoError(t, save.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).First(&tables.TableLimit{}, "id = ?", "l").Error, "the start holds the limit while it waits")
+	require.NoError(t, save.Commit().Error)
+	require.NoError(t, <-done)
 }
 
 // RunInSavepoint keeps the outer transaction usable when fn's statement fails on Postgres, and keeps

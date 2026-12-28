@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -30,8 +32,7 @@ func rateLimitsByID(rows []*RateLimit) map[string]*RateLimit {
 // TestFromConfigJoins checks how config.json is turned into records for a gateway with no config
 // store: each holder's nested budgets and rate limit, a listed limit replacing a nested one with its
 // ID, a team picking up listed budgets naming it, a model config falling back to listed budgets
-// naming it only when it nests none, configured providers carrying their limits' IDs in name
-// order, calendar flags from the holder, and listed limits nothing holds still loaded, with no
+// naming it only when it nests none, configured providers in name order, calendar flags from the holder, and listed limits nothing holds still loaded, with no
 // holder and the flag off.
 func TestFromConfigJoins(t *testing.T) {
 	listedCustomerBudget := tables.TableBudget{ID: "b-cust", MaxLimit: 99, ResetDuration: "1d"}
@@ -60,8 +61,8 @@ func TestFromConfigJoins(t *testing.T) {
 			RateLimitID: ptr("rl-team"), RateLimit: &tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: ptr(int64(2))},
 		}},
 		ModelConfigs: []tables.TableModelConfig{
-			{ID: "mc-1", ModelName: "gpt-4o", CalendarAligned: true, Budgets: []tables.TableBudget{{ID: "b-mc1", MaxLimit: 3, ResetDuration: "1d"}}},
-			{ID: "mc-2", ModelName: "gpt-4o-mini", RateLimitID: ptr("rl-missing")},
+			{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"), CalendarAligned: true, Budgets: []tables.TableBudget{{ID: "b-mc1", MaxLimit: 3, ResetDuration: "1d"}}},
+			{ID: "mc-2", ModelName: "gpt-4o-mini", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"), RateLimitID: ptr("rl-missing")},
 		},
 		Providers: []tables.TableProvider{
 			{Name: "openai", BudgetID: ptr("b-prov"), RateLimitID: ptr("rl-prov")},
@@ -83,16 +84,16 @@ func TestFromConfigJoins(t *testing.T) {
 		schemas.OpenAI: {}, schemas.Anthropic: {}, schemas.Gemini: {},
 	}, ProviderKeys: map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {{ID: "k1"}}}, Governance: cfg})
 	budgets, rateLimits := budgetsByID(g.Budgets), rateLimitsByID(g.RateLimits)
-	require.ElementsMatch(t, []string{"b-cust", "b-team", "b-team-listed", "b-mc1", "b-mc-listed", "b-mc-ignored", "b-prov", "b-anth", "b-vk", "b-pc", "b-unheld"}, keysOf(budgets),
-		"every listed budget is loaded, with the ones each holder holds")
-	require.ElementsMatch(t, []string{"rl-cust", "rl-team", "rl-prov", "rl-vk", "rl-pc", "rl-unheld"}, keysOfRateLimits(rateLimits),
-		"every listed rate limit is loaded, with the ones each holder names")
+	require.ElementsMatch(t, []string{"b-cust", "b-team", "b-team-listed", "b-mc1", "b-mc-listed", "b-mc-ignored", "b-vk", "b-pc", "b-unheld"}, keysOf(budgets),
+		"every listed budget is loaded, with the ones each holder holds, but those of a provider's limit")
+	require.ElementsMatch(t, []string{"rl-cust", "rl-team", "rl-vk", "rl-pc", "rl-unheld"}, keysOfRateLimits(rateLimits),
+		"every listed rate limit is loaded, with the ones each holder names, but those of a provider's limit")
 	for _, id := range []string{"b-unheld", "b-mc-ignored"} {
 		require.False(t, budgets[id].IsCalendarAligned, "%s, which no holder takes, has the flag off", id)
-		require.Empty(t, budgets[id].KeyID+budgets[id].Provider, "%s names no key or provider", id)
+		require.Empty(t, budgets[id].KeyID, "%s names no key", id)
 	}
 	require.False(t, rateLimits["rl-unheld"].IsCalendarAligned)
-	require.Empty(t, rateLimits["rl-unheld"].KeyID+rateLimits["rl-unheld"].TeamID+rateLimits["rl-unheld"].CustomerID+rateLimits["rl-unheld"].ModelConfigID+rateLimits["rl-unheld"].Provider)
+	require.Empty(t, rateLimits["rl-unheld"].KeyID+rateLimits["rl-unheld"].TeamID+rateLimits["rl-unheld"].CustomerID+rateLimits["rl-unheld"].ModelConfigID)
 	require.NotContains(t, g.ModelConfigs[0].BudgetIDs, "b-mc-ignored", "a config nesting budgets does not take listed ones naming it")
 
 	require.Len(t, g.Customers, 1)
@@ -117,18 +118,16 @@ func TestFromConfigJoins(t *testing.T) {
 	require.Equal(t, "mc-1", BudgetModelConfigID(budgets["b-mc1"]))
 	require.Equal(t, []string{"b-mc-listed"}, g.ModelConfigs[1].BudgetIDs, "a config nesting none takes the listed budgets naming it")
 	require.Equal(t, "rl-missing", g.ModelConfigs[1].RateLimitID, "a rate limit named but declared nowhere keeps its ID")
-	require.Equal(t, tables.ModelConfigScopeGlobal, g.ModelConfigs[1].Scope)
 
 	require.Equal(t, []*Provider{
-		{Name: schemas.Anthropic, BudgetID: "b-anth"},
+		{Name: schemas.Anthropic},
 		{Name: schemas.Gemini},
-		{Name: schemas.OpenAI, BudgetID: "b-prov", RateLimitID: "rl-prov"},
-	}, g.Providers, "each configured provider, in name order, names the limits governance gives it, with its settings only")
+		{Name: schemas.OpenAI},
+	}, g.Providers, "each configured provider, in name order, with its settings only")
 	require.Equal(t, []*ProviderKey{{Provider: schemas.OpenAI, Key: schemas.Key{ID: "k1"}}}, g.ProviderKeys, "a provider's keys are records of their own")
-	require.Equal(t, "openai", BudgetProvider(budgets["b-prov"]))
-	require.False(t, budgets["b-prov"].IsCalendarAligned, "a provider has no calendar flag")
-	require.Equal(t, "anthropic", BudgetProvider(budgets["b-anth"]), "a provider's nested budget is used when none is listed")
-	require.Equal(t, "openai", RateLimitProvider(rateLimits["rl-prov"]))
+	require.Len(t, g.Limits, 2)
+	require.Equal(t, []any{"anthropic", "b-anth", 12.0}, []any{*g.Limits[0].Provider, g.Limits[0].Windows[0].ID, *g.Limits[0].Windows[0].MaxCost}, "a provider's nested budget is used when none is listed")
+	require.Equal(t, []any{"openai", "b-prov", 10.0, false}, []any{*g.Limits[1].Provider, g.Limits[1].Windows[0].ID, *g.Limits[1].Windows[0].MaxCost, g.Limits[1].CalendarAligned})
 
 	require.Len(t, g.VirtualKeys, 1)
 	vk := g.VirtualKeys[0]
@@ -231,4 +230,70 @@ func TestFromConfigCarriesPricingOverrides(t *testing.T) {
 	recs := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{PricingOverrides: []tables.TablePricingOverride{{ID: "o1", Pattern: "gpt-4o"}}}})
 	require.Len(t, recs.PricingOverrides, 1)
 	require.Equal(t, "o1", recs.PricingOverrides[0].ID)
+}
+
+// TestFromConfigGlobalLimits checks what a gateway without a config store holds global model configs and providers to:
+// one limit per provider and model with the caps of all entries for it, whose budgets and rate limits are no records of
+// their own, and whose shared rate limit another owner does not have too.
+func TestFromConfigGlobalLimits(t *testing.T) {
+	anchor := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	g := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{
+		Budgets: []tables.TableBudget{
+			{ID: "b-day", MaxLimit: 10, ResetDuration: "1d", ModelConfigID: ptr("mc-openai")},
+			{ID: "b-month", MaxLimit: 100, ResetDuration: "1M", OverrideAmount: 5, OverrideMode: tables.BudgetOverrideModeCycles, OverrideCyclesTotal: 2, OverrideAnchorReset: &anchor},
+		},
+		RateLimits: []tables.TableRateLimit{{ID: "rl", RequestMaxLimit: ptr(int64(7)), RequestResetDuration: ptr("1d"), TokenMaxLimit: ptr(int64(9)), TokenResetDuration: ptr("1h")}},
+		ModelConfigs: []tables.TableModelConfig{
+			{ID: "mc-openai", ModelName: "*", Provider: ptr("openai"), CalendarAligned: true, RateLimitID: ptr("rl")},
+			{ID: "mc-1", ModelName: "gpt-4o", Budgets: []tables.TableBudget{{ID: "b-1", MaxLimit: 1, ResetDuration: "1d"}}},
+			{ID: "mc-2", ModelName: "gpt-4o", Budgets: []tables.TableBudget{{ID: "b-2", MaxLimit: 2, ResetDuration: "1d"}}},
+			{ID: "mc-none", ModelName: "o3"},
+		},
+		Providers: []tables.TableProvider{{Name: "openai", BudgetID: ptr("b-month")}},
+		Teams:     []tables.TableTeam{{ID: "team-1", Name: "Platform", RateLimitID: ptr("rl")}},
+	}})
+	require.Empty(t, g.ModelConfigs)
+	require.Empty(t, g.Budgets)
+	require.Empty(t, g.RateLimits)
+	require.Empty(t, g.Teams[0].RateLimitID, "the global limit kept it")
+	require.Equal(t, []string{"mc-2", "mc-openai"}, []string{g.Limits[0].ID, g.Limits[1].ID}, "the higher ID of two at one place, and none without a cap")
+	openai := g.Limits[1]
+	require.True(t, openai.CalendarAligned)
+	caps := map[string][]any{}
+	for _, w := range openai.Windows {
+		require.Equal(t, "mc-openai", w.LimitID)
+		require.Equal(t, tables.ResetLength(w.ResetPeriod), w.ParsedResetPeriod)
+		caps[w.ResetPeriod] = []any{w.ID, w.MaxCost, w.MaxTokens, w.MaxRequests}
+		if w.ID == "b-month" {
+			require.Equal(t, 5.0, w.Override.Amount)
+		} else {
+			require.Nil(t, w.Override)
+		}
+	}
+	var noCost *float64
+	var noCap *int64
+	require.Equal(t, map[string][]any{
+		"1d": {"b-day", ptr(10.0), noCap, ptr(int64(7))}, "1M": {"b-month", ptr(100.0), noCap, noCap},
+		"1h": {tables.DerivedWindowID("mc-openai", "1h"), noCost, ptr(int64(9)), noCap},
+	}, caps)
+}
+
+// TestATeamOrCustomerLosesARateLimitALimitWasMadeFrom checks a team and a customer that name a rate limit a global model
+// config had too are loaded without it, and one that names its own with it.
+func TestATeamOrCustomerLosesARateLimitALimitWasMadeFrom(t *testing.T) {
+	ctx, db := context.Background(), newProviderDB(t, nil).DB()
+	limitHolders(t, db)
+	insert(t, db, &tables.TableTeam{ID: "team-b", Name: "b", RateLimitID: ptr("rl-global")}, &tables.TableCustomer{ID: "cust-b", Name: "b", RateLimitID: ptr("rl-prov")})
+	teams, err := TeamsByID(ctx, db, []string{"team-a", "team-b"})
+	require.NoError(t, err)
+	customers, err := CustomersByID(ctx, db, []string{"cust-a", "cust-b"})
+	require.NoError(t, err)
+	got := map[string]string{}
+	for _, team := range teams {
+		got[team.ID] = team.RateLimitID
+	}
+	for _, c := range customers {
+		got[c.ID] = c.RateLimitID
+	}
+	require.Equal(t, map[string]string{"team-a": "rl-team", "team-b": "", "cust-a": "rl-cust", "cust-b": ""}, got)
 }

@@ -6098,7 +6098,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model_name\": \"gpt-4o-mini\", \"provider\": \"openai\"}"
+              "raw": "{\"model_name\": \"gpt-4o-mini\", \"provider\": \"openai\", \"budgets\": [{\"max_limit\": 100.0, \"reset_duration\": \"1d\"}]}"
             },
             "url": {
               "raw": "{{base_url}}/api/governance/model-configs",

@@ -237,7 +237,7 @@ func TestARequestIsChargedOnlyToTheProviderConfigItUsed(t *testing.T) {
 			assert.ElementsMatch(t, tc.budgets, recordedBudgets,
 				"and to this provider's budgets and no other provider's")
 
-			data := store.GetGovernanceData(context.Background())
+			data := limitsShown(t, store)
 
 			chargedRateLimits := []string{}
 			for id, rateLimit := range data.RateLimits {

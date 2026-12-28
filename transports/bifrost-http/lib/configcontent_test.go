@@ -64,18 +64,15 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		stored bool // whether the kinds skipped without a config store are loaded
 	}{{"config store", withStore, true}, {"file only", fileOnly, false}} {
 		c := tc.config.LiveStore.Collections
-		provider, providerLoaded := c.Providers.Get(string(schemas.OpenAI))
+		_, providerLoaded := c.Providers.Get(string(schemas.OpenAI))
 		_, key := c.VirtualKeys.Get("vk-1")
 		_, team := c.Teams.Get("team-1")
 		_, customer := c.Customers.Get("customer-1")
 		_, budget := c.Budgets.Get("budget-team")
-		_, rateLimit := c.RateLimits.Get("rl-mc")
-		_, modelConfig := c.ModelConfigs.Get("mc-1")
 		_, pricingOverride := c.PricingOverrides.Get("po-1")
 
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)
-		require.True(t, key && team && customer && budget && rateLimit && modelConfig && pricingOverride, "%s: governance loads", tc.mode)
-		require.Equal(t, "rl-provider", provider.RateLimitID, "%s: provider governance loads", tc.mode)
+		require.True(t, key && team && customer && budget && pricingOverride, "%s: governance loads", tc.mode)
 		plugin, pluginLoaded := c.Plugins.Get("audit-hook")
 		require.True(t, pluginLoaded, "%s: plugins load", tc.mode)
 		require.Equal(t, map[string]any{"level": "info"}, plugin.Config, "%s: a plugin record holds its config", tc.mode)

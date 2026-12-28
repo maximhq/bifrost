@@ -42,25 +42,29 @@ func rateLimitRow(id string, requests int64) *tables.TableRateLimit {
 
 // limitHolders writes one holder of every kind, each holding a budget and a rate limit: a
 // calendar-aligned key (directly and through a provider config), a key that is not aligned, a
-// team, a customer, a model config and a provider. It also writes limits no holder here names: a
+// team, a customer and a project's model config, and the ones limits with windows were made from, a provider and a
+// global model config. It also writes limits no holder here names: a
 // budget held only by a business unit, a holderless budget and a rate limit nothing references.
 // It returns the provider config's row ID.
 func limitHolders(t *testing.T, db *gorm.DB) uint {
 	t.Helper()
 	insert(t, db,
 		rateLimitRow("rl-key", 1), rateLimitRow("rl-pc", 2), rateLimitRow("rl-team", 3), rateLimitRow("rl-cust", 4),
-		rateLimitRow("rl-mc", 5), rateLimitRow("rl-prov", 6), rateLimitRow("rl-orphan", 7),
+		rateLimitRow("rl-mc", 5), rateLimitRow("rl-prov", 6), rateLimitRow("rl-global", 8), rateLimitRow("rl-orphan", 7),
 		budgetRow("b-prov", 6), budgetRow("b-orphan", 7),
 		&tables.TableCustomer{ID: "cust-a", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
 		&tables.TableTeam{ID: "team-a", Name: "Platform", RateLimitID: ptr("rl-team"), CalendarAligned: true},
 		&tables.TableVirtualKey{ID: "vk-a", Name: "aligned", Value: *schemas.NewSecretVar("sk-a"), RateLimitID: ptr("rl-key"), CalendarAligned: true},
 		&tables.TableVirtualKey{ID: "vk-b", Name: "rolling", Value: *schemas.NewSecretVar("sk-b")},
-		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", RateLimitID: ptr("rl-mc"), CalendarAligned: true},
+		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("project-a"), RateLimitID: ptr("rl-mc"), CalendarAligned: true},
+		&tables.TableModelConfig{ID: "mc-global", ModelName: "gpt-4o", RateLimitID: ptr("rl-global")},
 		&tables.TableProvider{Name: "openai", BudgetID: ptr("b-prov"), RateLimitID: ptr("rl-prov")},
 	)
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-a", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, RateLimitID: ptr("rl-pc")}
 	insert(t, db, pc)
 	key, pcHeld, team, cust, mc, other, bu := budgetRow("b-key", 1), budgetRow("b-pc", 2), budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5), budgetRow("b-key-b", 8), budgetRow("b-bu", 9)
+	global := budgetRow("b-global", 10)
+	global.ModelConfigID = ptr("mc-global")
 	key.VirtualKeyID = ptr("vk-a")
 	pcHeld.ProviderConfigID = ptr(pc.ID)
 	team.TeamID = ptr("team-a")
@@ -68,7 +72,7 @@ func limitHolders(t *testing.T, db *gorm.DB) uint {
 	mc.ModelConfigID = ptr("mc-a")
 	other.VirtualKeyID = ptr("vk-b")
 	bu.BusinessUnitID = ptr("bu-1")
-	insert(t, db, key, pcHeld, team, cust, mc, other, bu)
+	insert(t, db, key, pcHeld, team, cust, mc, other, bu, global)
 	return pc.ID
 }
 
@@ -90,8 +94,8 @@ func rateLimitIDsOf(rows []*RateLimit) []string {
 	return ids
 }
 
-// TestBudgetsFindHolderAndCalendarFlag checks that pages walk every budget row in ID order, that
-// each budget names its holder and takes its holder's calendar flag (a provider has none), that
+// TestBudgetsFindHolderAndCalendarFlag checks that pages walk every budget row in ID order but those that limits
+// with windows were made from, that each budget names its holder and takes its holder's calendar flag, that
 // budgets no holder here names are loaded with no holder and the flag off, and what each child
 // reader returns.
 func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
@@ -110,16 +114,16 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 		}
 		after = next
 	}
-	require.Equal(t, []string{"b-bu", "b-cust", "b-key", "b-key-b", "b-mc", "b-orphan", "b-pc", "b-prov", "b-team"}, budgetIDsOf(walked),
-		"every budget row in ID order, the business unit's and the holderless one included")
+	require.Equal(t, []string{"b-bu", "b-cust", "b-key", "b-key-b", "b-mc", "b-orphan", "b-pc", "b-team"}, budgetIDsOf(walked),
+		"in ID order, the business unit's and the holderless one included, without the ones on a global model config and a provider")
 
 	byID := make(map[string]*Budget, len(walked))
 	for _, b := range walked {
 		byID[b.ID] = b
 	}
 	type holderOf struct {
-		key, team, customer, modelConfig, provider string
-		calendar                                   bool
+		key, team, customer, modelConfig string
+		calendar                         bool
 	}
 	want := map[string]holderOf{
 		"b-key":    {key: "vk-a", calendar: true},
@@ -128,14 +132,13 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 		"b-team":   {team: "team-a", calendar: true},
 		"b-cust":   {customer: "cust-a", calendar: true},
 		"b-mc":     {modelConfig: "mc-a", calendar: true},
-		"b-prov":   {provider: "openai", calendar: false},
 		"b-bu":     {},
 		"b-orphan": {},
 	}
 	for id, w := range want {
 		b := byID[id]
 		require.NotNil(t, b, id)
-		got := holderOf{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), BudgetProvider(b), b.IsCalendarAligned}
+		got := holderOf{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
 		require.Equal(t, w, got, id)
 	}
 	require.Equal(t, pcID, *byID["b-pc"].ProviderConfigID, "a provider config's budget keeps its config row")
@@ -156,17 +159,13 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 	rows, err = LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"b-mc"}, budgetIDsOf(rows))
-	rows, err = LimitReads{}.BudgetsByProviders(ctx, db, []string{"openai"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"b-prov"}, budgetIDsOf(rows))
-	require.Equal(t, "openai", rows[0].Provider)
 	rows, err = LimitReads{}.BudgetsByKeys(ctx, db, []string{"missing"})
 	require.NoError(t, err)
 	require.Empty(t, rows)
 }
 
 // TestRateLimitsFindHolderAndCalendarFlag checks rate limits the way budgets are checked: pages
-// walk every rate limit row in ID order, each names its holder (found by the ID the holder names)
+// walk every such rate limit row in ID order, each names its holder (found by the ID the holder names)
 // with that holder's calendar flag, one nothing references is loaded with no holder and the flag
 // off, and the child readers return each holder's.
 func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
@@ -185,12 +184,12 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 		}
 		after = next
 	}
-	require.Equal(t, []string{"rl-cust", "rl-key", "rl-mc", "rl-orphan", "rl-pc", "rl-prov", "rl-team"}, rateLimitIDsOf(walked),
-		"every rate limit row in ID order, the unreferenced one included")
+	require.Equal(t, []string{"rl-cust", "rl-key", "rl-mc", "rl-orphan", "rl-pc", "rl-team"}, rateLimitIDsOf(walked),
+		"in ID order, the unreferenced one included, without the ones on a global model config and a provider")
 
 	type holderOf struct {
-		key, team, customer, modelConfig, provider string
-		calendar                                   bool
+		key, team, customer, modelConfig string
+		calendar                         bool
 	}
 	want := map[string]holderOf{
 		"rl-key":    {key: "vk-a", calendar: true},
@@ -198,12 +197,11 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 		"rl-team":   {team: "team-a", calendar: true},
 		"rl-cust":   {customer: "cust-a", calendar: true},
 		"rl-mc":     {modelConfig: "mc-a", calendar: true},
-		"rl-prov":   {provider: "openai", calendar: false},
 		"rl-orphan": {},
 	}
 	for _, r := range walked {
 		w := want[r.ID]
-		got := holderOf{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), RateLimitProvider(r), r.IsCalendarAligned}
+		got := holderOf{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
 		require.Equal(t, w, got, r.ID)
 	}
 
@@ -223,9 +221,6 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 	rows, err = LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"rl-mc"}, rateLimitIDsOf(rows))
-	rows, err = LimitReads{}.RateLimitsByProviders(ctx, db, []string{"openai"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"rl-prov"}, rateLimitIDsOf(rows))
 	rows, err = LimitReads{}.RateLimitsByKeys(ctx, db, []string{"vk-b"})
 	require.NoError(t, err)
 	require.Empty(t, rows, "a key with no rate limit has none")

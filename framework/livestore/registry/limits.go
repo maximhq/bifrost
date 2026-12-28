@@ -15,8 +15,8 @@ import (
 )
 
 // Budget is the record of one budget: the row's columns, embedded, and the holder the loader found
-// for it. When a virtual key (directly or through one of its provider configs), a
-// team, a customer, a model config or a provider holds it, the record names that holder and its
+// for it. A budget a limit with windows was made from is no record. When a virtual key (directly or
+// through one of its provider configs), a team, a customer or a model config holds it, the record names that holder and its
 // IsCalendarAligned is the holder's flag, since a budget's reset window follows its holder's flag.
 // A budget no holder here names is loaded too, with no holder, as every budget row always has been;
 // its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage
@@ -29,15 +29,14 @@ import (
 // names that holder (LimitLink), whatever other holder it has.
 type Budget struct {
 	tables.TableBudget
-	KeyID    string // the virtual key holding it, directly or through one of its provider configs
-	Provider string // the provider whose row names it
-	parent   limitParent
+	KeyID  string // the virtual key holding it, directly or through one of its provider configs
+	parent limitParent
 }
 
 // RateLimit is the record of one rate limit: the row's columns, embedded, and its holder. Its holder
 // names it by ID, so the loader finds the holder by
 // looking for that ID: a virtual key (directly or through one of its provider configs), a team, a
-// customer, a model config or a provider, whose flag becomes its IsCalendarAligned. A rate limit
+// customer or a model config, whose flag becomes its IsCalendarAligned. A rate limit
 // no holder here names is loaded too, with no holder, and its flag set as Budget's is. Its usage
 // columns (TokenCurrentUsage, TokenLastReset, RequestCurrentUsage, RequestLastReset,
 // TokenUsageResetEpoch, RequestUsageResetEpoch) are what the row held when it was read: the
@@ -46,8 +45,8 @@ type Budget struct {
 // with a Parent is named as Budget's is.
 type RateLimit struct {
 	tables.TableRateLimit
-	KeyID, TeamID, CustomerID, ModelConfigID, Provider string
-	parent                                             limitParent
+	KeyID, TeamID, CustomerID, ModelConfigID string
+	parent                                   limitParent
 }
 
 // limitParent is the holder of a limit among the build's own records: owner is one more than the
@@ -62,10 +61,10 @@ type limitParent struct {
 func BudgetID(b *Budget) string { return b.ID }
 
 // BudgetHeld reports whether a holder the registry knows holds b: a virtual key or one of its
-// provider configs, a team, a customer, a model config or a provider.
+// provider configs, a team, a customer or a model config.
 func BudgetHeld(b *Budget) bool {
 	return b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.TeamID != nil ||
-		b.CustomerID != nil || b.ModelConfigID != nil || b.Provider != ""
+		b.CustomerID != nil || b.ModelConfigID != nil
 }
 
 // SameBudgetHolder reports whether old and cur, two records of one budget, name a holder and the
@@ -79,8 +78,7 @@ func SameBudgetHolder(old, cur *Budget) bool {
 	}
 	return samePtr(old.VirtualKeyID, cur.VirtualKeyID) && samePtr(old.ProviderConfigID, cur.ProviderConfigID) &&
 		samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
-		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.Provider == cur.Provider &&
-		old.parent == cur.parent
+		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.parent == cur.parent
 }
 
 // samePtr reports whether a and b are both nil or point to equal values.
@@ -102,9 +100,6 @@ func BudgetCustomerID(b *Budget) string { return deref(b.CustomerID) }
 
 // BudgetModelConfigID is the model config holding a budget, "" for another holder.
 func BudgetModelConfigID(b *Budget) string { return deref(b.ModelConfigID) }
-
-// BudgetProvider is the provider holding a budget, "" for another holder.
-func BudgetProvider(b *Budget) string { return b.Provider }
 
 // BudgetsPage reads up to limit budgets with IDs after the cursor, in ID order, and returns
 // the next cursor, "" after the last page.
@@ -156,21 +151,13 @@ func (lr LimitReads) BudgetsByModelConfigs(ctx context.Context, db *gorm.DB, mod
 	return readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "model_config_id", modelConfigIDs)) })
 }
 
-// BudgetsByProviders reads the budgets these providers' rows name.
-func (lr LimitReads) BudgetsByProviders(ctx context.Context, db *gorm.DB, names []string) ([]*Budget, error) {
-	return readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "name", names)
-		return q.Where("id IN (SELECT budget_id FROM config_providers WHERE "+cond+")", arg)
-	})
-}
-
 // readBudgets loads the budget rows where selects and finds each one's holder and its calendar
-// flag. A budget names its holder on its own row; the owners read gives the holder's flag, a
-// provider config's key and the name of a provider whose row names the budget. A budget none of
+// flag. A budget names its holder on its own row; the owners read gives the holder's flag and a
+// provider config's key. A budget a limit with windows was made from is left out. A budget none of
 // them holds is calendar aligned when one of extra holds it with its flag on.
 func readBudgets(ctx context.Context, db *gorm.DB, extra []LimitOwner, where func(*gorm.DB) *gorm.DB) ([]*Budget, error) {
 	var rows []tables.TableBudget
-	if err := where(db.WithContext(ctx)).Find(&rows).Error; err != nil {
+	if err := configstore.WithoutKeptBudgets(where(db.WithContext(ctx))).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
@@ -201,8 +188,6 @@ func readBudgets(ctx context.Context, db *gorm.DB, extra []LimitOwner, where fun
 			b.IsCalendarAligned = of(holderCustomer, b.ID).CalendarAligned
 		case b.ModelConfigID != nil:
 			b.IsCalendarAligned = of(holderModelConfig, b.ID).CalendarAligned
-		default:
-			b.Provider = of(holderProvider, b.ID).HolderID
 		}
 		if !BudgetHeld(b) {
 			b.IsCalendarAligned = anyAligned(found[len(budgetOwners):], b.ID)
@@ -221,7 +206,7 @@ func RateLimitID(r *RateLimit) string { return r.ID }
 // RateLimitHeld reports whether a holder the registry knows holds r, as BudgetHeld does for a
 // budget.
 func RateLimitHeld(r *RateLimit) bool {
-	return r.KeyID != "" || r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != "" || r.Provider != ""
+	return r.KeyID != "" || r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != ""
 }
 
 // SameRateLimitHolder reports whether old and cur, two records of one rate limit, name a holder and
@@ -231,7 +216,7 @@ func SameRateLimitHolder(old, cur *RateLimit) bool {
 		return false
 	}
 	return old.KeyID == cur.KeyID && old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
-		old.ModelConfigID == cur.ModelConfigID && old.Provider == cur.Provider && old.parent == cur.parent
+		old.ModelConfigID == cur.ModelConfigID && old.parent == cur.parent
 }
 
 // RateLimitKeyID is the virtual key holding a rate limit, "" for another holder.
@@ -245,9 +230,6 @@ func RateLimitCustomerID(r *RateLimit) string { return r.CustomerID }
 
 // RateLimitModelConfigID is the model config holding a rate limit, "" for another holder.
 func RateLimitModelConfigID(r *RateLimit) string { return r.ModelConfigID }
-
-// RateLimitProvider is the provider holding a rate limit, "" for another holder.
-func RateLimitProvider(r *RateLimit) string { return r.Provider }
 
 // RateLimitsPage reads up to limit rate limits with IDs after the cursor, in ID order, and
 // returns the next cursor, "" after the last page.
@@ -329,22 +311,14 @@ func (lr LimitReads) RateLimitsByModelConfigs(ctx context.Context, db *gorm.DB, 
 	})
 }
 
-// RateLimitsByProviders reads the rate limits these providers' rows name.
-func (lr LimitReads) RateLimitsByProviders(ctx context.Context, db *gorm.DB, names []string) ([]*RateLimit, error) {
-	return readRateLimits(ctx, db, lr.RateLimitOwners, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "name", names)
-		return q.Where("id IN (SELECT rate_limit_id FROM config_providers WHERE "+cond+")", arg)
-	})
-}
-
 // readRateLimits loads the rate limit rows where selects and finds each one's holder and its
 // calendar flag. Holders name a rate limit by its ID, so the owners read finds them; a rate limit
 // two holders name takes the first owner in rateLimitOwners' order, and among holders of one owner
-// the one with the lowest ID. A rate limit none of them holds takes its flag from extra, as
-// readBudgets does.
+// the one with the lowest ID. One a limit with windows was made from is left out, whoever else names it.
+// A rate limit none of them holds takes its flag from extra, as readBudgets does.
 func readRateLimits(ctx context.Context, db *gorm.DB, extra []LimitOwner, where func(*gorm.DB) *gorm.DB) ([]*RateLimit, error) {
 	var rows []tables.TableRateLimit
-	if err := where(db.WithContext(ctx)).Find(&rows).Error; err != nil {
+	if err := configstore.WithoutKeptRateLimits(where(db.WithContext(ctx))).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
@@ -375,8 +349,6 @@ func readRateLimits(ctx context.Context, db *gorm.DB, extra []LimitOwner, where 
 				r.CustomerID = h.HolderID
 			case holderModelConfig:
 				r.ModelConfigID = h.HolderID
-			case holderProvider:
-				r.Provider = h.HolderID
 			}
 			r.IsCalendarAligned = h.CalendarAligned
 			break
@@ -411,6 +383,9 @@ type LimitWindow struct {
 	tables.TableLimitWindow
 	ParsedResetPeriod time.Duration
 	Override          *tables.TableLimitOverride
+	// Stated is the usage config.json states, on a gateway without a database, whose counters start from it. A window
+	// read from the database has none: its counters are saved there.
+	Stated *tables.TableLimitCounter
 }
 
 // LimitID is a limit record's primary key.
@@ -580,18 +555,16 @@ const (
 	holderTeam
 	holderCustomer
 	holderModelConfig
-	holderProvider
 )
 
 // budgetOwners are the holders the registry knows of a budget. A budget names its holder on its own
-// row, so each owner starts from the budget; a provider names its budget on the provider's row.
+// row, so each owner starts from the budget.
 var budgetOwners = []LimitOwner{
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_virtual_keys o ON o.id = l.virtual_key_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderKey},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_virtual_key_provider_configs pc ON pc.id = l.provider_config_id JOIN governance_virtual_keys o ON o.id = pc.virtual_key_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderProviderConfig},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_teams o ON o.id = l.team_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderTeam},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_customers o ON o.id = l.customer_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderCustomer},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_model_configs o ON o.id = l.model_config_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderModelConfig},
-	{From: "config_providers o", Column: "o.budget_id", HolderID: "o.name", kind: holderProvider},
 }
 
 // rateLimitOwners are the holders the registry knows of a rate limit, in the order a rate limit two
@@ -603,7 +576,6 @@ var rateLimitOwners = []LimitOwner{
 	{From: "governance_teams o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderTeam},
 	{From: "governance_customers o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderCustomer},
 	{From: "governance_model_configs o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderModelConfig},
-	{From: "config_providers o", Column: "o.rate_limit_id", HolderID: "o.name", kind: holderProvider},
 }
 
 // ownerIndex is the index in owners of the owner of kind, -1 when owners has none.

@@ -15,15 +15,15 @@ import (
 
 // limitDigest is what the loader decides for one limit: the holder it names and its calendar flag.
 type limitDigest struct {
-	key, team, customer, modelConfig, provider string
-	calendar                                   bool
+	key, team, customer, modelConfig string
+	calendar                         bool
 }
 
 // budgetDigests digests budget records by ID.
 func budgetDigests(rows []*Budget) map[string]limitDigest {
 	out := make(map[string]limitDigest, len(rows))
 	for _, b := range rows {
-		out[b.ID] = limitDigest{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), BudgetProvider(b), b.IsCalendarAligned}
+		out[b.ID] = limitDigest{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
 	}
 	return out
 }
@@ -32,7 +32,7 @@ func budgetDigests(rows []*Budget) map[string]limitDigest {
 func rateLimitDigests(rows []*RateLimit) map[string]limitDigest {
 	out := make(map[string]limitDigest, len(rows))
 	for _, r := range rows {
-		out[r.ID] = limitDigest{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), RateLimitProvider(r), r.IsCalendarAligned}
+		out[r.ID] = limitDigest{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
 	}
 	return out
 }
@@ -77,7 +77,6 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 		"teams":        func() ([]*Budget, error) { return LimitReads{}.BudgetsByTeams(ctx, db, []string{"team-a"}) },
 		"customers":    func() ([]*Budget, error) { return LimitReads{}.BudgetsByCustomers(ctx, db, []string{"cust-a"}) },
 		"modelConfigs": func() ([]*Budget, error) { return LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"}) },
-		"providers":    func() ([]*Budget, error) { return LimitReads{}.BudgetsByProviders(ctx, db, []string{"openai"}) },
 	} {
 		rows, err := read()
 		require.NoError(t, err, path)
@@ -107,7 +106,6 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 		"teams":        func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByTeams(ctx, db, []string{"team-a"}) },
 		"customers":    func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByCustomers(ctx, db, []string{"cust-a"}) },
 		"modelConfigs": func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"}) },
-		"providers":    func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByProviders(ctx, db, []string{"openai"}) },
 	} {
 		rows, err := read()
 		require.NoError(t, err, path)
@@ -123,7 +121,7 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 func TestLimitReadPathsAgree(t *testing.T) {
 	sqliteBudgets, sqliteRateLimits := limitReadPaths(t, newProviderDB(t, nil).DB())
 	require.Equal(t, limitDigest{key: "vk-a", calendar: true}, sqliteBudgets["b-pc"], "a provider config's budget names its key")
-	require.Equal(t, limitDigest{provider: "openai"}, sqliteRateLimits["rl-prov"], "a provider's rate limit names the provider, flag off")
+	require.NotContains(t, sqliteRateLimits, "rl-prov", "a limit with windows was made from a provider's")
 	t.Run("postgres", func(t *testing.T) {
 		budgets, rateLimits := limitReadPaths(t, newPostgresConfigStore(t).DB())
 		require.Equal(t, sqliteBudgets, budgets)
@@ -157,7 +155,7 @@ func buildOwnerFlags(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]
 		{"o-2", "b-orphan", "", true},           // ...one aligned owner turns it on
 		{"o-3", "b-bu", "", false},              // an unheld budget with only unaligned owners stays rolling
 		{"o-4", "b-key-b", "rl-team", true},     // a registry holder's limit keeps its holder's flag
-		{"o-5", "b-prov", "rl-prov", true},      // a provider's limit is held: no build flag
+		{"o-5", "b-prov", "rl-prov", true},      // a provider's are not read, whoever else holds them
 	} {
 		require.NoError(t, db.Exec("INSERT INTO build_limit_owners (id, budget_id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?, ?)",
 			row.id, row.budget, row.rateLimit, row.aligned).Error)

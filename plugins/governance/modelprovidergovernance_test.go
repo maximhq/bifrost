@@ -24,7 +24,7 @@ func TestStore_CheckProviderBudget_NoConfig(t *testing.T) {
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when no provider config exists")
 }
 
@@ -37,7 +37,7 @@ func TestStore_CheckProviderBudget_NoBudget(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when provider has no budget")
 }
 
@@ -52,7 +52,7 @@ func TestStore_CheckProviderBudget_WithinLimit(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when budget is within limit")
 }
 
@@ -67,7 +67,7 @@ func TestStore_CheckProviderBudget_Exceeded(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should reject when budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -84,8 +84,8 @@ func TestStore_CheckProviderBudget_WithBaseline(t *testing.T) {
 	require.NoError(t, err)
 
 	// With baseline that would exceed limit
-	baselines := map[string]float64{"budget1": 15.0}
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", baselines)
+	_, _, limits := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "")
+	_, err = store.CheckLimits(context.Background(), limits, func(CounterKey, int64) CounterUsage { return CounterUsage{Cost: 15} })
 	assert.Error(t, err, "Should reject when current usage + baseline exceeds limit")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -100,7 +100,7 @@ func TestStore_CheckProviderRateLimit_NoConfig(t *testing.T) {
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when no provider config exists")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -114,7 +114,7 @@ func TestStore_CheckProviderRateLimit_NoRateLimit(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when provider has no rate limit")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -130,7 +130,7 @@ func TestStore_CheckProviderRateLimit_TokenLimitExceeded(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should reject when provider token limit is exceeded")
 	assert.Equal(t, DecisionTokenLimited, decision)
 	assert.Contains(t, err.Error(), "token limit exceeded")
@@ -147,7 +147,7 @@ func TestStore_CheckProviderRateLimit_RequestLimitExceeded(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should reject when provider request limit is exceeded")
 	assert.Equal(t, DecisionRequestLimited, decision)
 	assert.Contains(t, err.Error(), "request limit exceeded")
@@ -164,7 +164,7 @@ func TestStore_CheckProviderRateLimit_BothLimitsExceeded(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should reject when both provider token and request limits are exceeded")
 	assert.Equal(t, DecisionRateLimited, decision) // General rate limited when both are exceeded
 	assert.Contains(t, err.Error(), "rate limit")
@@ -181,7 +181,7 @@ func TestStore_CheckProviderRateLimit_WithinLimits(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when provider rate limits are within limits")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -197,7 +197,7 @@ func TestStore_CheckModelBudget_NoConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when no model config exists")
 }
 
@@ -213,7 +213,7 @@ func TestStore_CheckModelBudget_ModelOnly_WithinLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when model budget is within limit")
 }
 
@@ -229,7 +229,7 @@ func TestStore_CheckModelBudget_ModelOnly_Exceeded(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -262,7 +262,7 @@ func TestStore_CheckModelBudget_MultiBudget_OneExceededBlocks(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4")
 	assert.Error(t, err, "the exceeded budget among several on one config must block")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -279,7 +279,7 @@ func TestStore_CheckModelBudget_MultiBudget_AllWithinPasses(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4")
 	assert.NoError(t, err, "all budgets within limit should pass")
 }
 
@@ -295,11 +295,10 @@ func TestStore_UpdateModelBudgetUsage_MultiBudget_BumpsAll(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	err = chargeDeploymentBudgets(store, context.Background(), "gpt-4", schemas.OpenAI, 7.5)
-	require.NoError(t, err)
+	chargeDeploymentBudgets(store, context.Background(), "gpt-4", schemas.OpenAI, 7.5)
 
 	for _, id := range []string{"b-day", "b-hour"} {
-		b := store.LoadBudget(context.Background(), id)
+		b := limitsShown(t, store).Budgets[id]
 		require.NotNil(t, b, "budget %s should be loadable", id)
 		assert.InDelta(t, 7.5, b.CurrentUsage, 0.001, "every budget on the config must be bumped (budget %s)", id)
 	}
@@ -318,7 +317,7 @@ func TestStore_CheckModelBudget_ModelWithProvider_WithinLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when model+provider budget is within limit")
 }
 
@@ -335,7 +334,7 @@ func TestStore_CheckModelBudget_ModelWithProvider_Exceeded(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model+provider budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -357,7 +356,7 @@ func TestStore_CheckModelBudget_BothModelAndModelProvider_ChecksBoth(t *testing.
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model-only budget is exceeded, even if model+provider budget is OK")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -377,7 +376,7 @@ func TestStore_CheckModelBudget_ProviderSpecific_DifferentProvider_Passes(t *tes
 
 	// Request with Azure (different provider) for same model should pass
 	provider := schemas.Azure
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4o")
 	assert.NoError(t, err, "Should allow when model config is provider-specific and different provider is used")
 }
 
@@ -392,7 +391,7 @@ func TestStore_CheckModelRateLimit_NoConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when no model config exists")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -409,7 +408,7 @@ func TestStore_CheckModelRateLimit_ModelOnly_TokenLimitExceeded(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model token limit is exceeded")
 	assert.Equal(t, DecisionTokenLimited, decision)
 	assert.Contains(t, err.Error(), "token limit exceeded")
@@ -427,7 +426,7 @@ func TestStore_CheckModelRateLimit_ModelOnly_RequestLimitExceeded(t *testing.T) 
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model request limit is exceeded")
 	assert.Equal(t, DecisionRequestLimited, decision)
 	assert.Contains(t, err.Error(), "request limit exceeded")
@@ -446,7 +445,7 @@ func TestStore_CheckModelRateLimit_ModelWithProvider_WithinLimits(t *testing.T) 
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when model+provider rate limits are within limits")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -468,7 +467,7 @@ func TestStore_CheckModelRateLimit_BothModelAndModelProvider_ChecksBoth(t *testi
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model-only rate limit is exceeded")
 	assert.Equal(t, DecisionTokenLimited, decision)
 	assert.Contains(t, err.Error(), "token limit exceeded")
@@ -491,7 +490,7 @@ func TestStore_CheckModelRateLimit_BothModelAndModelProvider_ChecksBoth_RequestL
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model-only rate limit (request limit) is exceeded")
 	assert.Equal(t, DecisionRequestLimited, decision)
 	assert.Contains(t, err.Error(), "request limit exceeded")
@@ -512,7 +511,7 @@ func TestStore_CheckModelRateLimit_ProviderSpecific_DifferentProvider_Passes(t *
 
 	// Request with Azure (different provider) for same model should pass
 	provider := schemas.Azure
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4o", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4o")
 	assert.NoError(t, err, "Should allow when model config is provider-specific and different provider is used")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -532,7 +531,7 @@ func TestStore_CheckModelRateLimit_ProviderSpecific_DifferentProvider_Passes_Req
 
 	// Request with Azure (different provider) for same model should pass
 	provider := schemas.Azure
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4o", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4o")
 	assert.NoError(t, err, "Should allow when model config is provider-specific and different provider is used (request limit)")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -547,8 +546,7 @@ func TestStore_UpdateProviderBudgetUsage_NoConfig(t *testing.T) {
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	err = chargeDeploymentBudgets(store, context.Background(), "", schemas.OpenAI, 10.0)
-	assert.NoError(t, err, "Should not error when no provider config exists")
+	chargeDeploymentBudgets(store, context.Background(), "", schemas.OpenAI, 10.0)
 }
 
 // TestStore_UpdateProviderBudgetUsage_UpdatesUsage checks that charging a provider adds the cost to its budget.
@@ -562,19 +560,17 @@ func TestStore_UpdateProviderBudgetUsage_UpdatesUsage(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	err = chargeDeploymentBudgets(store, context.Background(), "", schemas.OpenAI, 10.0)
-	assert.NoError(t, err, "Should successfully update provider budget usage")
+	chargeDeploymentBudgets(store, context.Background(), "", schemas.OpenAI, 10.0)
 
 	// Verify usage was updated
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should still be within limit after first update")
 
 	// Update again to exceed
-	err = chargeDeploymentBudgets(store, context.Background(), "", schemas.OpenAI, 95.0)
-	assert.NoError(t, err, "Should successfully update provider budget usage even when exceeding")
+	chargeDeploymentBudgets(store, context.Background(), "", schemas.OpenAI, 95.0)
 
 	// Now should be exceeded
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should be exceeded after second update")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -589,8 +585,7 @@ func TestStore_UpdateProviderRateLimitUsage_NoConfig(t *testing.T) {
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	err = chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 1000, true, true)
-	assert.NoError(t, err, "Should not error when no provider config exists")
+	chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 1000, true, true)
 }
 
 // TestStore_UpdateProviderRateLimitUsage_UpdatesTokens checks that counting tokens against a provider adds them to its rate limit.
@@ -604,20 +599,18 @@ func TestStore_UpdateProviderRateLimitUsage_UpdatesTokens(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	err = chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 5000, true, false)
-	assert.NoError(t, err, "Should successfully update provider token usage")
+	chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 5000, true, false)
 
 	// Check that tokens were updated but requests were not
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should still be within token limit")
 	assert.Equal(t, DecisionAllow, decision)
 
 	// Update tokens to exceed
-	err = chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 6000, true, false)
-	assert.NoError(t, err, "Should successfully update provider token usage even when exceeding")
+	chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 6000, true, false)
 
 	// Now should be exceeded
-	decision, err = checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should reject when provider token limit is exceeded after update")
 	assert.Equal(t, DecisionTokenLimited, decision)
 	assert.Contains(t, err.Error(), "token limit exceeded")
@@ -636,23 +629,21 @@ func TestStore_UpdateProviderRateLimitUsage_UpdatesRequests(t *testing.T) {
 
 	// Update requests 500 times
 	for i := 0; i < 500; i++ {
-		err = chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 0, false, true)
-		assert.NoError(t, err, "Should successfully update provider request usage")
+		chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 0, false, true)
 	}
 
 	// Should still be within limit
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.NoError(t, err, "Should allow when provider request limit is within limit")
 	assert.Equal(t, DecisionAllow, decision)
 
 	// Update 500 more times to exceed
 	for i := 0; i < 500; i++ {
-		err = chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 0, false, true)
-		assert.NoError(t, err, "Should successfully update provider request usage even when exceeding")
+		chargeDeploymentRateLimits(store, context.Background(), "", schemas.OpenAI, 0, false, true)
 	}
 
 	// Now should be exceeded
-	decision, err = checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "")
 	assert.Error(t, err, "Should reject when provider request limit is exceeded after update")
 	assert.Equal(t, DecisionRequestLimited, decision)
 	assert.Contains(t, err.Error(), "request limit exceeded")
@@ -669,8 +660,7 @@ func TestStore_UpdateModelBudgetUsage_NoConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	err = chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 10.0)
-	assert.NoError(t, err, "Should not error when no model config exists")
+	chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 10.0)
 }
 
 // TestStore_UpdateModelBudgetUsage_ModelOnly_UpdatesUsage checks that charging a model adds the cost to its model-only budget.
@@ -685,19 +675,17 @@ func TestStore_UpdateModelBudgetUsage_ModelOnly_UpdatesUsage(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	err = chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 10.0)
-	assert.NoError(t, err, "Should successfully update model budget usage")
+	chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 10.0)
 
 	// Verify usage was updated
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should still be within limit after first update")
 
 	// Update again to exceed
-	err = chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 95.0)
-	assert.NoError(t, err, "Should successfully update model budget usage even when exceeding")
+	chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 95.0)
 
 	// Now should be exceeded
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should be exceeded after second update")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -719,20 +707,18 @@ func TestStore_UpdateModelBudgetUsage_ModelWithProvider_UpdatesBoth(t *testing.T
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	err = chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 10.0)
-	assert.NoError(t, err, "Should successfully update both model-only and model+provider budget usage")
+	chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 10.0)
 
 	// Both budgets should be updated
 	// Check model-only budget
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should still be within limit")
 
 	// Update to exceed model-only budget
-	err = chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 95.0)
-	assert.NoError(t, err, "Should successfully update model budget usage even when exceeding")
+	chargeDeploymentBudgets(store, context.Background(), "gpt-4", provider, 95.0)
 
 	// Now model-only budget should be exceeded
-	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should be exceeded when model-only budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -748,8 +734,7 @@ func TestStore_UpdateModelRateLimitUsage_NoConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 1000, true, true)
-	assert.NoError(t, err, "Should not error when no model config exists")
+	chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 1000, true, true)
 }
 
 // TestStore_UpdateModelRateLimitUsage_ModelOnly_UpdatesUsage checks that counting tokens against a model adds them to its model-only rate limit.
@@ -764,20 +749,18 @@ func TestStore_UpdateModelRateLimitUsage_ModelOnly_UpdatesUsage(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 5000, true, false)
-	assert.NoError(t, err, "Should successfully update model token usage")
+	chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 5000, true, false)
 
 	// Should still be within limit
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when model token limit is within limit")
 	assert.Equal(t, DecisionAllow, decision)
 
 	// Update to exceed
-	err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 6000, true, false)
-	assert.NoError(t, err, "Should successfully update model token usage even when exceeding")
+	chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 6000, true, false)
 
 	// Now should be exceeded
-	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model token limit is exceeded after update")
 	assert.Equal(t, DecisionTokenLimited, decision)
 	assert.Contains(t, err.Error(), "token limit exceeded")
@@ -800,20 +783,18 @@ func TestStore_UpdateModelRateLimitUsage_ModelWithProvider_UpdatesUsage(t *testi
 	require.NoError(t, err)
 
 	provider := schemas.OpenAI
-	err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 5000, true, false)
-	assert.NoError(t, err, "Should successfully update both model-only and model+provider token usage")
+	chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 5000, true, false)
 
 	// Should still be within limit
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when both rate limits are within limit")
 	assert.Equal(t, DecisionAllow, decision)
 
 	// Update to exceed model-only rate limit (should fail at model-only level)
-	err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 6000, true, false)
-	assert.NoError(t, err, "Should successfully update model token usage even when exceeding")
+	chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 6000, true, false)
 
 	// Now should be exceeded (model-only rate limit exceeded)
-	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model-only token limit is exceeded after update")
 	assert.Equal(t, DecisionTokenLimited, decision)
 	assert.Contains(t, err.Error(), "token limit exceeded")
@@ -833,23 +814,21 @@ func TestStore_UpdateModelRateLimitUsage_ModelOnly_UpdatesUsage_RequestLimit(t *
 	provider := schemas.OpenAI
 	// Update requests 500 times
 	for range 500 {
-		err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
-		assert.NoError(t, err, "Should successfully update model request usage")
+		chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
 	}
 
 	// Should still be within limit
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when model request limit is within limit")
 	assert.Equal(t, DecisionAllow, decision)
 
 	// Update 500 more times to exceed
 	for range 500 {
-		err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
-		assert.NoError(t, err, "Should successfully update model request usage even when exceeding")
+		chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
 	}
 
 	// Now should be exceeded
-	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model request limit is exceeded after update")
 	assert.Equal(t, DecisionRequestLimited, decision)
 	assert.Contains(t, err.Error(), "request limit exceeded")
@@ -874,23 +853,21 @@ func TestStore_UpdateModelRateLimitUsage_ModelWithProvider_UpdatesUsage_RequestL
 	provider := schemas.OpenAI
 	// Update requests 500 times (should update both model-only and model+provider)
 	for range 500 {
-		err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
-		assert.NoError(t, err, "Should successfully update both model-only and model+provider request usage")
+		chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
 	}
 
 	// Should still be within limit
-	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.NoError(t, err, "Should allow when both rate limits are within limit")
 	assert.Equal(t, DecisionAllow, decision)
 
 	// Update 500 more times to exceed model-only rate limit
 	for range 500 {
-		err = chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
-		assert.NoError(t, err, "Should successfully update model request usage even when exceeding")
+		chargeDeploymentRateLimits(store, context.Background(), "gpt-4", provider, 0, false, true)
 	}
 
 	// Now should be exceeded (model-only rate limit exceeded)
-	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), provider, "gpt-4")
 	assert.Error(t, err, "Should reject when model-only request limit is exceeded after update")
 	assert.Equal(t, DecisionRequestLimited, decision)
 	assert.Contains(t, err.Error(), "request limit exceeded")
@@ -2178,7 +2155,7 @@ func TestPostHook_TracksVirtualKeyUsageWhenUserIDPresent(t *testing.T) {
 	require.NoError(t, err)
 	plugin.wg.Wait()
 
-	updated, exists := store.GetGovernanceData(context.Background()).RateLimits["vk-rl"]
+	updated, exists := limitsShown(t, store).RateLimits["vk-rl"]
 	require.True(t, exists)
 	assert.Equal(t, int64(1000), updated.TokenCurrentUsage)
 	assert.Equal(t, int64(1), updated.RequestCurrentUsage)
@@ -2235,7 +2212,7 @@ func TestPostHook_SkipVirtualKeyUsageTrackingFlag(t *testing.T) {
 	require.NoError(t, err)
 	plugin.wg.Wait()
 
-	updated, exists := store.GetGovernanceData(context.Background()).RateLimits["vk-rl"]
+	updated, exists := limitsShown(t, store).RateLimits["vk-rl"]
 	require.True(t, exists)
 	assert.Equal(t, int64(0), updated.TokenCurrentUsage)
 	assert.Equal(t, int64(0), updated.RequestCurrentUsage)
@@ -2278,7 +2255,7 @@ func TestPostMCPHook_TracksVirtualKeyUsageWhenUserIDPresent(t *testing.T) {
 	require.NoError(t, err)
 	plugin.wg.Wait()
 
-	updated, exists := store.GetGovernanceData(context.Background()).RateLimits["vk-rl"]
+	updated, exists := limitsShown(t, store).RateLimits["vk-rl"]
 	require.True(t, exists)
 	assert.Equal(t, int64(0), updated.TokenCurrentUsage)
 	assert.Equal(t, int64(1), updated.RequestCurrentUsage)
@@ -2318,7 +2295,7 @@ func TestPostMCPHook_SkipVirtualKeyUsageTrackingFlag(t *testing.T) {
 	require.NoError(t, err)
 	plugin.wg.Wait()
 
-	updated, exists := store.GetGovernanceData(context.Background()).RateLimits["vk-rl"]
+	updated, exists := limitsShown(t, store).RateLimits["vk-rl"]
 	require.True(t, exists)
 	assert.Equal(t, int64(0), updated.TokenCurrentUsage)
 	assert.Equal(t, int64(0), updated.RequestCurrentUsage)
@@ -2482,7 +2459,7 @@ func TestStore_CheckModelBudget_CrossProviderModelMatch(t *testing.T) {
 	require.NoError(t, err)
 
 	// Request with provider-prefixed model name should match the "gpt-4o" config
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o")
 	assert.Error(t, err, "Should reject: openai/gpt-4o should match model-only config for gpt-4o")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -2501,7 +2478,7 @@ func TestStore_CheckModelBudget_CrossProviderModelMatch_WithinLimit(t *testing.T
 	}, mc, nil)
 	require.NoError(t, err)
 
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o")
 	assert.NoError(t, err, "Should allow: budget is within limit")
 }
 
@@ -2519,7 +2496,7 @@ func TestStore_CheckModelRateLimit_CrossProviderModelMatch(t *testing.T) {
 	}, mc, nil)
 	require.NoError(t, err)
 
-	decision, errResult := checkDeploymentRateLimits(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o", nil, nil)
+	decision, errResult := checkDeploymentRateLimits(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o")
 	assert.Error(t, errResult, "Should reject: openai/gpt-4o should match model-only rate limit for gpt-4o")
 	assert.Contains(t, errResult.Error(), "token limit exceeded")
 	assert.NotEqual(t, DecisionAllow, decision)
@@ -2540,15 +2517,13 @@ func TestStore_UpdateModelBudgetUsage_CrossProviderModelMatch(t *testing.T) {
 	require.NoError(t, err)
 
 	// Update usage with prefixed model name
-	err = chargeDeploymentBudgets(store, context.Background(), "openai/gpt-4o", schemas.OpenRouter, 50.0)
-	assert.NoError(t, err, "Should successfully update budget usage via cross-provider match")
+	chargeDeploymentBudgets(store, context.Background(), "openai/gpt-4o", schemas.OpenRouter, 50.0)
 
 	// Now exceed the budget
-	err = chargeDeploymentBudgets(store, context.Background(), "openai/gpt-4o", schemas.OpenRouter, 55.0)
-	assert.NoError(t, err)
+	chargeDeploymentBudgets(store, context.Background(), "openai/gpt-4o", schemas.OpenRouter, 55.0)
 
 	// Budget should now be exceeded
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o")
 	assert.Error(t, err, "Budget should be exceeded after usage updates via cross-provider match")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -2568,11 +2543,10 @@ func TestStore_UpdateModelRateLimitUsage_CrossProviderModelMatch(t *testing.T) {
 	require.NoError(t, err)
 
 	// Update token usage with prefixed model name
-	err = chargeDeploymentRateLimits(store, context.Background(), "openai/gpt-4o", schemas.OpenRouter, 100, true, false)
-	assert.NoError(t, err, "Should successfully update rate limit via cross-provider match")
+	chargeDeploymentRateLimits(store, context.Background(), "openai/gpt-4o", schemas.OpenRouter, 100, true, false)
 
 	// Rate limit should now be exceeded
-	decision, errResult := checkDeploymentRateLimits(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o", nil, nil)
+	decision, errResult := checkDeploymentRateLimits(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o")
 	assert.Error(t, errResult, "Token limit should be exceeded after usage update via cross-provider match")
 	assert.Contains(t, errResult.Error(), "token limit exceeded")
 	assert.NotEqual(t, DecisionAllow, decision)
@@ -2594,11 +2568,11 @@ func TestStore_CheckModelBudget_ModelWithProvider_ExactMatchOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	// Request with the exact matching model+provider should be rejected (budget exceeded)
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4o")
 	assert.Error(t, err, "Exact model+provider match should apply budget")
 
 	// Request with a different provider should NOT match the provider-specific config
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "gpt-4o")
 	assert.NoError(t, err, "Different provider should not match provider-specific config")
 }
 
@@ -2618,15 +2592,15 @@ func TestStore_CheckModelBudget_NoCatalog_NoMatch(t *testing.T) {
 	require.NoError(t, err)
 
 	// Without catalog, the dated alias of "gpt-4o" is not resolved to its base model
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "gpt-4o-2024-08-06", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "gpt-4o-2024-08-06")
 	assert.NoError(t, err, "Without model catalog, base-model aliasing should not happen")
 
 	// A known-provider prefix needs no catalog to strip, so "openai/gpt-4o" is "gpt-4o"
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenRouter, "openai/gpt-4o")
 	assert.Error(t, err, "A provider-prefixed spelling must match the provider-less config without a catalog")
 
 	// Direct match should still work
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4o")
 	assert.Error(t, err, "Direct match should still work without catalog")
 }
 
@@ -2649,7 +2623,7 @@ func TestStore_CheckModelBudget_AllModelsOnProvider_Exceeded(t *testing.T) {
 	require.NoError(t, err)
 
 	// A request for an arbitrary OpenAI model must be caught by the "*:openai" config.
-	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4o", nil)
+	_, err = checkDeploymentBudgets(store, context.Background(), schemas.OpenAI, "gpt-4o")
 	assert.Error(t, err, "all-models budget for the provider should apply to any model on it")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -2667,7 +2641,7 @@ func TestStore_CheckModelBudget_AllModelsOnProvider_OtherProviderPasses(t *testi
 	}, nil, nil)
 	require.NoError(t, err)
 
-	decision, err := checkDeploymentBudgets(store, context.Background(), schemas.Anthropic, "claude-opus-4-7", nil)
+	decision, err := checkDeploymentBudgets(store, context.Background(), schemas.Anthropic, "claude-opus-4-7")
 	assert.NoError(t, err, "an OpenAI all-models budget must not affect an Anthropic request")
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -2686,15 +2660,15 @@ func TestStore_UpdateProviderModelUsage_BumpsAllModelsWildcard(t *testing.T) {
 	require.NoError(t, err)
 
 	// Within limit initially.
-	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "gpt-4o", nil, nil)
+	decision, err := checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "gpt-4o")
 	require.NoError(t, err)
 	require.Equal(t, DecisionAllow, decision)
 
 	// Record usage for a (different) model on the provider — must bump the "*:openai" config.
-	require.NoError(t, chargeDeploymentRateLimits(store, context.Background(), "gpt-4o", schemas.OpenAI, 150, true, true))
+	chargeDeploymentRateLimits(store, context.Background(), "gpt-4o", schemas.OpenAI, 150, true, true)
 
 	// Now the all-models rate limit trips for any model on the provider.
-	decision, err = checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "gpt-4o-mini", nil, nil)
+	decision, err = checkDeploymentRateLimits(store, context.Background(), schemas.OpenAI, "gpt-4o-mini")
 	assert.Error(t, err)
 	assert.Equal(t, DecisionTokenLimited, decision)
 }
@@ -2794,13 +2768,13 @@ func TestStore_ScopedAndGlobalModelBudgetsBothApply(t *testing.T) {
 	require.NoError(t, err)
 
 	// The owner has no model config of its own, so only the deployment's applies, and it refuses.
-	ownerBudgets, _, _ := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
-	require.Empty(t, ownerBudgets, "nothing of the owner's")
-	budgets, _, _ := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "gpt-4")
-	require.Len(t, budgets, 1, "the deployment's model budget")
-	assert.Equal(t, string(grant.LimitOwnerModelConfig), budgets[0].OwnerKind)
+	_, _, owners := store.PermitModelLimits(context.Background(), grant.NewPermit(grant.PermitVirtualKey, vk.ID, "", true, false), schemas.OpenAI, "gpt-4")
+	require.Empty(t, owners, "nothing of the owner's")
+	_, _, limits := store.GlobalModelLimits(context.Background(), schemas.OpenAI, "gpt-4")
+	require.Len(t, limits, 1, "the deployment's model limit")
+	assert.Equal(t, string(grant.LimitOwnerModelConfig), limits[0].OwnerKind)
 
-	_, err = store.CheckBudgets(context.Background(), budgets, nil)
+	_, err = store.CheckLimits(context.Background(), limits, nil)
 	assert.Error(t, err, "the deployment's exhausted model budget refuses the request")
 }
 

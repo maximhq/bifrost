@@ -79,7 +79,7 @@ func TestUsageTracker_FailedRequestWithUsage_IsBilled(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Verify budget WAS updated - retrieve from store
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget, exists := budgets["budget1"]
 	require.True(t, exists)
 	require.NotNil(t, updatedBudget)
@@ -119,7 +119,7 @@ func TestUsageTracker_FailedRequestNoUsage_IsSkipped(t *testing.T) {
 	// Give time for async processing
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget, exists := budgets["budget1"]
 	require.True(t, exists)
 	require.NotNil(t, updatedBudget)
@@ -185,7 +185,7 @@ func TestUsageTracker_UpdateUsage_StreamingOptimization(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Retrieve the updated rate limit from the main RateLimits map
-	governanceData := store.GetGovernanceData(context.Background())
+	governanceData := limitsShown(t, store)
 	updatedRateLimit, exists := governanceData.RateLimits["rl1"]
 	require.True(t, exists, "Rate limit should exist")
 	require.NotNil(t, updatedRateLimit)
@@ -208,7 +208,7 @@ func TestUsageTracker_UpdateUsage_StreamingOptimization(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Retrieve the updated rate limit again
-	governanceData = store.GetGovernanceData(context.Background())
+	governanceData = limitsShown(t, store)
 	updatedRateLimit, exists = governanceData.RateLimits["rl1"]
 	require.True(t, exists, "Rate limit should exist")
 	require.NotNil(t, updatedRateLimit)
@@ -252,7 +252,7 @@ func TestUsageTracker_Idempotency_SameAttemptBilledOnce(t *testing.T) {
 	tracker.UpdateUsage(context.Background(), settleLimits(store, "sk-bf-test", schemas.OpenAI, "gpt-4", mk())) // duplicate settlement
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget := budgets["budget1"]
 	require.NotNil(t, updatedBudget)
 	assert.Equal(t, 10.0, updatedBudget.CurrentUsage,
@@ -295,7 +295,7 @@ func TestUsageTracker_Idempotency_DifferentAttemptsBothBilled(t *testing.T) {
 	tracker.UpdateUsage(context.Background(), settleLimits(store, "sk-bf-test", schemas.OpenAI, "gpt-4", mk(1, true, 6.0)))  // successful retry
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget := budgets["budget1"]
 	require.NotNil(t, updatedBudget)
 	assert.Equal(t, 10.0, updatedBudget.CurrentUsage,
@@ -341,7 +341,7 @@ func TestUsageTracker_Idempotency_ForgedRequestIDsBothBilled(t *testing.T) {
 	tracker.UpdateUsage(context.Background(), settleLimits(store, "sk-bf-test", schemas.OpenAI, "gpt-4", mk("nonce-b")))
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget := budgets["budget1"]
 	require.NotNil(t, updatedBudget)
 	assert.Equal(t, 20.0, updatedBudget.CurrentUsage,
@@ -387,7 +387,7 @@ func TestUsageTracker_Idempotency_ForgedRequestIDsCrossVKBothBilled(t *testing.T
 	tracker.UpdateUsage(context.Background(), settleLimits(store, "sk-bf-two", schemas.OpenAI, "gpt-4", mk("nonce-vk2")))
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	require.NotNil(t, budgets["budget1"])
 	require.NotNil(t, budgets["budget2"])
 	assert.Equal(t, 10.0, budgets["budget1"].CurrentUsage,
@@ -432,7 +432,7 @@ func TestUsageTracker_Idempotency_SameNonceSameAttemptBilledOnce(t *testing.T) {
 	tracker.UpdateUsage(context.Background(), settleLimits(store, "sk-bf-test", schemas.OpenAI, "gpt-4", mk(false))) // competing cancellation-terminal
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget := budgets["budget1"]
 	require.NotNil(t, updatedBudget)
 	assert.Equal(t, 10.0, updatedBudget.CurrentUsage,
@@ -476,7 +476,7 @@ func TestUsageTracker_Idempotency_NestedCallsUnderOneNonceEachBilled(t *testing.
 	tracker.UpdateUsage(context.Background(), settleLimits(store, "sk-bf-test", schemas.OpenAI, "gpt-4", mk("nested-call-2")))
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget := budgets["budget1"]
 	require.NotNil(t, updatedBudget)
 	assert.Equal(t, 20.0, updatedBudget.CurrentUsage,
@@ -523,7 +523,7 @@ func TestUsageTracker_Idempotency_ConcurrentForgedRequestIDsAllBilled(t *testing
 	wg.Wait()
 	time.Sleep(200 * time.Millisecond)
 
-	budgets := store.GetGovernanceData(context.Background()).Budgets
+	budgets := limitsShown(t, store).Budgets
 	updatedBudget := budgets["budget1"]
 	require.NotNil(t, updatedBudget)
 	assert.Equal(t, float64(calls), updatedBudget.CurrentUsage,

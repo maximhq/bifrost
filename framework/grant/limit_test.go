@@ -104,7 +104,7 @@ func TestLimitOwnerKindsAreDistinct(t *testing.T) {
 		LimitOwnerUserAccessProfile, LimitOwnerUserAccessProfileProviderConfig,
 		LimitOwnerTeam, LimitOwnerBusinessUnit, LimitOwnerCustomer,
 		LimitOwnerProject, LimitOwnerProjectProviderConfig,
-		LimitOwnerProvider, LimitOwnerModelConfig,
+		LimitOwnerModelConfig,
 		LimitOwnerVirtualKeyModelConfig, LimitOwnerProjectModelConfig,
 		LimitOwnerUserAccessProfileModelConfig, LimitOwnerUserModelConfig,
 	}
@@ -138,7 +138,7 @@ func TestProjectLimitsSeparateTheProjectFromItsProviderConfig(t *testing.T) {
 // is.
 func TestNewLimits(t *testing.T) {
 	budgets := []schemas.Limit{
-		{ID: "b-provider", OwnerKind: string(LimitOwnerProvider), OwnerID: "openai", Provider: "openai"},
+		{ID: "b-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
 		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk1"},
 	}
 	rateLimits := []schemas.Limit{{ID: "r-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"}}
@@ -197,7 +197,7 @@ func TestNewLimits(t *testing.T) {
 		// one request is never what that meant.
 		team := schemas.Limit{ID: "b-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"}
 		limits := NewLimits([]schemas.Limit{
-			{ID: "b-provider", OwnerKind: string(LimitOwnerProvider), OwnerID: "openai", Provider: "openai"},
+			{ID: "b-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
 			team,
 			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKey), OwnerID: "vk1"},
 			team,

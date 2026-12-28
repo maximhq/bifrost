@@ -104,7 +104,7 @@ func governedServer(t testing.TB) (*BifrostHTTPServer, *governance.LocalGovernan
 	t.Cleanup(func() { logger = previousLogger })
 	ctx := context.Background()
 	config := libtest.WithSettings(t, libtest.Config(t, nil, nil), libtest.Settings{Client: &configstore.ClientConfig{}})
-	gs, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), nil, config.LiveStore, nil)
+	gs, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
 	require.NoError(t, err)
 	t.Cleanup(gs.Close)
 	plugins := []schemas.BasePlugin{&reloadVirtualKeyPlugin{store: gs}}
@@ -336,6 +336,17 @@ func (s *failingGovernanceReadStore) GetProviders(ctx context.Context) ([]config
 	return s.ConfigStore.GetProviders(ctx)
 }
 
+// storeModelConfigLimit saves a global model config with a $5 daily budget, as the model limits API does.
+func storeModelConfigLimit(t *testing.T, store configstore.ConfigStore, mc configstoreTables.TableModelConfig) {
+	t.Helper()
+	mc.Scope = configstoreTables.ModelConfigScopeGlobal
+	require.NoError(t, store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
+		_, err := store.SaveLimit(context.Background(), tx, mc.Scope, "", "", configstore.PlacedLimit{Provider: mc.Provider, Model: mc.ModelName, NewID: mc.ID,
+			Config: configstoreTables.LimitConfig{Windows: []configstoreTables.LimitWindowConfig{{Reset: "1d", Cost: schemas.Ptr(5.0)}}}})
+		return err
+	}))
+}
+
 // storeGovernanceListingFixture writes a customer, its team, two of the team's keys (vk-1 with a
 // description, vk-2 in its rotation grace period) and a global model config to the server's config
 // store, and loads each into memory.
@@ -356,9 +367,7 @@ func storeGovernanceListingFixture(t *testing.T, server *BifrostHTTPServer) {
 		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true), TeamID: &teamID,
 		PreviousValue: *schemas.NewSecretVar("sk-bf-old"), PreviousValueExpiresAt: &graceEnds, RotatedAt: &now,
 	}))
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
-		ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal,
-	}))
+	storeModelConfigLimit(t, store, configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o"})
 	err := server.ReloadCustomer(ctx, customerID)
 	require.NoError(t, err)
 	err = server.ReloadTeam(ctx, teamID)
@@ -563,46 +572,53 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
-	mcID := "mc-1"
-	rateLimitID := "rate-mc"
 	hour := "1h"
+	mc := &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}
+	save := func(cost float64, create bool) *configstoreTables.TableModelConfig {
+		edit := configstore.ModelConfigLimitEdit{}
+		edit.Budgets = &[]configstoreTables.TableBudget{{ID: budgetIDOf(mc), MaxLimit: cost, ResetDuration: "1d"}}
+		edit.RateLimit = &configstoreTables.TableRateLimit{TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: &hour, RequestMaxLimit: schemas.Ptr(int64(100)), RequestResetDuration: &hour}
+		saved, err := configstore.SaveModelConfigLimit(ctx, store, store.DB(), mc, edit, create)
+		require.NoError(t, err)
+		return saved
+	}
+	mc = save(10, true)
+	budgetID, rateLimitID := mc.Budgets[0].ID, *mc.RateLimitID
+	require.NoError(t, server.ReloadModelConfig(ctx, mc.ID))
+	countUsage(t, gs, []string{budgetID}, []string{rateLimitID})
+	resetAt := heldBudget(gs, budgetID).UsageResetEpoch
 
-	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: rateLimitID, TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()}))
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: &rateLimitID}))
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-mc", MaxLimit: 10, ResetDuration: "1d", LastReset: time.Now(), ModelConfigID: &mcID}))
-	err := server.ReloadModelConfig(ctx, mcID)
-	require.NoError(t, err)
-	resetAt := time.Now()
-	_, ok := gs.ResetBudgetAt(ctx, "budget-mc", resetAt)
-	require.True(t, ok)
-	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-mc", 4))
-	require.NoError(t, gs.BumpRateLimitUsageBy(ctx, rateLimitID, 7, 1))
+	mc = save(20, false)
+	require.Equal(t, budgetID, mc.Budgets[0].ID)
+	require.NoError(t, server.ReloadModelConfig(ctx, mc.ID))
 
-	// Another write raises the limit. Saving a budget row validates the whole row, so the test
-	// writes the one column directly.
-	require.NoError(t, store.DB().Session(&gorm.Session{SkipHooks: true}).Model(&configstoreTables.TableBudget{}).Where("id = ?", "budget-mc").Update("max_limit", 20).Error)
-	require.NoError(t, server.ReloadModelConfig(ctx, mcID))
+	limit, _ := server.Config.LiveStore.Collections.Limits.Get(mc.ID)
+	require.NotNil(t, limit)
+	var costCaps []float64
+	for _, w := range limit.Windows {
+		if w.MaxCost != nil {
+			costCaps = append(costCaps, *w.MaxCost)
+		}
+	}
+	require.Equal(t, []float64{20}, costCaps, "governance enforces the new setting")
+	live := heldBudget(gs, budgetID)
+	require.Equal(t, 3.0, live.CurrentUsage, "without losing the usage")
+	require.Equal(t, resetAt, live.UsageResetEpoch, "or the reset evidence")
+	require.Equal(t, int64(40), heldRateLimit(gs, rateLimitID).TokenCurrentUsage, "the token cap keeps its usage too")
+	require.Zero(t, storedBudget(t, server, budgetID).CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
+	require.Zero(t, storedRateLimit(t, server, rateLimitID).TokenCurrentUsage, "nor the token usage")
 
-	live := gs.LoadBudget(ctx, "budget-mc")
-	require.NotNil(t, live)
-	require.Equal(t, 20.0, live.MaxLimit, "governance enforces the new setting")
-	require.Equal(t, 4.0, live.CurrentUsage, "without losing the usage")
-	require.Equal(t, resetAt.UnixNano(), live.UsageResetEpoch, "or the reset evidence")
-	liveRate := gs.LoadRateLimit(ctx, rateLimitID)
-	require.NotNil(t, liveRate)
-	require.Equal(t, int64(7), liveRate.TokenCurrentUsage, "the rate limit keeps its usage too")
-	require.Equal(t, int64(1), liveRate.RequestCurrentUsage)
-	row, err := store.GetBudget(ctx, "budget-mc")
-	require.NoError(t, err)
-	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
-	rateRow, err := store.GetRateLimit(ctx, rateLimitID)
-	require.NoError(t, err)
-	require.Zero(t, rateRow.TokenCurrentUsage, "nor the rate limit's usage")
-	require.Zero(t, rateRow.RequestCurrentUsage)
+	require.NoError(t, store.DeleteModelConfig(ctx, mc.ID))
+	require.NoError(t, server.RemoveModelConfig(ctx, mc.ID))
+	require.Nil(t, heldBudget(gs, budgetID), "removing the model config drops its limit")
+}
 
-	require.NoError(t, store.DeleteModelConfig(ctx, mcID))
-	require.NoError(t, server.RemoveModelConfig(ctx, mcID))
-	require.Nil(t, gs.LoadBudget(ctx, "budget-mc"), "removing the model config drops its budget")
+// budgetIDOf is the ID of the one budget mc shows, empty when it shows none.
+func budgetIDOf(mc *configstoreTables.TableModelConfig) string {
+	if len(mc.Budgets) == 0 {
+		return ""
+	}
+	return mc.Budgets[0].ID
 }
 
 // TestVirtualMCPAssignmentsFollowTheKey checks that attaching and detaching a Virtual MCP refresh

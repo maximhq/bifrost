@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -434,6 +435,7 @@ type WindowUse struct {
 	CounterUsage                                       // what the consumer used in the period it is counting
 	Anchor       time.Time                             // when its rolling periods are counted from
 	Start        time.Time                             // when the period it is counting began
+	ClearedAt    int64                                 // when that usage was last cleared, as CounterState.ResetAt
 	Override     *configstoreTables.TableLimitOverride // its raised cap, nil for none
 	CostCap      float64                               // the cost cap with an active raise added, 0 when the window caps no cost
 }
@@ -456,7 +458,7 @@ func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsag
 		}
 		st, _ := gs.limitCounters.Get(key)
 		cur := counterAt(limit, w, began, st, now)
-		use := WindowUse{LimitWindow: w, CounterUsage: cur.TotalUsage, Anchor: cur.anchor(w), Start: timeOfNanos(cur.Start, time.UTC), Override: gs.overrideOf(w, key)}
+		use := WindowUse{LimitWindow: w, CounterUsage: cur.TotalUsage, Anchor: cur.anchor(w), Start: timeOfNanos(cur.Start, time.UTC), ClearedAt: cur.ResetAt, Override: gs.overrideOf(w, key)}
 		if remote != nil {
 			use.add(remote(key, cur.ResetAt))
 		}
@@ -464,6 +466,47 @@ func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsag
 		out = append(out, use)
 	}
 	return limit, out
+}
+
+// OverlayLimitUsage gives the budgets and rate limits that show a limit of the deployment's own to a caller that knows
+// limits as those (tables.V2FromLimit) what is used of it now, with what remote returns for each counter added. Those that
+// show no such limit are left alone.
+func (gs *LocalGovernanceStore) OverlayLimitUsage(budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit, remote RemoteUsage) {
+	shown := func(limitID string) (out configstoreTables.V2LimitSource) {
+		limit, windows := gs.LimitUse(schemas.LimitRef{ID: limitID}, remote)
+		if limit == nil || !configstore.ModelConfigsAreLimits(limit.Scope) {
+			return out
+		}
+		uses := make([]configstoreTables.LimitWindowUse, len(windows))
+		for i, w := range windows {
+			uses[i] = configstoreTables.LimitWindowUse{TableLimitWindow: w.TableLimitWindow, Cost: w.Cost, Tokens: w.Tokens, Requests: w.Requests, Start: w.Start, ClearedAt: w.ClearedAt, Override: w.Override}
+		}
+		return configstoreTables.V2FromLimit(&limit.TableLimit, uses)
+	}
+	for _, group := range budgets {
+		for i := range group {
+			budget := &group[i]
+			limit, _, ok := gs.limitOfWindow(budget.ID)
+			if !ok {
+				continue
+			}
+			for _, live := range shown(limit.ID).Budgets {
+				if live.ID == budget.ID {
+					budget.CurrentUsage, budget.LastReset, budget.UsageResetEpoch = live.CurrentUsage, live.LastReset, live.UsageResetEpoch
+					budget.RefreshOverrideCyclesRemaining()
+				}
+			}
+		}
+	}
+	for _, rateLimit := range rateLimits {
+		if rateLimit == nil {
+			continue
+		}
+		if live := shown(rateLimit.ID).RateLimit; live != nil {
+			rateLimit.TokenCurrentUsage, rateLimit.TokenLastReset, rateLimit.TokenUsageResetEpoch = live.TokenCurrentUsage, live.TokenLastReset, live.TokenUsageResetEpoch
+			rateLimit.RequestCurrentUsage, rateLimit.RequestLastReset, rateLimit.RequestUsageResetEpoch = live.RequestCurrentUsage, live.RequestLastReset, live.RequestUsageResetEpoch
+		}
+	}
 }
 
 // AddLimitStatus raises status to the fullest window among limits, for each unit a window caps, with

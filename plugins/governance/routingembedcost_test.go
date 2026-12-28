@@ -52,7 +52,7 @@ func TestAttributeRoutingEmbeddingCostBillsProviderBudget(t *testing.T) {
 	plugin.AttributeRoutingEmbeddingCost("openai", "text-embedding-3-small", 1000)
 
 	// 1000 tokens × $0.00000002/token (text-embedding-3-small in testdata).
-	usage := store.GetGovernanceData(context.Background()).Budgets["provider-budget"].CurrentUsage
+	usage := limitsShown(t, store.(*LocalGovernanceStore)).Budgets["provider-budget"].CurrentUsage
 	assert.InDelta(t, 0.00002, usage, 1e-12)
 }
 
@@ -62,20 +62,17 @@ func TestAttributeRoutingEmbeddingCostBillsLimitsWithWindows(t *testing.T) {
 	plugin, store := newWarmupBudgetFixture(t)
 	local := store.(*LocalGovernanceStore)
 	openai := "openai"
-	for id, model := range map[string]string{"provider": "*", "model": "text-embedding-3-small"} {
-		putLimit(t, local, configstoreTables.TableLimit{ID: id, Scope: configstoreTables.ModelConfigScopeGlobal, Provider: &openai, Model: model},
-			configstoreTables.TableLimitWindow{ID: id, ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), CreatedAt: time.Now()})
-	}
+	putLimit(t, local, configstoreTables.TableLimit{ID: "model", Scope: configstoreTables.ModelConfigScopeGlobal, Provider: &openai, Model: "text-embedding-3-small"},
+		configstoreTables.TableLimitWindow{ID: "model", ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), CreatedAt: time.Now()})
 
 	plugin.AttributeRoutingEmbeddingCost("openai", "text-embedding-3-small", 1000)
 
-	for _, id := range []string{"provider", "model"} {
+	for _, id := range []string{"provider-budget", "model"} {
 		used := counterOf(t, local, id, schemas.LimitRef{}).TotalUsage
 		assert.InDelta(t, 0.00002, used.Cost, 1e-12, id)
 		assert.Zero(t, used.Tokens, id)
 		assert.Zero(t, used.Requests, id)
 	}
-	assert.InDelta(t, 0.00002, store.GetGovernanceData(context.Background()).Budgets["provider-budget"].CurrentUsage, 1e-12)
 }
 
 func TestAttributeRoutingEmbeddingCostWithoutStoreOrCatalog(t *testing.T) {

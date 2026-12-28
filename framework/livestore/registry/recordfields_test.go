@@ -359,9 +359,6 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		}
 	}
 	require.NoError(t, store.UpdateProvidersConfig(ctx, providers, keys))
-	insert(t, db, rateLimitRow("rl-provider", 1), budgetRow("b-provider", 1))
-	require.NoError(t, db.Model(&tables.TableProvider{}).Where("name = ?", string(schemas.OpenAI)).
-		Updates(map[string]any{"budget_id": "b-provider", "rate_limit_id": "rl-provider"}).Error)
 
 	names := make([]string, 0, len(providers))
 	for provider := range providers {
@@ -387,8 +384,8 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	}
 	requireLoaderFillsEveryField(t, "provider key config", schemaKeys, nil)
 
-	// A budget and a rate limit name one holder each: a key, its provider config, a team, a customer, a
-	// model config or a provider, so one of each holder between them fills every holder field.
+	// A budget and a rate limit name one holder each: a key, its provider config, a team, a customer or a
+	// model config, so one of each holder between them fills every holder field.
 	fullRateLimit := func(id string) *tables.TableRateLimit {
 		r := rateLimitRow(id, 5)
 		r.TokenMaxLimit, r.TokenResetDuration, r.TokenCurrentUsage, r.TokenLastReset, r.TokenUsageResetEpoch = ptr(int64(1000)), ptr("1h"), 10, now, 1
@@ -423,10 +420,10 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
 		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
 	}
-	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-cust", "b-mc", "b-unit", "b-provider"})
+	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-cust", "b-mc", "b-unit"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
-	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc", "rl-provider"})
+	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 
@@ -446,7 +443,8 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	limits, err := LimitsByID(ctx, db, []string{"limit-1"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "limit", limits, map[string]string{
-		"Windows.Limit": "declares the window's foreign key to its limit; the window's limit is the record holding it",
+		"Windows.Stated": "the usage config.json states, on a gateway without a database; the counters are saved there otherwise",
+		"Windows.Limit":  "declares the window's foreign key to its limit; the window's limit is the record holding it",
 	})
 
 	upstreamAuth := func(token string) *schemas.UpstreamAuth {

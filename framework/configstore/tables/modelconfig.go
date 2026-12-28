@@ -108,11 +108,14 @@ type TableModelConfig struct {
 	// config may carry multiple budgets with different reset windows). This is the
 	// active representation. The legacy single Budget/BudgetID below is kept inert
 	// for backward compatibility and is no longer read by enforcement.
-	Budgets []TableBudget `gorm:"foreignKey:ModelConfigID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"`
+	//
+	// No relation has a foreign key: the old rows they name outlive a config that is stored as a limit, so a table
+	// created or migrated later must not bring one back. A delete of a config removes its rows itself.
+	Budgets []TableBudget `gorm:"foreignKey:ModelConfigID;constraint:-" json:"budgets,omitempty"`
 	// Legacy (inert): superseded by Budgets. Retained so existing rows/columns keep
 	// parsing; not read by the governance store after the multi-budget cutover.
-	Budget    *TableBudget    `gorm:"foreignKey:BudgetID;onDelete:CASCADE" json:"budget,omitempty"`
-	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
+	Budget    *TableBudget    `gorm:"foreignKey:BudgetID;constraint:-" json:"budget,omitempty"`
+	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;constraint:-" json:"rate_limit,omitempty"`
 
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash

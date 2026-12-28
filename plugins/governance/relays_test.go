@@ -95,9 +95,9 @@ func TestRelayCallsAnswerToMigratedKeyLimitsOnly(t *testing.T) {
 	_, _, err = p.PostRelayHook(ctx, &schemas.BifrostRelayResponse{RelayName: "tavily", StatusCode: 200}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		return store.GetGovernanceData(context.Background()).RateLimits["key-wide-rl"].RequestCurrentUsage == 1
+		return limitsShown(t, store).RateLimits["key-wide-rl"].RequestCurrentUsage == 1
 	}, 2*time.Second, 20*time.Millisecond, "the key-wide tier counts the call")
-	assert.EqualValues(t, 0, store.GetGovernanceData(context.Background()).RateLimits["openai-rl"].RequestCurrentUsage, "the provider-specific tier is untouched")
+	assert.EqualValues(t, 0, limitsShown(t, store).RateLimits["openai-rl"].RequestCurrentUsage, "the provider-specific tier is untouched")
 	ids := limitIDsOf(ctx.Grant().Limits().RateLimits())
 	assert.Contains(t, ids, "key-wide-rl")
 	assert.NotContains(t, ids, "openai-rl")
@@ -270,11 +270,11 @@ func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		data := store.GetGovernanceData(context.Background())
+		data := limitsShown(t, store)
 		return data.Budgets["pte-budget"].CurrentUsage > 0
 	}, 2*time.Second, 20*time.Millisecond)
 	time.Sleep(100 * time.Millisecond)
-	data := store.GetGovernanceData(context.Background())
+	data := limitsShown(t, store)
 	assert.InDelta(t, 0.033, data.Budgets["pte-budget"].CurrentUsage, 1e-9, "the formula cost lands on the key's budget")
 	assert.EqualValues(t, 2, data.RateLimits["pte-rl"].RequestCurrentUsage, "both replies count a request; only the counted one carries a cost")
 	assert.Equal(t, []string{"pte-budget"}, ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs), "the charged budgets are recorded for the log and job rows")
@@ -289,7 +289,7 @@ func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 		&schemas.BifrostError{Error: &schemas.ErrorField{Type: schemas.Ptr(schemas.RequestCancelled), Message: schemas.ErrRequestCancelled}})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		return store.GetGovernanceData(context.Background()).RateLimits["pte-rl"].RequestCurrentUsage == 3
+		return limitsShown(t, store).RateLimits["pte-rl"].RequestCurrentUsage == 3
 	}, 2*time.Second, 20*time.Millisecond, "an abandoned stream still counts one request")
 
 	// A call that never got a reply (the upstream failed) is not a request the caller made.
@@ -300,7 +300,7 @@ func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 	_, _, err = p.PostRelayHook(ctx3, nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "dial failed"}})
 	require.NoError(t, err)
 	time.Sleep(100 * time.Millisecond)
-	assert.EqualValues(t, 3, store.GetGovernanceData(context.Background()).RateLimits["pte-rl"].RequestCurrentUsage)
+	assert.EqualValues(t, 3, limitsShown(t, store).RateLimits["pte-rl"].RequestCurrentUsage)
 }
 
 func TestReportEndpointUsageIsIdempotent(t *testing.T) {
@@ -308,7 +308,7 @@ func TestReportEndpointUsageIsIdempotent(t *testing.T) {
 	report := jobaccounting.RelayUsageReport{RequestID: "settle-1", RelayName: "textract", Cost: 0.15, BudgetIDs: []string{"pte-budget"}, RateLimitIDs: []string{"pte-rl"}}
 	require.NoError(t, p.ReportRelayUsage(context.Background(), report))
 	require.NoError(t, p.ReportRelayUsage(context.Background(), report))
-	data := store.GetGovernanceData(context.Background())
+	data := limitsShown(t, store)
 	assert.InDelta(t, 0.15, data.Budgets["pte-budget"].CurrentUsage, 1e-9, "a retried settlement charges once")
 	assert.EqualValues(t, 0, data.RateLimits["pte-rl"].RequestCurrentUsage, "a settlement counts no request; the start call did")
 }

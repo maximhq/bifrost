@@ -932,6 +932,16 @@ func dropV2LimitKeys(ctx context.Context, db *gorm.DB, logger schemas.Logger, mi
 	})
 }
 
+// migrationConvertGlobalModelConfigsToLimits turns the limits of the global scope into limits with windows.
+func migrationConvertGlobalModelConfigsToLimits(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return ConvertV2Limits(ctx, db, logger, "convert_global_model_configs_to_limits", tables.ModelConfigScopeGlobal, "")
+}
+
+// migrationDropGlobalModelConfigLimitKeys takes the foreign keys off the rows the step before it converted.
+func migrationDropGlobalModelConfigLimitKeys(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return dropV2LimitKeys(ctx, db, logger, "drop_global_model_config_limit_keys", tables.ModelConfigScopeGlobal)
+}
+
 // decodeResetConfig decodes a budget's quarter definition, nil when it has none.
 func decodeResetConfig(text string) (*tables.BudgetResetConfig, error) {
 	if strings.TrimSpace(text) == "" {

@@ -288,22 +288,6 @@ func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Cont
 	return nil
 }
 
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
-	return nil
-}
-func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
-	return nil
-}
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
-	return nil
-}
-func (m *providerGovernanceAdoptionManager) RemoveVirtualMCPAssignment(ctx context.Context, vkID string, id uint, opts ...livestore.RefreshOption) error {
-	return nil
-}
-func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
-	return nil
-}
-
 type recordingAgentAuthorizationRefresher struct {
 	calls []string
 }
@@ -769,7 +753,7 @@ func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 	other := create(`{"model_name":"GPT-4O","provider":"azure"}`)
 	require.Equal(t, fasthttp.StatusOK, other.Response.StatusCode(), "another provider is a distinct identity: %s", other.Response.Body())
 
-	mini := create(`{"model_name":"gpt-4o-mini","provider":"openai"}`)
+	mini := create(`{"model_name":"gpt-4o-mini","provider":"openai","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
 	require.Equal(t, fasthttp.StatusOK, mini.Response.StatusCode(), "resp=%s", mini.Response.Body())
 	var miniCreated struct {
 		ModelConfig struct {
@@ -4713,79 +4697,6 @@ func TestProviderGovernance_UnknownProviderStill404(t *testing.T) {
 	}
 }
 
-// providerGovernanceAdoptionManager records which budget IDs the provider
-// governance handler asked to re-anchor onto the calendar grid. It reuses the
-// pricing-override manager for everything else, including ReloadModelConfig,
-// which reloads nothing.
-type providerGovernanceAdoptionManager struct {
-	pricingOverrideTestGovernanceManager
-	adoptedBudgetIDs []string
-	adoptCalls       int
-}
-
-func (m *providerGovernanceAdoptionManager) AdoptCalendarAlignmentInMemory(_ context.Context, _ BudgetUsageResetOwner, budgetIDs []string, _ []string) error {
-	m.adoptCalls++
-	m.adoptedBudgetIDs = append(m.adoptedBudgetIDs, budgetIDs...)
-	return nil
-}
-
-// TestUpdateProviderGovernance_AdoptsReconciledBudgetsNotStaleOnes pins the
-// contract that makes it safe for the adoption call to read mc.Budgets rather
-// than the model config read back after the reload: reconcileModelConfigBudgets writes the
-// reconciled set back onto mc, so by the time alignment is adopted, mc.Budgets
-// holds the rows that actually exist.
-//
-// The switch-on request replaces a monthly budget with a quarterly one, so the
-// same call deletes one row and creates another. Adoption must be addressed to
-// the row that now exists. Addressed to the deleted one it is a silent no-op,
-// and the newly created window is never anchored, so the next evaluation clears
-// usage the operator was promised would carry over.
-func TestUpdateProviderGovernance_AdoptsReconciledBudgetsNotStaleOnes(t *testing.T) {
-	SetLogger(&mockLogger{})
-	ctx := context.Background()
-	store := setupPricingOverrideHandlerStore(t)
-	manager := &providerGovernanceAdoptionManager{}
-	handler := &GovernanceHandler{configStore: store, manager: manager}
-
-	const providerName = "openai"
-	require.NoError(t, store.AddProvider(ctx, schemas.ModelProvider(providerName), configstore.ProviderConfig{}))
-
-	// A rolling monthly budget, alignment off.
-	createCtx := newGovernanceProviderNameCtx(providerName, `{"budgets":[{"max_limit":10,"reset_duration":"1M"}],"calendar_aligned":false}`)
-	handler.updateProviderGovernance(createCtx)
-	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(),
-		"seed PUT failed; body=%s", createCtx.Response.Body())
-	require.Zero(t, manager.adoptCalls,
-		"alignment was never switched on, so nothing should have been adopted yet")
-
-	pn := providerName
-	before, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &pn)
-	require.NoError(t, err)
-	require.Len(t, before.Budgets, 1)
-	staleBudgetID := before.Budgets[0].ID
-
-	// Switch alignment on and swap the duration in the same request, so
-	// reconciliation cannot match the existing row and must delete it and create
-	// a replacement.
-	switchCtx := newGovernanceProviderNameCtx(providerName, `{"budgets":[{"max_limit":25,"reset_duration":"1Q"}],"calendar_aligned":true}`)
-	handler.updateProviderGovernance(switchCtx)
-	require.Equal(t, fasthttp.StatusOK, switchCtx.Response.StatusCode(),
-		"switch-on PUT failed; body=%s", switchCtx.Response.Body())
-
-	after, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &pn)
-	require.NoError(t, err)
-	require.Len(t, after.Budgets, 1)
-	freshBudgetID := after.Budgets[0].ID
-	require.NotEqual(t, staleBudgetID, freshBudgetID,
-		"this test is only meaningful if reconciliation actually swapped the row")
-
-	require.Equal(t, 1, manager.adoptCalls, "switching alignment on must adopt exactly once")
-	assert.Equal(t, []string{freshBudgetID}, manager.adoptedBudgetIDs,
-		"adoption must name the budget that survived reconciliation")
-	assert.NotContains(t, manager.adoptedBudgetIDs, staleBudgetID,
-		"adoption named the deleted budget, so the surviving window was left un-anchored")
-}
-
 // TestProviderGovernance_MalformedEncodingReturns400 locks in the fail-closed
 // contract: when the provider name is not valid percent-encoding (e.g. a stray
 // "%2"), url.PathUnescape fails and both handlers must respond 400 rather than
@@ -6500,7 +6411,7 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 				}
 				return ids, err
 			}},
-		{"Model config", `{"model_name":"gpt-4o","provider":"openai"}`, (*GovernanceHandler).createModelConfig,
+		{"Model config", `{"model_name":"gpt-4o","provider":"openai","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`, (*GovernanceHandler).createModelConfig,
 			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
 				rows, err := store.GetModelConfigs(ctx)
 				ids := make([]string, 0, len(rows))
@@ -6605,6 +6516,11 @@ func (m *rateLimitFlagTestGovernanceManager) ReloadModelConfig(ctx context.Conte
 	if m.failReloads {
 		return errRateLimitFlagReload
 	}
+	return nil
+}
+
+// RemoveModelConfig has nothing in memory to drop in these tests.
+func (m *rateLimitFlagTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
 	return nil
 }
 
@@ -6810,8 +6726,11 @@ func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) co
 			},
 			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
 				mc, err := store.GetModelConfigByID(ctx, id)
+				if errors.Is(err, configstore.ErrNotFound) {
+					return nil // the update left it no cap
+				}
 				require.NoError(t, err)
-				return storedRateLimitOf(t, store, mc.RateLimitID)
+				return mc.RateLimit
 			},
 			read: func(t *testing.T, id string) map[string]any {
 				return object(t, answer(t, call(t, handler.getModelConfig, "", map[string]string{"mc_id": id})), "model_config", "rate_limit")
@@ -6830,8 +6749,11 @@ func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) co
 			},
 			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
 				mc, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &id)
+				if errors.Is(err, configstore.ErrNotFound) {
+					return nil // the update left it no cap
+				}
 				require.NoError(t, err)
-				return storedRateLimitOf(t, store, mc.RateLimitID)
+				return mc.RateLimit
 			},
 			read: func(t *testing.T, id string) map[string]any {
 				providers, _ := answer(t, call(t, handler.getProviderGovernance, "", nil))["providers"].([]any)
@@ -6844,6 +6766,17 @@ func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) co
 			},
 		},
 	}
+}
+
+// seedModelLimit stores a limit of 10 a day on a model of the whole deployment, or of provider when given.
+func seedModelLimit(t *testing.T, store configstore.ConfigStore, id, model string, provider *string) {
+	t.Helper()
+	require.NoError(t, store.DB().Transaction(func(tx *gorm.DB) error {
+		_, err := configstore.SaveModelConfigLimit(context.Background(), store, tx,
+			&configstoreTables.TableModelConfig{ID: id, ModelName: model, Provider: provider, Scope: configstoreTables.ModelConfigScopeGlobal},
+			configstore.ModelConfigLimitEdit{V2LimitEdit: configstoreTables.V2LimitEdit{Budgets: &[]configstoreTables.TableBudget{{MaxLimit: 10, ResetDuration: "1d"}}}}, true)
+		return err
+	}))
 }
 
 // storedRateLimitOf reads the rate limit a model config names, or nil when it names none.
@@ -7006,7 +6939,7 @@ func TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute(t *testing.T) {
 		assert.Nil(t, stored.RateLimitID)
 	})
 	t.Run("model config", func(t *testing.T) {
-		mc := idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q}`, name("model")), nil), "model_config")
+		mc := idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q,"budgets":[{"max_limit":1,"reset_duration":"1d"}]}`, name("model")), nil), "model_config")
 		call(t, handler.updateModelConfig, `{"rate_limit":`+flagOnly+`}`, map[string]string{"mc_id": mc})
 		stored, err := store.GetModelConfigByID(ctx, mc)
 		require.NoError(t, err)
@@ -7111,7 +7044,8 @@ func TestRateLimitExcludeCachedReadTokensRoundTrip(t *testing.T) {
 }
 
 // racingRateLimitStore runs race once, inside the next rate limit update's transaction and before
-// the update reads the row: a save that lands after a route read the limit and before it saves.
+// the update reads the row, or right after a route read a model's or provider's limit, which is saved
+// without a rate limit update: a save that lands after a route read the limit and before it saves.
 type racingRateLimitStore struct {
 	configstore.ConfigStore
 	race func(tx *gorm.DB, rateLimitID string)
@@ -7124,6 +7058,28 @@ func (s *racingRateLimitStore) UpdateRateLimit(ctx context.Context, rateLimit *c
 		race(tx[0], rateLimit.ID)
 	}
 	return s.ConfigStore.UpdateRateLimit(ctx, rateLimit, tx...)
+}
+
+// GetModelConfigByID runs the store's read, then the pending race, if any.
+func (s *racingRateLimitStore) GetModelConfigByID(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+	mc, err := s.ConfigStore.GetModelConfigByID(ctx, id)
+	s.raceLimit(ctx, mc)
+	return mc, err
+}
+
+// GetModelConfig runs the store's read, then the pending race, if any.
+func (s *racingRateLimitStore) GetModelConfig(ctx context.Context, scope string, scopeID *string, modelName string, provider *string) (*configstoreTables.TableModelConfig, error) {
+	mc, err := s.ConfigStore.GetModelConfig(ctx, scope, scopeID, modelName, provider)
+	s.raceLimit(ctx, mc)
+	return mc, err
+}
+
+// raceLimit runs the pending race against the limit that mc shows, if it shows one.
+func (s *racingRateLimitStore) raceLimit(ctx context.Context, mc *configstoreTables.TableModelConfig) {
+	if race := s.race; race != nil && mc != nil && configstore.ModelConfigsAreLimits(mc.Scope) {
+		s.race = nil
+		race(s.DB().WithContext(ctx), mc.ID)
+	}
 }
 
 // TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead: on every route, an update that
@@ -7142,11 +7098,18 @@ func TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead(t *testing.T
 			raced := false
 			racing.race = func(tx *gorm.DB, rateLimitID string) {
 				raced = true
+				if limit := tx.Model(&configstoreTables.TableLimit{}).Where("id = ?", rateLimitID).Update("exclude_cached_read_tokens", true); limit.RowsAffected == 1 {
+					var window configstoreTables.TableLimitWindow
+					require.NoError(t, tx.First(&window, "limit_id = ?", rateLimitID).Error)
+					now := time.Now().UTC()
+					require.NoError(t, tx.Save(&configstoreTables.TableLimitCounter{WindowID: window.ID, Tokens: 77, WindowStart: &now}).Error)
+					return
+				}
 				require.NoError(t, tx.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", rateLimitID).
 					Updates(map[string]any{"exclude_cached_read_tokens": true, "token_current_usage": 77}).Error)
 			}
 			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
-			require.True(t, raced, "the update saved the limit through UpdateRateLimit")
+			require.True(t, raced, "another save landed between the update's read and its own save")
 			rl := owner.stored(t, id)
 			require.NotNil(t, rl)
 			require.NotNil(t, rl.TokenMaxLimit)
@@ -7186,11 +7149,11 @@ func TestRateLimitFlagUpdateWhoseReloadFailsKeepsTheSavedFlag(t *testing.T) {
 // TestRateLimitUpdateCapsFollowTheDocumentedRulesOnEveryRoute pins what UpdateRateLimitRequest
 // documents for each route family: an update replaces the caps, so a cap left out is cleared on
 // every route; team and customer updates keep the stored duration of a cap sent without one; and a
-// body with reset durations but no caps removes the limit on team, customer and model config
-// updates while virtual key and provider governance updates keep it, flag included.
+// body with reset durations but no caps removes the limit on team, customer, model config and
+// provider governance updates while virtual key updates keep it, flag included.
 func TestRateLimitUpdateCapsFollowTheDocumentedRulesOnEveryRoute(t *testing.T) {
 	full := `{"token_max_limit":5000,"token_reset_duration":"1h","request_max_limit":50,"request_reset_duration":"1d","exclude_cached_read_tokens":true}`
-	removesOnDurationsOnly := map[string]bool{"team": true, "customer": true, "model config": true}
+	removesOnDurationsOnly := map[string]bool{"team": true, "customer": true, "model config": true, "provider governance": true}
 	keepsStoredDuration := map[string]bool{"team": true, "customer": true}
 	for name, owner := range rateLimitFlagOwners(t) {
 		t.Run(name, func(t *testing.T) {

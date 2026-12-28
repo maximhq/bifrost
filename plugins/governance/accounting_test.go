@@ -240,7 +240,7 @@ func TestAccounting_FailedPrimaryThenSuccessfulFallbackBothBilled(t *testing.T) 
 	// The first fallback serves the request on its first attempt.
 	attempt(1, countableResponse(), nil)
 
-	counted := store.GetGovernanceData(context.Background()).RateLimits["rl-fallback"]
+	counted := limitsShown(t, store).RateLimits["rl-fallback"]
 	require.NotNil(t, counted)
 	assert.Equal(t, int64(1040), counted.TokenCurrentUsage, "the failed primary's tokens and the fallback's are both counted")
 	assert.Equal(t, int64(1), counted.RequestCurrentUsage, "the fallback that served counts as the request")
@@ -421,7 +421,7 @@ func TestReportUsage_BatchModelUsageIsChargedWithoutAliasExpansion(t *testing.T)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 	plugin := &GovernancePlugin{store: store, tracker: tracker}
 	usage := func(id string) float64 {
-		return store.GetGovernanceData(context.Background()).Budgets[id].CurrentUsage
+		return limitsShown(t, store).Budgets[id].CurrentUsage
 	}
 
 	require.NoError(t, plugin.ReportUsage(context.Background(), jobaccounting.UsageReport{
@@ -488,10 +488,20 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 	// What the log row names as co-payers, for a node replaying usage it never saw.
 	recorded, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
 	require.NotEmpty(t, recorded)
+	refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
+	var rows []configstoreTables.TableLimitV2Row
+	require.NoError(t, harnessDB(t, store).Find(&rows).Error)
+	for _, ref := range refs {
+		for _, row := range rows {
+			if row.LimitID == ref.ID {
+				recorded = append(recorded, row.V2ID)
+			}
+		}
+	}
 
 	// What actually moved.
 	counted := []string{}
-	for id, rateLimit := range store.GetGovernanceData(context.Background()).RateLimits {
+	for id, rateLimit := range limitsShown(t, store).RateLimits {
 		if rateLimit.TokenCurrentUsage > 0 {
 			counted = append(counted, id)
 		}
@@ -505,7 +515,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 		"a provider this request did not use does not pay for it")
 
 	for _, id := range counted {
-		limit := store.GetGovernanceData(context.Background()).RateLimits[id]
+		limit := limitsShown(t, store).RateLimits[id]
 		assert.Equal(t, int64(1000), limit.TokenCurrentUsage, id)
 		assert.Equal(t, int64(1), limit.RequestCurrentUsage, id)
 	}
@@ -878,7 +888,7 @@ func TestAccounting_BackgroundResponseIsChargedOnce(t *testing.T) {
 	require.NoError(t, plugin.ReportUsage(context.Background(), report))
 	settleAccounting(t, plugin)
 
-	data := store.GetGovernanceData(context.Background())
+	data := limitsShown(t, store)
 	assert.Equal(t, int64(51000), data.RateLimits["rl-vk"].TokenCurrentUsage, "the tokens are charged once, at settlement, not on the create or any poll")
 	assert.Equal(t, int64(1), data.RateLimits["rl-vk"].RequestCurrentUsage, "a background response is one request: its create")
 	assert.InDelta(t, 0.195, data.Budgets["budget-vk"].CurrentUsage, 1e-9, "the budget takes the response's cost once")
@@ -998,7 +1008,7 @@ func TestAccounting_SessionContinuationSkipsRequestLimits(t *testing.T) {
 	require.NoError(t, err)
 	settleAccounting(t, plugin)
 
-	updated := store.GetGovernanceData(context.Background()).RateLimits["rl-vk"]
+	updated := limitsShown(t, store).RateLimits["rl-vk"]
 	assert.Equal(t, int64(1), updated.RequestCurrentUsage, "the continuation is not counted as a request")
 	assert.Equal(t, int64(1000), updated.TokenCurrentUsage, "the continuation's tokens are still charged")
 }

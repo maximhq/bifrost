@@ -25,8 +25,6 @@ import (
 type limitPlace string
 
 const (
-	// onProviderRow is the budget and rate limit a provider's own row names.
-	onProviderRow limitPlace = "provider row"
 	// The deployment's own limits: one model of a provider, a model wherever it runs, everything a
 	// provider serves, and every request.
 	onProviderModel limitPlace = "model on provider"
@@ -53,7 +51,7 @@ const (
 // placesInOrder lists every place a gpt-4o request by the key to openai answers to, in the order a
 // refusal names them when several are spent.
 var placesInOrder = []limitPlace{
-	onProviderRow, onProviderModel, onModel, onProvider, onEverything,
+	onProviderModel, onModel, onProvider, onEverything,
 	onTeam, onCustomer, onKeyProviderModel, onKeyModel, onKeyProvider, onKey,
 }
 
@@ -64,7 +62,6 @@ var unrelatedPlaces = []limitPlace{
 
 // namedInRefusals is how a refusal names the limit of each place.
 var namedInRefusals = map[limitPlace]string{
-	onProviderRow:      "provider openai",
 	onProviderModel:    "model_config gpt-4o on openai",
 	onModel:            "model_config gpt-4o",
 	onProvider:         "model_config * on openai",
@@ -90,14 +87,16 @@ func atPlaces(places ...limitPlace) func(limitPlace) bool {
 }
 
 // limitForms are the ways the tests here store their limits: all in one form, and mixed between owners and
-// between the places of one owner. A provider's row, a team and a customer hold budgets and a rate limit only.
+// between the places of one owner. The deployment holds limits with windows only, a team and a customer
+// budgets and a rate limit only.
 var limitForms = []limitForm{
-	{"budgets and rate limits", atPlaces()},
-	{"limits with windows", func(at limitPlace) bool { return !atPlaces(onProviderRow, onTeam, onOtherTeam, onCustomer)(at) }},
-	{"the key's with windows", atPlaces(onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey)},
-	{"the deployment's with windows", atPlaces(onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel)},
-	{"every other place with windows", atPlaces(onProviderModel, onProvider, onOtherModel, onKeyModel, onKey)},
+	{"the deployment's with windows", atPlaces(deploymentPlaces...)},
+	{"the key's with windows", atPlaces(append([]limitPlace{onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey}, deploymentPlaces...)...)},
+	{"every other of the key's with windows", atPlaces(append([]limitPlace{onKeyModel, onKey}, deploymentPlaces...)...)},
 }
+
+// deploymentPlaces are the places of the deployment's own limits.
+var deploymentPlaces = []limitPlace{onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel}
 
 // inEveryForm runs test once for each of limitForms.
 func inEveryForm(t *testing.T, test func(t *testing.T, form limitForm)) {
@@ -276,19 +275,10 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 				owner.RateLimitID, owner.RateLimit = &rateLimit.ID, rateLimit
 			}
 		}
-		if slices.Contains([]limitPlace{onProviderRow, onTeam, onOtherTeam, onCustomer}, limit.at) {
+		if slices.Contains([]limitPlace{onTeam, onOtherTeam, onCustomer}, limit.at) {
 			require.False(t, form.hasWindows(limit.at), "%s holds no limit with windows", limit.at)
 		}
 		switch limit.at {
-		case onProviderRow:
-			require.LessOrEqual(t, len(budgets), 1, "a provider's row names one budget")
-			for i := range budgets {
-				providerRow.Budget, providerRow.BudgetID = &budgets[i], &budgets[i].ID
-				cfg.Budgets = append(cfg.Budgets, budgets[i])
-			}
-			if rateLimit != nil {
-				providerRow.RateLimit, providerRow.RateLimitID = rateLimit, &rateLimit.ID
-			}
 		case onProviderModel:
 			modelLimit("", limitPlacesModel, &openai)
 		case onModel:
@@ -608,7 +598,7 @@ func TestARequestNotCountedForItsKeyStillCountsForTheDeployment(t *testing.T) {
 		ctx.SetValue(schemas.BifrostContextKeySkipVirtualKeyUsageTracking, true)
 		require.Nil(t, g.ask(ctx, limitPlacesModel))
 		g.answer(ctx, limitPlacesModel)
-		g.requireUsage(oneRequest, "the deployment pays whoever asks", onProviderRow, onProviderModel, onModel, onProvider, onEverything)
+		g.requireUsage(oneRequest, "the deployment pays whoever asks", onProviderModel, onModel, onProvider, onEverything)
 		g.requireUsage(placeUsage{}, "the key's side is not counted", onTeam, onCustomer, onKeyProviderModel, onKeyModel, onKeyProvider, onKey)
 	})
 }
@@ -617,7 +607,7 @@ func TestARequestNotCountedForItsKeyStillCountsForTheDeployment(t *testing.T) {
 // back only by a limit on every provider: no other candidate would be better off.
 func TestRoutingLeavesOutAProviderOnlyForALimitOfItsOwn(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
-		leavesOut := map[limitPlace]bool{onProviderRow: true, onProviderModel: true, onProvider: true, onKeyProviderModel: true, onKeyProvider: true}
+		leavesOut := map[limitPlace]bool{onProviderModel: true, onProvider: true, onKeyProviderModel: true, onKeyProvider: true}
 		for _, at := range placesInOrder {
 			for kind, spent := range map[string]struct {
 				limit placedLimit
@@ -672,7 +662,7 @@ func (g *limitedGateway) reportJob(charged ...limitPlace) {
 func TestABatchSettlementChargesEachModelsLimitsItsShareOnce(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
 		g := placeLimits(t, form, nil, openLimits(append(append([]limitPlace{}, placesInOrder...), onOtherModel, onKeyOtherProviderModel, onOtherKey, onOtherProvider)...)...)
-		atCreate := []limitPlace{onProviderRow, onProvider, onEverything, onTeam, onCustomer, onKeyProvider, onKey}
+		atCreate := []limitPlace{onProvider, onEverything, onTeam, onCustomer, onKeyProvider, onKey}
 		for range 2 {
 			g.reportJob(atCreate...)
 			g.requireUsage(placeUsage{cost: 3, tokens: 300, requests: 1}, "the create named it, so it takes the whole job", atCreate...)
@@ -688,7 +678,7 @@ func TestABatchSettlementChargesEachModelsLimitsItsShareOnce(t *testing.T) {
 func TestARelayCallAnswersOnlyToLimitsOnEverything(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
 		answersTo := []limitPlace{onEverything, onTeam, onCustomer, onKey}
-		never := []limitPlace{onProviderRow, onProviderModel, onModel, onProvider, onKeyProviderModel, onKeyModel, onKeyProvider}
+		never := []limitPlace{onProviderModel, onModel, onProvider, onKeyProviderModel, onKeyModel, onKeyProvider}
 		call := func(g *limitedGateway) (*schemas.BifrostContext, *schemas.BifrostError) {
 			ctx := a2aVKCtx(limitPlacesKeyValue)
 			ctx.SetValue(schemas.BifrostContextKeyRequestID, "relay-call")
@@ -742,7 +732,7 @@ func TestABatchSettlementChargesALimitMadeAfterItsCreate(t *testing.T) {
 // A request with no key answers to the deployment's own limits alone, checked and charged.
 func TestARequestWithNoKeyAnswersToTheDeploymentsLimits(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
-		deployments := []limitPlace{onProviderRow, onProviderModel, onModel, onProvider, onEverything}
+		deployments := []limitPlace{onProviderModel, onModel, onProvider, onEverything}
 		g := placeLimits(t, form, nil, openLimits(placesInOrder...)...)
 		ctx := emptyCtx()
 		require.Nil(t, g.ask(ctx, limitPlacesModel))
@@ -759,7 +749,7 @@ func TestARequestWithNoKeyAnswersToTheDeploymentsLimits(t *testing.T) {
 // A request whose limits were never gathered is still held to the deployment's own.
 func TestARequestWithNoGatheredLimitsIsHeldToTheDeployments(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
-		for _, at := range []limitPlace{onProviderRow, onProviderModel, onModel, onProvider, onEverything} {
+		for _, at := range []limitPlace{onProviderModel, onModel, onProvider, onEverything} {
 			g := placeLimits(t, form, nil, spentTokens(at))
 			refused := g.plugin.resolver.evaluateLimits(emptyCtx(), &EvaluationRequest{Provider: schemas.OpenAI, Model: limitPlacesModel}, nil)
 			require.NotNil(t, refused, at)
@@ -793,7 +783,6 @@ func TestEveryLookupReturnsLimitsOfEitherForm(t *testing.T) {
 		}
 		const provider, model, scope = schemas.OpenAI, limitPlacesModel, configstoreTables.ModelConfigScopeVirtualKey
 		keys := []limitPlace{onKeyProviderModel, onKeyModel, onKeyProvider, onKey}
-		assert.Equal(t, []limitPlace{onProviderRow}, found(g.store.GlobalProviderLimits(ctx, provider)))
 		assert.Equal(t, []limitPlace{onProviderModel, onModel, onProvider, onEverything}, found(g.store.GlobalModelLimits(ctx, provider, model)))
 		assert.Equal(t, []limitPlace{onTeam, onCustomer}, found(g.store.OwnerLimits(ctx, key)))
 		assert.Equal(t, keys, found(g.store.PermitModelLimits(ctx, key, provider, model)))

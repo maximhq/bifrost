@@ -72,17 +72,6 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.VirtualKeyID = &id },
 		},
-		"model config": {
-			table: &configstoreTables.TableModelConfig{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: id, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadModelConfig(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },
-		},
 		// A virtual key's tier is a key-scoped model config, here under the key's own ID, holding the
 		// limits with its own flag; the key's reload brings it in.
 		"virtual key tier": {

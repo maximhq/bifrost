@@ -211,11 +211,8 @@ type GovernanceStore interface {
 	// permit. Each returns an owner's limits in every form it holds them, limits being those with
 	// windows, in slices of the caller's own; GatheredLimits.Add takes them as they come.
 
-	// GlobalProviderLimits reports the deployment's own limits on a provider, spent by every
-	// request that provider serves whatever granted it.
-	GlobalProviderLimits(ctx context.Context, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit)
-	// GlobalModelLimits reports the deployment's own model-config limits covering the pair,
-	// wildcard tiers included.
+	// GlobalModelLimits reports the deployment's own limits covering the pair, wildcard tiers
+	// included. A provider's own limits are the tier of that provider on every model.
 	GlobalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit)
 	// OwnerLimits reports what funds a permit's owner whichever provider serves the request: for a
 	// virtual key, its own limits plus its team's and customer's. Not on the permit because these
@@ -253,6 +250,10 @@ type GovernanceStore interface {
 	CheckLimits(ctx context.Context, limits []schemas.Limit, remote RemoteUsage) (Decision, error)
 	ChargeLimits(ctx context.Context, limits []schemas.Limit, usage CounterUsage)
 	ResetExpiredCounters() []CounterKey
+	// LoadLimitCounters reads the saved usage of one consumer, or of the limits' owner when its type and ID are
+	// empty, on the given windows and keeps what memory holds none for. A caller runs it before it brings in windows
+	// that can begin with usage, or a request would be counted from zero first.
+	LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error
 	// CheckProviderCandidateExclusion reports whether a load-balancing candidate can serve this
 	// request right now, answering with a Decision like the checks above. What to tell the caller
 	// about a refusal is the caller's to word: it is the one writing a routing log. Only spending
@@ -712,6 +713,7 @@ func (gs *LocalGovernanceStore) OverlayLiveUsage(ctx context.Context, budgets []
 		rateLimit.TokenUsageResetEpoch = live.TokenUsageResetEpoch
 		rateLimit.RequestUsageResetEpoch = live.RequestUsageResetEpoch
 	}
+	gs.OverlayLimitUsage(budgets, rateLimits, nil)
 }
 
 // maxRequestTimeResetAttempts bounds how many times a Bump* usage loop defers
@@ -1226,9 +1228,10 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 // customer and model config as the config store loads them, with their budgets and rate limits
 // replaced by the live ones in liveBudgets and liveRateLimits. The from_memory admin reads serve it,
 // so their responses carry every column of the rows and list each key once, under its ID, as the
-// database listing does, a key whose value no longer resolves included.
-func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit) (*GovernanceData, error) {
-	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits)
+// database listing does, a key whose value no longer resolves included. A model config stored as a limit is read with its
+// budgets and rate limit, and overlay, a store's OverlayLiveUsage, gives those their live usage.
+func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*GovernanceData, error) {
+	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits, overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -1508,8 +1511,8 @@ type snapshotSources struct {
 
 // loadSnapshotSources reads the configuration rows from configStore with the loaders the store
 // once loaded itself from, and takes budgets and rate limits, with their live usage, from budgets
-// and rateLimits.
-func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit) (*snapshotSources, error) {
+// and rateLimits, and those of model configs stored as limits from the configs, by overlay.
+func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*snapshotSources, error) {
 	src := &snapshotSources{
 		virtualKeys: snapshotSource{}, teams: snapshotSource{}, customers: snapshotSource{}, budgets: snapshotSource{},
 		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{},
@@ -1548,6 +1551,20 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 	for id, rl := range rateLimits {
 		src.rateLimits[id] = rl
 	}
+	var ofLimits [][]configstoreTables.TableBudget
+	var ratesOfLimits []*configstoreTables.TableRateLimit
+	for i := range modelConfigs {
+		if mc := &modelConfigs[i]; configstore.ModelConfigsAreLimits(mc.Scope) {
+			ofLimits, ratesOfLimits = append(ofLimits, mc.Budgets), append(ratesOfLimits, mc.RateLimit)
+			for j := range mc.Budgets {
+				src.budgets[mc.Budgets[j].ID] = &mc.Budgets[j]
+			}
+			if mc.RateLimit != nil {
+				src.rateLimits[mc.RateLimit.ID] = mc.RateLimit
+			}
+		}
+	}
+	overlay(ctx, ofLimits, ratesOfLimits)
 	return src, nil
 }
 
@@ -1856,7 +1873,6 @@ func (gs *LocalGovernanceStore) CheckProviderCandidateExclusion(ctx *schemas.Bif
 
 	provider := schemas.ModelProvider(candidate.Provider)
 	var held GatheredLimits
-	held.Add(gs.GlobalProviderLimits(ctx, provider))
 	held.Add(gs.ProviderScopedModelLimits(ctx, nil, provider, model))
 	if access != nil {
 		for _, permit := range access.PermitsForModel(candidate.Provider, model) {
@@ -3850,8 +3866,18 @@ const limitCounterKeyColumns = "window_id, consumer_type, consumer_id"
 // loadLimitCounters reads the saved counters of the windows the live store holds, page by page in key
 // order, and queues the others' for CleanUpLimitCounters. It fails rather than start a counter it could not read at zero, since the next save would then
 // write that zero over the usage already spent.
+//
+// Without a database the counters start from the usage config.json states.
 func (gs *LocalGovernanceStore) loadLimitCounters(ctx context.Context) error {
 	if gs.configStore == nil {
+		gs.live.Collections.Limits.Range(func(l *registry.Limit) bool {
+			for i := range l.Windows {
+				if w := &l.Windows[i]; w.Stated != nil {
+					gs.limitCounters.Put(CounterKey{WindowID: w.ID}, savedCounter(w.Stated))
+				}
+			}
+			return true
+		})
 		return nil
 	}
 	var last configstoreTables.TableLimitCounter
@@ -4369,7 +4395,6 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 	// tier is where a key's own budget and rate limit live since the model-config migration.
 	// Provider- and model-specific tiers cannot match an empty pair, so they never reach it.
 	var held GatheredLimits
-	held.Add(gs.GlobalProviderLimits(ctx, provider))
 	targets := gs.aliasTargets(ctx, providerPtrFor(provider), model)
 	// Recorded for limitsForKeyThatRan, but not by its own charge-time walk: the record is what the
 	// check answered to.
@@ -4440,28 +4465,6 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.Bifrost
 	}
 
 	return status
-}
-
-// GlobalProviderLimits reports the deployment's own limits on a provider: unscoped to any owner,
-// the way ModelConfigScopeGlobal names the model configs nobody owns. Every request to the provider
-// counts against them, whatever granted it, and they are the only limits besides a permit's own
-// provider configs that can tell one provider apart from another, which is what makes them the pair
-// load balancing asks about.
-//
-// Exported alongside the other gather primitives so a store that answers ResolvePermits from
-// something other than a key can ask the same narrow question over its own baseline-aware checks,
-// which this package's cannot answer for it. GlobalModelLimits answers with every model-config
-// tier, including the ones that cover every provider, and those cannot tell one candidate from
-// another; the model-config limits that can are ProviderScopedModelLimits's to report. That includes a
-// limit with windows on everything a provider serves, so none is reported here.
-func (gs *LocalGovernanceStore) GlobalProviderLimits(ctx context.Context, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit) {
-	providerName := string(provider)
-	p, ok := gs.live.Collections.Providers.Get(providerName)
-	if !ok {
-		return nil, nil, nil
-	}
-	return grant.LimitsOwnedBy(grant.LimitOwnerProvider, providerName, providerName, providerName, "", idList(p.BudgetID)...),
-		grant.LimitsOwnedBy(grant.LimitOwnerProvider, providerName, providerName, providerName, "", idList(p.RateLimitID)...), nil
 }
 
 // ProviderScopedModelLimits reports the model limits that can tell one

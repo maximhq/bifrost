@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -113,6 +115,7 @@ type liveHarness struct {
 	configStore configstore.ConfigStore
 	db          *gorm.DB
 	live        *livestore.Store
+	stores      []*LocalGovernanceStore // the governance stores built over live
 }
 
 // newLiveHarness writes cfg and fixture to a new SQLite config store and loads a live store from
@@ -206,6 +209,36 @@ func recordCalendarFlag(tb testing.TB, store *LocalGovernanceStore, kind livesto
 	}
 }
 
+// limitsShown is what store holds of every budget and rate limit, a limit with windows of the deployment's own shown
+// as the ones a harness made it from, under their IDs.
+func limitsShown(tb testing.TB, store *LocalGovernanceStore) *GovernanceSnapshot {
+	tb.Helper()
+	data := store.GetGovernanceData(context.Background())
+	var rows []configstoreTables.TableLimitV2Row
+	require.NoError(tb, harnessDB(tb, store).Find(&rows).Error)
+	store.live.Collections.Limits.Range(func(limit *registry.Limit) bool {
+		if !configstore.ModelConfigsAreLimits(limit.Scope) {
+			return true
+		}
+		_, windows := store.LimitUse(schemas.LimitRef{ID: limit.ID}, nil)
+		uses := make([]configstoreTables.LimitWindowUse, len(windows))
+		for i, w := range windows {
+			uses[i] = configstoreTables.LimitWindowUse{TableLimitWindow: w.TableLimitWindow, Cost: w.Cost, Tokens: w.Tokens, Requests: w.Requests, Start: w.Start}
+		}
+		shown := configstoreTables.V2FromLimit(&limit.TableLimit, uses)
+		for i := range shown.Budgets {
+			data.Budgets[shown.Budgets[i].ID] = &shown.Budgets[i]
+		}
+		for _, row := range rows {
+			if row.LimitID == limit.ID && shown.RateLimit != nil {
+				data.RateLimits[row.V2ID] = shown.RateLimit
+			}
+		}
+		return true
+	})
+	return data
+}
+
 // harnessDBs finds the config store a harness's live store reads, for helpers given only a store.
 var harnessDBs sync.Map // *livestore.Store -> configstore.ConfigStore
 
@@ -247,7 +280,116 @@ func (h *liveHarness) governanceStore(logger schemas.Logger, modelCatalog *model
 		return nil, err
 	}
 	h.t.Cleanup(store.Close)
-	return store, nil
+	h.stores = append(h.stores, store)
+	return store, h.holdSavedCounters(store)
+}
+
+// holdSavedCounters gives store the counters the database holds that it has none of, as a boot with a config
+// store does.
+func (h *liveHarness) holdSavedCounters(store *LocalGovernanceStore) error {
+	var rows []configstoreTables.TableLimitCounter
+	if err := h.db.Find(&rows).Error; err != nil {
+		return err
+	}
+	for i := range rows {
+		key := CounterKey{WindowID: rows[i].WindowID, ConsumerType: rows[i].ConsumerType, ConsumerID: rows[i].ConsumerID}
+		if _, held := store.limitCounters.Get(key); !held {
+			store.limitCounters.Put(key, savedCounter(&rows[i]))
+		}
+	}
+	return nil
+}
+
+// modelConfigRef names the record that holds model config id: a limit in the scopes whose model configs are
+// limits, else the model config.
+func modelConfigRef(scope, id string) livestore.Ref {
+	if configstore.ModelConfigsAreLimits(cmp.Or(scope, configstoreTables.ModelConfigScopeGlobal)) {
+		return livestore.Ref{Kind: livestore.KindLimit, ID: id}
+	}
+	return livestore.Ref{Kind: livestore.KindModelConfig, ID: id}
+}
+
+// writeGlobalLimit writes the limit with windows that these budgets and this rate limit make for a model of a
+// provider (nil for every provider), with what they counted. A limit already there is replaced when it has the
+// same ID and takes the lower caps of the two when it does not. A limit left without a cap is not written.
+func (h *liveHarness) writeGlobalLimit(id, model string, provider *string, source configstoreTables.V2LimitSource) error {
+	config := configstoreTables.LimitFromV2(source)
+	var held configstoreTables.TableLimit
+	at := h.db.Where("scope = ? AND model = ?", configstoreTables.ModelConfigScopeGlobal, model)
+	if provider == nil {
+		at = at.Where("provider IS NULL")
+	} else {
+		at = at.Where("provider = ?", *provider)
+	}
+	if err := at.Limit(1).Find(&held).Error; err != nil {
+		return err
+	}
+	if held.ID != "" && held.ID != id {
+		var windows []configstoreTables.TableLimitWindow
+		if err := h.db.Where("limit_id = ?", held.ID).Find(&windows).Error; err != nil {
+			return err
+		}
+		first := configstoreTables.LimitConfig{CalendarAligned: held.CalendarAligned, ExcludeCachedReadTokens: held.ExcludeCachedReadTokens}
+		for _, w := range windows {
+			first.Windows = append(first.Windows, configstoreTables.LimitWindowConfig{ID: w.ID, Reset: w.ResetPeriod, ResetConfig: w.ResetConfig, Cost: w.MaxCost, Tokens: w.MaxTokens, Requests: w.MaxRequests})
+		}
+		id, config = held.ID, first.Merge(config)
+	}
+	db := h.db.Session(&gorm.Session{SkipHooks: true})
+	if err := db.Where("limit_id = ?", id).Delete(&configstoreTables.TableLimitWindow{}).Error; err != nil {
+		return err
+	}
+	if len(config.Windows) == 0 {
+		return db.Where("id = ?", id).Delete(&configstoreTables.TableLimit{}).Error
+	}
+	if err := db.Save(&configstoreTables.TableLimit{ID: id, Scope: configstoreTables.ModelConfigScopeGlobal, Provider: provider, Model: model,
+		CalendarAligned: config.CalendarAligned, ExcludeCachedReadTokens: config.ExcludeCachedReadTokens, CreatedAt: time.Now()}).Error; err != nil {
+		return err
+	}
+	if rl := source.RateLimit; rl != nil {
+		if err := db.Save(&configstoreTables.TableLimitV2Row{Kind: configstoreTables.V2KindRateLimit, V2ID: rl.ID, LimitID: id}).Error; err != nil {
+			return err
+		}
+	}
+	for _, w := range config.Windows {
+		// A window that caps no cost has the rate limit's ID when it is the only one.
+		if rl := source.RateLimit; w.ID == "" && rl != nil && (rl.TokenMaxLimit == nil || rl.RequestMaxLimit == nil || periodOf(rl.TokenResetDuration) == periodOf(rl.RequestResetDuration)) {
+			w.ID = rl.ID
+		}
+		row := configstoreTables.TableLimitWindow{ID: cmp.Or(w.ID, configstoreTables.DerivedWindowID(id, w.Reset)), LimitID: id, ResetPeriod: w.Reset,
+			ResetConfig: w.ResetConfig, MaxCost: w.Cost, MaxTokens: w.Tokens, MaxRequests: w.Requests, CreatedAt: time.Now()}
+		counter := configstoreTables.TableLimitCounter{WindowID: row.ID}
+		var start, created time.Time
+		for _, b := range source.Budgets {
+			if cmp.Or(b.ResetDuration, configstoreTables.ResetDurationNever) == w.Reset {
+				counter.Cost, start, created = b.CurrentUsage, b.LastReset, b.CreatedAt
+			}
+		}
+		if rl := source.RateLimit; rl != nil {
+			if rl.TokenMaxLimit != nil && periodOf(rl.TokenResetDuration) == w.Reset {
+				counter.Tokens, start, created = rl.TokenCurrentUsage, rl.TokenLastReset, rl.CreatedAt
+			}
+			if rl.RequestMaxLimit != nil && periodOf(rl.RequestResetDuration) == w.Reset {
+				counter.Requests, start, created = rl.RequestCurrentUsage, rl.RequestLastReset, rl.CreatedAt
+			}
+		}
+		if !created.IsZero() {
+			row.CreatedAt = created
+		} else if !start.IsZero() {
+			row.CreatedAt = start
+		}
+		if err := db.Create(&row).Error; err != nil {
+			return err
+		}
+		if start.IsZero() {
+			continue
+		}
+		counter.WindowStart = &start
+		if err := db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&counter).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // mustGovernanceStore is governanceStore failing the test on an error.
@@ -317,14 +459,17 @@ func (h *liveHarness) putCustomer(customer *configstoreTables.TableCustomer) {
 func (h *liveHarness) putModelConfig(mc *configstoreTables.TableModelConfig) {
 	h.t.Helper()
 	h.must(h.writeModelConfig(mc, nil, nil), "write model config "+mc.ID)
-	h.refresh(livestore.Ref{Kind: livestore.KindModelConfig, ID: mc.ID})
+	for _, store := range h.stores {
+		h.must(h.holdSavedCounters(store), "load the counters of "+mc.ID)
+	}
+	h.refresh(modelConfigRef(mc.Scope, mc.ID))
 }
 
 // deleteModelConfig deletes a model config with its budgets and rate limit and removes its record.
 func (h *liveHarness) deleteModelConfig(id string) {
 	h.t.Helper()
 	h.must(h.configStore.DeleteModelConfig(h.ctx, id), "delete model config "+id)
-	h.refresh(livestore.Ref{Kind: livestore.KindModelConfig, ID: id, Remove: true})
+	h.refresh(livestore.Ref{Kind: livestore.KindModelConfig, ID: id, Remove: true}, livestore.Ref{Kind: livestore.KindLimit, ID: id, Remove: true})
 }
 
 // putProvider writes a provider's governance columns (and its budget and rate limit) and refreshes
@@ -333,6 +478,7 @@ func (h *liveHarness) putProvider(p *configstoreTables.TableProvider) {
 	h.t.Helper()
 	h.must(h.writeProvider(p, nil, nil), "write provider "+p.Name)
 	h.refresh(livestore.Ref{Kind: livestore.KindProvider, ID: p.Name})
+	require.NoError(h.t, h.live.RefreshKind(h.ctx, livestore.KindLimit))
 }
 
 // setProviders writes providers and their keys as a providers config save does and refreshes their
@@ -702,6 +848,16 @@ func (h *liveHarness) writeTeam(t *configstoreTables.TableTeam, listedBudgets ma
 
 // writeModelConfig writes a model config with its rate limit and budgets.
 func (h *liveHarness) writeModelConfig(mc *configstoreTables.TableModelConfig, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
+	if configstore.ModelConfigsAreLimits(cmp.Or(mc.Scope, configstoreTables.ModelConfigScopeGlobal)) {
+		source := configstoreTables.V2LimitSource{CalendarAligned: mc.CalendarAligned, RateLimit: listedRateLimit(mc.RateLimitID, mc.RateLimit, listedRateLimits)}
+		for _, b := range mc.Budgets {
+			if l, ok := listedBudgets[b.ID]; ok {
+				b = l
+			}
+			source.Budgets = append(source.Budgets, b)
+		}
+		return h.writeGlobalLimit(mc.ID, mc.ModelName, mc.Provider, source)
+	}
 	row := *mc
 	rlID, err := h.writeRateLimitOf(mc.RateLimitID, mc.RateLimit, listedRateLimits)
 	if err != nil {
@@ -731,37 +887,51 @@ func (h *liveHarness) writeModelConfig(mc *configstoreTables.TableModelConfig, l
 	return h.writeHeldBudgets(mc.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.ModelConfigID = &id })
 }
 
-// writeProvider writes a provider's governance columns, creating the provider row when there is
-// none, with its budget and rate limit.
+// writeProvider writes a provider, creating its row when there is none, and the limit its budget and rate limit
+// make for every model of it.
 func (h *liveHarness) writeProvider(p *configstoreTables.TableProvider, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
-	rlID, err := h.writeRateLimitOf(p.RateLimitID, p.RateLimit, listedRateLimits)
-	if err != nil {
+	var n int64
+	if err := h.db.Model(&configstoreTables.TableProvider{}).Where("name = ?", p.Name).Count(&n).Error; err != nil {
 		return err
 	}
-	budgetID := p.BudgetID
-	if p.Budget != nil && p.Budget.ID != "" {
-		if _, listed := listedBudgets[p.Budget.ID]; !listed {
-			b := *p.Budget
-			clearBudgetHolders(&b)
-			if err := h.saveBudget(b); err != nil {
-				return err
-			}
+	if n == 0 {
+		row := configstoreTables.TableProvider{Name: p.Name, CustomProviderConfig: p.CustomProviderConfig}
+		if err := h.db.Omit(clause.Associations).Create(&row).Error; err != nil {
+			return err
 		}
-		id := p.Budget.ID
-		budgetID = &id
 	}
-	var existing configstoreTables.TableProvider
-	err = h.db.Select("id").Where("name = ?", p.Name).First(&existing).Error
-	switch {
-	case err == nil:
-		return h.db.Model(&configstoreTables.TableProvider{}).Where("name = ?", p.Name).
-			UpdateColumns(map[string]any{"budget_id": budgetID, "rate_limit_id": rlID}).Error
-	case errors.Is(err, gorm.ErrRecordNotFound):
-		row := configstoreTables.TableProvider{Name: p.Name, BudgetID: budgetID, RateLimitID: rlID, CustomProviderConfig: p.CustomProviderConfig}
-		return h.db.Omit(clause.Associations).Create(&row).Error
-	default:
-		return err
+	source := configstoreTables.V2LimitSource{RateLimit: listedRateLimit(p.RateLimitID, p.RateLimit, listedRateLimits)}
+	if p.Budget != nil {
+		source.Budgets = []configstoreTables.TableBudget{*p.Budget}
 	}
+	if p.BudgetID != nil {
+		if b, ok := listedBudgets[*p.BudgetID]; ok {
+			source.Budgets = []configstoreTables.TableBudget{b}
+		}
+	}
+	place := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: p.Name, Model: configstoreTables.ModelConfigAllModels}
+	return h.writeGlobalLimit(place.DerivedLimitID(), place.Model, &p.Name, source)
+}
+
+// periodOf is the reset period of a rate limit's cap, "never" when it names none.
+func periodOf(period *string) string {
+	if period == nil {
+		return configstoreTables.ResetDurationNever
+	}
+	return *period
+}
+
+// listedRateLimit is the rate limit a holder names: the listed copy when there is one, else the nested one.
+func listedRateLimit(id *string, nested *configstoreTables.TableRateLimit, listed map[string]configstoreTables.TableRateLimit) *configstoreTables.TableRateLimit {
+	if id == nil && nested != nil {
+		id = &nested.ID
+	}
+	if id != nil {
+		if rl, ok := listed[*id]; ok {
+			return &rl
+		}
+	}
+	return nested
 }
 
 // writeVirtualKey writes a key and its child rows: provider configs with their keys, budgets and

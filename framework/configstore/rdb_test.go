@@ -40,6 +40,7 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 		&tables.TableLimitWindow{},
 		&tables.TableLimitCounter{},
 		&tables.TableLimitOverride{},
+		&tables.TableLimitV2Row{},
 		&tables.TableRateLimit{},
 		&tables.TableModelConfig{},
 		&tables.TableRoutingRule{},
@@ -6250,20 +6251,21 @@ func TestRDBConfigStore_CreatedAtSurvivesConfigSync(t *testing.T) {
 		{
 			name: "ModelConfig",
 			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
+				require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-mc", Name: "Key", Value: *schemas.NewSecretVar("sk-bf-mc")}))
 				require.NoError(t, store.CreateModelConfig(ctx, &tables.TableModelConfig{
-					ID: "mc-a", ModelName: "gpt-4o", Scope: "global",
+					ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: new("vk-mc"),
 				}))
-				created, err := store.GetModelConfig(ctx, "global", nil, "gpt-4o", nil)
+				created, err := store.GetModelConfigByID(ctx, "mc-a")
 				require.NoError(t, err)
 				return created.CreatedAt
 			},
 			sync: func(t *testing.T, store *RDBConfigStore) {
 				require.NoError(t, store.UpdateModelConfig(ctx, &tables.TableModelConfig{
-					ID: "mc-a", ModelName: "gpt-4o", Scope: "global", CalendarAligned: true,
+					ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: new("vk-mc"), CalendarAligned: true,
 				}))
 			},
 			verify: func(t *testing.T, store *RDBConfigStore) time.Time {
-				got, err := store.GetModelConfig(ctx, "global", nil, "gpt-4o", nil)
+				got, err := store.GetModelConfigByID(ctx, "mc-a")
 				require.NoError(t, err)
 				require.True(t, got.CalendarAligned)
 				return got.CreatedAt
