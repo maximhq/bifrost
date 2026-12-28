@@ -9851,7 +9851,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] POST /v1/alpha/search openai gpt-5.6-luna web search without id - OpenAI rejects it after passthrough dispatch",
+          "name": "[EXPECT-400] POST /v1/alpha/search openai gpt-5.6-luna web search without id - OpenAI rejects it after passthrough dispatch - #10864",
           "event": [
             {
               "listen": "test",
@@ -9867,7 +9867,7 @@
                   "  pm.expect(err.code, 'failed: ' + pm.response.text()).to.equal('missing_required_parameter');",
                   "  pm.expect(err.param, 'failed: ' + pm.response.text()).to.equal('id');",
                   "});",
-                  "pm.test('the search is dispatched as a passthrough to /v1/alpha/search', function () {",
+                  "pm.test('the search is dispatched as a passthrough (path /v1/alpha/search checked in headers placement)', function () {",
                   "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
                   "  // x-bifrost-passthrough-path is written only in extra_fields_placement=headers; a passthrough body is the raw upstream body, so body mode has nothing to check.",
                   "  var passthroughPath = pm.response.headers.get('x-bifrost-passthrough-path');",
@@ -9905,7 +9905,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] POST /openai/v1/alpha/search openai gpt-5.6-luna web search without id - OpenAI rejects it after passthrough dispatch",
+          "name": "[EXPECT-400] POST /openai/v1/alpha/search openai gpt-5.6-luna web search without id - OpenAI rejects it after passthrough dispatch - #10864",
           "event": [
             {
               "listen": "test",
@@ -9921,7 +9921,7 @@
                   "  pm.expect(err.code, 'failed: ' + pm.response.text()).to.equal('missing_required_parameter');",
                   "  pm.expect(err.param, 'failed: ' + pm.response.text()).to.equal('id');",
                   "});",
-                  "pm.test('the search is dispatched as a passthrough to /v1/alpha/search', function () {",
+                  "pm.test('the search is dispatched as a passthrough (path /v1/alpha/search checked in headers placement)', function () {",
                   "  pm.expect(pm.response.headers.get('x-bifrost-request-type'), pm.response.text()).to.equal('passthrough');",
                   "  // x-bifrost-passthrough-path is written only in extra_fields_placement=headers; a passthrough body is the raw upstream body, so body mode has nothing to check.",
                   "  var passthroughPath = pm.response.headers.get('x-bifrost-passthrough-path');",
