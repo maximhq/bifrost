@@ -35,6 +35,7 @@ func IsModelRouterTier(tier string) bool {
 // RouterID carries no foreign key: DeleteModelRouter removes a router's
 // targets with the router, in the same transaction.
 type TableModelRouterTarget struct {
+	ID              uint    `gorm:"primaryKey;autoIncrement" json:"-"` // surrogate key; the replica identity
 	RouterID        string  `gorm:"type:varchar(255);not null;index;uniqueIndex:idx_model_router_target_config" json:"-"`
 	Tier            string  `gorm:"type:varchar(20);not null;uniqueIndex:idx_model_router_target_config" json:"tier,omitempty"` // empty for a conditional router
 	Provider        *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"provider,omitempty"`     // nil = keep the request's provider
