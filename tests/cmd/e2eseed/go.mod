@@ -1,6 +1,6 @@
 module github.com/maximhq/bifrost/tests/cmd/e2eseed
 
-go 1.27.4
+go 1.27.5
 
 replace (
 	github.com/maximhq/bifrost/core => ../../../core
@@ -143,4 +143,4 @@ require (
 	gorm.io/gorm v1.31.1 // indirect
 )
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261227145542-f1c2d6327ed4

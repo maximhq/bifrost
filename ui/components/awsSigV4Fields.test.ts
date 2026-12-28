@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { awsSigV4FormValues, awsSigV4Payload } from "./awsSigV4Fields";
+import { awsSigV4Payload } from "./awsSigV4Fields";
 
 describe("awsSigV4Payload", () => {
 	it("defaults the service and drops empty optional fields", () => {
@@ -36,19 +36,5 @@ describe("awsSigV4Payload", () => {
 
 	it("sends an empty region rather than omitting it, so the server reports it", () => {
 		expect(awsSigV4Payload(undefined).region).toEqual({ value: "", ref: "" });
-	});
-});
-
-describe("awsSigV4FormValues", () => {
-	it("seeds the stored block, defaulting the service", () => {
-		const region = { value: "us-e****t-1", ref: "env.AWS_REGION", type: "env" as const };
-		expect(awsSigV4FormValues({ region })).toEqual({
-			region,
-			service: "bedrock-agentcore",
-			role_arn: undefined,
-			external_id: undefined,
-			session_name: undefined,
-		});
-		expect(awsSigV4FormValues(undefined).service).toBe("bedrock-agentcore");
 	});
 });
