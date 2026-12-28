@@ -251,7 +251,8 @@ env.BIFROST_PGVECTOR_PASSWORD
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- .Values.vectorStore.weaviate.external.host }}
 {{- else }}
-{{- printf "%s-weaviate" (include "bifrost.fullname" .) }}
+{{- /* The bundled Service exposes Weaviate's HTTP endpoint on port 8080. */ -}}
+{{- printf "%s-weaviate:8080" (include "bifrost.fullname" .) }}
 {{- end }}
 {{- end }}
 
