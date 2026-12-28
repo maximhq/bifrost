@@ -198,7 +198,7 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 
 // TestRepositoryKeepsDataInTheLiveStore fails on any raw map in this repository the allowlist
 // does not name, and on any allowlist entry that no longer names one. A new finding belongs in the
-// live store; when it cannot go there, add it to allowlist.txt with its group and reason. It scans
+// live store; when it cannot go there, ask the owner to approve an allowlist.txt entry. It scans
 // the repository root, two levels up; tests/ (this module included), examples/ and the git-ignored
 // scratch directory are not scanned.
 func TestRepositoryKeepsDataInTheLiveStore(t *testing.T) {
@@ -211,9 +211,9 @@ func TestRepositoryKeepsDataInTheLiveStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range unlisted {
-		t.Errorf("raw map outside the live store: %s (move it into livestore, or allowlist it with its reason)", f)
+		t.Errorf("raw map outside the live store: %s (move it into livestore, or ask the owner to approve an allowlist entry)", f)
 	}
 	for _, entry := range stale {
-		t.Errorf("allowlist entry names nothing any more, remove it: %s", entry)
+		t.Errorf("allowlist entry names nothing any more, ask the owner to approve removing it: %s", entry)
 	}
 }
