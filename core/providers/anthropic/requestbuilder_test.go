@@ -4245,6 +4245,37 @@ func TestBuildAnthropicRequestBody_CachePrefixKeyOrder(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("vertex/raw_safeguards", func(t *testing.T) {
+		rawWithSafeguards := []byte(`{"model":"claude-opus-4-8","max_tokens":1024,"safeguards":[{"classifier_context":{"cwd":"/repo"}}],"messages":[{"role":"user","content":"hello"}],"system":"be nice","tools":[{"name":"t","description":"d","input_schema":{"type":"object"}}],"metadata":{"user_id":"u"}}`)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		cfg := AnthropicRequestBuildConfig{Provider: schemas.Vertex, Model: "claude-opus-4-8"}
+		out, bErr := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{
+			Provider:       schemas.Vertex,
+			Model:          "claude-opus-4-8",
+			RawRequestBody: rawWithSafeguards,
+			Input:          makeSimpleInput("hello"),
+			Params: &schemas.ResponsesParameters{
+				ExtraParams: map[string]interface{}{
+					"safeguards": json.RawMessage(`[{"classifier_context":{"cwd":"/repo"}}]`),
+				},
+			},
+		}, cfg)
+		if bErr != nil {
+			t.Fatalf("build: %v", bErr.Error.Message)
+		}
+		if !json.Valid(out) {
+			t.Fatalf("invalid JSON: %s", out)
+		}
+		keys := topLevelKeys(out)
+		if len(keys) < 4 {
+			t.Fatalf("expected at least 4 keys, got %v", keys)
+		}
+		if got := keys[len(keys)-4:]; !slices.Equal(got, []string{"tools", "system", "messages", "safeguards"}) {
+			t.Fatalf("vertex body must end with tools, system, messages, safeguards; got %v", keys)
+		}
+	})
 }
 
 func TestMoveCachePrefixKeysLast(t *testing.T) {
@@ -4260,6 +4291,9 @@ func TestMoveCachePrefixKeysLast(t *testing.T) {
 		{"not an object", `[1,2]`, `[1,2]`},
 		{"empty object", `{}`, `{}`},
 		{"duplicate key left alone", `{"messages":[1],"system":"s","messages":[2]}`, `{"messages":[1],"system":"s","messages":[2]}`},
+		{"safeguards before messages", `{"metadata":{"user_id":"u"},"safeguards":[{"classifier_context":{"cwd":"/a"}}],"messages":[1],"system":"s","tools":[2]}`, `{"metadata":{"user_id":"u"},"tools":[2],"system":"s","messages":[1],"safeguards":[{"classifier_context":{"cwd":"/a"}}]}`},
+		{"already ordered with safeguards", `{"a":1,"tools":[],"system":"s","messages":[],"safeguards":[]}`, `{"a":1,"tools":[],"system":"s","messages":[],"safeguards":[]}`},
+		{"safeguards after messages without tools or system", `{"safeguards":[1],"a":2,"messages":[3]}`, `{"a":2,"messages":[3],"safeguards":[1]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
