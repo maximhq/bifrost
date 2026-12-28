@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+	buildSparkGeometry,
 	buildSparkPoints,
 	formatMs,
 	formatPctChange,
 	formatPointDelta,
 	metricsState,
+	SPARK_HEIGHT,
+	SPARK_INSET,
 	SPARK_POINTS,
+	SPARK_VERTICAL_INSET,
+	SPARK_WIDTH,
 	sparkIndexAt,
 	tokenSplit,
 	weightedP95,
@@ -131,6 +136,41 @@ describe("sparkIndexAt", () => {
 
 	it("has only one point to pick from a single-point series", () => {
 		expect(sparkIndexAt(40, width, 1)).toBe(0);
+	});
+});
+
+describe("buildSparkGeometry", () => {
+	it("returns empty geometry when fewer than two points are supplied", () => {
+		expect(buildSparkGeometry([])).toEqual({ coords: [], polylinePoints: "" });
+		expect(buildSparkGeometry([42])).toEqual({ coords: [], polylinePoints: "" });
+	});
+
+	it("maps min to bottom inset, max to top inset, and spaces x evenly across the inset span", () => {
+		const { coords, polylinePoints } = buildSparkGeometry([0, 50, 100]);
+		expect(coords).toEqual([
+			{ x: SPARK_INSET, y: SPARK_HEIGHT - SPARK_VERTICAL_INSET },
+			{ x: SPARK_WIDTH / 2, y: SPARK_HEIGHT / 2 },
+			{ x: SPARK_WIDTH - SPARK_INSET, y: SPARK_VERTICAL_INSET },
+		]);
+		expect(polylinePoints).toBe("2,13 28,8 54,3");
+	});
+
+	it("centres a flat series vertically instead of pinning it to an edge", () => {
+		const { coords, polylinePoints } = buildSparkGeometry([10, 10, 10]);
+		expect(coords).toEqual([
+			{ x: 2, y: 8 },
+			{ x: 28, y: 8 },
+			{ x: 54, y: 8 },
+		]);
+		expect(polylinePoints).toBe("2,8 28,8 54,8");
+	});
+
+	it("places every coordinate where sparkIndexAt resolves back to its own index", () => {
+		const values = [4, 12, 7, 19, 3, 15];
+		const { coords } = buildSparkGeometry(values);
+		coords.forEach((coord, index) => {
+			expect(sparkIndexAt(coord.x, SPARK_WIDTH, values.length)).toBe(index);
+		});
 	});
 });
 describe("windowTrend", () => {
