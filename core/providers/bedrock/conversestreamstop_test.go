@@ -408,7 +408,7 @@ func TestConverseStreamAnthropicStopSequence(t *testing.T) {
 }
 
 // TestConverseStreamGuardrailStopReason pins that a Bedrock guardrail block keeps its
-// native stopReason on converse-stream (issue #9572). The finalizer folds guardrail_intervened
+// native stopReason on converse-stream. The finalizer folds guardrail_intervened
 // and content_filtered into the same content_filter incomplete details, so the details alone
 // cannot tell them apart; the explicit stop reason has to win for the guardrail case, as it
 // does on non-streaming /converse.
@@ -471,6 +471,29 @@ func TestConverseStreamGuardrailStopReason(t *testing.T) {
 			}
 		})
 	}
+
+	// Nova invoke-with-response-stream shares the converse-stream encoder, so the guardrail
+	// reason has to survive that route too.
+	t.Run("nova invoke stream", func(t *testing.T) {
+		_, payload, err := ToBedrockInvokeMessagesStreamResponse(testBedrockCtx(), &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeIncomplete,
+			Response: &schemas.BifrostResponsesResponse{
+				Model:             "amazon.nova-pro-v1:0",
+				StopReason:        schemas.Ptr("guardrail_intervened"),
+				IncompleteDetails: contentFilter,
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		event, ok := payload.(*BedrockStreamEvent)
+		if !ok || event == nil || event.StopReason == nil {
+			t.Fatalf("response.incomplete produced no messageStop (payload=%+v)", payload)
+		}
+		if *event.StopReason != "guardrail_intervened" {
+			t.Errorf("stopReason = %q, want %q", *event.StopReason, "guardrail_intervened")
+		}
+	})
 }
 
 // BenchmarkConverseStreamEndTurn measures a short end_turn ConverseStream from upstream
