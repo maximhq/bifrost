@@ -605,3 +605,72 @@ func BenchmarkLimitWindows(b *testing.B) {
 		}
 	}
 }
+
+// TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes runs an override beside a budget's: for every
+// period kind, grant length and number of periods since the grant, both refuse at the same dollar and
+// both report the same percentage used. A consumer's cap is not raised by the owner's override.
+func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
+	now := time.Now().UTC()
+	store := newStandaloneStore(t)
+	for _, tc := range besideCases(now) {
+		w := &registry.LimitWindow{
+			TableLimitWindow:  configstoreTables.TableLimitWindow{ID: tc.id, ResetPeriod: tc.period, MaxCost: schemas.Ptr(10.0)},
+			ParsedResetPeriod: configstoreTables.ResetLength(tc.period),
+		}
+		limit := &registry.Limit{TableLimit: configstoreTables.TableLimit{CalendarAligned: tc.aligned}}
+		anchor := periodStart(limit, w, tc.created, now)
+		for _, mode := range []configstoreTables.BudgetOverrideMode{configstoreTables.BudgetOverrideModeForever, configstoreTables.BudgetOverrideModeCycles} {
+			if mode == configstoreTables.BudgetOverrideModeCycles && tc.period == "never" {
+				continue // refused on a budget that never resets
+			}
+			for total := 1; total <= 3; total++ {
+				cycles := total
+				if mode == configstoreTables.BudgetOverrideModeForever {
+					cycles = 0
+				}
+				for periods := -1; periods <= 4; periods++ {
+					start := periodStart(limit, w, tc.created, anchor.Add(time.Duration(periods)*w.ParsedResetPeriod+w.ParsedResetPeriod/2))
+					for _, drift := range []time.Duration{0, -300, 300} { // nanoseconds, as an instant sent between nodes rounds
+						budget := configstoreTables.TableBudget{MaxLimit: 10, ResetDuration: tc.period, LastReset: start.Add(drift), IsCalendarAligned: tc.aligned}
+						require.NoError(t, budget.SetOverrideAt(5, mode, cycles, anchor))
+						budget.RefreshOverrideCyclesRemaining()
+						w.Override = &configstoreTables.TableLimitOverride{WindowID: tc.id, Amount: 5, Mode: mode, CyclesTotal: cycles, AnchorReset: &anchor}
+						got, ok := costCap(limit, w, CounterKey{}, unixNanos(start.Add(drift)))
+						require.True(t, ok)
+						require.Equal(t, budget.EffectiveMaxLimit(), got, "%s %s for %d, %d periods on, drift %s", tc.id, mode, total, periods, drift)
+						got, _ = costCap(limit, w, CounterKey{ConsumerType: "consumer", ConsumerID: "h"}, unixNanos(start))
+						require.Equal(t, 10.0, got)
+					}
+				}
+			}
+		}
+	}
+
+	// February is shorter than the 30 days a month's length parses to, and still a whole period.
+	february := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	monthly := &registry.LimitWindow{
+		TableLimitWindow:  configstoreTables.TableLimitWindow{ResetPeriod: "1M", MaxCost: schemas.Ptr(10.0)},
+		ParsedResetPeriod: configstoreTables.ResetLength("1M"),
+		Override:          &configstoreTables.TableLimitOverride{Amount: 5, Mode: configstoreTables.BudgetOverrideModeCycles, CyclesTotal: 1, AnchorReset: &february},
+	}
+	calendar := &registry.Limit{TableLimit: configstoreTables.TableLimit{CalendarAligned: true}}
+	for start, want := range map[time.Time]float64{february: 15, february.AddDate(0, 1, 0): 10} {
+		got, _ := costCap(calendar, monthly, CounterKey{}, unixNanos(start))
+		require.Equal(t, want, got, "in the month from %s", start)
+	}
+
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), CreatedAt: now.Add(-time.Hour)})
+	require.NoError(t, harnessDB(t, store).Create(&configstoreTables.TableLimitOverride{WindowID: "w", Amount: 10, Mode: configstoreTables.BudgetOverrideModeForever}).Error)
+	require.NoError(t, store.live.Refresh(t.Context(), []livestore.Ref{{Kind: livestore.KindLimit, ID: "l"}}))
+	held := []schemas.Limit{{ID: "l", OwnerKind: "virtual_key", OwnerName: "vk"}}
+	store.ChargeLimits(t.Context(), held, CounterUsage{Cost: 15})
+	decision, err := store.CheckLimits(t.Context(), held, nil)
+	require.NoError(t, err)
+	require.Equal(t, DecisionAllow, decision)
+	status := &BudgetAndRateLimitStatus{}
+	store.AddLimitStatus(status, held, nil)
+	require.Equal(t, 75.0, status.BudgetPercentUsed)
+	store.ChargeLimits(t.Context(), held, CounterUsage{Cost: 5})
+	_, err = store.CheckLimits(t.Context(), held, nil)
+	require.ErrorContains(t, err, "20.0000 >= 20.0000 dollars")
+}

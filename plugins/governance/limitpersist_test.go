@@ -200,6 +200,69 @@ func TestAStoreThatCannotReadItsCountersDoesNotStart(t *testing.T) {
 	require.ErrorContains(t, err, "failed to load limit counters")
 }
 
+// The counters of a removed window go from memory and from the database, however many consumers counted on
+// it and whether the node saw the removal or started after it; the counters of a window still held stay.
+func TestRemovedWindowsLoseTheirCounters(t *testing.T) {
+	const consumers = cleanUpBatchSize + 5
+	for name, seesRemoval := range map[string]bool{"seen by the node": true, "before the node started": false} {
+		t.Run(name, func(t *testing.T) {
+			onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+				require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimit{}, &configstoreTables.TableLimitWindow{}))
+				kept := configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "10m", MaxCost: schemas.Ptr(5.0)}
+				putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, kept, configstoreTables.TableLimitWindow{ID: "w-removed", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0)})
+				now := unixNanos(time.Now())
+				holdCounter(store, CounterKey{WindowID: "w"}, CounterState{Start: now})
+				for i := range consumers {
+					holdCounter(store, CounterKey{WindowID: "w-removed", ConsumerType: "consumer", ConsumerID: time.Duration(i).String()}, CounterState{Start: now})
+				}
+				saveCounters(t, store, nil)
+				rows := func() (n int64) {
+					require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Count(&n).Error)
+					return n
+				}
+				require.EqualValues(t, consumers+1, rows())
+
+				require.NoError(t, store.CleanUpLimitCounters(t.Context(), true))
+				require.EqualValues(t, consumers+1, rows(), "nothing is removed yet")
+				putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, kept)
+				if !seesRemoval {
+					store.removedWindows.Flush()
+					restart(t, store)
+				}
+				require.NoError(t, store.CleanUpLimitCounters(t.Context(), true))
+				require.EqualValues(t, 1, rows())
+				require.Equal(t, 1, store.limitCounters.Len())
+				require.Zero(t, store.removedWindows.Len())
+			})
+		})
+	}
+}
+
+// A node that has not read a window's record yet deletes none of its saved counters, and a node that does
+// not save counters drops only its own.
+func TestCleanUpLeavesTheRowsItMustNotDelete(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimit{}, &configstoreTables.TableLimitWindow{}))
+		require.NoError(t, db.Create(&configstoreTables.TableLimit{ID: "l-new", Scope: "virtual_key", ScopeID: schemas.Ptr("vk-new"), Model: "*"}).Error)
+		require.NoError(t, db.Create(&configstoreTables.TableLimitWindow{ID: "w-new", LimitID: "l-new", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0)}).Error)
+		require.NoError(t, db.Create([]configstoreTables.TableLimitCounter{{WindowID: "w-new", Cost: 3}, {WindowID: "w-gone", Cost: 4}}).Error)
+		windows := func() (ids []string) {
+			require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Order("window_id").Pluck("window_id", &ids).Error)
+			return ids
+		}
+		restart(t, store)
+		holdCounter(store, CounterKey{WindowID: "w-gone"}, CounterState{})
+		require.NoError(t, store.CleanUpLimitCounters(t.Context(), false))
+		require.Zero(t, store.limitCounters.Len())
+		require.Equal(t, []string{"w-gone", "w-new"}, windows())
+
+		restart(t, store)
+		require.NoError(t, store.CleanUpLimitCounters(t.Context(), true))
+		require.Equal(t, []string{"w-new"}, windows())
+		require.Zero(t, store.removedWindows.Len())
+	})
+}
+
 // The tracker saves counters on every cycle, and once more on shutdown for what was charged since.
 func TestTheTrackerSavesCountersEveryCycleAndOnShutdown(t *testing.T) {
 	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
@@ -219,6 +282,30 @@ func TestTheTrackerSavesCountersEveryCycleAndOnShutdown(t *testing.T) {
 		store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, CounterUsage{Cost: 1})
 		require.NoError(t, tracker.Cleanup())
 		require.Equal(t, 2.0, saved())
+	})
+}
+
+// The tracker's cycle cleans up a removed window, and a window that is held again keeps its counter.
+func TestTheTrackerCleansUpRemovedWindowsOnly(t *testing.T) {
+	onCounterDatabases(t, func(t *testing.T, store *LocalGovernanceStore, db *gorm.DB) {
+		require.NoError(t, db.AutoMigrate(&configstoreTables.TableLimit{}, &configstoreTables.TableLimitWindow{}))
+		if db.Dialector.Name() == "sqlite" {
+			full, _ := harnessDBs.Load(store.live)
+			store.configStore = full.(configstore.ConfigStore)
+		}
+		now := unixNanos(time.Now())
+		holdCounter(store, CounterKey{WindowID: "w"}, CounterState{Start: now})
+		store.removedWindows.Put("w", struct{}{})
+		require.NoError(t, store.CleanUpLimitCounters(t.Context(), false))
+		require.Equal(t, 1, store.limitCounters.Len(), "a window that is held keeps its counter")
+
+		saveCounters(t, store, nil)
+		putLimit(t, store, configstoreTables.TableLimit{ID: "l"})
+		NewUsageTracker(t.Context(), store, nil, nil, NewMockLogger()).resetExpiredCounters(t.Context())
+		var rows int64
+		require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Count(&rows).Error)
+		require.Zero(t, rows)
+		require.Zero(t, store.limitCounters.Len())
 	})
 }
 
@@ -333,8 +420,9 @@ func TestASaveLocksOnlyTheCountersItChangesOnPostgres(t *testing.T) {
 	}
 }
 
-// Two nodes that save the same counters at once wait for each other and never deadlock: both take the rows in
-// one order. A lock on the middle row makes both hold rows before either can go on.
+// Two nodes that save the same counters at once, and a save that meets a clean-up of the same rows on
+// another node, wait for each other and never deadlock: every writer takes the rows in one order. A lock on
+// the middle row makes both writers hold rows before either can go on.
 func TestWritersOfTheSameCountersDoNotDeadlockOnPostgres(t *testing.T) {
 	const consumers = 100
 	ids := make([]string, consumers)
@@ -350,6 +438,11 @@ func TestWritersOfTheSameCountersDoNotDeadlockOnPostgres(t *testing.T) {
 				holdCounter(store, key(id), CounterState{TotalUsage: CounterUsage{Cost: 3}, Start: unixNanos(time.Now()), ResetAt: unixNanos(time.Now())})
 			}
 			return store.GetLimitCounterDumper(t.Context(), nil)
+		},
+		"the clean-up of a removed window": func(t *testing.T, store *LocalGovernanceStore) func(context.Context) error {
+			putLimit(t, store, configstoreTables.TableLimit{ID: "l"})
+			store.removedWindows.Put("w", struct{}{})
+			return func(ctx context.Context) error { return store.CleanUpLimitCounters(ctx, true) }
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

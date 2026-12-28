@@ -265,6 +265,13 @@ func TestLimitsAreReadWithTheirWindows(t *testing.T) {
 		&tables.TableLimitWindow{ID: "w-a-day", LimitID: "limit-a", ResetPeriod: "1d", MaxCost: ptr(10.0)},
 	)
 
+	// Only the owner's override belongs to the record; a consumer's does not.
+	insert(t, db,
+		&tables.TableLimitOverride{WindowID: "w-a-month", Amount: 25, Mode: tables.BudgetOverrideModeForever},
+		&tables.TableLimitOverride{WindowID: "w-a-month", ConsumerType: "consumer", ConsumerID: "h", Amount: 50, Mode: tables.BudgetOverrideModeForever},
+		&tables.TableLimitOverride{WindowID: "w-a-day", ConsumerType: "consumer", ConsumerID: "h", Amount: 50, Mode: tables.BudgetOverrideModeForever},
+	)
+
 	var walked []*Limit
 	pages, after := 0, ""
 	for {
@@ -288,11 +295,16 @@ func TestLimitsAreReadWithTheirWindows(t *testing.T) {
 	require.True(t, walked[1].CalendarAligned, "the limit's own columns are read")
 	require.Equal(t, "openai", *walked[1].Provider)
 	lengths := make(map[string]time.Duration)
+	overrides := make(map[string]float64)
 	for _, l := range walked {
 		for _, w := range l.Windows {
 			lengths[w.ID] = w.ParsedResetPeriod
+			if w.Override != nil {
+				overrides[w.ID] = w.Override.Amount
+			}
 		}
 	}
+	require.Equal(t, map[string]float64{"w-a-month": 25}, overrides, "a window holds its owner's override and no other")
 	require.Equal(t, map[string]time.Duration{
 		"w-a-day": 24 * time.Hour, "w-a-hour": time.Hour, "w-a-month": 30 * 24 * time.Hour, "w-b-minute": time.Minute,
 	}, lengths, "each window holds its reset period's length, parsed as it was read")

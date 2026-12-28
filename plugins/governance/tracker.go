@@ -363,6 +363,10 @@ func (t *UsageTracker) resetExpiredCounters(ctx context.Context) {
 		t.logger.Error("failed to dump limit counters to database: %v", err)
 	}
 
+	if err := t.store.CleanUpLimitCounters(ctx, true); err != nil && ctx.Err() == nil {
+		t.logger.Error("failed to clean up the counters of removed limit windows: %v", err)
+	}
+
 	// ==== PART 4: Sweep expired billing-idempotency keys ====
 	t.sweepBilled()
 

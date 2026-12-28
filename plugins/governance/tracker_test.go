@@ -569,6 +569,9 @@ func (s *cleanupOrderingStore) GetLimitCounterDumper(context.Context, RemoteUsag
 	return func(context.Context) error { return nil }
 }
 
+// CleanUpLimitCounters cleans up nothing, so the cleanup ordering is all the test observes.
+func (s *cleanupOrderingStore) CleanUpLimitCounters(context.Context, bool) error { return nil }
+
 func (s *cleanupOrderingStore) ResetExpiredRateLimits(context.Context, []*RateLimitReset) error {
 	return nil
 }
