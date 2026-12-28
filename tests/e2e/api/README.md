@@ -1160,7 +1160,10 @@ Notes:
 
 - Every resource is named `catwiring-openai-<scenario>-<run-id>`, where the
   run-id is built once per run from `e2e_seed_prefix` plus a timestamp nonce, so
-  parallel runs never collide and a failed run leaves no blocking state.
+  parallel runs never collide and a failed run leaves no blocking state. The Bedrock
+  alias scenario is the exception: it uses the global `bedrock` provider, so two runs
+  against one server race on it. Give each parallel run its own server (`--binary` with
+  a different `--port`).
 - The catalog's live-model cache is populated asynchronously by the key hooks, so
   every post-mutation catalog read polls with exponential backoff (up to 8 attempts)
   instead of asserting immediately. The alias inference request is sent once, after
@@ -1168,10 +1171,11 @@ Notes:
 - Each scenario has a cleanup folder that deletes its provider (cascading to its
   keys); it runs even when a mid-scenario step fails, and accepts 200/204/404.
 - The Bedrock alias scenario deletes the global `bedrock` provider only when its own
-  add created it. On a server that already has one, the add fails with 409, the scenario
-  is reported as failed, and the existing provider and its keys are left in place. A
-  `bedrock` provider left by an interrupted run, or by an add that failed after saving
-  it, has to be removed by hand.
+  add created it, which includes an add that saved the provider but failed to apply it
+  (500 with the code `saved_not_applied`): that add is reported as failed and cleanup
+  still deletes the provider. On a server that already has one, the add fails with 409,
+  the scenario is reported as failed, and the existing provider and its keys are left in
+  place. A `bedrock` provider left by an interrupted run has to be removed by hand.
 - To change or extend the scenarios, edit
   `runners/build-model-catalog-wiring.mjs` and re-run it, then commit
   both the script and the regenerated collection:

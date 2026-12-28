@@ -238,8 +238,10 @@ function expandScenario(sc) {
   const seg = provider.standard ? provider.type : providerSeg(sid);
   const cleanupName = `cleanup: delete provider [${sid}]`;
   // A standard provider is shared with whoever configured the server, so cleanup
-  // deletes it only when this run's add created it. The flag is cleared before the
-  // add is sent and after the delete, so one kept from an earlier run never counts.
+  // deletes it only when this run's add created it. That includes an add answered 500
+  // with the saved_not_applied code: its row was saved, only the reload failed. The flag
+  // is cleared before the add is sent and after the delete, so one kept from an earlier
+  // run never counts.
   const createdVar = provider.standard ? `created_provider_${sid}` : null;
   const items = [];
   let counter = 0;
@@ -268,7 +270,11 @@ function expandScenario(sc) {
         if (step.requestTimeoutSeconds) body.network_config = { ...body.network_config, default_request_timeout_in_seconds: step.requestTimeoutSeconds };
         const name = uniq("add provider");
         const addTest = mutationTest(name, [200, 201], cleanupName);
-        if (createdVar) addTest.push(`if (acceptable.indexOf(pm.response.code) >= 0) { pm.collectionVariables.set(${JSON.stringify(createdVar)}, 'true'); }`);
+        if (createdVar) addTest.push(
+          "var savedNotApplied = false;",
+          "try { savedNotApplied = pm.response.json().error.code === 'saved_not_applied'; } catch (e) { /* no error code in the body */ }",
+          `if (acceptable.indexOf(pm.response.code) >= 0 || savedNotApplied) { pm.collectionVariables.set(${JSON.stringify(createdVar)}, 'true'); }`,
+        );
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(createdVar ? [`pm.collectionVariables.unset(${JSON.stringify(createdVar)});`] : null, addTest)));
         for (const k of step.keys || []) items.push(addKey(k));

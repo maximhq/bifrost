@@ -1248,7 +1248,17 @@ test("catalog-wiring: the Bedrock alias limit checks read each route's own row a
 // Runs the Bedrock alias scenario as Newman would (skipped requests, jumps, then the next item)
 // against an in-memory gateway holding `providers`. `vars` outlives the run, as collection variables
 // kept from an earlier run would. Scripts get a clock that jumps, so the poll delays do not wait.
-function runBedrockAliasScenario({ providers, vars = {}, addProviderStatus = null, addKeyStatus = 200, cleanupOnly = false }) {
+// `addProviderStatus` and `addProviderBody` are the answer of an add that saved nothing;
+// `addSavedNotApplied` makes the add keep its row and answer the 500 of a failed reload.
+function runBedrockAliasScenario({
+  providers,
+  vars = {},
+  addProviderStatus = null,
+  addProviderBody = {},
+  addSavedNotApplied = false,
+  addKeyStatus = 200,
+  cleanupOnly = false,
+}) {
   const folder = catalogWiring.item.find((item) => item.name.startsWith("Model listings report the limits of a Bedrock key alias"));
   const flatten = (items) => items.flatMap((item) => (item.item ? flatten(item.item) : [item]));
   const steps = flatten(cleanupOnly ? folder.item.filter((item) => item.name === "Cleanup") : folder.item);
@@ -1262,9 +1272,13 @@ function runBedrockAliasScenario({ providers, vars = {}, addProviderStatus = nul
     const path = url.raw.replace("{{base_url}}", "");
     result.sent.push(`${method} ${path}`);
     if (method === "POST" && path === "/api/providers") {
-      if (addProviderStatus) return [addProviderStatus, {}];
+      if (addProviderStatus) return [addProviderStatus, addProviderBody];
       if (providers.bedrock) return [409, {}];
       providers.bedrock = { keys: [] };
+      if (addSavedNotApplied) {
+        const message = "Provider created in database but failed to reload in-memory state";
+        return [500, { is_bifrost_error: false, status_code: 500, error: { code: "saved_not_applied", message } }];
+      }
       return [200, {}];
     }
     if (method === "POST" && path === "/api/providers/bedrock/keys") {
@@ -1293,7 +1307,8 @@ function runBedrockAliasScenario({ providers, vars = {}, addProviderStatus = nul
     script("prerequest");
     if (!state.skipped) {
       const [code, body] = respond(steps[i].request);
-      pm.response = { code, text: () => JSON.stringify(body), json: () => body };
+      const text = typeof body === "string" ? body : JSON.stringify(body);
+      pm.response = { code, text: () => text, json: () => JSON.parse(text) };
       script("test");
       result.failures.push(...state.tests.filter((t) => !t.passed).map((t) => t.name));
     }
@@ -1316,6 +1331,27 @@ test("catalog-wiring: the Bedrock alias scenario deletes its provider when a lat
   const run = runBedrockAliasScenario({ providers, addKeyStatus: 500 });
   assert.strictEqual(run.failures.length, 1);
   assert.deepStrictEqual(providers, {});
+});
+
+test("catalog-wiring: the Bedrock alias scenario deletes its provider when the add was saved but not applied", () => {
+  const providers = {};
+  const run = runBedrockAliasScenario({ providers, addSavedNotApplied: true });
+  assert.strictEqual(run.failures.length, 1, "the failed add must be reported once");
+  assert.match(run.failures[0], /add provider/);
+  assert.deepStrictEqual(run.sent, ["POST /api/providers", "DELETE /api/providers/bedrock"]);
+  assert.deepStrictEqual(providers, {});
+});
+
+// The provider here is one someone else configured: only the saved_not_applied code says the add kept a row.
+test("catalog-wiring: the Bedrock alias scenario deletes nothing after a 500 without the saved_not_applied code", () => {
+  const bodies = [{}, { error: null }, { error: { message: "saved_not_applied" } }, { error: { code: "other" } }, "null", "", "<html>upstream error</html>"];
+  for (const addProviderBody of bodies) {
+    const providers = { bedrock: { keys: ["user key"] } };
+    const run = runBedrockAliasScenario({ providers, addProviderStatus: 500, addProviderBody });
+    assert.strictEqual(run.failures.length, 1, "the failed add must be reported once");
+    assert.deepStrictEqual(run.sent, ["POST /api/providers"]);
+    assert.deepStrictEqual(providers, { bedrock: { keys: ["user key"] } });
+  }
 });
 
 test("catalog-wiring: the Bedrock alias scenario leaves an existing bedrock provider in place", () => {

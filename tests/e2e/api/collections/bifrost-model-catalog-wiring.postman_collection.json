@@ -11857,7 +11857,9 @@
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
-                  "if (acceptable.indexOf(pm.response.code) >= 0) { pm.collectionVariables.set(\"created_provider_bedrock-alias-model-name\", 'true'); }"
+                  "var savedNotApplied = false;",
+                  "try { savedNotApplied = pm.response.json().error.code === 'saved_not_applied'; } catch (e) { /* no error code in the body */ }",
+                  "if (acceptable.indexOf(pm.response.code) >= 0 || savedNotApplied) { pm.collectionVariables.set(\"created_provider_bedrock-alias-model-name\", 'true'); }"
                 ]
               }
             }
