@@ -1222,15 +1222,15 @@ test("routing-wiring: the Bedrock control-plane listing fails when a profile no 
   }
 });
 
-// A refusal asserted with expectErrorMessage passes only on the whole message, after run variables are resolved.
-test("routing-wiring: a control-plane refusal fails on a message with extra text", () => {
-  const refusal = requestsIn("Bedrock control plane: a virtual key's key restriction holds").find((item) =>
-    item.request.url.raw.endsWith("/bedrock/inference-profiles/us.amazon.nova-lite-v1:0"),
+// controlPlaneRefusalJudge returns a function that runs one control-plane refusal case's test script on an error
+// body and says whether it passed. The case is found by the end of its URL.
+function controlPlaneRefusalJudge(urlEnd) {
+  const refusal = requestsIn("Bedrock control plane: a virtual key's key restriction holds").find(
+    (item) => item.request.url.raw.endsWith(urlEnd) && listenScript(item, "test").includes("expectedMessage"),
   );
-  assert.ok(refusal, "no /bedrock refusal of the unlisted profile");
-  const src = refusal.event.find((e) => e.listen === "test").script.exec.join("\n");
-  const judge = (message) => {
-    const body = { type: "model_blocked", error: { message } };
+  assert.ok(refusal, `no refusal case for ${urlEnd}`);
+  const src = listenScript(refusal, "test");
+  return (body) => {
     const results = [];
     const pm = {
       variables: { get: (k) => (k === "run_id" ? "r1" : undefined), replaceIn: (v) => v.replace(/\{\{run_id\}\}/g, "r1") },
@@ -1242,10 +1242,42 @@ test("routing-wiring: a control-plane refusal fails on a message with extra text
     assert.strictEqual(results.length, 1);
     return results[0];
   };
+}
+
+// A refusal asserted with expectErrorMessage passes only on the whole message, after run variables are resolved.
+test("routing-wiring: a control-plane refusal fails on a message with extra text", () => {
+  const judgeBody = controlPlaneRefusalJudge("/bedrock/inference-profiles/us.amazon.nova-lite-v1:0");
+  const judge = (message) => judgeBody({ __type: "model_blocked", message });
   const exact = "Model 'us.amazon.nova-lite-v1:0' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-r1'";
   assert.strictEqual(judge(exact), true);
   assert.strictEqual(judge(exact + " (and more)"), false, "extra text after the message");
   assert.strictEqual(judge("Model 'us.amazon.nova-lite-v1:0' is not allowed"), false, "a shorter message");
+});
+
+// Each prefix answers a refusal in one exact shape: Bedrock's under /bedrock, Bifrost's under
+// /bedrock_passthrough. The right message in the other prefix's shape, or in both at once, fails.
+test("routing-wiring: a control-plane refusal fails on the other prefix's error shape", () => {
+  const blocked = requestsIn("Bedrock control plane: a virtual key's key restriction holds").find((item) =>
+    item.request.url.raw.includes("/bedrock_passthrough/inference-profiles/") && listenScript(item, "test").includes("expectedMessage"),
+  );
+  assert.ok(blocked, "no /bedrock_passthrough refusal");
+  const id = blocked.request.url.raw.split("/").pop();
+  const message = `Model '${id}' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-r1'`;
+  const bedrockShape = { __type: "model_blocked", message };
+  const bifrostShape = { type: "model_blocked", error: { message } };
+  const both = { ...bedrockShape, ...bifrostShape };
+
+  const underBedrock = controlPlaneRefusalJudge(`/bedrock/inference-profiles/${id}`);
+  assert.strictEqual(underBedrock(bedrockShape), true);
+  assert.strictEqual(underBedrock(bifrostShape), false, "Bifrost's shape under /bedrock");
+  assert.strictEqual(underBedrock(both), false, "both shapes under /bedrock");
+  assert.strictEqual(underBedrock({ ...bedrockShape, __type: "other" }), false, "another type under /bedrock");
+
+  const underPassthrough = controlPlaneRefusalJudge(`/bedrock_passthrough/inference-profiles/${id}`);
+  assert.strictEqual(underPassthrough(bifrostShape), true);
+  assert.strictEqual(underPassthrough(bedrockShape), false, "Bedrock's shape under /bedrock_passthrough");
+  assert.strictEqual(underPassthrough(both), false, "both shapes under /bedrock_passthrough");
+  assert.strictEqual(underPassthrough({ ...bifrostShape, type: "other" }), false, "another type under /bedrock_passthrough");
 });
 
 // routingWiringRequests lists every request of the routing-wiring collection, in order.

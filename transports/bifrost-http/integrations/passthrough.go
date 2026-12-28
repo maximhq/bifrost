@@ -304,6 +304,11 @@ func NewBedrockControlPlaneRouter(client *bifrost.Bifrost, handlerStore lib.Hand
 			{Method: fasthttp.MethodGet, Path: "/bedrock/foundation-models/{modelIdentifier:*}"},
 		},
 		StreamingPath: bedrock.IsPassthroughStreamPath,
+		// The error shape of every other /bedrock route. /bedrock_passthrough keeps the shape all passthrough
+		// prefixes share, which its clients already read.
+		ErrorConverter: func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+			return bedrock.ToBedrockError(err)
+		},
 	}))
 }
 

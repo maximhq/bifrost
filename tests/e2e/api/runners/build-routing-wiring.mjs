@@ -259,7 +259,7 @@ function routeAssertLines(sid, step, jsNameOf) {
   const lines = [
     `if (pm.response.code !== ${step.expectStatus}) { throw new Error('expected status ${step.expectStatus} got ' + pm.response.code + ' body ' + pm.response.text()); }`,
     "var body = pm.response.json();",
-    "var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+    ...errorMessageLines(step),
   ];
   if (step.expectErrorSubstr) {
     // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
@@ -271,9 +271,36 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push("if (String(msg) !== expectedMessage) { throw new Error('error message=' + msg + ' expected exactly ' + expectedMessage); }");
   }
   if (step.expectErrorType) {
-    lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
+    const field = step.type === "controlPlaneRoute" && controlPlanePrefix(step) === "bedrock" ? "body.__type" : "body.type";
+    lines.push(`if (${field} !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + ${field} + ' expected ${step.expectErrorType}'); }`);
   }
   return [...lines, ...routeHeaderLines(step, jsNameOf)];
+}
+
+// errorMessageLines reads a refusal's message (msg) from its body. Bifrost's errors on a
+// Bedrock control-plane GET have one exact shape per prefix, so each is read from that shape alone and the
+// other fails: Bedrock's ({ __type, message }) under /bedrock, as on its other routes, and Bifrost's
+// ({ type, error: { message } }) under /bedrock_passthrough, as on every passthrough prefix. The other
+// steps read the message wherever the route's integration puts it.
+function errorMessageLines(step) {
+  if (step.type !== "controlPlaneRoute") {
+    return ["var msg = (body.error && (body.error.message || body.error)) || body.message || '';"];
+  }
+  if (controlPlanePrefix(step) === "bedrock") {
+    return [
+      "if (body.error !== undefined || typeof body.message !== 'string') { throw new Error('not a Bedrock error body: ' + pm.response.text()); }",
+      "var msg = body.message;",
+    ];
+  }
+  return [
+    "if (body.message !== undefined || body.__type !== undefined || !body.error || typeof body.error.message !== 'string') { throw new Error('not a Bifrost error body: ' + pm.response.text()); }",
+    "var msg = body.error.message;",
+  ];
+}
+
+// controlPlanePrefix is the route prefix a controlPlaneRoute step is sent under, /bedrock by default.
+function controlPlanePrefix(step) {
+  return step.prefix || "bedrock";
 }
 
 function logAssertLines(sid, step, jsNameOf) {
@@ -600,7 +627,7 @@ function expandScenario(sc) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
         if (step.expectServedBy == null && step.expectStatus === 200) throw new Error(`controlPlaneRoute: a 200 is judged by expectServedBy (${step.label})`);
-        const prefix = step.prefix || "bedrock";
+        const prefix = controlPlanePrefix(step);
         if (prefix !== "bedrock" && prefix !== "bedrock_passthrough") throw new Error(`controlPlaneRoute: unknown prefix ${prefix}`);
         const lines = routeAssertLines(sid, step, jsNameOf);
         for (const [field, value] of Object.entries(step.expectJson || {})) {

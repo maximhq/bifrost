@@ -587,6 +587,8 @@ type PassthroughConfig struct {
 	BodyModelKeyOnly bool // the BodyModelKey is the only body field that names the model, for an upstream that ignores "model"
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
 	ModelList func(method, path string) schemas.PassthroughModelListFilter
+	// ErrorConverter shapes the errors the gateway raises on these routes; nil answers with the raw BifrostError.
+	ErrorConverter ErrorConverter
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -3987,14 +3989,26 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 	return safeHeaders, callerAuth
 }
 
+// rawPassthroughError is the default error shape of the passthrough routes: the BifrostError as it is.
+func rawPassthroughError(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+	return err
+}
+
+// sendPassthroughError answers a passthrough request with an error the gateway raised, in the shape the
+// route's PassthroughConfig.ErrorConverter gives it, or as the raw BifrostError when it sets none. An error
+// the provider returned is a passthrough response and never comes here.
+func (g *GenericRouter) sendPassthroughError(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
+	converter := ErrorConverter(rawPassthroughError)
+	if g.passthroughCfg != nil && g.passthroughCfg.ErrorConverter != nil {
+		converter = g.passthroughCfg.ErrorConverter
+	}
+	g.sendError(ctx, bifrostCtx, converter, bifrostErr)
+}
+
 func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	cfg := g.passthroughCfg
 
 	safeHeaders, callerAuth := PassthroughSafeHeaders(ctx)
-
-	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-		return err
-	}
 
 	// The remainder after the prefix is concatenated onto the provider BaseURL by the
 	// provider, so it must be anchored at a segment boundary and shaped like a rooted path
@@ -4002,11 +4016,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	// rejected request never reaches key selection or the upstream.
 	path, apiVersion, ok := stripPassthroughPrefix(string(ctx.Path()), cfg.StripPrefix)
 	if !ok {
-		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "no passthrough route matches the request path", fasthttp.StatusNotFound))
+		g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(nil, "no passthrough route matches the request path", fasthttp.StatusNotFound))
 		return
 	}
 	if err := validatePassthroughPath(path); err != nil {
-		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+		g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 		return
 	}
 
@@ -4027,7 +4041,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	if !noBody {
 		form, formTypes, bodySource, err = passthroughMultipartBody(ctx)
 		if err != nil {
-			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 			return
 		}
 	}
@@ -4039,7 +4053,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	} else if form != nil {
 		bodyModel, bodyStream, err = multipartFormModelAndStream(form)
 		if err != nil {
-			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 			return
 		}
 	} else {
@@ -4047,7 +4061,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		// Parse body once to get both model and stream flag.
 		bodyModel, bodyStream, err = parsePassthroughBody(string(ctx.Request.Header.ContentType()), body)
 		if err != nil {
-			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 			return
 		}
 	}
@@ -4055,7 +4069,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		if key := cfg.BodyModelKey(method, path); key != "" {
 			keyModel, err := passthroughBodyKeyModel(body, key)
 			if err != nil {
-				g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+				g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 				return
 			}
 			if keyModel != "" || cfg.BodyModelKeyOnly {
@@ -4093,7 +4107,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		if errors.Is(err, errPassthroughNotEnabled) {
 			status = fasthttp.StatusForbidden
 		}
-		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), status))
+		g.sendPassthroughError(ctx, nil, newBifrostErrorWithCode(err, err.Error(), status))
 		return
 	}
 
@@ -4150,9 +4164,7 @@ func (g *GenericRouter) handlePassthroughNonStream(
 
 	resp, bifrostErr := g.client.Passthrough(bifrostCtx, provider, req)
 	if bifrostErr != nil {
-		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-			return err
-		}, bifrostErr)
+		g.sendPassthroughError(ctx, bifrostCtx, bifrostErr)
 		return
 	}
 
@@ -4384,9 +4396,7 @@ func (g *GenericRouter) handlePassthroughStream(
 	stream, bifrostErr := g.client.PassthroughStream(bifrostCtx, provider, req)
 	if bifrostErr != nil {
 		cancel()
-		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-			return err
-		}, bifrostErr)
+		g.sendPassthroughError(ctx, bifrostCtx, bifrostErr)
 		return
 	}
 
@@ -4394,32 +4404,24 @@ func (g *GenericRouter) handlePassthroughStream(
 	firstChunk, ok := <-stream
 	if !ok {
 		cancel()
-		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-			return err
-		}, newBifrostError(nil, "passthrough stream ended before headers were received"))
+		g.sendPassthroughError(ctx, bifrostCtx, newBifrostError(nil, "passthrough stream ended before headers were received"))
 		return
 	}
 	if firstChunk == nil {
 		cancel()
-		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-			return err
-		}, newBifrostError(nil, "passthrough stream returned nil first chunk"))
+		g.sendPassthroughError(ctx, bifrostCtx, newBifrostError(nil, "passthrough stream returned nil first chunk"))
 		return
 	}
 	if firstChunk.BifrostError != nil {
 		cancel()
-		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-			return err
-		}, firstChunk.BifrostError)
+		g.sendPassthroughError(ctx, bifrostCtx, firstChunk.BifrostError)
 		return
 	}
 
 	passthroughResp := firstChunk.BifrostPassthroughResponse
 	if passthroughResp == nil {
 		cancel()
-		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
-			return err
-		}, newBifrostError(nil, "passthrough stream returned empty first chunk"))
+		g.sendPassthroughError(ctx, bifrostCtx, newBifrostError(nil, "passthrough stream returned empty first chunk"))
 		return
 	}
 

@@ -205652,7 +205652,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('refused by the virtual key allowlist, with the full governance message', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(403); var body = pm.response.json(); pm.expect(body.type).to.equal('model_blocked'); pm.expect(body.error.message).to.equal(\"Model 'us.other.fixture-profile' is not allowed for virtual key 'bedrock-control-plane-fixture'\"); });",
+                  "pm.test('refused by the virtual key allowlist, with the full governance message in Bedrock\\'s error shape', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(403); var body = pm.response.json(); pm.expect(body).to.eql({ __type: 'model_blocked', message: \"Model 'us.other.fixture-profile' is not allowed for virtual key 'bedrock-control-plane-fixture'\" }); });",
                   "pm.sendRequest({ url: 'http://127.0.0.1:8794/__connects', method: 'GET' }, function (err, res) {",
                   "  pm.test('fixture reachable', function () { pm.expect(err, String(err)).to.equal(null); });",
                   "  var calls = res.json().data[0].requests.filter(function (q) { return /^\\/inference-profiles/.test(q.path); });",
