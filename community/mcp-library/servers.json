@@ -2537,6 +2537,23 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "NENE Video",
+      "description": "Plan 60fps AI motion graphics storyboards, browse motion templates, check pricing/specs, and generate free preview images from Claude, ChatGPT, and Cursor. Hosted remotely with no API key required (free preview rate-limited to 3 requests/hour per IP).",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://mcp.nene.video/mcp",
+      "auth_type": "none",
+      "docs_url": "https://nene.video/can-claude-make-videos",
+      "publisher": "NENE Video",
+      "tags": [
+        "video",
+        "motion-graphics",
+        "storyboard",
+        "ai-video",
+        "remote-mcp"
+      ]
     }
   ]
 }
