@@ -686,6 +686,20 @@ rm -f "$VALUES_DIR/tsc-empty-selector.yaml"
 
 rm -f "$VALUES_DIR/tsc-values.yaml"
 
+check_workload "startupProbe: StatefulSet uses the default health check" \
+  'assert w["kind"] == "StatefulSet", "expected a StatefulSet, got %s" % w["kind"]
+probe = w["spec"]["template"]["spec"]["containers"][0].get("startupProbe", {})
+assert probe.get("httpGet") == {"path": "/health", "port": "http"}, "unexpected startup probe: %r" % probe'
+
+check_workload "startupProbe: StatefulSet honors custom timing" \
+  'probe = w["spec"]["template"]["spec"]["containers"][0].get("startupProbe", {})
+assert probe.get("failureThreshold") == 17, "unexpected startup probe: %r" % probe' \
+  --set startupProbe.failureThreshold=17
+
+check_workload "startupProbe: null disables the StatefulSet probe" \
+  'assert "startupProbe" not in w["spec"]["template"]["spec"]["containers"][0], "startupProbe rendered when disabled"' \
+  --set startupProbe=null
+
 # 9. Sidecars: native (initContainers entry with restartPolicy: Always) and regular (extraContainers)
 echo ""
 echo -e "${CYAN}🛵 9/10 - Validating Sidecar Container Rendering...${NC}"
