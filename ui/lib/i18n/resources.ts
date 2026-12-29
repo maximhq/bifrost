@@ -7,6 +7,8 @@ import type modelsEn from "@/locales/en/models.json";
 import type mcpEn from "@/locales/en/mcp.json";
 import type governanceEn from "@/locales/en/governance.json";
 import type configEn from "@/locales/en/config.json";
+import { catalogChunkLoaders } from "virtual:i18n-catalog-loaders";
+import { getAllChunks } from "./catalogChunks";
 
 // Namespaces needed before any route renders (shell chrome, error screens, common verbs/errors).
 export const EAGER_NAMESPACES = ["common", "shell", ...ENTERPRISE_NAMESPACES] as const;
@@ -37,6 +39,14 @@ export type EnglishResources = (typeof enterpriseResources)["en"] & {
 	config: typeof configEn;
 };
 
+// A top-level section within a namespace, typed against the English catalogs.
+export type NamespaceSection<N extends I18nNamespace = I18nNamespace> = N extends keyof EnglishResources
+	? `${N}/${Extract<keyof EnglishResources[N], string>}`
+	: never;
+
+// Either a full namespace ("models") or a single top-level section ("models/providers").
+export type CatalogSpec = I18nNamespace | NamespaceSection;
+
 // Only common and shell English catalogs ship in the entry bundle; other namespaces load on demand.
 export const resources = {
 	en: {
@@ -46,30 +56,20 @@ export const resources = {
 	},
 } as const;
 
-type Catalog = Record<string, unknown>;
+export type Catalog = Record<string, unknown>;
 
-// Non-eager English catalogs and every other language are separate chunks fetched on first use.
-const catalogLoaders = import.meta.glob<Catalog>(
-	[
-		"/locales/*/*.json",
-		"@enterprise/locales/*/*.json",
-		"!/locales/en/common.json",
-		"!/locales/en/shell.json",
-		"!**/enterprise/locales/en/*.json",
-	],
-	{
-		import: "default",
-	},
-);
+export function hasCatalogChunk(language: string, namespace: string, chunk: string): boolean {
+	return Object.prototype.hasOwnProperty.call(catalogChunkLoaders, `${language}/${namespace}/${chunk}`);
+}
 
-const loaderByLocale = new Map<string, () => Promise<Catalog>>();
-for (const [file, load] of Object.entries(catalogLoaders)) {
-	const match = /\/([^/]+)\/([^/]+)\.json$/.exec(file);
-	if (match) loaderByLocale.set(`${match[1]}/${match[2]}`, load);
+export async function loadCatalogChunk(language: string, namespace: string, chunk: string): Promise<Catalog> {
+	const load = catalogChunkLoaders[`${language}/${namespace}/${chunk}`];
+	if (!load) throw new Error(`no ${namespace}/${chunk} catalog for ${language}`);
+	return load();
 }
 
 export async function loadCatalog(language: string, namespace: string): Promise<Catalog> {
-	const load = loaderByLocale.get(`${language}/${namespace}`);
-	if (!load) throw new Error(`no ${namespace} catalog for ${language}`);
-	return load();
+	const chunks = getAllChunks(namespace);
+	const parts = await Promise.all(chunks.map((chunk) => loadCatalogChunk(language, namespace, chunk)));
+	return Object.assign({}, ...parts) as Catalog;
 }

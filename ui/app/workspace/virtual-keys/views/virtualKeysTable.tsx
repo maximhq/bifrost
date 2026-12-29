@@ -80,8 +80,16 @@ import { compactIconButtonClass, SecretKeyActionButton } from "./secretKeyAction
 import { VirtualKeysEmptyState } from "./virtualKeysEmptyState";
 import { assignedToLabel, csvAssignedToCell, latestGraceDeadline } from "./virtualKeysTable.utils";
 
-const loadVirtualKeyDetailSheet = () => import("./virtualKeyDetailsSheet");
-const loadVirtualKeySheet = () => import("./virtualKeySheet");
+const loadVirtualKeyDetailSheet = () =>
+	loadWithNamespaces(
+		() => import("./virtualKeyDetailsSheet"),
+		["governance/budgetOverride", "mcp/registry", "models", "observability/connectors", "observability/relayLogs"],
+	);
+const loadVirtualKeySheet = () =>
+	loadWithNamespaces(
+		() => import("./virtualKeySheet"),
+		["governance/budgetOverride", "mcp/registry", "models", "observability/connectors", "observability/relayLogs"],
+	);
 const VirtualKeyDetailSheet = lazy(loadVirtualKeyDetailSheet);
 const VirtualKeySheet = lazy(loadVirtualKeySheet);
 
@@ -89,7 +97,7 @@ const VirtualKeySheet = lazy(loadVirtualKeySheet);
 // where the user filter stays hidden because no picker is registered.
 import "@enterprise/lib/registrations/userPicker";
 import { useTranslation } from "react-i18next";
-import i18n, { getLocale } from "@/lib/i18n";
+import i18n, { getLocale, loadWithNamespaces } from "@/lib/i18n";
 import { useActionParam } from "@/hooks/useActionParam";
 
 const formatResetDuration = (duration: string) =>

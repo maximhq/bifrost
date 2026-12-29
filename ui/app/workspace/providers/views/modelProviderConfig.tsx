@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { LazyMount, usePrefetchWhenIdle } from "@/components/ui/lazyMount";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { loadWithNamespaces } from "@/lib/i18n";
 import { ModelProvider } from "@/lib/types/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { SettingsIcon, Trash } from "lucide-react";
@@ -8,7 +9,11 @@ import { lazy, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ModelProviderKeysTableView from "./modelProviderKeysTableView";
 
-const loadProviderConfigSheet = () => import("../dialogs/providerConfigSheet");
+const loadProviderConfigSheet = () =>
+	loadWithNamespaces(
+		() => import("../dialogs/providerConfigSheet"),
+		["config/caching", "governance/sheet", "models/modelLimits", "models/providers", "models/virtualKeys"],
+	);
 const ProviderConfigSheet = lazy(loadProviderConfigSheet);
 
 interface Props {

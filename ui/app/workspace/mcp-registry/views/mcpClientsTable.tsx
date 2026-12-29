@@ -70,14 +70,17 @@ import { StateBadge } from "./mcpConnectionFailure";
 import { MCPServersEmptyState } from "./mcpServersEmptyState";
 import { MCPUsageGuideSheet } from "./mcpUsageGuide";
 import { useActionParam } from "@/hooks/useActionParam";
-import { getLocale } from "@/lib/i18n";
+import { getLocale, loadWithNamespaces } from "@/lib/i18n";
 import { withBasePath } from "@/lib/utils/basePath";
 
-const loadClientForm = () => import("@/app/workspace/mcp-registry/views/mcpClientForm");
-const loadMCPClientDetailsSheet = () => import("./mcpClientDetailsSheet");
-const loadMCPClientSheet = () => import("./mcpClientSheet");
-const loadMCPHeadersAuthorizer = () => import("./mcpHeadersAuthorizer");
-const loadOAuth2Authorizer = () => import("./oauth2Authorizer");
+const loadClientForm = () =>
+	loadWithNamespaces(() => import("@/app/workspace/mcp-registry/views/mcpClientForm"), ["mcp/common", "mcp/registry", "mcp/sessions"]);
+const loadMCPClientDetailsSheet = () =>
+	loadWithNamespaces(() => import("./mcpClientDetailsSheet"), ["mcp/common", "mcp/registry", "mcp/sessions"]);
+const loadMCPClientSheet = () => loadWithNamespaces(() => import("./mcpClientSheet"), ["mcp/common", "mcp/registry", "mcp/sessions"]);
+const loadMCPHeadersAuthorizer = () =>
+	loadWithNamespaces(() => import("./mcpHeadersAuthorizer"), ["mcp/common", "mcp/registry", "mcp/sessions"]);
+const loadOAuth2Authorizer = () => loadWithNamespaces(() => import("./oauth2Authorizer"), ["mcp/common", "mcp/registry"]);
 
 const ClientForm = lazy(loadClientForm);
 const MCPClientDetailsSheet = lazy(loadMCPClientDetailsSheet);
