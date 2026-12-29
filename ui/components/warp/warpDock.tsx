@@ -1,14 +1,14 @@
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useIsNarrowerThan } from "@/hooks/use-mobile";
 import { useWarp } from "@/lib/contexts/warpContext";
-import { ensureNamespaces } from "@/lib/i18n";
+import { loadWithNamespaces } from "@/lib/i18n";
 import { GripVerticalIcon, Loader2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 // Lazy: the dock is on every page, and the panel pulls in the markdown renderer. Loading it on
 // first open keeps that out of the app bundle; once loaded, answers render without a fallback.
-const WarpPanel = lazy(() => Promise.all([import("@/components/warp/warpPanel"), ensureNamespaces(["config"])]).then(([mod]) => mod));
+const WarpPanel = lazy(() => loadWithNamespaces(() => import("@/components/warp/warpPanel"), ["config/warp"]));
 
 // Shown while the panel chunk downloads; without it the first open is a blank card.
 function WarpPanelFallback() {

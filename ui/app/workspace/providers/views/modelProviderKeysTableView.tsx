@@ -15,6 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { loadWithNamespaces } from "@/lib/i18n";
 import { getErrorMessage } from "@/lib/store";
 import {
 	useDeleteProviderKeyMutation,
@@ -31,7 +32,8 @@ import { lazy, ReactNode, Suspense, useState } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 
-const loadAddNewKeySheet = () => import("../dialogs/addNewKeySheet");
+const loadAddNewKeySheet = () =>
+	loadWithNamespaces(() => import("../dialogs/addNewKeySheet"), ["models/modelCatalog", "models/providers", "models/virtualKeys"]);
 const AddNewKeySheet = lazy(loadAddNewKeySheet);
 
 interface Props {

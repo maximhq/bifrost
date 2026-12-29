@@ -1,11 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getAllChunks } from "./catalogChunks";
 import { NAMESPACES } from "./resources";
 import { routeNamespaces } from "./routeNamespaces";
 
 const documentElement = { lang: "" };
 const loadedRequests: string[] = [];
+// Chunks listed here load only once their promise resolves.
+const heldChunks = new Map<string, Promise<void>>();
 
-// Catalogs for "de" fail to load, so i18next falls back to English for that selection.
+/** Holds a chunk back and returns the function that lets it load. */
+function hold(chunk: string): () => void {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	heldChunks.set(chunk, promise);
+	return resolve;
+}
+
+// Catalog chunks for "de" fail to load, so i18next falls back to English for that selection.
 async function loadI18n() {
 	vi.resetModules();
 	vi.stubGlobal("document", { documentElement });
@@ -13,9 +23,10 @@ async function loadI18n() {
 		const actual = await importOriginal<typeof import("./resources")>();
 		return {
 			...actual,
-			loadCatalog: (lang: string, ns: string) => {
-				loadedRequests.push(`${lang}/${ns}`);
-				return lang === "de" ? Promise.reject(new Error("offline")) : actual.loadCatalog(lang, ns);
+			loadCatalogChunk: async (lang: string, ns: string, chunk: string) => {
+				loadedRequests.push(`${lang}/${ns}/${chunk}`);
+				await heldChunks.get(`${lang}/${ns}/${chunk}`);
+				return lang === "de" ? Promise.reject(new Error("offline")) : actual.loadCatalogChunk(lang, ns, chunk);
 			},
 		};
 	});
@@ -25,6 +36,7 @@ async function loadI18n() {
 beforeEach(() => {
 	documentElement.lang = "";
 	loadedRequests.length = 0;
+	heldChunks.clear();
 });
 
 afterEach(() => {
@@ -51,13 +63,25 @@ describe("document language", () => {
 });
 
 describe("prefetchRemainingNamespaces", () => {
-	it("loads every namespace once the delay passes and the browser is idle", async () => {
+	it("loads every remaining chunk once the delay passes and the browser is idle, even after partial loads", async () => {
 		vi.useFakeTimers();
 		try {
 			const idle: Array<() => void> = [];
 			vi.stubGlobal("window", { setTimeout, requestIdleCallback: (cb: () => void) => idle.push(cb) });
-			const { default: i18n, NAMESPACES, i18nReady, prefetchRemainingNamespaces } = await loadI18n();
+			const {
+				default: i18n,
+				NAMESPACES,
+				ensureNamespaces,
+				i18nReady,
+				isNamespaceFullyLoaded,
+				prefetchRemainingNamespaces,
+			} = await loadI18n();
 			await i18nReady;
+
+			// Partly load `models` before prefetch runs; prefetch must still pull the remaining chunks.
+			await ensureNamespaces(["models/modelCatalog"]);
+			expect(isNamespaceFullyLoaded("models")).toBe(false);
+			loadedRequests.length = 0;
 
 			prefetchRemainingNamespaces();
 			expect(loadedRequests).toEqual([]);
@@ -66,59 +90,174 @@ describe("prefetchRemainingNamespaces", () => {
 			idle[0]();
 			await vi.runAllTimersAsync();
 
-			for (const ns of NAMESPACES) expect(i18n.hasLoadedNamespace(ns), ns).toBe(true);
+			for (const ns of NAMESPACES) {
+				expect(i18n.hasLoadedNamespace(ns), ns).toBe(true);
+				expect(isNamespaceFullyLoaded(ns), ns).toBe(true);
+			}
+			// `models/core` was already loaded and must not be fetched twice.
+			expect(loadedRequests).not.toContain("en/models/core");
+			expect(loadedRequests).toContain("en/models/providers");
+			expect(loadedRequests).toContain("en/models/routing");
 		} finally {
 			vi.useRealTimers();
 		}
 	});
 });
 
-describe("lazy namespace loading", () => {
+describe("lazy namespace and section loading", () => {
 	it("boots English without fetching lazy catalogs and loads only eager namespaces on non-English switch", async () => {
 		const { changeLocale, i18nReady } = await loadI18n();
 		await i18nReady;
 		expect(loadedRequests).toEqual([]);
 
 		await changeLocale("ja");
-		expect(loadedRequests.sort()).toEqual(["ja/common", "ja/shell"]);
+		expect(loadedRequests.sort()).toEqual(["ja/common/full", "ja/shell/full"]);
 	});
 
 	it("loads requested namespaces on demand and skips already-loaded ones synchronously", async () => {
-		const { default: i18n, ensureNamespaces, i18nReady } = await loadI18n();
+		const { default: i18n, ensureNamespaces, i18nReady, isNamespaceFullyLoaded } = await loadI18n();
 		await i18nReady;
 		expect(i18n.hasLoadedNamespace("login")).toBe(false);
+		expect(isNamespaceFullyLoaded("login")).toBe(false);
 
 		await ensureNamespaces(["login"]);
 		expect(i18n.hasLoadedNamespace("login")).toBe(true);
-		expect(loadedRequests).toEqual(["en/login"]);
+		expect(isNamespaceFullyLoaded("login")).toBe(true);
+		expect(loadedRequests).toEqual(["en/login/full"]);
 
 		// Second call returns synchronously with no new backend fetch.
 		expect(ensureNamespaces(["login"])).toBeUndefined();
-		expect(loadedRequests).toEqual(["en/login"]);
+		expect(loadedRequests).toEqual(["en/login/full"]);
 	});
 
-	it("boots non-English with only eager namespaces and loads route namespaces on demand", async () => {
+	it("loads only the requested section chunk and merges additional sections without overwriting", async () => {
+		const { default: i18n, ensureNamespaces, i18nReady, isNamespaceFullyLoaded } = await loadI18n();
+		await i18nReady;
+
+		await ensureNamespaces(["models/modelCatalog"]);
+		expect(loadedRequests).toEqual(["en/models/core"]);
+		expect(isNamespaceFullyLoaded("models")).toBe(false);
+		expect(i18n.t("modelCatalog.title", { ns: "models" })).not.toBe("modelCatalog.title");
+
+		// Calling again for another section in the same chunk returns synchronously.
+		expect(ensureNamespaces(["models/pricing"])).toBeUndefined();
+		expect(loadedRequests).toEqual(["en/models/core"]);
+
+		// Loading a second chunk deep-merges into `models` while preserving the first chunk.
+		const addedEvents: string[] = [];
+		i18n.store.on("added", (_lng: string, ns: string) => addedEvents.push(ns));
+
+		await ensureNamespaces(["models/providers"]);
+		expect(loadedRequests).toEqual(["en/models/core", "en/models/providers"]);
+		expect(addedEvents).toContain("models");
+		expect(i18n.t("modelCatalog.title", { ns: "models" })).not.toBe("modelCatalog.title");
+		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+		expect(isNamespaceFullyLoaded("models")).toBe(false);
+
+		// Requesting the whole namespace fetches only the remaining chunks, never re-fetching loaded ones.
+		await ensureNamespaces(["models"]);
+		const remaining = getAllChunks("models").filter((c) => c !== "core" && c !== "providers");
+		expect(loadedRequests.slice(2).sort()).toEqual(remaining.map((c) => `en/models/${c}`).sort());
+		expect(isNamespaceFullyLoaded("models")).toBe(true);
+		expect(ensureNamespaces(["models"])).toBeUndefined();
+	});
+
+	it("switches languages loading only needed sections, backfills newly visited sections, and keeps English fallback", async () => {
+		const { default: i18n, changeLocale, ensureNamespaces, i18nReady } = await loadI18n();
+		await i18nReady;
+
+		await ensureNamespaces(["models/modelCatalog"]);
+		loadedRequests.length = 0;
+
+		// Switching to Japanese fetches only the sections requested so far, not the full `models` catalog.
+		await changeLocale("ja");
+		expect(loadedRequests.sort()).toEqual(["ja/common/full", "ja/models/core", "ja/shell/full"]);
+		const jaCatalogTitle = i18n.t("modelCatalog.title", { ns: "models" });
+		expect(jaCatalogTitle).not.toBe("modelCatalog.title");
+
+		// Switch back to English, load `models/providers`, then return to Japanese:
+		// `ja/models/providers` must be backfilled even though `ja/models` already has a bundle.
+		await changeLocale("en");
+		loadedRequests.length = 0;
+		await ensureNamespaces(["models/providers"]);
+		expect(loadedRequests).toEqual(["en/models/providers"]);
+
+		loadedRequests.length = 0;
+		await changeLocale("ja");
+		expect(loadedRequests).toEqual(["ja/models/providers"]);
+		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+		expect(i18n.t("modelCatalog.title", { ns: "models" })).toBe(jaCatalogTitle);
+
+		// Switching to offline "de" keeps English translations rather than showing raw keys.
+		await changeLocale("de");
+		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+	});
+
+	it("boots non-English with only eager namespaces and loads route sections + English fallback on demand", async () => {
 		vi.stubGlobal("navigator", { languages: ["ja"], language: "ja" });
 		const { default: i18n, ensureNamespaces, getLocale, i18nReady } = await loadI18n();
 		await i18nReady;
 		expect(getLocale()).toBe("ja");
-		expect(loadedRequests.sort()).toEqual(["ja/common", "ja/shell"]);
+		expect(loadedRequests.sort()).toEqual(["ja/common/full", "ja/shell/full"]);
 
 		loadedRequests.length = 0;
-		await ensureNamespaces(["login"]);
-		expect(i18n.hasLoadedNamespace("login")).toBe(true);
-		expect(loadedRequests).toContain("ja/login");
-		expect(i18n.hasResourceBundle("ja", "login")).toBe(true);
+		await ensureNamespaces(["models/modelCatalog"]);
+		expect(loadedRequests.sort()).toEqual(["en/models/core", "ja/models/core"]);
+		expect(i18n.hasResourceBundle("ja", "models")).toBe(true);
+		expect(i18n.hasResourceBundle("en", "models")).toBe(true);
 	});
 
-	it("maps routes to their required namespaces", () => {
+	it("tells mounted components about a whole batch once", async () => {
+		const { default: i18n, ensureNamespaces, i18nReady } = await loadI18n();
+		await i18nReady;
+		const added = vi.fn();
+		i18n.store.on("added", added);
+		await ensureNamespaces(["models", "observability"]);
+		expect(loadedRequests.length).toBeGreaterThan(5);
+		expect(added).toHaveBeenCalledTimes(1);
+		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+	});
+
+	it("tells mounted components about loaded sections while another one is still loading", async () => {
+		const { default: i18n, ensureNamespaces, i18nReady } = await loadI18n();
+		await i18nReady;
+		const release = hold("en/config/core");
+		const added = vi.fn();
+		i18n.store.on("added", added);
+
+		const batch = ensureNamespaces(["models/providers", "config/caching"]);
+		await vi.waitFor(() => expect(added).toHaveBeenCalledTimes(1), { timeout: 2000 });
+		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+
+		release();
+		await batch;
+		expect(added).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the last language picked when an earlier pick is still loading", async () => {
+		const { changeLocale, ensureNamespaces, getLocale, i18nReady } = await loadI18n();
+		await i18nReady;
+		await ensureNamespaces(["models/modelCatalog"]);
+		await changeLocale("ja");
+		await changeLocale("en");
+		await ensureNamespaces(["models/providers"]);
+
+		// "ja" has to fetch models/providers first. "fr" is picked meanwhile and needs no such fetch.
+		const release = hold("ja/models/providers");
+		const earlier = changeLocale("ja");
+		await changeLocale("fr");
+		release();
+		await earlier;
+		expect(getLocale()).toBe("fr");
+	});
+
+	it("maps routes to their required sections", () => {
 		expect(routeNamespaces("/login")).toEqual(["login"]);
 		expect(routeNamespaces("/oauth/consent")).toEqual(["login"]);
-		expect(routeNamespaces("/workspace/providers/")).toContain("models");
-		expect(routeNamespaces("/workspace/config/mcp-gateway")).toContain("mcp");
-		expect(routeNamespaces("/workspace/config/mcp-gateway")).toContain("config");
-		expect(routeNamespaces("/workspace/logs")).toContain("observability");
-		expect(routeNamespaces("/workspace/logs")).toContain("config");
+		expect(routeNamespaces("/workspace/providers/")).toContain("models/providers");
+		expect(routeNamespaces("/workspace/config/mcp-gateway")).toContain("mcp/registry");
+		expect(routeNamespaces("/workspace/config/mcp-gateway")).toContain("config/mcpSettings");
+		expect(routeNamespaces("/workspace/logs")).toContain("observability/logs");
 		expect(routeNamespaces("/workspace/plugins")).toEqual(NAMESPACES);
 		expect(routeNamespaces("/workspace/home")).toEqual(NAMESPACES);
 		expect(routeNamespaces("/workspace/")).toEqual([]);

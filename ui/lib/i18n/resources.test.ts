@@ -4,6 +4,7 @@ import { createInstance } from "i18next";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ENTERPRISE_NAMESPACES, enterpriseResources } from "../../app/_fallbacks/enterprise/lib/i18n/resources";
+import { getAllChunks, getChunkName, resolveSpecsToChunks, sliceCatalogForChunk, SPLIT_NAMESPACE_CHUNKS } from "./catalogChunks";
 
 const EAGER_OSS_NAMESPACES = ["common", "shell"];
 const LAZY_OSS_NAMESPACES = ["login", "observability", "models", "mcp", "governance", "config"];
@@ -72,6 +73,39 @@ describe("loadCatalog", () => {
 		const { loadCatalog } = await import("./resources");
 		await expect(loadCatalog("xx", "common")).rejects.toThrow();
 		await expect(loadCatalog("ja", "nope")).rejects.toThrow();
+	});
+});
+
+describe("catalog chunk splitting", () => {
+	it("partitions every split catalog cleanly with no missing or duplicated top-level keys", async () => {
+		const { loadCatalogChunk } = await import("./resources");
+		const locales = ["en", ...otherLocales];
+		for (const ns of Object.keys(SPLIT_NAMESPACE_CHUNKS)) {
+			const chunks = getAllChunks(ns);
+			expect(chunks.length).toBeGreaterThan(1);
+			for (const lang of locales) {
+				const full = readCatalog(lang, ns) as Record<string, unknown>;
+				const reconstructed: Record<string, unknown> = {};
+				for (const chunk of chunks) {
+					const part = await loadCatalogChunk(lang, ns, chunk);
+					expect(part).toEqual(sliceCatalogForChunk(full, ns, chunk));
+					for (const [key, value] of Object.entries(part)) {
+						expect(Object.prototype.hasOwnProperty.call(reconstructed, key), `${lang}/${ns}/${chunk}:${key}`).toBe(false);
+						reconstructed[key] = value;
+					}
+				}
+				expect(reconstructed).toEqual(full);
+			}
+		}
+	});
+
+	it("resolves section specs to their owning chunk and whole namespaces to every chunk", () => {
+		expect(getChunkName("models", "providers")).toBe("providers");
+		expect(getChunkName("models", "modelCatalog")).toBe("core");
+		expect(getChunkName("login", "title")).toBe("full");
+
+		expect(resolveSpecsToChunks(["models/modelCatalog", "models/pricing"])).toEqual([{ namespace: "models", chunk: "core" }]);
+		expect(resolveSpecsToChunks(["models"]).map((t) => t.chunk)).toEqual(getAllChunks("models"));
 	});
 });
 
