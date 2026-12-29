@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { getLocalTimezone, getPreferredTimezone, setPreferredTimezone, subscribeTimezone, TIMEZONE_STORAGE_KEY } from "./timezones";
 
 // The store every timezone reader shares: subscribers hear about a change exactly when
@@ -91,5 +91,39 @@ describe("preferred timezone store", () => {
 		for (const fn of storageListeners) fn({ key: "bifrost.theme" });
 		expect(listener).not.toHaveBeenCalled();
 		unsubscribe();
+	});
+
+	test("one script builds a formatter once for each zone it reads", async () => {
+		const built = vi.fn();
+		const original = Intl.DateTimeFormat;
+		const counting = (_: unknown, args: ConstructorParameters<typeof Intl.DateTimeFormat>) => {
+			built();
+			return new original(...args);
+		};
+		Intl.DateTimeFormat = new Proxy<typeof Intl.DateTimeFormat>(original, {
+			construct: counting,
+			apply: (target, _self, args: ConstructorParameters<typeof Intl.DateTimeFormat>) => counting(target, args),
+		});
+		onTestFinished(() => {
+			Intl.DateTimeFormat = original;
+		});
+		// Let an answer kept by an earlier test expire.
+		await Promise.resolve();
+		for (let i = 0; i < 5; i++) getPreferredTimezone();
+		expect(built).toHaveBeenCalledTimes(1);
+		storage.set(TIMEZONE_STORAGE_KEY, "Asia/Tokyo");
+		for (let i = 0; i < 5; i++) expect(getPreferredTimezone()).toBe("Asia/Tokyo");
+		expect(built).toHaveBeenCalledTimes(2);
+
+		// The local zone is read again by the next script, so a change of the system's zone shows up.
+		storage.clear();
+		await Promise.resolve();
+		getPreferredTimezone();
+		expect(built).toHaveBeenCalledTimes(3);
+	});
+
+	test("a stored value that is not a zone falls back to the local one", () => {
+		storage.set(TIMEZONE_STORAGE_KEY, "Mars/Olympus");
+		expect(getPreferredTimezone()).toBe(getLocalTimezone());
 	});
 });
