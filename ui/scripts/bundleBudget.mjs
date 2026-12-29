@@ -48,8 +48,10 @@ export function routeLoads(manifest) {
 export function measure(manifest, sizeOf, limits = LIMITS) {
 	return routeLoads(manifest).map(({ route, files }) => {
 		const limit = limits.routes[route] ?? limits.default;
-		const kb = Math.round(files.reduce((sum, file) => sum + sizeOf(file), 0) / 1024);
-		return { route, files: files.length, kb, limit, over: files.length > limit.files || kb > limit.kb };
+		const bytes = files.reduce((sum, file) => sum + sizeOf(file), 0);
+		// Rounded up, so a page a few bytes over its limit does not print as being at it.
+		const kb = Math.ceil(bytes / 1024);
+		return { route, files: files.length, kb, limit, over: files.length > limit.files || bytes > limit.kb * 1024 };
 	});
 }
 
