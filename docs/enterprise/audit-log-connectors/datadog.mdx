@@ -1,0 +1,168 @@
+---
+title: "Datadog"
+description: "Stream Bifrost Enterprise audit events to Datadog Logs through the HTTP intake API."
+icon: "dog"
+keywords: ["audit logs", "datadog", "datadog logs", "siem", "intake"]
+---
+
+## Overview
+
+The Datadog connector sends audit events to the [Datadog Logs HTTP intake API](https://docs.datadoghq.com/api/latest/logs/#send-logs) as gzip-compressed JSON arrays at `POST https://http-intake.logs.<site>/api/v2/logs`, authenticated with the `DD-API-KEY` header.
+
+See [Audit log connectors](/enterprise/audit-log-connectors/overview) for dashboard and config.json setup, secret handling, retries, and delivery status.
+
+## Prerequisites
+
+You need a Datadog API key and your organization's Datadog site.
+
+1. In Datadog, go to **Organization Settings > API Keys**.
+2. Select **New Key**, give it a name such as `bifrost-audit`, and copy the key value.
+3. Identify your `site` from the URL you use to open Datadog:
+
+| Datadog app URL | `site` value |
+| --- | --- |
+| `app.datadoghq.com` | `datadoghq.com` (default) |
+| `us3.datadoghq.com` | `us3.datadoghq.com` |
+| `us5.datadoghq.com` | `us5.datadoghq.com` |
+| `app.datadoghq.eu` | `datadoghq.eu` |
+| `ap1.datadoghq.com` | `ap1.datadoghq.com` |
+| `ap2.datadoghq.com` | `ap2.datadoghq.com` |
+| `app.uk1.datadoghq.com` | `uk1.datadoghq.com` |
+| `app.ddog-gov.com` | `ddog-gov.com` |
+| `app.us2.ddog-gov.com` | `us2.ddog-gov.com` |
+
+## Configuration
+
+To configure the connector in the dashboard, open **Audit Logs > Connectors**, select **Datadog**, fill in the fields below, send a test event, and turn on **Enabled** before saving.
+
+<Frame>
+  <img src="/media/enterprise-audit-connectors-datadog.png" alt="Datadog connector form" />
+</Frame>
+
+| Field | Dashboard label | Required | Description |
+| --- | --- | --- | --- |
+| `site` | Site | No | Datadog site domain. Default `datadoghq.com`. Ignored when `intake_url` is set. |
+| `api_key` | API key | Yes | Datadog API key sent in the `DD-API-KEY` header. Secret. |
+| `intake_url` | Intake URL | No | Full Logs intake URL that replaces the site URL. Must use `https` unless `allow_http` is on. |
+| `service` | Service | No | Value of the `service` attribute on every log entry. Default `bifrost`. |
+| `ddtags` | Tags | No | Comma-separated `key:value` tags attached to every log entry, for example `env:prod,team:platform`. Each event's own tags are added after these. |
+| `hostname` | Hostname | No | Optional `hostname` attribute on every log entry. |
+| `allow_http` | Allow plain HTTP | No | Allow an `http://` value in `intake_url`. The API key and every audit event then travel unencrypted. |
+| `high_severity_only` | High severity only | No | Forward only `high` severity events. See [Only high severity events](/enterprise/audit-log-connectors/overview#only-high-severity-events). |
+
+```json
+{
+  "audit_logs": {
+    "connectors": [
+      {
+        "type": "datadog",
+        "enabled": true,
+        "config": {
+          "site": "datadoghq.com",
+          "api_key": "env.DD_API_KEY",
+          "service": "bifrost",
+          "ddtags": "env:prod,team:security",
+          "hostname": "bifrost-prod"
+        }
+      }
+    ]
+  }
+}
+```
+
+Changing `site` or changing the scheme or host of `intake_url` requires entering `api_key` again before saving or sending a test event. Bifrost does not send a saved API key to a new destination.
+
+### Using a proxy or Observability Pipelines Worker
+
+Set `intake_url` when Bifrost should send logs through an HTTP proxy, AWS PrivateLink, or a Datadog Observability Pipelines Worker instead of directly to `https://http-intake.logs.<site>/api/v2/logs`.
+
+Provide the complete URL including the path, for example `https://opw.internal:8282/api/v2/logs`. Bifrost uses `intake_url` as given and ignores `site`. Plain `http://` URLs are rejected unless `allow_http` is set to `true`.
+
+## How events appear in Datadog
+
+Bifrost sends each audit event as a JSON object in the batch array. Every audit event field (`id`, `eventType`, `eventName`, `action`, `outcome`, `severity`, `initiator`, `target`, `observer`, `changes`, `tags`, `eventTime`, and request metadata) is a top-level attribute, alongside Datadog's log fields:
+
+| Field | Value |
+| --- | --- |
+| `ddsource` | `bifrost` |
+| `service` | Configured `service`, default `bifrost` |
+| `hostname` | Configured `hostname`, omitted when empty |
+| `ddtags` | Configured `ddtags` followed by the event's own `tags`, omitted when both are empty |
+| `status` | Mapped from `outcome` and `severity`, see below |
+| `message` | `"<eventName> <outcome> by <initiator name or id>"`. Without an `eventName`, the `eventType` is used instead |
+
+Datadog uses `eventTime` as the log date.
+
+### Status mapping
+
+| Condition | Datadog `status` |
+| --- | --- |
+| `outcome` is `failure` | `error` |
+| `severity` is `high` | `warn` |
+| All other events | `info` |
+
+### Example log entry
+
+```json
+{
+  "ddsource": "bifrost",
+  "service": "bifrost",
+  "hostname": "bifrost-prod",
+  "ddtags": "env:prod,team:security,governance,virtual-keys",
+  "status": "info",
+  "message": "virtual_key.created success by ci-admin-key",
+  "id": "94025588-a0d4-4e2f-837b-6229675e3cd3",
+  "typeURI": "https://getbifrost.ai/schemas/auditlog.json",
+  "eventType": "activity",
+  "eventTime": "2026-12-07T11:14:48.156526Z",
+  "eventName": "virtual_key.created",
+  "action": "create",
+  "outcome": "success",
+  "severity": "info",
+  "initiator": { "id": "36", "typeURI": "bifrost/api_key", "name": "ci-admin-key" },
+  "target": { "id": "0c0ef02c-54c6-4e38-997f-02c8b360ce74", "typeURI": "bifrost/virtual_key", "name": "team-search" },
+  "observer": { "id": "gateway-0", "typeURI": "bifrost/system", "name": "bifrost-enterprise", "host": "gateway-0" },
+  "changes": {
+    "fields": [
+      { "path": "name", "new": "team-search" },
+      { "path": "is_active", "new": true }
+    ]
+  },
+  "tags": ["governance", "virtual-keys"],
+  "requestMethod": "POST",
+  "requestPath": "/api/governance/virtual-keys",
+  "userAgent": "curl/8.7.1",
+  "requestID": "20b266b8-dc86-49b9-a4eb-627b7743e0f5",
+  "authMethod": "api_key",
+  "duration": 15,
+  "signature": "v2:generated:944aeb0e44f3bec5eee112138e74a08ab552b6b4ced231c6964b7aaf3bca6723",
+  "createdAt": "2026-12-07T11:14:48.172166Z"
+}
+```
+
+See [What gets recorded](/enterprise/audit-logs#what-gets-recorded) for the audit fields and the [event reference](/enterprise/audit-logs#event-reference) for every `eventName`. With [IP omission](/enterprise/audit-logs#omitting-ip-addresses) on, events carry no client IP address.
+
+### Finding the test event and searching
+
+A test event sent from the dashboard has `eventType` `monitor`, no `eventName`, the initiator `system:audit_log_connector_test`, the tag `bifrost_connector_test`, and an empty signature. Its message reads `monitor success by audit_log_connector_test`.
+
+In Datadog Log Explorer:
+
+- Find test events: `tags:bifrost_connector_test`
+- View all Bifrost audit logs without test events: `source:bifrost -tags:bifrost_connector_test`
+- Filter high-severity changes: `source:bifrost @severity:high`
+
+You can also pick `bifrost` under the Source facet in the Log Explorer sidebar.
+
+## Limits and troubleshooting
+
+- **Batch limits.** Bifrost sends at most 1,000 events per request and seals batches every 2 seconds or at 1 MiB uncompressed, whichever comes first. Batches are gzip compressed.
+- **18-hour timestamp limit.** Datadog rejects logs dated more than 18 hours in the past. Because of this limit, there is no backfill path for older audit events through the Datadog Logs intake.
+
+| Status or test error | Cause |
+| --- | --- |
+| `destination answered 401` or `403` | The API key is wrong or revoked, or `site` does not match your Datadog organization's site. Bifrost drops the batch without retrying. |
+| `destination answered 413` | The request payload exceeded the intake size limit. Bifrost caps batches at 1 MiB uncompressed and drops single events larger than 1 MiB. If you use a proxy or Observability Pipelines Worker, check its request body size limit. |
+| `destination answered 429` | Datadog is rate-limiting the intake. Bifrost retries for a few seconds and then drops the batch. |
+| Logs missing for older events | Datadog drops logs with `eventTime` more than 18 hours in the past. Check system clock sync on your gateway hosts. |
+| `intake_url must use https` | `intake_url` starts with `http://` while `allow_http` is off. Use `https://` or enable `allow_http`. |

@@ -2387,7 +2387,7 @@ func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		nil,
 		nil,
 		nil,
-		nil,
+		backgroundStreamReporter(ctx),
 		nil,
 		provider.logger,
 		postHookSpanFinalizer,
@@ -2578,6 +2578,7 @@ func HandleOpenAIResponsesStreaming(
 		sseReader := providerUtils.GetSSEDataReader(ctx, reader)
 
 		lastChunkTime := startTime
+		backgroundToolPricingKept := false
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2660,6 +2661,16 @@ func HandleOpenAIResponsesStreaming(
 
 			if response.Response != nil {
 				response.Response.Usage.PreserveTokenCountZeros(data, "response.usage.input_tokens", "response.usage.output_tokens")
+			}
+
+			// A background response has no usage until it finishes. When the stream ends first, it
+			// is priced from a later read that carries no request, so the tool settings pricing reads
+			// are left for whoever records the response, as a unary background create leaves them.
+			if !backgroundToolPricingKept && response.Response != nil && response.Response.Background != nil && *response.Response.Background {
+				backgroundToolPricingKept = true
+				if kept := ResponsesToolPricingContext(jsonBody); kept != nil {
+					ctx.SetValue(schemas.BifrostContextKeyResponsesToolPricingContext, string(kept))
+				}
 			}
 
 			if response.Type == schemas.ResponsesStreamResponseTypeError {

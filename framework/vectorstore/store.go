@@ -75,6 +75,25 @@ type VectorStoreProperties struct {
 	Filterable bool `json:"filterable,omitempty"`
 }
 
+// hasFilterableProperties reports whether a schema annotates any Filterable
+// field. Stores use it to index only those fields, and keep index-all
+// behavior for unannotated legacy schemas.
+func hasFilterableProperties(properties map[string]VectorStoreProperties) bool {
+	for _, prop := range properties {
+		if prop.Filterable {
+			return true
+		}
+	}
+	return false
+}
+
+// isIndexedField reports whether a store indexes a property: every property
+// of an unannotated schema, only the Filterable ones of an annotated schema
+// (selectiveIndexing, from hasFilterableProperties).
+func isIndexedField(prop VectorStoreProperties, selectiveIndexing bool) bool {
+	return !selectiveIndexing || prop.Filterable
+}
+
 type VectorStorePropertyType string
 
 const (

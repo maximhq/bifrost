@@ -81,6 +81,8 @@ type fixture struct {
 	childHook atomic.Pointer[func()]
 	// itemHook runs inside the items ByID read, after the query.
 	itemHook atomic.Pointer[func()]
+	// itemErr runs before the items ByID query; an error it returns fails the read.
+	itemErr atomic.Pointer[func() error]
 	// readErr runs before the groups ByID query; an error it returns fails the read.
 	readErr atomic.Pointer[func() error]
 	// pageHook runs inside the groups Page read, after the page's records are built.
@@ -146,6 +148,11 @@ func newFixture(t *testing.T) *fixture {
 	byID := items.ByID
 	items.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*item, error) {
 		f.byID.Add(1)
+		if h := f.itemErr.Load(); h != nil {
+			if err := (*h)(); err != nil {
+				return nil, err
+			}
+		}
 		recs, err := byID(ctx, db, ids)
 		if h := f.itemHook.Load(); h != nil {
 			(*h)()
@@ -947,6 +954,40 @@ func TestRefreshKind(t *testing.T) {
 	}
 	if after, _ := f.groups.Get("g1"); after != before {
 		t.Fatal("an unchanged record must keep its pointer")
+	}
+}
+
+// TestRefreshKindFollowsTheLinksOfTheRecordsItRemoves checks that a record RefreshKind finds gone
+// leaves memory as one a Refresh finds gone does: its Cascade children with it, and its SetNull
+// children re-read with the reference cleared.
+func TestRefreshKindFollowsTheLinksOfTheRecordsItRemoves(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	f.mustExec(t, f.db.Where("group_id = ?", "g1").Delete(&itemRow{}))
+	f.mustExec(t, f.db.Delete(&groupRow{ID: "g1"}))
+	if err := f.s.RefreshKind(context.Background(), Kind("group")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"i1", "i2"} {
+		if _, ok := f.items.Get(id); ok {
+			t.Fatalf("%s must leave with its removed group", id)
+		}
+	}
+	if _, ok := f.items.Get("i3"); !ok {
+		t.Fatal("i3 must stay under the group that is still there")
+	}
+
+	f2 := newFixture(t)
+	f2.seed(t)
+	f2.load(t)
+	f2.mustExec(t, f2.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
+	f2.mustExec(t, f2.db.Delete(&ownerRow{ID: "o1"}))
+	if err := f2.s.RefreshKind(context.Background(), Kind("owner")); err != nil {
+		t.Fatal(err)
+	}
+	if it, ok := f2.items.Get("i1"); !ok || it.OwnerID != "" {
+		t.Fatalf("i1 = %+v, %v; want it kept with the reference cleared", it, ok)
 	}
 }
 
