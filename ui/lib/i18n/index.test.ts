@@ -5,6 +5,15 @@ import { routeNamespaces } from "./routeNamespaces";
 
 const documentElement = { lang: "" };
 const loadedRequests: string[] = [];
+// Chunks listed here load only once their promise resolves.
+const heldChunks = new Map<string, Promise<void>>();
+
+/** Holds a chunk back and returns the function that lets it load. */
+function hold(chunk: string): () => void {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	heldChunks.set(chunk, promise);
+	return resolve;
+}
 
 // Catalog chunks for "de" fail to load, so i18next falls back to English for that selection.
 async function loadI18n() {
@@ -14,8 +23,9 @@ async function loadI18n() {
 		const actual = await importOriginal<typeof import("./resources")>();
 		return {
 			...actual,
-			loadCatalogChunk: (lang: string, ns: string, chunk: string) => {
+			loadCatalogChunk: async (lang: string, ns: string, chunk: string) => {
 				loadedRequests.push(`${lang}/${ns}/${chunk}`);
+				await heldChunks.get(`${lang}/${ns}/${chunk}`);
 				return lang === "de" ? Promise.reject(new Error("offline")) : actual.loadCatalogChunk(lang, ns, chunk);
 			},
 		};
@@ -26,6 +36,7 @@ async function loadI18n() {
 beforeEach(() => {
 	documentElement.lang = "";
 	loadedRequests.length = 0;
+	heldChunks.clear();
 });
 
 afterEach(() => {
@@ -205,6 +216,39 @@ describe("lazy namespace and section loading", () => {
 		expect(loadedRequests.length).toBeGreaterThan(5);
 		expect(added).toHaveBeenCalledTimes(1);
 		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+	});
+
+	it("tells mounted components about loaded sections while another one is still loading", async () => {
+		const { default: i18n, ensureNamespaces, i18nReady } = await loadI18n();
+		await i18nReady;
+		const release = hold("en/config/core");
+		const added = vi.fn();
+		i18n.store.on("added", added);
+
+		const batch = ensureNamespaces(["models/providers", "config/caching"]);
+		await vi.waitFor(() => expect(added).toHaveBeenCalledTimes(1), { timeout: 2000 });
+		expect(i18n.t("providers.title", { ns: "models" })).not.toBe("providers.title");
+
+		release();
+		await batch;
+		expect(added).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the last language picked when an earlier pick is still loading", async () => {
+		const { changeLocale, ensureNamespaces, getLocale, i18nReady } = await loadI18n();
+		await i18nReady;
+		await ensureNamespaces(["models/modelCatalog"]);
+		await changeLocale("ja");
+		await changeLocale("en");
+		await ensureNamespaces(["models/providers"]);
+
+		// "ja" has to fetch models/providers first. "fr" is picked meanwhile and needs no such fetch.
+		const release = hold("ja/models/providers");
+		const earlier = changeLocale("ja");
+		await changeLocale("fr");
+		release();
+		await earlier;
+		expect(getLocale()).toBe("fr");
 	});
 
 	it("maps routes to their required sections", () => {

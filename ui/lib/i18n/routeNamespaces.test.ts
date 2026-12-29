@@ -1006,6 +1006,12 @@ describe("routeNamespaces", () => {
 		const clientLayout = path.join(UI_ROOT, "app/clientLayout.tsx");
 		const failures: string[] = [];
 		const verifiedLazyBoundaries = new Map<string, LazyBoundary>();
+		const addBoundaries = (boundaries: readonly LazyBoundary[]) => {
+			for (const boundary of boundaries) {
+				const key = `${boundary.fromFile}->${boundary.targetFile}`;
+				if (!verifiedLazyBoundaries.has(key)) verifiedLazyBoundaries.set(key, boundary);
+			}
+		};
 
 		for (const layoutFile of layouts) {
 			const routePath = `/${path.relative(path.join(UI_ROOT, "app"), path.dirname(layoutFile)).replace(/\\/g, "/")}`;
@@ -1021,16 +1027,15 @@ describe("routeNamespaces", () => {
 				failures.push(`${routePath}: missing [${missing.join(", ")}]`);
 			}
 
-			for (const boundary of lazyBoundaries) {
-				const key = `${boundary.fromFile}->${boundary.targetFile}`;
-				if (!verifiedLazyBoundaries.has(key)) verifiedLazyBoundaries.set(key, boundary);
-			}
+			addBoundaries(lazyBoundaries);
 		}
 
 		// Every lazy component that opts out of the parent route's initial load via loadWithNamespaces
 		// or Promise.all([import(...), ensureNamespaces(...)]) must declare every chunk its own graph needs.
+		// A Map's iterator also visits entries added while it runs, so lazy components inside lazy components are checked too.
 		for (const boundary of verifiedLazyBoundaries.values()) {
-			const { sectionsByNs } = collectGraphUsage([boundary.targetFile]);
+			const { sectionsByNs, lazyBoundaries } = collectGraphUsage([boundary.targetFile]);
+			addBoundaries(lazyBoundaries);
 			const required = requiredChunksForUsage(sectionsByNs);
 			const declared = new Set(resolveSpecsToChunks(boundary.declaredSpecs).map((t) => `${t.namespace}/${t.chunk}`));
 			const missing = [...required].filter((chunk) => !declared.has(chunk)).sort();

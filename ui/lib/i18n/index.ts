@@ -74,7 +74,7 @@ function loadChunkIntoStore(language: string, namespace: string, chunk: string):
 	const promise = loadCatalogChunk(language, namespace, chunk)
 		.then((data) => {
 			// Deep-merge so sections loaded later combine with sections already loaded into this namespace.
-			// Silent, because loadChunks tells mounted components once for the whole batch.
+			// Silent, because loadChunks tells mounted components about several chunks at once.
 			i18n.addResourceBundle(language, namespace, data, true, true, { silent: true });
 			loadedChunks.add(key);
 			return true;
@@ -93,12 +93,31 @@ interface ChunkRef {
 	chunk: string;
 }
 
-/** Loads chunks into the store, then re-renders the mounted components that translate, once however many chunks there were. */
+// How long sections that arrived may wait for the rest of their batch before mounted components show them.
+const ANNOUNCE_DELAY_MS = 500;
+
+/**
+ * Loads chunks into the store and re-renders the mounted components that translate: once when the batch
+ * finishes, and before that at most once per ANNOUNCE_DELAY_MS, so one slow chunk does not hold back the others.
+ */
 async function loadChunks(chunks: readonly ChunkRef[]): Promise<void> {
-	const loaded = await Promise.all(chunks.map(({ language, namespace, chunk }) => loadChunkIntoStore(language, namespace, chunk)));
-	const added = chunks.find((_, index) => loaded[index]);
-	// Merging nothing changes no text. It only raises the store's "added" event.
-	if (added) i18n.addResourceBundle(added.language, added.namespace, {}, true, true);
+	let unannounced: ChunkRef | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const announce = () => {
+		clearTimeout(timer);
+		timer = undefined;
+		// Merging nothing changes no text. It only raises the store's "added" event.
+		if (unannounced) i18n.addResourceBundle(unannounced.language, unannounced.namespace, {}, true, true);
+		unannounced = undefined;
+	};
+	await Promise.all(
+		chunks.map(async (ref) => {
+			if (!(await loadChunkIntoStore(ref.language, ref.namespace, ref.chunk))) return;
+			unannounced = ref;
+			timer ??= setTimeout(announce, ANNOUNCE_DELAY_MS);
+		}),
+	);
+	announce();
 }
 
 function languagesToEnsure(active: SupportedLocale): readonly string[] {
@@ -133,9 +152,12 @@ async function syncRequestedChunksForExistingBundles(language: string): Promise<
 }
 
 // The language detector persists the choice to localStorage on every change.
+// A selection made while an earlier one still loads its sections replaces it.
+let latestSelection = 0;
 export async function changeLocale(locale: SupportedLocale): Promise<SupportedLocale> {
+	const selection = ++latestSelection;
 	await syncRequestedChunksForExistingBundles(locale);
-	await i18n.changeLanguage(locale);
+	if (selection === latestSelection) await i18n.changeLanguage(locale);
 	return getLocale();
 }
 
