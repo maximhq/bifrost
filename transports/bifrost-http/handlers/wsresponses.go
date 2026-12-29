@@ -1610,17 +1610,17 @@ func wsResponsesContentText(block *schemas.ResponsesMessageContentBlock) *string
 	return block.Text
 }
 
-func wsResponsesIsCustomToolCall(item schemas.ResponsesMessage) bool {
+func wsResponsesIsCustomToolCall(item *schemas.ResponsesMessage) bool {
 	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeCustomToolCall
 }
 
-func wsResponsesIsMCPCall(item schemas.ResponsesMessage) bool {
+func wsResponsesIsMCPCall(item *schemas.ResponsesMessage) bool {
 	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMCPCall
 }
 
 // wsResponsesToolPayload returns the tool payload streamed as delta/done:
 // Input for a custom_tool_call, Arguments for function and mcp_call items.
-func wsResponsesToolPayload(item schemas.ResponsesMessage) *string {
+func wsResponsesToolPayload(item *schemas.ResponsesMessage) *string {
 	if wsResponsesIsCustomToolCall(item) {
 		if item.ResponsesToolMessage == nil || item.ResponsesCustomToolCall == nil || item.Input == "" {
 			return nil
@@ -1636,7 +1636,7 @@ func wsResponsesToolPayload(item schemas.ResponsesMessage) *string {
 
 // wsResponsesToolArguments is the done event's Arguments field, nil for a
 // custom_tool_call, whose done event carries Input instead.
-func wsResponsesToolArguments(item schemas.ResponsesMessage) *string {
+func wsResponsesToolArguments(item *schemas.ResponsesMessage) *string {
 	if wsResponsesIsCustomToolCall(item) {
 		return nil
 	}
@@ -1645,14 +1645,14 @@ func wsResponsesToolArguments(item schemas.ResponsesMessage) *string {
 
 // wsResponsesToolInput is the done event's Input field, set only for a
 // custom_tool_call.
-func wsResponsesToolInput(item schemas.ResponsesMessage) *string {
+func wsResponsesToolInput(item *schemas.ResponsesMessage) *string {
 	if !wsResponsesIsCustomToolCall(item) {
 		return nil
 	}
 	return wsResponsesToolPayload(item)
 }
 
-func wsResponsesToolDeltaType(item schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
+func wsResponsesToolDeltaType(item *schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
 	switch {
 	case wsResponsesIsCustomToolCall(item):
 		return schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
@@ -1663,7 +1663,7 @@ func wsResponsesToolDeltaType(item schemas.ResponsesMessage) schemas.ResponsesSt
 	}
 }
 
-func wsResponsesToolDoneType(item schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
+func wsResponsesToolDoneType(item *schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
 	switch {
 	case wsResponsesIsCustomToolCall(item):
 		return schemas.ResponsesStreamResponseTypeCustomToolCallInputDone
