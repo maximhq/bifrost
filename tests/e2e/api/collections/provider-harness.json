@@ -405548,6 +405548,75 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "606. Management API JSON is gzipped on request (api-gzip)",
+      "description": "An /api answer of 1 KB or more is gzipped for a caller that accepts gzip and sent plain to one that does not. Both carry Vary: Accept-Encoding and decode to the same JSON.",
+      "item": [
+        {
+          "name": "606.1 openai api-gzip /api/config is plain for a caller that does not accept gzip",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the answer is plain and varies by encoding', function () {",
+                  "  pm.expect(pm.response.headers.get('Content-Encoding'), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.be.oneOf([null, undefined]);",
+                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.include('accept-encoding');",
+                  "  pm.expect(pm.response.text().length, 'the answer has to be large enough to compress: ' + pm.response.text()).to.be.at.least(1024);",
+                  "});",
+                  "pm.collectionVariables.set('apiGzipPlain', pm.response.text());"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept-Encoding",
+                "value": "identity"
+              }
+            ],
+            "url": "{{baseUrl}}/api/config?from_db=false"
+          },
+          "response": []
+        },
+        {
+          "name": "606.2 openai api-gzip /api/config is gzipped for a caller that accepts gzip",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the answer is gzipped and varies by encoding', function () {",
+                  "  pm.expect(pm.response.headers.get('Content-Encoding'), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.eql('gzip');",
+                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.include('accept-encoding');",
+                  "});",
+                  "pm.test('it decodes to the plain answer', function () {",
+                  "  var plain = pm.collectionVariables.get('apiGzipPlain');",
+                  "  pm.collectionVariables.unset('apiGzipPlain');",
+                  "  pm.expect(pm.response.json(), pm.response.text()).to.eql(JSON.parse(plain));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept-Encoding",
+                "value": "gzip"
+              }
+            ],
+            "url": "{{baseUrl}}/api/config?from_db=false"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

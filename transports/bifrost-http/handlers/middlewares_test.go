@@ -6455,6 +6455,111 @@ func BenchmarkCorsMiddleware(b *testing.B) {
 	}
 }
 
+// apiCompressionCtx runs a GET for path with the given Accept-Encoding through APICompressionMiddleware.
+func apiCompressionCtx(path, acceptEncoding string, handler fasthttp.RequestHandler) *fasthttp.RequestCtx {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI(path)
+	if acceptEncoding != "" {
+		ctx.Request.Header.Set(fasthttp.HeaderAcceptEncoding, acceptEncoding)
+	}
+	APICompressionMiddleware()(handler)(ctx)
+	return ctx
+}
+
+// TestAPICompressionMiddleware pins which /api answers are gzipped, and that the rest leave the
+// middleware byte for byte as the handler wrote them.
+func TestAPICompressionMiddleware(t *testing.T) {
+	large := `{"items":"` + strings.Repeat("row ", 1000) + `"}`
+	answer := func(status int, contentType, body string) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			ctx.SetStatusCode(status)
+			ctx.SetContentType(contentType)
+			ctx.SetBodyString(body)
+		}
+	}
+	encoded := func(ctx *fasthttp.RequestCtx) {
+		answer(200, "application/json", large)(ctx)
+		ctx.Response.Header.SetContentEncoding("br")
+	}
+	cases := []struct {
+		name, path, accept string
+		handler            fasthttp.RequestHandler
+		wantEncoding       string
+		wantVary           string
+	}{
+		{"large json", "/api/logs", "gzip, deflate, br", answer(200, "application/json", large), "gzip", "Accept-Encoding"},
+		{"json with charset", "/api/logs", "gzip", answer(200, "application/json; charset=utf-8", large), "gzip", "Accept-Encoding"},
+		{"caller sends no accept-encoding", "/api/logs", "", answer(200, "application/json", large), "", "Accept-Encoding"},
+		{"caller refuses gzip", "/api/logs", "gzip;q=0, br", answer(200, "application/json", large), "", "Accept-Encoding"},
+		{"small body", "/api/version", "gzip", answer(200, "application/json", `"v1"`), "", ""},
+		{"error", "/api/logs", "gzip", answer(500, "application/json", large), "", ""},
+		{"not json", "/api/logs/export", "gzip", answer(200, "text/csv", large), "", ""},
+		{"already encoded", "/api/logs", "gzip", encoded, "br", ""},
+		{"outside /api", "/v1/models", "gzip", answer(200, "application/json", large), "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := apiCompressionCtx(tc.path, tc.accept, tc.handler)
+			assert.Equal(t, tc.wantEncoding, string(ctx.Response.Header.ContentEncoding()))
+			assert.Equal(t, tc.wantVary, string(ctx.Response.Header.Peek("Vary")))
+
+			var want fasthttp.RequestCtx
+			tc.handler(&want)
+			got := ctx.Response.Body()
+			if tc.wantEncoding == "gzip" {
+				assert.Less(t, len(got), len(large)/2)
+				var err error
+				if got, err = ctx.Response.BodyGunzip(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assert.Equal(t, string(want.Response.Body()), string(got))
+		})
+	}
+}
+
+// TestAPICompressionMiddleware_LeavesStreamsAlone pins that a streamed /api answer is neither read nor
+// encoded, so its events reach the client as they are written.
+func TestAPICompressionMiddleware_LeavesStreamsAlone(t *testing.T) {
+	ctx := apiCompressionCtx("/api/warp/chat", "gzip", func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("application/json")
+		ctx.Response.SetBodyStream(strings.NewReader(strings.Repeat("x", 4096)), -1)
+	})
+	assert.True(t, ctx.Response.IsBodyStream())
+	assert.Empty(t, ctx.Response.Header.ContentEncoding())
+}
+
+// BenchmarkAPICompressionMiddleware measures what the middleware adds to an /api answer: a page of 25 log
+// rows gzipped, and the check alone on a small answer.
+func BenchmarkAPICompressionMiddleware(b *testing.B) {
+	var page strings.Builder
+	page.WriteString(`{"logs":[`)
+	for i := range 25 {
+		fmt.Fprintf(&page, `{"id":"5f3c%04d-6c1b-4d7e-9a53-%012d","provider":"openai","model":"gpt-%d","status":"success","latency":%d.5,"cost":0.00%d,"content_summary":"question number %d about topic %d","token_usage":{"prompt_tokens":%d,"completion_tokens":%d}},`,
+			i*37, i*7919, i%4, 200+i*31, i*13, i, i*i, 100+i*17, 50+i*11)
+	}
+	page.WriteString(`{}]}`)
+	for _, tc := range []struct{ name, body string }{{"logs-page", page.String()}, {"small", `{"status":"ok"}`}} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			handler := APICompressionMiddleware()(func(ctx *fasthttp.RequestCtx) {
+				ctx.SetContentType("application/json")
+				ctx.SetBody(body)
+			})
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("/api/logs")
+			ctx.Request.Header.Set(fasthttp.HeaderAcceptEncoding, "gzip, deflate, br")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				handler(&ctx)
+			}
+			b.ReportMetric(float64(len(ctx.Response.Body())), "wire-B")
+			b.ReportMetric(float64(len(body)), "raw-B")
+		})
+	}
+}
+
 // basePathTestConfig returns a minimal Config with server.base_path set.
 func basePathTestConfig(t testing.TB, basePath string) *lib.Config {
 	return libtest.WithSettings(t, &lib.Config{ServerConfig: &lib.ServerConfig{BasePath: basePath}}, libtest.Settings{Client: &configstore.ClientConfig{}})
