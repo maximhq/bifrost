@@ -1492,3 +1492,69 @@ func TestSynthesizeWSResponsesEvents(t *testing.T) {
 		t.Fatalf("delta payloads lost: %+v %+v", events[3], events[8])
 	}
 }
+
+
+func TestSynthesizeWSResponsesEventsRefusalCustomAndMCPCall(t *testing.T) {
+	msgType := schemas.ResponsesMessageTypeMessage
+	customType := schemas.ResponsesMessageTypeCustomToolCall
+	mcpType := schemas.ResponsesMessageTypeMCPCall
+	status := "completed"
+	resp := &schemas.BifrostResponsesResponse{
+		Status: &status,
+		Output: []schemas.ResponsesMessage{
+			{ID: schemas.Ptr("msg_1"), Type: &msgType, Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeRefusal, ResponsesOutputMessageContentRefusal: &schemas.ResponsesOutputMessageContentRefusal{Refusal: "cannot help"}}},
+			}},
+			{ID: schemas.Ptr("ctc_1"), Type: &customType, ResponsesToolMessage: &schemas.ResponsesToolMessage{ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "ls -la"}}},
+			{ID: schemas.Ptr("mcp_1"), Type: &mcpType, ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: schemas.Ptr(`{"q":"x"}`)}},
+		},
+	}
+	events := synthesizeWSResponsesEvents(resp)
+	find := func(typ schemas.ResponsesStreamResponseType) *schemas.BifrostResponsesStreamResponse {
+		for _, e := range events {
+			if e.Type == typ {
+				return e
+			}
+		}
+		t.Fatalf("missing event type %s in %v", typ, events)
+		return nil
+	}
+	value := func(s *string) string {
+		if s == nil {
+			return "<nil>"
+		}
+		return *s
+	}
+	if got := value(find(schemas.ResponsesStreamResponseTypeRefusalDelta).Delta); got != "cannot help" {
+		t.Errorf("refusal delta = %q, want %q", got, "cannot help")
+	}
+	refusalDone := find(schemas.ResponsesStreamResponseTypeRefusalDone)
+	if got := value(refusalDone.Refusal); got != "cannot help" {
+		t.Errorf("refusal done refusal = %q, want %q", got, "cannot help")
+	}
+	if got := value(find(schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta).Delta); got != "ls -la" {
+		t.Errorf("custom tool call input delta = %q, want %q", got, "ls -la")
+	}
+	customDone := find(schemas.ResponsesStreamResponseTypeCustomToolCallInputDone)
+	if got := value(customDone.Input); got != "ls -la" {
+		t.Errorf("custom tool call input done input = %q, want %q", got, "ls -la")
+	}
+	if customDone.Arguments != nil {
+		t.Errorf("custom tool call input done arguments = %q, want nil", value(customDone.Arguments))
+	}
+	if got := value(find(schemas.ResponsesStreamResponseTypeMCPCallArgumentsDelta).Delta); got != `{"q":"x"}` {
+		t.Errorf("mcp_call arguments delta = %q, want %q", got, `{"q":"x"}`)
+	}
+	mcpDone := find(schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone)
+	if got := value(mcpDone.Arguments); got != `{"q":"x"}` {
+		t.Errorf("mcp_call arguments done arguments = %q, want %q", got, `{"q":"x"}`)
+	}
+	if mcpDone.Input != nil {
+		t.Errorf("mcp_call arguments done input = %q, want nil", value(mcpDone.Input))
+	}
+	for _, e := range events {
+		if e.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta || e.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone {
+			t.Errorf("unexpected function call arguments event for custom/mcp items: %s", e.Type)
+		}
+	}
+}
