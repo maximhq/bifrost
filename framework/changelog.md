@@ -1,3 +1,4 @@
+- fix: webhooks - a slow endpoint's backlog no longer delays webhooks to other endpoints [@Abhishek00810](https://github.com/Abhishek00810)
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
