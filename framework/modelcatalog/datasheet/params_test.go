@@ -23,15 +23,17 @@ func TestModelParameterCandidates(t *testing.T) {
 	s := testStore(t, map[string]string{
 		"gpt-4o-2024-08-06": "gpt-4o",
 	})
-	s.mu.Lock()
-	s.modelParameterKeys.store([]string{
+	rows := make(map[string]json.RawMessage)
+	for _, model := range []string{
 		"gpt-5.5",
 		"openrouter/moonshotai/kimi-k2.5",
 		"openrouter/openai/gpt-5.5",
 		"openrouter/moonshotai/kimi-k2.7",
 		"openrouter/moonshotai2/kimi-k2.5",
-	})
-	s.mu.Unlock()
+	} {
+		rows[model] = json.RawMessage(`{"mode":"chat"}`)
+	}
+	s.applyModelParameters(rows)
 
 	tests := []struct {
 		name  string
@@ -164,6 +166,73 @@ type paramsOnlyConfigStore struct {
 	rows map[string]string // model key -> raw JSON
 }
 
+func TestModelListReasoningProviderDeletion(t *testing.T) {
+	for _, key := range []string{"shared", "bedrock_mantle/shared"} {
+		t.Run(key, func(t *testing.T) {
+			s := testStore(t, nil)
+			s.applyModelParameters(map[string]json.RawMessage{
+				key:     json.RawMessage(`{"provider":"bedrock_mantle","supports_reasoning":true}`),
+				"other": json.RawMessage(`{"provider":"openai","mode":"chat"}`),
+			})
+			s.SetEntryOverrides(context.Background(), []configstoreTables.TableDatasheetOverride{
+				{ID: "mantle", Provider: "bedrock_mantle", Model: key, Mode: "chat", ParamsPatch: json.RawMessage(`{"supports_reasoning":null}`)},
+			})
+			_, present := s.ModelListReasoning(schemas.BedrockMantle, "shared")
+			require.False(t, present)
+			supported, present := s.ModelListReasoning(schemas.Bedrock, "shared")
+			require.True(t, present && supported, "Mantle override must not remove Bedrock's upstream capability")
+		})
+	}
+}
+
+func TestModelListReasoning(t *testing.T) {
+	s := testStore(t, map[string]string{"dated": "base"})
+	rows := map[string]string{
+		"shared":                `{"provider":"bedrock_mantle","supports_reasoning":false}`,
+		"other":                 `{"provider":"openai","mode":"chat"}`,
+		"openai/other":          `{"provider":"openai","supports_reasoning":true}`,
+		"base":                  `{"provider":"openai","supports_reasoning":false}`,
+		"openai/dated":          `{"provider":"openai","supports_reasoning":true}`,
+		"azure/us/vendor/model": `{"provider":"azure","supports_reasoning":false}`,
+		"azure/vendor/model":    `{"provider":"azure","supports_reasoning":true}`,
+		"azure/different/model": `{"provider":"azure","supports_reasoning":false}`,
+	}
+	sheet := make(map[string]json.RawMessage)
+	for k, raw := range rows {
+		sheet[k] = json.RawMessage(raw)
+	}
+	s.applyModelParameters(sheet)
+	check := func(provider schemas.ModelProvider, model string, supported, present bool) {
+		t.Helper()
+		got, ok := s.ModelListReasoning(provider, model)
+		if got != supported || ok != present {
+			t.Errorf("%s/%s: got (%t,%t), want (%t,%t)", provider, model, got, ok, supported, present)
+		}
+	}
+	check(schemas.OpenAI, "other", false, false)
+	check(schemas.OpenAI, "dated", false, true)
+	check(schemas.Azure, "model", false, true)
+	check(schemas.Azure, "vendor/model", true, true)
+	check(schemas.OpenAI, "vendor/model", false, false)
+	check(schemas.Bedrock, "shared", false, true)
+	s.SetEntryOverrides(context.Background(), []configstoreTables.TableDatasheetOverride{
+		{ID: "mantle", Provider: "bedrock_mantle", Model: "shared", Mode: "chat", ParamsPatch: json.RawMessage(`{"supports_reasoning":true}`)},
+		{ID: "other", Provider: "azure", Model: "other", Mode: "chat", ParamsPatch: json.RawMessage(`{"supports_reasoning":false}`)},
+	})
+	check(schemas.BedrockMantle, "shared", true, true)
+	check(schemas.Bedrock, "shared", false, true)
+	check(schemas.Azure, "other", false, true)
+	check(schemas.OpenAI, "other", false, false)
+	s.SetEntryOverrides(context.Background(), nil)
+	check(schemas.BedrockMantle, "shared", false, true)
+	check(schemas.Azure, "other", false, false)
+	s.applyModelParameters(nil)
+	check(schemas.Azure, "vendor/model", true, true)
+	s.applyModelParameters(map[string]json.RawMessage{"base": json.RawMessage(`{"provider":"openai","supports_reasoning":true}`)})
+	check(schemas.OpenAI, "base-2025-01-01", true, true)
+	check(schemas.Azure, "vendor/model", false, false)
+}
+
 func (s paramsOnlyConfigStore) GetModelParametersByModel(_ context.Context, model string) (*configstoreTables.TableModelParameters, error) {
 	data, ok := s.rows[model]
 	if !ok {
@@ -184,7 +253,9 @@ func TestLoadModelCapabilities_MatchesBedrockMantleRows(t *testing.T) {
 	}
 	s := testStore(t, nil)
 	s.configStore = paramsOnlyConfigStore{rows: rows}
-	s.modelParameterKeys.store([]string{"bedrock_mantle/" + model})
+	s.applyModelParameters(map[string]json.RawMessage{
+		"bedrock_mantle/" + model: json.RawMessage(rows["bedrock_mantle/"+model]),
+	})
 
 	caps, err := s.LoadModelCapabilities(context.Background(), schemas.BedrockMantle, model)
 	if err != nil {
@@ -217,10 +288,9 @@ func TestLoadModelCapabilities_MatchesBedrockMantleRows(t *testing.T) {
 // provider's runtime lookup.
 func TestLoadModelCapabilities_CarriesServerSideModel(t *testing.T) {
 	s := testStore(t, nil)
-	s.configStore = paramsOnlyConfigStore{rows: map[string]string{
-		"deepseek/deepseek-v4-flash": `{"provider":"deepseek","mode":"chat","base_model":"deepseek-v4-flash","server_side_model":"deepseek-flash"}`,
-	}}
-	s.modelParameterKeys.store([]string{"deepseek/deepseek-v4-flash"})
+	const row = `{"provider":"deepseek","mode":"chat","base_model":"deepseek-v4-flash","server_side_model":"deepseek-flash"}`
+	s.configStore = paramsOnlyConfigStore{rows: map[string]string{"deepseek/deepseek-v4-flash": row}}
+	s.applyModelParameters(map[string]json.RawMessage{"deepseek/deepseek-v4-flash": json.RawMessage(row)})
 
 	caps, err := s.LoadModelCapabilities(context.Background(), schemas.DeepSeek, "deepseek-v4-flash")
 	if err != nil {
@@ -511,17 +581,24 @@ func TestApplyModelParameters_TextCompletionBackfillMatchesAnyCase(t *testing.T)
 func TestTextCompletionBackfillFollowsPricingReloads(t *testing.T) {
 	s := testStore(t, nil)
 	s.applyModelParameters(map[string]json.RawMessage{
-		"implicit": json.RawMessage(`{"provider":"openai","max_output_tokens":2048}`),
+		"implicit": json.RawMessage(`{"provider":"openai","max_output_tokens":2048,"supports_reasoning":true}`),
 		"explicit": json.RawMessage(`{"provider":"openai","mode":"completion"}`),
 	})
-	require.False(t, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+	checkImplicit := func(completion bool) {
+		t.Helper()
+		require.Equal(t, completion, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+		reasoning, present := s.ModelListReasoning(schemas.OpenAI, "implicit")
+		require.True(t, present)
+		require.True(t, reasoning)
+	}
+	checkImplicit(false)
 	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 		{Model: "implicit", Provider: "openai", Mode: "completion"},
 	})
-	require.True(t, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+	checkImplicit(true)
 	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 		{Model: "implicit", Provider: "other", Mode: "completion"},
 	})
-	require.False(t, s.IsRequestTypeSupported("implicit", schemas.TextCompletionRequest))
+	checkImplicit(false)
 	require.True(t, s.IsRequestTypeSupported("explicit", schemas.TextCompletionRequest))
 }

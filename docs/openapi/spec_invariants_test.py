@@ -18,6 +18,8 @@ from pathlib import Path
 
 import yaml
 
+from sync_mintlify_navigation import build_navigation
+
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -1163,8 +1165,8 @@ def test_mcp_client_credentials_contract_matches_server_validation():
 
 
 
-def test_mcp_aws_sigv4_contract_matches_server_validation():
-    """MCPAWSSigV4Config.Validate (core/schemas/mcp.go) refuses an external_id or session_name
+def test_aws_sigv4_contract_matches_server_validation():
+    """AWSSigV4Config.Validate (core/schemas/awssigv4.go) refuses an external_id or session_name
     that is set without a role_arn that is set. The published OpenAPI schema must say the same."""
     import copy
 
@@ -1179,16 +1181,16 @@ def test_mcp_aws_sigv4_contract_matches_server_validation():
     def inline(node):
         if isinstance(node, dict):
             ref = node.get("$ref", "")
-            if ref.endswith("common.yaml#/EnvVar"):
+            if ref.endswith("#/EnvVar"):
                 return inline(copy.deepcopy(common["EnvVar"]))
-            if ref.startswith("#/"):
-                return inline(copy.deepcopy(mcp[ref[2:]]))
+            if ref.startswith("./mcp.yaml#/"):
+                return inline(copy.deepcopy(mcp[ref.removeprefix("./mcp.yaml#/")]))
             return {key: inline(value) for key, value in node.items()}
         if isinstance(node, list):
             return [inline(value) for value in node]
         return node
 
-    block = inline(mcp["MCPAWSSigV4Config"])
+    block = inline(common["AWSSigV4Config"])
     role = "arn:aws:iam::123456789012:role/gateway"
     cases = [
         ("region only", {"region": "us-east-1"}, True),
@@ -1501,6 +1503,78 @@ def test_users_service_account_contract():
     assert not problems, "users service account contract drift:\n    " + "\n    ".join(problems)
 
 
+def test_cluster_job_request_contracts():
+    """The usage sync's drain timeout and the diagnostics row cap keep their ranges, and each
+    diagnostics root_kind requires the fields the server needs for it."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+
+    schemas = load(HERE / "schemas" / "management" / "cluster.yaml")
+    vk = {"root_kind": "vk", "root_id": "vk-1"}
+    cases = [
+        ("StartGovernanceUsageSyncRequest", {}, True),
+        ("StartGovernanceUsageSyncRequest", {"drain_timeout_ms": 4999}, False),
+        ("StartGovernanceUsageSyncRequest", {"drain_timeout_ms": 5000}, True),
+        ("StartGovernanceUsageSyncRequest", {"drain_timeout_ms": 600000}, True),
+        ("StartGovernanceUsageSyncRequest", {"drain_timeout_ms": 600001}, False),
+        ("StartGovernanceDiagnosticsRequest", {}, False),
+        ("StartGovernanceDiagnosticsRequest", {"root_id": "vk-1"}, False),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "team", "root_id": "team-1"}, False),
+        ("StartGovernanceDiagnosticsRequest", vk, True),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "vk"}, False),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "user", "root_id": "user-1"}, True),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "user"}, False),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "provider", "provider": "openai"}, True),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "provider"}, False),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "model", "provider": "openai", "model": "gpt-4o"}, True),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "model", "model": "gpt-4o"}, False),
+        ("StartGovernanceDiagnosticsRequest", {"root_kind": "model", "provider": "openai"}, False),
+        ("StartGovernanceDiagnosticsRequest", {**vk, "raw_row_cap": -1}, False),
+        ("StartGovernanceDiagnosticsRequest", {**vk, "raw_row_cap": 0}, True),
+        ("StartGovernanceDiagnosticsRequest", {**vk, "raw_row_cap": 10000}, True),
+        ("StartGovernanceDiagnosticsRequest", {**vk, "raw_row_cap": 10001}, False),
+    ]
+    problems = [
+        f"{name} {body}: want {'valid' if want else 'invalid'}"
+        for name, body, want in cases
+        if jsonschema.Draft202012Validator(schemas[name]).is_valid(body) != want
+    ]
+    assert not problems, "cluster job request drift:\n    " + "\n    ".join(problems)
+
+
+def test_navigation_places_cluster_and_circuit_breaker_under_routing():
+    """The generated navigation has Circuit Breaker and Cluster under Routing, not Platform."""
+    docs = {
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "API",
+                    "groups": [
+                        {"group": "Authentication", "pages": []},
+                        {"group": "Governance", "pages": []},
+                    ],
+                }
+            ]
+        }
+    }
+    operations = {
+        "paths": {
+            "/health": {"get": {"tags": ["Health"], "summary": "Health"}},
+            "/api/circuit-breaker": {"get": {"tags": ["Circuit Breaker"], "summary": "Status"}},
+            "/api/cluster": {"get": {"tags": ["Cluster"], "summary": "Status"}},
+        }
+    }
+    updated, _ = build_navigation(docs, operations)
+    groups = {
+        section["group"]: [page["group"] for page in section["pages"]]
+        for section in updated["navigation"]["tabs"][0]["groups"]
+    }
+    assert groups.get("Routing") == ["Circuit Breaker", "Cluster"], f"Routing holds {groups.get('Routing')}"
+    assert groups.get("Platform") == ["Health"], f"Platform holds {groups.get('Platform')}"
+
+
 check("legacy aliases are mounted and their successors documented", test_legacy_aliases_mount_legacy_fragments)
 check("secret-capable values accept bare strings (EnvVar oneOf)", test_secret_capable_values_accept_bare_strings)
 check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws_workload_identity_contract)
@@ -1522,7 +1596,7 @@ check("every operation declares its own security", test_every_operation_declares
 check("injected_tools schemas match config.schema.json", test_injected_tools_contract_matches_config_schema)
 check("oauth_key_config grant rules match server validation", test_oauth_key_config_contract_matches_server_validation)
 check("mcp client_credentials rules match server validation", test_mcp_client_credentials_contract_matches_server_validation)
-check("mcp aws_sigv4 rules match server validation", test_mcp_aws_sigv4_contract_matches_server_validation)
+check("aws_sigv4 rules match server validation", test_aws_sigv4_contract_matches_server_validation)
 check("oauth token_url descriptions state the loopback and URL-part rules", test_oauth_token_url_descriptions_state_the_server_rules)
 check("adaptive routing legacy alias declares Link and Warning on every response", test_adaptive_routing_legacy_alias_declares_deprecation_headers_on_every_response)
 check("adaptive routing PUT descriptions state that an empty reroute_target is stored as pool", test_adaptive_routing_put_descriptions_state_the_empty_reroute_target)
@@ -1557,5 +1631,7 @@ check("genai interactions input types match the decoder", test_genai_interaction
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
 check("suggestions.embedding provider and model match config.schema.json", test_suggestions_embedding_contract_matches_config_schema)
+check("cluster job requests: drain timeout and row cap ranges, required fields per root_kind", test_cluster_job_request_contracts)
+check("API navigation places Circuit Breaker and Cluster under Routing", test_navigation_places_cluster_and_circuit_breaker_under_routing)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

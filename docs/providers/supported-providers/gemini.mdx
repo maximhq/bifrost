@@ -924,7 +924,7 @@ Only `gemini-decision-*` models are served on this endpoint, unless the model's 
 
 Decision errors carry Gemini's error code as a string, which Bifrost returns as the error's `code`: `invalid_request` for a request Gemini rejects (`400`), `not_found` for a model it does not serve on this endpoint (`404`), and `safety`, `prohibited_content`, `blocklist`, `image_safety`, or `content_blocked` when its safety filters block the input (`400`). When Gemini returns an empty answer set with `prompt_feedback.block_reason`, Bifrost returns HTTP 400 with that reason in `error.code` and the provider message in `error.message`. A rejected API key comes back in Google's usual error format.
 
-Decisions run on the Gemini API only. Vertex AI does not serve them yet, so `vertex/` decision requests return `unsupported_operation`.
+Vertex AI serves `gemini-decision-2` with the same request and answers, in the `global`, `us` and `eu` locations. See [Vertex Decisions](/providers/supported-providers/vertex#decisions).
 
 ---
 

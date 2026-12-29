@@ -235,6 +235,8 @@ type BifrostHTTPServer struct {
 	liveModelRefresherMu   sync.Mutex
 	liveModelRefresherStop func()
 
+	syncConfigMu sync.Mutex // serializes ReloadFrameworkConfig
+
 	// refreshInFlight coordinates on-demand model refreshes. Distinct keys for
 	// the same provider may refresh concurrently, while an all-keys refresh is
 	// exclusive with every key refresh for that provider.
@@ -1527,7 +1529,7 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCache(ctx context.Context, m
 		return
 	}
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscovery(mode, identity, mcpClientID)
-	s.resyncMCPGatewayPerCallerEntries()
+	s.resyncMCPGatewayPerCallerEntries(mode, identity)
 }
 
 // EvictMCPPerUserDiscoveryCacheByMCPClient drops every caller's cached per-user
@@ -1539,7 +1541,7 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context
 		return
 	}
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(mcpClientID)
-	s.resyncMCPGatewayPerCallerEntries()
+	s.resyncMCPGatewayPerCallerEntries("", "")
 }
 
 // EvictCallerCaches drops everything held in memory for one caller, a user or a virtual key, after a
@@ -1575,13 +1577,14 @@ func (s *BifrostHTTPServer) evictCallerLabeledCaches(mode schemas.MCPAuthMode, i
 
 // resyncMCPGatewayPerCallerEntries registers on the MCP gateway the names a
 // changed per-user discovery added, and drops those no discovery holds any
-// more, off the caller's path: it reads the config store.
-func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
+// more, off the caller's path: it reads the config store. mode and identity
+// name the caller whose discovery changed; an empty identity means every caller's.
+func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries(mode schemas.MCPAuthMode, identity string) {
 	if s.MCPServerHandler == nil {
 		return
 	}
 	go func() {
-		if err := s.MCPServerHandler.ResyncPerCallerEntries(context.Background()); err != nil {
+		if err := s.MCPServerHandler.ResyncPerCallerEntries(context.Background(), mode, identity); err != nil {
 			logger.Warn("failed to update the MCP gateway after a per-user discovery changed: %v", err)
 		}
 	}()
@@ -1741,6 +1744,10 @@ func (s *BifrostHTTPServer) ReloadFrameworkConfig(ctx context.Context, opts ...l
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
 	}
+	// One reload at a time, from the re-read on: a reload that read an older record cannot apply
+	// it after a newer one.
+	s.syncConfigMu.Lock()
+	defer s.syncConfigMu.Unlock()
 	if err := s.Config.RefreshFrameworkSettings(ctx, opts...); err != nil {
 		return err
 	}
@@ -3180,7 +3187,7 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	// CreateHandler logs a failed constructor and boot goes on without its routes. The WebSocket and
 	// realtime handlers below serve through the integration handler, which serves no route for one
 	// that failed.
-	wsResponsesHandler, _ := CreateHandler(handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool))
+	wsResponsesHandler, _ := CreateHandler(handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool, s.ResolveAccess))
 	wsRealtimeHandler, _ := CreateHandler(handlers.NewWSRealtimeHandler(s.Client, s.Config, s.wsPool))
 	webrtcRealtimeHandler, _ := CreateHandler(handlers.NewWebRTCRealtimeHandler(s.Client, s.Config))
 	realtimeClientSecretsHandler, _ := CreateHandler(handlers.NewRealtimeClientSecretsHandler(s.Client, s.Config))

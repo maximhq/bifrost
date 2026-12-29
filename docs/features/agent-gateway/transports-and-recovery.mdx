@@ -39,6 +39,18 @@ In **Bifrost → Agent Gateway**, register the URL where that server serves its 
 Switching transports changes how Bifrost reaches the agent. For example, if JSON-RPC creates a task and a later `GetTask` call uses gRPC, the gRPC endpoint needs access to that same task. Bifrost does not copy task state between endpoints, so interfaces advertised on one card should use a shared task store or the same agent process.
 </Note>
 
+## Query parameters
+
+Bifrost adds the query parameters of the registered agent card URL to the calls it makes to your agent:
+
+- They are sent only to `JSONRPC` and `HTTP+JSON` interfaces on the same origin as the card URL. An interface on another host never receives them, and `GRPC` has no query.
+- Parameters in the interface's own URL are sent too. If both set the same parameter, the interface's value is used.
+- An edited card URL applies to new calls as soon as you save the agent.
+
+<Note>
+Before v2.10.0, these parameters were used only to fetch the card. If a registered card URL already has a query, your agent starts receiving it on calls after the upgrade.
+</Note>
+
 ## What happens when an interface fails?
 
 Bifrost keeps the currently selected interface for subsequent operations. An endpoint failure can move future requests to the next eligible interface. After the final candidate, selection wraps so an earlier endpoint can recover.
