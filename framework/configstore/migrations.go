@@ -19726,7 +19726,7 @@ func addSurrogatePrimaryKey(tx *gorm.DB, logger schemas.Logger, table string) er
 		return err
 	}
 	if len(pkColumns) == 1 && pkColumns[0] == "id" {
-		return nil
+		return requireGeneratedID(tx, table)
 	}
 	dialect := tx.Dialector.Name()
 	if len(pkColumns) > 0 {
@@ -19735,7 +19735,7 @@ func addSurrogatePrimaryKey(tx *gorm.DB, logger schemas.Logger, table string) er
 			return err
 		}
 		if hasID {
-			return nil
+			return requireGeneratedID(tx, table)
 		}
 		if dialect != "postgres" {
 			return fmt.Errorf("%s has a primary key on (%s) that Bifrost did not create; drop it, or add an auto-incrementing id column, and restart", table, strings.Join(pkColumns, ", "))
@@ -19752,6 +19752,33 @@ func addSurrogatePrimaryKey(tx *gorm.DB, logger schemas.Logger, table string) er
 	default:
 		return fmt.Errorf("unsupported dialect %q", dialect)
 	}
+}
+
+// requireGeneratedID rejects an existing id column that target rows cannot use.
+// The models read it into a uint and insert without it, so it has to be an
+// integer the database fills in. An operator's column is reported, not altered.
+func requireGeneratedID(tx *gorm.DB, table string) error {
+	var usable bool
+	var query string
+	switch tx.Dialector.Name() {
+	case "postgres":
+		query = `SELECT data_type IN ('smallint', 'integer', 'bigint') AND (column_default IS NOT NULL OR is_identity = 'YES')
+			FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() AND table_name = ? AND column_name = 'id'`
+	case "sqlite":
+		// A sole INTEGER PRIMARY KEY is the rowid, which SQLite fills in itself.
+		query = `SELECT lower(type) LIKE '%int%' AND (dflt_value IS NOT NULL OR (pk = 1 AND lower(type) = 'integer'
+			AND (SELECT COUNT(*) FROM pragma_table_info(t.table_name) WHERE pk > 0) = 1))
+			FROM (SELECT ? AS table_name) t, pragma_table_info(t.table_name) WHERE name = 'id'`
+	default:
+		return fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
+	}
+	if err := tx.Raw(query, table).Scan(&usable).Error; err != nil {
+		return fmt.Errorf("inspect id column: %w", err)
+	}
+	if !usable {
+		return fmt.Errorf("%s has an id column that Bifrost cannot use, it must be an auto-incrementing integer; rename or drop it and restart", table)
+	}
+	return nil
 }
 
 // primaryKeyColumns returns the columns of table's primary key, in the current

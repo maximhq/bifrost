@@ -8226,6 +8226,44 @@ func TestMigrationAddTargetTablesPrimaryKey_OperatorPrimaryKey(t *testing.T) {
 	}
 }
 
+// TestMigrationAddTargetTablesPrimaryKey_UnusableIDColumn pins the refusal of an
+// operator's id column that target rows cannot use: it must be an integer the
+// database generates, or target reads and inserts fail after the migration.
+func TestMigrationAddTargetTablesPrimaryKey_UnusableIDColumn(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		columns map[string]string // dialect -> extra column definitions
+	}{
+		{"text id as the primary key", map[string]string{
+			"sqlite":   "id text PRIMARY KEY DEFAULT (lower(hex(randomblob(16))))",
+			"postgres": "id text PRIMARY KEY DEFAULT gen_random_uuid()::text",
+		}},
+		{"text id beside another primary key", map[string]string{
+			"sqlite":   "cdc_id integer PRIMARY KEY AUTOINCREMENT, id text DEFAULT (lower(hex(randomblob(16))))",
+			"postgres": "cdc_id BIGSERIAL PRIMARY KEY, id text DEFAULT gen_random_uuid()::text",
+		}},
+		{"integer id nothing generates", map[string]string{
+			"sqlite":   "cdc_id integer PRIMARY KEY AUTOINCREMENT, id integer",
+			"postgres": "cdc_id BIGSERIAL PRIMARY KEY, id bigint",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, d := range targetTablesMigrationDBs(t) {
+				t.Run(d.name, func(t *testing.T) {
+					require.NoError(t, d.db.Exec("DROP TABLE model_router_targets").Error)
+					require.NoError(t, d.db.Exec("CREATE TABLE model_router_targets ("+tc.columns[d.name]+`, router_id varchar(64) NOT NULL,
+						tier varchar(20) NOT NULL, provider varchar(255), model varchar(255), key_id varchar(255), weight real NOT NULL DEFAULT 1, fallbacks text)`).Error)
+					err := migrationAddTargetTablesPrimaryKey(ctx, d.db, testMigrationLogger)
+					require.Error(t, err)
+					require.Contains(t, err.Error(), "model_router_targets has an id column that Bifrost cannot use")
+				})
+			}
+		})
+	}
+}
+
 // TestTriggerMigrations_EveryTableHasPrimaryKey guards against keyless config
 // store tables. PostgreSQL refuses DELETE and UPDATE on a table without a
 // replica identity once a publication publishes them (SQLSTATE 55000), which
