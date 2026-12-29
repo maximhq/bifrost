@@ -37,7 +37,7 @@ import (
 var limitOwnerSkips = map[string]string{
 	"model config calendar switch":  "the model config route has no calendar field: a model config's flag is written by provider governance or by the virtual key that holds it, both rows here",
 	"provider legacy limits":        "no route writes them and their holder has no calendar column, so they always reset on rolling windows",
-	"config.json calendar adoption": "config.json declarations reach memory through the boot load, not these routes, and the boot load adopts the calendar for none of these owners",
+	"config.json calendar adoption": "config.json declarations are synced and adopt the calendar in the database before the boot load, not through these routes: TestSQLite_CalendarAlignedSwitchedOnKeepsSpend (transports/bifrost-http/lib) covers them",
 }
 
 // Baselines the contract's governance store adds to every limit it holds, as a store counting usage

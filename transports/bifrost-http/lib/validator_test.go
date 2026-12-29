@@ -768,6 +768,28 @@ func TestValidateConfigSchema_ProviderKey_MissingWeight(t *testing.T) {
 	}
 }
 
+// providers allows unknown keys, so the alchemy entry only shows when an invalid alchemy
+// block is rejected: without it, any object would pass under "alchemy".
+func TestValidateConfigSchema_AlchemyProvider(t *testing.T) {
+	valid := `{
+		"providers": {
+			"alchemy": {
+				"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY", "weight": 1.0, "models": ["zai-org/GLM-5.3"]}],
+				"network_config": {"default_request_timeout_in_seconds": 300, "max_retries": 2},
+				"concurrency_and_buffer_size": {"concurrency": 10, "buffer_size": 100}
+			}
+		}
+	}`
+	if err := ValidateConfigSchema([]byte(valid), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected alchemy with the shared provider settings to pass validation, got error: %v", err)
+	}
+
+	missingWeight := `{"providers": {"alchemy": {"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY"}]}}}`
+	if err := ValidateConfigSchema([]byte(missingWeight), loadLocalSchema(t)); err == nil {
+		t.Error("expected an alchemy key missing 'weight' to fail validation")
+	}
+}
+
 // =============================================================================
 // Governance Budget Required Fields Tests
 // =============================================================================
@@ -5717,7 +5739,19 @@ func TestValidateConfigSchema_AuditLogConnectors(t *testing.T) {
 		{"securitylake bad account", `{"type": "securitylake", "enabled": true, "config": {` + strings.Replace(lake, "123456789012\"", "1234\"", 1) + `}}`, false},
 		{"securitylake half a key pair", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "access_key_id": "AKIA"}}`, false},
 		{"securitylake flush too short", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "flush_interval_seconds": 10}}`, false},
-		{"unknown type", `{"type": "datadog", "enabled": true, "config": {}}`, false},
+		{"unknown type", `{"type": "elastic", "enabled": true, "config": {}}`, false},
+		{"datadog default site", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "service": "bifrost-prod", "ddtags": "env:prod", "hostname": "gw-1", "high_severity_only": true}}`, true},
+		{"datadog eu site with env object", `{"type": "datadog", "enabled": true, "config": {"site": "datadoghq.eu", "api_key": {"env_var": "DD_API_KEY", "from_env": true}}}`, true},
+		{"datadog vault ref", `{"type": "datadog", "enabled": true, "config": {"site": "us5.datadoghq.com", "api_key": {"ref": "vault.audit/dd", "type": "vault"}}}`, true},
+		{"datadog invalid site", `{"type": "datadog", "enabled": true, "config": {"site": "invalid.datadoghq.com", "api_key": "env.DD_API_KEY"}}`, false},
+		{"datadog enabled without api_key", `{"type": "datadog", "enabled": true, "config": {"site": "datadoghq.com"}}`, false},
+		{"datadog disabled may omit api_key", `{"type": "datadog", "enabled": false, "config": {"site": "datadoghq.com"}}`, true},
+		{"datadog https intake_url", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "https://opw.internal:8282/api/v2/logs"}}`, true},
+		{"datadog http intake_url with allow_http", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "http://opw.internal:8282/api/v2/logs", "allow_http": true}}`, true},
+		{"datadog http intake_url without allow_http", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "http://opw.internal:8282/api/v2/logs"}}`, false},
+		{"datadog disabled http intake_url without allow_http", `{"type": "datadog", "enabled": false, "config": {"api_key": "env.DD_API_KEY", "intake_url": "http://opw.internal:8282/api/v2/logs"}}`, true},
+		{"datadog relative intake_url", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "opw.internal:8282/api/v2/logs"}}`, false},
+		{"datadog unknown field", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "token": "t"}}`, false},
 		{"splunk indexer_ack", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088", "token": "t", "indexer_ack": true}}`, true},
 		{"splunk relative endpoint", `{"type": "splunk", "enabled": true, "config": {"endpoint": "hec.example.com:8088", "token": "t"}}`, false},
 		{"splunk endpoint without host", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https:///services/collector", "token": "t"}}`, false},

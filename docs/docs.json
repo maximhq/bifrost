@@ -147,6 +147,7 @@
                 "icon": "bars-progress",
                 "pages": [
                   "providers/supported-providers/overview",
+                  "providers/supported-providers/alchemy",
                   "providers/supported-providers/anthropic",
                   "providers/supported-providers/azure",
                   "providers/supported-providers/azure-model-router",
@@ -449,12 +450,14 @@
                   "enterprise/audit-log-connectors/overview",
                   "enterprise/audit-log-connectors/splunk",
                   "enterprise/audit-log-connectors/sumo-logic",
+                  "enterprise/audit-log-connectors/datadog",
                   "enterprise/audit-log-connectors/security-lake"
                 ]
               },
               "enterprise/secret-management",
               "enterprise/log-exports",
               "enterprise/clustering",
+              "enterprise/self-healing",
               {
                 "group": "Adaptive Routing",
                 "icon": "brain",
@@ -1916,6 +1919,9 @@
                   "POST /api/routing/model-routers/{router_id}/suggestions/runs/{run_id}/cancel",
                   "POST /api/routing/model-routers/{router_id}/suggestions/test",
                   "POST /api/routing/model-routers/{router_id}/suggestions/impact",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/impact-examples",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}/cancel",
                   "POST /api/routing/model-routers/{router_id}/phrases"
                 ]
               },
@@ -1936,6 +1942,22 @@
                   "PUT /api/circuit-breaker/policies/{name}",
                   "DELETE /api/circuit-breaker/policies/{name}",
                   "GET /api/circuit-breaker/state"
+                ]
+              },
+              {
+                "group": "Cluster",
+                "expanded": false,
+                "pages": [
+                  "GET /api/cluster/governance-usage-sync",
+                  "POST /api/cluster/governance-usage-sync/start",
+                  "POST /api/cluster/governance-usage-sync/abort",
+                  "POST /api/cluster/governance-usage-sync/acknowledge",
+                  "GET /api/cluster/governance-diagnostics",
+                  "GET /api/cluster/governance-diagnostics/preflight",
+                  "POST /api/cluster/governance-diagnostics/start",
+                  "GET /api/cluster/governance-diagnostics/{id}/download",
+                  "POST /api/cluster/governance-diagnostics/{id}/acknowledge",
+                  "POST /api/cluster/governance-diagnostics/{id}/cancel"
                 ]
               }
             ]
@@ -2506,6 +2528,7 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
+              "changelogs/edge-v1.1.2",
               "changelogs/edge-v1.1.1",
               "changelogs/edge-v1.1.0",
               {
@@ -2584,6 +2607,7 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.55",
               "changelogs/helm-v2.1.54",
               "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",

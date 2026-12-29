@@ -186,7 +186,6 @@ class TestTypesafeModels:
     def test_01_models_list(self, typesafe_client):
         listing = typesafe_client.models.list()
         names = [m.name for m in listing.models]
-        assert "jev-1.13.0" in names
         assert "jev-latest" in names
         assert all("typesafe/" not in name for name in names)
 

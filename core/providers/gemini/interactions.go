@@ -562,7 +562,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	}
 
 	conversational := make([]schemas.ResponsesMessage, 0, len(request.Input))
-	for _, msg := range request.Input {
+	for _, msg := range providerUtils.WithoutClaudeReasoningItems(nil, request.Model, request.Input) {
 		if interactionsKeepsOnlyText(&msg) {
 			if text := responsesMessageText(msg.Content); text != "" {
 				systemParts = append(systemParts, text)
@@ -1031,6 +1031,11 @@ func toGeminiInteractionsStep(msg schemas.ResponsesMessage, clientSearchName str
 		step := GeminiInteractionsItem{Type: GeminiInteractionsStepThought}
 		if msg.ResponsesReasoning != nil {
 			step.Signature = msg.ResponsesReasoning.EncryptedContent
+			if enc := step.Signature; enc != nil {
+				if payload := schemas.ReasoningTokenPayload(*enc); payload != *enc {
+					step.Signature = &payload // a Bifrost label: Gemini gets the token it carries
+				}
+			}
 			for _, s := range msg.ResponsesReasoning.Summary {
 				text := s.Text
 				step.Summary = append(step.Summary, GeminiInteractionsItem{Type: GeminiContentTypeText, Text: &text})

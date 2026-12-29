@@ -135,39 +135,26 @@ func (p *OAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, co
 		return "", schemas.ErrExchangeSubjectTokenMissing
 	}
 
-	var key string
-	var fill func() (cachedUserToken, error)
+	req := userTokenRequest{mode: mode, identity: identity, mcpClientID: config.ID, config: config}
 	subjectToken, _ := ctx.Value(schemas.BifrostContextKeyMCPInboundBearer).(string)
 	switch {
 	case subjectToken != "":
-		// subjectTokenFingerprint binds the cache entry to the actual bearer
-		// credential validated on this request, not just the (mode, identity)
-		// binding — see userTokenCacheKey's doc comment on subjectDiscriminator
-		// for why MCPAuthModeVK's identity alone isn't enough here.
-		key = userTokenCacheKey(mode, identity, config.ID, subjectTokenFingerprint(subjectToken))
-		fill = func() (cachedUserToken, error) {
-			return p.performExchange(ctx, config, subjectExchangeForm(config, subjectToken))
-		}
+		// The request's key carries the token's fingerprint, binding the cache
+		// entry to the actual bearer credential validated on this request, not
+		// just the (mode, identity) binding: see userTokenCacheKey's doc comment
+		// on subjectDiscriminator for why MCPAuthModeVK's identity alone isn't
+		// enough here.
+		req.source, req.subjectToken = exchangedBearer, subjectToken
 	case mode == schemas.MCPAuthModeUser && storedSubjectAllowed(ctx, identity):
-		key = userTokenCacheKey(mode, identity, config.ID, storedSubjectDiscriminator)
-		fill = func() (cachedUserToken, error) {
-			response, err := p.exchangeStoredSubject(ctx, config, identity)
-			if err != nil {
-				return cachedUserToken{}, err
-			}
-			return cachedExchangedToken(response), nil
-		}
+		req.source = exchangedStoredSignIn
 	default:
 		return "", schemas.ErrExchangeSubjectTokenMissing
 	}
-	if cached, ok := p.userTokens.Get(key); ok {
-		return cached.accessToken, nil
-	}
-	filled, err := p.userTokens.Fill(ctx, key, fill)
+	token, err := p.userTokens.Get(ctx, req)
 	if err != nil {
 		return "", err
 	}
-	return filled.accessToken, nil
+	return token.accessToken, nil
 }
 
 // ExchangeAdminCredential performs a single uncached exchange of the admin's
@@ -405,7 +392,7 @@ func signedInAs(credential schemas.Credential, userID string) bool {
 // the user's token cannot fix it, and a resolver that returns no token is
 // treated as an expired sign-in. The full response is returned: a caller's
 // tool use caches it, and an admin verification retains it.
-func (p *OAuth2Provider) exchangeStoredSubject(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig, userID string) (*schemas.OAuth2TokenExchangeResponse, error) {
+func (p *OAuth2Provider) exchangeStoredSubject(ctx context.Context, config *schemas.MCPClientConfig, userID string) (*schemas.OAuth2TokenExchangeResponse, error) {
 	resolver := p.tokenExchangeIdPResolver()
 	if resolver == nil || !resolver.Available() {
 		return nil, schemas.ErrTokenExchangeUnavailable
