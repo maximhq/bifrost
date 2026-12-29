@@ -250,3 +250,27 @@ func ReplayImpact(ctx context.Context, space Space, s ImpactSettings) (Impact, e
 
 // normalizeText is how phrases compare: the router lowercases and trims them.
 func normalizeText(text string) string { return strings.ToLower(strings.TrimSpace(text)) }
+
+// SampleCaptured returns the log IDs of a uniform sample of at most n of the
+// requests the space captured in the window, and how many it captured. A
+// window holding n or fewer is taken whole.
+func SampleCaptured(ctx context.Context, space Space, from, to time.Time, n int, seed int64) ([]string, int, error) {
+	rng := rand.New(rand.NewSource(seed))
+	var sample []string
+	var total int
+	err := space.EachCaptured(ctx, from, to, func(page []complexity.CapturedRequest) error {
+		for _, r := range page {
+			total++
+			if len(sample) < n {
+				sample = append(sample, r.LogID)
+			} else if j := rng.Intn(total); j < n {
+				sample[j] = r.LogID
+			}
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return sample, total, nil
+}

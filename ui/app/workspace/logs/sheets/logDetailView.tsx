@@ -131,6 +131,7 @@ import {
 	type MessageRole,
 } from "../views/responsesItemRow";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Full-precision cost for the detail view; per-request costs are often < $0.01,
 // where formatCost's 2-4 dp rounding would hide the value.
@@ -518,7 +519,7 @@ function NextSessionRequestLink({ log, onOpenLog }: { log: LogEntry; onOpenLog: 
 		},
 		// The caller may send its follow-up after this opens, so look again while
 		// the page is in view.
-		{ skip: !log.session_id, pollingInterval: 10_000, skipPollingIfUnfocused: true },
+		{ skip: !log.session_id, ...pollWhileVisible(10_000) },
 	);
 	const next = currentData ? pickNextSessionLog(currentData.logs, log) : undefined;
 	// A failed lookup is not "there is no next request": say so, and offer a retry.
@@ -1130,6 +1131,16 @@ export function LogDetailView({
 									<Badge variant="outline" className="rounded-sm px-2 py-0.5">
 										{t("logs.detail.clientDisconnect")}
 									</Badge>
+								) : null}
+								{log.metadata?.usage_not_charged ? (
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<Badge variant="outline" className="rounded-sm px-2 py-0.5" tabIndex={0} data-testid="logdetails-usage-not-charged-badge">
+												{t("logs.detail.notChargedToLimits")}
+											</Badge>
+										</TooltipTrigger>
+										<TooltipContent sideOffset={6}>{t("logs.detail.notChargedToLimitsTooltip")}</TooltipContent>
+									</Tooltip>
 								) : null}
 								{log.metadata?.isAsyncRequest ? (
 									<Badge variant="outline" className="rounded-sm bg-teal-100 px-2 py-0.5 text-teal-800 dark:bg-teal-900 dark:text-teal-200">

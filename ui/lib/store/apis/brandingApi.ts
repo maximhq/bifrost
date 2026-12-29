@@ -1,4 +1,7 @@
+import type { BrandingState } from "@/lib/utils/brandingCache";
 import { baseApi } from "./baseApi";
+
+export type { BrandingState };
 
 /**
  * custom branding.
@@ -13,24 +16,6 @@ import { baseApi } from "./baseApi";
  * The response carries URLs rather than base64 so the images are fetched and
  * cached by the browser as ordinary assets instead of riding along in JSON.
  */
-export interface BrandingState {
-	/** True when at least one slot is overridden. */
-	enabled: boolean;
-	has_logo: boolean;
-	/** True when a separate dark-theme logo is uploaded. Optional so a state
-	 * cached by an older build, or sent by an older server, still parses. */
-	has_logo_dark?: boolean;
-	has_icon: boolean;
-	/** True when a separate dark-theme icon is uploaded. Optional for the same
-	 * reason as has_logo_dark. */
-	has_icon_dark?: boolean;
-	/** Content-versioned; empty when the slot uses the Bifrost default. */
-	logo_url?: string;
-	logo_dark_url?: string;
-	icon_url?: string;
-	icon_dark_url?: string;
-	updated_at?: string;
-}
 
 /**
  * Upload payload, applied as a merge:

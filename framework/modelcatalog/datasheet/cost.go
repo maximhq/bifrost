@@ -172,16 +172,17 @@ func (s *Store) RoutingCallCost(call schemas.BifrostRoutingCall, scopes *LookupS
 }
 
 // CalculateCostForUsage computes the dollar cost from a bare usage object plus
-// provider / model / request type, for cases where no full BifrostResponse
-// exists. The primary use is billing partial usage carried on a failed or
-// cancelled request via BifrostError.ExtraFields.BilledUsage: the
+// the attempt's RoutingInfo and request type, for cases where no full
+// BifrostResponse exists. The primary use is billing partial usage carried on a
+// failed or cancelled request via BifrostError.ExtraFields.BilledUsage: the
 // provider consumed tokens, so we must charge for them even though there is no
-// success response to read. It mirrors CalculateCost's compute path so success
-// and failure billing use identical rates. Returns 0 when usage is nil. A thin
+// success response to read. It takes RoutingInfo so alias resolution
+// (ModelName -> ModelID -> Model), override keying, server-side fallbacks, and
+// processing region match CalculateCost. Returns 0 when usage is nil. A thin
 // wrapper over CalculateCostBreakdownForUsage returning only the total, so both
 // paths compute cost identically.
-func (s *Store) CalculateCostForUsage(usage *schemas.BifrostLLMUsage, provider schemas.ModelProvider, model string, requestType schemas.RequestType, scopes *LookupScopes) float64 {
-	breakdown := s.CalculateCostBreakdownForUsage(usage, provider, model, requestType, scopes)
+func (s *Store) CalculateCostForUsage(usage *schemas.BifrostLLMUsage, routingInfo schemas.RoutingInfo, requestType schemas.RequestType, scopes *LookupScopes) float64 {
+	breakdown := s.CalculateCostBreakdownForUsage(usage, routingInfo, requestType, scopes)
 	if breakdown == nil {
 		return 0
 	}
@@ -201,7 +202,7 @@ func (s *Store) CalculateCostForUsage(usage *schemas.BifrostLLMUsage, provider s
 //  2. otherwise the tokens are priced at catalog rates. Estimated fields
 //     (usage.Estimation, filled by core/streamusage only where the provider
 //     reported nothing) are priced exactly like reported ones.
-func (s *Store) CalculateCostBreakdownForUsage(usage *schemas.BifrostLLMUsage, provider schemas.ModelProvider, model string, requestType schemas.RequestType, scopes *LookupScopes) *schemas.BifrostCost {
+func (s *Store) CalculateCostBreakdownForUsage(usage *schemas.BifrostLLMUsage, routingInfo schemas.RoutingInfo, requestType schemas.RequestType, scopes *LookupScopes) *schemas.BifrostCost {
 	if usage == nil {
 		return nil
 	}
@@ -212,7 +213,7 @@ func (s *Store) CalculateCostBreakdownForUsage(usage *schemas.BifrostLLMUsage, p
 	}
 
 	// If the provider already computed cost, trust it (matches calculateBaseCost).
-	if s.providerCostUsable(usage.Cost, provider) {
+	if s.providerCostUsable(usage.Cost, routingInfo.Provider) {
 		return usage.Cost
 	}
 
@@ -220,11 +221,12 @@ func (s *Store) CalculateCostBreakdownForUsage(usage *schemas.BifrostLLMUsage, p
 	// cancelled/failed fast or US-residency streams keep their multiplier.
 	input := costInput{usage: usage, audioSeconds: usage.AudioSeconds}
 	input.tier = tierFromResponse(nil, usage.Speed, usage.InferenceGeo)
+	if input.tier.inferenceGeo == "" {
+		input.tier.inferenceGeo = routingInfo.ProcessingRegion.InferenceGeo()
+	}
 
-	routingInfo := schemas.RoutingInfo{
-		Provider:                provider,
-		Model:                   model,
-		ServerSideFallbackModel: usage.ServerSideFallbackModel,
+	if routingInfo.ServerSideFallbackModel == nil {
+		routingInfo.ServerSideFallbackModel = usage.ServerSideFallbackModel
 	}
 	requestType = normalizeStreamRequestType(requestType)
 	cost := s.computeCostFromInput(input, routingInfo, requestType, lookupScopes)
@@ -286,8 +288,7 @@ func (s *Store) computeGuardrailJudgeCost(call schemas.BifrostGuardrailJudgeCall
 	}
 	return s.CalculateCostForUsage(
 		usage,
-		call.JudgeProvider,
-		call.JudgeModel,
+		schemas.RoutingInfo{Provider: call.JudgeProvider, Model: call.JudgeModel},
 		requestType,
 		&judgeScopes,
 	)

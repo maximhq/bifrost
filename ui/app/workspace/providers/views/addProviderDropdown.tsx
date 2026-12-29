@@ -16,6 +16,7 @@ interface AddProviderDropdownProps {
 	knownProviders: ProviderOption[];
 	onSelectKnownProvider: (name: string) => void;
 	onAddCustomProvider: () => void;
+	onCustomProviderPrefetch?: () => void;
 	disabled?: boolean;
 	/** Optional: use compact trigger for empty state */
 	variant?: "default" | "empty";
@@ -26,6 +27,7 @@ export function AddProviderDropdown({
 	knownProviders,
 	onSelectKnownProvider,
 	onAddCustomProvider,
+	onCustomProviderPrefetch,
 	disabled = false,
 	variant = "default",
 }: AddProviderDropdownProps) {
@@ -59,6 +61,8 @@ export function AddProviderDropdown({
 					aria-label={t("providers.addNewProviderAria")}
 					disabled={disabled}
 					variant={"outline"}
+					onMouseEnter={onCustomProviderPrefetch}
+					onFocus={onCustomProviderPrefetch}
 				>
 					<PlusIcon className="h-4 w-4" />
 					{variant === "empty" ? (

@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -6833,6 +6835,196 @@ func BenchmarkVertexMusePublisherModel(b *testing.B) {
 			req := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: model, Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}}}
 			for b.Loop() {
 				ToOpenAIResponsesRequest(ctx, req)
+			}
+		})
+	}
+}
+
+// A background response created over a stream is a stored response that job accounting charges
+// once, when it finishes. A client that leaves the stream does not end the response: the error
+// that ends the stream reports the response it started, with no partial usage of its own. A stream
+// that runs to the end is charged from its own usage, so nothing it sends reports a response.
+func TestOpenAIResponsesStreamBackgroundRunReportsProviderJob(t *testing.T) {
+	const created = `{"type":"response.created","sequence_number":0,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"model":"gpt-5","output":[]}}`
+	const completed = `{"type":"response.completed","sequence_number":1,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"completed","background":true,"model":"gpt-5","output":[],"usage":{"input_tokens":30,"output_tokens":20,"total_tokens":50}}}`
+	request := func() *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI, Model: "gpt-5",
+			Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+		}
+	}
+	// seen records every error the post-hooks are handed, as logging and governance see them.
+	seen := func(errs chan *schemas.BifrostError) schemas.PostHookRunner {
+		return func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if err != nil {
+				errs <- err
+			}
+			return resp, err
+		}
+	}
+
+	t.Run("the client leaves", func(t *testing.T) {
+		done := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: response.created\ndata: " + created + "\n\n"))
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			}
+		}))
+		defer server.Close()
+		defer close(done)
+
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+		errs := make(chan *schemas.BifrostError, 8)
+		stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, seen(errs), nil, testKey(), request())
+		require.Nil(t, bifrostErr)
+		select {
+		case first := <-stream:
+			require.NotNil(t, first.BifrostResponsesStreamResponse, "the created event reaches the client")
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for the created event")
+		}
+		cancel()
+		collectChunks(t, stream)
+
+		require.Len(t, errs, 1, "the cancellation reaches the post-hooks once")
+		cancelled := <-errs
+		require.NotNil(t, cancelled.Error.Type)
+		require.Equal(t, schemas.RequestCancelled, *cancelled.Error.Type)
+		run := cancelled.ExtraFields.ProviderJob
+		require.NotNil(t, run, "the error that ends a background stream reports the response it started")
+		require.Equal(t, "resp_bg", run.ID)
+		require.Equal(t, "queued", run.Status)
+		require.True(t, run.Created)
+		require.False(t, run.Terminal)
+		require.Equal(t, "/v1/responses/resp_bg", run.PollPath)
+		require.Nil(t, cancelled.ExtraFields.BilledUsage, "the partial usage is not billed; the response is")
+	})
+
+	t.Run("the stream runs to the end", func(t *testing.T) {
+		server := completeSSEServer(t, "event: response.created\ndata: "+created+"\n\nevent: response.completed\ndata: "+completed+"\n\n")
+		defer server.Close()
+
+		ctx := newStreamTestContext()
+		ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+		errs := make(chan *schemas.BifrostError, 8)
+		stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, seen(errs), nil, testKey(), request())
+		require.Nil(t, bifrostErr)
+		chunks := collectChunks(t, stream)
+		require.Empty(t, errs, "a stream that runs to the end reports no error")
+		require.NotEmpty(t, chunks)
+		for _, chunk := range chunks {
+			require.Nil(t, chunk.BifrostError)
+			if r := chunk.BifrostResponsesStreamResponse.Response; r != nil {
+				require.Nil(t, r.ProviderJob, "a finished stream reports no response to settle")
+			}
+		}
+		last := chunks[len(chunks)-1].BifrostResponsesStreamResponse
+		require.Equal(t, schemas.ResponsesStreamResponseTypeCompleted, last.Type)
+		require.NotNil(t, last.Response.Usage)
+		require.Equal(t, 50, last.Response.Usage.TotalTokens, "the stream is charged from its own usage")
+		require.Nil(t, ctx.Value(schemas.BifrostContextKeyStreamProviderJob), "a stream that saw its response finish leaves nothing to settle")
+	})
+}
+
+// TestOpenAIResponsesStreamBackgroundRunSurvivesAnErrorEvent: an error event ends the stream, not the
+// background response it created, so the error reports the response while the stream last showed it queued or
+// running. A response.failed event says the response is over, and leaves nothing to settle.
+func TestOpenAIResponsesStreamBackgroundRunSurvivesAnErrorEvent(t *testing.T) {
+	const queued = `{"type":"response.queued","sequence_number":0,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"model":"gpt-5","output":[]}}`
+	for _, tc := range []struct {
+		name, last string
+		reported   bool
+	}{
+		{"error", `{"type":"error","sequence_number":1,"code":"server_error","message":"stream failed"}`, true},
+		{"response.failed", `{"type":"response.failed","sequence_number":1,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"failed","background":true,"model":"gpt-5","output":[],"error":{"code":"server_error","message":"stream failed"}}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := completeSSEServer(t, "event: response.queued\ndata: "+queued+"\n\nevent: "+tc.name+"\ndata: "+tc.last+"\n\n")
+			defer server.Close()
+			ctx := newStreamTestContext()
+			ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+			var seen []*schemas.BifrostError
+			hook := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if err != nil {
+					seen = append(seen, err)
+				}
+				return resp, err
+			}
+			stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, hook, nil, testKey(), &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI, Model: "gpt-5",
+				Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+			})
+			require.Nil(t, bifrostErr)
+			collectChunks(t, stream)
+			require.Len(t, seen, 1, "the error reaches the post-hooks once")
+			require.Equal(t, "stream failed", seen[0].Error.Message)
+			require.Nil(t, seen[0].ExtraFields.BilledUsage)
+			run := seen[0].ExtraFields.ProviderJob
+			if !tc.reported {
+				require.Nil(t, run, "a response that failed is not left to settle")
+				return
+			}
+			require.NotNil(t, run, "the error reports the response that goes on")
+			require.Equal(t, "resp_bg", run.ID)
+			require.Equal(t, "queued", run.Status)
+			require.True(t, run.Created)
+		})
+	}
+}
+
+// BenchmarkOpenAIResponsesStreamBackground measures a whole background stream with an image tool that
+// runs to the end, with job accounting off and on, and one that is not a background response.
+func BenchmarkOpenAIResponsesStreamBackground(b *testing.B) {
+	for _, bc := range []struct {
+		name                   string
+		background, accounting bool
+	}{{"background_accounting_on", true, true}, {"background_accounting_off", true, false}, {"foreground_accounting_on", false, true}} {
+		b.Run(bc.name, func(b *testing.B) {
+			var body strings.Builder
+			event := func(kind, status string) {
+				fmt.Fprintf(&body, `data: {"type":"response.%s","sequence_number":0,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"%s","background":%t,"model":"gpt-5","output":[]}}`+"\n\n", kind, status, bc.background)
+			}
+			event("created", "queued")
+			event("in_progress", "in_progress")
+			for range 50 {
+				body.WriteString(`data: {"type":"response.output_text.delta","sequence_number":1,"delta":"word "}` + "\n\n")
+			}
+			event("completed", "completed")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(body.String()))
+			}))
+			defer server.Close()
+			provider := newStreamTestProvider(server.URL)
+			key := testKey()
+			request := &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI, Model: "gpt-5",
+				Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params: &schemas.ResponsesParameters{Background: schemas.Ptr(bc.background), Tools: []schemas.ResponsesTool{{
+					Type: schemas.ResponsesToolTypeImageGeneration, ResponsesToolImageGeneration: &schemas.ResponsesToolImageGeneration{Model: schemas.Ptr("gpt-image-1-mini")},
+				}}},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := newStreamTestContext()
+				if bc.accounting {
+					ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+				}
+				stream, err := provider.ResponsesStream(ctx, passthroughPostHook, nil, key, request)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for range stream {
+				}
 			}
 		})
 	}
