@@ -4,7 +4,7 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.54
+**Latest Version:** 2.1.55
 
 ## Changelog
 
@@ -16,6 +16,8 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Removed `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). `helm upgrade` fails while a values file sets either key, as the gateway refuses them in config.json. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`, which also removes `tier_boundaries` from the routers the file declares.
 - `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
 - Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
+- Added `bifrost.plugins.otel.config.metrics_max_export_batch_size` (`metrics_max_export_batch_size`, also accepted per entry in `profiles`): the maximum number of metric data points in one OTLP export request, for backends that cap request size. Larger exports are split into several requests. `0` or unset sets no limit on the profile; a limit from the `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable still applies.
+- `bifrost.agents[].discovery_auth` and `runtime_auth` now accept `type: aws_sigv4` with an `aws_sigv4` block (`region`, `service`, `role_arn`, `external_id`, `session_name`): sign requests to agents on Amazon Bedrock AgentCore Runtime with the pod's AWS identity.
 
 ### 2.1.54
 

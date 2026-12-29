@@ -311,7 +311,10 @@ function call(name, method, segs, body, headers, spec, opts = {}) {
     req.body = { mode: "raw", raw: JSON.stringify(body) };
   }
   const pre = opts.wait ? [EVAL, `scw.waitFirst(${opts.wait});`] : null;
-  const test = [EVAL, ...`scw.run(${JSON.stringify({ name, ...spec }, null, 2)});`.split("\n")];
+  const check = `scw.run(${JSON.stringify({ name, ...spec }, null, 2)})`;
+  const test = [EVAL, ...(opts.expiredCacheKey
+    ? `if (${check}) {\n  console.log('SCW_EXPIRED_CACHE_KEY=' + pm.variables.replaceIn(${JSON.stringify(opts.expiredCacheKey.namespace)}) + ':' + pm.collectionVariables.get(${JSON.stringify("cid_" + opts.expiredCacheKey.id)}));\n}`
+    : `${check};`).split("\n")];
   const id = `scw-${String(++itemCounter).padStart(3, "0")}`;
   return item(id, name, req, events(pre, test));
 }
@@ -688,6 +691,22 @@ function folderX() {
   ];
   const speech = { model: "openai/tts-1", input: "Semantic cache wiring.", voice: "alloy" };
   const anthropicBody = { model: MODEL, max_tokens: 8, temperature: 0, messages: [{ role: "user", content: "X12: reply with one word: ready." }] };
+  const anthropicHistory = (toolUseId) => ({
+    model: MODEL,
+    max_tokens: 8,
+    temperature: 0,
+    messages: [
+      { role: "user", content: "X14: look up the status, then reply with one word." },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Looking it up." },
+          { type: "tool_use", id: toolUseId, name: "get_status", input: { service: "cache" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content: "ready" }] },
+    ],
+  });
   return folder("X: every other request type", [
     putPlugin("X baseline", DIRECT()),
     write("X1 text completion write", "text", text("X1: The capital of France is"), [H.key("x1")], { save: "x1", fields: [{ path: "choices.0.text", save: "x1text" }] }),
@@ -764,10 +783,14 @@ function folderX() {
     }),
     miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
     miss("X13 the stream with strict false misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word", false) }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
-    // X14: the same on Responses: an input_file attached to the newest message is part of the cache key.
-    write("X14 responses write with a PDF", "responses", responsesFile("X14: which word is printed on this page? One word.", PDF_APPLE), [H.key("x14")], { save: "x14" }),
-    hit("X14 the same PDF hits", "responses", responsesFile("X14: which word is printed on this page? One word.", PDF_APPLE), [H.key("x14")], { same: "x14" }),
-    miss("X14 another PDF with the same text misses", "responses", responsesFile("X14: which word is printed on this page? One word.", PDF_BANANA), [H.key("x14")], { distinct: ["x14"] }),
+    // X18: the same on Responses: an input_file attached to the newest message is part of the cache key.
+    write("X18 responses write with a PDF", "responses", responsesFile("X18: which word is printed on this page? One word.", PDF_APPLE), [H.key("x18")], { save: "x18" }),
+    hit("X18 the same PDF hits", "responses", responsesFile("X18: which word is printed on this page? One word.", PDF_APPLE), [H.key("x18")], { same: "x18" }),
+    miss("X18 another PDF with the same text misses", "responses", responsesFile("X18: which word is printed on this page? One word.", PDF_BANANA), [H.key("x18")], { distinct: ["x18"] }),
+    putPlugin("X14 conversation_history_threshold 4", DIRECT({ conversation_history_threshold: 4 })),
+    write("X14 Anthropic SDK route write with tool_use history", "anthropic", anthropicHistory("toolu_x14a"), [H.key("x14"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, save: "x14" }),
+    hit("X14 the same tool_use history hits", "anthropic", anthropicHistory("toolu_x14a"), [H.key("x14"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, same: "x14" }),
+    miss("X14 another tool_use id misses", "anthropic", anthropicHistory("toolu_x14b"), [H.key("x14"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, distinct: ["x14"] }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -819,12 +842,20 @@ function folderH() {
     items.push(write(`${id} write with x-bf-cache-ttl ${ttl}`, "chat", body(id), [H.key(v), H.ttl(ttl)], { save: v }));
     items.push(hit(`${id} hits at once`, "chat", body(id), [H.key(v)], { same: v }));
   }
-  ttlRows.forEach(([id, ttl, after], i) => {
+  ttlRows.forEach(([id, ttl, after]) => {
     const v = id.toLowerCase();
+    if (id === "H1") {
+      // H1 was observed to hit before expiry. Never match it again: the Redis
+      // runner must prove physical deletion, not trigger expiry-on-read cleanup.
+      items.push(api("H1 expiry without another cache lookup", "GET", ["health"], null,
+        { status: 200, fields: [{ path: "status", eq: "ok" }] },
+        { wait: 5, expiredCacheKey: { namespace: NS.direct, id: v } }));
+      return;
+    }
     const label = after === "miss" ? `${id} ttl ${ttl} has expired` : `${id} ttl ${ttl} falls back to the plugin ttl`;
     const spec = after === "miss" ? { same: v } : { same: v, poll: false };
     const fnFor = after === "miss" ? miss : hit;
-    items.push(fnFor(label, "chat", body(id), [H.key(v)], spec, i === 0 ? { wait: 5 } : {}));
+    items.push(fnFor(label, "chat", body(id), [H.key(v)], spec));
   });
   const casing = (id, value, spec, opts) => infer(`${id} no-store ${value}`, "chat", body("H7"), [H.key("h7"), H.noStore(value)], { outcome: "miss", ...spec }, opts);
   items.push(
