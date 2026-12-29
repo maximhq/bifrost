@@ -372585,8 +372585,8 @@
       ]
     },
     {
-      "name": "496. Ollama native model catalog metadata (#10804 / PR #10817)",
-      "description": "Issue #10804: Ollama's OpenAI-compatible /v1/models listing exposes only id/created/owned_by, while the native /api/tags catalog exposes modified_at, details.context_length, and capabilities. GET /v1/models?provider=ollama reaches OllamaProvider.listNativeModelsByKey, which now reads /api/tags and maps context length into context_length, callable capabilities (completion, embedding, decision) into supported_methods, tool/thinking capabilities into supported_parameters, and vision into input modalities before the gateway serializes the client response. tev1 is a decision model: Ollama lists it with only the decision capability, so its supported_methods is exactly ['decisions'], with no chat or text method.\n\nThis case is [PREVIEW]: it needs a local Ollama v0.40.4 or later on localhost:11434 with tev1:0.8b-q8_0 pulled (`ollama pull tev1:0.8b-q8_0`), matching the shared harness profile. Run with INCLUDE_PREVIEW=1. The fallback to /v1/models is covered by Go unit tests because a live native Ollama server always serves /api/tags.",
+      "name": "605. Ollama native model catalog metadata (#10804 / PR #10817)",
+      "description": "Issue #10804: Ollama's OpenAI-compatible /v1/models listing exposes only id/created/owned_by, while the native /api/tags catalog exposes modified_at, details.context_length, and capabilities. GET /v1/models?provider=ollama reaches OllamaProvider.listNativeModelsByKey, which now reads /api/tags and maps context length into context_length, callable capabilities (completion, embedding, decision) into supported_methods, tool/thinking capabilities into supported_parameters, and vision into input modalities before the gateway serializes the client response. tev1 is a decision model: Ollama lists it with only the decision capability, so its supported_methods is exactly ['decisions'], with no chat or text method.\n\nThe GenAI list and metadata routes translate supported methods to Gemini names. Neither route should advertise a generation method for tev1. Both return an empty supportedGenerationMethods array.\n\nThese [PREVIEW] cases need a local Ollama v0.40.4 or later on localhost:11434 with tev1:0.8b-q8_0 pulled (`ollama pull tev1:0.8b-q8_0`), matching the shared harness profile. Run with INCLUDE_PREVIEW=1. The fallback to /v1/models is covered by Go unit tests because a live native Ollama server always serves /api/tags.",
       "item": [
         {
           "name": "[PREVIEW] /v1/models - native catalog exposes context length and the decisions method - ollama/tev1:0.8b-q8_0 - #10804",
@@ -372630,6 +372630,92 @@
                   "key": "provider",
                   "value": "ollama"
                 }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /genai/v1beta/models - GenAI model list omits decisions - ollama/tev1:0.8b-q8_0 - #10804",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GenAI model list exposes no generation methods for a decision-only model', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'GenAI model list failed: ' + text).to.eql(200);",
+                  "  var models = pm.response.json().models;",
+                  "  pm.expect(models, 'missing models: ' + text).to.be.an('array');",
+                  "  var model = models.filter(function (m) { return m.name === 'models/tev1:0.8b-q8_0'; })[0];",
+                  "  pm.expect(model, 'decision model missing: ' + text).to.exist;",
+                  "  pm.expect(model.name, 'unexpected model: ' + text).to.eql('models/tev1:0.8b-q8_0');",
+                  "  pm.expect(model.supportedGenerationMethods, 'unexpected generation methods: ' + text).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "ollama"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /genai/v1beta/models/tev1:0.8b-q8_0 - GenAI model metadata omits decisions - ollama/tev1:0.8b-q8_0 - #10804",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GenAI model metadata exposes no generation methods for a decision-only model', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'GenAI model metadata failed: ' + text).to.eql(200);",
+                  "  var model = pm.response.json();",
+                  "  pm.expect(model.name, 'unexpected model: ' + text).to.eql('models/tev1:0.8b-q8_0');",
+                  "  pm.expect(model.supportedGenerationMethods, 'unexpected generation methods: ' + text).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-model-provider",
+                "value": "ollama"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/tev1:0.8b-q8_0",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "tev1:0.8b-q8_0"
               ]
             }
           },

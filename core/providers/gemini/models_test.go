@@ -48,6 +48,7 @@ func TestToGeminiListModelsResponse_UsesNativeModelResourceName(t *testing.T) {
 
 func TestGeminiGenerationMethodsPreserveNativeLists(t *testing.T) {
 	native := []string{"generateContent", "countTokens"}
+	assert.Equal(t, []string{"generateContent", "countTokens"}, toGeminiGenerationMethods(native))
 	assert.Zero(t, testing.AllocsPerRun(100, func() {
 		toGeminiGenerationMethods(native)
 	}))
@@ -57,7 +58,7 @@ func TestGeminiGenerationMethodsPreserveNativeLists(t *testing.T) {
 }
 
 func TestGeminiGenerationMethodsOmitDecisions(t *testing.T) {
-	assert.Empty(t, toGeminiGenerationMethods([]string{"decisions"}))
+	assert.Equal(t, []string{}, toGeminiGenerationMethods([]string{"decisions"}))
 
 	mixed := []string{"countTokens", "decisions", "chat_completion", "embedding"}
 	assert.Equal(t, []string{"countTokens", "generateContent", "embedContent"}, toGeminiGenerationMethods(mixed))
