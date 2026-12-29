@@ -289,7 +289,7 @@ func TestPreRequestHook(t *testing.T) {
 }
 
 // TestKeySelectionBypass pins the resolution of a request that skips key selection (Claude Code
-// OAuth passthrough, issue #5792). Such a request is pinned to the provider of the route it came in
+// OAuth passthrough) or brings its own direct key. Such a request is pinned to the provider of the route it came in
 // on only when the catalog cannot resolve the model, because a zero-key passthrough provider never
 // appears in the catalog. Whenever the catalog does resolve, its pick, candidates and fallbacks are
 // unchanged, and a routing allowlist that excludes the route's provider prevents the pin.
@@ -299,6 +299,8 @@ func TestKeySelectionBypass(t *testing.T) {
 		name           string
 		model          string
 		skip           bool
+		direct         bool
+		azureSDK       bool
 		integration    string
 		allowed        []schemas.ModelProvider
 		wantSelected   schemas.ModelProvider
@@ -369,9 +371,58 @@ func TestKeySelectionBypass(t *testing.T) {
 			wantSelected:   schemas.Anthropic,
 			wantCandidates: everyCandidate,
 		},
+		{
+			name:         "a direct key pins to the provider of the route it came in on",
+			model:        "claude-sonnet-4-6",
+			direct:       true,
+			integration:  "anthropic",
+			wantSelected: schemas.Anthropic,
+		},
+		{
+			name:         "a direct key on the openai route pins to openai",
+			model:        "unknown-gpt",
+			direct:       true,
+			integration:  "openai",
+			wantSelected: schemas.OpenAI,
+		},
+		{
+			name:         "a direct key from an Azure SDK on the openai route pins to azure",
+			model:        "unknown-gpt",
+			direct:       true,
+			azureSDK:     true,
+			integration:  "openai",
+			wantSelected: schemas.Azure,
+		},
+		{
+			name:        "an allowlist that excludes azure prevents an Azure SDK's pin rather than moving it to openai",
+			model:       "unknown-gpt",
+			direct:      true,
+			azureSDK:    true,
+			integration: "openai",
+			allowed:     []schemas.ModelProvider{schemas.OpenAI},
+		},
+		{
+			name:           "with a direct key the catalog pick and its candidates stand when the catalog serves the model",
+			model:          "shared-model",
+			direct:         true,
+			integration:    "anthropic",
+			wantSelected:   schemas.Anthropic,
+			wantCandidates: everyCandidate,
+		},
+		{
+			name:   "a direct key on a route of no provider still resolves to nothing",
+			model:  "claude-sonnet-4-6",
+			direct: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newTestContext()
+			if tc.direct {
+				ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+			}
+			if tc.azureSDK {
+				ctx.SetValue(schemas.BifrostContextKeyIsAzureUserAgent, true)
+			}
 			if tc.skip {
 				ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
 			}

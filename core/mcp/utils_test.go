@@ -24,7 +24,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/internal/mcpvouch"
-	"github.com/maximhq/bifrost/core/mcp/utils"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -899,7 +899,7 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		c := &schemas.MCPClientConfig{
 			ID: "sigv4", Name: "sigv4_client", ConnectionType: schemas.MCPConnectionTypeHTTP,
 			ConnectionString: schemas.NewSecretVar("https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"),
-			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
+			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
 		}
 		if mutate != nil {
 			mutate(c)
@@ -2029,7 +2029,7 @@ func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
 func TestExecuteWithRetry_AWSSigV4CredentialDeadline(t *testing.T) {
 	// connectErr is a credential failure as the connect reports it, through the transport.
 	connectErr := func(ctx context.Context, cause error) error {
-		return fmt.Errorf("transport error: failed to send request: %w", utils.NewAWSSigV4CredentialError(ctx, "us-east-1", cause))
+		return fmt.Errorf("transport error: failed to send request: %w", awsauth.NewAWSSigV4CredentialError(ctx, "us-east-1", cause))
 	}
 	ownDeadline := &smithy.OperationError{ServiceID: "IMDS", OperationName: "GetToken", Err: fmt.Errorf("request canceled: %w", context.DeadlineExceeded)}
 	config := RetryConfig{MaxRetries: 3, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 10 * time.Millisecond}
@@ -2095,11 +2095,11 @@ func TestIsTransientToolCallError_AWSSigV4CredentialFailure(t *testing.T) {
 	asTransport := func(err error) error {
 		return fmt.Errorf("transport error: failed to send request: %w", err)
 	}
-	unreachable := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
-	denied := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithy.GenericAPIError{Code: "AccessDenied", Fault: smithy.FaultClient})
+	unreachable := awsauth.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
+	denied := awsauth.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithy.GenericAPIError{Code: "AccessDenied", Fault: smithy.FaultClient})
 	stopped, cancel := context.WithCancel(context.Background())
 	cancel()
-	cancelled := utils.NewAWSSigV4CredentialError(stopped, "us-east-1", context.Canceled)
+	cancelled := awsauth.NewAWSSigV4CredentialError(stopped, "us-east-1", context.Canceled)
 
 	assert.True(t, isTransientToolCallError(asTransport(unreachable)), "an unreachable credential endpoint")
 	assert.False(t, isTransientToolCallError(asTransport(denied)), "a denied credential")
@@ -2142,7 +2142,7 @@ func (t *continuationCredentialFailure) RoundTrip(req *http.Request) (*http.Resp
 		}
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		if bytes.Contains(body, []byte(`"requestState"`)) && t.failed.CompareAndSwap(false, true) {
-			return nil, utils.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
+			return nil, awsauth.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
 		}
 	}
 	return t.next.RoundTrip(req)
@@ -2192,6 +2192,6 @@ func TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound(t *
 	assert.Equal(t, int32(1), initial.Load(), "the first round reached the upstream once")
 	assert.Equal(t, int32(1), continuation.Load(), "the continuation reached it once")
 
-	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	later := &laterRoundError{err: awsauth.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
 	assert.False(t, isTransientToolCallError(fmt.Errorf("transport error: %w", later)), "a later round's remaining credential failure is not retried from the start")
 }

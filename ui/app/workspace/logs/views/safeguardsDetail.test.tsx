@@ -19,6 +19,21 @@ describe("SafeguardsDetail", () => {
 		expect(html).toContain("call2");
 		expect(html).toContain("Approved");
 	});
+	it("shows the score each stage gave a tool call", () => {
+		const html = renderToStaticMarkup(
+			<SafeguardsDetail
+				safeguards={{
+					outcome: "flagged",
+					tool_uses: { call1: "flagged", call2: "not_flagged" },
+					scores: { call1: { classifier: 30, reviewer: 72 }, call2: { classifier: 10 } },
+				}}
+			/>,
+		);
+		expect(html).toContain("Classifier 30");
+		expect(html).toContain("Reviewer 72");
+		expect(html).toContain("Classifier 10");
+		expect(html).not.toContain('data-testid="logdetails-safeguards-reviewer-score-call2"');
+	});
 	it("names the stage on a classifier row", () => {
 		const html = renderToStaticMarkup(<SafeguardsDetail safeguards={{ stage: 2 }} />);
 		expect(html).toContain('data-testid="logdetails-safeguards-stage"');

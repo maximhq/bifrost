@@ -25,6 +25,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -73,7 +74,7 @@ func (m *MCPManager) acquireClientConn(ctx *schemas.BifrostContext, state *schem
 		return conn, release, instructions, nil
 	}
 	// An aws_sigv4 signer reports a 401/403 as its own error, which mcp-go never sees.
-	_, sigv4Rejected := errors.AsType[*utils.AWSSigV4RejectedError](err)
+	_, sigv4Rejected := errors.AsType[*awsauth.AWSSigV4RejectedError](err)
 	if !(isAuthRequiredError(err) || sigv4Rejected) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
 		return conn, release, instructions, err
 	}
@@ -351,8 +352,8 @@ type perCallConn struct {
 	insecureSkipVerify  bool
 	caCertPEM           string
 	requirePublicTarget bool
-	awsSigV4            *schemas.MCPAWSSigV4Config // the signer's settings; nil when requests are not signed
-	awsSigV4Server      string                     // the server URL the signer is pinned to; "" when not signed
+	awsSigV4            *schemas.AWSSigV4Config // the signer's settings; nil when requests are not signed
+	awsSigV4Server      string                  // the server URL the signer is pinned to; "" when not signed
 
 	httpClient *http.Client
 	negotiated atomic.Pointer[negotiatedVersion]
@@ -374,7 +375,7 @@ func newPerCallConn(config *schemas.MCPClientConfig, httpClient *http.Client) *p
 }
 
 // perCallAWSSigV4 is a copy of the aws_sigv4 block config's requests are signed with, or nil.
-func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.AWSSigV4Config {
 	block := signingBlock(config)
 	if block == nil {
 		return nil
@@ -3888,7 +3889,7 @@ func (m *MCPManager) failConnectAttempt(entry *clientConn, config *schemas.MCPCl
 // the name later resolves somewhere else.
 //
 // An aws_sigv4 client's requests are SigV4-signed on top of all of the above
-// (utils.NewAWSSigV4MCPClient, which also refuses any request outside the
+// (awsauth.NewAWSSigV4MCPClient, which also refuses any request outside the
 // connection string's scheme, host and port, a URL a connect hook rewrites
 // included); buildUnsignedTLSHTTPClient is the same client without signing,
 // for fetches that must not carry Bifrost's AWS identity.
@@ -3903,11 +3904,11 @@ func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.
 	if config.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
 		// An OpenAPI upstream's 401 or 403 is the API's own answer, and its calls go to
 		// the operations' URLs rather than one MCP endpoint.
-		return utils.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
+		return awsauth.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
 	}
 	// Every request is pinned to the configured server's origin, so an SSE server
 	// cannot direct a signed message post to another scheme, host or port.
-	signed, err := utils.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
+	signed, err := awsauth.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
 	if err != nil {
 		return nil, misconfiguredError{fmt.Errorf("%w in client '%s'", err, config.Name)}
 	}
@@ -3934,7 +3935,7 @@ func signerSafeSSELogger(config *schemas.MCPClientConfig) []transport.ClientOpti
 }
 
 // signerSafeLogger logs through slog.Default's handler, with every error attribute passed
-// through utils.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
+// through awsauth.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
 // net/http wrapped it with.
 func signerSafeLogger() *slog.Logger {
 	return slog.New(signerSafeLogHandler{slog.Default().Handler()})
@@ -3969,7 +3970,7 @@ func (h signerSafeLogHandler) WithGroup(name string) slog.Handler {
 }
 
 // stripSignerAttr returns a without a signer request URL: an error value is passed through
-// utils.StripSignerRequestURL, and an error or string whose text still quotes one (an error
+// awsauth.StripSignerRequestURL, and an error or string whose text still quotes one (an error
 // already formatted, a string attribute) has it removed from the text
 // (stripSignerURLText). A group's attributes are stripped the same way.
 func stripSignerAttr(a slog.Attr) slog.Attr {
@@ -3987,7 +3988,7 @@ func stripSignerAttr(a slog.Attr) slog.Attr {
 		a.Value = slog.GroupValue(clean...)
 	case slog.KindAny:
 		if err, ok := v.Any().(error); ok {
-			err = utils.StripSignerRequestURL(err)
+			err = awsauth.StripSignerRequestURL(err)
 			if text := stripSignerURLText(err.Error()); text != err.Error() {
 				a.Value = slog.StringValue(text)
 			} else {
@@ -4031,11 +4032,11 @@ func connectGateFailure(gateErr *schemas.BifrostError) error {
 // because of where the configured server led it (a message endpoint on another origin, a
 // redirect) when err carries one, and nil otherwise.
 func awsSigV4ConfigRefusal(err error) error {
-	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
-		return utils.ErrAWSSigV4OriginMismatch
+	if errors.Is(err, awsauth.ErrAWSSigV4OriginMismatch) {
+		return awsauth.ErrAWSSigV4OriginMismatch
 	}
-	if errors.Is(err, utils.ErrAWSSigV4Redirect) {
-		return utils.ErrAWSSigV4Redirect
+	if errors.Is(err, awsauth.ErrAWSSigV4Redirect) {
+		return awsauth.ErrAWSSigV4Redirect
 	}
 	return nil
 }
@@ -4054,7 +4055,7 @@ func (e *signerRefusalError) Unwrap() error { return e.refusal }
 
 // signerSafeTransport returns t, wrapped for an aws_sigv4 client so that an error the
 // signer raises reaches mcp-go without the URL net/http names it with
-// (utils.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
+// (awsauth.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
 // to. Other clients get t as it is. The wrapper embeds the transport, so every
 // optional interface mcp-go looks for is kept.
 func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface) transport.Interface {
@@ -4073,7 +4074,7 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 }
 
 // signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
-// The signer ends the stream with utils.ErrAWSSigV4OriginMismatch when the server
+// The signer ends the stream with awsauth.ErrAWSSigV4OriginMismatch when the server
 // advertises its message endpoint on another origin; a start waiting for that endpoint
 // then fails at once with the refusal instead of waiting until mcp-go's endpoint timeout.
 type signedSSETransport struct {
@@ -4083,7 +4084,7 @@ type signedSSETransport struct {
 }
 
 // Start starts the stream, reporting a signer error without its URL, and the signer's
-// refusal of the advertised endpoint as utils.ErrAWSSigV4OriginMismatch.
+// refusal of the advertised endpoint as awsauth.ErrAWSSigV4OriginMismatch.
 func (t *signedSSETransport) Start(ctx context.Context) error {
 	// The stream runs under the start's context, so it is cancelled only by a refusal.
 	startCtx, cancel := context.WithCancelCause(ctx)
@@ -4091,20 +4092,20 @@ func (t *signedSSETransport) Start(ctx context.Context) error {
 	err := t.SSE.Start(startCtx)
 	t.starting.Store(nil)
 	if err != nil {
-		if cause := context.Cause(startCtx); errors.Is(cause, utils.ErrAWSSigV4OriginMismatch) {
-			return utils.ErrAWSSigV4OriginMismatch
+		if cause := context.Cause(startCtx); errors.Is(cause, awsauth.ErrAWSSigV4OriginMismatch) {
+			return awsauth.ErrAWSSigV4OriginMismatch
 		}
 	}
-	return utils.StripSignerRequestURL(err)
+	return awsauth.StripSignerRequestURL(err)
 }
 
 // connectionLost passes the stream's error on without a signer URL, failing a start in
 // flight when the signer refused the advertised endpoint.
 func (t *signedSSETransport) connectionLost(err error) {
-	err = utils.StripSignerRequestURL(err)
-	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+	err = awsauth.StripSignerRequestURL(err)
+	if errors.Is(err, awsauth.ErrAWSSigV4OriginMismatch) {
 		if cancel := t.starting.Load(); cancel != nil {
-			(*cancel)(utils.ErrAWSSigV4OriginMismatch)
+			(*cancel)(awsauth.ErrAWSSigV4OriginMismatch)
 		}
 	}
 	if handler := t.lost.Load(); handler != nil {
@@ -4115,12 +4116,12 @@ func (t *signedSSETransport) connectionLost(err error) {
 // SendRequest posts request, reporting a signer error without its URL.
 func (t *signedSSETransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	resp, err := t.SSE.SendRequest(ctx, request)
-	return resp, utils.StripSignerRequestURL(err)
+	return resp, awsauth.StripSignerRequestURL(err)
 }
 
 // SendNotification posts notification, reporting a signer error without its URL.
 func (t *signedSSETransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
-	return utils.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
+	return awsauth.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
 }
 
 // SetConnectionLostHandler hands handler the stream's errors without a signer URL.
@@ -4138,18 +4139,18 @@ type signedStreamableHTTPTransport struct{ *transport.StreamableHTTP }
 
 // Start starts the transport, reporting a signer error without its URL.
 func (t *signedStreamableHTTPTransport) Start(ctx context.Context) error {
-	return utils.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
+	return awsauth.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
 }
 
 // SendRequest posts request, reporting a signer error without its URL.
 func (t *signedStreamableHTTPTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	resp, err := t.StreamableHTTP.SendRequest(ctx, request)
-	return resp, utils.StripSignerRequestURL(err)
+	return resp, awsauth.StripSignerRequestURL(err)
 }
 
 // SendNotification posts notification, reporting a signer error without its URL.
 func (t *signedStreamableHTTPTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
-	return utils.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
+	return awsauth.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
 }
 
 // buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.
