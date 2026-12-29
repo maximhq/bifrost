@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { hoistBuiltUrlBasePath, renderBuiltUrl } from "./lib/utils/builtUrl";
+import { chunkGroupOf, type GetModule } from "./viteChunkGroups";
 import { devServerProxy } from "./viteDevProxy";
 import { precompress } from "./vitePrecompress";
 
@@ -17,6 +18,13 @@ function uiDevPort(raw: string | undefined): number {
 	const value = raw?.trim() ?? "";
 	const port = /^\d+$/.test(value) ? Number(value) : 0;
 	return port >= 1 && port <= 65535 ? port : 3000;
+}
+
+// Built on the first module the bundler asks about, when the module graph is complete.
+let sharedChunkGroup: ReturnType<typeof chunkGroupOf> | undefined;
+function sharedChunkName(id: string, context: { getModuleInfo: GetModule }) {
+	sharedChunkGroup ??= chunkGroupOf(path.resolve(__dirname, "app/main.tsx"), (moduleId) => context.getModuleInfo(moduleId));
+	return sharedChunkGroup(id);
 }
 
 export default defineConfig({
@@ -95,6 +103,7 @@ export default defineConfig({
 							test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
 							priority: 30,
 						},
+						{ name: sharedChunkName, priority: 20 },
 					],
 				},
 			},
