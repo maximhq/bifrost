@@ -2,7 +2,11 @@ import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { ReactNode } from "react";
+import { useNearViewport } from "@/hooks/useNearViewport";
+import { createContext, useContext, useRef, type ReactNode } from "react";
+
+/** True while an export captures the page, when charts nobody scrolled to have to be drawn too. */
+export const DrawAllChartsContext = createContext(false);
 
 interface ChartCardProps {
 	title: string;
@@ -141,34 +145,21 @@ export function ChartCard({
 	autoHeight,
 }: ChartCardProps) {
 	const heightClass = autoHeight ? "h-auto" : "h-[260px] sm:h-[330px]";
+	const cardRef = useRef<HTMLDivElement>(null);
+	const nearViewport = useNearViewport(cardRef);
+	const drawAll = useContext(DrawAllChartsContext);
+	// Drawing a chart is the slow part of the page, so one that is far below the fold waits.
+	const drawn = nearViewport || drawAll;
 	// An auto-height card has no height for the skeleton's `h-full` to resolve
-	// against, so the loading state keeps the fixed height as a floor.
+	// against, so a card without its chart keeps the fixed height as a floor.
 	const loadingHeightClass = autoHeight ? "h-auto min-h-[260px] sm:min-h-[330px]" : heightClass;
 
-	if (loading) {
-		return (
-			<Card className={cn("min-w-0 rounded-sm p-2 shadow-none", loadingHeightClass, className)} data-testid={testId}>
-				<Header
-					title={title}
-					controls={controls}
-					legend={legend}
-					total={total}
-					totalLabel={totalLabel}
-					totalTooltip={totalTooltip}
-					secondaryTotal={secondaryTotal}
-					secondaryTotalLabel={secondaryTotalLabel}
-					secondaryTotalTooltip={secondaryTotalTooltip}
-					testId={testId}
-				/>
-				<div className="grow" data-testid={testId ? `${testId}-chart-skeleton` : undefined}>
-					<Skeleton className="h-full w-full" />
-				</div>
-			</Card>
-		);
-	}
-
 	return (
-		<Card className={cn("min-w-0 rounded-sm p-2 shadow-none", heightClass, className)} data-testid={testId}>
+		<Card
+			className={cn("min-w-0 rounded-sm p-2 shadow-none", loading || !drawn ? loadingHeightClass : heightClass, className)}
+			data-testid={testId}
+			ref={cardRef}
+		>
 			<Header
 				title={title}
 				controls={controls}
@@ -181,7 +172,14 @@ export function ChartCard({
 				secondaryTotalTooltip={secondaryTotalTooltip}
 				testId={testId}
 			/>
-			<div className="grow">{children}</div>
+			{loading || !drawn ? (
+				// Only a card still waiting for data carries the skeleton's test id, so "no skeletons left" means loaded.
+				<div className="grow" data-testid={loading && testId ? `${testId}-chart-skeleton` : undefined}>
+					<Skeleton className="h-full w-full" />
+				</div>
+			) : (
+				<div className="grow">{children}</div>
+			)}
 		</Card>
 	);
 }

@@ -28,6 +28,7 @@ import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabVie
 import type { ProviderUsageTabViewHandle } from "./components/tabViews/providerUsageTabView";
 import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
 import { refreshStillRunning } from "./utils/refreshState";
+import { DrawAllChartsContext } from "./components/charts/chartCard";
 import { waitForAttachedRefs } from "./utils/waitForRefs";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -630,7 +631,7 @@ export default function DashboardPage() {
 		dispatch(baseApi.util.invalidateTags(["Logs", "MCPLogs"]));
 	}, [dispatch]);
 
-	return (
+	const content = (
 		<div
 			id="dashboard-root"
 			className="no-padding-parent no-border-parent bg-background flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] w-full gap-3"
@@ -1048,4 +1049,6 @@ export default function DashboardPage() {
 			</ScrollArea>
 		</div>
 	);
+
+	return <DrawAllChartsContext value={exportScope !== null}>{content}</DrawAllChartsContext>;
 }
