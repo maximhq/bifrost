@@ -2223,7 +2223,7 @@ func (m *MockConfigStore) CreateWebhookJob(ctx context.Context, job *tables.Tabl
 	return nil
 }
 
-func (m *MockConfigStore) ListDueWebhookJobs(ctx context.Context, limit int) ([]tables.TableWebhookJob, error) {
+func (m *MockConfigStore) ListDueWebhookJobs(ctx context.Context, limit int, excludeEndpointIDs ...string) ([]tables.TableWebhookJob, error) {
 	return nil, nil
 }
 
