@@ -866,13 +866,13 @@ func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.Bifr
 		return request, nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
-	if !responsesInputForwardsGCSAudio(request.Input, isAnthropicFamily, interactions) {
+	if !responsesInputForwardsGCSAudio(ctx, request.Model, request.Input, isAnthropicFamily, interactions) {
 		return request, nil
 	}
 	retained := len(request.Input)
 	if !interactions {
 		retained = gemini.RetainedResponsesInputLen(ctx, request)
-		if !responsesInputForwardsGCSAudio(request.Input[:retained], isAnthropicFamily, interactions) {
+		if !responsesInputForwardsGCSAudio(ctx, request.Model, request.Input[:retained], isAnthropicFamily, interactions) {
 			return request, nil
 		}
 	}
@@ -880,7 +880,7 @@ func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.Bifr
 	copied.Input = slices.Clone(request.Input)
 	for mi := range copied.Input[:retained] {
 		msg := &copied.Input[mi]
-		if gemini.ResponsesMessageDropsContentAudio(msg, interactions) {
+		if gemini.ResponsesMessageDropsContentAudio(ctx, request.Model, msg, interactions) {
 			continue
 		}
 		if msg.Content != nil && responsesBlocksForwardGCSAudio(msg.Content.ContentBlocks, isAnthropicFamily) {
@@ -918,9 +918,9 @@ func forwardGCSAudioResponsesBlocks(blocks []schemas.ResponsesMessageContentBloc
 	return copied, nil
 }
 
-func responsesInputForwardsGCSAudio(input []schemas.ResponsesMessage, isAnthropicFamily, interactions bool) bool {
+func responsesInputForwardsGCSAudio(ctx *schemas.BifrostContext, model string, input []schemas.ResponsesMessage, isAnthropicFamily, interactions bool) bool {
 	for i := range input {
-		if gemini.ResponsesMessageDropsContentAudio(&input[i], interactions) {
+		if gemini.ResponsesMessageDropsContentAudio(ctx, model, &input[i], interactions) {
 			continue
 		}
 		if input[i].Content != nil && responsesBlocksForwardGCSAudio(input[i].Content.ContentBlocks, isAnthropicFamily) {

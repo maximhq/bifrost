@@ -3600,6 +3600,55 @@ func TestResolveAudioURLsSkipsUntypedClaudeReasoning(t *testing.T) {
 	}
 }
 
+// An Anthropic-family model keeps Claude-signed reasoning, so audio on an untyped item is sent and must be
+// resolved. generateContent reads the family from the alias too, Interactions from the model name alone.
+func TestResolveAudioURLsKeepsUntypedClaudeReasoningForAnthropicFamily(t *testing.T) {
+	alias := &schemas.ResolvedAlias{Key: "voice", Config: &schemas.AliasConfig{ModelID: "gemini-2.5-flash", ModelFamily: schemas.Ptr(schemas.ModelFamilyAnthropic)}}
+	for name, tc := range map[string]struct {
+		interactions bool
+		model        string
+		alias        *schemas.ResolvedAlias
+		fetches      int32
+	}{
+		"generateContent alias":      {model: "gemini-2.5-flash", alias: alias, fetches: 1},
+		"generateContent model name": {model: "claude-sonnet-4-5", fetches: 1},
+		"interactions model name":    {interactions: true, model: "claude-sonnet-4-5", fetches: 1},
+		"interactions alias":         {interactions: true, model: "gemini-2.5-flash", alias: alias},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.alias != nil {
+				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, tc.alias)
+			}
+			request := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    tc.model,
+				Input: []schemas.ResponsesMessage{
+					{
+						Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						ResponsesReasoning: &schemas.ResponsesReasoning{
+							EncryptedContent: schemas.Ptr(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "c2ln")),
+						},
+						Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)}},
+					},
+					{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")}},
+				},
+			}
+
+			resolved, err := resolveResponsesRequestAudioURLs(ctx, request, tc.interactions)
+			require.NoError(t, err)
+			require.Equal(t, tc.fetches, fetches.Load())
+			if tc.interactions {
+				_, err = ToGeminiInteractionsRequest(resolved)
+			} else {
+				_, err = ToGeminiResponsesRequest(ctx, resolved)
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // Interactions builds a function_call step from its call fields, so audio in its content must not be fetched.
 func TestResolveInteractionsAudioURLsSkipsFunctionCallContent(t *testing.T) {
 	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))

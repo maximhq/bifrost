@@ -5618,11 +5618,22 @@ func convertResponsesToolChoiceToGemini(toolChoice *schemas.ResponsesToolChoice)
 // (generateContent when interactions is false, Interactions when true) discards
 // audio blocks in msg.Content. Audio resolvers and Vertex's gs:// pass skip
 // these messages so a dead or untypeable URL never fails a request that would
-// not send it.
-func ResponsesMessageDropsContentAudio(msg *schemas.ResponsesMessage, interactions bool) bool {
-	// Both converters remove Claude-signed reasoning first, including items with no type.
-	if msg == nil || providerUtils.IsClaudeReasoningItem(msg) {
+// not send it. ctx and model choose the model family, as WithoutClaudeReasoningItems does.
+func ResponsesMessageDropsContentAudio(ctx *schemas.BifrostContext, model string, msg *schemas.ResponsesMessage, interactions bool) bool {
+	if msg == nil {
 		return true
+	}
+	if providerUtils.IsClaudeReasoningItem(msg) {
+		// Both converters first remove Claude-signed reasoning, including items with no type,
+		// unless the model is Claude. The Interactions converter has no ctx, so it reads the
+		// family from the model name alone.
+		familyCtx := ctx
+		if interactions {
+			familyCtx = nil
+		}
+		if !schemas.IsAnthropicModelFamily(familyCtx, model) {
+			return true
+		}
 	}
 	if interactions {
 		// Only ordinary messages send msg.Content as blocks. Every other item, such as a
@@ -5659,7 +5670,7 @@ func resolveInteractionsAudioURLs(ctx *schemas.BifrostContext, request *schemas.
 }
 
 func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, interactions bool) (*schemas.BifrostResponsesRequest, error) {
-	if request == nil || !responsesInputHasAudioURL(request.Input, interactions) {
+	if request == nil || !responsesInputHasAudioURL(ctx, request.Model, request.Input, interactions) {
 		return request, nil
 	}
 	// The converter normalizes Model in place and callers read it back for the
@@ -5668,11 +5679,11 @@ func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *sche
 	retained := len(request.Input)
 	if !interactions {
 		retained = RetainedResponsesInputLen(ctx, request)
-		if !responsesInputHasAudioURL(request.Input[:retained], interactions) {
+		if !responsesInputHasAudioURL(ctx, request.Model, request.Input[:retained], interactions) {
 			return request, nil
 		}
 	}
-	input, err := resolveResponsesAudioURLs(ctx, request.Input, retained, NewAudioURLBudget(), interactions)
+	input, err := resolveResponsesAudioURLs(ctx, request.Model, request.Input, retained, NewAudioURLBudget(), interactions)
 	if err != nil {
 		return nil, err
 	}
@@ -5694,10 +5705,10 @@ func responsesBlocksHaveAudioURL(blocks []schemas.ResponsesMessageContentBlock) 
 	return false
 }
 
-func responsesInputHasAudioURL(input []schemas.ResponsesMessage, interactions bool) bool {
+func responsesInputHasAudioURL(ctx *schemas.BifrostContext, model string, input []schemas.ResponsesMessage, interactions bool) bool {
 	for i := range input {
 		msg := &input[i]
-		if !ResponsesMessageDropsContentAudio(msg, interactions) && msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
+		if !ResponsesMessageDropsContentAudio(ctx, model, msg, interactions) && msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
 			return true
 		}
 	}
@@ -5709,11 +5720,11 @@ func responsesInputHasAudioURL(input []schemas.ResponsesMessage, interactions bo
 // change are copied, and nested content is copied before it changes, so a retry
 // still sees the original request. Messages past limit and messages whose content
 // audio the converter drops are skipped.
-func resolveResponsesAudioURLs(ctx context.Context, messages []schemas.ResponsesMessage, limit int, budget *AudioURLBudget, interactions bool) ([]schemas.ResponsesMessage, error) {
+func resolveResponsesAudioURLs(ctx *schemas.BifrostContext, model string, messages []schemas.ResponsesMessage, limit int, budget *AudioURLBudget, interactions bool) ([]schemas.ResponsesMessage, error) {
 	resolved := slices.Clone(messages)
 	for msgIndex := range resolved[:limit] {
 		msg := &resolved[msgIndex]
-		if ResponsesMessageDropsContentAudio(msg, interactions) {
+		if ResponsesMessageDropsContentAudio(ctx, model, msg, interactions) {
 			continue
 		}
 		if msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
