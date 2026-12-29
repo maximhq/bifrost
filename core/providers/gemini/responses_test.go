@@ -3786,6 +3786,29 @@ func TestResolveResponsesAudioURLsSkipsTrimmedTrailingReasoning(t *testing.T) {
 		}
 	}
 
+	// The effort-only item is dropped first, which leaves reasoning-only input, and that is never trimmed.
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+		t.Run("resolved after a dropped effort-only item/"+string(provider), func(t *testing.T) {
+			fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+			systemRole := schemas.ResponsesInputMessageRoleSystem
+			effort := schemas.ResponsesMessage{Role: &systemRole, OutputConfig: &schemas.ResponsesMessageOutputConfig{Effort: schemas.Ptr("low")}}
+			require.True(t, effort.IsEffortOnlySystemItem())
+			kept := audioReasoning
+			kept.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock("https://audio.example/sample.wav")}}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			request := &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: []schemas.ResponsesMessage{effort, kept}}
+
+			resolved, err := ResolveResponsesAudioURLs(ctx, request)
+			require.NoError(t, err)
+			require.Equal(t, int32(1), fetches.Load())
+
+			converted, err := ToGeminiResponsesRequest(ctx, resolved)
+			require.NoError(t, err)
+			require.Len(t, converted.Contents, 1)
+			require.NotNil(t, converted.Contents[0].Parts[0].InlineData)
+		})
+	}
+
 	t.Run("resolved when the model supports prefill", func(t *testing.T) {
 		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
 		schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities {

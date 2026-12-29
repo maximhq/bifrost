@@ -5761,24 +5761,32 @@ func trimTrailingResponsesInput(messages []schemas.ResponsesMessage, provider sc
 	return messages
 }
 
+// generateContentInput returns the items of request.Input that reach the generateContent
+// converter's trailing trims, in order: effort-only system items and Claude-signed
+// reasoning are dropped first.
+func generateContentInput(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) []schemas.ResponsesMessage {
+	return providerUtils.WithoutClaudeReasoningItems(ctx, NormalizeModelName(request.Model), request.HoistPerMessageEffort().Input)
+}
+
 // RetainedResponsesInputLen returns the prefix length of request.Input that the
 // generateContent converter keeps after its trailing trims. ResolveResponsesAudioURLs and
-// Vertex's gs:// pass use it to skip items the converter discards. The converter drops
-// Claude-signed reasoning before it trims, so the trim runs on that filtered input and
-// the result is mapped back to an index in request.Input.
+// Vertex's gs:// pass use it to skip items the converter discards. The converter drops some
+// items before it trims, so the trim runs on what is left and the result is mapped back to
+// an index in request.Input.
 func RetainedResponsesInputLen(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) int {
 	if request == nil {
 		return 0
 	}
-	model := NormalizeModelName(request.Model)
-	caps := schemas.ResolveModelCaps(request.Provider, NormalizeModelName(schemas.ResolveCanonicalModel(ctx, model)))
-	filtered := providerUtils.WithoutClaudeReasoningItems(ctx, model, request.Input)
-	retained := len(trimTrailingResponsesInput(filtered, request.Provider, caps))
-	if len(filtered) == len(request.Input) {
+	caps := schemas.ResolveModelCaps(request.Provider, NormalizeModelName(schemas.ResolveCanonicalModel(ctx, NormalizeModelName(request.Model))))
+	input := generateContentInput(ctx, request)
+	retained := len(trimTrailingResponsesInput(input, request.Provider, caps))
+	if len(input) == len(request.Input) {
 		return retained
 	}
+	prefix := *request
 	return sort.Search(len(request.Input), func(n int) bool {
-		return len(providerUtils.WithoutClaudeReasoningItems(ctx, model, request.Input[:n])) >= retained
+		prefix.Input = request.Input[:n]
+		return len(generateContentInput(ctx, &prefix)) >= retained
 	})
 }
 
