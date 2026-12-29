@@ -33,8 +33,12 @@ export async function fetchWithBootRequests(input: RequestInfo | URL, init?: Req
 	delete pending[pathname + search];
 	// Cancelling the caller's request cancels the started one, while it waits for the answer or reads its body.
 	const abort = () => started.controller.abort(request.signal.reason);
-	if (request.signal.aborted) abort();
-	else request.signal.addEventListener("abort", abort, { once: true });
+	if (request.signal.aborted) {
+		abort();
+		// Aborting cannot take back an answer that has already arrived.
+		throw request.signal.reason;
+	}
+	request.signal.addEventListener("abort", abort, { once: true });
 	// After a cancellation this rejects at once, because the request's signal is already aborted.
 	return started.response.catch(() => fetch(request));
 }

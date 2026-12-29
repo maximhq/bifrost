@@ -96,6 +96,11 @@ describe("fetchWithBootRequests", () => {
 		expect(started.aborted).toBe(true);
 	});
 
+	it("fails when the caller's request is already cancelled, even though the answer has arrived", async () => {
+		start(Promise.resolve(new Response("boot", { status: 401 })));
+		await expect(fetchWithBootRequests(url(CONFIG), { signal: AbortSignal.abort() })).rejects.toMatchObject({ name: "AbortError" });
+	});
+
 	it("drops the started requests once something is written", async () => {
 		start(Promise.resolve(new Response("boot")));
 		await fetchWithBootRequests(url("/api/config"), { method: "PUT", body: "{}" });
