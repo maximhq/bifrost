@@ -452,3 +452,13 @@ test("a rerank body that is not a JSON object is refused and the fixture keeps s
   assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
   assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
 });
+
+test("a realtime client secret is minted, and a session create is not answered", async (t) => {
+  const post = await startFixture(t);
+  const minted = await post({ session: { type: "realtime", model: "gpt-realtime" } }, "/v1/realtime/client_secrets");
+  assert.equal(minted.status, 200);
+  const secret = await minted.json();
+  assert.equal(secret.value, "ek_fixture");
+  assert.ok(secret.expires_at > Date.now() / 1000, "the secret has not expired");
+  assert.equal((await post({}, "/v1/realtime/calls")).status, 404);
+});

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Three guards on harden-runner egress allowlists:
+# Guards on harden-runner egress allowlists. No job may leave harden-runner in
+# audit mode, and:
 #
 #   1. every job that runs apt-get under `egress-policy: block` allowlists the
 #      Ubuntu APT hosts it will need;
@@ -37,6 +38,28 @@ else
   FILES=()
   while IFS= read -r f; do FILES+=("$f"); done < <(find "${WORKFLOW_DIR}" -maxdepth 1 -name '*.yml' -o -maxdepth 1 -name '*.yaml' | sort)
 fi
+
+# Audit mode only logs outbound calls, so no job may use it.
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
+import sys
+import yaml
+
+failed = False
+for path in sys.argv[1:]:
+    with open(path) as f:
+        jobs = yaml.safe_load(f).get("jobs") or {}
+    for name, job in jobs.items():
+        for step in job.get("steps") or []:
+            if "step-security/harden-runner" not in (step.get("uses") or ""):
+                continue
+            policy = (step.get("with") or {}).get("egress-policy")
+            if policy != "block":
+                print(f"FAIL {path} :: job '{name}' has egress-policy: {policy}, expected block")
+                failed = True
+if failed:
+    sys.exit(1)
+print("OK: every harden-runner step blocks egress outside its allowlist.")
+PY
 
 python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import sys
@@ -215,6 +238,7 @@ NOT_DIALLED_HOSTS = {
     "placeholder.search.windows.net": "Azure AI Search placeholder in a request body; never resolved",
     # Deliberately unresolvable - negative tests assert the failure path.
     "bifrost.invalid": "reserved .invalid TLD; negative-path tests assert it fails to resolve",
+    "agent.example.invalid": "agent card URL in registrations Bifrost refuses before it contacts the agent",
     # Documentation links inside descriptions and comments.
     "anthropic.com": "doc link in a folder description",
     "www.anthropic.com": "doc link in a folder description",

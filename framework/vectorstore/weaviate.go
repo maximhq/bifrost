@@ -667,6 +667,10 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 		return s.checkStoredVectorDimension(ctx, className, dimension)
 	}
 
+	// Every property stays in the schema; payload-only ones lose their
+	// inverted indexes.
+	selectiveIndexing := hasFilterableProperties(properties)
+
 	// Create properties
 	weaviateProperties := []*models.Property{}
 	for name, prop := range properties {
@@ -682,11 +686,20 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 			dataType = []string{"string[]"}
 		}
 
-		weaviateProperties = append(weaviateProperties, &models.Property{
+		property := &models.Property{
 			Name:        name,
 			DataType:    dataType,
 			Description: prop.Description,
-		})
+		}
+		if !isIndexedField(prop, selectiveIndexing) {
+			property.IndexFilterable = new(false)
+			if prop.DataType == VectorStorePropertyTypeString || prop.DataType == VectorStorePropertyTypeStringArray {
+				// A searchable text index can also serve filters, so disabling
+				// only indexFilterable would still index the full response.
+				property.IndexSearchable = new(false)
+			}
+		}
+		weaviateProperties = append(weaviateProperties, property)
 	}
 
 	// Create class schema with all fields we need

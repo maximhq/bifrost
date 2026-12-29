@@ -61,6 +61,53 @@ func buildResponsesInputItemsQuery(req *schemas.BifrostResponsesInputItemsReques
 	return v.Encode()
 }
 
+// BackgroundResponsePollPath is the path a background response is read back at. A Responses stream
+// that ends before the background response it created reports the response under this path, which
+// is how job accounting tells it from a stored interaction.
+func BackgroundResponsePollPath(id string) string {
+	return "/v1/responses/" + id
+}
+
+// backgroundStreamReporter returns a stream converter that notes on ctx the background response a
+// streamed create started (BifrostContextKeyStreamProviderJob), once the stream reports it queued
+// or in progress. The response goes on when the stream ends early, so the error that ends the
+// stream hands it to job accounting, which charges the whole response once when it finishes, in
+// place of the partial usage the stream saw. Once the stream reports the response finished, the
+// stream is charged from its own usage and the note is cleared, so nothing can settle it again.
+// Background is read off the streamed response, not the request, so a raw-body request is covered
+// too. It returns nil when job accounting is off: nothing would settle the response, and the
+// stream is billed from what it reported.
+func backgroundStreamReporter(ctx *schemas.BifrostContext) func(*schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+	if ctx == nil {
+		return nil
+	}
+	if on, _ := ctx.Value(schemas.BifrostContextKeyJobAccounting).(bool); !on {
+		return nil
+	}
+	noted := ""
+	return func(chunk *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+		if chunk == nil || chunk.Response == nil || chunk.Response.ID == nil || *chunk.Response.ID == "" || chunk.Response.Status == nil {
+			return chunk
+		}
+		resp := chunk.Response
+		status := *resp.Status
+		pending := status == schemas.ResponsesResponseStatusQueued || status == schemas.ResponsesResponseStatusInProgress
+		switch {
+		case noted == "" && pending && resp.Background != nil && *resp.Background:
+			noted = *resp.ID
+			ctx.SetValue(schemas.BifrostContextKeyStreamProviderJob, &schemas.BifrostPassthroughJob{
+				ID:       noted,
+				Status:   status,
+				Created:  true,
+				PollPath: BackgroundResponsePollPath(noted),
+			})
+		case noted != "" && !pending && *resp.ID == noted:
+			ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
+		}
+		return chunk
+	}
+}
+
 // executeResponsesLifecycleUnary performs a unary HTTP call for Responses lifecycle endpoints.
 func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 	ctx *schemas.BifrostContext,
