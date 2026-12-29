@@ -1339,16 +1339,16 @@ func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*sche
 				}
 			}
 			if item.ResponsesToolMessage != nil && wsResponsesToolPayload(item) != nil {
-				events = append(events,
-					next(&schemas.BifrostResponsesStreamResponse{
+				if *wsResponsesToolPayload(item) != "" {
+					events = append(events, next(&schemas.BifrostResponsesStreamResponse{
 						Type:        wsResponsesToolDeltaType(item),
 						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Delta: wsResponsesToolPayload(item),
-					}),
-					next(&schemas.BifrostResponsesStreamResponse{
-						Type:        wsResponsesToolDoneType(item),
-						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: wsResponsesToolArguments(item), Input: wsResponsesToolInput(item),
-					}),
-				)
+					}))
+				}
+				events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+					Type:        wsResponsesToolDoneType(item),
+					OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: wsResponsesToolArguments(item), Input: wsResponsesToolInput(item),
+				}))
 			}
 			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
 				Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(i), Item: item,
@@ -1622,7 +1622,7 @@ func wsResponsesIsMCPCall(item *schemas.ResponsesMessage) bool {
 // Input for a custom_tool_call, Arguments for function and mcp_call items.
 func wsResponsesToolPayload(item *schemas.ResponsesMessage) *string {
 	if wsResponsesIsCustomToolCall(item) {
-		if item.ResponsesToolMessage == nil || item.ResponsesCustomToolCall == nil || item.Input == "" {
+		if item.ResponsesToolMessage == nil || item.ResponsesCustomToolCall == nil {
 			return nil
 		}
 		input := item.Input
