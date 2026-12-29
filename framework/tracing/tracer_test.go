@@ -1395,6 +1395,150 @@ func TestProcessStreamingChunk_CarriesEveryChoiceOfAnNStream(t *testing.T) {
 	require.Equal(t, "Hello world", *result.OutputMessage.Content.ContentStr, "the top-level output stays choice 0")
 }
 
+func newAudioStreamTracer(t testing.TB) *Tracer {
+	t.Helper()
+	logger := bifrost.NewNoOpLogger()
+	ds := datasheetForTest(t, nil, logger, datasheet.Config{})
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "tts", Provider: "custom-audio", Mode: "audio_speech",
+			InputCostPerCharacter: new(1e-5), OutputCostPerToken: new(2e-5)},
+		{Model: "stt", Provider: "custom-audio", Mode: "audio_transcription",
+			InputCostPerSecond: new(1e-4), InputCostPerAudioToken: new(3e-5),
+			InputCostPerToken: new(1e-5), OutputCostPerToken: new(2e-5)},
+	})
+	catalog := catalogWithDatasheetForTest(t, ds)
+	catalog.SetIgnoreProviderCost("custom-audio", true)
+	tracer := NewTracer(NewTraceStore(time.Hour, nil), catalog, logger)
+	t.Cleanup(tracer.Stop)
+	return tracer
+}
+
+type audioStreamCase struct {
+	name     string
+	final    *schemas.BifrostResponse
+	wantCost float64
+}
+
+func audioStreamCases() []audioStreamCase {
+	speech := func() *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{
+			Type:        schemas.SpeechStreamResponseTypeDone,
+			Usage:       &schemas.SpeechUsage{InputChars: 12, InputTokens: 4, OutputTokens: 3, TotalTokens: 7},
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.SpeechStreamRequest},
+		}}
+	}
+	transcription := func(usage *schemas.TranscriptionUsage) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{TranscriptionStreamResponse: &schemas.BifrostTranscriptionStreamResponse{
+			Type: schemas.TranscriptionStreamResponseTypeDone, Usage: usage,
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.TranscriptionStreamRequest},
+		}}
+	}
+	plain, alias := speech(), speech()
+	plain.PopulateRoutingInfo(schemas.RoutingInfo{Provider: "custom-audio", Model: "tts"})
+	alias.PopulateRoutingInfo(schemas.RoutingInfo{Provider: "custom-audio", Model: "voice",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "deployment", ModelName: new("tts")}})
+	duration := transcription(&schemas.TranscriptionUsage{Type: "duration", Seconds: new(7.5), Cost: &schemas.BifrostCost{TotalCost: 42}})
+	tokens := transcription(&schemas.TranscriptionUsage{
+		Type: "tokens", InputTokens: new(6), OutputTokens: new(2), TotalTokens: new(8),
+		InputTokenDetails: &schemas.TranscriptionUsageInputTokenDetails{AudioTokens: 5, TextTokens: 1},
+	})
+	for _, resp := range []*schemas.BifrostResponse{duration, tokens} {
+		resp.PopulateRoutingInfo(schemas.RoutingInfo{Provider: "custom-audio", Model: "stt"})
+	}
+	return []audioStreamCase{
+		{"speech", plain, 12*1e-5 + 3*2e-5},
+		{"speech alias", alias, 12*1e-5 + 3*2e-5},
+		{"transcription by duration", duration, 7.5 * 1e-4},
+		{"transcription by token", tokens, 5*3e-5 + 1e-5 + 2*2e-5},
+	}
+}
+
+func TestProcessStreamingChunk_AudioSpanUsageAndCost(t *testing.T) {
+	tracer := newAudioStreamTracer(t)
+	for _, tc := range audioStreamCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			traceID, parent := newHandleTestCtx(tracer)
+			_, handle := tracer.StartSpanID(parent, "llm.call", schemas.SpanKindLLMCall)
+			span := tracer.SpanFromHandle(handle)
+			span.LLM = &schemas.LLMSpanData{RequestType: tc.final.GetExtraFields().RequestType}
+			tracer.StoreDeferredSpan(traceID, handle)
+			tracer.CreateStreamAccumulator(traceID, time.Now())
+			t.Cleanup(func() { tracer.ForceCleanupStreamAccumulator(traceID) })
+			ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+
+			// Content arrives before the usage-only final event.
+			first := &schemas.BifrostResponse{}
+			if tc.final.SpeechStreamResponse != nil {
+				first.SpeechStreamResponse = &schemas.BifrostSpeechStreamResponse{Type: schemas.SpeechStreamResponseTypeDelta, Audio: []byte("audio")}
+			} else {
+				first.TranscriptionStreamResponse = &schemas.BifrostTranscriptionStreamResponse{Type: schemas.TranscriptionStreamResponseTypeDelta, Delta: new("text")}
+			}
+			*first.GetExtraFields() = *tc.final.GetExtraFields()
+			tracer.ProcessStreamingChunk(ctx, traceID, false, first, nil)
+			tc.final.GetExtraFields().ChunkIndex = 1
+			result := tracer.ProcessStreamingChunk(ctx, traceID, true, tc.final, nil)
+			require.NotNil(t, result)
+			require.NotNil(t, result.Cost)
+			require.InDelta(t, tc.wantCost, *result.Cost, 1e-12)
+
+			// Logging can release the accumulator before the core completes the span.
+			tracer.CleanupStreamAccumulator(traceID)
+			resp, _, _ := tracer.GetAccumulatedChunks(traceID)
+			require.NotNil(t, resp)
+			tracer.PopulateLLMResponseAttributes(ctx, handle, resp, nil)
+			cost, ok := span.GetAttribute(schemas.AttrUsageCost)
+			require.True(t, ok)
+			require.InDelta(t, *result.Cost, cost, 1e-12)
+			require.NotNil(t, span.LLM.Cost)
+			require.InDelta(t, *result.Cost, span.LLM.Cost.TotalCost, 1e-12)
+			if tc.final.SpeechStreamResponse != nil {
+				require.Equal(t, []byte("audio"), resp.SpeechResponse.Audio)
+				require.Equal(t, tc.final.SpeechStreamResponse.Usage, resp.SpeechResponse.Usage)
+				require.Nil(t, result.AudioOutput.Usage)
+			} else {
+				require.Equal(t, "text", resp.TranscriptionResponse.Text)
+				require.Equal(t, tc.final.TranscriptionStreamResponse.Usage, resp.TranscriptionResponse.Usage)
+				require.Nil(t, result.TranscriptionOutput.Usage)
+			}
+			require.NotNil(t, result.TokenUsage)
+			for key, want := range map[string]int{
+				schemas.AttrInputTokens:  result.TokenUsage.PromptTokens,
+				schemas.AttrOutputTokens: result.TokenUsage.CompletionTokens,
+				schemas.AttrTotalTokens:  result.TokenUsage.TotalTokens,
+			} {
+				if want > 0 {
+					got, ok := span.GetAttribute(key)
+					require.True(t, ok, "missing %s", key)
+					require.Equal(t, want, got, key)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkAudioStreamSpan(b *testing.B) {
+	tracer := newAudioStreamTracer(b)
+	for _, tc := range audioStreamCases() {
+		b.Run(tc.name, func(b *testing.B) {
+			traceID, parent := newHandleTestCtx(tracer)
+			_, handle := tracer.StartSpanID(parent, "llm.call", schemas.SpanKindLLMCall)
+			span := tracer.SpanFromHandle(handle)
+			ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+			tracer.CreateStreamAccumulator(traceID, time.Now())
+			b.Cleanup(func() { tracer.ForceCleanupStreamAccumulator(traceID) })
+			b.ReportAllocs()
+			for b.Loop() {
+				span.LLM = &schemas.LLMSpanData{RequestType: tc.final.GetExtraFields().RequestType}
+				tracer.StoreDeferredSpan(traceID, handle)
+				tracer.ProcessStreamingChunk(ctx, traceID, true, tc.final, nil)
+				resp, _, _ := tracer.GetAccumulatedChunks(traceID)
+				tracer.PopulateLLMResponseAttributes(ctx, handle, resp, nil)
+				tracer.ResetStreamAccumulator(traceID)
+			}
+		})
+	}
+}
+
 // When the catalog cannot price a streamed model, the accumulated result falls back
 // to the provider's reported cost, unless the provider is configured with
 // ignore_provider_cost.

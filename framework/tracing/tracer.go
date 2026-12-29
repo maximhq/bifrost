@@ -1177,6 +1177,32 @@ func (t *Tracer) ForceCleanupStreamAccumulator(traceID string) {
 	t.accumulator.ForceCleanupStreamAccumulator(traceID)
 }
 
+// restoreAudioSpanUsage keeps the final chunk's billable units (characters,
+// seconds and the audio/text token split) on the response the span prices.
+// The logging plugin shares the accumulated output, so copy only its wrapper.
+func restoreAudioSpanUsage(resp, final *schemas.BifrostResponse) {
+	switch {
+	case resp.SpeechResponse != nil && final.SpeechStreamResponse != nil:
+		speech := *resp.SpeechResponse
+		speech.Usage = final.SpeechStreamResponse.Usage
+		resp.SpeechResponse = &speech
+	case resp.TranscriptionResponse != nil && final.TranscriptionStreamResponse != nil:
+		transcription := *resp.TranscriptionResponse
+		transcription.Usage = final.TranscriptionStreamResponse.Usage
+		resp.TranscriptionResponse = &transcription
+	default:
+		return
+	}
+
+	// Price the same model, alias and internal calls as the accumulator.
+	dst, src := resp.GetExtraFields(), final.GetExtraFields()
+	dst.RoutingInfo = src.RoutingInfo
+	dst.PricingRequestType = src.PricingRequestType
+	dst.PricingSurface = src.PricingSurface
+	dst.RoutingMetadata = src.RoutingMetadata
+	dst.GuardrailDebug = src.GuardrailDebug
+}
+
 // ProcessStreamingChunk processes a streaming chunk and accumulates it.
 // Returns the accumulated result when isFinalChunk is true and the stream is complete;
 // returns nil for non-final chunks.
@@ -1220,6 +1246,9 @@ func (t *Tracer) ProcessStreamingChunk(ctx *schemas.BifrostContext, traceID stri
 				bifrostResp.TranscriptionResponse != nil ||
 				bifrostResp.ImageGenerationResponse != nil ||
 				bifrostResp.ResponsesResponse != nil) {
+			if err == nil && result != nil {
+				restoreAudioSpanUsage(bifrostResp, result)
+			}
 			t.store.SetAccumulatedResponse(traceID, bifrostResp)
 		}
 	}
