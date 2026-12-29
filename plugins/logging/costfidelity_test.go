@@ -1784,7 +1784,7 @@ func TestErrorBillingBreakdownSurvivesAttachWhenToggled(t *testing.T) {
 		TotalTokens:      150,
 		Cost:             &schemas.BifrostCost{TotalCost: 1067},
 	}
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	want := 100*2.5e-6 + 50*1e-5
 	require.NotNil(t, entry.Cost)

@@ -24,11 +24,77 @@ import (
 // can distinguish "the pool handed us a corrupt stream" from any other failure.
 var errNonSSE = errors.New("provider returned non-SSE response for streaming request")
 
+// A TCP connect can complete before Accept runs. Acknowledge each socket on
+// that socket so a late accept cannot satisfy a retry on a reused client port.
+// dialAccepted consumes the byte before handing the connection to fasthttp.
+const acceptAck byte = 1
+
+func newStreamingTestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			if _, err := conn.Write([]byte{acceptAck}); err != nil {
+				_ = conn.Close()
+			}
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Retry connections reset by a full listen backlog before starting a stream.
+func dialAccepted(dial fasthttp.DialFunc, addr string) (net.Conn, error) {
+	for range 5 {
+		conn, err := dial(addr)
+		if err != nil {
+			return nil, err
+		}
+		var ack [1]byte
+		if err = conn.SetReadDeadline(time.Now().Add(time.Second)); err == nil {
+			_, err = io.ReadFull(conn, ack[:])
+		}
+		if err != nil || ack[0] != acceptAck {
+			_ = conn.Close()
+			continue
+		}
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	return nil, fmt.Errorf("fixture %s did not accept a connection", addr)
+}
+
+func TestDialAcceptedRetriesUnacknowledgedSocket(t *testing.T) {
+	// Both pipes have the same local address. Only the second receives an ack.
+	first, abandoned := net.Pipe()
+	defer first.Close()
+	abandoned.Close()
+	second, server := net.Pipe()
+	defer second.Close()
+	defer server.Close()
+	go func() { _, _ = server.Write([]byte{acceptAck}) }()
+	dials := 0
+	conn, err := dialAccepted(func(string) (net.Conn, error) {
+		dials++
+		if dials == 1 {
+			return first, nil
+		}
+		return second, nil
+	}, "fixture")
+	if err != nil || conn != second {
+		t.Fatalf("expected acknowledged socket on retry, got %d dials, err=%v", dials, err)
+	}
+}
+
 // newSSETestServer starts a loopback server that emits `chunks` SSE frames at
 // `interval`, so a test can land a cancellation mid-body deterministically.
 func newSSETestServer(t *testing.T, chunks int, interval time.Duration) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return newStreamingTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
@@ -51,8 +117,6 @@ func newSSETestServer(t *testing.T, chunks int, interval time.Duration) *httptes
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}))
-	t.Cleanup(srv.Close)
-	return srv
 }
 
 // connCounter tracks how many dialed sockets are still open. fasthttp does not
@@ -112,7 +176,7 @@ func newTestStreamingClient(maxConnsPerHost int) (*fasthttp.Client, *connCounter
 	counter := &connCounter{}
 	inner := base.Dial
 	base.Dial = func(addr string) (net.Conn, error) {
-		conn, err := inner(addr)
+		conn, err := dialAccepted(inner, addr)
 		if err != nil {
 			return nil, err
 		}
@@ -565,7 +629,7 @@ func TestReleaseStreamingResponse_OpenBodyAfterMarkerIsBoundedAndDiscarded(t *te
 	openAfterDone := false
 	releaseServer := make(chan struct{})
 	var mu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStreamingTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		holdOpen := openAfterDone
 		mu.Unlock()
@@ -582,7 +646,6 @@ func TestReleaseStreamingResponse_OpenBodyAfterMarkerIsBoundedAndDiscarded(t *te
 			}
 		}
 	}))
-	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(releaseServer) })
 
 	t.Run("bounded_by_drain_deadline", func(t *testing.T) {

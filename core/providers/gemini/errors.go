@@ -104,9 +104,21 @@ func ToGeminiError(bifrostErr *schemas.BifrostError) *GeminiGenerationError {
 // becomes the error's code. An error with a numeric code, such as a rejected API
 // key, is Google's usual shape and goes through parseGeminiError unchanged.
 func parseGeminiDecisionError(resp *fasthttp.Response) *schemas.BifrostError {
+	if bifrostErr, ok := ParseDecisionErrorBody(resp); ok {
+		return bifrostErr
+	}
+	return parseGeminiError(resp)
+}
+
+// ParseDecisionErrorBody parses the error body a Decisions endpoint answers
+// with, {"error": {"code": "invalid_request", "message": ...}}, which the Gemini
+// API and Vertex AI share, keeping its string code as the error's code. It
+// reports false for any other body, such as Google's usual numeric-code error,
+// which the caller parses with its provider's own parser.
+func ParseDecisionErrorBody(resp *fasthttp.Response) (*schemas.BifrostError, bool) {
 	body, err := providerUtils.CheckAndDecodeBody(resp)
 	if err != nil || gjson.GetBytes(body, "error.code").Type != gjson.String {
-		return parseGeminiError(resp)
+		return nil, false
 	}
 	var errorResp GeminiDecisionError
 	bifrostErr := providerUtils.HandleProviderAPIError(resp, &errorResp)
@@ -117,7 +129,7 @@ func parseGeminiDecisionError(resp *fasthttp.Response) *schemas.BifrostError {
 		bifrostErr.Error.Code = schemas.Ptr(errorResp.Error.Code)
 		bifrostErr.Error.Message = errorResp.Error.Message
 	}
-	return bifrostErr
+	return bifrostErr, true
 }
 
 // parseGeminiError parses Gemini error responses

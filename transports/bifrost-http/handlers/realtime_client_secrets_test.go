@@ -631,6 +631,10 @@ func (m *mockRealtimeMintingGovernancePlugin) ResolveAccess(_ *schemas.BifrostCo
 	return nil, nil
 }
 
+func (m *mockRealtimeMintingGovernancePlugin) ResolveFallbackAccess(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ schemas.RequestType) (schemas.Access, error) {
+	return nil, nil
+}
+
 func (m *mockRealtimeMintingGovernancePlugin) LoadBalanceProvider(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
 	return nil
 }
