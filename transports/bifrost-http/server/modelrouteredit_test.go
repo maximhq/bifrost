@@ -2,6 +2,7 @@ package server
 
 import (
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -11,7 +12,7 @@ import (
 
 // TestAHashKeptBesideARoutersSettingsIsNoEditToServe checks what a reload of a router's targets or routing
 // takes for an edit it has to serve whole, which restarts the router's classifier: a changed setting does,
-// and targets, routing and the hashes a save keeps beside the settings do not.
+// and targets, routing, the row's times and the hashes a save keeps beside the settings do not.
 func TestAHashKeptBesideARoutersSettingsIsNoEditToServe(t *testing.T) {
 	_, plugin := modelRouterServer(t)
 	for name, tc := range map[string]struct {
@@ -24,6 +25,7 @@ func TestAHashKeptBesideARoutersSettingsIsNoEditToServe(t *testing.T) {
 		"its hash":                  {change: func(r *configstore.ModelRouter) { r.ConfigHash = "later" }},
 		"the hash of its keywords":  {change: func(r *configstore.ModelRouter) { r.ConfigHashes.SimpleKeywords = "later" }},
 		"its embedding fingerprint": {change: func(r *configstore.ModelRouter) { r.EmbeddingFingerprint = "later" }},
+		"its times":                 {change: func(r *configstore.ModelRouter) { r.CreatedAt, r.UpdatedAt = time.Now(), time.Now() }},
 		"a setting":                 {change: func(r *configstore.ModelRouter) { r.Name = "Later" }, served: true},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -27,12 +27,12 @@ func (m *mockRoutingManager) ValidateComplexityAnalyzerConfig(_ context.Context,
 	return nil
 }
 
-// TestRoutingRuleAndComplexityRouterPathsAreNotServed pins that the routing handler registers no
-// route for the paths of routing rules or of the Complexity Router's settings and status, on the
-// /api/routing path or the /api/governance path, so a router holding only the routing routes
-// answers 404 for each method on them. On the gateway the dashboard's catch-all serves GET, so
-// there a GET answers 404 and any other method 405.
-func TestRoutingRuleAndComplexityRouterPathsAreNotServed(t *testing.T) {
+// TestComplexityRouterPathsAreNotServed pins that the routing handler registers no route for the
+// paths of the Complexity Router's settings and status, on the /api/routing path or the
+// /api/governance path, so a router holding only the routing routes answers 404 for each method on
+// them. On the gateway the dashboard's catch-all serves GET, so there a GET answers 404 and any
+// other method 405. The routing rule paths are served, deprecated (routingrules.go).
+func TestComplexityRouterPathsAreNotServed(t *testing.T) {
 	r := router.New()
 	(&RoutingHandler{}).RegisterRoutes(r)
 
@@ -40,8 +40,6 @@ func TestRoutingRuleAndComplexityRouterPathsAreNotServed(t *testing.T) {
 		methods          []string
 		current, earlier string
 	}{
-		{[]string{fasthttp.MethodGet, fasthttp.MethodPost}, "/api/routing/rules", "/api/governance/routing-rules"},
-		{[]string{fasthttp.MethodGet, fasthttp.MethodPut, fasthttp.MethodDelete}, "/api/routing/rules/rule-1", "/api/governance/routing-rules/rule-1"},
 		{[]string{fasthttp.MethodGet, fasthttp.MethodPut}, "/api/routing/complexity-analyzer-config", "/api/governance/complexity-analyzer-config"},
 		{[]string{fasthttp.MethodPost}, "/api/routing/complexity-analyzer-config/reset", "/api/governance/complexity-analyzer-config/reset"},
 		{[]string{fasthttp.MethodGet}, "/api/routing/complexity-analyzer-status", ""},

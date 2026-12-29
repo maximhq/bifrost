@@ -485,6 +485,20 @@ func modelRouterList(t *testing.T, h *RoutingHandler) []any {
 	return routers
 }
 
+// savedRouterFields returns a router answer without its updated_at, which every save moves, for
+// comparing what a save kept. It checks the router still has one.
+func savedRouterFields(t *testing.T, router map[string]any) map[string]any {
+	t.Helper()
+	require.NotEmpty(t, router["updated_at"], "a router answer carries when it was last saved")
+	kept := make(map[string]any, len(router))
+	for field, value := range router {
+		if field != "updated_at" {
+			kept[field] = value
+		}
+	}
+	return kept
+}
+
 // modelRouterRead returns what GET /api/routing/model-routers/{router_id} answers.
 func modelRouterRead(t *testing.T, h *RoutingHandler, id string) map[string]any {
 	t.Helper()
@@ -1156,7 +1170,7 @@ func TestModelRouterUpdate(t *testing.T) {
 			`"routing":{"enabled":false,"scope":"org","priority":-1}}`, modelRouterPath("support"))
 		assert.Equal(t, before["targets"], body["targets"], "the stored targets are kept")
 		assert.Equal(t, before["routing"], body["routing"], "the stored routing is kept")
-		assert.Equal(t, before, modelRouterRead(t, h, "support"))
+		assert.Equal(t, savedRouterFields(t, before), savedRouterFields(t, modelRouterRead(t, h, "support")))
 		assert.Empty(t, manager.reloadedTargets, "an update never serves targets")
 		assert.Empty(t, manager.reloadedRouting, "an update never serves routing")
 	})
@@ -1169,7 +1183,7 @@ func TestModelRouterUpdate(t *testing.T) {
 			assert.Equal(t, "Support desk", body["name"], "%s", flag)
 			assert.NotContains(t, body, "migrated_from_routing_rules", "the flag is never stored")
 			before["name"] = "Support desk"
-			assert.Equal(t, before, modelRouterRead(t, h, "support"), "the stored classifier config is kept")
+			assert.Equal(t, savedRouterFields(t, before), savedRouterFields(t, modelRouterRead(t, h, "support")), "the stored classifier config is kept")
 			modelRouterOK(t, h.updateModelRouter, `{"name":"Support team"}`, modelRouterPath("support"))
 		}
 	})

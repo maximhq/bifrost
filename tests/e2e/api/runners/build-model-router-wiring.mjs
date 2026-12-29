@@ -65,6 +65,8 @@ const gateValue = (sid) => `${sid}-{{run_id}}`;
 const fixtureModel = (sid, kind, tag) => `upstream-${kind}~${sid}-${tag}`;
 // The collection variable a send's saveAs keeps the provider or key that served it in.
 const saveVar = (sid, name, field) => `mrsave_${sid}_${name}_${field}`;
+// The collection variable a rule step keeps the id the gateway gave the rule in.
+const ruleVar = (sid, ref) => `ruleid_${sid}_${ref}`;
 
 // --------------------------------------------------------------------------- //
 // Scenario authoring helpers
@@ -242,7 +244,7 @@ function expandScenario(sc) {
     return name;
   };
   // What the scenario created, in creation order, for the generated teardown.
-  const created = { providers: [], keys: [], routers: [], vks: [], teams: [], customers: [], directKeys: false };
+  const created = { providers: [], keys: [], routers: [], rules: [], vks: [], teams: [], customers: [], directKeys: false };
   const cleanupTarget = `cleanup: start [${sid}]`;
   let awaitedCatalog = false;
   let lastRequestVar = `reqid_${sid}`;
@@ -508,6 +510,24 @@ function expandScenario(sc) {
           `pm.collectionVariables.set('vkval_${sid}_${step.ref}', vk.value || '');`,
           `pm.collectionVariables.set('scopeid_${sid}_${step.ref}', vk.id || '');`,
         ])));
+        break;
+      }
+      case "rule": {
+        // A routing rule created through the deprecated routing rule API. The gateway gives it an
+        // id, kept in ruleid_<sid>_<ref> for the steps after it and the teardown.
+        const body = {
+          name: nameSeg(sid, step.ref),
+          cel_expression: step.cel,
+          targets: step.targets.map((t) => targetBody(sid, t)),
+          priority: step.priority,
+        };
+        if (step.fallbacks) body.fallbacks = step.fallbacks.map((f) => fallbackBody(sid, f));
+        if (step.expectStatus && step.expectStatus !== 200) {
+          expectCall(step.label || `create rule ${step.ref} is refused`, "POST", ["api", "routing", "rules"], body, step);
+          break;
+        }
+        created.rules.push(step.ref);
+        capture(step.label || `create rule ${step.ref}`, "POST", ["api", "routing", "rules"], body, ruleVar(sid, step.ref), "(j.rule || {}).id");
         break;
       }
       case "router": {
@@ -883,6 +903,12 @@ function expandScenario(sc) {
         "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' ' + pm.response.text().slice(0, 300)).to.eql(200);",
         "});",
       ])));
+  }
+  for (const ref of [...created.rules].reverse()) {
+    // A rule that was never created has no id, so its delete is skipped.
+    const name = teardown.length === 0 ? cleanupTarget : `cleanup: delete rule ${ref} [${sid}]`;
+    teardown.push(item(nextId("cleanup"), name, request("DELETE", url(["api", "routing", "model-routers", `{{${ruleVar(sid, ref)}}}`]), null),
+      events([`if (!pm.collectionVariables.get(${jsLiteral(ruleVar(sid, ref))})) { pm.execution.skipRequest(); }`], cleanupTest(name))));
   }
   for (const ref of [...created.routers].reverse()) del(`cleanup: delete router ${ref}`, ["api", "routing", "model-routers", nameSeg(sid, ref)]);
   for (const ref of [...created.vks].reverse()) del(`cleanup: delete virtual key ${ref}`, ["api", "governance", "virtual-keys", `{{scopeid_${sid}_${ref}}}`]);
@@ -1313,20 +1339,10 @@ const SCENARIOS = [
       { type: "cleanup" },
     ]),
 
-  scenario("removed-routes", "Routing rule and Complexity Router paths are not served",
-    "The gateway has no route for the routing rule or Complexity Router paths: a GET answers 404 and any other method 405, as for every path it does not serve.",
+  scenario("removed-routes", "Complexity Router paths are not served",
+    "The gateway has no route for the Complexity Router paths: a GET answers 404 and any other method 405, as for every path it does not serve. The routing rule paths are served, deprecated (deprecated-rule-api).",
     () => [
       ...[
-        ["GET", ["api", "routing", "rules"]],
-        ["POST", ["api", "routing", "rules"]],
-        ["GET", ["api", "routing", "rules", "any"]],
-        ["PUT", ["api", "routing", "rules", "any"]],
-        ["DELETE", ["api", "routing", "rules", "any"]],
-        ["GET", ["api", "governance", "routing-rules"]],
-        ["POST", ["api", "governance", "routing-rules"]],
-        ["GET", ["api", "governance", "routing-rules", "any"]],
-        ["PUT", ["api", "governance", "routing-rules", "any"]],
-        ["DELETE", ["api", "governance", "routing-rules", "any"]],
         ["GET", ["api", "routing", "complexity-analyzer-config"]],
         ["PUT", ["api", "routing", "complexity-analyzer-config"]],
         ["POST", ["api", "routing", "complexity-analyzer-config", "reset"]],
@@ -1338,6 +1354,33 @@ const SCENARIOS = [
         label: `${method} /${path.join("/")} is not served`,
       })),
     ]),
+
+  scenario("deprecated-rule-api", "The deprecated routing rule API stores conditional routers",
+    "A rule created through /api/routing/rules is a conditional router with the rule's id, served from the next request, and read back on both rule paths and the router path. Turning it off and deleting it through the rule routes apply to the next request. A condition that reads complexity_tier is refused, and every answer carries the Deprecation header.",
+    (h) => {
+      const rule = (path = []) => ["api", "routing", "rules", `{{ruleid_${h.sid}_r}}`, ...path];
+      const deprecated = "if (pm.response.headers.get('Deprecation') !== '@1797206400') { throw new Error('no Deprecation header: ' + pm.response.headers.get('Deprecation')); }";
+      return [
+        { type: "provider", ref: "a" },
+        { type: "provider", ref: "b" },
+        { type: "catalog" },
+        { type: "rule", ref: "r", cel: h.gate(), priority: 10, targets: [h.target("b", h.m("ok", "b"))], fallbacks: [{ providerRef: "a", model: h.m("ok", "a") }] },
+        { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "b", model: h.m("ok", "b") }, label: "created: the rule routes" },
+        { type: "api", method: "GET", path: ["api", "routing", "model-routers", `{{ruleid_${h.sid}_r}}`], expectStatus: 200, label: "the rule is a conditional router with its id",
+          check: ["var j = pm.response.json();", "if (j.mode !== 'conditional' || j.routing.priority !== 10 || j.targets.length !== 1 || j.targets[0].fallbacks.length !== 1) { throw new Error('router ' + pm.response.text()); }"] },
+        { type: "api", method: "GET", path: ["api", "governance", "routing-rules", `{{ruleid_${h.sid}_r}}`], expectStatus: 200, label: "the earlier rule path reads it back as a rule",
+          check: [deprecated, "var j = pm.response.json();", "if (!j.rule || j.rule.priority !== 10 || j.rule.fallbacks.length !== 1 || j.rule.enabled !== true) { throw new Error('rule ' + pm.response.text()); }"] },
+        { type: "api", method: "PUT", path: rule(), body: { enabled: false }, expectStatus: 200, label: "turn the rule off", check: [deprecated] },
+        { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "a" }, label: "off: the requested model serves" },
+        { type: "api", method: "PUT", path: rule(), body: { enabled: true }, expectStatus: 200, label: "turn the rule back on" },
+        { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "b" }, label: "on: the rule routes again" },
+        { type: "rule", ref: "tier", cel: 'complexity_tier == "SIMPLE"', priority: 11, targets: [h.target("b", h.m("ok", "b"))], expectStatus: 400, expectSubstr: "complexity_tier", label: "a condition that reads complexity_tier is refused" },
+        { type: "api", method: "DELETE", path: rule(), expectStatus: 200, label: "delete the rule", check: [deprecated] },
+        { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "a" }, label: "deleted: the requested model serves" },
+        { type: "api", method: "GET", path: rule(), expectStatus: 404, expectSubstr: "Routing rule not found", label: "a deleted rule is not found" },
+        { type: "cleanup" },
+      ];
+    }),
 
   // ----- Virtual keys and sessions ------------------------------------------ //
   scenario("vk-scoped-router-over-weights", "A virtual key's router routes over the key's own load balancing",

@@ -112,6 +112,7 @@ func (h *RoutingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas
 	r.Handle(fasthttp.MethodDelete, "/api/routing/complexity-analyzer-generations/{namespace}", lib.ChainMiddlewares(h.deleteComplexityGeneration, middlewares...))
 	h.registerComplexitySuggestionRoutes(r, middlewares...)
 	h.registerModelRouterRoutes(r, middlewares...)
+	h.registerRoutingRuleRoutes(r, middlewares...)
 }
 
 // errRoutingScopeIDNotFound marks a validateRoutingScopeID failure as a genuine

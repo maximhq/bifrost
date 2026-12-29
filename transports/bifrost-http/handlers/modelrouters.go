@@ -407,25 +407,38 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 	if strings.TrimSpace(router.ID) == "" {
 		router.ID = uuid.NewString()
 	}
-	if !h.prepareModelRouter(ctx, router) {
-		return
-	}
 	if router.Routing != nil {
 		router.Routing.PriorityUnset = !routingSendsPriority(ctx.PostBody())
 		if router.Mode == configstoreTables.ModelRouterModeConditional && !routingSaysEnabled(ctx.PostBody()) {
 			router.Routing.Enabled = true
 		}
-		if !h.prepareModelRouterRouting(ctx, router.Routing, true) {
-			return
-		}
+	}
+	saved, ok := h.saveNewModelRouter(ctx, router, "Model router created")
+	if !ok {
+		return
+	}
+	SendJSON(ctx, saved)
+}
+
+// saveNewModelRouter checks, stores and serves a new router with its targets and routing, and
+// returns it as read back; saved names the change in a saved-but-not-loaded answer ("Model router
+// created"). It answers every failure itself and then returns false. The router create and the
+// deprecated routing rule create both store through it, so a router made either way passes the
+// same checks.
+func (h *RoutingHandler) saveNewModelRouter(ctx *fasthttp.RequestCtx, router *configstore.ModelRouter, saved string) (*configstore.ModelRouter, bool) {
+	if !h.prepareModelRouter(ctx, router) {
+		return nil, false
+	}
+	if router.Routing != nil && !h.prepareModelRouterRouting(ctx, router.Routing, true) {
+		return nil, false
 	}
 	// The name is checked before the classifiers, so a taken name answers 409 whatever their check
 	// would say.
 	if !h.modelRouterNameFree(ctx, router.ID, router.Name, router.Routing) {
-		return
+		return nil, false
 	}
 	if !h.checkModelRouterClassifiers(ctx, router) {
-		return
+		return nil, false
 	}
 	targets := router.Targets
 	err := validateModelRouterTargetsBody(targets)
@@ -434,7 +447,7 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 	}
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
+		return nil, false
 	}
 	// The router and its targets are saved together or not at all.
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
@@ -460,18 +473,18 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 		default:
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to create model router: %v", err))
 		}
-		return
+		return nil, false
 	}
 	rec := lib.RecordAuditChange(ctx, "model_router.created", "model_router", router.ID, router.Name, nil, router)
-	if !h.reloadModelRouter(ctx, router.ID, "Model router created") {
-		return
+	if !h.reloadModelRouter(ctx, router.ID, saved) {
+		return nil, false
 	}
-	saved, ok := h.savedModelRouter(ctx, router.ID, "Model router created")
+	stored, ok := h.savedModelRouter(ctx, router.ID, saved)
 	if !ok {
-		return
+		return nil, false
 	}
-	rec.SetAfter(saved)
-	SendJSON(ctx, saved)
+	rec.SetAfter(stored)
+	return stored, true
 }
 
 // updateModelRouter changes a router's name, description and config. Only
@@ -568,7 +581,7 @@ func routingSendsPriority(body []byte) bool {
 // sentModelRouterFields reports which top-level fields a router body sends,
 // by their JSON names, and whether it sends any classifier setting: every
 // field besides the id, name, description, mode, targets, routing and the
-// read-only migrated_from_routing_rules flag. The body has already been
+// read-only migrated_from_routing_rules flag and times. The body has already been
 // decoded strictly, so every field is a known one. The decoder matches a
 // field name in any letter case, so this does too.
 func sentModelRouterFields(body []byte) (sent map[string]bool, sentConfig bool) {
@@ -577,7 +590,7 @@ func sentModelRouterFields(body []byte) (sent map[string]bool, sentConfig bool) 
 	sent = make(map[string]bool, len(fields))
 	for name := range fields {
 		known := false
-		for _, field := range []string{"id", "name", "description", "mode", "targets", "routing", "migrated_from_routing_rules"} {
+		for _, field := range []string{"id", "name", "description", "mode", "targets", "routing", "migrated_from_routing_rules", "created_at", "updated_at"} {
 			if strings.EqualFold(name, field) {
 				name, known = field, true
 				break

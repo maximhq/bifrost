@@ -325,6 +325,116 @@ func TestModelRoutersFromRoutingRulesCopiesARuleWithoutTheTier(t *testing.T) {
 	assert.Empty(t, note.Flagged)
 }
 
+// TestModelRouterFromRoutingRuleIsTheUpgradesRouter pins that a rule the deprecated routing rule
+// API stores becomes the router the upgrade makes from the same rule, without the migration
+// metadata, and that the router shows back as the same rule.
+func TestModelRouterFromRoutingRuleIsTheUpgradesRouter(t *testing.T) {
+	target := migrationRuleTarget("azure", "gpt-4o", 0.7)
+	target.KeyID = bifrost.Ptr("azure-key")
+	target.TTFTTimeoutMs = bifrost.Ptr(1500)
+	rule := scopedMigrationRule(migrationRule("support", `headers["X-App"] == "support"`, 30, target, migrationRuleTarget("openai", "gpt-4o-mini", 0.3)), "team", "team-1")
+	rule.Description = "Support traffic"
+	rule.ChainRule = true
+	rule.ParsedQuery = map[string]any{"combinator": "and", "rules": []any{}}
+	require.NoError(t, json.Unmarshal([]byte(`["anthropic/claude-sonnet", {"provider": "openai", "model": "gpt-4o-mini", "key_id": "openai-key"}]`), &rule.ParsedFallbacks))
+
+	router, err := ModelRouterFromRoutingRule(&rule)
+	require.NoError(t, err)
+	upgraded := migratedRouters(t, rule).Routers[0]
+	upgraded.Meta = nil
+	assert.Equal(t, upgraded, *router)
+
+	router.CreatedAt, router.UpdatedAt = time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	shown, err := RoutingRuleFromModelRouter(router)
+	require.NoError(t, err)
+	assert.Equal(t, router.CreatedAt, shown.CreatedAt, "the rule's times are the router's")
+	assert.Equal(t, router.UpdatedAt, shown.UpdatedAt)
+	assert.Equal(t, rule.ID, shown.ID)
+	assert.Equal(t, rule.Name, shown.Name)
+	assert.Equal(t, rule.Description, shown.Description)
+	assert.Equal(t, rule.CelExpression, shown.CelExpression)
+	assert.Equal(t, rule.ParsedQuery, shown.ParsedQuery)
+	assert.Equal(t, rule.Scope, shown.Scope)
+	assert.Equal(t, rule.ScopeID, shown.ScopeID)
+	assert.Equal(t, rule.Priority, shown.Priority)
+	assert.True(t, shown.ChainRule)
+	assert.True(t, shown.EnabledValue())
+	assert.Equal(t, rule.ParsedFallbacks, shown.ParsedFallbacks, "the rule's fallbacks are the ones its targets share")
+	require.Len(t, shown.Targets, 2)
+	for i := range rule.Targets {
+		assert.Equal(t, rule.Targets[i].Provider, shown.Targets[i].Provider)
+		assert.Equal(t, rule.Targets[i].Model, shown.Targets[i].Model)
+		assert.Equal(t, rule.Targets[i].KeyID, shown.Targets[i].KeyID)
+		assert.Equal(t, rule.Targets[i].Weight, shown.Targets[i].Weight)
+		assert.Equal(t, rule.Targets[i].TTFTTimeoutMs, shown.Targets[i].TTFTTimeoutMs)
+	}
+}
+
+// TestModelRouterFromRoutingRuleDefaults pins what a rule that sets nothing optional becomes: on,
+// global, with no condition, and a disabled rule stays off.
+func TestModelRouterFromRoutingRuleDefaults(t *testing.T) {
+	rule := tables.TableRoutingRule{ID: "plain", Name: "Plain", Scope: "global", Targets: []tables.TableRoutingTarget{migrationRuleTarget("openai", "gpt-4o", 1)}}
+	router, err := ModelRouterFromRoutingRule(&rule)
+	require.NoError(t, err)
+	assert.Equal(t, &ModelRouterRouting{Enabled: true, Scope: "global"}, router.Routing, "a rule with enabled unset is on")
+	assert.Nil(t, router.Meta)
+
+	rule.Enabled = bifrost.Ptr(false)
+	router, err = ModelRouterFromRoutingRule(&rule)
+	require.NoError(t, err)
+	assert.False(t, router.Routing.Enabled)
+}
+
+// TestModelRouterFromRoutingRuleRefusesATierRule pins that a condition reading complexity_tier is
+// refused, whatever else it reads, and that a condition that does not compile is left to the
+// router's own check.
+func TestModelRouterFromRoutingRuleRefusesATierRule(t *testing.T) {
+	for _, condition := range []string{`complexity_tier == "SIMPLE"`, `model == "gpt-4o" && complexity_tier in ["MEDIUM", "COMPLEX"]`} {
+		rule := migrationRule("tiered", condition, 0, migrationRuleTarget("openai", "gpt-4o", 1))
+		_, err := ModelRouterFromRoutingRule(&rule)
+		assert.ErrorIs(t, err, ErrRoutingRuleReadsTier, condition)
+	}
+	rule := migrationRule("loop", `["SIMPLE"].exists(complexity_tier, complexity_tier == "SIMPLE")`, 0, migrationRuleTarget("openai", "gpt-4o", 1))
+	_, err := ModelRouterFromRoutingRule(&rule)
+	assert.NoError(t, err, "a loop variable named like the tier is not the tier")
+
+	rule = migrationRule("broken", `model ==`, 0, migrationRuleTarget("openai", "gpt-4o", 1))
+	router, err := ModelRouterFromRoutingRule(&rule)
+	require.NoError(t, err)
+	assert.Equal(t, `model ==`, router.Routing.CelExpression)
+}
+
+// TestRoutingRuleFromModelRouterRefusesWhatARuleCannotHold pins that only a conditional router
+// whose targets share their fallbacks is shown as a rule, and that one with no targets has none.
+func TestRoutingRuleFromModelRouterRefusesWhatARuleCannotHold(t *testing.T) {
+	classifier := ModelRouter{ID: "tiers", Mode: tables.ModelRouterModeClassifier}
+	_, err := RoutingRuleFromModelRouter(&classifier)
+	assert.ErrorIs(t, err, ErrNotARoutingRule)
+	assert.ErrorContains(t, err, "it is a classifier router")
+
+	fallback := func(provider schemas.ModelProvider, model string) tables.RoutingFallback {
+		return tables.RoutingFallback{Fallback: schemas.Fallback{Provider: provider, Model: model}}
+	}
+	mixed := ModelRouter{ID: "mixed", Mode: tables.ModelRouterModeConditional, Routing: &ModelRouterRouting{Scope: "global"}, Targets: []tables.TableModelRouterTarget{
+		{Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 0.5, ParsedFallbacks: []tables.RoutingFallback{fallback(schemas.Anthropic, "claude-sonnet")}},
+		{Provider: bifrost.Ptr("azure"), Model: bifrost.Ptr("gpt-4o"), Weight: 0.5},
+	}}
+	_, err = RoutingRuleFromModelRouter(&mixed)
+	assert.ErrorIs(t, err, ErrNotARoutingRule)
+	assert.ErrorContains(t, err, "its targets have different fallbacks")
+
+	mixed.Targets[1].ParsedFallbacks = []tables.RoutingFallback{fallback(schemas.Anthropic, "claude-sonnet")}
+	shown, err := RoutingRuleFromModelRouter(&mixed)
+	require.NoError(t, err)
+	assert.Equal(t, mixed.Targets[0].ParsedFallbacks, shown.ParsedFallbacks)
+
+	empty := ModelRouter{ID: "empty", Mode: tables.ModelRouterModeConditional, Routing: &ModelRouterRouting{Scope: "global", Enabled: true}}
+	shown, err = RoutingRuleFromModelRouter(&empty)
+	require.NoError(t, err)
+	assert.Empty(t, shown.Targets)
+	assert.Nil(t, shown.ParsedFallbacks)
+}
+
 // TestModelRoutersFromRoutingRulesConditions covers the conditions that are not ordinary CEL: none
 // at all, blank space, and one that does not compile.
 func TestModelRoutersFromRoutingRulesConditions(t *testing.T) {

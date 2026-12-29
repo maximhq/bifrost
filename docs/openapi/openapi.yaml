@@ -1273,6 +1273,15 @@ paths:
     $ref: "./paths/management/routing.yaml#/model-router-phrases"
   /api/routing/model-routers:
     $ref: "./paths/management/routing.yaml#/model-routers"
+  # Routing rules - deprecated: they read and write conditional model routers
+  /api/routing/rules:
+    $ref: "./paths/management/routing.yaml#/rules"
+  /api/routing/rules/{rule_id}:
+    $ref: "./paths/management/routing.yaml#/rules-by-id"
+  /api/governance/routing-rules:
+    $ref: "./paths/management/routing.yaml#/rules-legacy"
+  /api/governance/routing-rules/{rule_id}:
+    $ref: "./paths/management/routing.yaml#/rules-by-id-legacy"
   /api/routing/model-routers/defaults:
     $ref: "./paths/management/routing.yaml#/model-router-defaults"
   /api/routing/model-routers/{router_id}:
@@ -2447,6 +2456,17 @@ components:
       $ref: "./schemas/management/governance.yaml#/ModelRouterUpdate"
     ModelRouterRead:
       $ref: "./schemas/management/governance.yaml#/ModelRouterRead"
+    # Governance - Routing Rules (deprecated)
+    RoutingRule:
+      $ref: "./schemas/management/governance.yaml#/RoutingRule"
+    RoutingRuleResponse:
+      $ref: "./schemas/management/governance.yaml#/RoutingRuleResponse"
+    ListRoutingRulesResponse:
+      $ref: "./schemas/management/governance.yaml#/ListRoutingRulesResponse"
+    CreateRoutingRuleRequest:
+      $ref: "./schemas/management/governance.yaml#/CreateRoutingRuleRequest"
+    UpdateRoutingRuleRequest:
+      $ref: "./schemas/management/governance.yaml#/UpdateRoutingRuleRequest"
     ModelRouterList:
       $ref: "./schemas/management/governance.yaml#/ModelRouterList"
     ModelRouterTarget:

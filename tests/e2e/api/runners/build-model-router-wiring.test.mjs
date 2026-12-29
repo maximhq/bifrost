@@ -64,11 +64,13 @@ test("every scenario tears down each router and provider it creates", () => {
   }
 });
 
-test("only the removed-routes scenario calls the routing rule and Complexity Router routes", () => {
+test("only the scenarios about the old routes call the routing rule and Complexity Router routes", () => {
   for (const folder of scenarios) {
     for (const r of requestsOf(folder)) {
-      const old = /(^api\/routing\/rules)|(^api\/governance\/routing-rules)|complexity-analyzer/.test(r.path);
-      assert.equal(old, folder.id === "removed-routes" && old, `${folder.id}: ${r.method} ${r.path}`);
+      const rule = /(^api\/routing\/rules)|(^api\/governance\/routing-rules)/.test(r.path);
+      const complexity = /complexity-analyzer/.test(r.path);
+      if (rule) assert.equal(folder.id, "deprecated-rule-api", `${folder.id}: ${r.method} ${r.path}`);
+      if (complexity) assert.equal(folder.id, "removed-routes", `${folder.id}: ${r.method} ${r.path}`);
     }
   }
 });

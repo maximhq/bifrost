@@ -107,6 +107,8 @@ func TestModelRouterTableRoundTripCoversEveryField(t *testing.T) {
 
 	row, err := modelRouterToTable(&router)
 	require.NoError(t, err)
+	assert.True(t, row.CreatedAt.IsZero() && row.UpdatedAt.IsZero(), "a save never takes the router's times")
+	row.CreatedAt, row.UpdatedAt = router.CreatedAt, router.UpdatedAt // the database sets them
 	back, err := modelRouterFromTable(row)
 	require.NoError(t, err)
 	assert.Nil(t, back.Migration, "only config.json carries CLI hints")
@@ -197,6 +199,52 @@ func TestModelRouterStoreKeepsZeroSettings(t *testing.T) {
 	require.NotNil(t, got.Decision.PreviousMessageCount)
 	assert.Equal(t, 0, *got.Decision.PreviousMessageCount)
 	assert.Zero(t, got.Semantic.MinSimilarity)
+}
+
+// TestModelRouterReadsCarryTheRowTimes pins that a router is read with when its row was created and
+// last saved, in a read by id and in the list, that every save (settings, routing, targets) moves
+// only the save time, and that times a router is saved with are not taken.
+func TestModelRouterReadsCarryTheRowTimes(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	sentTime := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
+	sent := testModelRouter("support", "Support")
+	sent.CreatedAt = sentTime
+	require.NoError(t, store.CreateModelRouter(ctx, sent))
+
+	created, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.True(t, created.CreatedAt.After(sentTime), "the row's creation time is read, not the one the router was saved with")
+	assert.True(t, sent.CreatedAt.Equal(created.CreatedAt) && sent.UpdatedAt.Equal(created.UpdatedAt), "the create answers the times it saved")
+	assert.False(t, created.UpdatedAt.IsZero())
+	listed, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.True(t, listed[0].CreatedAt.Equal(created.CreatedAt), "the list carries the times too")
+
+	time.Sleep(10 * time.Millisecond)
+	renamed := testModelRouter("support", "Support desk")
+	renamed.CreatedAt = sentTime
+	require.NoError(t, store.UpdateModelRouter(ctx, renamed))
+	updated, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.True(t, updated.CreatedAt.Equal(created.CreatedAt), "the creation time stays")
+	assert.True(t, updated.UpdatedAt.After(created.UpdatedAt), "the save time moves")
+
+	time.Sleep(10 * time.Millisecond)
+	routing := *updated.Routing
+	routing.Priority = 7
+	require.NoError(t, store.SetModelRouterRouting(ctx, "support", routing))
+	rerouted, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.True(t, rerouted.UpdatedAt.After(updated.UpdatedAt), "a routing save moves it")
+
+	time.Sleep(10 * time.Millisecond)
+	require.NoError(t, store.SetModelRouterTargets(ctx, "support", []tables.TableModelRouterTarget{{Tier: tables.ModelRouterTierSimple, Model: bifrost.Ptr("gpt-4o"), Weight: 1}}))
+	retargeted, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.True(t, retargeted.UpdatedAt.After(rerouted.UpdatedAt), "a targets save moves it")
+	assert.True(t, retargeted.CreatedAt.Equal(created.CreatedAt))
 }
 
 // TestModelRouterStoreCRUD covers creating, listing, renaming and deleting
@@ -352,6 +400,9 @@ func TestModelRouterSaveCarriesOverBookkeeping(t *testing.T) {
 
 	got, err = store.GetModelRouter(ctx, "support")
 	require.NoError(t, err)
+	// The times are the same instants, read back in the store's time zone.
+	assert.True(t, reset.CreatedAt.Equal(got.CreatedAt) && reset.UpdatedAt.Equal(got.UpdatedAt), "reset answers the times it saved")
+	reset.CreatedAt, reset.UpdatedAt = got.CreatedAt, got.UpdatedAt
 	assert.Equal(t, *reset, *got)
 }
 

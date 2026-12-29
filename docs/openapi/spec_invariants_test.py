@@ -1224,6 +1224,7 @@ CLAMPED_LIST_HANDLERS = {
     "getModelConfigs": ("governance.yaml", "model-configs"),
     "getPricingOverrides": ("governance.yaml", "pricing-overrides"),
     "listModelRouters": ("routing.yaml", "model-routers"),
+    "listRoutingRules": ("routing.yaml", "rules"),
     "getMCPClientsPaginated": ("mcp.yaml", "clients"),
     "listVirtualMCPs": ("virtualmcps.yaml", "virtual-mcps"),
     "listPushConfigs": ("agents.yaml", "agent-push-configs"),

@@ -261,6 +261,15 @@ func syncModelRouterTargetsFromFile(ctx context.Context, config *Config, id stri
 	return true
 }
 
+// modelRouterSettingsChanged reports whether writing next over current changes what a router
+// update writes: the name, the description, the classifier settings and the config hash. The
+// targets and routing are written on their own, and the read-only fields (the times, the
+// migration metadata) are never written, so none of them is compared.
+func modelRouterSettingsChanged(current, next *configstore.ModelRouter) bool {
+	return current.Name != next.Name || current.Description != next.Description || current.ConfigHash != next.ConfigHash ||
+		!reflect.DeepEqual(current.ComplexityAnalyzerConfig, next.ComplexityAnalyzerConfig)
+}
+
 // modelRouterRoutingToApply reports whether a config.json router's routing is
 // to be written, on the same terms as its targets: the entry declares it, it
 // should win (always in source-of-truth mode, otherwise only when the entry
@@ -663,7 +672,7 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		}
 		err = nil
 		if exists {
-			if !reflect.DeepEqual(current, next) {
+			if modelRouterSettingsChanged(&current, &next) {
 				err = config.ConfigStore.UpdateModelRouter(ctx, &next)
 			}
 		} else {

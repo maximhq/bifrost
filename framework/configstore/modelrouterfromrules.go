@@ -1,6 +1,7 @@
 package configstore
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -224,6 +225,99 @@ func ModelRoutersFromRoutingRules(rules []tables.TableRoutingRule, settings *Com
 		}
 	}
 	return out, nil
+}
+
+// ErrRoutingRuleReadsTier is returned for a routing rule whose condition reads complexity_tier.
+// Such a rule needs a classifier router, which one rule cannot stand for: the routing rule API
+// refuses it.
+var ErrRoutingRuleReadsTier = errors.New("a routing rule's condition can no longer read " + routingRuleTierVariable + ": create a classifier router at /api/routing/model-routers instead")
+
+// ErrNotARoutingRule is returned for a model router that cannot be shown as a routing rule.
+var ErrNotARoutingRule = errors.New("cannot be shown as a routing rule")
+
+// ModelRouterFromRoutingRule returns the conditional router the deprecated routing rule API
+// stores for rule: the router the upgrade makes from a rule that does not read the tier, with the
+// rule's id, name, description, scope, condition, builder state, priority, chaining and targets,
+// the rule's fallbacks on each target, and no migration metadata. A rule whose condition reads
+// complexity_tier is ErrRoutingRuleReadsTier. Nothing else is checked here: a condition that does
+// not compile, an invalid scope or bad targets are left to the router's own checks, which refuse
+// them as they refuse them on any router.
+func ModelRouterFromRoutingRule(rule *tables.TableRoutingRule) (*ModelRouter, error) {
+	if strings.TrimSpace(rule.CelExpression) != "" {
+		env, err := routingRuleCELEnv()
+		if err != nil {
+			return nil, fmt.Errorf("routing rule conditions: %w", err)
+		}
+		if ast, issues := env.Compile(routing.NormalizeMapKeysInCEL(rule.CelExpression)); issues == nil || issues.Err() == nil {
+			if routingConditionReadsTier(ast.NativeRep().Expr()) {
+				return nil, ErrRoutingRuleReadsTier
+			}
+		}
+	}
+	router := &ModelRouter{ID: rule.ID, Name: rule.Name, Description: rule.Description, Mode: tables.ModelRouterModeConditional}
+	router.Routing = &ModelRouterRouting{
+		Enabled:       rule.EnabledValue(),
+		Scope:         rule.Scope,
+		CelExpression: rule.CelExpression,
+		Query:         rule.ParsedQuery,
+		Priority:      rule.Priority,
+		Chain:         rule.ChainRule,
+	}
+	if rule.Scope != "global" && rule.ScopeID != nil {
+		router.Routing.ScopeID = bifrost.Ptr(strings.TrimSpace(*rule.ScopeID))
+	}
+	router.Targets = routerTargetsFromRule(rule, &RoutingRuleMigrationNote{})
+	return router, nil
+}
+
+// RoutingRuleFromModelRouter returns router as the deprecated routing rule API shows it: the rule
+// ModelRouterFromRoutingRule would store it from, with the fallbacks its targets share as the
+// rule's. A router that is not conditional, or whose targets have different fallbacks, is
+// ErrNotARoutingRule, naming why.
+func RoutingRuleFromModelRouter(router *ModelRouter) (*tables.TableRoutingRule, error) {
+	if router.Mode != tables.ModelRouterModeConditional {
+		return nil, fmt.Errorf("model router %q %w: it is a %s router", router.ID, ErrNotARoutingRule, router.Mode)
+	}
+	for i := 1; i < len(router.Targets); i++ {
+		if !slices.EqualFunc(router.Targets[i].ParsedFallbacks, router.Targets[0].ParsedFallbacks, sameRoutingFallback) {
+			return nil, fmt.Errorf("model router %q %w: its targets have different fallbacks", router.ID, ErrNotARoutingRule)
+		}
+	}
+	routing := ModelRouterRouting{Scope: "global"}
+	if router.Routing != nil {
+		routing = *router.Routing
+	}
+	rule := &tables.TableRoutingRule{
+		ID:            router.ID,
+		ConfigHash:    router.ConfigHash,
+		Name:          router.Name,
+		Description:   router.Description,
+		Enabled:       bifrost.Ptr(routing.Enabled),
+		CelExpression: routing.CelExpression,
+		Targets:       make([]tables.TableRoutingTarget, 0, len(router.Targets)),
+		ParsedQuery:   routing.Query,
+		Scope:         routing.Scope,
+		ScopeID:       routing.ScopeID,
+		ChainRule:     routing.Chain,
+		Priority:      routing.Priority,
+		CreatedAt:     router.CreatedAt,
+		UpdatedAt:     router.UpdatedAt,
+	}
+	for _, target := range router.Targets {
+		rule.Targets = append(rule.Targets, tables.TableRoutingTarget{
+			RuleID: router.ID, Provider: target.Provider, Model: target.Model, KeyID: target.KeyID,
+			Weight: target.Weight, TTFTTimeoutMs: target.TTFTTimeoutMs,
+		})
+	}
+	if len(router.Targets) > 0 {
+		rule.ParsedFallbacks = router.Targets[0].ParsedFallbacks
+	}
+	return rule, nil
+}
+
+// sameRoutingFallback reports whether two fallbacks name the same attempt.
+func sameRoutingFallback(a, b tables.RoutingFallback) bool {
+	return a.Fallback == b.Fallback && derefStr(a.ProviderKeyName) == derefStr(b.ProviderKeyName)
 }
 
 // routingRuleScopeKey groups rules and routers by the scope they are evaluated in. The global
