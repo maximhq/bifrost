@@ -2707,6 +2707,7 @@ func TestCustomInputAsDelta(t *testing.T) {
 
 func TestValidateKeyRapidMLX(t *testing.T) {
 	t.Setenv("BIFROST_TEST_RAPIDMLX_URL", "http://localhost:8000")
+	t.Setenv("BIFROST_TEST_RAPIDMLX_URL_UNSET", "")
 
 	tests := []struct {
 		name      string
