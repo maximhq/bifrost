@@ -30,7 +30,9 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"golang.org/x/mod/semver"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
@@ -95,7 +97,52 @@ var (
 // invalidRegistrationError marks request validation and upstream discovery failures as client-correctable.
 // The cause stays in the chain so callers can still detect it, for example a discovery deadline.
 func invalidRegistrationError(err error) error {
-	return fmt.Errorf("%w: %w", ErrInvalidRegistration, err)
+	return fmt.Errorf("%w: %w", ErrInvalidRegistration, withAWSCredentialsDetail(err))
+}
+
+// awsCredentialsError hides why Bifrost could not get its AWS credentials. The
+// cause names AWS accounts and roles, and callers of an agent see this error.
+type awsCredentialsError struct{ cause error }
+
+func (e *awsCredentialsError) Error() string {
+	return "Bifrost could not get AWS credentials for this agent"
+}
+
+func (e *awsCredentialsError) Unwrap() error { return e.cause }
+
+// hiddenURLError reports a failed upstream request without the URL that http.Client
+// adds to it. It unwraps to the original error, which decides on retries.
+type hiddenURLError struct {
+	reason string
+	cause  error
+}
+
+func (e *hiddenURLError) Error() string { return e.reason }
+
+func (e *hiddenURLError) Unwrap() error { return e.cause }
+
+// callerError drops the request URL from an error on its way to an agent's caller: an
+// AgentCore URL holds the AWS account ID.
+func callerError(err error) error {
+	var credentialsErr *awsCredentialsError
+	if errors.As(err, &credentialsErr) {
+		return credentialsErr
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &hiddenURLError{reason: "upstream agent request failed: " + urlErr.Err.Error(), cause: err}
+	}
+	return err
+}
+
+// withAWSCredentialsDetail adds the hidden cause of an awsCredentialsError back.
+// Use it only for management responses, whose reader configures those credentials.
+func withAWSCredentialsDetail(err error) error {
+	var credentialsErr *awsCredentialsError
+	if errors.As(err, &credentialsErr) {
+		return fmt.Errorf("%w: %w", err, credentialsErr.cause)
+	}
+	return err
 }
 
 // sdkClient is the subset of the A2A SDK client the gateway actually uses,
@@ -127,6 +174,7 @@ type sdkClient interface {
 type upstreamCandidate struct {
 	client    sdkClient
 	transport string
+	query     url.Values // sent on every call to this interface
 }
 
 type clientGeneration struct {
@@ -685,7 +733,7 @@ func (m *Manager) Inspect(ctx context.Context, agentCardURL string, discoveryAut
 	}
 	card, capabilities, err := m.resolveCardForInspection(ctx, agentCardURL, discoveryAuth, upstreamCredentialID(agentCardURL, "discovery"))
 	if err != nil {
-		return InspectResponse{}, err
+		return InspectResponse{}, withAWSCredentialsDetail(err)
 	}
 	return inspectCard(card, capabilities), nil
 }
@@ -1049,9 +1097,18 @@ func (m *Manager) buildGeneration(ctx context.Context, reg *schemas.AgentRegistr
 		rightVersion := "v" + strings.TrimPrefix(string(right.ProtocolVersion), "v")
 		return semver.Compare(rightVersion, leftVersion)
 	})
+	cardURL, err := validatedHTTPURL(reg.AgentCardURL)
+	if err != nil {
+		httpClient.CloseIdleConnections()
+		return nil, err
+	}
 	var candidates []upstreamCandidate
 	var candidateErrors []error
 	for _, iface := range interfaces {
+		if reg.RuntimeAuth.UsesAWSSigV4() && iface.ProtocolBinding == a2a.TransportProtocolGRPC {
+			candidateErrors = append(candidateErrors, errors.New("aws_sigv4 request authentication does not support GRPC interfaces; the agent card must offer JSONRPC or HTTP+JSON"))
+			continue
+		}
 		endpoint, parseErr := runtimeInterfaceURL(iface.URL)
 		if parseErr != nil || !permitsCredentialOrigin(reg.AgentCardURL, reg.CredentialOrigins, endpoint) {
 			candidateErrors = append(candidateErrors, gatewayPolicyError("upstream runtime origin is not permitted by credential_origins"))
@@ -1105,7 +1162,7 @@ func (m *Manager) buildGeneration(ctx context.Context, reg *schemas.AgentRegistr
 			candidateErrors = append(candidateErrors, clientErr)
 			continue
 		}
-		candidates = append(candidates, upstreamCandidate{client: client, transport: selectedTransport})
+		candidates = append(candidates, upstreamCandidate{client: client, transport: selectedTransport, query: upstreamQuery(cardURL, endpoint, iface.ProtocolBinding)})
 	}
 	if len(candidates) == 0 {
 		httpClient.CloseIdleConnections()
@@ -1121,13 +1178,45 @@ func (m *Manager) buildGeneration(ctx context.Context, reg *schemas.AgentRegistr
 	generation.networkPolicy = &policy
 	generation.closeHTTP = httpClient.CloseIdleConnections
 	transport := httpClient.Transport.(*credentialTransport)
-	cardURL, _ := validatedHTTPURL(reg.AgentCardURL)
 	defaultOrigin := canonicalOrigin(cardURL)
 	transport.allowedOrigin = func(target *url.URL) bool {
 		origin := canonicalOrigin(target)
 		return origin == defaultOrigin || slices.Contains(reg.CredentialOrigins, origin)
 	}
 	return generation, nil
+}
+
+// upstreamQuery returns the query parameters to attach to every call to endpoint.
+// An agent registered as https://host/card?qualifier=prod expects the same
+// parameters on its calls, but only on the card's own origin: another host must
+// not receive them. A value the interface sets itself wins. The SDK keeps the
+// interface's own query for JSON-RPC and drops it for HTTP+JSON, so only the
+// latter needs it attached here.
+func upstreamQuery(cardURL, endpoint *url.URL, binding a2a.TransportProtocol) url.Values {
+	if binding == a2a.TransportProtocolGRPC || (cardURL.RawQuery == "" && endpoint.RawQuery == "") {
+		return nil
+	}
+	own := endpoint.Query()
+	query := url.Values{}
+	if binding == a2a.TransportProtocolHTTPJSON {
+		maps.Copy(query, own)
+	}
+	if canonicalOrigin(cardURL) == canonicalOrigin(endpoint) {
+		for name, values := range cardURL.Query() {
+			if !own.Has(name) {
+				query[name] = values
+			}
+		}
+	}
+	return query
+}
+
+// withUpstreamQuery attaches the candidate's query parameters to an upstream call.
+func withUpstreamQuery(ctx context.Context, query url.Values) context.Context {
+	if len(query) == 0 {
+		return ctx
+	}
+	return a2aclient.AttachHTTPQueryParams(ctx, query)
 }
 
 // acquire returns a lease on a usable client generation, lazily building one on
@@ -1621,6 +1710,14 @@ func (m *Manager) clientFor(auth *schemas.UpstreamAuth, headers http.Header, fol
 
 // clientForContext builds a credentialed client under the caller's destination policy.
 func (m *Manager) clientForContext(ctx context.Context, auth *schemas.UpstreamAuth, headers http.Header, followRedirects bool) (*http.Client, error) {
+	// A stored registration is not validated again when it is loaded. If its role
+	// reference no longer resolves, signing would fall back to Bifrost's own identity.
+	if err := validateAWSSigV4Auth(auth); err != nil {
+		if m.logger != nil {
+			m.logger.Warn("agent request was not sent: aws_sigv4 settings are not valid: %v", err)
+		}
+		return nil, &awsCredentialsError{cause: err}
+	}
 	policy, err := m.outboundPolicy(ctx)
 	if err != nil {
 		return nil, err
@@ -1641,7 +1738,13 @@ func (m *Manager) clientForContext(ctx context.Context, auth *schemas.UpstreamAu
 	} else if auth != nil && auth.TLS != nil {
 		return nil, errors.New("upstream TLS configuration requires an *http.Transport")
 	}
-	client.Transport = &credentialTransport{base: base, headers: headers, networkPolicy: policy, policyValid: func() bool { return m.policyCurrent(policy) }}
+	if auth.UsesAWSSigV4() {
+		// Only the signing transport is used: this client keeps its own redirect rules,
+		// and a redirect it follows is signed again. x-bf-vk is there only when an
+		// administrator configured or forwarded it.
+		base = awsauth.NewAWSSigV4Transport(base, auth.AWSSigV4, "x-bf-vk")
+	}
+	client.Transport = &credentialTransport{base: base, headers: headers, networkPolicy: policy, policyValid: func() bool { return m.policyCurrent(policy) }, logger: m.logger, awsSigned: auth != nil && auth.Type == schemas.MCPAuthTypeAWSSigV4}
 	if !followRedirects {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	} else {
@@ -1671,8 +1774,15 @@ func (m *Manager) resolveAuthHeaders(ctx context.Context, auth *schemas.Upstream
 	for name, value := range authHeaders(auth) {
 		headers.Set(name, value.GetValue())
 	}
-	if auth == nil || auth.Type == "" || auth.Type == schemas.MCPAuthTypeNone || auth.Type == schemas.MCPAuthTypeHeaders {
+	if auth == nil {
 		return headers, nil
+	}
+	switch auth.Type {
+	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeAWSSigV4: // the transport adds the SigV4 signature
+		return headers, nil
+	case schemas.MCPAuthTypeOauth:
+	default:
+		return nil, unsupportedAuthTypeError(auth.Type)
 	}
 	token, err := m.oauthAccessToken(ctx, credentialID, auth)
 	if err != nil {
@@ -1934,7 +2044,57 @@ func ValidateRegistration(reg *schemas.AgentRegistration) error {
 	if _, err := ValidateCredentialOrigins(reg.CredentialOrigins); err != nil {
 		return invalidRegistrationError(err)
 	}
+	if err := validateAWSSigV4Forwarding(reg.RuntimeAuth, reg.ForwardAcceptedCredential, reg.ForwardAcceptedCredentialOverridesAuth); err != nil {
+		return invalidRegistrationError(err)
+	}
 	return nil
+}
+
+// ValidateAWSSigV4 checks the aws_sigv4 settings of a registration, and passes
+// one that does not use them. The config.json loader calls it because it stores
+// registrations without going through Create.
+func ValidateAWSSigV4(reg *schemas.AgentRegistration) error {
+	for _, auth := range []*schemas.UpstreamAuth{reg.DiscoveryAuth, reg.RuntimeAuth} {
+		if err := validateAWSSigV4Auth(auth); err != nil {
+			return err
+		}
+	}
+	return validateAWSSigV4Forwarding(reg.RuntimeAuth, reg.ForwardAcceptedCredential, reg.ForwardAcceptedCredentialOverridesAuth)
+}
+
+func validateAWSSigV4Auth(auth *schemas.UpstreamAuth) error {
+	if !auth.UsesAWSSigV4() {
+		if auth != nil && auth.AWSSigV4 != nil {
+			return errors.New("aws_sigv4 can only be set for the aws_sigv4 upstream auth type")
+		}
+		return nil
+	}
+	if err := auth.AWSSigV4.Validate(); err != nil {
+		return err
+	}
+	if err := schemas.CheckAWSSigV4Headers(auth.Headers, nil); err != nil {
+		return err
+	}
+	for name := range auth.Headers {
+		// Signing drops the other x-bf-* headers, so one configured here would never arrive.
+		if lower := strings.ToLower(strings.TrimSpace(name)); strings.HasPrefix(lower, awsauth.InternalHeaderPrefix) && lower != "x-bf-vk" {
+			return fmt.Errorf("header %q cannot be sent with aws_sigv4 upstream auth", name)
+		}
+	}
+	return nil
+}
+
+// validateAWSSigV4Forwarding refuses the one forwarding mode a signed agent cannot
+// honor: the signature always owns the Authorization header.
+func validateAWSSigV4Forwarding(runtimeAuth *schemas.UpstreamAuth, forward, overridesAuth bool) error {
+	if runtimeAuth.UsesAWSSigV4() && forward && overridesAuth {
+		return errors.New("forward_accepted_credential_overrides_auth cannot be used with aws_sigv4 runtime_auth")
+	}
+	return nil
+}
+
+func unsupportedAuthTypeError(authType schemas.MCPAuthType) error {
+	return fmt.Errorf("unsupported Agent Gateway upstream auth type %q; supported types are none, headers, oauth, and aws_sigv4", authType)
 }
 
 // validateUpstreamAuth checks the shape of auth, what the record holds and every node reads alike: a
@@ -1947,9 +2107,12 @@ func validateUpstreamAuth(auth *schemas.UpstreamAuth) error {
 		return nil
 	}
 	switch auth.Type {
-	case schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeOauth:
+	case schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeAWSSigV4:
 	default:
-		return fmt.Errorf("unsupported Agent Gateway upstream auth type %q; supported types are none, headers, and oauth", auth.Type)
+		return unsupportedAuthTypeError(auth.Type)
+	}
+	if err := validateAWSSigV4Auth(auth); err != nil {
+		return err
 	}
 	seenSchemes := make(map[string]struct{}, len(auth.SecuritySchemes))
 	for _, scheme := range auth.SecuritySchemes {
@@ -2020,6 +2183,8 @@ type credentialTransport struct {
 	policyValid   func() bool
 	allowedOrigin func(*url.URL) bool
 	acceptAny2xx  bool // only set by fetchOAuthAccessToken; A2A clients keep 200-only
+	awsSigned     bool
+	logger        schemas.Logger
 }
 
 func (t *credentialTransport) acceptsStatus(code int) bool {
@@ -2068,8 +2233,22 @@ func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 	}
 	resp, err := t.base.RoundTrip(clone)
+	if err != nil && errors.Is(err, awsauth.ErrAWSSigV4Credentials) {
+		if t.logger != nil {
+			t.logger.Warn("agent request to %s was not sent: %v", clone.URL.Host, err)
+		}
+		return nil, &awsCredentialsError{cause: err}
+	}
 	if capture != nil && resp != nil && resp.Body != nil {
 		resp.Body = &captureReadCloser{ReadCloser: resp.Body, capture: capture, expected: resp.ContentLength}
+	}
+	if err == nil && t.awsSigned && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && isHTTPJSONErrorResponse(clone, resp) {
+		if refusal := takeAWSRefusal(resp); refusal != "" {
+			if t.logger != nil {
+				t.logger.Warn("AWS refused the agent request to %s: %s", clone.URL.Host, refusal)
+			}
+			return nil, &upstreamHTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
+		}
 	}
 	if err == nil && resp != nil && !t.acceptsStatus(resp.StatusCode) && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
 		if capture != nil {
@@ -2106,6 +2285,25 @@ func isHTTPJSONErrorResponse(req *http.Request, resp *http.Response) bool {
 	}
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	return err == nil && (mediaType == "application/json" || mediaType == "application/a2a+json")
+}
+
+// takeAWSRefusal returns the body of a refusal that AWS wrote instead of the agent,
+// and closes it: it names Bifrost's AWS identity, which callers must not see. An A2A
+// error, recognized by its error object, is left for the SDK to decode.
+func takeAWSRefusal(resp *http.Response) string {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxWrappedStreamErrorBody))
+	if gjson.GetBytes(body, "error").IsObject() {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		return ""
+	}
+	_ = resp.Body.Close()
+	if len(body) == 0 {
+		return "empty response"
+	}
+	return bounded(string(body))
 }
 
 // maxWrappedStreamErrorBody bounds how much of an upstream JSON error reply is
@@ -2354,7 +2552,7 @@ func (h *proxyRequestHandler) validateExtensions(ctx context.Context, payload an
 	}
 	lease, err := h.runtime.acquire(ctx, h.manager)
 	if err != nil {
-		return err
+		return callerError(err)
 	}
 	defer lease.release()
 
@@ -2458,10 +2656,18 @@ func upstreamServiceParams(ctx context.Context, managed http.Header) http.Header
 	// an agent without streaming support makes the server emit SSE to a JSON
 	// decoder.
 	requestHeaders.Del("Accept")
-	return sanitizeUpstreamHeaders(requestHeaders, managed)
+	params := sanitizeUpstreamHeaders(requestHeaders, managed)
+	// The SDK transport also sets its own Content-Type, and adds rather than
+	// replaces, so a forwarded or configured copy would be sent twice.
+	params.Del("Content-Type")
+	return params
 }
 
 func provesNoDelivery(err error) bool {
+	var credentialsErr *awsCredentialsError
+	if errors.As(err, &credentialsErr) {
+		return false // Every candidate signs with the same credentials.
+	}
 	var opErr *net.OpError
 	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
@@ -2482,6 +2688,10 @@ func retryableEndpointFailure(err error) bool {
 func interfaceFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	var credentialsErr *awsCredentialsError
+	if errors.As(err, &credentialsErr) {
+		return false // The request was never sent, so the interface is not at fault.
 	}
 	if errors.Is(err, a2a.ErrMethodNotFound) {
 		return true
@@ -2547,8 +2757,8 @@ func forwardUpstream[T any](
 		lease, leaseErr := h.runtime.acquire(gateCtx, h.manager)
 		if leaseErr != nil {
 			endPhaseSpan(prep)
-			opErr = leaseErr
-			return nil, leaseErr
+			opErr = callerError(leaseErr)
+			return nil, opErr
 		}
 		generation := lease.generation
 		candidateCount := len(generation.candidates)
@@ -2571,7 +2781,7 @@ func forwardUpstream[T any](
 					return zero, nil, authErr
 				}
 				callStart := time.Now()
-				value, callErr := call(upstreamCtx, lease.candidate.client)
+				value, callErr := call(withUpstreamQuery(upstreamCtx, lease.candidate.query), lease.candidate.client)
 				// Push config mutations measure their SDK calls separately because the
 				// callback also persists local state. Other calls accumulate their full
 				// upstream duration here, including each retry.
@@ -2597,8 +2807,8 @@ func forwardUpstream[T any](
 						continue
 					}
 				}
-				opErr = callErr
-				return nil, callErr
+				opErr = callerError(callErr)
+				return nil, opErr
 			}
 			result = value
 			// a2a.encode covers the response describe plus the re-encode of the
@@ -2726,9 +2936,9 @@ func forwardUpstreamStream(ctx context.Context, h *proxyRequestHandler, envelope
 			lease, leaseErr := h.runtime.acquire(gateCtx, h.manager)
 			if leaseErr != nil {
 				endPhaseSpan(prep)
-				opErr = leaseErr
-				consumerStopped = !yield(nil, leaseErr)
-				return nil, leaseErr
+				opErr = callerError(leaseErr)
+				consumerStopped = !yield(nil, opErr)
+				return nil, opErr
 			}
 			defer lease.release()
 			gateCtx.SetValue(schemas.BifrostContextKeyA2AUpstreamTransport, lease.candidate.transport)
@@ -2751,9 +2961,10 @@ func forwardUpstreamStream(ctx context.Context, h *proxyRequestHandler, envelope
 			// time spent inside the loop body (yielding downstream, observing
 			// events) is Bifrost/downstream work and is excluded.
 			pullStart := time.Now()
-			for event, eventErr := range call(upstreamCtx, lease.candidate.client) {
+			for event, eventErr := range call(withUpstreamQuery(upstreamCtx, lease.candidate.query), lease.candidate.client) {
 				schemas.AddUpstreamLatency(gateCtx, time.Since(pullStart))
 				if eventErr != nil {
+					eventErr = callerError(eventErr)
 					streamErr = eventErr
 				}
 				if !yield(event, eventErr) {
