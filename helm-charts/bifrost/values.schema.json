@@ -5753,6 +5753,10 @@
                       "connectionString": false
                     }
                   }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "r2" } }, "required": ["type"] },
+                  "then": { "properties": { "endpoint": { "$ref": "#/$defs/r2Endpoint" } } }
                 }
               ]
             }
@@ -6501,6 +6505,10 @@
                   "then": {
                     "properties": { "bucket": { "type": "string" }, "endpoint": { "type": "string" }, "connectionString": false, "connectionStringKey": false }
                   }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "r2" } }, "required": ["type"] },
+                  "then": { "properties": { "endpoint": { "$ref": "#/$defs/r2Endpoint" } } }
                 },
                 {
                   "if": {
@@ -9024,6 +9032,11 @@
         "relay_name"
       ],
       "additionalProperties": false
+    },
+    "r2Endpoint": {
+      "description": "R2 S3 API endpoint: an HTTPS URL with no credentials, path, query or fragment (https://<account_id>.r2.cloudflarestorage.com), or an env.VAR_NAME reference",
+      "type": "string",
+      "pattern": "^(env\\.[A-Za-z_][A-Za-z0-9_]*|https://[^/?#@\\s]+/?)$"
     },
     "azureStorageSecret": {
       "description": "A nonempty literal, env.VAR_NAME reference, or structured secret reference",
