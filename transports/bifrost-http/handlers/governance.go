@@ -6435,7 +6435,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if ext != nil {
-			// AP-managed VK: surface the AP's governance verbatim in place of the VK's own
+			// AP-managed VK: surface the AP's governance in place of the VK's own
 			// untracked mirror rows. Empty budgets / nil rate limit mean the AP has none.
 			budgetRows = ext.Budgets
 			rateLimit = ext.RateLimit
