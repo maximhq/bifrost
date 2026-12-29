@@ -405503,10 +405503,10 @@
                 "exec": [
                   "pm.test('a request without an Origin gets no CORS headers', function () {",
                   "  var cors = pm.response.headers.all().map(function (h) { return h.key.toLowerCase(); }).filter(function (k) { return k.indexOf('access-control-') === 0; });",
-                  "  pm.expect(cors, 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.eql([]);",
+                  "  pm.expect(cors, 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.eql([]);",
                   "});",
                   "pm.test('caches still keep a copy per Origin', function () {",
-                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.include('origin');",
+                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.include('origin');",
                   "});"
                 ]
               }
@@ -405528,8 +405528,8 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('a cross-origin request is allowed', function () {",
-                  "  pm.expect(pm.response.headers.get('Access-Control-Allow-Origin'), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.be.oneOf(['http://localhost:3000', '*']);",
-                  "  pm.expect(pm.response.headers.get('Access-Control-Expose-Headers'), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(pm.response.headers.get('Access-Control-Allow-Origin'), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.be.oneOf(['http://localhost:3000', '*']);",
+                  "  pm.expect(pm.response.headers.get('Access-Control-Expose-Headers'), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
                   "});"
                 ]
               }
