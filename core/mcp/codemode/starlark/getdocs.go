@@ -71,6 +71,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// every server the caller sees, and code mode is checked only for the server they name.
 	var matchedClientName string
 	var matchedTool *schemas.ChatTool
+	var matchedTools []schemas.ChatTool // the matched tool alone, sharing the client's slice
 	toolNames := toolNameCache{}
 	requestedServer := serverName
 	match := func(servers []string) *schemas.ChatMessage {
@@ -94,6 +95,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 		for _, candidate := range toolCandidates {
 			if i := findToolReference(tools, server, candidate, clientName); i >= 0 {
 				matchedTool = &tools[i]
+				matchedTools = tools[i : i+1 : i+1]
 				break
 			}
 		}
@@ -141,7 +143,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	}
 
 	// Generate detailed documentation using generateTypeDefinitions
-	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	docContent := generateTypeDefinitions(matchedClientName, matchedTools, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 
 	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(docContent, "\n"), "python"), false), nil
 }

@@ -42,7 +42,7 @@ func (s *StarlarkCodeMode) serverInstructionsComment(ctx context.Context, client
 }
 
 // jsonModuleShadowed reports whether a code mode server is bound as "json", which keeps the
-// sandbox's json module out of a script's reach (see runSandbox).
+// sandbox's json module out of a script's reach (see runStarlark).
 func (s *StarlarkCodeMode) jsonModuleShadowed(ctx context.Context, toolsPerClient map[string][]schemas.ChatTool) bool {
 	if len(toolsPerClient["json"]) == 0 {
 		return false
