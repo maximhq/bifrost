@@ -3455,6 +3455,80 @@ func TestGetVirtualKeyQuota_ReportsNextResets(t *testing.T) {
 	assert.True(t, isNext(resp.RateLimits[0].RequestNextReset, nextMonday), "rate_limits request_next_reset: %v", resp.RateLimits[0].RequestNextReset)
 }
 
+// TestGetVirtualKeyQuota_ExternalResolverCalendarAligned verifies that a key governed by
+// an access profile reports the profile's calendar_aligned, not its own, so the flag agrees
+// with the next resets of the budgets and rate limits the resolver supplies.
+func TestGetVirtualKeyQuota_ExternalResolverCalendarAligned(t *testing.T) {
+	SetLogger(&mockLogger{})
+	active, tokenMax, month := true, int64(1000), "1M"
+	created := time.Now().UTC().Add(-time.Hour)
+	for _, tc := range []struct {
+		name          string
+		own, governed bool
+	}{
+		{name: "profile aligned, key rolling", own: false, governed: true},
+		{name: "profile rolling, key aligned", own: true, governed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rateLimit := configstoreTables.TableRateLimit{
+				ID: "ap-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &month,
+				TokenLastReset: created, CreatedAt: created, IsCalendarAligned: tc.governed,
+			}
+			h := &GovernanceHandler{
+				configStore: &mockQuotaConfigStore{
+					vk: &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "Managed", IsActive: &active, CalendarAligned: tc.own},
+				},
+				externalQuotaBudgetResolver: func(_ context.Context, _ *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error) {
+					return &ExternalQuotaBudgetResult{
+						Budgets: []SourcedBudget{{TableBudget: configstoreTables.TableBudget{
+							ID: "ap-b", MaxLimit: 500, ResetDuration: month, LastReset: created, CreatedAt: created, IsCalendarAligned: tc.governed,
+						}}},
+						RateLimit:       &rateLimit,
+						RateLimits:      []SourcedRateLimit{{TableRateLimit: rateLimit}},
+						Managed:         true,
+						CalendarAligned: tc.governed,
+					}, nil
+				},
+			}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
+			before := time.Now().UTC()
+			h.getVirtualKeyQuota(ctx)
+			after := time.Now().UTC()
+			require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+			var resp struct {
+				CalendarAligned bool             `json:"calendar_aligned"`
+				Budgets         []quotaBudget    `json:"budgets"`
+				RateLimit       *quotaRateLimit  `json:"rate_limit"`
+				RateLimits      []quotaRateLimit `json:"rate_limits"`
+			}
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+			assert.Equal(t, tc.governed, resp.CalendarAligned)
+			require.Len(t, resp.Budgets, 1)
+			require.NotNil(t, resp.RateLimit)
+			require.Len(t, resp.RateLimits, 1)
+
+			// Aligned: the first of next month, seen from either side of the call. Rolling: 30 days after creation.
+			want := []time.Time{created.Add(30 * 24 * time.Hour)}
+			if tc.governed {
+				want = []time.Time{
+					time.Date(before.Year(), before.Month()+1, 1, 0, 0, 0, 0, time.UTC),
+					time.Date(after.Year(), after.Month()+1, 1, 0, 0, 0, 0, time.UTC),
+				}
+			}
+			for field, got := range map[string]*time.Time{
+				"budgets next_reset":           resp.Budgets[0].NextReset,
+				"rate_limit token_next_reset":  resp.RateLimit.TokenNextReset,
+				"rate_limits token_next_reset": resp.RateLimits[0].TokenNextReset,
+			} {
+				require.NotNil(t, got, field)
+				assert.True(t, got.Equal(want[0]) || got.Equal(want[len(want)-1]), "%s = %v, want %v", field, got, want)
+			}
+		})
+	}
+}
+
 // TestGetVirtualKeys_PaginatedEndpoint_ResponseShape verifies the JSON response
 // from the paginated virtual keys endpoint contains all expected fields.
 func TestGetVirtualKeys_PaginatedEndpoint_ResponseShape(t *testing.T) {

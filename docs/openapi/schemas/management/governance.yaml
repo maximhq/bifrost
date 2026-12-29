@@ -1123,8 +1123,9 @@ VirtualKeyQuotaResponse:
     calendar_aligned:
       type: boolean
       description: >
-        The virtual key's `calendar_aligned` setting: whether its `1d`, `1w`, `1M`, `1Q` and `1Y`
-        windows reset on calendar boundaries (UTC) instead of on a rolling schedule. The
+        The virtual key's `calendar_aligned` setting, or that of the access profile that manages
+        the key: whether its `1d`, `1w`, `1M`, `1Q` and `1Y` windows reset on calendar boundaries
+        (UTC) instead of on a rolling schedule. The
         `next_reset` fields already apply the alignment of whatever governs each window.
     budgets:
       type: [array, 'null']

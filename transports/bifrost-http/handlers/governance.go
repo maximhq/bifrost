@@ -6357,6 +6357,8 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		if ext != nil {
 			// AP-managed VK: surface the AP's governance verbatim in place of the VK's own
 			// untracked mirror rows. Empty budgets / nil rate limit mean the AP has none.
+			// calendar_aligned follows them, as in applyExternalQuotaBudgets.
+			vk.CalendarAligned = ext.CalendarAligned
 			budgetRows = ext.Budgets
 			rateLimit = ext.RateLimit
 			rateLimits = ext.RateLimits
