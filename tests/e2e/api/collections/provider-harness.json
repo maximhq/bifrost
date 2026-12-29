@@ -405562,9 +405562,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('the answer is plain and varies by encoding', function () {",
-                  "  pm.expect(pm.response.headers.get('Content-Encoding'), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.be.oneOf([null, undefined]);",
-                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.include('accept-encoding');",
-                  "  pm.expect(pm.response.text().length, 'the answer has to be large enough to compress').to.be.at.least(1024);",
+                  "  pm.expect(pm.response.headers.get('Content-Encoding'), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.be.oneOf([null, undefined]);",
+                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.include('accept-encoding');",
+                  "  pm.expect(pm.response.text().length, 'the answer has to be large enough to compress: ' + pm.response.text()).to.be.at.least(1024);",
                   "});",
                   "pm.collectionVariables.set('apiGzipPlain', pm.response.text());"
                 ]
@@ -405592,8 +405592,8 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('the answer is gzipped and varies by encoding', function () {",
-                  "  pm.expect(pm.response.headers.get('Content-Encoding'), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.eql('gzip');",
-                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject())).to.include('accept-encoding');",
+                  "  pm.expect(pm.response.headers.get('Content-Encoding'), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.eql('gzip');",
+                  "  pm.expect((pm.response.headers.get('Vary') || '').toLowerCase().split(/\\s*,\\s*/), 'headers: ' + JSON.stringify(pm.response.headers.toObject()) + ' body: ' + pm.response.text()).to.include('accept-encoding');",
                   "});",
                   "pm.test('it decodes to the plain answer', function () {",
                   "  var plain = pm.collectionVariables.get('apiGzipPlain');",
