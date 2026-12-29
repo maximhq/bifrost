@@ -8243,6 +8243,9 @@ func TestMigrationAddTargetTablesPrimaryKey_UnusableIDColumn(t *testing.T) {
 			"sqlite":   "cdc_id integer PRIMARY KEY AUTOINCREMENT, id text DEFAULT (lower(hex(randomblob(16))))",
 			"postgres": "cdc_id BIGSERIAL PRIMARY KEY, id text DEFAULT gen_random_uuid()::text",
 		}},
+		{"descending integer primary key", map[string]string{
+			"sqlite": "id integer PRIMARY KEY DESC",
+		}},
 		{"integer id nothing generates", map[string]string{
 			"sqlite":   "cdc_id integer PRIMARY KEY AUTOINCREMENT, id integer",
 			"postgres": "cdc_id BIGSERIAL PRIMARY KEY, id bigint",
@@ -8251,6 +8254,9 @@ func TestMigrationAddTargetTablesPrimaryKey_UnusableIDColumn(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, d := range targetTablesMigrationDBs(t) {
+				if tc.columns[d.name] == "" {
+					continue
+				}
 				t.Run(d.name, func(t *testing.T) {
 					require.NoError(t, d.db.Exec("DROP TABLE model_router_targets").Error)
 					require.NoError(t, d.db.Exec("CREATE TABLE model_router_targets ("+tc.columns[d.name]+`, router_id varchar(64) NOT NULL,

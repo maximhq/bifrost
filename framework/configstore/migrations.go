@@ -19766,8 +19766,10 @@ func requireGeneratedID(tx *gorm.DB, table string) error {
 			FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() AND table_name = ? AND column_name = 'id'`
 	case "sqlite":
 		// A sole INTEGER PRIMARY KEY is the rowid, which SQLite fills in itself.
+		// A primary key that is not the rowid (DESC, for one) has its own index.
 		query = `SELECT lower(type) LIKE '%int%' AND (dflt_value IS NOT NULL OR (pk = 1 AND lower(type) = 'integer'
-			AND (SELECT COUNT(*) FROM pragma_table_info(t.table_name) WHERE pk > 0) = 1))
+			AND (SELECT COUNT(*) FROM pragma_table_info(t.table_name) WHERE pk > 0) = 1
+			AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.table_name) WHERE origin = 'pk')))
 			FROM (SELECT ? AS table_name) t, pragma_table_info(t.table_name) WHERE name = 'id'`
 	default:
 		return fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
