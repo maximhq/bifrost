@@ -30,9 +30,35 @@ export function getSupportedTimezones(): string[] {
 }
 export const TIMEZONE_STORAGE_KEY = "bifrost.timezone";
 
+// Charts ask for the zone several times per bucket, and each answer needs a new formatter, which is slow to build.
+// The answer is kept only until the current script has run: the operating system's zone can change while the page is open.
+let localTimezone: string | null = null;
+
 /** Returns the browser's local IANA timezone (e.g. "America/New_York"). */
 export function getLocalTimezone(): string {
-	return Intl.DateTimeFormat().resolvedOptions().timeZone;
+	if (localTimezone === null) {
+		localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+		queueMicrotask(() => {
+			localTimezone = null;
+		});
+	}
+	return localTimezone;
+}
+
+// The name Intl resolves each stored zone to, or null for one it does not know.
+const resolvedTimezones = new Map<string, string | null>();
+
+function resolveTimezone(name: string): string | null {
+	let resolved = resolvedTimezones.get(name);
+	if (resolved === undefined) {
+		try {
+			resolved = new Intl.DateTimeFormat(undefined, { timeZone: name }).resolvedOptions().timeZone;
+		} catch {
+			resolved = null;
+		}
+		resolvedTimezones.set(name, resolved);
+	}
+	return resolved;
 }
 
 /**
@@ -49,12 +75,7 @@ export function getLocalTimezone(): string {
 export function getPreferredTimezone(): string {
 	const stored = readStoredTimezone();
 	if (sessionTimezone && sessionTimezone.storedAtPick === stored) return sessionTimezone.zone;
-	try {
-		if (stored) return new Intl.DateTimeFormat(undefined, { timeZone: stored }).resolvedOptions().timeZone;
-	} catch {
-		// The stored value is not a timezone.
-	}
-	return getLocalTimezone();
+	return (stored && resolveTimezone(stored)) || getLocalTimezone();
 }
 
 function readStoredTimezone(): string | null {

@@ -104,7 +104,15 @@ export function DateTimePickerWithRange(props: DateTimePickerWithRangeProps) {
 	const [isOpen, setIsOpen] = React.useState<boolean>(false);
 	const [predefinedPeriod, setPredefinedPeriod] = React.useState<string | undefined>(props.predefinedPeriod);
 
-	const timezoneOptions = useMemo(() => (props.showTimezone ? buildTimezoneOptions(new Date()) : []), [props.showTimezone, activeTimezone]);
+	// Naming every timezone takes tens of milliseconds, so the list is built when the picker first opens. It is kept
+	// from then on, so it does not empty while the picker plays its closing animation.
+	const popoverOpen = props.open ?? isOpen;
+	const [listTimezones, setListTimezones] = React.useState(popoverOpen);
+	if (popoverOpen && !listTimezones) setListTimezones(true);
+	const timezoneOptions = useMemo(
+		() => (props.showTimezone && listTimezones ? buildTimezoneOptions(new Date()) : []),
+		[props.showTimezone, listTimezones, activeTimezone],
+	);
 
 	const disabledDateRange = useMemo(() => {
 		if (!props.disabledBefore && !props.disabledAfter) return undefined;
@@ -180,7 +188,7 @@ export function DateTimePickerWithRange(props: DateTimePickerWithRangeProps) {
 	return (
 		<div className={cn("grid gap-2", className)}>
 			<Popover
-				open={props.open !== undefined ? props.open : isOpen}
+				open={popoverOpen}
 				onOpenChange={(open) => {
 					setIsOpen(open);
 					props.onOpenChange && props.onOpenChange(open);
