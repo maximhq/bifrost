@@ -1307,7 +1307,7 @@ func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*sche
 			if item.Content != nil {
 				for j := range item.Content.ContentBlocks {
 					block := &item.Content.ContentBlocks[j]
-					if block.Text == nil || *block.Text == "" {
+					if text := wsResponsesContentText(block); text == nil || *text == "" {
 						continue
 					}
 					deltaType := schemas.ResponsesStreamResponseTypeOutputTextDelta
@@ -1325,11 +1325,11 @@ func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*sche
 						}),
 						next(&schemas.BifrostResponsesStreamResponse{
 							Type: deltaType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
-							ItemID: item.ID, Delta: block.Text,
+							ItemID: item.ID, Delta: wsResponsesContentText(block),
 						}),
 						next(&schemas.BifrostResponsesStreamResponse{
 							Type: doneType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
-							ItemID: item.ID, Text: block.Text, Refusal: block.Text,
+							ItemID: item.ID, Text: wsResponsesContentText(block), Refusal: wsResponsesContentText(block),
 						}),
 						next(&schemas.BifrostResponsesStreamResponse{
 							Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(i),
@@ -1338,15 +1338,15 @@ func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*sche
 					)
 				}
 			}
-			if item.ResponsesToolMessage != nil && item.Arguments != nil && *item.Arguments != "" {
+			if item.ResponsesToolMessage != nil && wsResponsesToolPayload(item) != nil {
 				events = append(events,
 					next(&schemas.BifrostResponsesStreamResponse{
-						Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
-						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Delta: item.Arguments,
+						Type:        wsResponsesToolDeltaType(item),
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Delta: wsResponsesToolPayload(item),
 					}),
 					next(&schemas.BifrostResponsesStreamResponse{
-						Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
-						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: item.Arguments,
+						Type:        wsResponsesToolDoneType(item),
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: wsResponsesToolArguments(item), Input: wsResponsesToolInput(item),
 					}),
 				)
 			}
@@ -1370,7 +1370,7 @@ func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*sche
 	return append(events, next(&schemas.BifrostResponsesStreamResponse{Type: terminal, Response: resp}))
 }
 
-// executeHTTPBridge runs the response through the existing streaming inference pipeline.
+// executeHTTPBridge runs the response through the existing streaming inference pipeline. Buffered trade-off: MCP-injection turns run non-streaming (below), so the client sees no incremental output until the turn completes; that latency buys agent-loop tool execution, while other turns keep streaming.
 func (h *WSResponsesHandler) executeHTTPBridge(
 	session *bfws.Session,
 	ctx *schemas.BifrostContext,
@@ -1397,7 +1397,7 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 			return
 		}
 		for _, event := range synthesizeWSResponsesEvents(resp) {
-			chunkJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{
+		chunkJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{
 				BifrostResponsesStreamResponse: event,
 			})
 			if err != nil {
@@ -1595,4 +1595,81 @@ func (e *simpleError) Error() string {
 // changes while the connection stays open.
 func recordUpstreamProcessingRegion(ctx *schemas.BifrostContext, provider any) {
 	ctx.SetValue(schemas.BifrostContextKeyProcessingRegion, schemas.ProviderProcessingRegion(provider))
+}
+
+// wsResponsesContentText returns the payload a synthesized delta/done pair
+// carries for a content block: a refusal part stores it in Refusal, not Text.
+func wsResponsesContentText(block *schemas.ResponsesMessageContentBlock) *string {
+	if block.Type == schemas.ResponsesOutputMessageContentTypeRefusal {
+		if block.ResponsesOutputMessageContentRefusal == nil || block.Refusal == "" {
+			return nil
+		}
+		refusal := block.Refusal
+		return &refusal
+	}
+	return block.Text
+}
+
+func wsResponsesIsCustomToolCall(item schemas.ResponsesMessage) bool {
+	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeCustomToolCall
+}
+
+func wsResponsesIsMCPCall(item schemas.ResponsesMessage) bool {
+	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMCPCall
+}
+
+// wsResponsesToolPayload returns the tool payload streamed as delta/done:
+// Input for a custom_tool_call, Arguments for function and mcp_call items.
+func wsResponsesToolPayload(item schemas.ResponsesMessage) *string {
+	if wsResponsesIsCustomToolCall(item) {
+		if item.ResponsesToolMessage == nil || item.ResponsesCustomToolCall == nil || item.Input == "" {
+			return nil
+		}
+		input := item.Input
+		return &input
+	}
+	if item.ResponsesToolMessage == nil || item.Arguments == nil || *item.Arguments == "" {
+		return nil
+	}
+	return item.Arguments
+}
+
+// wsResponsesToolArguments is the done event's Arguments field, nil for a
+// custom_tool_call, whose done event carries Input instead.
+func wsResponsesToolArguments(item schemas.ResponsesMessage) *string {
+	if wsResponsesIsCustomToolCall(item) {
+		return nil
+	}
+	return wsResponsesToolPayload(item)
+}
+
+// wsResponsesToolInput is the done event's Input field, set only for a
+// custom_tool_call.
+func wsResponsesToolInput(item schemas.ResponsesMessage) *string {
+	if !wsResponsesIsCustomToolCall(item) {
+		return nil
+	}
+	return wsResponsesToolPayload(item)
+}
+
+func wsResponsesToolDeltaType(item schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
+	switch {
+	case wsResponsesIsCustomToolCall(item):
+		return schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+	case wsResponsesIsMCPCall(item):
+		return schemas.ResponsesStreamResponseTypeMCPCallArgumentsDelta
+	default:
+		return schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta
+	}
+}
+
+func wsResponsesToolDoneType(item schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
+	switch {
+	case wsResponsesIsCustomToolCall(item):
+		return schemas.ResponsesStreamResponseTypeCustomToolCallInputDone
+	case wsResponsesIsMCPCall(item):
+		return schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone
+	default:
+		return schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone
+	}
 }
