@@ -19,8 +19,22 @@ afterEach(() => {
 });
 
 describe("fetchWithBootRequests", () => {
-	const start = (response: Promise<Response>) => {
-		window.__bifrostBootRequests = { [CONFIG]: response };
+	const start = (response: Promise<Response>, controller = new AbortController()) => {
+		window.__bifrostBootRequests = { [CONFIG]: { response, controller } };
+	};
+	/** A started request that, like a real fetch, fails when its own signal aborts. */
+	const startPending = (body?: (signal: AbortSignal) => Response) => {
+		const controller = new AbortController();
+		const { signal } = controller;
+		const pending = new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+		pending.catch(() => {});
+		start(body ? Promise.resolve(body(signal)) : pending, controller);
+		return signal;
+	};
+	// A real fetch rejects when its request is already cancelled.
+	const cancellable = async (input: RequestInfo | URL) => {
+		(input as Request).signal.throwIfAborted();
+		return new Response("network");
 	};
 
 	it("answers the first matching GET with the started request, and the next from the network", async () => {
@@ -46,6 +60,40 @@ describe("fetchWithBootRequests", () => {
 	it("retries on the network when the started request failed", async () => {
 		start(Promise.reject(new TypeError("network error")));
 		expect(await (await fetchWithBootRequests(url(CONFIG))).text()).toBe("network");
+	});
+
+	it("cancels the started request with the caller's, while it waits for the answer", async () => {
+		vi.stubGlobal("fetch", vi.fn(cancellable));
+		const started = startPending();
+		const caller = new AbortController();
+		const response = fetchWithBootRequests(url(CONFIG), { signal: caller.signal });
+		caller.abort();
+		await expect(response).rejects.toMatchObject({ name: "AbortError" });
+		expect(started.aborted).toBe(true);
+	});
+
+	it("cancels the started request with the caller's, while it reads the body", async () => {
+		const started = startPending(
+			(signal) =>
+				new Response(
+					new ReadableStream({
+						start: (stream) => signal.addEventListener("abort", () => stream.error(signal.reason)),
+					}),
+				),
+		);
+		const caller = new AbortController();
+		const response = await fetchWithBootRequests(url(CONFIG), { signal: caller.signal });
+		const body = response.text();
+		caller.abort();
+		await expect(body).rejects.toMatchObject({ name: "AbortError" });
+		expect(started.aborted).toBe(true);
+	});
+
+	it("fails at once when the caller's request is already cancelled", async () => {
+		vi.stubGlobal("fetch", vi.fn(cancellable));
+		const started = startPending();
+		await expect(fetchWithBootRequests(url(CONFIG), { signal: AbortSignal.abort() })).rejects.toMatchObject({ name: "AbortError" });
+		expect(started.aborted).toBe(true);
 	});
 
 	it("drops the started requests once something is written", async () => {

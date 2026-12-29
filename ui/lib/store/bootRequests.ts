@@ -1,8 +1,13 @@
 declare global {
 	interface Window {
 		// Set by the script in index.html: GET requests it started, by URL path and query.
-		__bifrostBootRequests?: Record<string, Promise<Response>>;
+		__bifrostBootRequests?: Record<string, BootRequest>;
 	}
+}
+
+interface BootRequest {
+	response: Promise<Response>;
+	controller: AbortController;
 }
 
 /**
@@ -26,5 +31,10 @@ export async function fetchWithBootRequests(input: RequestInfo | URL, init?: Req
 	if (!started || [...request.headers.keys()].some((name) => name.startsWith("x-bifrost-"))) return fetch(request);
 
 	delete pending[pathname + search];
-	return started.catch(() => fetch(request));
+	// Cancelling the caller's request cancels the started one, while it waits for the answer or reads its body.
+	const abort = () => started.controller.abort(request.signal.reason);
+	if (request.signal.aborted) abort();
+	else request.signal.addEventListener("abort", abort, { once: true });
+	// After a cancellation this rejects at once, because the request's signal is already aborted.
+	return started.response.catch(() => fetch(request));
 }

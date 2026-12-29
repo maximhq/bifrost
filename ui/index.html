@@ -33,9 +33,11 @@
 				// These workspace pages are also open to visitors without a session and may not need the config.
 				if (!/^\/workspace(\/|$)/.test(p) || /^\/workspace\/(mcp-sessions\/auth|mcp-registry\/oauth-callback)/.test(p)) return;
 				function get(u) {
-					r[b + u] = fetch(b + u, { credentials: "include" });
+					var c = new AbortController(),
+						f = fetch(b + u, { credentials: "include", signal: c.signal });
 					// The API layer handles a failure. This only keeps it from being reported as unhandled before then.
-					r[b + u].catch(function () {});
+					f.catch(function () {});
+					r[b + u] = { response: f, controller: c };
 				}
 				get("/api/config?from_db=false");
 				if (/^\/workspace\/(providers|model-catalog)\/?$/.test(p)) get("/api/providers");
