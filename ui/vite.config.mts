@@ -20,7 +20,8 @@ function uiDevPort(raw: string | undefined): number {
 	return port >= 1 && port <= 65535 ? port : 3000;
 }
 
-// Built on the first module the bundler asks about, when the module graph is complete.
+// Built on the first module the bundler asks about, when the module graph is complete. Each build starts
+// without one, so a rebuild under --watch reads the new graph.
 let sharedChunkGroup: ReturnType<typeof chunkGroupOf> | undefined;
 function sharedChunkName(id: string, context: { getModuleInfo: GetModule }) {
 	sharedChunkGroup ??= chunkGroupOf(path.resolve(__dirname, "app/main.tsx"), (moduleId) => context.getModuleInfo(moduleId));
@@ -45,6 +46,12 @@ export default defineConfig({
 		}),
 		react(),
 		tailwindcss(),
+		{
+			name: "reset-shared-chunk-groups",
+			buildStart() {
+				sharedChunkGroup = undefined;
+			},
+		},
 		{
 			name: "hoist-built-url-base-path",
 			enforce: "post",

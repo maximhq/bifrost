@@ -28,10 +28,14 @@ export function staticClosure(root: string, getModule: GetModule): Set<string> {
  *
  * On its own, the bundler makes one chunk per distinct set of pages that share a module. That cut the
  * shell into more than 130 files, most under 2 KB, and an HTTP/1.1 browser fetches six at a time.
- * No page downloads code it did not need before: both groups hold only what their pages already loaded.
+ *
+ * Both groups hold what their pages already loaded, plus every lucide-react icon the UI uses: importing
+ * one icon reaches the package's index, which imports them all. That adds 4-5 KB (Brotli) to a page.
+ * Leaving icons to the bundler saves those, but adds 5 to 11 small files to each dashboard page.
  */
 export function chunkGroupOf(mainId: string, getModule: GetModule): (id: string) => "entry" | "shell" | null {
-	const entry = staticClosure(mainId, getModule);
+	// Module ids have forward slashes on every platform. A path built on Windows does not.
+	const entry = staticClosure(mainId.replaceAll("\\", "/"), getModule);
 	const layout = [...entry].flatMap((id) => getModule(id)?.dynamicallyImportedIds ?? []).find((id) => WORKSPACE_LAYOUT.test(id));
 	if (!layout) throw new Error("chunk groups: the workspace layout is not reachable from the entry, update WORKSPACE_LAYOUT");
 	const shell = staticClosure(layout, getModule);

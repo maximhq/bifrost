@@ -37,6 +37,14 @@ describe("chunkGroupOf", () => {
 		for (const id of ["logsPage", "table", "onboarding"]) expect(groupOf(id)).toBeNull();
 	});
 
+	it("finds the entry from a Windows path", () => {
+		const windows = chunkGroupOf(
+			"C:\\ui\\app\\main.tsx",
+			graph({ "C:/ui/app/main.tsx": [["react"], [LAYOUT]], react: [[]], [LAYOUT]: [[]] }),
+		);
+		expect(windows("react")).toBe("entry");
+	});
+
 	it("fails the build when the workspace layout cannot be found, instead of dropping the shell chunk", () => {
 		expect(() => chunkGroupOf("main", graph({ main: [[]] }))).toThrow(/workspace layout/);
 	});
