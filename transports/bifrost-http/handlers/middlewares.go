@@ -603,7 +603,8 @@ func (c *CorsMiddleware) Middleware() schemas.BifrostHTTPMiddleware {
 }
 
 // applyHeaders sets the CORS response headers for the request origin and reports
-// whether the origin is allowed. RecoveryMiddleware re-applies them after
+// whether the origin is allowed. A request without an Origin header gets only Vary.
+// RecoveryMiddleware re-applies them after
 // resetting a panicked response.
 func (c *CorsMiddleware) applyHeaders(ctx *fasthttp.RequestCtx, cfg *corsMiddlewareConfig) bool {
 	origin := string(ctx.Request.Header.Peek("Origin"))
@@ -614,6 +615,15 @@ func (c *CorsMiddleware) applyHeaders(ctx *fasthttp.RequestCtx, cfg *corsMiddlew
 		isLocalhostOrigin(origin) ||
 		slices.Contains(cfg.allowedOrigins, origin)
 
+	if origin == "" {
+		// Not a CORS request: browsers omit Origin on a same-origin GET, and other clients never read
+		// these headers, so the ~1.6 KB they add to every response is left out. Vary stays, so a
+		// shared cache does not hand this copy to a cross-origin page.
+		if allowed {
+			ctx.Response.Header.Set("Vary", "Origin")
+		}
+		return allowed
+	}
 	// Check if origin is allowed (localhost always allowed + configured origins)
 	if allowed {
 		// Built only for an allowed origin: a refused one gets no CORS headers, so it costs nothing.
