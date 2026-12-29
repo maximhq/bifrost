@@ -911,3 +911,44 @@ func TestSupportsResponsesNamespaceToolsDatasheetRow(t *testing.T) {
 		t.Error("a Converse-routed attempt must answer false regardless of rows")
 	}
 }
+
+func TestBedrockCustomToolRoutes(t *testing.T) {
+	const model = "global.openai.gpt-6.2-sol"
+	p := &BedrockProvider{}
+	on := schemas.Key{UseOpenAIEndpoints: schemas.Ptr(true)}
+	off := schemas.Key{}
+	alias := func(enabled bool) *schemas.BifrostContext {
+		ctx := withAlias("sol", model, "")
+		schemas.GetResolvedAlias(ctx).Config.UseOpenAIEndpoints = schemas.Ptr(enabled)
+		return ctx
+	}
+	for _, tc := range []struct {
+		name  string
+		ctx   *schemas.BifrostContext
+		key   schemas.Key
+		model string
+		want  bool
+	}{
+		{"Converse", surfaceTestCtx(), off, model, false},
+		{"Runtime", surfaceTestCtx(), on, model, true},
+		{"Mantle", surfaceTestCtx(), off, "openai.gpt-6.2-sol", true},
+		{"alias enables Runtime", alias(true), off, model, true},
+		{"alias forces Converse", alias(false), on, model, false},
+		{"application profile", withAlias("sol", "3dnkdwuaalc7", appProfileARN), on, "3dnkdwuaalc7", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, api := range []schemas.RequestType{schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest} {
+				if got := p.SupportsCustomTools(tc.ctx, tc.key, tc.model, api); got != tc.want {
+					t.Errorf("%s: got %v, want %v", api, got, tc.want)
+				}
+			}
+			if p.SupportsCustomTools(tc.ctx, tc.key, tc.model, schemas.CountTokensRequest) {
+				t.Error("count tokens uses Converse")
+			}
+		})
+	}
+	installCaps(t, map[schemas.ModelProvider]map[string][]schemas.BedrockAPI{schemas.Bedrock: {model: {schemas.BedrockAPIConverse, schemas.BedrockAPIResponses}}})
+	if p.SupportsCustomTools(surfaceTestCtx(), on, model, schemas.ChatCompletionRequest) || !p.SupportsCustomTools(surfaceTestCtx(), on, model, schemas.ResponsesRequest) {
+		t.Error("Runtime must support the specific API")
+	}
+}

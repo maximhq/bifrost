@@ -43,6 +43,8 @@ type Governance interface {
 	// ResolveAccess answers what the request may reach, and is what routing reads a request's
 	// governance scope from: the identifiers it needs are stamped when the access is resolved.
 	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
+	// ResolveFallbackAccess is the access governance will match a fallback on provider against.
+	ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error)
 	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
 }
@@ -415,7 +417,7 @@ func (p *RoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas
 	// Here and not in the walk: the large-payload path routes a synthetic request and attaches
 	// none of its fallbacks, so only this path carries a chain governance can refuse.
 	if chainFromRouter != "" {
-		p.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", chainFromRouter, routedFallbacks)
+		p.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", chainFromRouter, req.RequestType, routedFallbacks)
 	}
 
 	// Downstream routing layers (load balancing, model-catalog resolution) intersect their

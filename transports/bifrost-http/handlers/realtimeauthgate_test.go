@@ -355,7 +355,7 @@ func TestRefuseUngrantedRealtimeModel(t *testing.T) {
 			ctx, cancel := newModelLimitedVirtualKeyContext(t)
 			defer cancel()
 
-			err := refuseUngrantedRealtimeModel(ctx, tc.provider, tc.model)
+			err := refuseUngrantedRealtimeModel(ctx, &lib.Config{}, tc.provider, tc.model)
 
 			if tc.wantAdmit {
 				if err != nil {
@@ -379,7 +379,7 @@ func TestRefuseUngrantedRealtimeModel(t *testing.T) {
 		ctx, cancel := newRealtimeGateContext(t)
 		defer cancel()
 		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{Value: *schemas.NewSecretVar("sk-direct")})
-		if err := refuseUngrantedRealtimeModel(ctx, schemas.OpenAI, "gpt-realtime-mini"); err != nil {
+		if err := refuseUngrantedRealtimeModel(ctx, &lib.Config{}, schemas.OpenAI, "gpt-realtime-mini"); err != nil {
 			t.Fatalf("expected a caller with no recorded access to be admitted, got %v", err)
 		}
 	})
