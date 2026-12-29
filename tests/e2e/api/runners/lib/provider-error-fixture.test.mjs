@@ -454,7 +454,7 @@ test("a rerank body that is not a JSON object is refused and the fixture keeps s
 });
 
 test("a realtime client secret is minted, and a session create is not answered", async (t) => {
-  const post = await startFixture(t);
+  const { post } = await startFixture(t);
   const minted = await post({ session: { type: "realtime", model: "gpt-realtime" } }, "/v1/realtime/client_secrets");
   assert.equal(minted.status, 200);
   const secret = await minted.json();
