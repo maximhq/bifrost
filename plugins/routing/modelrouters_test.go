@@ -15,7 +15,9 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 )
@@ -715,4 +717,90 @@ func TestInitRefusesAMissingGovernance(t *testing.T) {
 		t.Cleanup(func() { _ = p.Cleanup() })
 	}
 	require.EqualError(t, err, "governance store cannot be nil")
+}
+
+// usageRoutingGovernance reads usage from the live store and leaves access
+// resolution and provider selection to the routing test double.
+type usageRoutingGovernance struct {
+	*MockGovernance
+	store *governance.LocalGovernanceStore
+}
+
+func (g *usageRoutingGovernance) GetBudgetAndRateLimitStatus(
+	ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string,
+	budgets map[string]float64, tokens, requests map[string]int64,
+) *governance.BudgetAndRateLimitStatus {
+	return g.store.GetBudgetAndRateLimitStatus(ctx, provider, model, budgets, tokens, requests)
+}
+
+// TestModelRouterIgnoresExpiredUsage exercises the route taken before the
+// background sweep. No worker runs, so all three counters still hold usage.
+func TestModelRouterIgnoresExpiredUsage(t *testing.T) {
+	const (
+		original      = "gpt-4o"
+		target        = "gpt-4o-mini"
+		expiredBudget = "budget_used == 0.0 && tokens_used == 50.0 && request == 75.0"
+	)
+	for _, tc := range []struct {
+		name, budgetWindow, tokenWindow, requestWindow string
+		condition, wantModel, wantRouter               string
+	}{
+		{"budget expired", "1m", "1h", "1h", expiredBudget, target, pinRouterID},
+		{"tokens expired", "1h", "1m", "1h", "budget_used == 80.0 && tokens_used == 0.0 && request == 75.0", target, pinRouterID},
+		{"requests expired", "1h", "1h", "1m", "budget_used == 80.0 && tokens_used == 50.0 && request == 0.0", target, pinRouterID},
+		{"all active", "1h", "1h", "1h", expiredBudget, original, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mock := NewMockGovernance()
+			plugin, stores := pinRouterPlugin(t, mock, "Usage router", tc.condition,
+				configstoreTables.TableModelRouterTarget{Model: bifrost.Ptr(target), Weight: 1})
+			store, err := governance.NewLocalGovernanceStore(ctx, rules.NewMockLogger(), nil, stores.Live(), nil)
+			require.NoError(t, err)
+			t.Cleanup(store.Close)
+			plugin.governance = &usageRoutingGovernance{MockGovernance: mock, store: store}
+
+			// A ten-minute-old window is closed at one minute and open at one hour.
+			start := time.Now().UTC().Add(-10 * time.Minute)
+			budget := configstoreTables.TableBudget{
+				ID: "budget", MaxLimit: 100, CurrentUsage: 80,
+				CreatedAt: start, LastReset: start, ResetDuration: tc.budgetWindow,
+			}
+			limit := configstoreTables.TableRateLimit{
+				ID: "limit", CreatedAt: start,
+				TokenMaxLimit: bifrost.Ptr(int64(100)), TokenCurrentUsage: 50,
+				TokenLastReset: start, TokenResetDuration: &tc.tokenWindow,
+				RequestMaxLimit: bifrost.Ptr(int64(100)), RequestCurrentUsage: 75,
+				RequestLastReset: start, RequestResetDuration: &tc.requestWindow,
+			}
+			provider := configstoreTables.TableProvider{Name: "openai", BudgetID: &budget.ID, RateLimitID: &limit.ID}
+			db := stores.ConfigStore().DB().WithContext(ctx)
+			require.NoError(t, db.Create(&budget).Error)
+			require.NoError(t, db.Create(&limit).Error)
+			require.NoError(t, db.Create(&provider).Error)
+			require.NoError(t, stores.Live().Refresh(ctx, []livestore.Ref{
+				{Kind: livestore.KindProvider, ID: provider.Name},
+				{Kind: livestore.KindBudget, ID: budget.ID},
+				{Kind: livestore.KindRateLimit, ID: limit.ID},
+			}))
+			heldBudget, heldLimit := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, limit.ID)
+			require.NotNil(t, heldBudget)
+			require.NotNil(t, heldLimit)
+			require.Equal(t, budget.CurrentUsage, heldBudget.CurrentUsage)
+			require.Equal(t, limit.TokenCurrentUsage, heldLimit.TokenCurrentUsage)
+			require.Equal(t, limit.RequestCurrentUsage, heldLimit.RequestCurrentUsage)
+
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: original},
+			}
+			requestCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+			requestCtx.SetGrant(grant.New())
+			require.NoError(t, plugin.PreRequestHook(requestCtx, req))
+			_, model, _ := req.GetRequestFields()
+			id, _ := requestCtx.Value(schemas.BifrostContextKeyModelRouterID).(string)
+			assert.Equal(t, tc.wantModel, model)
+			assert.Equal(t, tc.wantRouter, id)
+		})
+	}
 }
