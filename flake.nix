@@ -15,13 +15,13 @@
       "aarch64-darwin" # 64-bit ARM macOS
     ];
 
-    # Temporary workaround until nixpkgs includes Go 1.27.4 (pinned rev has 1.27rc2).
-    go_1_27_4_overlay = final: prev: {
+    # Temporary workaround until nixpkgs includes Go 1.27.5 (pinned rev has 1.27rc2).
+    go_1_27_5_overlay = final: prev: {
       go_1_27 = prev.go_1_27.overrideAttrs (oldAttrs: rec {
-        version = "1.27.4";
+        version = "1.27.5";
         src = final.fetchurl {
           url = "https://go.dev/dl/go${version}.src.tar.gz";
-          sha256 = "73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099";
+          sha256 = "72b8bac669666b1a72706f0703babf8936f316183afd4cdc479adb2a59b34779";
         };
       });
       go = final.go_1_27;
@@ -36,7 +36,7 @@
             # Provides a system-specific, configured Nixpkgs
             pkgs = import inputs.nixpkgs {
               inherit system;
-              overlays = [go_1_27_4_overlay];
+              overlays = [go_1_27_5_overlay];
               # Enable using unfree packages
               config.allowUnfree = true;
             };

@@ -271,3 +271,4 @@ scripts/bifrost-migration-cli/bifrost-migration-cli
 tests/e2e/clis/reports
 # Local assistant output, never committed
 Claude outputs/
+/output/

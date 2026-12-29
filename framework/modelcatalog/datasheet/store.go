@@ -72,7 +72,8 @@ type Store struct {
 	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
 	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
-	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
+	parameterRows          slot[map[string]parameterRow]                                 // usable rows, including empty allowlists
+	qualifiedParameterKeys slot[map[string][]string]                                     // final path component → sorted qualified keys
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so
