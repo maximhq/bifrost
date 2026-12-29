@@ -683,8 +683,8 @@ func TestRouterTarget_SkipFallbackOnCallerFaultPropagates(t *testing.T) {
 		assert.False(t, req.ChatRequest.Fallbacks[1].SkipFallbackOnCallerFault)
 	})
 
-	t.Run("target without flag clears pre-existing context value even on same provider and model", func(t *testing.T) {
-		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Clear Caller Fault", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
+	t.Run("target without flag preserves caller-set context value", func(t *testing.T) {
+		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Keep Caller Fault", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
 			Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1, SkipFallbackOnCallerFault: false,
 		})
 
@@ -697,6 +697,6 @@ func TestRouterTarget_SkipFallbackOnCallerFaultPropagates(t *testing.T) {
 		require.NoError(t, plugin.PreRequestHook(scoped, req))
 
 		v, _ := root.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
-		assert.False(t, v)
+		assert.True(t, v)
 	})
 }

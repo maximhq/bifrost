@@ -9460,7 +9460,7 @@ func TestScenarioInferredFallbacksStopOnCallerFault(t *testing.T) {
 	}
 }
 
-// TestScenarioExplicitSkipCallerFaultFallbacks pins #11270: explicit fallback chains remain
+// TestScenarioExplicitSkipCallerFaultFallbacks verifies that explicit fallback chains remain
 // backward-compatible (falling back on 4xx caller faults) unless opted in via
 // Fallback.SkipFallbackOnCallerFault or BifrostContextKeySkipFallbackOnCallerFault, in which
 // case deterministic caller faults (such as Azure content_filter 400, context_length_exceeded 400,
@@ -9649,6 +9649,93 @@ func TestScenarioMixedSkipCallerFaultFallbacks(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("mixed per-fallback [skip=true, skip=false] skips provB and still tries provC", func(t *testing.T) {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+				u := newScenarioUpstream(t)
+				account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+					provA: {scenarioKey("a1", 1)},
+					provB: {scenarioKey("b1", 1)},
+					provC: {scenarioKey("c1", 1)},
+				})
+				route := fixedRoute(
+					schemas.Fallback{Provider: provA, Model: "m"},
+					schemas.Fallback{Provider: provB, Model: "m", SkipFallbackOnCallerFault: true},
+					schemas.Fallback{Provider: provC, Model: "m", SkipFallbackOnCallerFault: false},
+				)
+				client := scenarioClient(t, account, &scenarioRouter{route: route}, nil)
+				u.reply("sk-a1", scenarioReply{status: http.StatusBadRequest, body: azureContentFilter})
+
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var ch chan *schemas.BifrostStreamChunk
+					ch, bifrostErr = client.ChatCompletionStreamRequest(ctx, scenarioRequest("", "m", nil))
+					if bifrostErr == nil {
+						if _, errs := drainChatStream(ch); len(errs) > 0 {
+							t.Fatalf("stream emitted error chunks: %v", errs)
+						}
+					}
+				} else {
+					_, bifrostErr = client.ChatCompletionRequest(ctx, scenarioRequest("", "m", nil))
+				}
+				if bifrostErr != nil {
+					t.Fatalf("want provC to serve, got error: %s", bifrostErr.GetErrorString())
+				}
+				if got := u.count("sk-b1"); got != 0 {
+					t.Fatalf("provB reached upstream %d times, want 0", got)
+				}
+				if got := u.count("sk-c1"); got != 1 {
+					t.Fatalf("provC reached upstream %d times, want 1", got)
+				}
+			})
+		}
+	})
+
+	t.Run("default inferred chain 503->400 without opt-in still tries later inferred fallback", func(t *testing.T) {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+				u := newScenarioUpstream(t)
+				account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+					provA: {scenarioKey("a1", 1)},
+					provB: {scenarioKey("b1", 1)},
+					provC: {scenarioKey("c1", 1)},
+				})
+				route := fixedRoute(
+					schemas.Fallback{Provider: provA, Model: "m"},
+					schemas.Fallback{Provider: provB, Model: "m", Inferred: true},
+					schemas.Fallback{Provider: provC, Model: "m", Inferred: true},
+				)
+				client := scenarioClient(t, account, &scenarioRouter{route: route}, nil)
+				u.reply("sk-a1", scenarioReply{status: http.StatusServiceUnavailable, body: `{"error":{"message":"overloaded","type":"server_error"}}`})
+				u.reply("sk-b1", scenarioReply{status: http.StatusBadRequest, body: azureContentFilter})
+
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var ch chan *schemas.BifrostStreamChunk
+					ch, bifrostErr = client.ChatCompletionStreamRequest(ctx, scenarioRequest("", "m", nil))
+					if bifrostErr == nil {
+						if _, errs := drainChatStream(ch); len(errs) > 0 {
+							t.Fatalf("stream emitted error chunks: %v", errs)
+						}
+					}
+				} else {
+					_, bifrostErr = client.ChatCompletionRequest(ctx, scenarioRequest("", "m", nil))
+				}
+				if bifrostErr != nil {
+					t.Fatalf("want provC to serve, got error: %s", bifrostErr.GetErrorString())
+				}
+				if got := u.count("sk-b1"); got != 1 {
+					t.Fatalf("provB reached upstream %d times, want 1", got)
+				}
+				if got := u.count("sk-c1"); got != 1 {
+					t.Fatalf("provC reached upstream %d times, want 1", got)
+				}
+			})
+		}
+	})
 }
 
 // scenarioPolicyRefuser refuses every attempt on one provider the way the governance plugin refuses

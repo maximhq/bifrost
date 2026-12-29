@@ -356,40 +356,71 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// and each fallback keeps its own SkipFallbackOnCallerFault across reordering (a demoted primary
 	// starts with false).
 	inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
-	next := make([]schemas.Fallback, len(resolved)-1)
-	matchedFB := make([]bool, len(fallbacks))
-	matchedNext := make([]bool, len(next))
-	for i, route := range resolved[1:] {
-		next[i] = schemas.Fallback{
-			Provider: route.Provider,
-			Model:    route.Model,
-			KeyID:    route.KeyID,
-			Inferred: inferred,
-		}
-		for j, fb := range fallbacks {
-			if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model && strings.TrimSpace(fb.KeyID) == route.KeyID {
-				next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
-				matchedFB[j] = true
-				matchedNext[i] = true
-				break
-			}
+	hasSkipCallerFault := false
+	for _, fb := range fallbacks {
+		if fb.SkipFallbackOnCallerFault {
+			hasSkipCallerFault = true
+			break
 		}
 	}
-	primaryRoute := chain[0]
-	primaryDemoted := resolved[0] != primaryRoute
-	for i, route := range resolved[1:] {
-		if matchedNext[i] {
-			continue
+	next := make([]schemas.Fallback, len(resolved)-1)
+	if !hasSkipCallerFault {
+		for i, route := range resolved[1:] {
+			next[i] = schemas.Fallback{
+				Provider: route.Provider,
+				Model:    route.Model,
+				KeyID:    route.KeyID,
+				Inferred: inferred,
+			}
 		}
-		if primaryDemoted && route == primaryRoute {
-			primaryDemoted = false
-			continue
+	} else {
+		primaryRoute := chain[0]
+		primaryDemoted := resolved[0] != primaryRoute
+		matchedFB := make([]bool, len(fallbacks))
+		matchedNext := make([]bool, len(next))
+		if primaryDemoted {
+			for j, fb := range fallbacks {
+				if fb.Provider == resolved[0].Provider && fb.Model == resolved[0].Model && strings.TrimSpace(fb.KeyID) == resolved[0].KeyID {
+					matchedFB[j] = true
+					break
+				}
+			}
 		}
-		for j, fb := range fallbacks {
-			if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model {
-				next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
-				matchedFB[j] = true
-				break
+		for i, route := range resolved[1:] {
+			next[i] = schemas.Fallback{
+				Provider: route.Provider,
+				Model:    route.Model,
+				KeyID:    route.KeyID,
+				Inferred: inferred,
+			}
+			if primaryDemoted && route == primaryRoute {
+				primaryDemoted = false
+				matchedNext[i] = true
+			}
+		}
+		for i, route := range resolved[1:] {
+			if matchedNext[i] {
+				continue
+			}
+			for j, fb := range fallbacks {
+				if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model && strings.TrimSpace(fb.KeyID) == route.KeyID {
+					next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
+					matchedFB[j] = true
+					matchedNext[i] = true
+					break
+				}
+			}
+		}
+		for i, route := range resolved[1:] {
+			if matchedNext[i] {
+				continue
+			}
+			for j, fb := range fallbacks {
+				if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model {
+					next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
+					matchedFB[j] = true
+					break
+				}
 			}
 		}
 	}

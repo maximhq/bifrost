@@ -442,8 +442,6 @@ func (p *RoutingPlugin) applyModelRouterChoice(
 	}
 	if target.SkipFallbackOnCallerFault {
 		ctx.SetValue(schemas.BifrostContextKeySkipFallbackOnCallerFault, true)
-	} else {
-		ctx.ClearValue(schemas.BifrostContextKeySkipFallbackOnCallerFault)
 	}
 	// Core applies the deadline to every attempt but the last, so it only
 	// takes effect when the request has fallbacks.

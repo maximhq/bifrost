@@ -6107,7 +6107,7 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 		return false
 	}
 
-	skipCallerFault := fallbacks[0].Inferred || fallbacks[0].SkipFallbackOnCallerFault || skipFallbackOnCallerFaultFromCtx(ctx)
+	skipCallerFault := fallbacks[0].Inferred || skipFallbackOnCallerFaultFromCtx(ctx)
 	if skipCallerFault && !isNoKeySupportsModel(primaryErr) && ClassifyFailure(primaryErr) == schemas.FailureClassCallerFault {
 		if fallbacks[0].Inferred {
 			bifrost.logger.Debug("primary refused the request itself, not trying %d inferred fallbacks", len(fallbacks))
@@ -6139,7 +6139,7 @@ func shouldSkipFallbackOnCallerFault(ctx *schemas.BifrostContext, fallback schem
 	if lastErr == nil {
 		return false
 	}
-	if !fallback.Inferred && !fallback.SkipFallbackOnCallerFault && !skipFallbackOnCallerFaultFromCtx(ctx) {
+	if !fallback.SkipFallbackOnCallerFault && !skipFallbackOnCallerFaultFromCtx(ctx) {
 		return false
 	}
 	return !isNoKeySupportsModel(lastErr) && ClassifyFailure(lastErr) == schemas.FailureClassCallerFault
@@ -6532,13 +6532,8 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 			break
 		}
 		if shouldSkipFallbackOnCallerFault(ctx, fallback, lastErr) {
-			if fallback.Inferred {
-				bifrost.logger.Debug("previous attempt refused the request itself, skipping inferred fallback %s/%s", fallback.Provider, fallback.Model)
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping inferred fallback %s/%s", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
-			} else {
-				bifrost.logger.Debug("previous attempt refused the request itself, skipping fallback %s/%s due to skip_fallback_on_caller_fault", fallback.Provider, fallback.Model)
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping fallback %s/%s due to skip_fallback_on_caller_fault", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
-			}
+			bifrost.logger.Debug("previous attempt refused the request itself, skipping fallback %s/%s due to skip_fallback_on_caller_fault", fallback.Provider, fallback.Model)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping fallback %s/%s due to skip_fallback_on_caller_fault", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
 			fallbackAttempts = append(fallbackAttempts, fallbackAttemptOf(fallback, nil))
 			continue
 		}
@@ -6823,13 +6818,8 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 			break
 		}
 		if shouldSkipFallbackOnCallerFault(ctx, fallback, lastErr) {
-			if fallback.Inferred {
-				bifrost.logger.Debug("previous attempt refused the request itself, skipping inferred fallback %s/%s", fallback.Provider, fallback.Model)
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping inferred fallback %s/%s", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
-			} else {
-				bifrost.logger.Debug("previous attempt refused the request itself, skipping fallback %s/%s due to skip_fallback_on_caller_fault", fallback.Provider, fallback.Model)
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping fallback %s/%s due to skip_fallback_on_caller_fault", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
-			}
+			bifrost.logger.Debug("previous attempt refused the request itself, skipping fallback %s/%s due to skip_fallback_on_caller_fault", fallback.Provider, fallback.Model)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping fallback %s/%s due to skip_fallback_on_caller_fault", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
 			fallbackAttempts = append(fallbackAttempts, fallbackAttemptOf(fallback, nil))
 			continue
 		}

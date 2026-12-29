@@ -148,6 +148,7 @@ function targetBody(sid, t) {
   if (t.model) out.model = t.model;
   if (t.keyRef) out.key_id = nameSeg(sid, t.keyRef);
   if (t.ttft != null) out.ttft_timeout_ms = t.ttft;
+  if (t.skipFallbackOnCallerFault) out.skip_fallback_on_caller_fault = true;
   if (t.fallbacks) out.fallbacks = t.fallbacks.map((f) => fallbackBody(sid, f));
   return out;
 }
@@ -172,6 +173,7 @@ function fallbackBody(sid, f) {
   if (f.providerRef) out.provider = nameSeg(sid, f.providerRef);
   if (f.model) out.model = f.model;
   if (f.keyRef) out.key_id = f.keyRef === "unknown" ? `${PREFIX}${sid}-unknown-key-{{run_id}}` : nameSeg(sid, f.keyRef);
+  if (f.skipFallbackOnCallerFault) out.skip_fallback_on_caller_fault = true;
   return out;
 }
 
@@ -430,7 +432,11 @@ function expandScenario(sc) {
           if (a.status) lines.push(`if (at${i}.status_code !== ${a.status}) { throw new Error('fallback_attempts[${i}].status_code=' + at${i}.status_code); }`);
           if (a.type) lines.push(`if (at${i}.type !== ${jsLiteral(a.type)}) { throw new Error('fallback_attempts[${i}].type=' + at${i}.type); }`);
           if (a.messageSubstr) lines.push(`if (String(at${i}.message || '').indexOf(${resolved(a.messageSubstr)}) < 0) { throw new Error('fallback_attempts[${i}].message=' + at${i}.message); }`);
-          lines.push(`if (at${i}.skipped === true) { throw new Error('fallback_attempts[${i}] was skipped rather than tried'); }`);
+          if (a.skipped) {
+            lines.push(`if (at${i}.skipped !== true) { throw new Error('fallback_attempts[${i}] was not marked skipped: ' + JSON.stringify(at${i})); }`);
+          } else {
+            lines.push(`if (at${i}.skipped === true) { throw new Error('fallback_attempts[${i}] was skipped rather than tried'); }`);
+          }
         });
       }
     }
@@ -1203,6 +1209,48 @@ const SCENARIOS = [
         { type: "cleanup" },
       ];
     }),
+
+  scenario("fallback-skip-caller-fault", "Router fallbacks: opt-in skip_fallback_on_caller_fault on targets and per-fallback entries",
+    "By default an explicit fallback serves after a primary caller fault (400). Persisting skip_fallback_on_caller_fault on a target short-circuits caller faults on unary and streaming requests while still falling back on 503 and no_key_supports_model. Persisting it per-fallback skips only the opted-in entry and lets later unflagged fallbacks run.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "b" },
+      { type: "provider", ref: "nokey", keyModels: [h.m("ok", "other")] },
+      { type: "provider", ref: "fb1" },
+      { type: "provider", ref: "fb2" },
+      // Default behavior: caller fault (400) still falls back.
+      { type: "router", ref: "r", cel: h.gate(), priority: 10, targets: [h.target("b", h.m("400-detail", "b"))], fallbacks: [`fb1/${h.m("ok", "fb1")}`] },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "fb1", fallback: true, primaryProvider: "b" }, label: "default target falls back on primary 400" },
+      // Target-level skip_fallback_on_caller_fault: true persists and short-circuits unary + streaming 400.
+      { type: "targets", ref: "r", targets: [h.target("b", h.m("400-detail", "b"), { skipFallbackOnCallerFault: true })], fallbacks: [`fb1/${h.m("ok", "fb1")}`], label: "enable target-level skip_fallback_on_caller_fault" },
+      { type: "getRouter", ref: "r", check: [
+        "const t0 = (router.targets || [])[0] || {};",
+        "if (t0.skip_fallback_on_caller_fault !== true) { throw new Error('expected target skip_fallback_on_caller_fault=true, got ' + JSON.stringify(t0)); }",
+      ], label: "target-level skip_fallback_on_caller_fault persists on read back" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { status: 400, errorProvider: "b", errorSubstr: "exceeds context length", noFallbackAttempts: true }, label: "unary 400 short-circuits without trying fallback" },
+      { type: "trail", has: ["skip_fallback_on_caller_fault"], label: "the trail records the caller-fault fallback skip" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), stream: true, expect: { status: 400, errorProvider: "b", errorSubstr: "exceeds context length", noFallbackAttempts: true }, label: "streaming 400 short-circuits without trying fallback" },
+      // Retryable 503 still falls back even when target-level skip_fallback_on_caller_fault is true.
+      { type: "targets", ref: "r", targets: [h.target("b", h.m("503", "b"), { skipFallbackOnCallerFault: true })], fallbacks: [`fb1/${h.m("ok", "fb1")}`], label: "retryable 503 target with skip_fallback_on_caller_fault" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "fb1", fallback: true, primaryProvider: "b" }, label: "503 still falls back when skip_fallback_on_caller_fault is enabled" },
+      // NoKeySupportsModel exception: still falls back even when target-level skip_fallback_on_caller_fault is true.
+      { type: "targets", ref: "r", targets: [h.target("nokey", h.m("ok", "unsupported"), { skipFallbackOnCallerFault: true })], fallbacks: [`fb1/${h.m("ok", "fb1")}`], label: "target whose key does not support the model" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "fb1", fallback: true, primaryProvider: "nokey" }, label: "no_key_supports_model still falls back when skip_fallback_on_caller_fault is enabled" },
+      // Per-fallback option: mixed chain [fb1 skip=true, fb2 skip=false] skips fb1 and lets fb2 serve.
+      { type: "targets", ref: "r", targets: [h.target("b", h.m("400-detail", "b"))], fallbacks: [{ providerRef: "fb1", model: h.m("ok", "fb1"), skipFallbackOnCallerFault: true }, `fb2/${h.m("ok", "fb2")}`], label: "mixed per-fallback [skip=true, skip=false]" },
+      { type: "getRouter", ref: "r", check: [
+        "const fbs = ((router.targets || [])[0] || {}).fallbacks || [];",
+        "if (fbs.length !== 2 || !fbs[0] || fbs[0].skip_fallback_on_caller_fault !== true) { throw new Error('expected per-fallback skip_fallback_on_caller_fault=true on fbs[0], got ' + JSON.stringify(fbs)); }",
+      ], label: "per-fallback skip_fallback_on_caller_fault persists on read back" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "fb2", fallback: true, primaryProvider: "b" }, label: "mixed chain skips fb1 and serves from unflagged fb2" },
+      { type: "fallbackLog", expect: { provider: "fb2" }, label: "fb2 has its own fallback log row" },
+      { type: "trail", ofFallback: true, has: ["skip_fallback_on_caller_fault"], label: "the trail records skipping fb1 before trying fb2" },
+      // Single per-fallback with skip=true short-circuits on unary and streaming.
+      { type: "targets", ref: "r", targets: [h.target("b", h.m("400-detail", "b"))], fallbacks: [{ providerRef: "fb1", model: h.m("ok", "fb1"), skipFallbackOnCallerFault: true }], label: "single per-fallback with skip_fallback_on_caller_fault" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { status: 400, errorProvider: "b", errorSubstr: "exceeds context length", fallbackAttempts: [{ provider: "fb1", skipped: true }] }, label: "unary 400 skips opted-in fallback and returns primary error" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), stream: true, expect: { status: 400, errorProvider: "b", errorSubstr: "exceeds context length", fallbackAttempts: [{ provider: "fb1", skipped: true }] }, label: "streaming 400 skips opted-in fallback and returns primary error" },
+      { type: "cleanup" },
+    ]),
 
   scenario("fallback-virtual-key", "Router targets and fallbacks are still bound by the caller's virtual key",
     "A target the virtual key does not allow is refused as provider_blocked. A primary the key blocks is refused, its fallback is tried, and one the key allows serves with the primary model reported.",

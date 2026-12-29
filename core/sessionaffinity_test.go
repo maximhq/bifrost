@@ -1219,6 +1219,27 @@ func TestResolveSessionRouteAppliesTheAnswer(t *testing.T) {
 		}
 	})
 
+	t.Run("a demoted primary is excluded before matching duplicate fallback routes", func(t *testing.T) {
+		promoteAzure := func(chain []schemas.Route) []schemas.Route {
+			return []schemas.Route{chain[1], chain[0], chain[2]}
+		}
+		client, _ := setup(t, promoteAzure)
+		req := newRequest(schemas.OpenAI)
+		req.SetFallbacks([]schemas.Fallback{
+			{Provider: schemas.Azure, Model: "gpt-4o", SkipFallbackOnCallerFault: false},
+			{Provider: schemas.OpenAI, Model: "gpt-4o", SkipFallbackOnCallerFault: true},
+		})
+		client.resolveSessionRoute(sessionCtx("s"), routeOf("", "gpt-4o"), req)
+		_, _, fallbacks := req.GetRequestFields()
+		want := []schemas.Fallback{
+			{Provider: schemas.OpenAI, Model: "gpt-4o", SkipFallbackOnCallerFault: false},
+			{Provider: schemas.OpenAI, Model: "gpt-4o", SkipFallbackOnCallerFault: true},
+		}
+		if !slices.Equal(fallbacks, want) {
+			t.Fatalf("fallbacks = %+v, want %+v", fallbacks, want)
+		}
+	})
+
 	t.Run("the same chain, or no answer, leaves the request untouched", func(t *testing.T) {
 		for name, answer := range map[string]func([]schemas.Route) []schemas.Route{
 			"same":  nil,
@@ -2620,4 +2641,38 @@ func TestScenarioAffinityOffTurnsLeaveTheSession(t *testing.T) {
 	}
 	requireSessionState(t, kv, "off", SessionStateKindRoute, "", "m", "")
 	requireSessionState(t, kv, "off", SessionStateKindKey, provB, "m", "")
+}
+
+func BenchmarkResolveSessionRouteUnflaggedFallbacks(b *testing.B) {
+	for _, n := range []int{16, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			fallbacks := make([]schemas.Fallback, n)
+			for i := range fallbacks {
+				fallbacks[i] = schemas.Fallback{
+					Provider: schemas.ModelProvider(fmt.Sprintf("prov-%d", i)),
+					Model:    "gpt-4o",
+				}
+			}
+			reverse := func(chain []schemas.Route) []schemas.Route {
+				out := slices.Clone(chain)
+				slices.Reverse(out)
+				return out
+			}
+			client := &Bifrost{sessionAffinity: &recordingAffinity{routeAnswer: reverse}}
+			ctx := sessionCtx("bench-session")
+			requested := routeOf("", "gpt-4o")
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				req.SetProvider(schemas.OpenAI)
+				req.SetModel("gpt-4o")
+				req.SetFallbacks(fallbacks)
+				client.resolveSessionRoute(ctx, requested, req)
+			}
+		})
+	}
 }
