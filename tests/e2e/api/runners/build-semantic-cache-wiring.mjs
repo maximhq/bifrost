@@ -942,18 +942,19 @@ function folderG() {
   const p = PAIRS[3];
   const g11p = PAIRS[4];
   const g11 = "G11: reply with one word: ready.";
-  const vkUsage = (name, spec, tokens, requests, opts = {}) =>
+  // Governance charges after the response, so this polls until VK-C's request counter reaches the number of
+  // requests sent with it. Only G11 uses VK-C.
+  const vkUsage = (name, tokens) =>
     api(name, "GET", ["api", "governance", "virtual-keys", "{{vkc_id}}"], null, {
       status: 200,
-      ...spec,
+      poll: true,
       fields: [
         { path: "virtual_key.rate_limit.token_current_usage", ...tokens },
-        { path: "virtual_key.rate_limit.request_current_usage", ...requests },
+        { path: "virtual_key.rate_limit.request_current_usage", atLeastCount: "g11" },
       ],
-    }, { query: [{ key: "from_memory", value: "true" }], ...opts });
+    }, { query: [{ key: "from_memory", value: "true" }] });
   // A hit counts a request on the key's rate limit and no tokens, while the client and the log row still
-  // see the replayed usage. The first hit settles the entry, so the second one is the only request between
-  // the two reads.
+  // see the replayed usage. The first hit settles the entry, so only hits run between the two reads.
   const hitUsage = (label, id, writeBody, readBody, writeSpec, hitSpec, stream) => {
     const usage = [{ path: "usage.total_tokens", equals: `${id}usage` }];
     const seen = stream ? { stream: { finalOnly: true, compare: id } } : { fields: usage };
@@ -961,18 +962,19 @@ function folderG() {
     return [
       write(`G11 VK-C ${label} write`, "chat", writeBody, headers, {
         save: id,
+        countAs: "g11",
         ...writeSpec,
-        ...(stream ? { stream: { finalOnly: true, save: id } } : { fields: [{ path: "usage.total_tokens", gt: 0, save: `${id}usage` }] }),
+        ...(stream ? { stream: { finalOnly: true, save: id, saveUsage: `${id}usage` } } : { fields: [{ path: "usage.total_tokens", gt: 0, save: `${id}usage` }] }),
       }),
-      hit(`G11 VK-C ${label} hits`, "chat", readBody, headers, { same: id, ...hitSpec, ...seen }),
-      vkUsage(`G11 VK-C usage before another ${label} hit`, {}, { gt: 0, save: `${id}tokens` }, { gt: 0, save: `${id}requests` }, { wait: 2 }),
-      hit(`G11 VK-C ${label} hits again`, "chat", readBody, headers, { same: id, saveReq: id, ...hitSpec, ...seen }),
-      vkUsage(`G11 the ${label} hit counts a request and no tokens`, { poll: true }, { equals: `${id}tokens` }, { atLeastSavedPlus: [`${id}requests`, 1] }),
+      hit(`G11 VK-C ${label} hits`, "chat", readBody, headers, { same: id, countAs: "g11", ...hitSpec, ...seen }),
+      vkUsage(`G11 VK-C usage before another ${label} hit`, { gt: 0, save: `${id}tokens` }),
+      hit(`G11 VK-C ${label} hits again`, "chat", readBody, headers, { same: id, saveReq: id, countAs: "g11", ...hitSpec, ...seen }),
+      vkUsage(`G11 the ${label} hit counts a request and no tokens`, { equals: `${id}tokens` }),
       logRow(`G11 the ${label} hit's log row keeps the replayed usage`, id, {
         outcome: "direct",
         same: id,
         ...hitSpec,
-        fields: [{ path: "token_usage.total_tokens", ...(stream ? { gt: 0 } : { equals: `${id}usage` }) }],
+        fields: [{ path: "token_usage.total_tokens", equals: `${id}usage` }],
       }),
     ];
   };

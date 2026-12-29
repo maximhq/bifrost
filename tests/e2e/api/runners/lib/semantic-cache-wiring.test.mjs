@@ -467,6 +467,48 @@ function replayOf(original, replayBody, spec = { stream: { compare: "r1" } }) {
   return second.tests[0];
 }
 
+test("a stream saves its usage total for a later field to equal", () => {
+  const usageStream = (usage) =>
+    [`data: ${JSON.stringify({ choices: [{ delta: { content: "One" } }], extra_fields: {} })}`, `data: ${JSON.stringify({ choices: [], usage, extra_fields: { cache_debug: MISS } })}`, "data: [DONE]"].join("\n\n") + "\n\n";
+  const f = fakePm({ body: usageStream({ prompt_tokens: 9, completion_tokens: 5, total_tokens: 14 }), headers: { ...SSE_CT, ...cacheHeaders(MISS) } });
+  scwLib(f.pm).run({ name: "G11", stream: { saveUsage: "g11" } });
+  assert.strictEqual(f.tests[0].ok, true, f.tests[0].error);
+  const vars = Object.fromEntries(f.store);
+  for (const [total, ok] of [[14, true], [15, false], [1, false]]) {
+    const row = fakePm({ body: JSON.stringify({ token_usage: { total_tokens: total } }), headers: JSON_CT, vars });
+    scwLib(row.pm).run({ name: "G11 row", fields: [{ path: "token_usage.total_tokens", equals: "g11" }] });
+    assert.strictEqual(row.tests[0].ok, ok, `total ${total}: ${row.tests[0].error}`);
+  }
+  for (const usage of [undefined, { total_tokens: 0 }]) {
+    const none = fakePm({ body: usageStream(usage), headers: { ...SSE_CT, ...cacheHeaders(MISS) } });
+    scwLib(none.pm).run({ name: "G11", stream: { saveUsage: "g11" } });
+    assert.match(none.tests[0].error, /no usage\.total_tokens/);
+  }
+});
+
+test("countAs counts every successful attempt, and atLeastCount waits for the counter to reach it", () => {
+  let vars = {};
+  const send = (code, cd) => {
+    const f = fakePm({ code, body: chatBody(cd), headers: { ...JSON_CT, ...cacheHeaders(cd) }, vars, requestName: "hit" });
+    scwLib(f.pm).run({ name: "hit", poll: true, outcome: "direct", countAs: "g11" });
+    vars = Object.fromEntries(f.store);
+  };
+  send(500, MISS);
+  send(200, MISS);
+  send(200, DIRECT);
+  assert.strictEqual(vars.n_g11, "2");
+  const read = (used, extra = {}) => {
+    const f = fakePm({ body: JSON.stringify({ used }), headers: JSON_CT, vars: { ...vars, ...extra } });
+    scwLib(f.pm).run({ name: "usage", poll: true, fields: [{ path: "used", atLeastCount: "g11", save: "before" }] });
+    return f;
+  };
+  const early = read(1);
+  assert.deepStrictEqual(early.tests, [], "an unsettled counter is polled again");
+  assert.strictEqual(early.store.get("f_before"), undefined);
+  assert.strictEqual(read(2).tests[0].ok, true);
+  assert.match(read(5, { n_g11: "", "__poll_req": "8" }).tests[0].error, /no request was counted/);
+});
+
 test("a Responses stream replay must keep the terminal output", () => {
   const out = [outputItem("One, two")];
   const original = responsesStream({ cd: MISS, output: out });

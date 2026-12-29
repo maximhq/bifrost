@@ -351,6 +351,11 @@ export function scwLib(pm) {
       var base = Number(getVar("f_" + f.atLeastSavedPlus[0]));
       check(typeof v === "number" && v >= base + f.atLeastSavedPlus[1], where + " = " + show(v) + ", expected >= " + base + " + " + f.atLeastSavedPlus[1]);
     }
+    if (f.atLeastCount !== undefined) {
+      var count = Number(getVar("n_" + f.atLeastCount) || "0");
+      check(count > 0, "no request was counted as " + f.atLeastCount);
+      check(typeof v === "number" && v >= count, where + " = " + show(v) + ", expected >= the " + count + " requests counted as " + f.atLeastCount);
+    }
     if (f.nonEmpty) check(v !== undefined && v !== null && v !== "" && !(v.length === 0), where + " is empty: " + show(v));
   }
 
@@ -399,6 +404,14 @@ export function scwLib(pm) {
     }
   }
 
+  function streamTotalTokens(summary) {
+    for (var i = summary.shapes.length - 1; i >= 0; i--) {
+      var usage = (parseJson(summary.shapes[i]) || {}).usage;
+      if (usage && typeof usage.total_tokens === "number") return usage.total_tokens;
+    }
+    return undefined;
+  }
+
   function checkStream(sse, cdIndex, spec) {
     var st = spec.stream;
     if (st.done) check(sse.done, "stream has no [DONE] terminator");
@@ -416,6 +429,7 @@ export function scwLib(pm) {
       if (st.compareTexts !== false) check(deepEqual(summary.texts, saved.texts), "chunk contents differ: " + show(summary.texts) + " vs " + show(saved.texts));
       if (st.compareTexts !== false) check(deepEqual(summary.shapes, saved.shapes), "chunk finish_reason, tool calls, usage or terminal output differ: " + show(summary.shapes) + " vs " + show(saved.shapes));
     }
+    if (st.saveUsage) check(streamTotalTokens(summary) > 0, "stream has no usage.total_tokens to save as " + st.saveUsage);
     if (st.sameCount) {
       var other = parseJson(getVar("st_" + st.sameCount));
       check(other, "no stream was saved as " + st.sameCount);
@@ -534,6 +548,7 @@ export function scwLib(pm) {
     if (spec.saveCd && res.cd) setVar("cd_" + spec.saveCd, JSON.stringify(res.cd));
     if (spec.saveReq) setVar("rid_" + spec.saveReq, header("x-bifrost-request-id") || "");
     if (spec.stream && spec.stream.save && res.summary) setVar("st_" + spec.stream.save, JSON.stringify(res.summary));
+    if (spec.stream && spec.stream.saveUsage && res.summary) setVar("f_" + spec.stream.saveUsage, JSON.stringify(streamTotalTokens(res.summary)));
     var fields = spec.fields || [];
     for (var i = 0; i < fields.length; i++) {
       var v = pathGet(res.json, fields[i].path);
@@ -558,6 +573,8 @@ export function scwLib(pm) {
     var attempt = parseInt(getVar(key) || "0", 10);
     var res = null;
     var err = null;
+    // Every attempt that succeeds is counted, since a polled retry is a request of its own.
+    if (spec.countAs && pm.response.code === 200) setVar("n_" + spec.countAs, String(Number(getVar("n_" + spec.countAs) || "0") + 1));
     try {
       spec = resolveSpec(spec);
       res = evaluate(spec);
