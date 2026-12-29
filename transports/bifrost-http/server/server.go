@@ -4187,8 +4187,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// to the inference chain below can overwrite an /api entry that fit in its
 	// spare capacity (AuthBypassedMiddleware, without a config store).
 	apiChain := slices.Clone(apiMiddlewares)
-	// Outermost, so it compresses what the whole chain answers. Not in apiChain: /v1/mcp takes that one.
-	err = s.RegisterAPIRoutes(s.Ctx, s, slices.Concat([]schemas.BifrostHTTPMiddleware{handlers.APICompressionMiddleware()}, apiMiddlewares)...)
+	// The /api chain with compression outermost, so it compresses what the whole chain answers.
+	// Separate from apiChain, which /v1/mcp takes.
+	managementChain := slices.Concat([]schemas.BifrostHTTPMiddleware{handlers.APICompressionMiddleware()}, apiChain)
+	err = s.RegisterAPIRoutes(s.Ctx, s, managementChain...)
 	if err != nil {
 		tracer.Stop()
 		if s.WSTicketStore != nil {
@@ -4229,7 +4231,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 
 	err = s.RegisterInferenceRoutes(s.Ctx, inferenceMiddlewares...)
 	if err == nil {
-		err = s.RegisterAgentGatewayRoutes(s, apiChain, inferenceMiddlewares)
+		err = s.RegisterAgentGatewayRoutes(s, managementChain, inferenceMiddlewares)
 	}
 	if err != nil {
 		s.CloseAgentGateway()
