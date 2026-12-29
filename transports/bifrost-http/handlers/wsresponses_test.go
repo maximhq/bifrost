@@ -1506,6 +1506,7 @@ func TestSynthesizeWSResponsesEventsRefusalCustomAndMCPCall(t *testing.T) {
 				ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeRefusal, ResponsesOutputMessageContentRefusal: &schemas.ResponsesOutputMessageContentRefusal{Refusal: "cannot help"}}},
 			}},
 			{ID: schemas.Ptr("ctc_1"), Type: &customType, ResponsesToolMessage: &schemas.ResponsesToolMessage{ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "ls -la"}}},
+			{ID: schemas.Ptr("ctc_2"), Type: &customType, ResponsesToolMessage: &schemas.ResponsesToolMessage{ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: ""}}},
 			{ID: schemas.Ptr("mcp_1"), Type: &mcpType, ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: schemas.Ptr(`{"q":"x"}`)}},
 		},
 	}
@@ -1551,6 +1552,24 @@ func TestSynthesizeWSResponsesEventsRefusalCustomAndMCPCall(t *testing.T) {
 	}
 	if mcpDone.Input != nil {
 		t.Errorf("mcp_call arguments done input = %q, want nil", value(mcpDone.Input))
+	}
+	emptyDone := 0
+	for _, e := range events {
+		if e.ItemID == nil || *e.ItemID != "ctc_2" {
+			continue
+		}
+		if e.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta {
+			t.Errorf("empty custom tool call input delta emitted: %q", value(e.Delta))
+		}
+		if e.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDone {
+			emptyDone++
+			if e.Input == nil || *e.Input != "" {
+				t.Errorf("empty custom tool call input done input = %q, want empty string", value(e.Input))
+			}
+		}
+	}
+	if emptyDone != 1 {
+		t.Errorf("empty custom tool call input done events = %d, want 1", emptyDone)
 	}
 	for _, e := range events {
 		if e.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta || e.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone {
