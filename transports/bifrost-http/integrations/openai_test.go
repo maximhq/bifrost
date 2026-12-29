@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -1083,6 +1085,148 @@ func TestOpenAIRawPassthroughSkipsConvertedRequests(t *testing.T) {
 	require.Positive(t, checked, "no OpenAI chat/text/responses converters found")
 }
 
+// TestOpenAIChatMessageRoleValidation verifies OpenAI-compatible chat and Azure deployment routes
+// reject empty roles with indexed JSON errors before conversion, in both stream modes.
+func TestOpenAIChatMessageRoleValidation(t *testing.T) {
+	for _, prefix := range []string{"/openai", "/langchain", "/litellm", "/pydanticai", "/azure"} {
+		for _, path := range []string{"/v1/chat/completions", "/chat/completions", "/openai/deployments/{deploymentPath:*}"} {
+			// The Azure resource mount only exposes deployment-style paths.
+			if prefix == "/azure" && !strings.Contains(path, "deployments") {
+				continue
+			}
+			route := findOpenAIRoute(prefix, prefix+path)
+			require.NotNil(t, route)
+			for _, stream := range []bool{false, true} {
+				for _, tc := range []struct {
+					name, messages string
+					index          int
+				}{
+					{"missing", `[{"content":"hello"}]`, 0},
+					{"empty", `[{"role":"","content":"hello"}]`, 0},
+					{"null", `[{"role":null,"content":"hello"}]`, 0},
+					{"null message", `[null]`, 0},
+					{"later message", `[{"role":"user","content":"hello"},{"content":"world"}]`, 1},
+				} {
+					t.Run(fmt.Sprintf("%s%s/%s/stream=%t", prefix, path, tc.name, stream), func(t *testing.T) {
+						var ctx fasthttp.RequestCtx
+						body := []byte(fmt.Sprintf(`{"model":"ollama/gemma4:e4b","stream":%t,"messages":%s}`, stream, tc.messages))
+						req := &openai.OpenAIChatRequest{}
+						require.NoError(t, parseJSONRequestBody(body, req))
+						bctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+						handled := false
+						var err error
+						if route.ShortCircuit != nil {
+							handled, err = route.ShortCircuit(&ctx, bctx, req)
+						}
+						require.NoError(t, err)
+						require.True(t, handled, "invalid message must be refused before conversion/provider dispatch")
+						require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+						require.Equal(t, "application/json", string(ctx.Response.Header.ContentType()))
+						require.Equal(t, "invalid_request_error", gjson.GetBytes(ctx.Response.Body(), "error.type").String())
+						require.Equal(t, fmt.Sprintf("messages[%d].role is required", tc.index), gjson.GetBytes(ctx.Response.Body(), "error.message").String())
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestOpenAIChatMessageRoleValidationPreservesOtherRequests verifies role validation leaves
+// nonempty roles, unparsed large payloads, and non-chat requests untouched.
+func TestOpenAIChatMessageRoleValidationPreservesOtherRequests(t *testing.T) {
+	route := findOpenAIRoute("/openai", "/openai/openai/deployments/{deploymentPath:*}")
+	for _, tc := range []struct {
+		name  string
+		req   any
+		large bool
+	}{
+		{"nonempty roles", &openai.OpenAIChatRequest{Messages: []openai.OpenAIMessage{{Role: "system"}, {Role: "developer"}, {Role: "user"}, {Role: "assistant"}, {Role: "tool"}, {Role: "custom"}}}, false},
+		{"large payload without parsed messages", &openai.OpenAIChatRequest{}, true},
+		{"responses", &openai.OpenAIResponsesRequest{}, false},
+		{"embeddings", &openai.OpenAIEmbeddingRequest{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			bctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			if tc.large {
+				bctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+			}
+			if route.ShortCircuit != nil {
+				handled, err := route.ShortCircuit(&ctx, bctx, tc.req)
+				require.NoError(t, err)
+				require.False(t, handled)
+			}
+			require.Empty(t, ctx.Response.Body())
+		})
+	}
+}
+
+// BenchmarkOpenAIChatRequestPreparation measures decoding, pre-callback, role validation, and
+// conversion costs for increasing message counts, after warming the decoder and converter.
+func BenchmarkOpenAIChatRequestPreparation(b *testing.B) {
+	route := findOpenAIRoute("/openai", "/openai/v1/chat/completions")
+	for _, count := range []int{1, 16, 128} {
+		b.Run(fmt.Sprintf("messages=%d", count), func(b *testing.B) {
+			message := `{"role":"user","content":"hello"}`
+			body := []byte(`{"model":"openai/gpt-4o-mini","messages":[` + strings.TrimSuffix(strings.Repeat(message+",", count), ",") + `]}`)
+			var ctx fasthttp.RequestCtx
+			bctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			// Warm Sonic's decoder before measuring request processing.
+			warm := &openai.OpenAIChatRequest{}
+			if err := parseJSONRequestBody(body, warm); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := route.RequestConverter(bctx, warm); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &openai.OpenAIChatRequest{}
+				if err := parseJSONRequestBody(body, req); err != nil {
+					b.Fatal(err)
+				}
+				if err := route.PreCallback(&ctx, bctx, req); err != nil {
+					b.Fatal(err)
+				}
+				if route.ShortCircuit != nil {
+					handled, err := route.ShortCircuit(&ctx, bctx, req)
+					if err != nil || handled {
+						b.Fatalf("handled=%t err=%v", handled, err)
+					}
+				}
+				if _, err := route.RequestConverter(bctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkOpenAIChatMessageRoleValidation isolates the validation hook cost for already-decoded
+// valid requests as message counts grow, reporting time and allocations.
+func BenchmarkOpenAIChatMessageRoleValidation(b *testing.B) {
+	route := findOpenAIRoute("/openai", "/openai/v1/chat/completions")
+	for _, count := range []int{1, 16, 128} {
+		b.Run(fmt.Sprintf("messages=%d", count), func(b *testing.B) {
+			req := &openai.OpenAIChatRequest{Messages: make([]openai.OpenAIMessage, count)}
+			for i := range req.Messages {
+				req.Messages[i].Role = schemas.ChatMessageRoleUser
+			}
+			var ctx fasthttp.RequestCtx
+			bctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				if route.ShortCircuit != nil {
+					handled, err := route.ShortCircuit(&ctx, bctx, req)
+					if err != nil || handled {
+						b.Fatalf("handled=%t err=%v", handled, err)
+					}
+				}
+			}
+		})
+	}
+}
+
 // assertRawPaths checks that each path in redacted carries the replacement instead of the literal, and that each path
 // in untouched still holds its original value. Payloads here are synthetic.
 func assertRawPaths(t *testing.T, got []byte, redacted []string, untouched map[string]string) {
@@ -1480,4 +1624,134 @@ func TestParseOpenAIImageEditRequest_JSONFileIDRefused(t *testing.T) {
 	err := parseOpenAIImageEditMultipartRequest(ctx, &openai.OpenAIImageEditRequest{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "file_id")
+}
+
+func TestOpenAIRawPassthroughUnaryCustomTools(t *testing.T) {
+	names := map[string]struct{}{"blue": {}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	checked := 0
+	for _, route := range CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{}) {
+		switch route.Path {
+		case "/openai/v1/chat/completions":
+			checked++
+			t.Run("chat", func(t *testing.T) {
+				raw := `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"blue","arguments":"{\"input\":\"PING\"}"}}]}}]}`
+				var resp schemas.BifrostChatResponse
+				require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+				resp.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+				providerUtils.RestoreChatCustomToolCalls(&schemas.BifrostChatRequest{CustomToolNames: names}, &resp)
+				require.NotNil(t, resp.Choices[0].Message.ToolCalls[0].Custom)
+				require.Equal(t, "PING", resp.Choices[0].Message.ToolCalls[0].Custom.Input)
+				wire, err := route.ChatResponseConverter(ctx, &resp)
+				require.NoError(t, err)
+				require.Equal(t, raw, wire)
+			})
+		case "/openai/v1/responses":
+			checked++
+			t.Run("responses", func(t *testing.T) {
+				raw := `{"output":[{"type":"function_call","name":"blue","arguments":"{\"input\":\"PING\"}"}]}`
+				var resp schemas.BifrostResponsesResponse
+				require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+				resp.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+				providerUtils.RestoreResponsesToolCalls(&schemas.BifrostResponsesRequest{CustomToolNames: names}, &resp)
+				require.NotNil(t, resp.Output[0].ResponsesCustomToolCall)
+				require.Equal(t, "PING", resp.Output[0].ResponsesCustomToolCall.Input)
+				wire, err := route.ResponsesResponseConverter(ctx, &resp)
+				require.NoError(t, err)
+				require.Equal(t, raw, wire)
+			})
+		}
+	}
+	require.Equal(t, 2, checked, "expected both OpenAI SDK routes")
+}
+
+func TestOpenAIRawPassthroughRestoredCustomTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	names := map[string]struct{}{"blue": {}}
+	var chat, responses *StreamConfig
+	for _, route := range CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{}) {
+		switch route.Path {
+		case "/openai/v1/chat/completions":
+			chat = route.StreamConfig
+		case "/openai/v1/responses":
+			responses = route.StreamConfig
+		}
+	}
+	require.NotNil(t, chat)
+	require.NotNil(t, responses)
+
+	// The quote ends the JSON string, and shares a provider frame with the input.
+	t.Run("chat", func(t *testing.T) {
+		var inputs []string
+		run := providerUtils.WrapChatCustomToolRestorePostHookRunner(func(ctx *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			_, wire, err := chat.ChatStreamResponseConverter(ctx, r.ChatResponse)
+			require.NoError(t, err)
+			body, err := json.Marshal(wire)
+			require.NoError(t, err)
+			tool := gjson.GetBytes(body, "choices.0.delta.tool_calls.0")
+			require.True(t, tool.Get("custom").Exists(), "%s", body)
+			inputs = append(inputs, tool.Get("custom.input").String())
+			return r, e
+		}, &schemas.BifrostChatRequest{CustomToolNames: names})
+		for _, raw := range []string{
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"blue","arguments":""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"input\":\""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"PING\""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}`,
+		} {
+			var chunk schemas.BifrostChatResponse
+			require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
+			chunk.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+			run(ctx, &schemas.BifrostResponse{ChatResponse: &chunk}, nil)
+			require.Equal(t, raw, chunk.ExtraFields.RawResponse, "logging retains the original capture")
+		}
+		require.Equal(t, []string{"", "PING"}, inputs)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		var types []string
+		run := providerUtils.WrapResponsesToolRestorePostHookRunner(func(ctx *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			label, wire, err := responses.ResponsesStreamResponseConverter(ctx, r.ResponsesStreamResponse)
+			require.NoError(t, err)
+			body, err := json.Marshal(wire)
+			require.NoError(t, err)
+			require.Equal(t, label, gjson.GetBytes(body, "type").String(), "%s", body)
+			types = append(types, label)
+			switch label {
+			case "response.custom_tool_call_input.delta":
+				require.Equal(t, "PING", gjson.GetBytes(body, "delta").String())
+			case "response.custom_tool_call_input.done":
+				require.Equal(t, "PING", gjson.GetBytes(body, "input").String())
+			case "response.output_item.added", "response.output_item.done":
+				require.Equal(t, "custom_tool_call", gjson.GetBytes(body, "item.type").String())
+			case "response.completed":
+				require.Equal(t, "PING", gjson.GetBytes(body, "response.output.0.input").String())
+			}
+			return r, e
+		}, &schemas.BifrostResponsesRequest{CustomToolNames: names})
+		for _, raw := range []string{
+			`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","name":"blue","arguments":""}}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"input\":\""}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"PING\""}`,
+			`{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"}"}`,
+			`{"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"input\":\"PING\"}"}`,
+			`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","name":"blue","arguments":"{\"input\":\"PING\"}"}}`,
+			`{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc_1","name":"blue","arguments":"{\"input\":\"PING\"}"}]}}`,
+		} {
+			var chunk schemas.BifrostResponsesStreamResponse
+			require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
+			chunk.ExtraFields = schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: raw}
+			run(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &chunk}, nil)
+			require.Equal(t, raw, chunk.ExtraFields.RawResponse)
+		}
+		require.Equal(t, []string{"response.output_item.added", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done", "response.output_item.done", "response.completed"}, types)
+	})
+}
+
+func BenchmarkOpenAIChatRawPassthrough(b *testing.B) {
+	chunk := &schemas.BifrostChatResponse{ExtraFields: schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: `{"choices":[]}`}}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _, _ = openAIChatStreamWireConverter(nil, chunk)
+	}
 }

@@ -158,12 +158,12 @@ func lbCtx() *schemas.BifrostContext {
 // permit's weight: the whole point of composing permits onto a request rather than beside it.
 func TestLoadBalanceProvider_ComposedProviderParticipates(t *testing.T) {
 	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-lb", "LB VK", nil)
-	contributed := grant.NewPermit("other", "o1", "Pool", true, false, []schemas.ProviderPermit{{
+	contributed := grant.NewPermit("other", "o1", "Pool", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 		Provider:      "groq",
 		AllowedModels: []string{"*"},
 		KeyIDs:        []string{"key-shared"},
 		Weight:        schemas.Ptr(2.0),
-	}}, nil)
+	}}))
 	p := newLoadBalanceTestPluginWithStore(t, vk, &permitStore{
 		scoping: contributed,
 		mode:    grant.Union,
@@ -315,12 +315,12 @@ func TestPublishRoutingAllowlist(t *testing.T) {
 // candidates, weights and fallbacks a key would have produced.
 func TestLoadBalanceProvider_GrantsHeldWithoutAKeyAreBalanced(t *testing.T) {
 	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-lb", "LB VK", nil)
-	held := grant.NewPermit("other", "o1", "Holder", true, false, []schemas.ProviderPermit{{
+	held := grant.NewPermit("other", "o1", "Holder", true, false, grant.WithProviderPermits([]schemas.ProviderPermit{{
 		Provider:      "groq",
 		AllowedModels: []string{"*"},
 		KeyIDs:        []string{"key-shared"},
 		Weight:        schemas.Ptr(2.0),
-	}}, nil)
+	}}))
 	p := newLoadBalanceTestPluginWithStore(t, vk, &permitStore{baseOverride: held})
 
 	req := &schemas.BifrostRequest{

@@ -749,7 +749,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		return t.Type == schemas.ResponsesToolTypeComputer
 	})
 	signedSearches := schemas.SignedToolSearchCalls(bifrostReq.Input)
-	for _, message := range bifrostReq.Input {
+	for _, message := range utils.WithoutClaudeReasoningItems(ctx, bifrostReq.Model, bifrostReq.Input) {
 		if !keepAdditionalTools && message.Type != nil &&
 			*message.Type == schemas.ResponsesMessageTypeAdditionalTools {
 			hoistedTools = append(hoistedTools, hoistAdditionalTools(message)...)
@@ -1119,6 +1119,13 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 				// Clone the embedded pointer to avoid mutating the original input
 				reasoningCopy := *message.ResponsesReasoning
 				message.ResponsesReasoning = &reasoningCopy
+				// A label is Bifrost's own marking (schemas.ReasoningTokenLabelPrefix):
+				// the upstream gets the token it carries.
+				if enc := message.ResponsesReasoning.EncryptedContent; enc != nil {
+					if payload := schemas.ReasoningTokenPayload(*enc); payload != *enc {
+						message.ResponsesReasoning.EncryptedContent = &payload
+					}
+				}
 				// Strip cross-provider encrypted content that non-reasoning models cannot decrypt.
 				// Reasoning models (o1/o3/o4/GPT-5) may use EncryptedContent for multi-turn state.
 				// Compaction items always carry encrypted_content and must never be stripped.

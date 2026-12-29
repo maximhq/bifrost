@@ -74,7 +74,6 @@ SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Agent Gateway",
             "Relays",
             "OAuth",
-            "Circuit Breaker",
             "Logging",
             "Prompt Repository",
             "Skills",
@@ -86,6 +85,13 @@ SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Notifications",
             "News Feeds",
             "Warp",
+        ),
+    ),
+    (
+        "Routing",
+        (
+            "Circuit Breaker",
+            "Cluster",
         ),
     ),
 )

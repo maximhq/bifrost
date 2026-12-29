@@ -364,6 +364,33 @@ func TestAzureOpenAIRoutesOnResourceBaseURL(t *testing.T) {
 	require.Equal(t, "/openai/v1/audio/speech", path)
 }
 
+// A direct key an Azure SDK sends is marked as Azure's on the Azure mount and, by its User-Agent, on the
+// OpenAI one, so the model catalog prefers Azure for a bare model.
+func TestAzureDirectKeyIsMarkedAzureOnBothMounts(t *testing.T) {
+	want := map[string]bool{
+		"/azure/openai/responses": false, "/azure/openai/responses/input_tokens": false,
+		"/openai/v1/chat/completions": false, "/openai/v1/responses": false, "/openai/v1/embeddings": false,
+		"/openai/v1/images/generations": false, "/openai/v1/audio/speech": false,
+	}
+	routes := append(createAzureOpenAIRouteConfigs("/azure", &mockHandlerStore{}), CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{})...)
+	for _, route := range routes {
+		if _, listed := want[route.Path]; !listed || route.Method != fasthttp.MethodPost {
+			continue
+		}
+		want[route.Path] = true
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetRequestURI(route.Path)
+		ctx.Request.Header.SetUserAgent("AzureOpenAI/Python 1.40.0")
+		bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+		require.NoError(t, route.PreCallback(&ctx, bifrostCtx, nil))
+		require.Equal(t, true, bifrostCtx.Value(schemas.BifrostContextKeyIsAzureUserAgent), route.Path)
+	}
+	for path, checked := range want {
+		require.True(t, checked, "no POST route %s", path)
+	}
+}
+
 // TestAzureOpenAIMountIsAnAzureRequest pins that a request on /azure/openai/ counts as an Azure client
 // whatever its User-Agent: a files call with no provider reaches Azure, the responses route hints Azure
 // to the model catalog, and the same call on the OpenAI integration still defaults to OpenAI.

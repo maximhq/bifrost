@@ -152,7 +152,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		&tables.TableOauthConfig{ID: "oauth-1", RedirectURI: "https://gateway.example/callback", Status: "authorized"},
 	)
 	insert(t, db, &tables.TableMCPClient{
-		ClientID: "mcp-full", Name: "mcp_full", EndpointSlug: "mcp-full", IsCodeModeClient: true,
+		ClientID: "mcp-full", Name: "mcp_full", Description: "Searches the handbook", EndpointSlug: "mcp-full", IsCodeModeClient: true,
 		ServerTypeOnSlug: schemas.MCPServerTypeOnSlugEnabled, ConnectionType: string(schemas.MCPConnectionTypeHTTP),
 		ConnectionString: schemas.NewSecretVar("https://mcp.example/mcp"),
 		StdioConfig:      &schemas.MCPStdioConfig{Command: "server", Args: []string{"--stdio"}},
@@ -501,6 +501,11 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	endpoints, err := WebhookEndpointsByID(ctx, db, []string{"wh-1"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "webhook endpoint", endpoints, nil)
+
+	require.NoError(t, store.UpsertFeatureFlag(ctx, "flag-1", true, 5))
+	flags, err := FeatureFlagsByID(ctx, db, []string{"flag-1"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "feature flag", flags, nil)
 
 	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
 		Name: "search", Description: "search upstream", BaseURL: "https://search.example/api",

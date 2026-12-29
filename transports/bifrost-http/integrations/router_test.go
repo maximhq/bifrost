@@ -308,17 +308,40 @@ func TestChatGPTPassthroughRouterRegistersOnlyCodexRoutes(t *testing.T) {
 		}
 	})
 
+	// The dashboard's catch-all is registered on the same router in the server; a path the
+	// passthrough router does not forward must not fall through to it.
+	r.GET("/{filepath:*}", func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("text/html")
+		ctx.SetStatusCode(fasthttp.StatusOK)
+	})
+
 	cases := []struct {
-		method string
-		uri    string
-		want   int
+		method    string
+		uri       string
+		want      int
+		wantAllow string
 	}{
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models?client_version=0.160.0", fasthttp.StatusNoContent},
-		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusNoContent},
-		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/models", fasthttp.StatusMethodNotAllowed},
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusMethodNotAllowed}, // the upgrade is the Codex WebSocket relay's route, not this router's
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/conversations", fasthttp.StatusNotFound},
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models/gpt-5.5", fasthttp.StatusNotFound},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models?client_version=0.160.0", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/images/generations", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/images/edits", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/realtime/calls", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/memories/trace_summarize", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/responses/compact", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/models", fasthttp.StatusMethodNotAllowed, "GET"},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusMethodNotAllowed, "POST"}, // the upgrade is the Codex WebSocket relay's route, not this router's
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/images/generations", fasthttp.StatusMethodNotAllowed, "POST"},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/conversations", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/conversation", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models/gpt-5.5", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/images/variations", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodDelete, "/chatgpt_passthrough/backend-api/codex/responses/resp_1", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodGet, "/chatgpt_passthrough", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/", fasthttp.StatusNotFound, ""},
+		// The router matches the raw path, so a non-canonical spelling of a listed route is unmatched: a 404,
+		// not a 405 naming the method the route does allow.
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex//responses", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/%72esponses", fasthttp.StatusNotFound, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.uri, func(t *testing.T) {
@@ -327,6 +350,12 @@ func TestChatGPTPassthroughRouterRegistersOnlyCodexRoutes(t *testing.T) {
 			ctx.Request.SetRequestURI(tc.uri)
 			r.Handler(&ctx)
 			require.Equal(t, tc.want, ctx.Response.StatusCode())
+			if tc.want == fasthttp.StatusNoContent {
+				return
+			}
+			require.Equal(t, "application/json", string(ctx.Response.Header.ContentType()))
+			require.True(t, sonic.Valid(ctx.Response.Body()), "error body must be JSON: %s", ctx.Response.Body())
+			require.Equal(t, tc.wantAllow, string(ctx.Response.Header.Peek(fasthttp.HeaderAllow)))
 		})
 	}
 }
@@ -2242,7 +2271,7 @@ func TestNewChatGPTCodexTurn(t *testing.T) {
 	headers := map[string]string{"chatgpt-account-id": "acct"}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	req, err := NewChatGPTCodexTurn(ctx, frame, headers)
+	req, err := NewChatGPTCodexTurn(ctx, nil, frame, headers)
 	require.NoError(t, err)
 	require.Equal(t, string(frame), string(req.Body))
 	require.Equal(t, "gpt-5-codex", req.Model)
@@ -2262,8 +2291,26 @@ func TestNewChatGPTCodexTurn(t *testing.T) {
 	require.Contains(t, string(rewritten), "mail [EMAIL]")
 	require.Equal(t, string(frame), string(req.Body), "rewriting must not touch the forwarded frame")
 
-	_, err = NewChatGPTCodexTurn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), []byte(`{"type":"response.create"`), headers)
+	charged, _ := ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+	require.False(t, charged, "without a store saying otherwise a turn is charged")
+
+	_, err = NewChatGPTCodexTurn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), nil, []byte(`{"type":"response.create"`), headers)
 	require.Error(t, err)
+}
+
+// TestNewChatGPTCodexTurnUsageNotCharged pins that a websocket turn follows the openai provider's
+// setting the way an HTTP turn does: on, the turn is left out of budgets and rate limits; off, it is not.
+func TestNewChatGPTCodexTurnUsageNotCharged(t *testing.T) {
+	frame := []byte(`{"type":"response.create","model":"gpt-5-codex","input":[]}`)
+	for _, excluded := range []bool{true, false} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, err := NewChatGPTCodexTurn(ctx, &mockHandlerStore{chatGPTPassthroughExcludedFromLimits: excluded}, frame, nil)
+		require.NoError(t, err)
+		notCharged, _ := ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+		skipLimits, _ := ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool)
+		require.Equal(t, excluded, notCharged)
+		require.Equal(t, excluded, skipLimits)
+	}
 }
 
 // passthroughRewriteCustom is a custom provider based on Anthropic that may forward every passthrough route.
@@ -2782,10 +2829,12 @@ func TestListModelsDirectKeyStaysOnTheRouteProvider(t *testing.T) {
 	ctx := list("/openai/v1/models", map[string]string{"Authorization": "Bearer sk-caller-openai"})
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 	require.Equal(t, map[string][]string{"openai": {"Bearer sk-caller-openai"}}, take(), "the caller's OpenAI key must reach OpenAI only")
+	require.Contains(t, string(ctx.Response.Body()), "gpt-4o-mini", "the listing must carry the models OpenAI answered with")
 
 	ctx = list("/anthropic/v1/models", map[string]string{"x-api-key": "sk-caller-anthropic"})
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 	require.Equal(t, map[string][]string{"anthropic": {"sk-caller-anthropic"}}, take(), "the caller's Anthropic key must reach Anthropic only")
+	require.Contains(t, string(ctx.Response.Body()), "claude-test", "the listing must carry the models Anthropic answered with")
 
 	ctx = list("/openai/v1/models", map[string]string{"Authorization": "Bearer sk-caller-openai", "x-bf-model-provider": "all"})
 	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
@@ -3007,6 +3056,8 @@ type codexPassthroughReceipt struct {
 	skipKeySelection bool
 	skipModelCheck   bool
 	modelListFilter  schemas.PassthroughModelListFilter
+	usageNotCharged  bool
+	skipLimits       bool
 }
 
 // GetName identifies the isolated test plugin.
@@ -3027,6 +3078,8 @@ func (p *codexPassthroughReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *s
 	p.skipKeySelection, _ = ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
 	p.skipModelCheck, _ = ctx.Value(schemas.BifrostContextKeySkipModelCheck).(bool)
 	p.modelListFilter, _ = ctx.Value(schemas.BifrostContextKeyPassthroughModelListFilter).(schemas.PassthroughModelListFilter)
+	p.usageNotCharged, _ = ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+	p.skipLimits, _ = ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool)
 	status := 403
 	return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Message: "synthetic policy denial"}}}, nil
 }
@@ -3066,6 +3119,204 @@ func TestChatGPTPassthroughStreamsWithoutBodyFlag(t *testing.T) {
 			require.Equal(t, "/backend-api/codex/responses", plugin.request.PassthroughRequest.Path)
 			require.Equal(t, body, string(plugin.request.PassthroughRequest.Body))
 			require.Equal(t, "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature", plugin.request.PassthroughRequest.SafeHeaders["authorization"])
+		})
+	}
+}
+
+// TestChatGPTPassthroughAllowHeaderNamesRelayUpgrade covers the responses path with the Codex WebSocket
+// relay registered beside the router, as the server does: a wrong method there is told about both the
+// relay's GET and the router's POST.
+func TestChatGPTPassthroughAllowHeaderNamesRelayUpgrade(t *testing.T) {
+	r := router.New()
+	r.GET(ChatGPTCodexResponsesRoute, func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusUpgradeRequired) })
+	NewChatGPTPassthroughRouter(nil, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }
+	})
+	cases := []struct {
+		method    string
+		want      int
+		wantAllow string
+	}{
+		{fasthttp.MethodPut, fasthttp.StatusMethodNotAllowed, "POST, GET"},
+		{fasthttp.MethodDelete, fasthttp.StatusMethodNotAllowed, "POST, GET"},
+		{fasthttp.MethodGet, fasthttp.StatusUpgradeRequired, ""},
+		{fasthttp.MethodPost, fasthttp.StatusNoContent, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(ChatGPTCodexResponsesRoute)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode())
+			require.Equal(t, tc.wantAllow, string(ctx.Response.Header.Peek(fasthttp.HeaderAllow)))
+		})
+	}
+}
+
+// TestChatGPTPassthroughRefusesTopLevelModelOnRealtimeCall covers a realtime call that names a model where
+// governance reads it as well as at session.model: governance would admit it on the first while chatgpt.com
+// runs the second, so it is refused before any plugin or upstream sees it. The bodies are synthetic.
+func TestChatGPTPassthroughRefusesTopLevelModelOnRealtimeCall(t *testing.T) {
+	jsonBody := `{"model":"gpt-6.3-astra","sdp":"v=0\r\n","session":{"model":"gpt-live-1.1-codex"}}`
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("model", "gpt-6.3-astra"))
+	require.NoError(t, writer.WriteField("sdp", "v=0"))
+	require.NoError(t, writer.WriteField("session", `{"model":"gpt-live-1.1-codex"}`))
+	require.NoError(t, writer.Close())
+	cases := []struct {
+		name        string
+		contentType string
+		body        []byte
+	}{
+		{"json top-level model", "application/json", []byte(jsonBody)},
+		{"multipart model field", writer.FormDataContentType(), form.Bytes()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/chatgpt_passthrough/backend-api/codex/realtime/calls")
+			ctx.Request.Header.SetContentType(tc.contentType)
+			ctx.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature")
+			ctx.Request.SetBody(tc.body)
+			r.Handler(&ctx)
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Contains(t, string(ctx.Response.Body()), "remove the top-level model")
+			require.Nil(t, plugin.request, "the request must be refused before any plugin sees it")
+		})
+	}
+}
+
+// TestChatGPTPassthroughForwardsCodexUnaryRoutes covers the Codex endpoints other than responses and the
+// model list: each is forwarded to the same path on chatgpt.com, buffered, with the caller's ChatGPT token.
+// The bodies are synthetic.
+func TestChatGPTPassthroughForwardsCodexUnaryRoutes(t *testing.T) {
+	jwt := "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature"
+	cases := []struct {
+		path        string
+		contentType string
+		body        string
+		wantModel   string
+	}{
+		{"/backend-api/codex/images/generations", "application/json", `{"model":"gpt-image-2","prompt":"a red square","size":"1024x1024"}`, "gpt-image-2"},
+		{"/backend-api/codex/images/edits", "application/json", `{"model":"gpt-image-2","prompt":"make it blue","images":[{"image_url":"data:image/png;base64,AAAA"}]}`, "gpt-image-2"},
+		{"/backend-api/codex/memories/trace_summarize", "application/json", `{"model":"gpt-5.5","traces":[]}`, "gpt-5.5"},
+		{"/backend-api/codex/responses/compact", "application/json", `{"model":"gpt-5.5","input":[]}`, "gpt-5.5"},
+		{"/backend-api/codex/realtime/calls", "application/sdp", "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n", ""},
+		// The realtime model sits at session.model and is deliberately not read: a virtual key's "*"
+		// covers only catalogued models, and Codex's voice model is not one, so naming it would
+		// refuse every unrestricted key. Unread, it passes keys that allow every OpenAI model.
+		{"/backend-api/codex/realtime/calls", "application/json", `{"sdp":"v=0\r\n","session":{"instructions":"x","model":"gpt-live-1.1-codex"}}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path+" "+tc.contentType, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/chatgpt_passthrough" + tc.path)
+			ctx.Request.Header.SetContentType(tc.contentType)
+			ctx.Request.Header.Set("Authorization", jwt)
+			ctx.Request.SetBodyString(tc.body)
+			r.Handler(&ctx)
+			require.Equal(t, 403, ctx.Response.StatusCode())
+			require.NotNil(t, plugin.request)
+			require.Equal(t, schemas.PassthroughRequest, plugin.request.RequestType, "these endpoints answer with one JSON or SDP body")
+			require.True(t, plugin.skipKeySelection)
+			require.False(t, plugin.skipModelCheck, "the model allowlist still applies")
+			req := plugin.request.PassthroughRequest
+			require.Equal(t, "https://chatgpt.com", req.UpstreamURL)
+			require.Equal(t, tc.path, req.Path)
+			require.Equal(t, tc.wantModel, req.Model)
+			require.Equal(t, tc.body, string(req.Body))
+			require.Equal(t, jwt, req.SafeHeaders["authorization"])
+		})
+	}
+}
+
+// TestChatGPTPassthroughForwardsAstraResponsesInputUnchanged checks that a Codex responses turn carrying
+// audio input, a video reference and the video_read tool reaches the upstream byte for byte. The body is synthetic.
+func TestChatGPTPassthroughForwardsAstraResponsesInputUnchanged(t *testing.T) {
+	plugin := &codexPassthroughReceipt{}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+	body := `{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"message","role":"user","content":[` +
+		`{"type":"input_text","text":"what is said here?"},` +
+		`{"type":"input_audio","input_audio":{"data":"UklGRiQAAABXQVZF","format":"wav"}},` +
+		`{"type":"input_video_reference","video_id":"video_synthetic"}]}],` +
+		`"tools":[{"type":"video_read"}]}`
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/chatgpt_passthrough/backend-api/codex/responses")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature")
+	ctx.Request.SetBodyString(body)
+	r.Handler(&ctx)
+	require.Equal(t, 403, ctx.Response.StatusCode())
+	require.NotNil(t, plugin.request)
+	require.Equal(t, "gpt-6.3-astra", plugin.request.PassthroughRequest.Model)
+	require.Equal(t, body, string(plugin.request.PassthroughRequest.Body))
+}
+
+// TestChatGPTPassthroughUsageNotCharged pins when a passthrough call is left out of budgets and rate
+// limits: only on the ChatGPT route, only when the openai provider opts in, and only when the caller's
+// ChatGPT token is what pays. A call the stored OpenAI key serves is the gateway's spend and is charged.
+func TestChatGPTPassthroughUsageNotCharged(t *testing.T) {
+	const chatGPTToken = "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature"
+	cases := []struct {
+		name     string
+		excluded bool
+		openai   bool // the /openai_passthrough route instead of the ChatGPT one
+		path     string
+		auth     string
+		want     bool
+	}{
+		{name: "toggle on, ChatGPT token", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: chatGPTToken, want: true},
+		{name: "toggle off, ChatGPT token", excluded: false, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: chatGPTToken, want: false},
+		{name: "toggle on, stored key serves a non-ChatGPT token", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: "Bearer sk-not-a-chatgpt-token", want: false},
+		{name: "toggle on, no Authorization", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", want: false},
+		{name: "toggle on, OpenAI passthrough route", excluded: true, openai: true, path: "/openai_passthrough/v1/responses", auth: chatGPTToken, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			store := &mockHandlerStore{chatGPTPassthroughExcludedFromLimits: tc.excluded}
+			r := router.New()
+			if tc.openai {
+				NewOpenAIPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+			} else {
+				NewChatGPTPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod("POST")
+			ctx.Request.SetRequestURI(tc.path)
+			ctx.Request.Header.SetContentType("application/json")
+			if tc.auth != "" {
+				ctx.Request.Header.Set("Authorization", tc.auth)
+			}
+			ctx.Request.SetBodyString(`{"model":"gpt-5.5","input":[]}`)
+			r.Handler(&ctx)
+			require.NotNil(t, plugin.request, "the request must reach the plugin pipeline")
+			require.Equal(t, tc.want, plugin.usageNotCharged)
+			require.Equal(t, tc.want, plugin.skipLimits, "a call left out of limits must also skip their checks")
 		})
 	}
 }
