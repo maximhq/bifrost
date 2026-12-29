@@ -423,3 +423,63 @@ func BenchmarkToBifrostChatResponseEmptyContent(b *testing.B) {
 		})
 	}
 }
+
+
+// TestToBifrostChatResponse_TextBearingSuccessKeepsContentFinishReasonAndUsage
+// guards the ordinary text-bearing Converse success against the empty-content
+// defaulting: content, finish_reason and usage must pass through unchanged,
+// whether the model is named by foundation model id or inference profile ARN.
+func TestToBifrostChatResponse_TextBearingSuccessKeepsContentFinishReasonAndUsage(t *testing.T) {
+	raw := `{"output":{"message":{"role":"assistant","content":[{"text":"hello from bedrock"}]}},"stopReason":"end_turn","usage":{"inputTokens":9,"outputTokens":4,"totalTokens":13}}`
+	tests := []struct {
+		name  string
+		model string
+	}{
+		{name: "foundation model id", model: "anthropic.claude-opus-4-7"},
+		{name: "inference profile arn", model: "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-opus-4-7"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var resp BedrockConverseResponse
+			if err := sonic.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatalf("unmarshal fixture: %v", err)
+			}
+			bifrostResp, err := resp.ToBifrostChatResponse(context.Background(), tt.model)
+			if err != nil {
+				t.Fatalf("ToBifrostChatResponse: %v", err)
+			}
+			if bifrostResp == nil || len(bifrostResp.Choices) != 1 {
+				t.Fatalf("expected one choice, got %+v", bifrostResp)
+			}
+			choice := bifrostResp.Choices[0]
+			if choice.Message == nil || choice.Message.Content == nil || choice.Message.Content.ContentStr == nil || *choice.Message.Content.ContentStr != "hello from bedrock" {
+				t.Errorf("content = %+v, want %q", choice.Message, "hello from bedrock")
+			}
+			if choice.FinishReason == nil || *choice.FinishReason != "stop" {
+				t.Errorf("finish_reason = %v, want %q", choice.FinishReason, "stop")
+			}
+			if bifrostResp.Usage == nil || bifrostResp.Usage.PromptTokens != 9 || bifrostResp.Usage.CompletionTokens != 4 || bifrostResp.Usage.TotalTokens != 13 {
+				t.Errorf("usage = %+v, want prompt 9, completion 4, total 13", bifrostResp.Usage)
+			}
+			out, err := sonic.Marshal(bifrostResp)
+			if err != nil {
+				t.Fatalf("marshal response: %v", err)
+			}
+			if got := gjson.GetBytes(out, "choices.0.message.content").String(); got != "hello from bedrock" {
+				t.Errorf("wire content = %q, want %q: %s", got, "hello from bedrock", out)
+			}
+			if got := gjson.GetBytes(out, "choices.0.finish_reason").String(); got != "stop" {
+				t.Errorf("wire finish_reason = %q, want %q: %s", got, "stop", out)
+			}
+			if got := gjson.GetBytes(out, "usage.prompt_tokens").Int(); got != 9 {
+				t.Errorf("wire usage.prompt_tokens = %d, want 9: %s", got, out)
+			}
+			if got := gjson.GetBytes(out, "usage.completion_tokens").Int(); got != 4 {
+				t.Errorf("wire usage.completion_tokens = %d, want 4: %s", got, out)
+			}
+			if got := gjson.GetBytes(out, "usage.total_tokens").Int(); got != 13 {
+				t.Errorf("wire usage.total_tokens = %d, want 13: %s", got, out)
+			}
+		})
+	}
+}
