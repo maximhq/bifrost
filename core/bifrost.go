@@ -6107,16 +6107,42 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 		return false
 	}
 
-	if fallbacks[0].Inferred && !isNoKeySupportsModel(primaryErr) && ClassifyFailure(primaryErr) == schemas.FailureClassCallerFault {
-		bifrost.logger.Debug("primary refused the request itself, not trying %d inferred fallbacks", len(fallbacks))
-		if ctx != nil {
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Primary refused the request itself (%s); skipping %d model-catalog fallback(s) the caller did not name", routingErrorSummary(primaryErr), len(fallbacks)))
+	skipCallerFault := fallbacks[0].Inferred || fallbacks[0].SkipFallbackOnCallerFault || skipFallbackOnCallerFaultFromCtx(ctx)
+	if skipCallerFault && !isNoKeySupportsModel(primaryErr) && ClassifyFailure(primaryErr) == schemas.FailureClassCallerFault {
+		if fallbacks[0].Inferred {
+			bifrost.logger.Debug("primary refused the request itself, not trying %d inferred fallbacks", len(fallbacks))
+			if ctx != nil {
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Primary refused the request itself (%s); skipping %d model-catalog fallback(s) the caller did not name", routingErrorSummary(primaryErr), len(fallbacks)))
+			}
+		} else {
+			bifrost.logger.Debug("primary refused the request itself, skipping %d fallbacks due to skip_fallback_on_caller_fault", len(fallbacks))
+			if ctx != nil {
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Primary refused the request itself (%s); skipping %d fallback(s) due to skip_fallback_on_caller_fault", routingErrorSummary(primaryErr), len(fallbacks)))
+			}
 		}
 		return false
 	}
 
 	// Should proceed with fallbacks
 	return true
+}
+
+func skipFallbackOnCallerFaultFromCtx(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
+	return v
+}
+
+func shouldSkipFallbackOnCallerFault(ctx *schemas.BifrostContext, fallback schemas.Fallback, lastErr *schemas.BifrostError) bool {
+	if lastErr == nil {
+		return false
+	}
+	if !fallback.Inferred && !fallback.SkipFallbackOnCallerFault && !skipFallbackOnCallerFaultFromCtx(ctx) {
+		return false
+	}
+	return !isNoKeySupportsModel(lastErr) && ClassifyFailure(lastErr) == schemas.FailureClassCallerFault
 }
 
 // isNoKeySupportsModel reports whether the error is the key pool's refusal for a model none of
@@ -6505,6 +6531,17 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		if checkClientDisconnect(ctx) {
 			break
 		}
+		if shouldSkipFallbackOnCallerFault(ctx, fallback, lastErr) {
+			if fallback.Inferred {
+				bifrost.logger.Debug("previous attempt refused the request itself, skipping inferred fallback %s/%s", fallback.Provider, fallback.Model)
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping inferred fallback %s/%s", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
+			} else {
+				bifrost.logger.Debug("previous attempt refused the request itself, skipping fallback %s/%s due to skip_fallback_on_caller_fault", fallback.Provider, fallback.Model)
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping fallback %s/%s due to skip_fallback_on_caller_fault", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
+			}
+			fallbackAttempts = append(fallbackAttempts, fallbackAttemptOf(fallback, nil))
+			continue
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		bifrost.logger.Debug("trying fallback provider %s with model %s", fallback.Provider, fallback.Model)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
@@ -6784,6 +6821,17 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	for i, fallback := range fallbacks {
 		if checkClientDisconnect(ctx) {
 			break
+		}
+		if shouldSkipFallbackOnCallerFault(ctx, fallback, lastErr) {
+			if fallback.Inferred {
+				bifrost.logger.Debug("previous attempt refused the request itself, skipping inferred fallback %s/%s", fallback.Provider, fallback.Model)
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping inferred fallback %s/%s", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
+			} else {
+				bifrost.logger.Debug("previous attempt refused the request itself, skipping fallback %s/%s due to skip_fallback_on_caller_fault", fallback.Provider, fallback.Model)
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Previous attempt refused the request itself (%s); skipping fallback %s/%s due to skip_fallback_on_caller_fault", routingErrorSummary(lastErr), fallback.Provider, fallback.Model))
+			}
+			fallbackAttempts = append(fallbackAttempts, fallbackAttemptOf(fallback, nil))
+			continue
 		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))

@@ -7978,3 +7978,31 @@ func TestMigrationAddBatchJobsTargetModelColumn(t *testing.T) {
 
 	require.NoError(t, step.run(ctx, db, testMigrationLogger), "running it again is a no-op")
 }
+
+// TestMigrationAddModelRouterTargetSkipCallerFaultColumn verifies that an older
+// model_router_targets table without skip_fallback_on_caller_fault gains the column
+// with default false, preserves existing targets, and is idempotent on re-run.
+func TestMigrationAddModelRouterTargetSkipCallerFaultColumn(t *testing.T) {
+	ctx := context.Background()
+	store, db := setupFullMigrationDB(t)
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_model_router_target_skip_caller_fault_column").Error)
+	require.NoError(t, db.Exec("ALTER TABLE model_router_targets DROP COLUMN skip_fallback_on_caller_fault").Error)
+	require.False(t, mg.HasColumn(&tables.TableModelRouterTarget{}, "skip_fallback_on_caller_fault"))
+
+	require.NoError(t, db.Exec(`INSERT INTO model_routers (id, name, mode, classifier, scope, enabled, priority, created_at, updated_at)
+		VALUES ('support', 'Support', 'conditional', '', 'global', true, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO model_router_targets (router_id, tier, provider, model, weight)
+		VALUES ('support', '', 'openai', 'gpt-4o', 1)`).Error)
+
+	step := configstoreMigrationSteps[migrationStepIndex(t, "add_model_router_target_skip_caller_fault_column")]
+	require.NoError(t, step.run(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableModelRouterTarget{}, "skip_fallback_on_caller_fault"))
+	require.NoError(t, step.run(ctx, db, testMigrationLogger), "running again is a no-op")
+
+	router, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	require.Len(t, router.Targets, 1)
+	assert.False(t, router.Targets[0].SkipFallbackOnCallerFault)
+}

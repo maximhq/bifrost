@@ -334,6 +334,7 @@ const (
 	BifrostContextKeyStreamFirstTokenTimeout             BifrostContextKey = "bifrost-stream-first-token-timeout"      // time.Duration (TTFT deadline for streaming requests: an attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. Set by the routing plugin or an SDK caller)
 	BifrostContextKeyStreamAttemptAbort                  BifrostContextKey = "bifrost-stream-attempt-abort"            // *providerUtils.AttemptAbort (set by bifrost for one stream attempt with a first-token deadline - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyStreamCommitWatch                   BifrostContextKey = "bifrost-stream-commit-watch"             // bool (set by bifrost when a held stream attempt produces its first output; consumed by the pause/resume gate - DO NOT SET THIS MANUALLY)
+	BifrostContextKeySkipFallbackOnCallerFault           BifrostContextKey = "bifrost-skip-fallback-on-caller-fault"   // bool (set by the routing plugin or an SDK caller so explicit fallback chains short-circuit on FailureClassCallerFault)
 	BifrostContextKeySkipKeySelection                    BifrostContextKey = "bifrost-skip-key-selection"              // bool (will pass an empty key to the provider)
 	BifrostContextKeyExtraHeaders                        BifrostContextKey = "bifrost-extra-headers"                   // map[string][]string
 	BifrostContextKeyPassthroughHeaders                  BifrostContextKey = "bifrost-anthropic-passthrough-headers"   // map[string][]string (the caller's raw request headers, captured for Anthropic OAuth passthrough where their token is the upstream credential; ONLY the Anthropic provider may forward these — every other provider authenticates with its own configured credentials. Reserved: set by the transport, never by a plugin)
@@ -863,13 +864,15 @@ type LargePayloadMetadata struct {
 //
 // Inferred marks a fallback Bifrost added on its own (the model-catalog resolver promoting
 // every other provider that serves an unprefixed model), as opposed to one the caller or a
-// routing config named. It is never read from or written to the wire. See
-// Bifrost.shouldTryFallbacks for what it changes.
+// routing config named. It is never read from or written to the wire. SkipFallbackOnCallerFault
+// lets an explicit fallback opt into the same caller-fault short-circuit behavior. See
+// Bifrost.shouldTryFallbacks for what they change.
 type Fallback struct {
-	Provider ModelProvider `json:"provider"`
-	Model    string        `json:"model"`
-	KeyID    string        `json:"key_id,omitempty"` // pins a provider key for this attempt; empty means normal key selection
-	Inferred bool          `json:"-"`                // added by Bifrost, not named by the caller or a routing config
+	Provider                  ModelProvider `json:"provider"`
+	Model                     string        `json:"model"`
+	KeyID                     string        `json:"key_id,omitempty"`                        // pins a provider key for this attempt; empty means normal key selection
+	SkipFallbackOnCallerFault bool          `json:"skip_fallback_on_caller_fault,omitempty"` // when true, caller-fault failures (4xx request errors / content_filter) do not try fallbacks
+	Inferred                  bool          `json:"-"`                                       // added by Bifrost, not named by the caller or a routing config
 }
 
 // BifrostRequest is the request struct for all bifrost requests.

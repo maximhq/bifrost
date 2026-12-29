@@ -35,14 +35,15 @@ func IsModelRouterTier(tier string) bool {
 // RouterID carries no foreign key: DeleteModelRouter removes a router's
 // targets with the router, in the same transaction.
 type TableModelRouterTarget struct {
-	RouterID        string  `gorm:"type:varchar(255);not null;index;uniqueIndex:idx_model_router_target_config" json:"-"`
-	Tier            string  `gorm:"type:varchar(20);not null;uniqueIndex:idx_model_router_target_config" json:"tier,omitempty"` // empty for a conditional router
-	Provider        *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"provider,omitempty"`     // nil = keep the request's provider
-	Model           *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"model,omitempty"`        // nil = keep the request's model
-	KeyID           *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"key_id,omitempty"`       // persisted key pin
-	ProviderKeyName *string `gorm:"-" json:"provider_key_name,omitempty"`                                                       // config-only alias; resolved to key_id during load
-	Weight          float64 `gorm:"not null;default:1" json:"weight"`
-	TTFTTimeoutMs   *int    `gorm:"column:ttft_timeout_ms" json:"ttft_timeout_ms,omitempty"` // streaming first-token deadline; nil = off
+	RouterID                  string  `gorm:"type:varchar(255);not null;index;uniqueIndex:idx_model_router_target_config" json:"-"`
+	Tier                      string  `gorm:"type:varchar(20);not null;uniqueIndex:idx_model_router_target_config" json:"tier,omitempty"` // empty for a conditional router
+	Provider                  *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"provider,omitempty"`     // nil = keep the request's provider
+	Model                     *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"model,omitempty"`        // nil = keep the request's model
+	KeyID                     *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config" json:"key_id,omitempty"`       // persisted key pin
+	ProviderKeyName           *string `gorm:"-" json:"provider_key_name,omitempty"`                                                       // config-only alias; resolved to key_id during load
+	Weight                    float64 `gorm:"not null;default:1" json:"weight"`
+	TTFTTimeoutMs             *int    `gorm:"column:ttft_timeout_ms" json:"ttft_timeout_ms,omitempty"`                                                    // streaming first-token deadline; nil = off
+	SkipFallbackOnCallerFault bool    `gorm:"column:skip_fallback_on_caller_fault;not null;default:false" json:"skip_fallback_on_caller_fault,omitempty"` // when true, caller-fault failures do not try fallbacks
 
 	Fallbacks       *string           `gorm:"type:text" json:"-"` // replace the request's chain when chosen; none keeps the request's own chain
 	ParsedFallbacks []RoutingFallback `gorm:"-" json:"fallbacks,omitempty"`

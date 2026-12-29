@@ -651,6 +651,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
+	{IDs: []string{"add_model_router_target_skip_caller_fault_column"}, run: migrationAddModelRouterTargetSkipCallerFaultColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -14381,7 +14382,38 @@ func migrationAddModelRouterMetaColumn(ctx context.Context, db *gorm.DB, logger 
 	return nil
 }
 
-// migrationAddMCPClientMetadataURLColumns adds the hosted Client ID Metadata Document URL setting and
+// migrationAddModelRouterTargetSkipCallerFaultColumn adds the non-null
+// skip_fallback_on_caller_fault column (default false) to model_router_targets.
+func migrationAddModelRouterTargetSkipCallerFaultColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_target_skip_caller_fault_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouterTarget{}, "SkipFallbackOnCallerFault"); err != nil {
+				return fmt.Errorf("add skip_fallback_on_caller_fault column to model_router_targets: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := dropColumnIfExists(tx, logger, &tables.TableModelRouterTarget{}, "SkipFallbackOnCallerFault"); err != nil {
+				return fmt.Errorf("drop skip_fallback_on_caller_fault column from model_router_targets: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
 // the marker for oauth configs whose client_id is Bifrost's own document. Existing configs stay unmarked
 // and are recognised by the document's path under their callback base.
 func migrationAddMCPClientMetadataURLColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {

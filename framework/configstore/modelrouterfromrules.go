@@ -575,7 +575,13 @@ func routerTargetsFromRule(rule *tables.TableRoutingRule, note *RoutingRuleMigra
 			rewritten = true
 			continue
 		}
-		target := tables.TableModelRouterTarget{Provider: trimmed(from.Provider), Model: trimmed(from.Model), KeyID: trimmed(from.KeyID), Weight: weight}
+		target := tables.TableModelRouterTarget{
+			Provider:                  trimmed(from.Provider),
+			Model:                     trimmed(from.Model),
+			KeyID:                     trimmed(from.KeyID),
+			Weight:                    weight,
+			SkipFallbackOnCallerFault: rule.SkipFallbackOnCallerFault,
+		}
 		// A rule tells apart targets that differ only by spaces or case, which a router refuses
 		// as one target twice: they become the first of them, with their weights added, so that
 		// model is picked as often as before.

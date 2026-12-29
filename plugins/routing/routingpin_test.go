@@ -615,3 +615,88 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", "router", schemas.ChatCompletionRequest, fallbacks)
 	}
 }
+
+// TestRouterTarget_SkipFallbackOnCallerFaultPropagates verifies target-level and per-fallback
+// skip_fallback_on_caller_fault propagation through PreRequestHook under BlockRestrictedWrites(),
+// as well as unconditional clearing when a matched target does not set it.
+func TestRouterTarget_SkipFallbackOnCallerFaultPropagates(t *testing.T) {
+	t.Run("target-level flag sets context and all resolved fallbacks", func(t *testing.T) {
+		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Caller Fault Target", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
+			Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1, SkipFallbackOnCallerFault: true,
+		},
+			configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Anthropic, Model: "claude-sonnet-4"}},
+			configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Vertex}},
+		)
+
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+		}
+		root, scoped := restrictedContext()
+		require.NoError(t, plugin.PreRequestHook(scoped, req))
+
+		v, _ := root.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
+		assert.True(t, v)
+		require.Len(t, req.ChatRequest.Fallbacks, 2)
+		assert.True(t, req.ChatRequest.Fallbacks[0].SkipFallbackOnCallerFault)
+		assert.True(t, req.ChatRequest.Fallbacks[1].SkipFallbackOnCallerFault)
+		assert.Equal(t, "gpt-4o", req.ChatRequest.Fallbacks[1].Model)
+	})
+
+	t.Run("target-level flag with no fallbacks sets context for caller-supplied fallbacks", func(t *testing.T) {
+		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Caller Fault No Target Fallbacks", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
+			Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1, SkipFallbackOnCallerFault: true,
+		})
+
+		callerFallbacks := []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude-sonnet-4"}}
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Fallbacks: callerFallbacks},
+		}
+		root, scoped := restrictedContext()
+		require.NoError(t, plugin.PreRequestHook(scoped, req))
+
+		v, _ := root.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
+		assert.True(t, v)
+		assert.Equal(t, callerFallbacks, req.ChatRequest.Fallbacks)
+	})
+
+	t.Run("per-fallback flag survives without setting target-level context", func(t *testing.T) {
+		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Per-Fallback Caller Fault", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
+			Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1,
+		},
+			configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Anthropic, Model: "claude-sonnet-4", SkipFallbackOnCallerFault: true}},
+			configstoreTables.RoutingFallback{Fallback: schemas.Fallback{Provider: schemas.Vertex, Model: "gemini-2.5-pro"}},
+		)
+
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+		}
+		root, scoped := restrictedContext()
+		require.NoError(t, plugin.PreRequestHook(scoped, req))
+
+		v, _ := root.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
+		assert.False(t, v)
+		require.Len(t, req.ChatRequest.Fallbacks, 2)
+		assert.True(t, req.ChatRequest.Fallbacks[0].SkipFallbackOnCallerFault)
+		assert.False(t, req.ChatRequest.Fallbacks[1].SkipFallbackOnCallerFault)
+	})
+
+	t.Run("target without flag clears pre-existing context value even on same provider and model", func(t *testing.T) {
+		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Clear Caller Fault", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
+			Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1, SkipFallbackOnCallerFault: false,
+		})
+
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+		}
+		root, scoped := restrictedContext()
+		root.SetValue(schemas.BifrostContextKeySkipFallbackOnCallerFault, true)
+		require.NoError(t, plugin.PreRequestHook(scoped, req))
+
+		v, _ := root.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
+		assert.False(t, v)
+	})
+}

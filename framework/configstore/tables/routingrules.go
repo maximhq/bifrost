@@ -34,7 +34,8 @@ type TableRoutingRule struct {
 	ScopeID *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_rule_scope_name" json:"scope_id"`      // nil for global, otherwise entity ID
 
 	// Chaining
-	ChainRule bool `gorm:"not null;default:false" json:"chain_rule"` // If true, re-evaluates routing chain after this rule matches
+	ChainRule                 bool `gorm:"not null;default:false" json:"chain_rule"` // If true, re-evaluates routing chain after this rule matches
+	SkipFallbackOnCallerFault bool `gorm:"-" json:"skip_fallback_on_caller_fault,omitempty"`
 
 	// Execution
 	Priority int `gorm:"type:int;not null;default:0;index" json:"priority"` // Lower = evaluated first within scope
@@ -110,6 +111,12 @@ func (f RoutingFallback) IsKeyPinned() bool {
 	return strings.TrimSpace(f.KeyID) != "" || (f.ProviderKeyName != nil && strings.TrimSpace(*f.ProviderKeyName) != "")
 }
 
+// NeedsObjectForm reports whether this fallback carries fields that cannot be
+// represented in the legacy "provider/model" string form.
+func (f RoutingFallback) NeedsObjectForm() bool {
+	return f.IsKeyPinned() || f.SkipFallbackOnCallerFault
+}
+
 // String renders the legacy "provider/model" form.
 func (f RoutingFallback) String() string {
 	if f.raw != "" {
@@ -121,9 +128,10 @@ func (f RoutingFallback) String() string {
 	return string(f.Provider) + "/" + f.Model
 }
 
-// MarshalJSON emits the legacy string unless a key is pinned, so unpinned rules keep their config hash.
+// MarshalJSON emits the legacy string unless object-only fields (a pinned key
+// or skip_fallback_on_caller_fault) are set, so plain entries keep their config hash.
 func (f RoutingFallback) MarshalJSON() ([]byte, error) {
-	if !f.IsKeyPinned() {
+	if !f.NeedsObjectForm() {
 		return sonic.Marshal(f.String())
 	}
 	type alias RoutingFallback
@@ -162,7 +170,12 @@ func (f RoutingFallback) Resolved() schemas.Fallback {
 		return f.Fallback
 	}
 	provider, model := schemas.ParseModelString(f.raw, "")
-	return schemas.Fallback{Provider: provider, Model: model, KeyID: f.KeyID}
+	return schemas.Fallback{
+		Provider:                  provider,
+		Model:                     model,
+		KeyID:                     f.KeyID,
+		SkipFallbackOnCallerFault: f.SkipFallbackOnCallerFault,
+	}
 }
 
 // RoutingFallbackStrings renders a fallback slice in its legacy string form, for logs.

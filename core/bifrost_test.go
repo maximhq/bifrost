@@ -9460,6 +9460,197 @@ func TestScenarioInferredFallbacksStopOnCallerFault(t *testing.T) {
 	}
 }
 
+// TestScenarioExplicitSkipCallerFaultFallbacks pins #11270: explicit fallback chains remain
+// backward-compatible (falling back on 4xx caller faults) unless opted in via
+// Fallback.SkipFallbackOnCallerFault or BifrostContextKeySkipFallbackOnCallerFault, in which
+// case deterministic caller faults (such as Azure content_filter 400, context_length_exceeded 400,
+// or 422 validation errors) return the primary error without trying fallbacks, while 429/5xx/401/404
+// model_not_found and no_key_supports_model still fall back.
+func TestScenarioExplicitSkipCallerFaultFallbacks(t *testing.T) {
+	azureContentFilter := `{"error":{"message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy.","type":"invalid_request_error","code":"content_filter"}}`
+	contextLength := `{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}`
+	modelNotFound := `{"error":{"message":"The model m does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`
+
+	for _, tc := range []struct {
+		name            string
+		reply           scenarioReply
+		skipOnFallback  bool
+		skipOnCtx       bool
+		noKeyForPrimary bool
+		wantFallback    bool
+	}{
+		{name: "default explicit chain falls back on content_filter 400", reply: scenarioReply{status: http.StatusBadRequest, body: azureContentFilter}, wantFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault short-circuits content_filter 400", reply: scenarioReply{status: http.StatusBadRequest, body: azureContentFilter}, skipOnFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault short-circuits context_length_exceeded 400", reply: scenarioReply{status: http.StatusBadRequest, body: contextLength}, skipOnFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault short-circuits validation 422", reply: scenarioReply{status: http.StatusUnprocessableEntity, body: callerFaultBody}, skipOnFallback: true},
+		{name: "context skip_fallback_on_caller_fault short-circuits content_filter 400", reply: scenarioReply{status: http.StatusBadRequest, body: azureContentFilter}, skipOnCtx: true},
+		{name: "per-fallback skip_fallback_on_caller_fault still falls back on 503", reply: scenarioReply{status: http.StatusServiceUnavailable, body: `{"error":{"message":"overloaded","type":"server_error"}}`}, skipOnFallback: true, wantFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault still falls back on 429", reply: scenarioReply{status: http.StatusTooManyRequests, body: `{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}`}, skipOnFallback: true, wantFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault still falls back on 401", reply: scenarioReply{status: http.StatusUnauthorized, body: `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`}, skipOnFallback: true, wantFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault still falls back on 404 model_not_found", reply: scenarioReply{status: http.StatusNotFound, body: modelNotFound}, skipOnFallback: true, wantFallback: true},
+		{name: "context skip_fallback_on_caller_fault still falls back on 503", reply: scenarioReply{status: http.StatusServiceUnavailable, body: `{"error":{"message":"overloaded","type":"server_error"}}`}, skipOnCtx: true, wantFallback: true},
+		{name: "per-fallback skip_fallback_on_caller_fault still falls back on no_key_supports_model", skipOnFallback: true, noKeyForPrimary: true, wantFallback: true},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				u := newScenarioUpstream(t)
+				primaryKey := scenarioKey("a1", 1)
+				if tc.noKeyForPrimary {
+					primaryKey.Models = schemas.WhiteList{"other-model"}
+				}
+				account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+					provA: {primaryKey},
+					provB: {scenarioKey("b1", 1)},
+				})
+				route := fixedRoute(
+					schemas.Fallback{Provider: provA, Model: "m"},
+					schemas.Fallback{Provider: provB, Model: "m", SkipFallbackOnCallerFault: tc.skipOnFallback},
+				)
+				client := scenarioClient(t, account, &scenarioRouter{route: route}, nil)
+				if !tc.noKeyForPrimary {
+					u.reply("sk-a1", tc.reply)
+				}
+
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+				if tc.skipOnCtx {
+					ctx.SetValue(schemas.BifrostContextKeySkipFallbackOnCallerFault, true)
+				}
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var ch chan *schemas.BifrostStreamChunk
+					ch, bifrostErr = client.ChatCompletionStreamRequest(ctx, scenarioRequest("", "m", nil))
+					if bifrostErr == nil {
+						if _, errs := drainChatStream(ch); len(errs) > 0 {
+							t.Fatalf("stream emitted error chunks: %v", errs)
+						}
+					}
+				} else {
+					_, bifrostErr = client.ChatCompletionRequest(ctx, scenarioRequest("", "m", nil))
+				}
+
+				if tc.wantFallback {
+					if bifrostErr != nil {
+						t.Fatalf("want the fallback to serve, got error: %s", bifrostErr.GetErrorString())
+					}
+					if got := u.count("sk-b1"); got != 1 {
+						t.Fatalf("fallback reached the upstream %d times, want 1", got)
+					}
+					return
+				}
+				if bifrostErr == nil {
+					t.Fatalf("explicit fallback with skip_fallback_on_caller_fault answered a caller fault (fallback hits %d)", u.count("sk-b1"))
+				}
+				if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tc.reply.status {
+					t.Fatalf("status %v, want primary %d: %s", bifrostErr.StatusCode, tc.reply.status, bifrostErr.GetErrorString())
+				}
+				if got := u.count("sk-b1"); got != 0 {
+					t.Fatalf("fallback reached the upstream %d times, want 0", got)
+				}
+				var sawSkipLog bool
+				for _, entry := range ctx.GetRoutingEngineLogs() {
+					if strings.Contains(entry.Message, "skip_fallback_on_caller_fault") {
+						sawSkipLog = true
+						break
+					}
+				}
+				if !sawSkipLog {
+					t.Fatalf("expected routing engine log mentioning skip_fallback_on_caller_fault, got %+v", ctx.GetRoutingEngineLogs())
+				}
+			})
+		}
+	}
+}
+
+// TestScenarioMixedSkipCallerFaultFallbacks pins that when fallbacks[0].SkipFallbackOnCallerFault
+// is false and fallbacks[1].SkipFallbackOnCallerFault is true, a caller-fault 400 from fallbacks[0]
+// must not invoke fallbacks[1] (and likewise when context skip_fallback_on_caller_fault is true and
+// primary fails with 503 before fallbacks[0] fails with 400), across both non-streaming and streaming.
+func TestScenarioMixedSkipCallerFaultFallbacks(t *testing.T) {
+	azureContentFilter := `{"error":{"message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy.","type":"invalid_request_error","code":"content_filter"}}`
+	for _, tc := range []struct {
+		name           string
+		primaryReply   scenarioReply
+		fb1Skip        bool
+		fb2Skip        bool
+		skipOnCtx      bool
+		wantStatusCode int
+	}{
+		{
+			name:           "mixed per-fallback [skip=false, skip=true] 400->400 skips provC",
+			primaryReply:   scenarioReply{status: http.StatusBadRequest, body: azureContentFilter},
+			fb1Skip:        false,
+			fb2Skip:        true,
+			wantStatusCode: http.StatusBadRequest,
+		},
+		{
+			name:           "context skip=true 503->400 skips provC",
+			primaryReply:   scenarioReply{status: http.StatusServiceUnavailable, body: `{"error":{"message":"overloaded","type":"server_error"}}`},
+			fb1Skip:        false,
+			fb2Skip:        false,
+			skipOnCtx:      true,
+			wantStatusCode: http.StatusServiceUnavailable,
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				u := newScenarioUpstream(t)
+				account := scenarioAccount(u, map[schemas.ModelProvider][]schemas.Key{
+					provA: {scenarioKey("a1", 1)},
+					provB: {scenarioKey("b1", 1)},
+					provC: {scenarioKey("c1", 1)},
+				})
+				route := fixedRoute(
+					schemas.Fallback{Provider: provA, Model: "m"},
+					schemas.Fallback{Provider: provB, Model: "m", SkipFallbackOnCallerFault: tc.fb1Skip},
+					schemas.Fallback{Provider: provC, Model: "m", SkipFallbackOnCallerFault: tc.fb2Skip},
+				)
+				client := scenarioClient(t, account, &scenarioRouter{route: route}, nil)
+				u.reply("sk-a1", tc.primaryReply)
+				u.reply("sk-b1", scenarioReply{status: http.StatusBadRequest, body: azureContentFilter})
+
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+				if tc.skipOnCtx {
+					ctx.SetValue(schemas.BifrostContextKeySkipFallbackOnCallerFault, true)
+				}
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var ch chan *schemas.BifrostStreamChunk
+					ch, bifrostErr = client.ChatCompletionStreamRequest(ctx, scenarioRequest("", "m", nil))
+					if bifrostErr == nil {
+						if _, errs := drainChatStream(ch); len(errs) > 0 {
+							t.Fatalf("stream emitted error chunks: %v", errs)
+						}
+					}
+				} else {
+					_, bifrostErr = client.ChatCompletionRequest(ctx, scenarioRequest("", "m", nil))
+				}
+				if bifrostErr == nil {
+					t.Fatalf("provC was invoked (%d times) instead of being skipped after provB caller fault 400", u.count("sk-c1"))
+				}
+				if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != tc.wantStatusCode {
+					t.Fatalf("status = %v, want %d: %s", bifrostErr.StatusCode, tc.wantStatusCode, bifrostErr.GetErrorString())
+				}
+				if got := u.count("sk-b1"); got != 1 {
+					t.Fatalf("provB reached upstream %d times, want 1", got)
+				}
+				if got := u.count("sk-c1"); got != 0 {
+					t.Fatalf("provC reached upstream %d times, want 0", got)
+				}
+				var sawSkipLog bool
+				for _, entry := range ctx.GetRoutingEngineLogs() {
+					if strings.Contains(entry.Message, "skip_fallback_on_caller_fault") {
+						sawSkipLog = true
+						break
+					}
+				}
+				if !sawSkipLog {
+					t.Fatalf("expected routing engine log mentioning skip_fallback_on_caller_fault, got %+v", ctx.GetRoutingEngineLogs())
+				}
+			})
+		}
+	}
+}
+
 // scenarioPolicyRefuser refuses every attempt on one provider the way the governance plugin refuses
 // a provider a virtual key does not allow: a 403 short-circuit that leaves fallbacks allowed.
 type scenarioPolicyRefuser struct{ refuses schemas.ModelProvider }

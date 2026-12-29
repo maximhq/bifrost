@@ -2472,6 +2472,11 @@ func GenerateRoutingRuleHash(r tables.TableRoutingRule) (string, error) {
 		hash.Write([]byte("chain_rule:false"))
 	}
 
+	// Hash SkipFallbackOnCallerFault only when true so existing rule hashes stay unchanged
+	if r.SkipFallbackOnCallerFault {
+		hash.Write([]byte("skip_fallback_on_caller_fault:true"))
+	}
+
 	// Hash Scope
 	hash.Write([]byte(r.Scope))
 

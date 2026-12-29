@@ -126,18 +126,19 @@ func ValidateModelRouterTargets(mode string, targets []tables.TableModelRouterTa
 
 // writeModelRouterTargetsHash writes a router's targets into its config.json
 // hash in a canonical order, so reordering them in the file changes nothing.
-// A fallback that pins a key, by key_id or provider_key_name, is written in
-// its JSON form so the pin is part of the hash; an unpinned one is written as
-// its "provider/model" string. A first-token deadline is written only when a
-// target sets one, so the hash of an entry written before targets had one is
-// unchanged.
+// A fallback that pins a key, by key_id or provider_key_name, or sets
+// skip_fallback_on_caller_fault is written in its JSON form so those fields
+// are part of the hash; an unpinned one without object-only flags is written as
+// its "provider/model" string. A first-token deadline or target-level
+// skip_fallback_on_caller_fault is written only when set, so existing target
+// hashes are unchanged.
 func writeModelRouterTargetsHash(h hash.Hash, targets []tables.TableModelRouterTarget) {
 	lines := make([]string, 0, len(targets))
 	for _, t := range targets {
 		fallbacks := make([]string, 0, len(t.ParsedFallbacks))
 		for _, fb := range t.ParsedFallbacks {
 			entry := fb.String()
-			if fb.IsKeyPinned() {
+			if fb.NeedsObjectForm() {
 				if data, err := fb.MarshalJSON(); err == nil {
 					entry = string(data)
 				}
@@ -154,6 +155,9 @@ func writeModelRouterTargetsHash(h hash.Hash, targets []tables.TableModelRouterT
 		}
 		if t.TTFTTimeoutMs != nil && *t.TTFTTimeoutMs > 0 {
 			fields = append(fields, "ttft="+strconv.Itoa(*t.TTFTTimeoutMs))
+		}
+		if t.SkipFallbackOnCallerFault {
+			fields = append(fields, "skip_caller_fault=true")
 		}
 		lines = append(lines, strings.Join(fields, "|"))
 	}

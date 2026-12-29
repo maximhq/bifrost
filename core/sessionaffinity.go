@@ -352,11 +352,46 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	req.SetModel(resolved[0].Model)
 	// A demoted primary keeps its pin as a fallback pin, which the fallback loop re-applies
 	// after clearing the previous attempt's context; a promoted fallback brings its own.
-	// The session only reorders the chain the hooks produced, so a chain Bifrost inferred stays inferred.
+	// The session only reorders the chain the hooks produced, so a chain Bifrost inferred stays inferred
+	// and each fallback keeps its own SkipFallbackOnCallerFault across reordering (a demoted primary
+	// starts with false).
 	inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
-	next := make([]schemas.Fallback, 0, len(resolved)-1)
-	for _, route := range resolved[1:] {
-		next = append(next, schemas.Fallback{Provider: route.Provider, Model: route.Model, KeyID: route.KeyID, Inferred: inferred})
+	next := make([]schemas.Fallback, len(resolved)-1)
+	matchedFB := make([]bool, len(fallbacks))
+	matchedNext := make([]bool, len(next))
+	for i, route := range resolved[1:] {
+		next[i] = schemas.Fallback{
+			Provider: route.Provider,
+			Model:    route.Model,
+			KeyID:    route.KeyID,
+			Inferred: inferred,
+		}
+		for j, fb := range fallbacks {
+			if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model && strings.TrimSpace(fb.KeyID) == route.KeyID {
+				next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
+				matchedFB[j] = true
+				matchedNext[i] = true
+				break
+			}
+		}
+	}
+	primaryRoute := chain[0]
+	primaryDemoted := resolved[0] != primaryRoute
+	for i, route := range resolved[1:] {
+		if matchedNext[i] {
+			continue
+		}
+		if primaryDemoted && route == primaryRoute {
+			primaryDemoted = false
+			continue
+		}
+		for j, fb := range fallbacks {
+			if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model {
+				next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
+				matchedFB[j] = true
+				break
+			}
+		}
 	}
 	req.SetFallbacks(next)
 	if resolved[0].KeyID == primaryKeyPin {

@@ -627,3 +627,84 @@ func TestModelRouterResetAndEditKeepTargets(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, stored, storedModelRouterTargets(t, store, "support"), "an edit keeps the targets")
 }
+
+// TestModelRouterTarget_SkipFallbackOnCallerFaultStoreAndHash verifies target-level and
+// per-fallback skip_fallback_on_caller_fault persistence and config hash behavior.
+func TestModelRouterTarget_SkipFallbackOnCallerFaultStoreAndHash(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	router := testModelRouter("caller-fault-opt-in", "Caller Fault Opt-In")
+	router.Mode = tables.ModelRouterModeConditional
+	require.NoError(t, store.CreateModelRouter(ctx, router))
+
+	baseTarget := testModelRouterTarget("", "openai", "gpt-4o", "", 1)
+	baseTarget.ParsedFallbacks = []tables.RoutingFallback{
+		{Fallback: schemas.Fallback{Provider: "anthropic", Model: "claude-sonnet-4"}},
+	}
+	baseHash := ModelRouterTargetsHash([]tables.TableModelRouterTarget{baseTarget})
+
+	withTargetFlag := baseTarget
+	withTargetFlag.SkipFallbackOnCallerFault = true
+	require.NotEqual(t, baseHash, ModelRouterTargetsHash([]tables.TableModelRouterTarget{withTargetFlag}),
+		"target-level skip_fallback_on_caller_fault must change target hash")
+
+	withFallbackFlag := testModelRouterTarget("", "openai", "gpt-4o", "", 1)
+	withFallbackFlag.ParsedFallbacks = []tables.RoutingFallback{
+		{Fallback: schemas.Fallback{Provider: "anthropic", Model: "claude-sonnet-4", SkipFallbackOnCallerFault: true}},
+	}
+	require.NotEqual(t, baseHash, ModelRouterTargetsHash([]tables.TableModelRouterTarget{withFallbackFlag}),
+		"per-fallback skip_fallback_on_caller_fault must change target hash")
+
+	require.NoError(t, store.SetModelRouterTargets(ctx, "caller-fault-opt-in", []tables.TableModelRouterTarget{withTargetFlag}))
+	loaded, err := store.GetModelRouter(ctx, "caller-fault-opt-in")
+	require.NoError(t, err)
+	require.Len(t, loaded.Targets, 1)
+	assert.True(t, loaded.Targets[0].SkipFallbackOnCallerFault)
+	require.Len(t, loaded.Targets[0].ParsedFallbacks, 1)
+	assert.False(t, loaded.Targets[0].ParsedFallbacks[0].SkipFallbackOnCallerFault)
+
+	require.NoError(t, store.SetModelRouterTargets(ctx, "caller-fault-opt-in", []tables.TableModelRouterTarget{withFallbackFlag}))
+	loaded, err = store.GetModelRouter(ctx, "caller-fault-opt-in")
+	require.NoError(t, err)
+	require.Len(t, loaded.Targets, 1)
+	assert.False(t, loaded.Targets[0].SkipFallbackOnCallerFault)
+	require.Len(t, loaded.Targets[0].ParsedFallbacks, 1)
+	assert.True(t, loaded.Targets[0].ParsedFallbacks[0].SkipFallbackOnCallerFault)
+}
+
+// TestRoutingRule_SkipFallbackOnCallerFaultHashAndMigration verifies GenerateRoutingRuleHash
+// and ModelRoutersFromRoutingRules preserve rule-level and fallback-level skip_fallback_on_caller_fault.
+func TestRoutingRule_SkipFallbackOnCallerFaultHashAndMigration(t *testing.T) {
+	baseRule := tables.TableRoutingRule{
+		ID:            "rule-1",
+		Name:          "Rule 1",
+		CelExpression: `model == "gpt-4o"`,
+		Scope:         "global",
+		Targets:       []tables.TableRoutingTarget{{Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1}},
+		ParsedFallbacks: []tables.RoutingFallback{
+			{Fallback: schemas.Fallback{Provider: "anthropic", Model: "claude-sonnet-4"}},
+		},
+	}
+	baseHash, err := GenerateRoutingRuleHash(baseRule)
+	require.NoError(t, err)
+
+	withRuleFlag := baseRule
+	withRuleFlag.SkipFallbackOnCallerFault = true
+	ruleFlagHash, err := GenerateRoutingRuleHash(withRuleFlag)
+	require.NoError(t, err)
+	assert.NotEqual(t, baseHash, ruleFlagHash)
+
+	migration, err := ModelRoutersFromRoutingRules([]tables.TableRoutingRule{withRuleFlag}, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, migration.Routers, 1)
+	require.Len(t, migration.Routers[0].Targets, 1)
+	assert.True(t, migration.Routers[0].Targets[0].SkipFallbackOnCallerFault)
+
+	withFallbackFlag := baseRule
+	withFallbackFlag.ParsedFallbacks = []tables.RoutingFallback{
+		{Fallback: schemas.Fallback{Provider: "anthropic", Model: "claude-sonnet-4", SkipFallbackOnCallerFault: true}},
+	}
+	fallbackFlagHash, err := GenerateRoutingRuleHash(withFallbackFlag)
+	require.NoError(t, err)
+	assert.NotEqual(t, baseHash, fallbackFlagHash)
+}

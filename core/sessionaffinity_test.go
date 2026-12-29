@@ -1180,6 +1180,45 @@ func TestResolveSessionRouteAppliesTheAnswer(t *testing.T) {
 		}
 	})
 
+	t.Run("a reordered skip_fallback_on_caller_fault chain keeps each fallback's flag and demoted primary starts false", func(t *testing.T) {
+		client, _ := setup(t, reverse)
+		req := newRequest(schemas.OpenAI)
+		req.SetFallbacks([]schemas.Fallback{
+			{Provider: schemas.Azure, Model: "gpt-4o", SkipFallbackOnCallerFault: true},
+			{Provider: schemas.Groq, Model: "openai/gpt-4o", SkipFallbackOnCallerFault: true},
+		})
+		client.resolveSessionRoute(sessionCtx("s"), routeOf("", "gpt-4o"), req)
+		_, _, fallbacks := req.GetRequestFields()
+		want := []schemas.Fallback{
+			{Provider: schemas.Azure, Model: "gpt-4o", SkipFallbackOnCallerFault: true},
+			{Provider: schemas.OpenAI, Model: "gpt-4o", SkipFallbackOnCallerFault: false},
+		}
+		if !slices.Equal(fallbacks, want) {
+			t.Fatalf("fallbacks = %v, want %v", fallbacks, want)
+		}
+	})
+
+	t.Run("a reordered mixed skip_fallback_on_caller_fault chain preserves each fallback's flag", func(t *testing.T) {
+		swapFallbacks := func(chain []schemas.Route) []schemas.Route {
+			return []schemas.Route{chain[0], chain[2], chain[1]}
+		}
+		client, _ := setup(t, swapFallbacks)
+		req := newRequest(schemas.OpenAI)
+		req.SetFallbacks([]schemas.Fallback{
+			{Provider: schemas.Azure, Model: "gpt-4o", SkipFallbackOnCallerFault: false},
+			{Provider: schemas.Groq, Model: "openai/gpt-4o", SkipFallbackOnCallerFault: true},
+		})
+		client.resolveSessionRoute(sessionCtx("s"), routeOf("", "gpt-4o"), req)
+		_, _, fallbacks := req.GetRequestFields()
+		want := []schemas.Fallback{
+			{Provider: schemas.Groq, Model: "openai/gpt-4o", SkipFallbackOnCallerFault: true},
+			{Provider: schemas.Azure, Model: "gpt-4o", SkipFallbackOnCallerFault: false},
+		}
+		if !slices.Equal(fallbacks, want) {
+			t.Fatalf("fallbacks = %+v, want %+v", fallbacks, want)
+		}
+	})
+
 	t.Run("the same chain, or no answer, leaves the request untouched", func(t *testing.T) {
 		for name, answer := range map[string]func([]schemas.Route) []schemas.Route{
 			"same":  nil,

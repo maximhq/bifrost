@@ -440,13 +440,18 @@ func (p *RoutingPlugin) applyModelRouterChoice(
 	if target.KeyID != nil && strings.TrimSpace(*target.KeyID) != "" {
 		ctx.SetValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID, strings.TrimSpace(*target.KeyID))
 	}
+	if target.SkipFallbackOnCallerFault {
+		ctx.SetValue(schemas.BifrostContextKeySkipFallbackOnCallerFault, true)
+	} else {
+		ctx.ClearValue(schemas.BifrostContextKeySkipFallbackOnCallerFault)
+	}
 	// Core applies the deadline to every attempt but the last, so it only
 	// takes effect when the request has fallbacks.
 	if ms := target.TTFTTimeoutMs; ms != nil && *ms > 0 && bifrost.IsStreamRequestType(req.RequestType) {
 		ctx.SetValue(schemas.BifrostContextKeyStreamFirstTokenTimeout, time.Duration(*ms)*time.Millisecond)
 	}
 	if len(target.ParsedFallbacks) > 0 {
-		req.SetFallbacks(resolveRouterFallbacks(ctx, schemas.RoutingEngineModelRouter, "Model router '"+choice.routerName+"'", target.ParsedFallbacks, model))
+		req.SetFallbacks(resolveRouterFallbacks(ctx, schemas.RoutingEngineModelRouter, "Model router '"+choice.routerName+"'", target.ParsedFallbacks, model, target.SkipFallbackOnCallerFault))
 		return true
 	}
 	return false
@@ -511,13 +516,16 @@ func (p *RoutingPlugin) routerChainMaxDepth() int {
 // fallback that omits its model keeps model, the one the step received, as
 // "provider/" documents; one that names no provider is skipped and logged
 // under engine with the router's label.
-func resolveRouterFallbacks(ctx *schemas.BifrostContext, engine, label string, fallbacks []configstoreTables.RoutingFallback, model string) []schemas.Fallback {
+func resolveRouterFallbacks(ctx *schemas.BifrostContext, engine, label string, fallbacks []configstoreTables.RoutingFallback, model string, skipCallerFault bool) []schemas.Fallback {
 	resolved := make([]schemas.Fallback, 0, len(fallbacks))
 	for _, fb := range fallbacks {
 		fallback := fb.Resolved()
 		fallback.Provider = schemas.ModelProvider(strings.TrimSpace(string(fallback.Provider)))
 		fallback.Model = strings.TrimSpace(fallback.Model)
 		fallback.KeyID = strings.TrimSpace(fallback.KeyID)
+		if skipCallerFault {
+			fallback.SkipFallbackOnCallerFault = true
+		}
 		if fallback.Provider == "" {
 			ctx.AppendRoutingEngineLog(engine, schemas.LogLevelWarn, fmt.Sprintf("%s: fallback %q skipped: it does not name a known provider", label, fb.String()))
 			continue
