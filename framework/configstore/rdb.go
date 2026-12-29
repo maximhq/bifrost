@@ -10978,14 +10978,19 @@ func (s *RDBConfigStore) CreateWebhookJob(ctx context.Context, job *tables.Table
 
 // ListDueWebhookJobs returns up to limit jobs that are due for a delivery
 // attempt: next_attempt_at has passed and no live claim lease is held.
-// Ordered oldest-due-first; limit <= 0 means no limit. Every node lists and
+// Ordered oldest-due-first; limit <= 0 means no limit. Jobs of the endpoints
+// in excludeEndpointIDs are left out before the limit applies, so endpoints
+// the caller cannot serve now do not use up the batch. Every node lists and
 // races to claim; the atomic ClaimWebhookJob decides the single winner per
 // job, so listing needs no cross-node coordination.
-func (s *RDBConfigStore) ListDueWebhookJobs(ctx context.Context, limit int) ([]tables.TableWebhookJob, error) {
+func (s *RDBConfigStore) ListDueWebhookJobs(ctx context.Context, limit int, excludeEndpointIDs ...string) ([]tables.TableWebhookJob, error) {
 	now := time.Now().UTC()
 	query := s.DB().WithContext(ctx).
 		Where("next_attempt_at <= ? AND (claimed_until IS NULL OR claimed_until < ?)", now, now).
 		Order("next_attempt_at ASC")
+	if len(excludeEndpointIDs) > 0 {
+		query = query.Where("endpoint_id NOT IN ?", excludeEndpointIDs)
+	}
 	if limit > 0 {
 		query = query.Limit(limit)
 	}

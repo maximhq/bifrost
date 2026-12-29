@@ -5760,6 +5760,27 @@ func TestWebhookJobListDue(t *testing.T) {
 	assert.Equal(t, "claimed-expired", due[0].ID)
 }
 
+func TestWebhookJobListDueExcludesEndpointsBeforeLimit(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	for i, endpointID := range []string{"ep-1", "ep-1", "ep-2", "ep-3"} {
+		job := testWebhookJob(fmt.Sprintf("job-%d", i), endpointID)
+		job.NextAttemptAt = time.Now().Add(time.Duration(i-10) * time.Minute)
+		require.NoError(t, store.CreateWebhookJob(ctx, job))
+	}
+
+	due, err := store.ListDueWebhookJobs(ctx, 1, "ep-1")
+	require.NoError(t, err)
+	require.Len(t, due, 1)
+	assert.Equal(t, "job-2", due[0].ID, "excluded jobs must not use up the limit")
+
+	due, err = store.ListDueWebhookJobs(ctx, 0, "ep-1", "ep-2")
+	require.NoError(t, err)
+	require.Len(t, due, 1)
+	assert.Equal(t, "job-3", due[0].ID)
+}
+
 // TestWebhookJobUTCDueComparison guards the queue's time handling with the
 // UTC timestamps the dispatcher actually writes: SQLite compares datetimes
 // as strings, so a due check made with a local-zone now sees a future UTC
